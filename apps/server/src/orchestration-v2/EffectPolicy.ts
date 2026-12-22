@@ -35,6 +35,7 @@ export const EFFECT_TYPE_POLICY = {
   "provider-turn.interrupt": control,
   "provider-turn.steer": control,
   "provider-turn.restart": start,
+  "steer.delivery.reconcile": replay,
   "runtime-request.respond": control,
   "provider-thread.rollback": replay,
   "checkpoint.capture": replay,

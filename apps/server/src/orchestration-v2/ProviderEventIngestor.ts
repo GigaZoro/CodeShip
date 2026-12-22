@@ -917,7 +917,9 @@ export const layer: Layer.Layer<
               });
               if (
                 item?.type !== "user_message" ||
-                item.status === input.event.status ||
+                item.runId !== input.event.runId ||
+                item.steerRead === true ||
+                (item.status === input.event.status && item.status !== "completed") ||
                 (item.status !== "pending" && item.status !== "completed")
               ) {
                 return [];
@@ -930,6 +932,7 @@ export const layer: Layer.Layer<
                   payload: {
                     ...item,
                     status: input.event.status,
+                    ...(input.event.status === "completed" ? { steerRead: true as const } : {}),
                     completedAt: input.event.status === "pending" ? null : occurredAt,
                     updatedAt: occurredAt,
                   },

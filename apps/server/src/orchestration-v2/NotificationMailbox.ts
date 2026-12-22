@@ -21,8 +21,8 @@ export function isBufferedProviderNotification(
 
 export const PROVIDER_TURNED_OFF_FOR_PROJECT = "Provider turned off for this project.";
 
-/** Acceptance and receipts cannot commit atomically; reuse message ids for at-least-once delivery. */
-export function isUndeliveredMailboxSteer(
+/** Terminal status lets the dispatcher check delivery evidence. It cannot authorize a resend. */
+export function isTerminalMailboxSteer(
   projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "providerTurns">,
   messageId: MessageId,
 ): boolean {

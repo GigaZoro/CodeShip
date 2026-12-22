@@ -2946,6 +2946,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         [
           {
             type: "provider-turn.steer",
+            delivery: "queued",
             providerSessionId: providerSession.id,
             providerThreadId: providerThread.id,
             providerTurnId: providerTurn.id,
@@ -18580,20 +18581,23 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
           }
           const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
           assert.isTrue(yield* worker.runOnce());
-          if (failedTurn) {
-            yield* TestClock.adjust("1 second");
-            assert.isTrue(yield* worker.runOnce());
-          }
           const settled = (yield* outbox.listByCommandId(delivery.commandId))[0]!;
-          assert.equal(settled.status, failedTurn ? "pending" : "succeeded");
-          assert.equal(settled.attemptCount, failedTurn ? 2 : 1);
+          assert.equal(settled.status, lostAck ? "failed" : "succeeded");
+          assert.equal(settled.attemptCount, 1);
+          if (lostAck) {
+            assert(settled.request.type === "provider-turn.steer");
+            assert.equal(settled.request.delivery, "unconfirmed");
+            yield* TestClock.adjust("1 second");
+            yield* worker.drain();
+            assert.equal(steerTurn.mock.calls.length, 1);
+          }
           if (missed) assert.isEmpty(steerTurn.mock.calls);
           else assert.equal(steerTurn.mock.calls[0]?.[0].message.messageId, request.messageId);
           if (missed || lostAck) {
             const afterFallback = yield* orchestrator.getThreadProjection(threadId);
             assert.equal(
               afterFallback.runs.some((candidate) => candidate.userMessageId === request.messageId),
-              !failedTurn && scenario !== "replay-missed-disabled",
+              !lostAck && scenario !== "replay-missed-disabled",
             );
           }
           if (scenario === "replay-unrelated") {
@@ -18650,24 +18654,20 @@ it.layer(layerTest)("usage-limit recovery", (it) => {
         if (lostAck) {
           const [oldReplay] =
             yield* sql`SELECT classification FROM usage_stop_replay WHERE source_key = ${evidenceKey(source.id)}`;
-          assert.equal(oldReplay?.classification, "recovered");
+          assert.equal(oldReplay?.classification, "unknown");
           assert.deepEqual(yield* sql`SELECT * FROM usage_stop_missed_steers`, []);
-          const followUp = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
-            (candidate) => candidate.userMessageId === MessageId.make(`${threadId}:change`),
-          )!;
-          yield* events.write({
-            events: [
-              {
-                id: EventId.make(`${threadId}:follow-up-completed`),
-                type: "run.updated",
-                threadId,
-                runId: followUp.id,
-                occurredAt: now,
-                payload: { ...followUp, status: "completed", completedAt: now },
-              },
-            ],
-          });
-
+          const afterLoss = yield* orchestrator.getThreadProjection(threadId);
+          assert.isFalse(
+            afterLoss.runs.some(
+              (candidate) => candidate.userMessageId === MessageId.make(`${threadId}:change`),
+            ),
+          );
+          assert.isTrue(
+            afterLoss.turnItems.some(
+              (item) =>
+                item.type === "system_notice" && item.title === "Steer delivery not confirmed",
+            ),
+          );
           yield* orchestrator.dispatch({
             type: "thread.archive",
             threadId,

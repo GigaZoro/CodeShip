@@ -12,6 +12,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -120,6 +121,7 @@ export interface OrchestrationEffectExecutorV2Shape {
     effect: EffectOutbox.OrchestrationEffectV2,
     options?: {
       readonly willRetry: boolean;
+      readonly advanceSteer?: EffectOutbox.EffectOutboxV2Shape["advanceSteer"];
     },
   ) => Effect.Effect<void, OrchestrationEffectExecutionError>;
 }
@@ -475,147 +477,204 @@ export const layerExecutor: Layer.Layer<
                 ),
               );
           }
-          case "provider-turn.steer":
-            return providerTurnControl
-              .steer({
-                threadId: effect.threadId,
-                providerSessionId: effect.request.providerSessionId,
-                providerThreadId: effect.request.providerThreadId,
-                providerTurnId: effect.request.providerTurnId,
-                messageId: effect.request.messageId,
-                ...(effect.request.modelSelection === undefined
-                  ? {}
-                  : { modelSelection: effect.request.modelSelection }),
-              })
-              .pipe(
-                Effect.tap(() =>
-                  Effect.gen(function* () {
-                    if (effect.request.type !== "provider-turn.steer") return;
-                    const messageId = effect.request.messageId;
-                    const projection = yield* threads.getThreadRecords(
-                      effect.threadId,
-                      ["messages", "runs"],
-                      { messageIds: [effect.request.messageId] },
-                    );
-                    const message = projection.messages.find((row) => row.id === messageId);
-                    if (message?.delegatedCompletion === undefined) return;
-                    yield* threads.dispatch({
-                      type: "notification.delivery.accept",
-                      commandId: CommandId.make(`command:mailbox-accepted:${effect.id}`),
-                      threadId: effect.threadId,
-                      messageId: message.id,
-                    });
+          case "steer.delivery.reconcile":
+            return threads.reconcileSteerDelivery(effect.threadId, effect.id, effect.request).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: effect.request.type,
+                    cause,
                   }),
-                ),
-                Effect.catch((error) =>
-                  Effect.gen(function* () {
-                    if (
-                      !isProviderTurnControlError(error) ||
-                      effect.request.type !== "provider-turn.steer"
-                    ) {
-                      return yield* error;
-                    }
-                    // A post-send adapter failure can also observe a completed turn. Only an explicit
-                    // rejection or the first call stopping before the adapter proves non-delivery.
-                    if (
-                      effect.attemptCount === 1 &&
-                      Option.isSome(evidenceSql) &&
-                      (error.requiresNewTurn ||
-                        error.steerDeclined === true ||
-                        error.cause ===
-                          "The provider turn ended before the steering message was delivered.")
-                    )
-                      yield* recordMissedSteer(
-                        evidenceSql.value,
-                        effect.request.providerTurnId,
-                        effect.request.messageId,
-                      );
-                    if (!(error.turnCompleted || error.steerDeclined || error.requiresNewTurn))
-                      return yield* error;
-                    const projection = yield* threads.getThreadRecords(
-                      effect.threadId,
-                      ["messages", "runs"],
-                      { messageIds: [effect.request.messageId] },
-                    );
-                    const messageId = effect.request.messageId;
-                    const message = projection.messages.find((item) => item.id === messageId);
-                    const run = projection.runs.find((item) => item.id === message?.runId);
-                    if (message === undefined || run === undefined) return yield* error;
-                    // Notifications must be queued messages.
-                    const queued =
-                      message.delegatedCompletion !== undefined ||
-                      message.notification !== undefined ||
-                      error.steerDeclined === true;
-                    // Reuse message ids and receipts so retries cannot duplicate messages or follow-ups.
-                    yield* threads
-                      .dispatch({
-                        type: "message.dispatch",
-                        commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
-                        threadId: effect.threadId,
-                        demandSourceRunId: run.id,
-                        messageId: message.id,
-                        ...(error.steerDeclined ? { steerFollowUpOfRunId: run.id } : {}),
-                        ...(effect.request.steerFollowUpAfterRunOrdinal !== undefined
-                          ? {
-                              steerFollowUpAfterRunOrdinal:
-                                effect.request.steerFollowUpAfterRunOrdinal,
-                            }
-                          : {}),
-                        text: message.text,
-                        ...(message.context ? { context: message.context } : {}),
-                        attachments: message.attachments,
-                        ...(error.steerDeclined && effect.request.modelSelection !== undefined
-                          ? { modelSelection: effect.request.modelSelection }
-                          : message.delegatedCompletion === undefined
-                            ? {}
-                            : { modelSelection: run.modelSelection }),
-                        dispatchMode: {
-                          type: queued ? "queue_after_active" : "start_immediately",
-                        },
-                        createdBy: message.createdBy,
-                        creationSource: message.creationSource,
-                        ...(message.delegatedCompletion === undefined
-                          ? {}
-                          : { delegatedCompletion: message.delegatedCompletion }),
-                        ...(message.notification === undefined
-                          ? {}
-                          : { notification: message.notification }),
-                        ...(message.scheduledTaskId === undefined
-                          ? {}
-                          : { scheduledTaskId: message.scheduledTaskId }),
-                        ...(message.senderThreadId === undefined
-                          ? {}
-                          : { senderThreadId: message.senderThreadId }),
-                        ...(message.linkedSender === undefined
-                          ? {}
-                          : { linkedSender: message.linkedSender }),
-                      })
-                      .pipe(
-                        // A disabled instance cannot retry this completed turn; its result stands.
-                        Effect.catchTags({
-                          ThreadManagementProviderInstanceDisabledError: (disabledError) =>
-                            Effect.logInfo(
-                              "orchestration-v2.effect-worker.steer-follow-up-disabled",
-                              {
-                                threadId: effect.threadId,
-                                messageId: message.id,
-                                projectId: disabledError.projectId,
-                                instanceId: disabledError.instanceId,
-                              },
-                            ),
+              ),
+            );
+          case "provider-turn.steer": {
+            const request = effect.request;
+            return Effect.gen(function* () {
+              let delivery =
+                request.delivery ?? (effect.attemptCount > 1 ? "unconfirmed" : "queued");
+              const controlError = (cause: unknown) =>
+                new ProviderTurnControlService.ProviderTurnControlError({
+                  threadId: effect.threadId,
+                  operation: "steer",
+                  providerTurnId: request.providerTurnId,
+                  disposition: "permanent_failure",
+                  cause,
+                });
+              const advance = Effect.fn("EffectWorker.advanceSteer")(function* (
+                from: "queued" | "unconfirmed",
+                to: Exclude<EffectOutbox.SteerDelivery, "queued">,
+              ) {
+                if (!options?.advanceSteer || effect.leaseOwner === null) {
+                  return yield* controlError("A steer requires a live outbox claim.");
+                }
+                const changed = yield* options.advanceSteer({
+                  effectId: effect.id,
+                  workerId: effect.leaseOwner,
+                  from,
+                  to,
+                });
+                if (!changed) return yield* controlError("The steer no longer owns this delivery.");
+                delivery = to;
+              });
+              if (delivery === "unconfirmed") {
+                return yield* controlError(
+                  "Provider delivery could not be confirmed. Automatic resend is unsafe.",
+                );
+              }
+              if (delivery === "queued") {
+                let admitted = false;
+                const result = yield* Effect.result(
+                  providerTurnControl.steer({
+                    threadId: effect.threadId,
+                    providerSessionId: request.providerSessionId,
+                    providerThreadId: request.providerThreadId,
+                    providerTurnId: request.providerTurnId,
+                    messageId: request.messageId,
+                    ...(request.modelSelection === undefined
+                      ? {}
+                      : { modelSelection: request.modelSelection }),
+                    authorizeSend: advance("queued", "unconfirmed").pipe(
+                      Effect.mapError((cause) =>
+                        isProviderTurnControlError(cause)
+                          ? cause
+                          : new ProviderTurnControlService.ProviderTurnControlError({
+                              threadId: effect.threadId,
+                              operation: "steer",
+                              providerTurnId: request.providerTurnId,
+                              cause,
+                            }),
+                      ),
+                      Effect.tap(() =>
+                        Effect.sync(() => {
+                          admitted = true;
                         }),
-                      );
+                      ),
+                    ),
                   }),
-                ),
-                Effect.mapError(
-                  (cause) =>
-                    new OrchestrationEffectExecutionError({
-                      effectId: effect.id,
-                      effectType: effect.request.type,
-                      cause,
-                    }),
-                ),
+                );
+                if (Result.isFailure(result)) {
+                  const error = result.failure;
+                  if (
+                    Option.isSome(evidenceSql) &&
+                    (error.beforeSend || error.requiresNewTurn || error.steerDeclined)
+                  ) {
+                    yield* recordMissedSteer(
+                      evidenceSql.value,
+                      request.providerTurnId,
+                      request.messageId,
+                    );
+                  }
+                  if (!error.steerDeclined && !error.requiresNewTurn) return yield* error;
+                  yield* advance(
+                    admitted ? "unconfirmed" : "queued",
+                    error.steerDeclined ? "declined" : "requires_new_turn",
+                  );
+                } else {
+                  // A superseded delegated cohort is a no-op, not an acknowledgement.
+                  if (!admitted) return;
+                  yield* advance("unconfirmed", "accepted");
+                }
+              }
+              const messageId = request.messageId;
+              const projection = yield* threads.getThreadRecords(
+                effect.threadId,
+                ["messages", "runs"],
+                { messageIds: [messageId] },
               );
+              // A local follow-up must never revive a thread retired during the handoff.
+              if (projection.thread.deletedAt !== null || projection.thread.archivedAt !== null)
+                return;
+              const message = projection.messages.find((item) => item.id === messageId);
+              if (delivery === "accepted") {
+                if (message?.delegatedCompletion !== undefined) {
+                  yield* threads.dispatch({
+                    type: "notification.delivery.accept",
+                    commandId: CommandId.make(`command:mailbox-accepted:${effect.id}`),
+                    threadId: effect.threadId,
+                    messageId,
+                  });
+                }
+                return;
+              }
+              const run = projection.runs.find((item) => item.id === message?.runId);
+              if (message === undefined || run === undefined) {
+                return yield* controlError("The steering message or its source run is missing.");
+              }
+              const declined = delivery === "declined";
+              // Notifications must be queued messages.
+              const queued =
+                message.delegatedCompletion !== undefined ||
+                message.notification !== undefined ||
+                declined;
+              // Reuse message ids and receipts so retries cannot duplicate messages or follow-ups.
+              yield* threads
+                .dispatch({
+                  type: "message.dispatch",
+                  commandId: CommandId.make(`command:steer-follow-up:${effect.id}`),
+                  threadId: effect.threadId,
+                  demandSourceRunId: run.id,
+                  messageId: message.id,
+                  // Also fence mailbox and task notices. Otherwise dispatch can immediately
+                  // steer them back into the turn that just refused them.
+                  ...(queued ? { steerFollowUpOfRunId: run.id } : {}),
+                  ...(request.steerFollowUpAfterRunOrdinal !== undefined
+                    ? {
+                        steerFollowUpAfterRunOrdinal: request.steerFollowUpAfterRunOrdinal,
+                      }
+                    : {}),
+                  text: message.text,
+                  ...(message.context ? { context: message.context } : {}),
+                  attachments: message.attachments,
+                  ...(declined && request.modelSelection !== undefined
+                    ? { modelSelection: request.modelSelection }
+                    : message.delegatedCompletion === undefined
+                      ? {}
+                      : { modelSelection: run.modelSelection }),
+                  dispatchMode: {
+                    type: queued ? "queue_after_active" : "start_immediately",
+                  },
+                  createdBy: message.createdBy,
+                  creationSource: message.creationSource,
+                  ...(message.delegatedCompletion === undefined
+                    ? {}
+                    : { delegatedCompletion: message.delegatedCompletion }),
+                  ...(message.notification === undefined
+                    ? {}
+                    : { notification: message.notification }),
+                  ...(message.scheduledTaskId === undefined
+                    ? {}
+                    : { scheduledTaskId: message.scheduledTaskId }),
+                  ...(message.senderThreadId === undefined
+                    ? {}
+                    : { senderThreadId: message.senderThreadId }),
+                  ...(message.linkedSender === undefined
+                    ? {}
+                    : { linkedSender: message.linkedSender }),
+                })
+                .pipe(
+                  // A disabled instance cannot retry this completed turn; its result stands.
+                  Effect.catchTags({
+                    ThreadManagementProviderInstanceDisabledError: (disabledError) =>
+                      Effect.logInfo("orchestration-v2.effect-worker.steer-follow-up-disabled", {
+                        threadId: effect.threadId,
+                        messageId: message.id,
+                        projectId: disabledError.projectId,
+                        instanceId: disabledError.instanceId,
+                      }),
+                  }),
+                );
+            }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OrchestrationEffectExecutionError({
+                    effectId: effect.id,
+                    effectType: request.type,
+                    cause,
+                  }),
+              ),
+            );
+          }
           case "provider-turn.restart": {
             const restart = effect.request;
             return providerTurnControl
@@ -1211,6 +1270,7 @@ export const layerWithOptions = (
           const execution = executor
             .execute(effect, {
               willRetry: effect.attemptCount < maxAttempts,
+              advanceSteer: outbox.advanceSteer,
             })
             .pipe(boundExecution(effect), Effect.as("executed" as const));
           const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(

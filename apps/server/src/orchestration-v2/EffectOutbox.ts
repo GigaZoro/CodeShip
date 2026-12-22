@@ -35,6 +35,15 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { EFFECT_TYPE_POLICY, effectTypesMatching } from "./EffectPolicy.ts";
 import { forkParked } from "../serverActivation.ts";
 
+const SteerDelivery = Schema.Literals([
+  "queued",
+  "unconfirmed",
+  "accepted",
+  "declined",
+  "requires_new_turn",
+]);
+export type SteerDelivery = typeof SteerDelivery.Type;
+
 export const OrchestrationEffectRequestV2 = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("provider-runtime.continue"),
@@ -70,8 +79,18 @@ export const OrchestrationEffectRequestV2 = Schema.Union([
     providerTurnId: ProviderTurnId,
     subagent: Schema.optional(Schema.Struct({ id: NodeId, nativeTaskId: Schema.String })),
   }),
+  // This local receipt can never execute a provider call, even after a server restart.
+  Schema.Struct({
+    type: Schema.Literal("steer.delivery.reconcile"),
+    providerTurnId: ProviderTurnId,
+    messageId: MessageId,
+    delivery: Schema.Literals(["requires_new_turn", "unconfirmed"]),
+    steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
+  }),
   Schema.Struct({
     type: Schema.Literal("provider-turn.steer"),
+    /** Durable handoff evidence. A retry after acceptance only owes the mailbox receipt. */
+    delivery: Schema.optional(SteerDelivery),
     providerSessionId: ProviderSessionId,
     providerThreadId: ProviderThreadId,
     providerTurnId: ProviderTurnId,
@@ -255,6 +274,8 @@ export interface CancelledClaim {
 export interface CancelUnsettledEffects {
   readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
   readonly reason: string;
+  /** Preserve a user's still unsent steer in the held queue when Stop wins. */
+  readonly holdUnsentSteers?: boolean;
   /** A Stop belongs to the targeted run and its turns, never the next run on the thread. */
   readonly target?:
     | { readonly runId?: RunId; readonly providerTurnIds: ReadonlyArray<ProviderTurnId> }
@@ -275,11 +296,17 @@ export interface EffectOutboxV2Shape {
   readonly listByCommandId: (
     commandId: CommandId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
-  /** A message's first steer effect: it records which runs were queued before the message. */
-  readonly firstSteer: (
+  /** A message's first steer sets queue order. Its latest records delivery evidence. */
+  readonly steersForMessages: (
     threadId: ThreadId,
-    messageId: MessageId,
-  ) => Effect.Effect<Option.Option<OrchestrationEffectV2>, EffectOutboxError>;
+    messageIds: ReadonlyArray<MessageId>,
+  ) => Effect.Effect<ReadonlyArray<OrchestrationEffectV2>, EffectOutboxError>;
+  readonly advanceSteer: (input: {
+    readonly effectId: string;
+    readonly workerId: string;
+    readonly from: "queued" | "unconfirmed";
+    readonly to: Exclude<SteerDelivery, "queued">;
+  }) => Effect.Effect<boolean, EffectOutboxError>;
   readonly cancelUnsettled: (
     input: CancelUnsettledEffects & {
       readonly threadId: ThreadId;
@@ -507,6 +534,44 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         Effect.mapError((cause) => new EffectOutboxError({ operation, cause })),
       );
 
+    // Once the provider has accepted or refused a steer, only the local receipt remains.
+    // A session sweep must preserve that receipt in its original FIFO position.
+    const steerPhase = sql`CASE WHEN effect_type = 'provider-turn.steer' AND json_valid(payload_json)
+      THEN json_extract(payload_json, '$.delivery') END`;
+    const pendingReceipt = sql`coalesce(${steerPhase} IN ('accepted', 'declined', 'requires_new_turn'), 0)`;
+    // Store the local follow-up in the transaction that revokes the worker. The old
+    // worker may never unwind. A missing legacy phase never proves that a send was safe.
+    const reconcileSteers = Effect.fn("EffectOutbox.reconcileSteers")(function* (
+      ids: ReadonlyArray<string>,
+      now: string,
+      recoverUnsent: boolean,
+    ) {
+      if (ids.length === 0) return;
+      yield* sql`
+        INSERT INTO orchestration_v2_effect_outbox
+          (effect_id,command_id,thread_id,effect_type,payload_json,status,attempt_count,
+           available_at,created_at,updated_at)
+        SELECT e.effect_id || ':receipt', 'command:' || e.effect_id || ':receipt',
+          e.thread_id, 'steer.delivery.reconcile',
+          json_set(e.payload_json, '$.type', 'steer.delivery.reconcile', '$.delivery',
+            CASE WHEN json_extract(e.payload_json, '$.delivery') IN ('queued', 'requires_new_turn')
+              THEN 'requires_new_turn' ELSE 'unconfirmed' END),
+          'pending', 0, ${now}, ${now}, ${now}
+        FROM orchestration_v2_effect_outbox e
+        WHERE e.effect_id IN ${sql.in(ids)}
+          AND e.effect_type = 'provider-turn.steer'
+          AND e.status IN ('cancelled', 'failed')
+          AND CASE WHEN json_valid(e.payload_json) THEN
+            (json_extract(e.payload_json, '$.delivery') = 'unconfirmed'
+            OR json_extract(e.payload_json, '$.delivery') IS NULL
+            OR (${recoverUnsent ? 1 : 0} = 1 AND json_extract(e.payload_json, '$.delivery') IN ('queued','requires_new_turn')))
+          ELSE 0 END
+          AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m
+            WHERE m.thread_id = e.thread_id AND m.message_id = json_extract(e.payload_json, '$.messageId'))
+        ORDER BY e.rowid
+        ON CONFLICT(effect_id) DO NOTHING
+      `;
+    });
     const service: EffectOutboxV2Shape = {
       enqueue: Effect.fn("EffectOutbox.enqueue")(
         function* (effects) {
@@ -532,7 +597,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
                 ${effect.commandId},
                 ${effect.threadId},
                 ${effect.request.type},
-                ${encodeRequest(effect.request)},
+                ${encodeRequest(
+                  effect.request.type === "provider-turn.steer"
+                    ? { ...effect.request, delivery: "queued" }
+                    : effect.request,
+                )},
                 'pending',
                 0,
                 ${DateTime.formatIso(effect.availableAt ?? now)},
@@ -592,27 +661,40 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               : new EffectOutboxError({ operation: "list", cause }),
           ),
         ),
-      firstSteer: (threadId, messageId) =>
+      steersForMessages: (threadId, messageIds) =>
         sql<EffectRow>`
           SELECT *
           FROM orchestration_v2_effect_outbox
-          WHERE thread_id = ${threadId}
-            AND effect_type = 'provider-turn.steer'
-            AND json_extract(payload_json, '$.messageId') = ${messageId}
+          WHERE thread_id = ${threadId} AND effect_type = 'provider-turn.steer'
+            AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.messageId') END
+              IN (SELECT value FROM json_each(${JSON.stringify(messageIds)}))
           ORDER BY rowid ASC
-          LIMIT 1
         `.pipe(
           NodeSqliteClient.readOnly,
-          Effect.flatMap((rows) => decodeRows("first-steer", rows)),
-          Effect.map((effects) => Option.fromNullishOr(effects[0])),
+          Effect.flatMap((rows) => decodeRows("steers-for-messages", rows)),
           Effect.mapError((cause) =>
             isEffectOutboxError(cause)
               ? cause
-              : new EffectOutboxError({ operation: "first-steer", cause }),
+              : new EffectOutboxError({ operation: "steers-for-messages", cause }),
           ),
         ),
+      advanceSteer: Effect.fn("EffectOutbox.advanceSteer")(
+        function* ({ effectId, workerId, from, to }) {
+          const now = DateTime.formatIso(yield* DateTime.now);
+          const rows = yield* sql<{ readonly effect_id: string }>`
+            UPDATE orchestration_v2_effect_outbox
+            SET payload_json = json_set(payload_json, '$.delivery', ${to}), updated_at = ${now}
+            WHERE effect_id = ${effectId} AND effect_type = 'provider-turn.steer'
+              AND status = 'running' AND lease_owner = ${workerId}
+              AND coalesce(json_extract(payload_json, '$.delivery'), 'queued') = ${from}
+            RETURNING effect_id
+          `;
+          return rows.length === 1;
+        },
+        Effect.mapError((cause) => new EffectOutboxError({ operation: "advance-steer", cause })),
+      ),
       cancelUnsettled: Effect.fn("EffectOutbox.cancelUnsettled")(
-        function* ({ threadId, effectTypes, reason, target, exceptCommandId }) {
+        function* ({ threadId, effectTypes, reason, target, exceptCommandId, holdUnsentSteers }) {
           if (effectTypes.length === 0) return [];
           const matchesOwner =
             target === undefined
@@ -633,6 +715,10 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               ELSE json_extract(payload_json, '$.runId') = ${target.runId ?? null}
             END`;
           const now = DateTime.formatIso(yield* DateTime.now);
+          // Stop can interrupt a blocked local receipt. Keep its idempotency key
+          // and position, and revoke its worker so the interrupt can go first.
+          // A session sweep leaves local receipts alone.
+          const preemptReceipt = target !== undefined && "providerTurnIds" in target;
           // The command may publish after this effect ID has already been re-armed.
           // Snapshot the lease in the same statement that fences it off.
           const rows = yield* sql<{
@@ -644,17 +730,26 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE thread_id = ${threadId}
               AND status IN ('pending', 'running')
               AND effect_type IN ${sql.in(effectTypes)}
-
+              AND (NOT ${pendingReceipt} OR (${preemptReceipt ? 1 : 0} AND status = 'running'))
               AND ${exceptCommandId === undefined ? sql`1 = 1` : sql`command_id != ${exceptCommandId}`}
               AND ${matchesOwner}
             )
             UPDATE orchestration_v2_effect_outbox
-            SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL,
-                completed_at = ${now}, updated_at = ${now}, last_error = ${reason}
+            SET status = CASE WHEN ${pendingReceipt} THEN 'pending' ELSE 'cancelled' END,
+                lease_owner = NULL, lease_expires_at = NULL,
+                completed_at = CASE WHEN ${pendingReceipt} THEN NULL ELSE ${now} END,
+                updated_at = ${now}, last_error = ${reason}
             WHERE effect_id IN (SELECT effect_id FROM targets)
             RETURNING effect_id, (SELECT lease_owner FROM targets
               WHERE targets.effect_id = orchestration_v2_effect_outbox.effect_id) AS worker_id
           `;
+          if (effectTypes.includes("provider-turn.steer")) {
+            yield* reconcileSteers(
+              rows.map((row) => row.effect_id),
+              now,
+              holdUnsentSteers === true,
+            );
+          }
           return rows.map(({ effect_id, worker_id }) => ({
             effectId: effect_id,
             workerId: worker_id,
@@ -686,7 +781,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
           cancellationSignals.delete(claimKey(effectId, workerId));
         }),
       awaitSettled: Effect.fn("EffectOutbox.awaitSettled")(function* (effectId) {
-        // Register before reading. A restart continuation can be re-armed before the
+        // Register before reading. A continuation or local receipt can be re-armed before the
         // previous claim publishes, so a signal is a reason to re-read its durable state.
         while (true) {
           const signal = settledSignals.get(effectId) ?? Deferred.makeUnsafe<void>();
@@ -696,7 +791,11 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             return yield* signalSettled([effectId]);
           }
           yield* Deferred.await(signal);
-          if (row.request.type !== "provider-runtime.continue") return;
+          if (
+            row.request.type !== "provider-runtime.continue" &&
+            row.request.type !== "provider-turn.steer"
+          )
+            return;
         }
       }),
       listUnsettled: Effect.fn("EffectOutbox.listUnsettled")(
@@ -728,6 +827,18 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
         const now = DateTime.formatIso(yield* DateTime.now);
         const { cancelledRows, failedRows, requeuedRows } = yield* sql.withTransaction(
           Effect.gen(function* () {
+            // A recorded queued phase proves that no provider could have received the
+            // operation. The old process's session is gone. Resume only the local follow-up,
+            // at the same FIFO position and with its original idempotency key.
+            yield* sql`
+              UPDATE orchestration_v2_effect_outbox
+              SET payload_json = json_set(payload_json, '$.delivery', 'requires_new_turn')
+              WHERE status IN ('pending', 'running') AND effect_type = 'provider-turn.steer'
+                AND ${steerPhase} = 'queued'
+                AND EXISTS (SELECT 1 FROM orchestration_v2_projection_messages m
+                  WHERE m.thread_id = orchestration_v2_effect_outbox.thread_id
+                    AND m.message_id = json_extract(orchestration_v2_effect_outbox.payload_json, '$.messageId'))
+            `;
             const cancelledRows = yield* sql<{ readonly effect_id: string }>`
           UPDATE orchestration_v2_effect_outbox
           SET
@@ -738,7 +849,7 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             last_error = 'Cancelled because the server process ended before the effect completed.'
           WHERE status IN ('pending', 'running')
             AND effect_type IN ${sql.in(PROCESS_BOUND_EFFECT_TYPES)}
-
+            AND NOT ${pendingReceipt}
           RETURNING effect_id
         `;
             const exhausted = sql.or(
@@ -753,7 +864,8 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
               completed_at = ${now}, updated_at = ${now},
               last_error = json_object('_tag', 'EffectCrashBudgetExceeded',
                 'message', 'Retry budget exhausted after process loss.', 'attempts', attempt_count)
-          WHERE status = 'running' AND (${exhausted})
+          WHERE status = 'running' AND ((${exhausted}) OR
+            (${pendingReceipt} AND attempt_count >= ${EFFECT_TYPE_POLICY["provider-turn.steer"].maxAttempts}))
           RETURNING effect_id
         `;
             const requeuedRows = yield* sql<{ readonly effect_id: string }>`
@@ -765,9 +877,14 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             updated_at = ${now},
             last_error = 'Requeued after the previous server process ended.'
           WHERE status = 'running'
-            AND effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)}
+            AND (effect_type IN ${sql.in(REPLAY_SAFE_EFFECT_TYPES_AFTER_PROCESS_LOSS)} OR ${pendingReceipt})
           RETURNING effect_id
         `;
+            yield* reconcileSteers(
+              cancelledRows.map((row) => row.effect_id),
+              now,
+              false,
+            );
             return { cancelledRows, failedRows, requeuedRows };
           }),
         );
@@ -928,7 +1045,12 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
       fail: Effect.fn("EffectOutbox.fail")(
         function* ({ effectId, workerId, error }) {
           const now = DateTime.formatIso(yield* DateTime.now);
-          const rows = yield* sql<{ readonly effect_id: string }>`
+          const rows = yield* sql.withTransaction(
+            Effect.gen(function* () {
+              const failed = yield* sql<{
+                readonly effect_id: string;
+                readonly effect_type: string;
+              }>`
             UPDATE orchestration_v2_effect_outbox
             SET
               status = 'failed',
@@ -939,8 +1061,14 @@ export const layer: Layer.Layer<EffectOutboxV2, never, SqlClient.SqlClient> = La
             WHERE effect_id = ${effectId}
               AND status = 'running'
               AND lease_owner = ${workerId}
-            RETURNING effect_id
+            RETURNING effect_id, effect_type
           `;
+              if (failed[0]?.effect_type === "provider-turn.steer") {
+                yield* reconcileSteers([effectId], now, true);
+              }
+              return failed;
+            }),
+          );
           if (rows.length === 1) {
             cancellationSignals.delete(claimKey(effectId, workerId));
             yield* signalSettled([effectId]);

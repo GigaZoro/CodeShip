@@ -421,10 +421,7 @@ export interface EventSinkV2Shape {
     readonly acceptedAt: DateTime.Utc;
     readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
     readonly effects: ReadonlyArray<EffectOutbox.PendingOrchestrationEffectV2>;
-    readonly cancelUnsettledEffects?: {
-      readonly effectTypes: ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2["type"]>;
-      readonly reason: string;
-    };
+    readonly cancelUnsettledEffects?: EffectOutbox.CancelUnsettledEffects;
     /** Rechecked inside the commit transaction so concurrent writes cannot invalidate an auto-settle. */
     readonly autoSettleGuard?: ProjectionStore.AutoSettleParentExpectation & {
       readonly snapshotAt: DateTime.Utc;
@@ -758,6 +755,43 @@ const layerBase: Layer.Layer<
       `;
     });
 
+    // Retire an owner's existing operations with its projection, before enqueuing this
+    // command's cleanup. A detached session may still belong to another thread.
+    const retirementFor = (
+      event: OrchestrationV2DomainEvent,
+    ): EffectOutbox.CancelUnsettledEffects | undefined => {
+      switch (event.type) {
+        case "thread.archived":
+        case "thread.deleted":
+          return {
+            effectTypes: [
+              ...EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+              "provider-runtime.continue",
+              ...(event.type === "thread.deleted" ? ["thread-title.generate" as const] : []),
+            ],
+            reason: event.type === "thread.deleted" ? "Thread deleted." : "Thread archived.",
+          };
+        case "provider-session.detached":
+          return {
+            effectTypes: [
+              ...EffectOutbox.DELIVERED_BEFORE_DETACH_EFFECT_TYPES,
+              "provider-session.apply-model-selection",
+            ],
+            target: { providerSessionId: event.payload.providerSessionId },
+            reason: "Provider session detached.",
+          };
+        case "runtime-request.updated":
+          return event.payload.status === "cancelled"
+            ? {
+                effectTypes: ["runtime-request.respond"],
+                target: { requestId: event.payload.id },
+                reason: "Runtime request cancelled.",
+              }
+            : undefined;
+        default:
+          return undefined;
+      }
+    };
     const applyStoredEvents =
       /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
       Effect.fnUntraced(function* (storedEvents: ReadonlyArray<OrchestrationV2StoredEvent>) {
@@ -770,8 +804,25 @@ const layerBase: Layer.Layer<
           if (batch !== undefined) batch.projectedSequence = sequence;
           else yield* recordProjectedSequence(sequence);
         }
-        // Read lineage here, on the connection this transaction holds; see makeRunOutcomeRecorder.
-        return yield* runOutcomes.prepare(storedEvents);
+        const cancelled: EffectOutbox.CancelledClaim[] = [];
+        for (const { event } of storedEvents) {
+          const retirement = retirementFor(event);
+          if (retirement !== undefined) {
+            cancelled.push(
+              ...(yield* effectOutbox.cancelUnsettled({ threadId: event.threadId, ...retirement })),
+            );
+          }
+        }
+        // Read lineage under the transaction. Publish cancellation only after its commit.
+        const outcomes = yield* runOutcomes.prepare(storedEvents);
+        const publish = publishStoredEvents(storedEvents, outcomes);
+        return {
+          retiredCount: cancelled.length,
+          publish:
+            cancelled.length === 0
+              ? publish
+              : effectOutbox.signalCancellations(cancelled).pipe(Effect.andThen(publish)),
+        };
       });
 
     const writeEffect = Effect.fn("orchestrationV2.EventSink.write")(function* (
@@ -800,7 +851,7 @@ const layerBase: Layer.Layer<
                 AND json_extract(payload_json, '$.nativeThreadRef.nativeId') = ${imported.nativeThreadRef.nativeId}
               LIMIT 1
             `;
-            if (owners.length > 0) return { committed: [], outcomes: [] };
+            if (owners.length > 0) return { committed: [], publish: Effect.void };
           }
           const normalized = yield* normalizeEvents(
             input.guardPendingUserInputCancellations === true
@@ -812,16 +863,16 @@ const layerBase: Layer.Layer<
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
           });
-          const outcomes = yield* applyStoredEvents(committed);
+          const { publish } = yield* applyStoredEvents(committed);
           yield* effectOutbox.enqueue(input.effects);
-          return { committed, outcomes };
+          return { committed, publish };
         }).pipe(Effect.withTracerEnabled(false)),
-        ({ committed, outcomes }) =>
+        ({ publish }) =>
           Effect.gen(function* () {
             if (input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
-            yield* publishStoredEvents(committed, outcomes);
+            yield* publish;
           }),
       );
       return committed;
@@ -946,9 +997,9 @@ const layerBase: Layer.Layer<
               ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
               events: normalized,
             });
-            const outcomes = yield* applyStoredEvents(storedEvents);
+            const { publish } = yield* applyStoredEvents(storedEvents);
             yield* effectOutbox.enqueue(input.effects ?? []);
-            return { committed: true as const, storedEvents, outcomes };
+            return { committed: true as const, storedEvents, publish };
           }),
           (result) =>
             Effect.gen(function* () {
@@ -956,7 +1007,7 @@ const layerBase: Layer.Layer<
               if (input.effects !== undefined && input.effects.length > 0) {
                 yield* effectOutbox.notifyAvailable(input.effects.length);
               }
-              yield* publishStoredEvents(result.storedEvents, result.outcomes);
+              yield* result.publish;
             }),
         );
       },
@@ -1013,13 +1064,10 @@ const layerBase: Layer.Layer<
             ...(input.commandId === undefined ? {} : { commandId: input.commandId }),
             events: normalized,
           });
-          const outcomes = yield* applyStoredEvents(storedEvents);
-          return { committed: true as const, storedEvents, outcomes };
+          const { publish } = yield* applyStoredEvents(storedEvents);
+          return { committed: true as const, storedEvents, publish };
         }),
-        (result) =>
-          result.committed
-            ? publishStoredEvents(result.storedEvents, result.outcomes)
-            : Effect.void,
+        (result) => (result.committed ? result.publish : Effect.void),
       );
     });
 
@@ -1043,15 +1091,15 @@ const layerBase: Layer.Layer<
 
           const normalized = yield* normalizeEvents(events, undefined);
           const storedEvents = yield* eventStore.append({ events: normalized });
-          const outcomes = yield* applyStoredEvents(storedEvents);
+          const { publish } = yield* applyStoredEvents(storedEvents);
           yield* effectOutbox.enqueue(effects);
-          return { committed: true as const, storedEvents, outcomes };
+          return { committed: true as const, storedEvents, publish };
         }),
         (result) =>
           Effect.gen(function* () {
             if (!result.committed) return;
             if (effects.length > 0) yield* effectOutbox.notifyAvailable(effects.length);
-            yield* publishStoredEvents(result.storedEvents, result.outcomes);
+            yield* result.publish;
           }),
       );
 
@@ -1311,7 +1359,7 @@ const layerBase: Layer.Layer<
             return {
               receipt,
               storedEvents: [],
-              outcomes: [],
+              publish: Effect.void,
               committed: false as const,
               rejectedByGuard: true as const,
               cancelledEffectIds: [],
@@ -1369,7 +1417,7 @@ const layerBase: Layer.Layer<
                 return {
                   receipt,
                   storedEvents: [],
-                  outcomes: [],
+                  publish: Effect.void,
                   committed: true as const,
                   rejectedByGuard: false as const,
                   cancelledEffectIds: [],
@@ -1386,7 +1434,7 @@ const layerBase: Layer.Layer<
           // A Stop that changes nothing can still queue the stop of its delegated tasks.
           const sequence =
             storedEvents.at(-1)?.sequence ??
-            (input.effects.length === 0
+            (input.effects.length === 0 && input.cancelUnsettledEffects === undefined
               ? undefined
               : yield* eventStore.latestSequence({ threadId: input.threadId }));
           if (sequence === undefined) {
@@ -1394,7 +1442,7 @@ const layerBase: Layer.Layer<
               new Error(`Command ${input.commandId} produced no orchestration events.`),
             );
           }
-          const outcomes = yield* applyStoredEvents(storedEvents);
+          const { publish, retiredCount } = yield* applyStoredEvents(storedEvents);
           yield* effectOutbox.enqueue(input.effects);
           const receipt = { ...reserved, resultSequence: sequence };
           yield* commandReceipts.upsert(receipt);
@@ -1404,14 +1452,16 @@ const layerBase: Layer.Layer<
               : yield* effectOutbox.cancelUnsettled({
                   threadId: input.threadId,
                   ...input.cancelUnsettledEffects,
+                  exceptCommandId: input.commandId,
                 });
           return {
             receipt,
             storedEvents,
-            outcomes,
+            publish,
             committed: true as const,
             rejectedByGuard: false as const,
             cancelledEffectIds,
+            retiredCount,
           };
         }),
         (result) =>
@@ -1421,7 +1471,7 @@ const layerBase: Layer.Layer<
             if (result.committed && input.effects.length > 0) {
               yield* effectOutbox.notifyAvailable(input.effects.length);
             }
-            if (result.committed) yield* publishStoredEvents(result.storedEvents, result.outcomes);
+            if (result.committed) yield* result.publish;
           }),
       );
       return {
@@ -1429,7 +1479,7 @@ const layerBase: Layer.Layer<
         storedEvents: result.storedEvents,
         committed: result.committed,
         ...(result.rejectedByGuard ? { rejectedByGuard: true as const } : {}),
-        cancelledEffectCount: result.cancelledEffectIds.length,
+        cancelledEffectCount: result.cancelledEffectIds.length + (result.retiredCount ?? 0),
       };
     });
 

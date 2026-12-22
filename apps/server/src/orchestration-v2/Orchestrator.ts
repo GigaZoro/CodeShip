@@ -241,7 +241,7 @@ import {
 } from "./RestartBackgroundNote.ts";
 import {
   isBufferedProviderNotification,
-  isUndeliveredMailboxSteer,
+  isTerminalMailboxSteer,
   PROVIDER_TURNED_OFF_FOR_PROJECT,
 } from "./NotificationMailbox.ts";
 import { EventSinkV2 } from "./EventSink.ts";
@@ -263,7 +263,7 @@ import {
   toSafeThreadAttachmentSegment,
 } from "../attachmentStore.ts";
 import { withCommandMetrics } from "../observability/Metrics.ts";
-import type { OrchestrationEffectRequestV2, PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
+import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
@@ -299,7 +299,7 @@ import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as RunExecutionService from "./RunExecutionService.ts";
-import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
+import { FORCE_STOP_REASON, makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
@@ -689,6 +689,14 @@ export interface OrchestratorV2DispatchResult {
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
+  readonly reconcileSteerDelivery: (
+    threadId: ThreadId,
+    effectId: string,
+    request: Extract<
+      EffectOutbox.OrchestrationEffectRequestV2,
+      { readonly type: "steer.delivery.reconcile" }
+    >,
+  ) => Effect.Effect<void, OrchestratorProjectionError>;
   readonly recoverDelegatedTask: (
     threadId: ThreadId,
     options?: { readonly sourceRunId?: RunId; readonly completedRunId?: RunId },
@@ -3261,6 +3269,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return { thread, parentRun, runs, messages, subagents };
     });
 
+  // A new recovery command has no provider idempotency key. Only the current
+  // failed claim can transfer its remaining work to the mailbox. A pending
+  // claim already owns recovery, and a missing or pruned receipt proves nothing.
+  const mailboxSteerRecovery = Effect.fn("Orchestrator.mailboxSteerRecovery")(function* (
+    threadId: ThreadId,
+    messageId: MessageId,
+  ) {
+    const latest = (yield* effectOutbox.steersForMessages(threadId, [messageId])).at(-1);
+    if (latest?.status !== "failed" || latest.request.type !== "provider-turn.steer") return "hold";
+    const item = yield* projectionStore.getTurnItem({
+      threadId, itemId: idAllocator.derive.userTurnItem({messageId}),
+    });
+    if (item?.type !== "notification" || item.providerTurnId !== latest.request.providerTurnId)
+      return "hold";
+    switch (latest.request.delivery) {
+      case "accepted":
+        return "receipt";
+      case "queued":
+      case "declined":
+      case "requires_new_turn":
+        return item.runId !== null && !(yield* projectionStore.hasRunInterruptRequest(threadId, item.runId)) ? "retry" : "hold";
+      default:
+        return "hold";
+    }
+  });
+
   const offerDelegatedCompletionDelivery =
     /* This helper runs for individual orchestration events; the enclosing operation owns the span. */
     Effect.fnUntraced(function* (threadId: ThreadId, parentRunId: RunId) {
@@ -3292,7 +3326,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const turns = yield* projectionStore.getThreadRecords(threadId, ["providerTurns"], {
           providerTurnAttemptIds: run?.activeAttemptId == null ? [] : [run.activeAttemptId],
         });
-        if (!isUndeliveredMailboxSteer({ ...messages, ...runs, ...turns }, delivery.messageId))
+        if (!isTerminalMailboxSteer({ ...messages, ...runs, ...turns }, delivery.messageId) ||
+          (yield* mailboxSteerRecovery(threadId, delivery.messageId)) === "hold")
           return;
       }
       const projection = yield* projectionStore.getThreadRecords(threadId, ["providerThreads"], {
@@ -5401,6 +5436,102 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     (effect) => Effect.ignore(effect),
   );
 
+  const reconcileSteerDelivery: OrchestratorV2Shape["reconcileSteerDelivery"] = Effect.fn(
+    "Orchestrator.reconcileSteerDelivery",
+  )(
+    function* (threadId, effectId, request) {
+      const { messageId, providerTurnId } = request;
+      const item = yield* projectionStore.getTurnItem({
+        threadId,
+        itemId: idAllocator.derive.userTurnItem({ messageId }),
+      });
+      if (
+        (item?.type !== "user_message" && item?.type !== "notification") ||
+        item.providerTurnId !== providerTurnId ||
+        (item.type === "user_message" && item.steerRead) ||
+        item.status === "cancelled" ||
+        item.runId === null
+      )
+        return;
+      const { thread, messages, runs } = yield* projectionStore.getThreadRecords(
+        threadId,
+        ["messages", "runs"],
+        { messageIds: [messageId] },
+      );
+      const message = messages.find((m) => m.id === messageId && m.runId === item.runId);
+      const run = runs.find((r) => r.id === item.runId);
+      if (!message || !run || thread.deletedAt !== null || thread.archivedAt !== null) return;
+      if (request.delivery === "requires_new_turn") {
+        // A stopped mailbox belongs to its original cohort. It must not start a fresh run.
+        if (message.delegatedCompletion || message.notification || message.createdBy !== "user")
+          return;
+        yield* dispatchWithReceiptEffect({
+          type: "message.dispatch",
+          commandId: CommandId.make(`command:${effectId}`),
+          threadId,
+          demandSourceRunId: run.id,
+          messageId,
+          text: message.text,
+          attachments: message.attachments,
+          ...(message.context ? { context: message.context } : {}),
+          ...(request.steerFollowUpAfterRunOrdinal === undefined
+            ? {}
+            : { steerFollowUpAfterRunOrdinal: request.steerFollowUpAfterRunOrdinal }),
+          dispatchMode: { type: "start_immediately" },
+          createdBy: message.createdBy,
+          creationSource: message.creationSource,
+          ...(message.scheduledTaskId === undefined
+            ? {}
+            : { scheduledTaskId: message.scheduledTaskId }),
+          ...(message.senderThreadId === undefined
+            ? {}
+            : { senderThreadId: message.senderThreadId }),
+          ...(message.linkedSender === undefined ? {} : { linkedSender: message.linkedSender }),
+        });
+        return;
+      }
+      const id = idAllocator.derive.runSignalTurnItem({
+        runId: run.id,
+        signal: `unread-steer:${message.id}`,
+      });
+      if (yield* projectionStore.getTurnItem({ threadId, itemId: id })) return;
+      const now = yield* DateTime.now;
+      yield* writeSystemEvents([
+        {
+          type: "turn-item.updated",
+          threadId,
+          runId: run.id,
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            id,
+            threadId,
+            runId: run.id,
+            nodeId: item.nodeId,
+            providerThreadId: item.providerThreadId ?? null,
+            providerTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: item.ordinal,
+            type: "system_notice" as const,
+            status: "completed" as const,
+            title: "Steer delivery not confirmed",
+            message:
+              "The provider may have received the message above. CodeShip did not resend it. Check the reply before sending it again.",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+          },
+        },
+      ]);
+    },
+    (effect, threadId) =>
+      threadDispatch
+        .withLock(threadId, effect)
+        .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause }))),
+  );
+
   const requeueUnreadSteers = Effect.fn("Orchestrator.requeueUnreadSteers")(function* (
     threadId: ThreadId,
     runIds?: ReadonlyArray<RunId>,
@@ -5416,9 +5547,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer"),
     );
     if (unread.length === 0) return;
+    const messageIds = unread.flatMap((item) =>
+      item.type === "user_message" ? [item.messageId] : [],
+    );
     const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "messages"], {
-      messageIds: unread.flatMap((item) => (item.type === "user_message" ? [item.messageId] : [])),
+      messageIds,
     });
+    if (projection.thread.deletedAt !== null || projection.thread.archivedAt !== null) return;
+    type Steer = Extract<
+      EffectOutbox.OrchestrationEffectRequestV2,
+      { type: "provider-turn.steer" }
+    >;
+    const byMessage = new Map<
+      MessageId,
+      { first: Steer; latest: EffectOutbox.OrchestrationEffectV2 }
+    >();
+    for (const row of yield* effectOutbox.steersForMessages(threadId, messageIds)) {
+      if (row.request.type !== "provider-turn.steer") continue;
+      const key = row.request.messageId;
+      byMessage.set(key, { first: byMessage.get(key)?.first ?? row.request, latest: row });
+    }
     const placed = [];
     for (const item of unread) {
       const run = projection.runs.find((candidate) => candidate.id === item.runId);
@@ -5436,6 +5584,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         continue;
       }
+      // A pending item alone cannot prove non-delivery. The matching provider must have
+      // accepted the handoff and left the item explicitly unread. Pruning loses that proof.
+      if (item.type !== "user_message" || item.steerRead) continue;
+      const history = byMessage.get(message.id);
+      if (
+        !history ||
+        history.latest.request.type !== "provider-turn.steer" ||
+        history.latest.request.providerTurnId !== item.providerTurnId ||
+        history.latest.request.delivery !== "accepted" ||
+        history.latest.status === "cancelled" ||
+        history.latest.status === "failed"
+      )
+        continue;
       // Stop drops a steer it reached; say so, as the adapter does for steers it still held.
       if (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)) {
         const now = yield* DateTime.now;
@@ -5472,7 +5633,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               type: "system_notice" as const,
               status: "completed" as const,
               title: "Steer delivery not confirmed",
-              message: `The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: "${message.text}"`,
+              message: `The agent did not confirm reading “${message.text}” before Stop. Check the reply before sending it again.`,
               startedAt: now,
               completedAt: now,
               updatedAt: now,
@@ -5483,14 +5644,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       // The message's first steer effect recorded which runs were queued before it was sent; a
       // queued message that was promoted also stays behind only the runs queued before its own.
-      const firstSteer = Option.getOrUndefined(
-        yield* effectOutbox.firstSteer(threadId, message.id),
-      )?.request;
-      const steer = firstSteer?.type === "provider-turn.steer" ? firstSteer : undefined;
+      const steer = history.first;
       const afterRunOrdinal = Math.max(
         0,
         Math.min(
-          steer?.steerFollowUpAfterRunOrdinal ??
+          steer.steerFollowUpAfterRunOrdinal ??
             Math.max(...projection.runs.map((candidate) => candidate.ordinal)),
           ...projection.runs.flatMap((candidate) =>
             candidate.userMessageId === message.id ? [candidate.ordinal - 1] : [],
@@ -5514,7 +5672,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         steerFollowUpAfterRunOrdinal: afterRunOrdinal,
         ...(message.followsThreadSelection === true
           ? {}
-          : { modelSelection: steer?.modelSelection ?? run.modelSelection }),
+          : { modelSelection: steer.modelSelection ?? run.modelSelection }),
         text: message.text,
         ...(message.context ? { context: message.context } : {}),
         attachments: message.attachments,
@@ -10802,21 +10960,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (candidate) => candidate.id === requestedCompletion.parentRunId,
       );
       const delivery = parentRun?.delegatedCompletion?.delivery;
+      const recoveryOffer = command.steerFollowUpOfRunId === undefined &&
+        projection.messages.some((candidate) => candidate.id === command.messageId);
       if (
         parentRun?.delegatedCompletion?.disposition !== "open" ||
         delivery === null ||
         delivery === undefined ||
         delivery.generation !== requestedCompletion.generation ||
         delivery.messageId !== command.messageId ||
-        (projection.messages.some((candidate) => candidate.id === command.messageId) &&
-          command.steerFollowUpOfRunId === undefined &&
-          !isUndeliveredMailboxSteer(projection, command.messageId))
+        (recoveryOffer && !isTerminalMailboxSteer(projection, command.messageId))
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
           cause: "Delegated completion delivery is no longer dispatchable.",
         });
+      }
+      // Recheck under the command lock. An offer can race acceptance, Stop, and pruning.
+      // Only the worker sends a proven refusal straight to its queued follow-up.
+      if (recoveryOffer) {
+        const action = yield* mailboxSteerRecovery(command.threadId, command.messageId).pipe(mapDispatchError(command));
+        if (action === "receipt") {
+          yield* acceptDelegatedCompletionDelivery({
+            command, events, projection, messageId: command.messageId, now: yield* DateTime.now,
+          });
+          return;
+        }
+        if (action === "hold") {
+          yield* emit(events,command)({
+            type:"thread.metadata-updated", threadId:command.threadId, occurredAt:yield* DateTime.now,payload:projection.thread,
+          });
+          return;
+        }
       }
       const owners = new Map(projection.subagents.map((task) => [task.id, task.demandId]));
       incomingDemand = commonSource(delivery.taskIds.map((id) => owners.get(id))) ?? null;
@@ -18383,10 +18558,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return {
       effectTypes: ["provider-runtime.continue"],
       reason: "Restart continuation stopped.",
-    } satisfies {
-      readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
-      readonly reason: string;
-    };
+      target: { runId: run.id, providerTurnIds: [] },
+    } satisfies EffectOutbox.CancelUnsettledEffects;
   });
 
   const holdStoppedThread = Effect.fn("Orchestrator.holdStoppedThread")(function* (input: {
@@ -18931,11 +19104,34 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             now,
           })
         : undefined;
+    const attempts = new Set(
+      projection.attempts
+        .filter((attempt) => attempt.runId === command.runId)
+        .map((attempt) => attempt.id),
+    );
+    const stoppedTurnIds = projection.providerTurns.flatMap((turn) =>
+      (turn.runAttemptId !== null && attempts.has(turn.runAttemptId)) ||
+      turn.id === providerTurn?.id
+        ? [turn.id]
+        : [],
+    );
+    const cancellation: EffectOutbox.CancelUnsettledEffects = {
+      effectTypes: [
+        "provider-turn.steer",
+        "provider-turn.start",
+        "provider-turn.restart",
+        "workspace.prepare",
+        ...(continuationCancellation?.effectTypes ?? []),
+      ],
+      target: { runId: command.runId, providerTurnIds: stoppedTurnIds },
+      holdUnsentSteers: command.holdQueue === true,
+      reason: continuationCancellation?.reason ?? `Run ${command.runId} interrupted.`,
+    };
     if (providerTurn === undefined && continuationCancellation !== undefined && run !== undefined) {
       yield* markStoppedRun({ command, events, thread: projection.thread, run, now });
       if (command.holdQueue === true)
         yield* holdStoppedThread({ command, events, projection, cohortRunIds: [run.id], now });
-      return continuationCancellation;
+      return cancellation;
     }
     if (run === undefined || rootNode === undefined || providerThread === undefined) {
       return yield* new OrchestratorDispatchError({
@@ -19194,11 +19390,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* stopRemainingWork();
       yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
       return {
-        effectTypes: ["provider-turn.start", "provider-turn.restart"],
+        ...cancellation,
         reason: `Run ${run.id} was interrupted before its provider turn started.`,
-      } satisfies {
-        readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
-        readonly reason: string;
       };
     }
 
@@ -19243,7 +19436,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now,
       });
       yield* Ref.update(effects, (existing) => [...existing, ...otherProviderInterrupts]);
-      return continuationCancellation;
+      return cancellation;
     }
     if (providerThread.providerSessionId === null) {
       return yield* new OrchestratorDispatchError({
@@ -19287,7 +19480,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies PendingOrchestrationEffectV2,
       ...otherProviderInterrupts,
     ]);
-    return continuationCancellation;
+    return cancellation;
   });
 
   /** Writes a parent's app-owned task, and sets its node and turn items to the task's status. */
@@ -20865,10 +21058,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     {
       readonly events: ReadonlyArray<OrchestrationV2DomainEvent>;
       readonly effects: ReadonlyArray<PendingOrchestrationEffectV2>;
-      readonly cancelUnsettledEffects?: {
-        readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
-        readonly reason: string;
-      };
+      readonly cancelUnsettledEffects?: EffectOutbox.CancelUnsettledEffects;
       readonly repoCapAdmitOutcome?: "admit" | "draining" | "busy";
     },
     OrchestratorV2Error
@@ -20881,12 +21071,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
     const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
     const effects = yield* Ref.make<Array<PendingOrchestrationEffectV2>>([]);
-    let cancelUnsettledEffects:
-      | {
-          readonly effectTypes: ReadonlyArray<OrchestrationEffectRequestV2["type"]>;
-          readonly reason: string;
-        }
-      | undefined;
+    let cancelUnsettledEffects: EffectOutbox.CancelUnsettledEffects | undefined;
     let repoCapAdmitOutcome: "admit" | "draining" | "busy" | undefined;
     switch (command.type) {
       case "thread.create": {
@@ -21027,11 +21212,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return {
           events: plans.flatMap((plan) => plan.events),
           effects: plans.flatMap((plan) => plan.effects),
-          // A continuation would hold off the purge, and a late title would bring text back.
-          cancelUnsettledEffects: {
-            effectTypes: ["provider-runtime.continue", "thread-title.generate"],
-            reason: "Thread deleted.",
-          },
         };
       }
       case "thread.archive":
@@ -21458,6 +21638,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "thread.background-work.settle":
         yield* dispatchBackgroundWorkSettle(command, events, effects);
+        if (command.subagent === undefined && command.reason === FORCE_STOP_REASON) {
+          cancelUnsettledEffects = {
+            effectTypes: ["provider-turn.steer", "provider-turn.interrupt"],
+            target: { providerTurnIds: [command.providerTurnId] },
+            reason: FORCE_STOP_REASON,
+          };
+        }
         break;
       case "thread.interrupt.unresponsive":
         yield* dispatchInterruptUnresponsive(command, events);
@@ -22731,6 +22918,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     resumeQueuedRuns,
     recoverDelegatedTasks,
     recoverDelegatedTask,
+    reconcileSteerDelivery,
     cancelDelegatedTask,
     delegatedTaskResultPending,
     restartContinuationPending: Effect.fn("OrchestratorV2.restartContinuationPending")(

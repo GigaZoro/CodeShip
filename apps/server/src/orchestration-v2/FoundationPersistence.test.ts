@@ -2114,6 +2114,122 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
     }),
   );
 
+  it.effect.each(["provider-session.detached", "thread.archived", "thread.deleted"] as const)(
+    "fences only the retired owner's delivery on %s and preserves checkpoints",
+    (type) =>
+      Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:retired-owner");
+        const peerId = ThreadId.make("thread:other-owner");
+        const thread = makeThread(threadId, now);
+        const commandId = CommandId.make("command:retired-owner");
+        const providerSessionId = ProviderSessionId.make("session:retired");
+        const turn = {
+          providerSessionId,
+          providerThreadId: ProviderThreadId.make("thread:owner"),
+          providerTurnId: ProviderTurnId.make("turn:retired"),
+        };
+        const runId = RunId.make("run:retired");
+        const steer = {
+          type: "provider-turn.steer" as const,
+          ...turn,
+          messageId: MessageId.make("message:retired"),
+        };
+        yield* sink.write({
+          events: [threadCreatedEvent({ id: "event:retired-owner", thread, now })],
+        });
+        yield* outbox.enqueue([
+          { id: "a-held", threadId, commandId, request: steer },
+          {
+            id: "b-answer",
+            threadId,
+            commandId,
+            request: {
+              type: "runtime-request.respond",
+              providerSessionId,
+              requestId: RuntimeRequestId.make("request:retired"),
+            },
+          },
+          {
+            id: "c-checkpoint",
+            threadId,
+            commandId,
+            request: {
+              type: "checkpoint.capture",
+              runId,
+              scopeId: CheckpointScopeId.make("scope:retired"),
+            },
+          },
+          {
+            id: "d-replacement",
+            threadId,
+            commandId,
+            request: { ...steer, providerSessionId: ProviderSessionId.make("session:other") },
+          },
+          { id: "e-peer", threadId: peerId, commandId, request: steer },
+        ]);
+        const workerId = "retiring";
+        assert.equal(Option.getOrThrow(yield* outbox.claimNext({ workerId })).id, "a-held");
+        const event = {
+          id: EventId.make("event:retirement"),
+          threadId,
+          occurredAt: now,
+          providerInstanceId,
+        };
+        const retirement: OrchestrationV2DomainEvent =
+          type === "provider-session.detached"
+            ? {
+                ...event,
+                type,
+                driver: providerDriver,
+                payload: { providerSessionId, detachedAt: now },
+              }
+            : {
+                ...event,
+                type,
+                payload: {
+                  ...thread,
+                  ...(type === "thread.deleted" ? { deletedAt: now } : { archivedAt: now }),
+                },
+              };
+        const retireCommand = CommandId.make("command:retire");
+        const result = yield* sink.commitCommand({
+          commandId: retireCommand,
+          threadId,
+          commandType: "foundation.retire",
+          acceptedAt: now,
+          events: [retirement],
+          effects: [
+            {
+              id: "f-cleanup",
+              threadId,
+              commandId: retireCommand,
+              request: { type: "provider-session.detach", providerSessionId },
+            },
+          ],
+        });
+        assert.equal(result.cancelledEffectCount, type === "provider-session.detached" ? 2 : 3);
+        const states = yield* outbox.listByCommandId(commandId);
+        const statusOf = (id: string) => states.find((row) => row.id === id)?.status;
+        assert.equal(statusOf("a-held"), "cancelled");
+        assert.equal(statusOf("b-answer"), "cancelled");
+        assert.equal(statusOf("c-checkpoint"), "pending");
+        assert.equal(
+          statusOf("d-replacement"),
+          type === "provider-session.detached" ? "pending" : "cancelled",
+        );
+        assert.equal(statusOf("e-peer"), "pending");
+        assert.isFalse(yield* outbox.succeed({ effectId: "a-held", workerId }));
+        assert.equal(Option.getOrThrow(yield* outbox.get("f-cleanup")).status, "pending");
+        assert.equal(
+          Option.getOrThrow(yield* outbox.claimNext({ workerId: "new" })).id,
+          "c-checkpoint",
+        );
+      }).pipe(Effect.provide(Layer.fresh(layerTest))),
+  );
+
   it.effect("a delayed cancellation cannot interrupt a re-armed claim of the same effect", () =>
     Effect.gen(function* () {
       const outbox = yield* EffectOutbox.EffectOutboxV2;
@@ -4381,6 +4497,107 @@ it.layer(layerTest)("orchestration V2 foundation persistence", (it) => {
           yield* outbox.succeed({ effectId: reclaimed.value.id, workerId: "recovery-worker" });
         }
       }),
+  );
+
+  it.effect("recovers a pending mailbox receipt but never replays a possible provider send", () =>
+    Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      for (const accepted of [true, false]) {
+        const id = `effect:handoff:${accepted}`;
+        const threadId = ThreadId.make(`thread:handoff:${accepted}`);
+        yield* outbox.enqueue([
+          {
+            id,
+            commandId: CommandId.make(id),
+            threadId,
+            request: {
+              type: "provider-turn.steer",
+              providerSessionId: ProviderSessionId.make("session"),
+              providerThreadId: ProviderThreadId.make("provider-thread"),
+              providerTurnId: ProviderTurnId.make("turn"),
+              messageId: MessageId.make("message"),
+            },
+          },
+        ]);
+        const workerId = "before-restart";
+        assert.equal(Option.getOrThrow(yield* outbox.claimNext({ workerId })).id, id);
+        const mark = outbox.advanceSteer({
+          effectId: id,
+          workerId,
+          from: "queued",
+          to: "unconfirmed",
+        });
+        assert.isTrue(yield* mark);
+        assert.isFalse(yield* mark);
+        const ack = outbox.advanceSteer({
+          effectId: id,
+          workerId,
+          from: "unconfirmed",
+          to: "accepted",
+        });
+        if (accepted) assert.isTrue(yield* ack);
+        yield* outbox.reconcileAfterProcessLoss;
+        const saved = Option.getOrThrow(yield* outbox.get(id));
+        assert.equal(saved.status, accepted ? "pending" : "cancelled");
+        assert.isFalse(yield* ack);
+        const next = yield* outbox.claimNext({ workerId: "new-owner" });
+        if (accepted) {
+          const receipt = Option.getOrThrow(next);
+          assert.equal(
+            receipt.request.type === "provider-turn.steer" && receipt.request.delivery,
+            "accepted",
+          );
+          assert.isFalse(yield* outbox.succeed({ effectId: id, workerId }));
+          // Receipt persistence can wedge after the provider has accepted. Stop has to
+          // reach this turn without cancelling its receipt or admitting a second send.
+          const target = {
+            providerSessionId: ProviderSessionId.make("session"),
+            providerThreadId: ProviderThreadId.make("provider-thread"),
+            providerTurnId: ProviderTurnId.make("turn"),
+          };
+          const commandId = CommandId.make("command:stop-receipt");
+          yield* outbox.enqueue([
+            {
+              id: "start-after-receipt",
+              threadId,
+              commandId,
+              request: { type: "provider-turn.start", runId: RunId.make("run:after-receipt") },
+            },
+            {
+              id: "interrupt-receipt",
+              threadId,
+              commandId,
+              request: { type: "provider-turn.interrupt", ...target },
+            },
+          ]);
+          const retired = yield* outbox.cancelUnsettled({
+            threadId,
+            effectTypes: ["provider-turn.steer"],
+            target: { providerTurnIds: [target.providerTurnId] },
+            holdUnsentSteers: true,
+            reason: "Stop during receipt persistence.",
+          });
+          yield* outbox.signalCancellations(retired);
+          const claim = outbox.claimNext({ workerId: "after-stop" });
+          assert.equal(Option.getOrUndefined(yield* claim)?.id, "interrupt-receipt");
+          assert.isFalse(yield* outbox.succeed({ effectId: id, workerId: "new-owner" }));
+          assert.isTrue(Option.isNone(yield* claim));
+          const settle = (effectId: string) => outbox.succeed({ effectId, workerId: "after-stop" });
+          assert.isTrue(yield* settle("interrupt-receipt"));
+          const remaining = Option.getOrThrow(yield* claim);
+          assert.equal(remaining.id, id);
+          assert.equal(
+            remaining.request.type === "provider-turn.steer" && remaining.request.delivery,
+            "accepted",
+          );
+          assert.isTrue(yield* settle(id));
+          assert.equal(Option.getOrThrow(yield* claim).id, "start-after-receipt");
+          assert.isTrue(yield* settle("start-after-receipt"));
+        } else {
+          assert.isTrue(Option.isNone(next));
+        }
+      }
+    }),
   );
 
   it.effect.each(["stalled finalizer", "interrupted provider"] as const)(

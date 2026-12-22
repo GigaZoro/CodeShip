@@ -2140,7 +2140,9 @@ layer("ProviderEventIngestorV2", (it) => {
       yield* steerUpdated("pending");
       assert.deepInclude(yield* projected, { status: "pending", completedAt: null });
       yield* steerUpdated("completed");
-      assert.equal((yield* projected)?.status, "completed");
+      assert.deepInclude(yield* projected, { status: "completed", steerRead: true });
+      yield* steerUpdated("pending");
+      assert.deepInclude(yield* projected, { status: "completed", steerRead: true });
     }),
   );
 

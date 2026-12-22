@@ -3593,9 +3593,6 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
             turns.push(context);
             continuedRuns.set(continuation.context.providerTurnId, turns);
             continuedRuns.set(providerTurnId, turns);
-            if (continuation.context.capacityRetryPending !== undefined) {
-              yield* Deferred.succeed(continuation.context.capacityRetryPending, context);
-            }
           }
           yield* Ref.update(limitedTurnItems, (current) => {
             const next = new Map(current);
@@ -3611,6 +3608,10 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
           });
           if (continuation !== undefined && nativeThreadId != null) {
             capacityContinuations.delete(nativeThreadId);
+            // Waiters revalidate the registered turn before sending a steer.
+            if (continuation.context.capacityRetryPending !== undefined) {
+              yield* Deferred.succeed(continuation.context.capacityRetryPending, context);
+            }
           }
           yield* emitProviderEvent({
             type: "provider_turn.updated",
@@ -9871,11 +9872,21 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               while (activeTurn?.capacityRetryPending !== undefined) {
                 activeTurn = yield* Deferred.await(activeTurn.capacityRetryPending);
               }
-              if (activeTurn === undefined) {
-                return yield* toProtocolError(
-                  `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
-                );
-              }
+              const missedTurn = () =>
+                new ProviderAdapter.ProviderAdapterSteerRunError({
+                  driver: CODEX_PROVIDER,
+                  providerThreadId: turnInput.providerThread.id,
+                  providerTurnId: turnInput.providerTurnId,
+                  requiresNewTurn: true,
+                  cause: `Provider turn ${turnInput.providerTurnId} is not active and cannot be steered.`,
+                });
+              if (
+                activeTurn === undefined ||
+                activeTurn.providerThread.id !== turnInput.providerThread.id ||
+                activeTurn.projectionThreadId !== turnInput.threadId ||
+                activeTurn.projectionRunId !== turnInput.runId
+              )
+                return yield* missedTurn();
 
               // Only a user invokes skills; agent messages and delegated results stay plain steers.
               const requiresNewTurn =
@@ -9902,6 +9913,13 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
               const unsentNotes = (turnInput.appContext ?? []).filter(
                 (entry) => sentContext?.[entry.key]?.value !== entry.text,
               );
+              // Only a local refusal proves nothing reached the provider. Once the request
+              // starts, a lost reply must not be turned into another delivery.
+              if (
+                Ref.getUnsafe(activeTurns).get(activeTurn.nativeTurnId) !== activeTurn ||
+                activeTurn.capacityRetryPending !== undefined
+              )
+                return yield* missedTurn();
               yield* client.request("turn/steer", {
                 expectedTurnId: activeTurn.nativeTurnId,
                 input: [

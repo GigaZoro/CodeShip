@@ -16305,6 +16305,7 @@ describe("CodexAdapterV2 post-settle continuation", () => {
       scenario: string,
       steerText: string,
       createdBy: "user" | "agent" = "user",
+      targetEnded = false,
     ) =>
       Effect.gen(function* () {
         const transcript = makeCodexReplayTranscript({
@@ -16386,7 +16387,12 @@ describe("CodexAdapterV2 post-settle continuation", () => {
             threadId: harness.threadId,
             runId: turnInput.runId,
             providerThread: harness.providerThread,
-            providerTurnId,
+            providerTurnId: targetEnded
+              ? (yield* IdAllocator.IdAllocatorV2).derive.providerTurn({
+                  driver: CodexAdapterV2.CODEX_DRIVER_KIND,
+                  nativeTurnId: "ended-turn",
+                })
+              : providerTurnId,
             message: {
               ...turnInput.message,
               messageId: MessageId.make(`message-${scenario}-steer`),
@@ -16397,6 +16403,34 @@ describe("CodexAdapterV2 post-settle continuation", () => {
           .pipe(Effect.exit);
         return { steer, requests };
       });
+
+    it.effect(
+      "reports a proven pre-send refusal when an agent notification targets an ended turn",
+      () =>
+        Effect.gen(function* () {
+          const { steer, requests } = yield* steerWhileRunning(
+            "missed-mailbox",
+            "The command finished.",
+            "agent",
+            true,
+          );
+          assert.notInclude(requests, "turn/steer");
+          assert.isTrue(Exit.isFailure(steer));
+          const failure = Exit.isFailure(steer) ? Cause.squash(steer.cause) : undefined;
+          assert.propertyVal(failure, "_tag", "ProviderAdapterSteerRunError");
+          assert.propertyVal(failure, "requiresNewTurn", true);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            Layer.mergeAll(
+              IdAllocator.layer,
+              McpProviderSessions.layer,
+              NodeServices.layer,
+              NodeCrypto.layer,
+            ),
+          ),
+        ),
+    );
 
     it.effect("does not steer a mention of an enabled Codex skill into the running turn", () =>
       Effect.gen(function* () {

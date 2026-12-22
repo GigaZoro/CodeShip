@@ -59,7 +59,7 @@ export class ProviderTurnControlError extends Schema.TaggedError<ProviderTurnCon
     disposition: Schema.optional(
       Schema.Literals(["retryable", "already_satisfied", "permanent_failure"]),
     ),
-    turnCompleted: Schema.optional(Schema.Boolean),
+    beforeSend: Schema.optional(Schema.Boolean),
     requiresNewTurn: Schema.optional(Schema.Boolean),
     steerDeclined: Schema.optional(Schema.Boolean),
     /** The provider never confirmed the stop; Force stop is the way out. */
@@ -92,6 +92,7 @@ export interface ProviderTurnControlServiceV2Shape {
     readonly providerTurnId: ProviderTurnId;
     readonly messageId: MessageId;
     readonly modelSelection?: ModelSelection;
+    readonly authorizeSend?: Effect.Effect<void, ProviderTurnControlError>;
   }) => Effect.Effect<void, ProviderTurnControlError>;
   /** Best effort: a turn that ended or moved sessions picks the selection up when it next starts. */
   readonly applyModelSelection: (input: {
@@ -200,7 +201,8 @@ export const layer: Layer.Layer<
             threadId: input.threadId,
             operation: "steer",
             providerTurnId: input.providerTurnId,
-            turnCompleted: providerTurn.status === "completed",
+            beforeSend: true,
+            requiresNewTurn: true,
             cause: "The provider turn ended before the steering message was delivered.",
           });
         }
@@ -239,6 +241,8 @@ export const layer: Layer.Layer<
           threadId: input.threadId,
           operation: input.operation,
           providerTurnId: input.providerTurnId,
+          beforeSend: true,
+          requiresNewTurn: true,
           cause: `Provider session ${input.providerSessionId} is not active.`,
         });
       }
@@ -566,6 +570,7 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          if (input.authorizeSend) yield* input.authorizeSend;
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
@@ -606,6 +611,7 @@ export const layer: Layer.Layer<
                       operation: "steer",
                       providerTurnId: input.providerTurnId,
                       unresponsive: true,
+                      disposition: "permanent_failure",
                       cause: `The provider did not accept the steering message within ${STEER_TURN_TIMEOUT}.`,
                     }),
                   ),
@@ -625,16 +631,12 @@ export const layer: Layer.Layer<
               Effect.catch((cause) =>
                 Effect.gen(function* () {
                   if (isProviderTurnControlError(cause)) return yield* cause;
-                  const current = yield* projections.getProviderControlContext(
-                    input.threadId,
-                    input,
-                  );
-                  const status = current.providerTurn?.status;
+                  // Completion observed after the RPC cannot tell us whether it read this message.
                   return yield* new ProviderTurnControlError({
                     threadId: input.threadId,
                     operation: "steer",
                     providerTurnId: input.providerTurnId,
-                    turnCompleted: status === "completed",
+                    disposition: "permanent_failure",
                     ...(cause._tag === "ProviderAdapterSteerRunError" && cause.requiresNewTurn
                       ? { requiresNewTurn: true }
                       : {}),
