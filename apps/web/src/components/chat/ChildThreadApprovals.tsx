@@ -82,7 +82,9 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
               environmentId: entry.thread.environmentId,
               input: { threadId: entry.thread.threadId, requestId, decision },
             });
-            if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+            // Stays locked after a success: the card is shown until the thread drops the request.
+            if (result._tag === "Success") return result;
+            if (!isAtomCommandInterrupted(result)) {
               const failure = squashAtomCommandFailure(result);
               setError(
                 failure instanceof Error

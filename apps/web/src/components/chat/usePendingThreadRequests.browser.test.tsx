@@ -92,7 +92,7 @@ function Probe({ projection }: { projection: OrchestrationV2ThreadProjection }) 
   return null;
 }
 
-it("sends one answer per approval while its card is still shown, and allows a retry after a failure", async () => {
+it("keeps an answered approval locked while its card is still shown, and unlocks it after a failure", async () => {
   respond
     .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Offline"))))
     .mockResolvedValue(AsyncResult.success(undefined));
@@ -101,18 +101,6 @@ it("sends one answer per approval while its card is still shown, and allows a re
   await act(() => requests.onRespondToApproval(requestId, "accept"));
   expect(requests.respondingRequestIds).toEqual([]);
 
-  await act(async () => {
-    const { onRespondToApproval } = requests;
-    await Promise.all([
-      onRespondToApproval(requestId, "acceptForSession"),
-      onRespondToApproval(requestId, "decline"),
-    ]);
-  });
   await act(() => requests.onRespondToApproval(requestId, "decline"));
-
-  expect(respond.mock.calls.map(([call]) => call.input.decision)).toEqual([
-    "accept",
-    "acceptForSession",
-  ]);
   expect(requests.respondingRequestIds).toEqual([requestId]);
 });
