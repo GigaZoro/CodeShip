@@ -21,6 +21,19 @@ describe("t3code/no-stored-thread-title", () => {
     },
   );
 
+  rule.invalid(
+    "follows a constant to the thread its title was read from",
+    `
+      function Chip(props) {
+        const written = useThreadShell(props.ref);
+        const knownTitle = props.label ?? written?.title ?? null;
+        const title = knownTitle ?? t("Thread");
+        return <button aria-label={t("Thread, {title}", { title })}>{title}</button>;
+      }
+    `,
+    (output) => assert.equal(output.match(/no-stored-thread-title/g)?.length, 1),
+  );
+
   rule.valid(
     "allows the display name, titles of other records and titles used as data",
     `
