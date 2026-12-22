@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg } from "~/i18n";
 import { shouldNotifyThread } from "@t3tools/shared/threadNotifications";
 
@@ -315,10 +316,10 @@ export function startThreadNotifications(
         title,
         description:
           place === null ? (
-            thread.title
+            threadDisplayTitle(thread)
           ) : (
             <>
-              <span className="block">{thread.title}</span>
+              <span className="block">{threadDisplayTitle(thread)}</span>
               <span className="block text-muted-foreground">{place}</span>
             </>
           ),
@@ -363,7 +364,8 @@ export function startThreadNotifications(
     try {
       if (incident !== null) closeThreadNoticesInto(incident);
       const notification = new Notification(incidentView?.summary ?? title, {
-        body: place === null ? thread.title : `${thread.title}\n${place}`,
+        body:
+          place === null ? threadDisplayTitle(thread) : `${threadDisplayTitle(thread)}\n${place}`,
         // One notification per shared cause: each affected thread replaces the last.
         tag:
           incident === null

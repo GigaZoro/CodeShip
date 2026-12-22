@@ -1757,7 +1757,7 @@ function OpenCommandPaletteDialog(props: {
       value: "action:next-needs-you",
       searchTerms: ["needs you", "approval", "question", "failed", "inbox", "next", "attention"],
       title: t("Next thread that needs you"),
-      description: nextNeedsYou.title,
+      description: threadDisplayTitle(nextNeedsYou),
       icon: <ShieldQuestionMarkIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "thread.nextNeedsYou",
       run: async () => {

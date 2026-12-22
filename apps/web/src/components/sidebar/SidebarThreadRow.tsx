@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import type { AgentRollup } from "./sidebarChatFamilyFilter";
 import { IssueGlyph, issueStatePresentation } from "../issue/issuePresentation";
 import { ThreadDetailsIssueRows } from "../chat/ThreadDetailsIssueRows";
@@ -748,7 +749,7 @@ function SidebarThreadTooltip({
   return (
     <>
       <ThreadHoverCard
-        title={thread.title}
+        title={threadDisplayTitle(thread)}
         footer={
           supportsMultiplePullRequests &&
           thread.pullRequests.length > 0 &&
@@ -1676,7 +1677,7 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
     ) : null;
 
   const accessibility = resolveSidebarRowAccessibility({
-    title: thread.title,
+    title: threadDisplayTitle(thread),
     statusLabel: pendingSync
       ? t("Pending")
       : (topStatus?.lastKnown?.label ?? topStatus?.label ?? null),
@@ -1727,9 +1728,11 @@ const SidebarThreadRow = memo(function SidebarThreadRow(props: SidebarThreadRowP
       )}
       dir={textDirection(thread.title)}
     >
-      {thread.title}
+      {threadDisplayTitle(thread)}
       {isRegeneratingTitle ? (
-        <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
+        <ActivityShimmerOverlay className="truncate">
+          {threadDisplayTitle(thread)}
+        </ActivityShimmerOverlay>
       ) : null}
     </span>
   );
@@ -2639,7 +2642,7 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
     useThreadShell(scopeThreadRef(props.thread.environmentId, props.thread.id)) ?? props.thread;
   const preferenceLabels = threadPreferenceLabels(thread);
   const accessibility = resolveSidebarRowAccessibility({
-    title: thread.title,
+    title: threadDisplayTitle(thread),
     statusLabel: null,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isRouteActive,
@@ -2929,9 +2932,11 @@ export const SidebarSearchResultRow = memo(function SidebarSearchResultRow(props
                     : "text-foreground",
               )}
             >
-              {thread.title}
+              {threadDisplayTitle(thread)}
               {isRegeneratingTitle ? (
-                <ActivityShimmerOverlay className="truncate">{thread.title}</ActivityShimmerOverlay>
+                <ActivityShimmerOverlay className="truncate">
+                  {threadDisplayTitle(thread)}
+                </ActivityShimmerOverlay>
               ) : null}
             </span>
             <span id={`${props.resultId}-pr`} className="contents">

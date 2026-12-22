@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg, tn } from "~/i18n";
 import {
   THREAD_LIST_STATUS_LABELS,
@@ -4336,7 +4337,7 @@ export default function Sidebar({
               toastManager.add({
                 type: "success",
                 title: t("Project created"),
-                description: thread.title,
+                description: threadDisplayTitle(thread),
               });
             } else if (!isAtomCommandInterrupted(result)) {
               const error = squashAtomCommandFailure(result);
@@ -4417,7 +4418,7 @@ export default function Sidebar({
           case "archive":
             await archiveThreadWithConfirm({
               threadRef,
-              title: thread.title,
+              title: threadDisplayTitle(thread),
               confirm: confirmThreadArchive,
               archiveThread,
             });
@@ -4427,7 +4428,7 @@ export default function Sidebar({
               const confirmed = await settlePromise(() =>
                 api.dialogs.confirm(
                   [
-                    t('Delete thread "{title}"?', { title: thread.title }),
+                    t('Delete thread "{title}"?', { title: threadDisplayTitle(thread) }),
                     t("This permanently clears conversation history for this thread."),
                   ].join("\n"),
                   { variant: "destructive" },

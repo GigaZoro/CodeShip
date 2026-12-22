@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import * as QuickActions from "expo-quick-actions";
 import { Platform } from "react-native";
 import type { NavigationState } from "@react-navigation/native";
@@ -119,7 +120,8 @@ const activeThreadRefAtom = Atom.make<ScopedThreadRef | null>(null).pipe(
 const activeThreadShortcutAtom = Atom.make((get): RecentThreadShortcut | null => {
   const ref = get(activeThreadRefAtom);
   if (ref === null) return null;
-  const title = get(environmentThreadShells.threadShellAtom(ref))?.title ?? "";
+  const shell = get(environmentThreadShells.threadShellAtom(ref));
+  const title = shell === null ? "" : threadDisplayTitle(shell);
   return { environmentId: ref.environmentId, threadId: ref.threadId, title };
 }).pipe(
   Atom.withEquality(

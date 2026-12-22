@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
@@ -379,7 +380,7 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
   const statusLine =
     failureSummary === undefined ? reasonLabel : `${reasonLabel}: ${failureSummary}`;
   const accessibility = resolveSidebarRowAccessibility({
-    title: thread.title,
+    title: threadDisplayTitle(thread),
     statusLabel: statusLine,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isOpen,
@@ -459,7 +460,7 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
           {props.project ? (
             <ProjectFavicon project={props.project} className="size-3.5 shrink-0" />
           ) : null}
-          <span className="min-w-0 flex-1 truncate text-sm">{thread.title}</span>
+          <span className="min-w-0 flex-1 truncate text-sm">{threadDisplayTitle(thread)}</span>
           {props.isOpen ? (
             <span className="shrink-0 text-xs text-muted-foreground">{t("This thread")}</span>
           ) : null}
@@ -512,8 +513,8 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
             onAnswered={(decision) =>
               announce(
                 decision === "decline"
-                  ? t("Declined: {title}", { title: thread.title })
-                  : t("Approved: {title}", { title: thread.title }),
+                  ? t("Declined: {title}", { title: threadDisplayTitle(thread) })
+                  : t("Approved: {title}", { title: threadDisplayTitle(thread) }),
                 "needs-you-triage",
               )
             }
@@ -556,7 +557,7 @@ export const FinishedNotSeenRow = memo(function FinishedNotSeenRow(props: {
   const floating = use(NeedsYouFloatingContext);
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const accessibility = resolveSidebarRowAccessibility({
-    title: thread.title,
+    title: threadDisplayTitle(thread),
     statusLabel: t("Finished, not seen"),
     projectDisplayName: props.projectDisplayName,
     isActive: props.isOpen,
@@ -589,7 +590,7 @@ export const FinishedNotSeenRow = memo(function FinishedNotSeenRow(props: {
         {props.project ? (
           <ProjectFavicon project={props.project} className="size-3.5 shrink-0" />
         ) : null}
-        <span className="min-w-0 flex-1 truncate text-sm">{thread.title}</span>
+        <span className="min-w-0 flex-1 truncate text-sm">{threadDisplayTitle(thread)}</span>
         <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
           <WaitingSinceLabel since={completedAt} />
         </span>

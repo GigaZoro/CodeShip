@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg } from "~/i18n";
 import { errorDisplayMessage, thrownErrorMessage } from "@t3tools/client-runtime/errors";
 
@@ -844,7 +845,7 @@ export function useThreadLifecycle(input: ThreadLifecycleInput) {
       if (event.repeat) return;
       void archiveThreadWithConfirm({
         threadRef: activeThreadRef,
-        title: activeThreadShell.title,
+        title: threadDisplayTitle(activeThreadShell),
         confirm: confirmThreadArchive,
         archiveThread,
       });

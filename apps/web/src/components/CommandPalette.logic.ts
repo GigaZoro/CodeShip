@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { msg, t } from "~/i18n";
 
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -596,7 +597,7 @@ export function buildThreadActionItems<TThread extends BuildThreadActionItemsThr
         targetThreadRef: scopeThreadRef(thread.environmentId, thread.id),
         searchTerms: [thread.title],
         threadSearch,
-        title: thread.title,
+        title: threadDisplayTitle(thread),
         description,
         timestamp: formatRelativeTimeLabel(
           threadSearch.activityAt === null

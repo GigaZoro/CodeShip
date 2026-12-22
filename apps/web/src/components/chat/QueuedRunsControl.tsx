@@ -1,3 +1,4 @@
+import { threadSenderTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg, tn } from "~/i18n";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -543,7 +544,7 @@ function QueuedMessage(props: {
   const linkedSenderEnvironment = useEnvironment(
     props.message?.linkedSender?.environmentId ?? null,
   );
-  const senderTitle = senderShell?.title.trim() || props.message?.linkedSender?.title.trim();
+  const senderTitle = threadSenderTitle(senderShell, props.message?.linkedSender?.title);
   const fold =
     attribution === "automation"
       ? {
@@ -555,7 +556,7 @@ function QueuedMessage(props: {
       : attribution === "agent"
         ? {
             icon: MessagesSquareIcon,
-            label: senderTitle || t("Agent"),
+            label: senderTitle ?? t("Agent"),
             fitLabel: !senderTitle,
             summary: props.previewText.split(/\r?\n/).find((line) => line.trim()) ?? "",
           }

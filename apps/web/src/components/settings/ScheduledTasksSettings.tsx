@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { TaskHealth } from "./ScheduledTaskHealth";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
@@ -1218,7 +1219,7 @@ function ScheduledTaskDestination({
   const thread = useScheduledTaskThread(environmentId, threadId);
   const currentLabel =
     ref !== null
-      ? thread?.title.trim() || t("Thread {id}", { id: ref.threadId })
+      ? (thread && threadDisplayTitle(thread).trim()) || t("Thread {id}", { id: ref.threadId })
       : threadMode === "new_thread"
         ? t("New thread each run")
         : t("Started by the first run");

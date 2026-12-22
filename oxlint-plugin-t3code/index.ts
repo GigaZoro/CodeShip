@@ -18,6 +18,7 @@ import noCanonicalKeyComparison from "./rules/no-canonical-key-comparison.ts";
 import noMobilePullRequestGlyphLiterals from "./rules/no-mobile-pull-request-glyph-literals.ts";
 import noNativeTitleTooltip from "./rules/no-native-title-tooltip.ts";
 import noSparklesIcon from "./rules/no-sparkles-icon.ts";
+import noStoredThreadTitle from "./rules/no-stored-thread-title.ts";
 import noUnreasonedStateSync from "./rules/no-unreasoned-state-sync.ts";
 import noUntranslatedText from "./rules/no-untranslated-text.ts";
 import requireFormattingLocale from "./rules/require-formatting-locale.ts";
@@ -81,6 +82,7 @@ export default definePlugin({
     "no-mobile-pull-request-glyph-literals": noMobilePullRequestGlyphLiterals,
     "no-native-title-tooltip": noNativeTitleTooltip,
     "no-sparkles-icon": noSparklesIcon,
+    "no-stored-thread-title": noStoredThreadTitle,
     "no-unreasoned-state-sync": noUnreasonedStateSync,
     "no-untranslated-text": noUntranslatedText,
     "require-formatting-locale": requireFormattingLocale,

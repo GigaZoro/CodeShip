@@ -1,22 +1,14 @@
 import { ThreadId } from "@t3tools/contracts";
-import { activateLanguage } from "@t3tools/shared/i18n";
 import { expect, it } from "vite-plus/test";
 
+import { inUkrainian } from "../../../test/language";
 import { render } from "../../../test/render";
 import { makeThreadFixture } from "../../test-fixtures";
 import { SidebarThreadRunningChildren } from "../sidebar/SidebarRunningChildren";
 import { childInputNowItem } from "./ThreadActivityBanners";
 
 it("names a side chat that waits or runs for a parent in the UI language", async () => {
-  activateLanguage({
-    language: "uk",
-    formattingLocale: "uk-UA",
-    catalog: { "Side chat": "Бічний чат" },
-  });
-  using _english = {
-    [Symbol.dispose]: () =>
-      activateLanguage({ language: "en", formattingLocale: undefined, catalog: {} }),
-  };
+  using _ukrainian = inUkrainian({ "Side chat": "Бічний чат" });
   const parentThreadId = ThreadId.make("parent");
   const lineage = {
     parentThreadId,
