@@ -31,10 +31,12 @@ import * as NodePath from "node:path";
 import * as NodeWS from "@effect/platform-node/NodeWS";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
@@ -156,9 +158,9 @@ export interface EnvironmentOptions {
 }
 
 /**
- * Runs the fixture server until the scope ends, which also ends what the server left running. On
- * Windows a server stops without ending its job helpers, whose executable is cached in the fixture's
- * home: while one runs, Windows refuses to remove the fixture (AB#14354).
+ * Runs the fixture server until the scope ends, which also ends what the server left running: its
+ * job tree on Windows, its process group on POSIX. Windows refuses to remove the fixture while a
+ * process runs from it, as a job helper does from the executable cached in its home (AB#14354).
  */
 export const startServerProcess = Effect.fn("environment.startServerProcess")(
   function* (input: {
@@ -171,24 +173,28 @@ export const startServerProcess = Effect.fn("environment.startServerProcess")(
       yield* ChildProcessSpawner.ChildProcessSpawner,
       yield* HostProcess.Platform,
     );
+    const log = yield* fs.open(input.log, { flag: "w" });
+    // Older than the server in this scope, so it closes later: the log also gets what the server
+    // writes while it stops.
+    const logScope = yield* Scope.fork(yield* Effect.scope);
     const child = yield* spawner.spawn(
       ChildProcess.make("node", input.args, {
         cwd: REPO_ROOT,
         env: input.env,
         extendEnv: true,
         stdin: "ignore",
+        forceKillAfter: "10 seconds",
       }),
     );
-    yield* child.all.pipe(
-      Stream.run(fs.sink(input.log)),
+    const reader = yield* child.all.pipe(
+      Stream.runForEach((chunk) => log.writeAll(chunk)),
       Effect.ignore({ log: "Error" }),
-      Effect.forkScoped,
+      Effect.forkIn(logScope),
     );
-    // Runs before the log's reader stops, so a server still shutting down never writes to a closed pipe.
-    yield* Effect.addFinalizer(() =>
-      child
-        .kill({ forceKillAfter: "10 seconds" })
-        .pipe(Effect.when(child.isRunning), Effect.ignore({ log: "Error" })),
+    // Bounded, since a process that left the server's group can hold its output open.
+    yield* Scope.addFinalizer(
+      logScope,
+      Fiber.await(reader).pipe(Effect.timeoutOption("5 seconds")),
     );
   },
   Effect.mapError(

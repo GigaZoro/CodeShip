@@ -1,7 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { ENVIRONMENT_DESCRIPTOR_PATH } from "@t3tools/contracts/environment";
-import { leaderLeavingChild } from "@t3tools/shared/testing/leftoverChild";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { leaderLeavingChild, processPipe } from "@t3tools/shared/testing/leftoverChild";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -78,7 +79,10 @@ it.effect("stops waiting for an unavailable fixture after one minute", () =>
   }),
 );
 
-it.live("ends what the fixture server left running and keeps its output", () =>
+it.live.each([
+  { server: "still runs", rest: "setInterval(() => {}, 1_000);" },
+  { server: "ended by itself", rest: "" },
+])("ends what a fixture server that $server left running and keeps its output", ({ rest }) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
@@ -89,7 +93,7 @@ it.live("ends what the fixture server left running and keeps its output", () =>
         yield* startServerProcess({
           args: [
             "-e",
-            `console.log(process.env.FIXTURE); console.error("warned"); ${leftover.source} setInterval(() => {}, 1_000);`,
+            `console.log(process.env.FIXTURE); console.error("warned"); ${leftover.source} ${rest}`,
           ],
           env: { FIXTURE: "started" },
           log,
@@ -101,5 +105,44 @@ it.live("ends what the fixture server left running and keeps its output", () =>
     yield* leftover.ended;
     const lines = (yield* fs.readFileString(log)).split("\n").filter((line) => line !== "");
     expect(lines.toSorted()).toEqual(["started", "warned"]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// Windows ends a process without telling it.
+it.live.skipIf(isWindowsHost)("keeps what a process the server left running writes last", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const log = path.join(yield* fs.makeTempDirectoryScoped(), "server.log");
+    const leftover = yield* processPipe;
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* startServerProcess({
+          args: [
+            "-e",
+            'require("node:child_process").spawn(process.execPath, ["-e", process.env.LEFTOVER], { stdio: "inherit" }).unref();',
+          ],
+          env: {
+            LEFTOVER: `process.on("SIGTERM", () => process.stdout.write("stopped", () => process.exit()));
+              const pipe = require("node:net").connect(process.env.PIPE, () => pipe.write(String(process.pid)));`,
+            PIPE: leftover.path,
+          },
+          log,
+        });
+        yield* leftover.started;
+      }),
+    );
+
+    expect(yield* fs.readFileString(log)).toBe("stopped");
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("does not start a fixture server without its log", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const log = path.join(yield* fs.makeTempDirectoryScoped(), "missing", "server.log");
+    const failure = yield* startServerProcess({ args: ["-e", ""], env: {}, log }).pipe(Effect.flip);
+    expect(failure._tag).toBe("EnvironmentError");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
