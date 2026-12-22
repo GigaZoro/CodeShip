@@ -572,9 +572,10 @@ witness is refused while the witness can't be reached over its link or a
 machine in the order answers with an older version of T3.CodeShip, since an
 older machine counts votes without it and could run a time a second time. A
 machine in the order that doesn't answer, such as one that is off, keeps its
-place but waits without a vote until it confirms the witness: when it next
-runs a task of the project, or answers a later save. Machines that join the
-order wait the same way, so the witness and the order stay as you set them.
+place but waits without a vote until it confirms the witness: saving any
+one-machine task of the project asks it again, while the witness answers too.
+Machines that join the order wait the same way, so the witness and the order
+stay as you set them.
 The task's badge and the editor show which machines are waiting. The editor
 also lists machines in the order that this app isn't connected to, so you can
 remove one you no longer use, and warns when no connected machine links to

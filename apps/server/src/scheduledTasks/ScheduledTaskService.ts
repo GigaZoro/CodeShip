@@ -92,6 +92,7 @@ import {
   type ScheduledTaskSetPlacementResult,
   scheduledTaskIntendedMachineOrder,
   scheduledTaskMachineOrderWitness,
+  scheduledTaskPendingMachines,
   scheduledTaskSharedProjectKey,
   type ScheduledTaskSharedRevision,
   ScheduledTaskSharing,
@@ -733,7 +734,9 @@ const machineOrderFields = (row: MachineOrderRow) => ({
   order: row.order_json,
   // Null, not absent, so a cleared witness differs from a copy written before witnesses.
   witnessEnvironmentId: row.witness_environment_id,
-  ...(row.intended_json === null ? {} : { intendedOrder: row.intended_json }),
+  // Present even on a row stored before waiting machines: a client reads an absent list as a
+  // machine before them, whose copy it never completes.
+  intendedOrder: row.intended_json ?? row.order_json,
   revision: { at: row.revision_at, environmentId: row.revision_environment_id },
 });
 
@@ -2457,6 +2460,79 @@ export const layer = Layer.effect(
               id !== hereEnvironmentId &&
               (witness !== stored.witness || !stored.witnessed.includes(id)),
           );
+
+    // Asks the machines that must confirm the witness, and a kept witness with them: the members
+    // count without a machine that joins until the order reaches them, and the witness holds half
+    // their votes, so none joins while it can't be asked. `unconfirmedWitness`: a new one that
+    // could not be.
+    const askToConfirmWitness = Effect.fn("ScheduledTaskService.askToConfirmWitness")(function* (
+      taskId: ScheduledTaskId,
+      toConfirm: ReadonlyArray<EnvironmentId>,
+      witness: EnvironmentId | null,
+    ) {
+      if (toConfirm.length === 0) {
+        return { confirmed: [], outdated: [], unconfirmedWitness: null };
+      }
+      const keptWitness =
+        witness !== null && witness !== hereEnvironmentId && !toConfirm.includes(witness)
+          ? witness
+          : null;
+      const unconfirmed = yield* peerCheck.unconfirmedWitnessSupport({
+        taskId,
+        peers: keptWitness === null ? toConfirm : [...toConfirm, keptWitness],
+      });
+      const waiting = new Set(unconfirmed.map((machine) => machine.environmentId));
+      const witnessWaits = witness !== null && waiting.has(witness);
+      return {
+        confirmed:
+          keptWitness !== null && witnessWaits ? [] : toConfirm.filter((id) => !waiting.has(id)),
+        outdated: unconfirmed
+          .filter((machine) => machine.outdated && toConfirm.includes(machine.environmentId))
+          .map((machine) => machine.environmentId),
+        unconfirmedWitness: witnessWaits && keptWitness === null ? witness : null,
+      };
+    });
+
+    // A save that leaves the order as it is asks the machines still waiting on its witness again
+    // once it returned, so it never waits on one that is off.
+    const askWaitingMachines = Effect.fn("ScheduledTaskService.askWaitingMachines")(function* (
+      taskId: ScheduledTaskId,
+      project: ScheduledTaskSharing["project"],
+    ) {
+      const key = scheduledTaskSharedProjectKey(project);
+      const asked = yield* readMachineOrder(key);
+      const witness = scheduledTaskMachineOrderWitness(asked);
+      if (asked === undefined || witness === null) return;
+      const { confirmed } = yield* askToConfirmWitness(
+        taskId,
+        scheduledTaskPendingMachines(asked),
+        witness,
+      );
+      if (confirmed.length === 0) return;
+      const joined = yield* sql.withTransaction(
+        Effect.gen(function* () {
+          const held = yield* readMachineOrder(key);
+          // A newer order came meanwhile; the save that made it asked its own machines.
+          if (
+            held === undefined ||
+            compareScheduledTaskSharedRevisions(held.revision, asked.revision) !== 0 ||
+            scheduledTaskMachineOrderWitness(held) !== witness
+          ) {
+            return false;
+          }
+          const intended = scheduledTaskIntendedMachineOrder(held);
+          yield* writeMachineOrder({
+            project: held.project,
+            order: intended.filter((id) => held.order.includes(id) || confirmed.includes(id)),
+            witnessEnvironmentId: witness,
+            intendedOrder: intended,
+            revision: yield* stampOrderRevision(key),
+          });
+          return true;
+        }),
+      );
+      if (joined) yield* notifyChanged;
+    });
 
     // A share whose project key changes takes its machine order along. A key that has an order
     // already keeps the newer of the two first, then the machines only the other one ranks.
@@ -4985,8 +5061,8 @@ export const layer = Layer.effect(
 
     // Every machine must count the same members, so one missing from the stored order stores it
     // with itself and its linked machines added, in the order every machine derives alike. Under a
-    // witness only this machine joins the members: the linked ones haven't confirmed the witness,
-    // so they wait in their places until they run the task or answer a save.
+    // witness they only take their places: the witness holds half the members' votes, so members
+    // gained without it knowing would let both it and the others hold a quorum. A save asks them.
     const oneMachinePlan = Effect.fn("ScheduledTaskService.oneMachinePlan")(function* (
       sharing: ScheduledTaskSharing,
     ) {
@@ -5002,13 +5078,13 @@ export const layer = Layer.effect(
           const witness = scheduledTaskMachineOrderWitness(storedRow);
           const intended = scheduledTaskIntendedMachineOrder(storedRow);
           const order = [...intended, ...known.filter((id) => !intended.includes(id))];
-          if (storedOrder.includes(hereEnvironmentId)) {
+          if (
+            storedOrder.includes(hereEnvironmentId) ||
+            (witness !== null && order.length === intended.length)
+          ) {
             return { stored: storedOrder, order, witness };
           }
-          const members =
-            witness === null
-              ? order
-              : order.filter((id) => id === hereEnvironmentId || storedOrder.includes(id));
+          const members = witness === null ? order : storedOrder;
           yield* writeMachineOrder({
             project: sharing.project,
             order: members,
@@ -6649,29 +6725,15 @@ export const layer = Layer.effect(
               : taskError("Could not read the machine order.", { taskId: id, cause }),
           ),
         );
-        if (toConfirm.length > 0) {
-          const unconfirmed = yield* peerCheck.unconfirmedWitnessSupport({
-            taskId: id,
-            peers: toConfirm,
-          });
-          // A machine before witnesses would count the members without it whatever this one
-          // stores, so it is refused rather than left to wait.
-          const outdated = unconfirmed.filter((machine) => machine.outdated);
-          if (outdated.length > 0) {
-            return yield* witnessOutdated(
-              id,
-              outdated.map((machine) => machine.environmentId),
-            );
-          }
-          // Any other machine that can't answer, such as one that is off, waits in its place.
-          const waiting = new Set(unconfirmed.map((machine) => machine.environmentId));
-          for (const machine of toConfirm) {
-            if (!waiting.has(machine)) confirmedForWitness.add(machine);
-          }
-          if (witness !== null && waiting.has(witness)) {
-            return yield* witnessUnconfirmed(id, witness);
-          }
+        const asked = yield* askToConfirmWitness(id, toConfirm, witness);
+        // A machine before witnesses would count the members without it whatever this one
+        // stores, so it is refused rather than left to wait.
+        if (asked.outdated.length > 0) return yield* witnessOutdated(id, asked.outdated);
+        if (asked.unconfirmedWitness !== null) {
+          return yield* witnessUnconfirmed(id, asked.unconfirmedWitness);
         }
+        // Any other machine that can't answer, such as one that is off, waits in its place.
+        for (const machine of asked.confirmed) confirmedForWitness.add(machine);
       }
       // Omitted keeps the stored file, so a client that predates prompt files can re-save a task.
       const promptFilePath =
@@ -6938,6 +7000,17 @@ export const layer = Layer.effect(
           ),
         );
       yield* notifyChanged;
+      if (!savesMachineOrder && written?.shared?.runOn === "one") {
+        yield* askWaitingMachines(id, written.shared.project).pipe(
+          Effect.catchCause((cause) =>
+            Effect.logWarning("Could not ask the machines waiting on the witness", {
+              taskId: id,
+              cause,
+            }),
+          ),
+          Effect.forkIn(serviceScope),
+        );
+      }
       return { task: written ?? { ...task, followsDefaultModel } };
     });
 

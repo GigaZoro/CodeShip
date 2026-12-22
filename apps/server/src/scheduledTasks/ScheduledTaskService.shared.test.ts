@@ -945,6 +945,23 @@ it.effect(
     ),
 );
 
+// A client reads an order with no list of waiting machines as one a machine before them wrote,
+// which it never completes, so the list is there even for an order stored before it.
+it.effect("an order stored before waiting machines lists its members as the machines it ranks", () =>
+  withService((service, sql) =>
+    Effect.gen(function* () {
+      const both = [OTHER, HERE_ENVIRONMENT_ID];
+      yield* service.applyShared(order("2026-09-10T00:00:00.000Z", both, { type: "none" }, OTHER));
+      yield* sql`UPDATE scheduled_task_project_machine_orders SET intended_json = NULL`;
+      expect(yield* storedMachineOrder(service)).toEqual({
+        order: both,
+        witness: OTHER,
+        intended: both,
+      });
+    }),
+  ),
+);
+
 it.effect("saving with a machine order stamps the project's order and keeps run-on", () =>
   withService((service) =>
     Effect.gen(function* () {
@@ -1183,6 +1200,101 @@ it.effect(
               Ref.get(duringProbe).pipe(Effect.flatten, Effect.as([])),
           }),
         },
+      );
+    }),
+);
+
+/** Answers witness-support asks as a peer would, with the `off` machines unable to answer. */
+const witnessSupportUnless = (off: Ref.Ref<ReadonlyArray<string>>) =>
+  Layer.mock(SharedTaskPeerCheck.SharedTaskPeerCheck)({
+    linkStatus: Effect.succeed({ enabled: false, links: [] }),
+    unconfirmedWitnessSupport: ({ peers }) =>
+      Ref.get(off).pipe(
+        Effect.map((offNow) =>
+          peers
+            .filter((peer) => offNow.includes(peer))
+            .map((environmentId) => ({ environmentId, outdated: false })),
+        ),
+      ),
+  });
+/** Waits for the stored order to have `members`, as a save that returned goes on to store it. */
+const membersBecome = (
+  service: ScheduledTaskService.ScheduledTaskService["Service"],
+  members: ReadonlyArray<string>,
+) =>
+  service.subscribeList().pipe(
+    Stream.filter(
+      ({ projectMachineOrders }) =>
+        JSON.stringify(projectMachineOrders?.[0]?.order) === JSON.stringify(members),
+    ),
+    Stream.runHead,
+    Effect.forkChild,
+  );
+
+// The members count without a machine that joins until the saved order reaches them, and the
+// witness holds half their votes: had it been cut off then, it would run alone while the others
+// ran with the new member.
+it.effect("a machine joins under a kept witness only while the witness answers too", () =>
+  Effect.gen(function* () {
+    const off = yield* Ref.make<ReadonlyArray<string>>([OTHER]);
+    return yield* withService(
+      (service) =>
+        Effect.gen(function* () {
+          yield* service.upsert(
+            upsertInput({ shared: { excludedEnvironmentIds: [], runOn: "one" } }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          yield* service.applyShared(
+            order("2026-09-10T00:00:00.000Z", [OTHER, HERE_ENVIRONMENT_ID], { type: "none" }, OTHER),
+          );
+          const all = [OTHER, HERE_ENVIRONMENT_ID, THIRD];
+          yield* service.upsert(
+            upsertInput({
+              shared: { excludedEnvironmentIds: [], runOn: "one", machineOrder: all },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          expect(yield* storedMachineOrder(service)).toEqual({
+            order: [OTHER, HERE_ENVIRONMENT_ID],
+            witness: OTHER,
+            intended: all,
+          });
+        }),
+      [repoProject, plainProject],
+      { peerCheck: witnessSupportUnless(off) },
+    );
+  }),
+);
+
+// A machine that was off when the order was saved joins without anyone editing the order again.
+it.effect(
+  "saving a task asks the machines waiting on the witness again once it returned, and those that answer join",
+  () =>
+    Effect.gen(function* () {
+      const off = yield* Ref.make<ReadonlyArray<string>>([THIRD]);
+      return yield* withService(
+        (service) =>
+          Effect.gen(function* () {
+            const save = (fields: Record<string, unknown>) =>
+              service.upsert(
+                upsertInput({ shared: { excludedEnvironmentIds: [], runOn: "one", ...fields } }),
+                ScheduledTaskService.CHANGED_IN_APP,
+              );
+            const all = [HERE_ENVIRONMENT_ID, THIRD, OTHER];
+            yield* save({ machineOrder: all, witnessEnvironmentId: HERE_ENVIRONMENT_ID });
+            expect((yield* storedMachineOrder(service)).order).toEqual([HERE_ENVIRONMENT_ID, OTHER]);
+            yield* Ref.set(off, []);
+            const joined = yield* membersBecome(service, all);
+            yield* save({});
+            yield* Fiber.join(joined);
+            expect(yield* storedMachineOrder(service)).toEqual({
+              order: all,
+              witness: HERE_ENVIRONMENT_ID,
+              intended: all,
+            });
+          }),
+        [repoProject, plainProject],
+        { peerCheck: witnessSupportUnless(off) },
       );
     }),
 );
@@ -2239,6 +2351,17 @@ it.effect.each([
     off: [VPS],
     runs: false,
   },
+  // The witness alone holds half the members' votes and the tie: had this machine joined them as
+  // it ran, it and the other two would make three of five while the witness ran it too.
+  {
+    name: "a machine waiting on the witness gains no vote by running it, so it and the others without the witness run nothing",
+    order: [VPS, PC, MAC],
+    intended: [VPS, PC, MAC, HERE_ENVIRONMENT_ID],
+    witness: VPS,
+    excluded: [],
+    off: [VPS],
+    runs: false,
+  },
 ] as ReadonlyArray<{
   name: string;
   order: string[];
@@ -2291,6 +2414,7 @@ it.effect.each([
           ranOn: null,
           unconfirmed: true,
         });
+        expect((yield* storedMachineOrder(scenario.service)).order).toEqual(machineOrder);
       }),
     ),
 );
@@ -2690,12 +2814,12 @@ it.effect.each([
     ),
 );
 
-// This machine counts the witness. Machines appended without being asked have not confirmed it, so
-// they wait in their places, with no vote, until they run the task themselves.
+// Machines that join an order with a witness have not confirmed it to the members, which go on
+// counting without them, so they wait in their places, with no vote, until a save asks them.
 it.effect.each([
   { name: "only this machine joins", linked: [] },
   { name: "a linked machine joins too", linked: [THIRD] },
-])("a machine adding itself to an order keeps its witness when $name", ({ linked }) =>
+])("a machine new to an order keeps its witness and waits in it when $name", ({ linked }) =>
   runScenario(null, NO_RUN_THERE, (scenario) =>
     Effect.gen(function* () {
       yield* scenario.service.applyShared(
@@ -2704,35 +2828,34 @@ it.effect.each([
       yield* Ref.set(scenario.linked, linked);
       yield* scenario.tick(DUE + 1_000);
       yield* scenario.settled;
-      const [stored] = (yield* scenario.service.list()).projectMachineOrders ?? [];
-      expect([stored?.order, stored?.witnessEnvironmentId, stored?.intendedOrder]).toEqual([
-        [OTHER, HERE_ENVIRONMENT_ID],
-        OTHER,
-        [OTHER, HERE_ENVIRONMENT_ID, ...linked],
-      ]);
+      expect(yield* storedMachineOrder(scenario.service)).toEqual({
+        order: [OTHER],
+        witness: OTHER,
+        intended: [OTHER, HERE_ENVIRONMENT_ID, ...linked],
+      });
     }),
   ),
 );
 
-it.effect(
-  "a machine waiting on the witness takes its place in the order when it runs the task",
-  () =>
-    runScenario(null, NO_RUN_THERE, (scenario) =>
-      Effect.gen(function* () {
-        const intended = [OTHER, HERE_ENVIRONMENT_ID, THIRD];
-        yield* scenario.service.applyShared(
-          order("2026-09-08T00:00:00.000Z", [OTHER, THIRD], { type: "none" }, OTHER, intended),
-        );
-        yield* scenario.tick(DUE + 1_000);
-        yield* scenario.settled;
-        const [stored] = (yield* scenario.service.list()).projectMachineOrders ?? [];
-        expect([stored?.order, stored?.witnessEnvironmentId, stored?.intendedOrder]).toEqual([
-          intended,
-          OTHER,
-          intended,
-        ]);
-      }),
-    ),
+it.effect("a machine waiting on the witness stays out of the members when it runs the task", () =>
+  runScenario(null, NO_RUN_THERE, (scenario) =>
+    Effect.gen(function* () {
+      const intended = [OTHER, HERE_ENVIRONMENT_ID, THIRD];
+      yield* scenario.service.applyShared(
+        order("2026-09-08T00:00:00.000Z", [OTHER, THIRD], { type: "none" }, OTHER, intended),
+      );
+      yield* scenario.tick(DUE + 1_000);
+      yield* scenario.settled;
+      expect(yield* storedMachineOrder(scenario.service)).toEqual({
+        order: [OTHER, THIRD],
+        witness: OTHER,
+        intended,
+      });
+      const [row] = yield* scenario.sql<{ revision_at: string }>`
+        SELECT revision_at FROM scheduled_task_project_machine_orders`;
+      expect(row?.revision_at).toBe("2026-09-08T00:00:00.000Z");
+    }),
+  ),
 );
 
 // Age never frees a claim: a run still being claimed or started looks idle to the machines

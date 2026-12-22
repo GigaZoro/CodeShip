@@ -482,6 +482,15 @@ describe("machine order helpers", () => {
     expect(mergeMachineOrder([B, A], [A, C, D], [C])).toEqual([B, A, D]);
   });
 
+  // A witness ranked first and off here must not drop behind the machines shown.
+  it("keeps machines not shown ahead of the first shown machine where they were", () => {
+    expect(mergeMachineOrder([A], [C, D, A, B], [B])).toEqual([C, D, A]);
+  });
+
+  it("keeps a machine not shown after the shown machine it followed when that one moves", () => {
+    expect(mergeMachineOrder([C, B, A], [A, D, B, C])).toEqual([C, B, A, D]);
+  });
+
   it.each([
     {
       name: "a reordering keeps machines not shown in their place after it",

@@ -642,7 +642,7 @@ export const ScheduledTaskProjectMachineOrder = Schema.Struct({
   witnessEnvironmentId: Schema.optional(Schema.NullOr(EnvironmentId)),
   /**
    * With a witness: `order` with the machines that have not yet confirmed they count it in their
-   * places. Those wait outside `order`, with no vote, until they run the task or answer a save;
+   * places. Those wait outside `order`, with no vote, until they answer a save that asks them;
    * a machine that predates the witness counts `order` alone. Absent: none waits, or written by a
    * machine before them.
    */

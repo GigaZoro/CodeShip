@@ -215,6 +215,8 @@ export type ScheduledTaskDraft = PromptFileDraft & {
   /** Kept on every machine and synced. The editor lists no machines, so stored exclusions stay as they are. */
   readonly shared: boolean;
   readonly sharedExcludedEnvironmentIds: ReadonlyArray<EnvironmentId>;
+  /** Machines not connected here that the user took out of the project's machine order. */
+  readonly sharedRemovedMachineIds: ReadonlyArray<EnvironmentId>;
   readonly sharedRunOn: ScheduledTaskSharedRunOn;
   readonly schedule: ScheduleDraft;
   readonly runCondition: RunConditionDraft;
@@ -249,6 +251,7 @@ function draftSignature(draft: ScheduledTaskDraft): string {
     draft.catchUpMissedRun,
     draft.shared,
     draft.sharedRunOn,
+    draft.sharedRemovedMachineIds,
     draft.schedule.mode,
     draft.schedule.timeOfDay,
     draft.schedule.runAt,
@@ -300,9 +303,8 @@ export function moveDraftToThread(
   thread: { readonly id: ThreadId; readonly projectId: ProjectId },
 ): ScheduledTaskDraft {
   return {
-    ...draft,
+    ...withDraftProject(draft, thread.projectId),
     threadId: thread.id,
-    projectId: thread.projectId,
     threadMode: draft.threadMode === "new_thread" ? "continue" : draft.threadMode,
   };
 }
@@ -324,7 +326,13 @@ export function changeDraftProject(
   projectId: ProjectId,
 ): ScheduledTaskDraft {
   if (projectId === draft.projectId) return draft;
-  return { ...unbindDraftFromThread(draft), projectId };
+  return withDraftProject(unbindDraftFromThread(draft), projectId);
+}
+
+/** The draft on another project, without the removals it made from the old project's machine order. */
+function withDraftProject(draft: ScheduledTaskDraft, projectId: ProjectId): ScheduledTaskDraft {
+  if (projectId === draft.projectId) return draft;
+  return { ...draft, projectId, sharedRemovedMachineIds: [] };
 }
 
 export function createDraft(
@@ -346,6 +354,7 @@ export function createDraft(
     catchUpMissedRun: null,
     shared: false,
     sharedExcludedEnvironmentIds: [],
+    sharedRemovedMachineIds: [],
     sharedRunOn: "every",
     schedule: DEFAULT_SCHEDULE,
     runCondition: runConditionDraft(null),
@@ -391,6 +400,7 @@ export function editDraft(task: ScheduledTask): ScheduledTaskDraft {
     catchUpMissedRun: task.catchUpMissedRun ?? null,
     shared: task.shared != null,
     sharedExcludedEnvironmentIds: task.shared?.excludedEnvironmentIds ?? [],
+    sharedRemovedMachineIds: [],
     sharedRunOn: task.shared?.runOn ?? "every",
     schedule: scheduleDraftForTask(task),
     runCondition: runConditionDraft(task),

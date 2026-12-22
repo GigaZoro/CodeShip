@@ -560,14 +560,25 @@ export function matchingProjectId(
   return closest?.id ?? open.find((project) => project.title === source.title)?.id ?? "";
 }
 
+/** The draft on another project, without the edits it made to the old project's machine order. */
+export function withDraftProject(draft: DraftState, projectId: string): DraftState {
+  if (projectId === draft.projectId) return draft;
+  return {
+    ...draft,
+    projectId,
+    sharedMachineOrder: null,
+    sharedRemovedMachineIds: [],
+    sharedWitness: null,
+  };
+}
+
 export function moveDraftToThread(
   draft: DraftState,
   thread: { readonly id: ThreadId; readonly projectId: ProjectId },
 ): DraftState {
   return {
-    ...draft,
+    ...withDraftProject(draft, thread.projectId),
     threadId: thread.id,
-    projectId: thread.projectId,
     threadMode: draft.threadMode === "new_thread" ? "continue" : draft.threadMode,
   };
 }
@@ -586,7 +597,7 @@ export function unbindDraftFromThread(draft: DraftState): DraftState {
 
 export function changeDraftProject(draft: DraftState, projectId: string): DraftState {
   if (projectId === draft.projectId) return draft;
-  return { ...unbindDraftFromThread(draft), projectId };
+  return withDraftProject(unbindDraftFromThread(draft), projectId);
 }
 
 /** Threads a task can move to. The current one is left out; the picker always shows it. */

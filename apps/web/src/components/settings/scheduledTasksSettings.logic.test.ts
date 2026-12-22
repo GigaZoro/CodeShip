@@ -34,7 +34,10 @@ import {
   threadScheduledTasks,
   unbindDraftFromThread,
   validateScheduledTasksSearch,
+  withDraftProject,
   withScheduledTaskSheet,
+  changeDraftProject,
+  moveDraftToThread,
 } from "./scheduledTasksSettings.logic";
 
 const laptopId = EnvironmentId.make("laptop");
@@ -346,6 +349,36 @@ describe("fixed-time scheduled tasks", () => {
     expect(scheduleFromDraft(draft)).toEqual({ type: "fixed_time", timeOfDay: "14:30" });
     // A native time input reports "" when it is cleared or only partly filled.
     expect(scheduleFromDraft({ ...draft, timeOfDay: "" })).toBeNull();
+  });
+});
+
+// Each project has its own machine order, so edits of one must not be saved into another.
+describe("the machine order edits in the editor draft", () => {
+  const edited = {
+    ...taskToDraft(legacyTask),
+    sharedMachineOrder: [serverId, laptopId],
+    sharedRemovedMachineIds: [EnvironmentId.make("gone")],
+    sharedWitness: "none" as const,
+  };
+  const cleared = { sharedMachineOrder: null, sharedRemovedMachineIds: [], sharedWitness: null };
+
+  it.each([
+    { name: "picking another project", move: () => changeDraftProject(edited, "project-b") },
+    {
+      name: "moving to a thread of another project",
+      move: () =>
+        moveDraftToThread(edited, {
+          id: ThreadId.make("thread-b"),
+          projectId: ProjectId.make("project-b"),
+        }),
+    },
+    { name: "landing on another machine's project", move: () => withDraftProject(edited, "p2") },
+  ])("are dropped on $name", ({ move }) => {
+    expect(move()).toMatchObject(cleared);
+  });
+
+  it("are kept while the project stays", () => {
+    expect(withDraftProject(edited, edited.projectId)).toBe(edited);
   });
 });
 

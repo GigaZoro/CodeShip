@@ -169,6 +169,7 @@ import {
   WEEKDAY_LABELS,
   taskToDraft,
   unbindDraftFromThread,
+  withDraftProject,
   type DraftState,
   type ScheduleMode,
   type ScheduledTaskSheetView,
@@ -2063,8 +2064,10 @@ function ScheduledTaskEditorForm({
                 if (!next) return;
                 setEnvironmentId(next.environmentId);
                 setDraft((current) => ({
-                  ...unbindDraftFromThread(current),
-                  projectId: projectOnTarget(selectedProject, projectsOn(next.environmentId)),
+                  ...withDraftProject(
+                    unbindDraftFromThread(current),
+                    projectOnTarget(selectedProject, projectsOn(next.environmentId)),
+                  ),
                   // A copy keeps its source's settings; a model the machine lacks falls back to its default.
                   ...(source
                     ? {}

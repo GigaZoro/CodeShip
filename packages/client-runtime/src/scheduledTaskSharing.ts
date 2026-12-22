@@ -548,15 +548,24 @@ export function moveMachine(
 }
 
 /**
- * Saves the edited list without losing the position of machines that are not connected now, other
- * than those the user removed.
+ * The edited list with each stored machine it doesn't show, other than those the user removed,
+ * right after the shown machine it followed in the stored order, or first when none did.
  */
 export function mergeMachineOrder(
   visible: ReadonlyArray<EnvironmentId>,
   stored: ReadonlyArray<EnvironmentId>,
   removed: ReadonlyArray<EnvironmentId> = [],
 ): ReadonlyArray<EnvironmentId> {
-  return [...visible, ...stored.filter((id) => !visible.includes(id) && !removed.includes(id))];
+  const leading: Array<EnvironmentId> = [];
+  const following = new Map<EnvironmentId, Array<EnvironmentId>>();
+  let shownBefore: EnvironmentId | null = null;
+  for (const id of new Set(stored)) {
+    if (visible.includes(id)) shownBefore = id;
+    else if (removed.includes(id)) continue;
+    else if (shownBefore === null) leading.push(id);
+    else following.set(shownBefore, [...(following.get(shownBefore) ?? []), id]);
+  }
+  return [...leading, ...visible.flatMap((id) => [id, ...(following.get(id) ?? [])])];
 }
 
 /**

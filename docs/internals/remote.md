@@ -249,7 +249,7 @@ A **one-machine** task runs each occurrence at most once: when the machines
 can't settle who has it, none runs it. Its project's machine order is a synced
 record of its own. A machine missing from it stores the order with itself and
 its linked machines appended, sorted by id (`defaultScheduledTaskMachineOrder`;
-under a witness the linked machines wait, as below), and the change syncs like any order edit, so every machine counts the same
+under a witness they wait, as below), and the change syncs like any order edit, so every machine counts the same
 members: the stored order minus the machines the task leaves out, plus the
 order's witness (`witnessEnvironmentId`) when it names one in the order. A
 witness the task leaves out keeps no copy and never runs it, but still answers
@@ -282,14 +282,20 @@ without it, so across a split the two sides could both run. An order therefore
 with a witness counts as members (`order`) only the machines that answered, for
 that write, with a protocol that counts the witness (`unconfirmedWitnessSupport`).
 The rest of the ranked list (`intendedOrder`) waits outside `order`, with no
-vote, until it confirms: a waiting machine adds itself when it next plans a task
-of the project, and a save adds every machine it can confirm. A save refuses
-only when the witness can't be confirmed or a machine answers on an older
-protocol, and checks again in its transaction, so a machine that joined the
-order meanwhile waits too. A machine that adds itself to an order with a witness
-joins alone, and its linked machines, like the machines a carried order gains,
-wait; so machines joining, leaving or being off never cost the order its witness
-or its ranks. Clearing the witness makes every machine in the list a member.
+vote, until a save confirms it: a save of the order adds every machine it can
+confirm, and any other save of a one-machine task asks the waiting machines
+again after it returns, so it never waits on one that is off. No machine joins
+on its own when it plans a task: the witness holds half the members' votes, so
+members it doesn't count would let it and the others both hold a quorum. For
+the same reason a save asks a kept witness too, and adds no machine while it
+can't; new members still count only once the order reaches each machine, so a
+split before then can run an occurrence twice. A save refuses only when a new
+witness can't be confirmed or a machine answers on an older protocol, and
+checks again in its transaction, so a machine that joined the order meanwhile
+waits too. A machine that adds itself to an order with a witness, and its
+linked machines, wait like the machines a carried order gains, so machines
+joining, leaving or being off never cost the order its witness or its ranks.
+Clearing the witness makes every machine in the list a member.
 Save-time checks can't see a later downgrade: a machine confirmed at write time
 that later runs an older version and is cut off from every newer machine can
 still run the task alongside them. An older machine still passes the order on
