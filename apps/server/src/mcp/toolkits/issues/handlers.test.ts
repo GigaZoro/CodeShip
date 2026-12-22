@@ -549,8 +549,11 @@ const azureProject: OrchestrationProjectShell = {
 const FOREIGN_KEY = "99";
 
 function azAnswer(args: ReadonlyArray<string>) {
-  if (args[0] === "boards") {
-    const id = args[args.indexOf("--id") + 1]!;
+  // On Windows, AzureDevOpsCli invokes Python with `-X utf8 -IBm azure.cli` ahead of the subcommand.
+  const cli = args.indexOf("azure.cli");
+  const subcommand = cli >= 0 ? args.slice(cli + 1) : args;
+  if (subcommand[0] === "boards") {
+    const id = subcommand[subcommand.indexOf("--id") + 1]!;
     return {
       id: Number(id),
       url: `https://dev.azure.com/acme/_apis/wit/workItems/${id}`,
@@ -564,7 +567,7 @@ function azAnswer(args: ReadonlyArray<string>) {
       },
     };
   }
-  return args.includes("comments") ? { comments: [] } : { value: [] };
+  return subcommand.includes("comments") ? { comments: [] } : { value: [] };
 }
 
 /** The real tracker, process limits and issue service, over an `az` that holds until `gate` opens. */
@@ -697,6 +700,9 @@ describe("linking an Azure DevOps work item", () => {
       const runs = yield* Ref.get(harness.azRuns);
       expect(runs).toHaveLength(1);
       expect(runs[0]).toContain("boards work-item show");
+      expect(
+        azAnswer(["-X", "utf8", "-IBm", "azure.cli", "boards", "work-item", "show", "--id", "7"]),
+      ).toMatchObject({ id: 7, fields: { "System.Title": "Work item 7" } });
     }).pipe(Effect.provide(FeatureFlags.layerTest())),
   );
 
