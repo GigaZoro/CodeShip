@@ -7,3 +7,5 @@
 - Screen readers now announce what a searchable list is for, such as the project filter and the branch picker.
 - File search no longer says "More matches available" when no file matches.
 - A side chat nobody renamed shows its name in your interface language.
+- On mobile, the chat now tells you why the server refused an answer to an approval.
+- A copied chat marks work that is still running or waiting for approval as "(not finished)".

@@ -169,6 +169,17 @@ describe("buildThreadMarkdown", () => {
     expect(markdown).toContain("- Edited `src/a.ts` (stopped)\n- Ran `pnpm dev` (stopped)\n");
   });
 
+  it("marks an edit that still waits for approval and a running command", async () => {
+    const markdown = await build([
+      { ...base("waiting"), type: "file_change", fileName: "src/a.ts" },
+      command("pnpm dev", "running"),
+    ]);
+
+    expect(markdown).toContain(
+      "- Edited `src/a.ts` (not finished)\n- Ran `pnpm dev` (not finished)\n",
+    );
+  });
+
   it("names every file an edit changed, with the old path of a rename", async () => {
     const markdown = await build([
       {

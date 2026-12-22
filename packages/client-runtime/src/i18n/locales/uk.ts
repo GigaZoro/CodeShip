@@ -1778,6 +1778,7 @@ const catalog: MessageCatalog = {
   "{limited} still limited, {failed} could not be released.":
     "Ще обмежено: {limited}, не вдалося зняти призупинення: {failed}.",
   "{line} (failed)": "{line} (невдало)",
+  "{line} (not finished)": "{line} (не завершено)",
   "{line} (stopped)": "{line} (зупинено)",
   "{list}, switch list": "{list}, змінити список",
   "{live} of {total} agents working": "Працюють агенти: {live} із {total}",
