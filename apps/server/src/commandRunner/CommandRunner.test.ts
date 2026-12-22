@@ -3930,9 +3930,14 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           const group = (yield* commandRow(started.taskId))!.pid!;
           // As for a process of another user left alone in the group: the group's signal, which
           // only the stop sends, reaches no member, and the member refuses its own.
+          const groupSignals: Array<string | number | undefined> = [];
+          const retried = yield* Deferred.make<void>();
           const kill = process.kill.bind(process);
           const refused = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
             if (pid !== member && pid !== -group) return kill(pid, signal);
+            // The third stop starts only once the second, the first retry, is over.
+            if (pid === -group && groupSignals.push(signal) === 3)
+              Deferred.doneUnsafe(retried, Effect.void);
             throw Object.assign(new Error(`kill EPERM ${pid}`), { code: "EPERM" });
           });
           yield* Effect.addFinalizer(() => Effect.sync(() => refused.mockRestore()));
@@ -3940,6 +3945,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           yield* withServer(() =>
             Effect.sync(() => NodeFS.writeFileSync(NodePath.join(chat.workspace, "go"), "")).pipe(
               Effect.andThen(Deferred.await(reported)),
+              Effect.andThen(Deferred.await(retried)),
             ),
           ).pipe(
             Effect.provideService(
@@ -3952,6 +3958,14 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             (yield* taskOf(chat.threadId, started.taskId))?.result ?? "",
             `process ${member} (runs as another user, which CodeShip may not signal)`,
           );
+          // A stop that waits for the group asks it again with signal 0 until the grace is over.
+          assert.deepEqual(groupSignals.slice(0, 3), ["SIGTERM", "SIGTERM", "SIGTERM"]);
+          const row = yield* commandRow(started.taskId);
+          assert.match(
+            row?.stop_leftovers ?? "",
+            new RegExp(`^left ${member} \\d+ runs as another user`),
+          );
+          assert.isNull(row?.delivered_at);
         }),
     );
 
