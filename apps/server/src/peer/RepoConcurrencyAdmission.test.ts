@@ -2096,58 +2096,56 @@ describe("RepoConcurrencyAdmission.check", () => {
           const input = { projectId: TARGET_PROJECT_ID, checkoutPath: "/wt/codeship" };
           const check = yield* admission.check(input);
           assert.isFalse(check.allowed);
-          freeBytes = GIB - 1;
+          freeBytes = 4096;
           const reservation = yield* admission.withReservation(input, () => Effect.die("started"));
           assert.isFalse(reservation.admitted);
           for (const [decision, bytes] of [
             [check, 0],
-            [reservation.decision, GIB - 1],
+            [reservation.decision, 4096],
           ] as const) {
             const failure = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision);
             assert.deepInclude(failure, { code: "disk_full", freeBytes: bytes });
             assert.include(failure.message, `${bytes} bytes`);
             assert.notInclude(failure.message, "concurrency limit");
           }
-          freeBytes = GIB;
+          freeBytes = 32 * 1024 ** 2;
           assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
         }).pipe(Effect.provide(layer));
       }),
   );
 
-  it.effect(
-    "reserves the machine disk floor for checkouts and lets a new chat reuse the project",
-    () =>
-      Effect.gen(function* () {
-        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-        const input = { projectId: NONGIT_PROJECT_ID };
-        const failure = yield* admission.check({ ...input, createsWorktree: true });
-        assert.isFalse(failure.allowed);
-        assert.include(
-          RepoConcurrencyAdmission.formatRepoConcurrencyFailure(failure).message,
-          "93 GiB",
-        );
-        assert.isTrue((yield* admission.check(input)).allowed);
-        assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
-        assert.isTrue((yield* admission.check({ ...input, checkoutPath: "/existing" })).allowed);
-        assert.isTrue((yield* admission.check({ ...input, scheduledPurpose: "drain" })).allowed);
-        assert.isTrue(
-          (yield* admission.check({ ...input, wakeThreadId: ThreadId.make("existing") })).allowed,
-        );
-      }).pipe(
-        Effect.provide(
-          makeAdmissionLayer({
-            options: { worktreesDirectory: Effect.succeed("/checkout") },
-            statfs: async () => ({
-              blocks: 930 * GIB,
-              bsize: 1,
-              bavail: 20 * GIB,
-              volumeId: "disk",
-              floorBytes: 93 * GIB,
-              reservationBytes: 4 * GIB,
-            }),
+  it.effect("reserves rollback space for checkouts and lets a new chat reuse the project", () =>
+    Effect.gen(function* () {
+      const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+      const input = { projectId: NONGIT_PROJECT_ID };
+      const failure = yield* admission.check({ ...input, createsWorktree: true });
+      assert.isFalse(failure.allowed);
+      assert.include(
+        RepoConcurrencyAdmission.formatRepoConcurrencyFailure(failure).message,
+        "93 GiB",
+      );
+      assert.isTrue((yield* admission.check(input)).allowed);
+      assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
+      assert.isTrue((yield* admission.check({ ...input, checkoutPath: "/existing" })).allowed);
+      assert.isTrue((yield* admission.check({ ...input, scheduledPurpose: "drain" })).allowed);
+      assert.isTrue(
+        (yield* admission.check({ ...input, wakeThreadId: ThreadId.make("existing") })).allowed,
+      );
+    }).pipe(
+      Effect.provide(
+        makeAdmissionLayer({
+          options: { worktreesDirectory: Effect.succeed("/checkout") },
+          statfs: async () => ({
+            blocks: 930 * GIB,
+            bsize: 1,
+            bavail: 20 * GIB,
+            volumeId: "disk",
+            rollbackBytes: 93 * GIB,
+            reservationBytes: 4 * GIB,
           }),
-        ),
+        }),
       ),
+    ),
   );
 
   it.effect(
@@ -2178,7 +2176,7 @@ describe("RepoConcurrencyAdmission.check", () => {
               bsize: 1,
               bavail: 15 * GIB,
               volumeId: "disk",
-              floorBytes: 10 * GIB,
+              rollbackBytes: 10 * GIB,
               reservationBytes: 4 * GIB,
             }),
           }),
@@ -2214,7 +2212,7 @@ describe("RepoConcurrencyAdmission.check", () => {
       const input = { projectId: NONGIT_PROJECT_ID, checkoutPath };
       yield* Effect.gen(function* () {
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-        assert.deepEqual((yield* admission.check(input)).diskShortage, {
+        assert.deepInclude((yield* admission.check(input)).diskShortage, {
           volume: "repository",
           freeBytes: 7,
         });
@@ -2315,7 +2313,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           assert.isTrue(yield* Deferred.isDone(result));
         }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
         yield* slot.withPermit(Effect.void);
-        assert.deepEqual((yield* Fiber.join(fiber)).diskShortage, {
+        assert.deepInclude((yield* Fiber.join(fiber)).diskShortage, {
           volume: "worktree",
           freeBytes: 0,
         });
@@ -2392,7 +2390,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         };
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
         const refusal = yield* admission.check(input);
-        assert.deepEqual(refusal.diskShortage, { volume: "repository", freeBytes: 42 });
+        assert.deepInclude(refusal.diskShortage, { volume: "repository", freeBytes: 42 });
         const held = yield* admission.withReservation(input, () => Effect.die("started"));
         assert.isFalse(held.admitted);
         assert.deepEqual(held.decision.diskShortage, refusal.diskShortage);
@@ -2421,7 +2419,7 @@ describe("RepoConcurrencyAdmission.check", () => {
       assert.isTrue((yield* admission.check(input)).allowed);
       assert.isTrue((yield* admission.withReservation(input, () => Effect.void)).admitted);
       const shared = { projectId: TARGET_PROJECT_ID };
-      assert.deepEqual((yield* admission.check(shared)).diskShortage, {
+      assert.deepInclude((yield* admission.check(shared)).diskShortage, {
         volume: "repository",
         freeBytes: 0,
       });
@@ -2454,7 +2452,12 @@ describe("RepoConcurrencyAdmission.check", () => {
         assert.isTrue((yield* admission.check(input)).allowed);
         const refusal = yield* admission.check({ ...input, createsWorktree: true });
         assert.isFalse(refusal.allowed);
-        assert.deepEqual(refusal.diskShortage, { volume: "worktree", freeBytes: 100 });
+        assert.deepInclude(
+          refusal.diskShortage,
+          repository === "unreadable"
+            ? { volume: "repository", unavailable: true }
+            : { volume: "worktree", freeBytes: 100 },
+        );
       }).pipe(
         Effect.provide(
           makeAdmissionLayer({

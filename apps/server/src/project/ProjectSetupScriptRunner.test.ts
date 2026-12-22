@@ -49,6 +49,17 @@ const openSnapshot = (history: string): TerminalSessionSnapshot => ({
 });
 
 const makeHarness = Effect.fn(function* (options: {
+  readonly beforeWrite?: (
+    pid: number | null,
+    meta?: {
+      readonly jobControlSafe: boolean;
+      readonly lockFile: string | null;
+      readonly envMarker: boolean;
+    },
+  ) => Effect.Effect<boolean>;
+  readonly setupLockFile?: string;
+  readonly setupAttemptToken?: string;
+  readonly confirmStop?: Effect.Effect<boolean>;
   readonly command?: string;
   readonly history?: string;
   readonly opening?: Deferred.Deferred<void>;
@@ -100,6 +111,18 @@ const makeHarness = Effect.fn(function* (options: {
           }),
         ),
       ),
+    closeAndConfirmStopped: () =>
+      Effect.sync(() => {
+        closes += 1;
+        session = undefined;
+      }).pipe(
+        Effect.andThen(
+          Effect.forEach([...listeners], (listener) => listener({ ...event, type: "closed" }), {
+            discard: true,
+          }),
+        ),
+        Effect.andThen(options.confirmStop ?? Effect.succeed(true)),
+      ),
     closeIdle: () => Effect.void,
     closeOnSettle: () => Effect.void,
   });
@@ -132,6 +155,9 @@ const makeHarness = Effect.fn(function* (options: {
   );
   const start = runner.runForThread({
     threadId,
+    ...(options.beforeWrite ? { beforeWrite: options.beforeWrite } : {}),
+    ...(options.setupLockFile ? { setupLockFile: options.setupLockFile } : {}),
+    ...(options.setupAttemptToken ? { setupAttemptToken: options.setupAttemptToken } : {}),
     worktreePath: "/repo/.t3/worktrees/feature",
     observeCompletion: { onOutputLine: (line) => Queue.offer(outputLines, line) },
     project: {
@@ -213,7 +239,7 @@ describe("ProjectSetupScriptRunner", () => {
           bsize: 1024 ** 3,
           bavail: 15,
           volumeId: "disk",
-          floorBytes: 10 * 1024 ** 3,
+          rollbackBytes: 10 * 1024 ** 3,
           reservationBytes: 4 * 1024 ** 3,
         })),
         Effect.provide(NodeServices.layer),
@@ -252,7 +278,7 @@ describe("ProjectSetupScriptRunner", () => {
           bsize: 1024 ** 3,
           bavail: 15,
           volumeId: "disk",
-          floorBytes: 10 * 1024 ** 3,
+          rollbackBytes: 10 * 1024 ** 3,
           reservationBytes: 4 * 1024 ** 3,
         })),
         Effect.provide(NodeServices.layer),
@@ -363,6 +389,152 @@ describe("ProjectSetupScriptRunner", () => {
       yield* emit({ ...event, type: "output", data: `${sentinel}0\r\n% ` });
       expect(yield* completion).toMatchObject({ exitCode: 0 });
     }),
+  );
+
+  it.effect("does not write a command if the checkout claim changed during terminal startup", () =>
+    Effect.gen(function* () {
+      const seenCalls: Array<{
+        pid: number | null;
+        meta:
+          | {
+              readonly jobControlSafe: boolean;
+              readonly lockFile: string | null;
+              readonly envMarker: boolean;
+            }
+          | undefined;
+      }> = [];
+      const harness = yield* makeHarness({
+        setupLockFile: "/tmp/t3-setup-attempt.lock",
+        setupAttemptToken: "attempt-token-1",
+        beforeWrite: (pid, meta) =>
+          Effect.sync(() => {
+            seenCalls.push({ pid, meta });
+            return false;
+          }),
+      });
+      const result = yield* harness.start;
+      expect(result.status).toBe("started");
+      yield* harness.emit({ ...event, type: "output", data: "\x1b[?2004h" });
+      yield* TestClock.adjust("1 minute");
+      expect(seenCalls).toEqual([
+        {
+          pid: 123,
+          meta: {
+            jobControlSafe: true,
+            lockFile: "/tmp/t3-setup-attempt.lock",
+            envMarker: true,
+          },
+        },
+      ]);
+      expect(yield* Queue.size(harness.writes)).toBe(0);
+      if (result.status === "started") expect((yield* result.completion!).exitCode).toBeNull();
+    }),
+  );
+
+  it.effect(
+    "wraps POSIX, PowerShell, Fish, and Nushell setup commands with the per-attempt env marker",
+    () =>
+      Effect.gen(function* () {
+        const posixHarness = yield* makeHarness({
+          setupLockFile: "/tmp/t3-setup'lock.file",
+          setupAttemptToken: "tok_posix_123",
+        });
+        expect((yield* posixHarness.start).status).toBe("started");
+        yield* posixHarness.emit({ ...event, type: "output", data: "\r\n% \x1b[?2004h" });
+        const posixWritten = yield* Queue.take(posixHarness.writes);
+        expect(posixWritten).toContain("set +m");
+        expect(posixWritten).toContain("export T3_SETUP_ATTEMPT_TOKEN='tok_posix_123'");
+        expect(posixWritten).toContain("9>'/tmp/t3-setup'\\''lock.file'");
+
+        const pwshHarness = yield* makeHarness({
+          shell: "powershell.exe",
+          setupAttemptToken: "tok_pwsh_123",
+        });
+        expect((yield* pwshHarness.start).status).toBe("started");
+        const pwshWritten = yield* Queue.take(pwshHarness.writes);
+        expect(pwshWritten).toContain("$env:T3_SETUP_ATTEMPT_TOKEN = 'tok_pwsh_123'");
+
+        const fishHarness = yield* makeHarness({
+          shell: "/usr/bin/fish",
+          setupAttemptToken: "tok_fish_123",
+        });
+        expect((yield* fishHarness.start).status).toBe("started");
+        yield* fishHarness.emit({ ...event, type: "output", data: "\x1b[?2004h" });
+        const fishWritten = yield* Queue.take(fishHarness.writes);
+        expect(fishWritten).toContain("set -lx T3_SETUP_ATTEMPT_TOKEN 'tok_fish_123'");
+
+        const nuHarness = yield* makeHarness({
+          shell: "/usr/bin/nu",
+          setupAttemptToken: "tok_nu_123",
+        });
+        expect((yield* nuHarness.start).status).toBe("started");
+        yield* nuHarness.emit({ ...event, type: "output", data: "\x1b[?2004h" });
+        const nuWritten = yield* Queue.take(nuHarness.writes);
+        expect(nuWritten).toContain("$env.T3_SETUP_ATTEMPT_TOKEN = 'tok_nu_123'");
+      }),
+  );
+
+  it.effect(
+    "refuses to start a new setup when the previous setup terminal is not confirmed stopped",
+    () =>
+      Effect.gen(function* () {
+        const harness = yield* makeHarness({ confirmStop: Effect.succeed(false) });
+        const failure = yield* harness.start.pipe(Effect.flip);
+        expect(failure._tag).toBe("ProjectSetupScriptOperationError");
+        expect(harness.opens).toEqual([]);
+        expect(yield* Queue.size(harness.writes)).toBe(0);
+      }),
+  );
+
+  it.effect.each(["cancel", "early exit"] as const)(
+    "%s waits for a running claim check and then writes nothing",
+    (ending) =>
+      Effect.gen(function* () {
+        const checking = yield* Deferred.make<void>();
+        const decide = yield* Deferred.make<void>();
+        const harness = yield* makeHarness({
+          beforeWrite: () =>
+            Deferred.succeed(checking, undefined).pipe(
+              Effect.andThen(Deferred.await(decide)),
+              Effect.as(true),
+              Effect.uninterruptible,
+            ),
+        });
+        const result = yield* harness.start;
+        yield* Effect.addFinalizer(() => Deferred.succeed(decide, undefined).pipe(Effect.asVoid));
+        if (result.status !== "started" || !result.cancel || !result.completion)
+          return assert.fail("no cancel or completion");
+        const { cancel, completion } = result;
+        yield* harness.emit({ ...event, type: "output", data: "\r\n% \x1b[?2004h" });
+        yield* Deferred.await(checking);
+        let finished = false;
+        const waiting = yield* (
+          ending === "cancel"
+            ? cancel.pipe(
+                Effect.tap((confirmed) => Effect.sync(() => expect(confirmed).toBe(true))),
+                Effect.as<number | null | undefined>(undefined),
+              )
+            : completion.pipe(Effect.map((done) => done.exitCode))
+        ).pipe(
+          Effect.tap(() =>
+            Effect.sync(() => {
+              finished = true;
+            }),
+          ),
+          Effect.forkChild({ startImmediately: true }),
+        );
+        if (ending === "early exit") {
+          yield* harness.emit({ ...event, type: "exited", exitCode: 1, exitSignal: null });
+        }
+        yield* TestClock.adjust("1 second");
+        expect(finished).toBe(false);
+        yield* Deferred.succeed(decide, undefined);
+        const exitCode = yield* Fiber.join(waiting);
+        expect(finished).toBe(true);
+        if (ending === "early exit") expect(exitCode).toBeNull();
+        yield* TestClock.adjust("1 minute");
+        expect(yield* Queue.size(harness.writes)).toBe(0);
+      }),
   );
 
   it.effect("drops whole escape sequences from output lines", () =>

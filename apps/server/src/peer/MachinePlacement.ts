@@ -59,7 +59,7 @@ import type * as PeerLinks from "./PeerLinks.ts";
 import type * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
-import { gitObjectIdPattern, SAVED_WORK_PREFIX } from "../workspace/WorktreeOwnershipStore.ts";
+import { verifiedAutomaticPush } from "../workspace/worktreeProvenance.ts";
 import {
   isCheckOrTestCommand,
   isLandCommand,
@@ -183,7 +183,12 @@ export interface ResolveAutomaticPlacementInput {
   readonly projects: Pick<ProjectService.ProjectService["Service"], "getWithRepositoryIdentity">;
   /** `pushCurrentBranch` publishes an unpushed parent branch once a peer wins; without it, that work stays here. */
   readonly git: Pick<GitVcsDriver.GitVcsDriver["Service"], "execute"> &
-    Partial<Pick<GitVcsDriver.GitVcsDriver["Service"], "pushCurrentBranch" | "resolvePushTarget">>;
+    Partial<
+      Pick<
+        GitVcsDriver.GitVcsDriver["Service"],
+        "pushCurrentBranch" | "resolvePushTarget" | "executeRemote"
+      >
+    >;
   readonly probeTimeout?: Duration.Input;
 }
 
@@ -1679,8 +1684,8 @@ const isRevisionPushedAt = (
 type PublishGit = ResolveAutomaticPlacementInput["git"];
 interface UnpublishedBranch {
   readonly cwd: string;
-  readonly revision: string;
   readonly branch: string;
+  readonly automatic: GitVcsDriver.GitAutomaticPush;
 }
 
 const isDefaultBranchName = (name: string, defaultBranches: ReadonlyArray<string>) =>
@@ -1728,46 +1733,8 @@ const readPublishableBranch = Effect.fn("MachinePlacement.readPublishableBranch"
     if (target === null || isDefaultBranchName(target.branchName, defaultBranches)) {
       return undefined;
     }
-    // Resuming work does not authorize publishing it. A pin already on the destination
-    // should not prevent placement of every later branch descended from it.
-    const env = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "", GIT_NO_REPLACE_OBJECTS: "1" };
-    const saved = yield* git.execute({
-      operation: "MachinePlacement.readSavedWork",
-      cwd,
-      args: ["for-each-ref", "--merged=HEAD", "--format=%(objectname)", SAVED_WORK_PREFIX],
-      env,
-    });
-    if (saved.stdoutTruncated || saved.stderrTruncated || saved.stderr.trim()) return undefined;
-    if (saved.stdout.trim()) {
-      const tips = new Set(saved.stdout.trim().split(/\r?\n/));
-      if (
-        !/^[\w.-]+$/.test(target.remoteName) ||
-        ![...tips].every((tip) => gitObjectIdPattern.test(tip))
-      )
-        return undefined;
-      const privateWork = yield* git.execute({
-        operation: "MachinePlacement.checkSavedWorkAtDestination",
-        cwd,
-        args: [
-          "rev-list",
-          "--max-count=1",
-          "--not",
-          `--remotes=${target.remoteName}`,
-          "--not",
-          "--stdin",
-        ],
-        env,
-        stdin: [...tips].join("\n") + "\n",
-      });
-      if (
-        privateWork.stdoutTruncated ||
-        privateWork.stderrTruncated ||
-        privateWork.stdout.trim() ||
-        privateWork.stderr.trim()
-      )
-        return undefined;
-    }
-    return branch;
+    const automatic = yield* verifiedAutomaticPush(git, cwd, branch, target);
+    return automatic ? { cwd, branch, automatic } : undefined;
   });
   return yield* fallbackOnNonInterrupt(
     readable.pipe(
@@ -1784,11 +1751,22 @@ const publishParentBranch = Effect.fn("MachinePlacement.publishParentBranch")(fu
   git: PublishGit,
   unpublished: UnpublishedBranch,
 ) {
-  const { cwd, revision, branch } = unpublished;
+  const { cwd, branch, automatic } = unpublished;
   const { pushCurrentBranch } = git;
   if (pushCurrentBranch === undefined) return false;
-  const published = pushCurrentBranch(cwd, branch).pipe(
-    Effect.andThen(isRevisionPushedAt(git, cwd, revision)),
+  // Peer probes can outlast a save, rewrite or a change of push destination.
+  const current = yield* readPublishableBranch(git, cwd);
+  if (
+    !current ||
+    current.branch !== branch ||
+    current.automatic.head !== automatic.head ||
+    current.automatic.remoteName !== automatic.remoteName ||
+    current.automatic.branchName !== automatic.branchName ||
+    current.automatic.urlDigest !== automatic.urlDigest
+  )
+    return false;
+  const published = pushCurrentBranch(cwd, branch, { automatic }).pipe(
+    Effect.andThen(isRevisionPushedAt(git, cwd, automatic.head)),
     Effect.timeoutOption(BRANCH_PUBLISH_TIMEOUT),
     Effect.flatMap(
       Option.match({
@@ -1892,7 +1870,7 @@ const placeOnLeastLoadedPeer = Effect.fn("MachinePlacement.placeOnLeastLoadedPee
           ? yield* readPublishableBranch(git, cwd)
           : undefined;
       if (branch === undefined) return undefined;
-      unpublished = { cwd, revision: commitSha ?? revision, branch };
+      unpublished = branch;
     }
   }
 

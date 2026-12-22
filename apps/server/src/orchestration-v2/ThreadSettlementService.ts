@@ -51,6 +51,7 @@ import {
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as WorktreeOwnershipStore from "../workspace/WorktreeOwnershipStore.ts";
+import { canAutomaticallyPublish } from "../workspace/worktreeProvenance.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
@@ -767,19 +768,23 @@ export const make = Effect.gen(function* () {
     if (
       action !== "open-pull-request" ||
       work.refName === null ||
-      !(yield* gitWorkflow.localStatus({ cwd })).hasPrimaryRemote
+      !(yield* gitWorkflow.localStatus({ cwd })).hasPrimaryRemote ||
+      !(yield* canAutomaticallyPublish(gitDriver, cwd, work.refName))
     ) {
       return hold(UNMERGED_WORK_RECHECK_MS);
     }
     const uuid = yield* random.uuidV4();
     const opened = yield* gitWorkflow
-      .runStackedAction({
-        actionId: `auto-settle:${thread.id}:${uuid}`,
-        cwd,
-        action: "commit_push_pr",
-        threadId: thread.id,
-        projectId: thread.projectId,
-      })
+      .runStackedAction(
+        {
+          actionId: `auto-settle:${thread.id}:${uuid}`,
+          cwd,
+          action: "commit_push_pr",
+          threadId: thread.id,
+          projectId: thread.projectId,
+        },
+        { automaticBranch: work.refName },
+      )
       .pipe(
         Effect.tap((result) =>
           linkCreatedPullRequest({
@@ -852,12 +857,6 @@ export const make = Effect.gen(function* () {
       }
       const workspace = yield* ownership.getWorkspace(thread.worktreePath);
       if (
-        workspace?.releaseStage &&
-        workspace.durableRef?.startsWith(WorktreeOwnershipStore.SAVED_WORK_PREFIX)
-      ) {
-        return uncertain("the checkout is saved for later");
-      }
-      if (
         workspace !== null &&
         ((workspace.projectId !== null && workspace.projectId !== thread.projectId) ||
           (workspace.branch !== null && workspace.branch !== thread.branch) ||
@@ -865,8 +864,32 @@ export const make = Effect.gen(function* () {
           workspace.state === "releasing")
       )
         return uncertain("the workspace identity or state is ambiguous");
-      const recordedTip = workspace?.lastKnownHeadSha ?? null;
-      if (recordedTip !== null) {
+      let recordedTip = workspace?.lastKnownHeadSha ?? null;
+      if (
+        workspace?.releaseStage &&
+        workspace.durableRef?.startsWith(WorktreeOwnershipStore.SAVED_WORK_PREFIX)
+      ) {
+        // Automatic unloading keeps the chat's settlement policy. An explicit save stays parked.
+        const receipt =
+          workspace.state === "released" &&
+          workspace.releaseStage === "released" &&
+          workspace.requestJson !== null
+            ? yield* WorktreeOwnershipStore.decodeReleaseRequest(workspace.requestJson).pipe(
+                Effect.option,
+              )
+            : Option.none();
+        if (
+          Option.isNone(receipt) ||
+          !receipt.value.savedWork?.automatic ||
+          receipt.value.durableRef !== workspace.durableRef ||
+          receipt.value.worktreePath !== workspace.canonicalPath ||
+          receipt.value.threadId !== thread.id ||
+          receipt.value.branch !== thread.branch ||
+          receipt.value.savedWork.projectId !== thread.projectId
+        )
+          return uncertain("the checkout has no matching automatic release for this chat");
+        recordedTip = receipt.value.head;
+      } else if (recordedTip !== null) {
         const owners = yield* ownership.listOwners(thread.worktreePath);
         if (
           !owners.some(

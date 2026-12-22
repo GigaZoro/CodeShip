@@ -99,6 +99,7 @@ import { detachStackFrame } from "./detachStackFrame.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
+import { verifiedAutomaticPush } from "../workspace/worktreeProvenance.ts";
 import * as SourceControlProvider from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
@@ -108,6 +109,7 @@ export interface GitActionProgressReporter {
 }
 
 export interface GitRunStackedActionOptions {
+  readonly automaticBranch?: string;
   readonly actionId?: string;
   readonly progressReporter?: GitActionProgressReporter;
 }
@@ -1012,8 +1014,30 @@ export const make = Effect.gen(function* () {
   const pushCurrentBranch = Effect.fn("GitManager.pushCurrentBranch")(function* (
     cwd: string,
     branch: string | null,
+    automaticBranch?: string,
   ) {
-    const result = yield* gitCore.pushCurrentBranch(cwd, branch);
+    let automatic: GitVcsDriver.GitAutomaticPush | null = null;
+    if (automaticBranch !== undefined) {
+      const details = yield* gitCore.statusDetailsRemote(cwd, {
+        refreshUpstream: false,
+        includeAheadOfDefault: false,
+      });
+      const target =
+        branch === automaticBranch && details.branch === branch
+          ? yield* gitCore.resolvePushTarget(cwd, { branch, hasUpstream: details.hasUpstream })
+          : null;
+      if (target) automatic = yield* verifiedAutomaticPush(gitCore, cwd, automaticBranch, target);
+      if (!automatic)
+        return yield* new GitCommandError({
+          operation: "pushCurrentBranch",
+          command: "push",
+          cwd,
+          detail: "Could not verify automatic publication of this branch.",
+        });
+    }
+    const result = automatic
+      ? yield* gitCore.pushCurrentBranch(cwd, branch, { automatic })
+      : yield* gitCore.pushCurrentBranch(cwd, branch);
     if (result.status === "pushed" && result.branch) {
       yield* shareBranchBase(cwd, result.branch);
     }
@@ -4553,7 +4577,9 @@ export const make = Effect.gen(function* () {
               })
               .pipe(
                 Effect.tap(() => Ref.set(currentPhase, Option.some("push"))),
-                Effect.flatMap(() => pushCurrentBranch(input.cwd, currentBranch)),
+                Effect.flatMap(() =>
+                  pushCurrentBranch(input.cwd, currentBranch, options?.automaticBranch),
+                ),
               )
           : { status: "skipped_not_requested" as const };
 

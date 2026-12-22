@@ -1801,6 +1801,7 @@ export const StorageCleanupReportEntry = Schema.Struct({
   projectPath: Schema.NullOr(Schema.String).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   threadId: Schema.NullOr(ThreadId),
   threadTitle: Schema.NullOr(Schema.String),
+  retainedBytes: Schema.optionalKey(Schema.Number),
   bytes: Schema.NullOr(Schema.Number).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
   files: Schema.NullOr(Schema.Number).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
 });
@@ -1820,6 +1821,14 @@ export const StorageCleanupReport = Schema.Struct({
     }),
   ),
   omittedCount: Schema.Number,
+  retiredBranches: Schema.optionalKey(Schema.Number),
+  worktreeVolume: Schema.optionalKey(
+    Schema.Struct({
+      beforeAvailableBytes: Schema.Number,
+      afterAvailableBytes: Schema.Number,
+      netAvailableBytes: Schema.Number,
+    }),
+  ),
   bytesFreed: Schema.Number.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
 });
 export type StorageCleanupReport = typeof StorageCleanupReport.Type;

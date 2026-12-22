@@ -412,7 +412,7 @@ export const layer: Layer.Layer<
       const reserved =
         worktreePath != null && (yield* workspaceGuard.isReservedCheckout(worktreePath));
       if (reserved) {
-        // Turn start owns release recovery, including setup and the association with saved files.
+        // WorkspaceGuard can restore the exact saved source. Delivered work still needs turn setup.
         // Rollback may use a separately registered replacement only after the same identity check.
         const recoveryRequired = (cause?: unknown) =>
           new CheckpointRollbackExecutionError({
@@ -445,7 +445,7 @@ export const layer: Layer.Layer<
           }),
           config.dbPath,
         ).pipe(Effect.mapError(recoveryRequired));
-        if (receipt) return yield* recoveryRequired();
+        if (receipt && !receipt.request.savedWork) return yield* recoveryRequired();
       }
 
       const isolated = isCheckpointRestoreIsolated(context.thread, scope, taskFolder, {

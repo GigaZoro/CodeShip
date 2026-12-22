@@ -41,8 +41,10 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { gitFailureFacts, makeWorktreeSpaceCheck } from "../vcs/GitVcsDriverCore.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import { retireSavedWorkPin } from "../workspace/worktreeProvenance.ts";
 import {
   type CheckoutRecoveryOptions,
+  decodeReleaseRequest,
   finishInterruptedRemoval,
   finishWindowsSetupRemoval,
   type ReleaseRequest,
@@ -163,6 +165,11 @@ export class GitWorkflowService extends Context.Service<
       request: ReleaseRequest,
       receipt: string,
     ) => Effect.Effect<boolean, GitCommandError>;
+    readonly retireSavedWorkPin: (
+      contents: string,
+      projectRoot: string,
+      stateDir: string,
+    ) => Effect.Effect<boolean>;
     readonly createWorktree: (
       input: VcsCreateWorktreeInput,
       options?: GitVcsDriver.CreateWorktreeOptions & {
@@ -480,6 +487,15 @@ export const make = Effect.gen(function* () {
       ensureGit(operation, input.cwd).pipe(Effect.andThen(run(input)));
 
   return GitWorkflowService.of({
+    retireSavedWorkPin: Effect.fn("GitWorkflowService.retireSavedWorkPin")(
+      function (contents, projectRoot, stateDir) {
+        return decodeReleaseRequest(contents).pipe(
+          Effect.flatMap((request) => retireSavedWorkPin(request, projectRoot, stateDir)),
+          Effect.provide(worktreeContext),
+          Effect.orElseSucceed(() => false),
+        );
+      },
+    ),
     repositoryRoot: Effect.fn("GitWorkflowService.repositoryRoot")(function (cwd) {
       return registry.detect({ cwd }).pipe(
         Effect.map((handle) => (handle?.kind === "git" ? handle.repository.rootPath : null)),
