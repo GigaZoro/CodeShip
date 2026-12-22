@@ -4,6 +4,7 @@ import * as Effect from "effect/Effect";
 
 import { parseRemoteNamesInGitOrder } from "../git/remoteRefs.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { isLostConnection } from "../vcs/GitVcsDriverCore.ts";
 
 type Driver = GitVcsDriver.GitVcsDriver["Service"];
 
@@ -14,6 +15,8 @@ const TRACKED_BRANCHES_ASKED = 16;
 const LOOK_FETCHES_FOR_MS = 2 * 60_000;
 // A remote that gave no answer is left alone this long, so idle chats do not each wait for it.
 const SILENT_REMOTE_REST_MS = 10 * 60_000;
+// Git has many words for a remote that never answers, so any failure this slow counts as silence.
+const SILENT_AFTER_MS = 10_000;
 
 // A changed wall clock must neither stretch nor cut these waits.
 const monotonicMillis = Clock.monotonicTimeNanos.pipe(Effect.map((ns) => Number(ns / 1_000_000n)));
@@ -61,17 +64,15 @@ const askRemote = Effect.fnUntraced(function* <A>(
       detail: "The remote gave no answer a moment ago.",
     });
   }
+  const askedAtMs = yield* monotonicMillis;
   return yield* ask.pipe(
-    Effect.tapError(({ reason }) =>
-      reason === "timed_out" || reason === "remote_unreachable"
-        ? Effect.all([remoteKey, monotonicMillis]).pipe(
-            Effect.map(([key, failedAtMs]) =>
-              silentUntilMs.set(key, failedAtMs + SILENT_REMOTE_REST_MS),
-            ),
-            // Without a key the remote is only asked again; the first failure is the one to report.
-            Effect.ignore,
-          )
-        : Effect.void,
+    Effect.tapError((error) =>
+      Effect.gen(function* () {
+        const failedAtMs = yield* monotonicMillis;
+        if (!isLostConnection(error) && failedAtMs - askedAtMs < SILENT_AFTER_MS) return;
+        silentUntilMs.set(yield* remoteKey, failedAtMs + SILENT_REMOTE_REST_MS);
+        // Without a key the remote is only asked again; the first failure is the one to report.
+      }).pipe(Effect.ignore),
     ),
   );
 });

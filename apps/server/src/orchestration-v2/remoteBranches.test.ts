@@ -5,19 +5,20 @@ import * as TestClock from "effect/testing/TestClock";
 import { ChildProcessSpawner } from "effect/process";
 
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { GIT_REMOTE_UNREACHABLE_DETAIL } from "../vcs/GitVcsDriverCore.ts";
 import { findRemoteCopy } from "./remoteBranches.ts";
 
 const COMMIT = "a".repeat(40);
 const MAIN_TIP = "b".repeat(40);
 const FEATURE_TIP = "c".repeat(40);
 
-const failWith = (reason?: GitCommandFailureReason) =>
+const failWith = (reason?: GitCommandFailureReason, detail = "failed") =>
   Effect.fail(
     new GitCommandError({
       operation: "test.remoteBranches",
       command: "git",
       cwd: "/checkout",
-      detail: "failed",
+      detail,
       ...(reason === undefined ? {} : { reason }),
     }),
   );
@@ -79,44 +80,60 @@ const fakeRepository = (options: {
   return { look, calls };
 };
 
-it.effect.each(["timed_out", "remote_unreachable"] as const)(
-  "asks a remote that gave no answer (%s) again only after ten minutes",
+it.effect.each([
+  {
+    how: "refused the connection",
+    listing: () => failWith(undefined, GIT_REMOTE_UNREACHABLE_DETAIL),
+  },
+  {
+    how: "ran into the time limit",
+    listing: () => TestClock.adjust("30 seconds").pipe(Effect.andThen(failWith("timed_out"))),
+  },
+  {
+    how: "failed after a long wait, whatever Git calls it",
+    listing: () => TestClock.adjust("10 seconds").pipe(Effect.andThen(failWith())),
+  },
+])("asks a remote that $how again only after ten minutes", ({ how, listing }) =>
+  Effect.gen(function* () {
+    const silent = fakeRepository({ name: `silent: ${how}`, listing });
+    assert.equal((yield* silent.look()).status, "unknown");
+    // Another checkout of the repository has the same remote.
+    yield* TestClock.adjust("9 minutes");
+    assert.equal((yield* silent.look("/another-checkout")).status, "unknown");
+    assert.equal(silent.calls.listings, 1);
+    // Another repository's remote of that name is another remote.
+    const answering = fakeRepository({ name: `answering: ${how}` });
+    assert.deepEqual(yield* answering.look(), { status: "none" });
+    // The looks in between do not put the next one off.
+    yield* TestClock.adjust("1 minute");
+    yield* silent.look();
+    assert.equal(silent.calls.listings, 2);
+  }),
+);
+
+it.effect.each(["authentication_failed", "remote_unreachable"] as const)(
+  "asks a remote that answered at once with a refusal (%s) again on the next look",
   (reason) =>
     Effect.gen(function* () {
-      const silent = fakeRepository({ name: `silent-${reason}`, listing: () => failWith(reason) });
-      assert.deepEqual(yield* silent.look(), {
+      const refusing = fakeRepository({
+        name: `refusing-${reason}`,
+        listing: () => TestClock.adjust("9 seconds").pipe(Effect.andThen(failWith(reason))),
+      });
+      assert.deepEqual(yield* refusing.look(), {
         status: "unknown",
         detail: `reading a remote failed (${reason})`,
       });
-      // Another checkout of the repository has the same remote.
-      yield* TestClock.adjust("9 minutes");
-      assert.equal((yield* silent.look("/another-checkout")).status, "unknown");
-      assert.equal(silent.calls.listings, 1);
-      // Another repository's remote of that name is another remote.
-      const answering = fakeRepository({ name: `answering-${reason}` });
-      assert.deepEqual(yield* answering.look(), { status: "none" });
-      // The looks in between do not put the next one off.
-      yield* TestClock.adjust("1 minute");
-      yield* silent.look();
-      assert.equal(silent.calls.listings, 2);
+      yield* refusing.look();
+      assert.equal(refusing.calls.listings, 2);
     }),
-);
-
-it.effect("asks a remote that refused at once again on the next look", () =>
-  Effect.gen(function* () {
-    const refusing = fakeRepository({
-      name: "refusing",
-      listing: () => failWith("authentication_failed"),
-    });
-    yield* refusing.look();
-    yield* refusing.look();
-    assert.equal(refusing.calls.listings, 2);
-  }),
 );
 
 it.effect("stops fetching from a remote that went silent", () =>
   Effect.gen(function* () {
-    const silent = fakeRepository({ name: "silent-fetch", fetch: () => failWith("timed_out") });
+    const silent = fakeRepository({
+      name: "silent-fetch",
+      fetch: () => failWith(undefined, GIT_REMOTE_UNREACHABLE_DETAIL),
+    });
     assert.equal((yield* silent.look()).status, "unknown");
     assert.deepEqual(silent.calls.fetches, ["feature"]);
   }),

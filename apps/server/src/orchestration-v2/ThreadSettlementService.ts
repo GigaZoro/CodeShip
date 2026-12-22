@@ -1222,15 +1222,19 @@ export const make = Effect.gen(function* () {
         const raced = (what: string) =>
           holdPark(thread, "wake-raced", `${result.ref} kept; ${what}`);
         if (!(yield* stillIdle)) return yield* raced("the chat changed");
+        // Git run outside this server passes no guard, and what it committed since has no copy yet.
+        // A tracker command answers for its own commits, and running it again would repeat them.
+        if (result.recovery === "remote") {
+          const head = yield* gitDriver
+            .resolveCommit({ cwd: queuedPath, revision: "HEAD" })
+            .pipe(Effect.result);
+          if (head._tag === "Failure" || head.success.commitSha !== result.sha) {
+            return yield* raced("the checkout is no longer at the parked commit");
+          }
+        }
+        // From here every use of the checkout waits for the settle, so nothing slow may follow.
         const used = yield* commitPark;
         if (used !== null) return yield* raced(used);
-        // Git run outside this server passes no guard, and what it committed since has no copy yet.
-        const head = yield* gitDriver
-          .resolveCommit({ cwd: queuedPath, revision: "HEAD" })
-          .pipe(Effect.result);
-        if (head._tag === "Failure" || head.success.commitSha !== result.sha) {
-          return yield* raced("the checkout is no longer at the parked commit");
-        }
         const subagent = thread.lineage.relationshipToParent === "subagent";
         const settlesWithParent = subagent && thread.delegatorsDone;
         if (

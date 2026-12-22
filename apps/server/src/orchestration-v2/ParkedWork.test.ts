@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
@@ -545,6 +546,21 @@ it.layer(layer)("ParkedWork", (it) => {
         const result = yield* parked.park({ ...input("thread:credentials"), branch: "feature" });
         assert.equal(result.status === "held" ? result.reason : null, "recovery-unknown");
         assert.notInclude(JSON.stringify(result), "secret-token");
+      }),
+    ),
+  );
+
+  it.effect("leaves a remote it could not connect to alone for ten minutes", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parkBothWays, origin } = yield* repoWithOrigin;
+        yield* git(["push", "origin", "feature"]);
+        yield* git(["remote", "set-url", "origin", "https://127.0.0.1:1/repo.git"]);
+        assert.equal(yield* parkBothWays("thread:unreachable"), "recovery-unknown");
+        yield* git(["remote", "set-url", "origin", origin]);
+        assert.equal(yield* parkBothWays("thread:resting"), "recovery-unknown");
+        yield* TestClock.adjust("10 minutes");
+        assert.equal(yield* parkBothWays("thread:asked-again"), "remote");
       }),
     ),
   );

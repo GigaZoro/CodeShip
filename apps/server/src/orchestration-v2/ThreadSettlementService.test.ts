@@ -957,6 +957,8 @@ interface HarnessOptions {
   readonly worktreeBaseRefs?: Readonly<Record<string, string>>;
   readonly scheduledFollowUpThreadIds?: ReadonlyArray<ThreadId>;
   readonly park?: ParkedWork.ParkedWork["Service"]["park"];
+  /** Runs while the checkout's commit is read. */
+  readonly onHeadRead?: Effect.Effect<void>;
   /** The git commits and pushes the threads' commands recorded. */
   readonly gitWrites?: ReadonlyArray<{ readonly input: string; readonly output: string }>;
 }
@@ -1351,6 +1353,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       resolveCommit: ({ cwd, revision }) =>
         Effect.gen(function* () {
           yield* gitCall(`resolve ${revision}`);
+          if (revision === "HEAD") yield* options.onHeadRead ?? Effect.void;
           const commitSha =
             revision === "HEAD" ? (yield* Ref.get(repository)).headByFolder?.[cwd] : undefined;
           if (commitSha === undefined) {
@@ -3344,6 +3347,17 @@ describe("ThreadSettlementServiceV2 worker", () => {
     }),
   );
 
+  it.effect("settles a chat whose tracker command committed, after one run of it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-handoff-commits"), {
+        repository: { headByFolder: { [parkWorktree]: "b".repeat(40) } },
+        result: { ...parkedResult, recovery: "handoff" },
+      });
+      expect(outcome).toEqual({ parks: 1, settled: ["parked"], decisions: ["parked"] });
+    }),
+  );
+
   it.effect("runs a park's git commands in the background lane", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
@@ -3467,6 +3481,24 @@ describe("ThreadSettlementServiceV2 worker", () => {
         }),
       );
       expect(parked).toBe(true);
+      expect(outcome).toMatchObject({ settled: [], decisions: ["park-held-wake-raced"] });
+    }),
+  );
+
+  it.effect("lets a use of the checkout go ahead while its commit is read", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const order: string[] = [];
+      const outcome = yield* sweepOnce(idleThread("park-head-read"), {
+        onHeadRead: Effect.gen(function* () {
+          yield* Effect.forkDetach(use.pipe(Effect.andThen(Effect.sync(() => order.push("use")))), {
+            startImmediately: true,
+          });
+          yield* letAdmissionsRun;
+          order.push("read");
+        }).pipe(Effect.orDie),
+      });
+      expect(order).toEqual(["use", "read"]);
       expect(outcome).toMatchObject({ settled: [], decisions: ["park-held-wake-raced"] });
     }),
   );
