@@ -50,7 +50,7 @@ export const inspectTrackedModes = Effect.fn("WorktreeRelease.inspectTrackedMode
     catch: (cause) =>
       modeError(cwd, cause instanceof Error ? cause.message : "Inspection failed.", cause),
   });
-  return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(trackedFiles))(report).pipe(
+  return yield* Schema.decodeEffect(Schema.fromJsonString(trackedFiles))(report).pipe(
     Effect.mapError((cause) => modeError(cwd, "Incomplete permission report.", cause)),
   );
 });

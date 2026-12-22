@@ -2,6 +2,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import type { CheckFix } from "./check-error.ts";
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- Setup runs before workspace dependencies are available.
 export const windowsSetupHost = NodeOS.platform() === "win32";
@@ -354,6 +355,8 @@ $targets = if ($null -eq $inputData.targets) { $null } else { ,([string[]]$input
 }
 `;
 
+const timedOutCheck = "scan-timeout";
+const accessDenied = "5"; // ERROR_ACCESS_DENIED
 const inspectionCheckPattern = /^[a-z-]{1,40}(?:\/-?\d{1,10})?$/;
 
 const sanitizeDisplayPath = (value: string) => {
@@ -421,6 +424,38 @@ const parseInspectionRefusal = (result: string): WindowsWorktreeRefusal => {
   };
 };
 
+const inspectionFix = (check: string): CheckFix => {
+  const [name, nativeError] = check.split("/");
+  switch (name) {
+    case "private-stream":
+      return { clearing: "alternate data streams" };
+    case "private-extended-attributes":
+      return { clearing: "extended attributes" };
+    case "acl-inheritance":
+    case "explicit-ace":
+      return { clearing: "access rules that its folder does not pass on" };
+    case "unsupported-attributes":
+      return { clearing: "unsupported file attributes" };
+    case "entry-owner":
+      return { code: "EPERM" };
+    case "inspection-limit":
+      return { code: "E2BIG" };
+    case "ambiguous-entry-name":
+      return { code: "EINVAL" };
+    case "local-ntfs-required":
+    case "volume":
+      return { code: "ENOTSUP" };
+    case "powershell-process":
+    case "powershell-bootstrap":
+    case "powershell-input":
+    case "incomplete-result":
+    case "native-inspection":
+      return { tool: "Windows PowerShell" };
+    default:
+      return nativeError === accessDenied ? { code: "EACCES" } : {};
+  }
+};
+
 // @effect-diagnostics-next-line extendsNativeError:off - runs before workspace dependencies are installed without an Effect runtime.
 export class WindowsWorktreeInspectionError extends Error {
   readonly check: string;
@@ -429,6 +464,9 @@ export class WindowsWorktreeInspectionError extends Error {
   readonly safeReason: string;
   readonly entryPath?: string;
   readonly refusedAttributes?: number;
+  readonly clearing?: string;
+  readonly tool?: string;
+  readonly code?: string;
 
   constructor(
     check: string,
@@ -447,6 +485,8 @@ export class WindowsWorktreeInspectionError extends Error {
     this.safeReason = detail;
     if (entryPath !== undefined) this.entryPath = entryPath;
     if (refusedAttributes !== undefined) this.refusedAttributes = refusedAttributes;
+    Object.assign(this, inspectionFix(check));
+    if (check === timedOutCheck) this.name = "TimeoutError";
   }
 }
 
@@ -485,7 +525,10 @@ const runWindowsWorktreeFiles = (
         clearTimeout(scanTimer);
         const hasReady = stdout.startsWith(readyMarker);
         const result = hasReady ? stdout.slice(readyMarker.length) : stdout;
-        if (error) reject(new WindowsWorktreeInspectionError("powershell-process"));
+        if (error)
+          reject(
+            new WindowsWorktreeInspectionError(error.killed ? timedOutCheck : "powershell-process"),
+          );
         else if (stdout !== readyMarker + "verified") {
           const refusal = hasReady
             ? parseInspectionRefusal(result)
@@ -523,7 +566,7 @@ const runWindowsWorktreeFiles = (
       // PowerShell startup and Add-Type can dominate the wall time on a busy host.
       if (options.scanTimeoutMs !== undefined) {
         scanTimer = setTimeout(() => {
-          reject(new WindowsWorktreeInspectionError("scan-timeout"));
+          reject(new WindowsWorktreeInspectionError(timedOutCheck));
           child.kill();
         }, options.scanTimeoutMs);
       }

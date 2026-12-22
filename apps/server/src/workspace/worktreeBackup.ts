@@ -8,7 +8,10 @@ import * as NodeUtil from "node:util";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import { checkError } from "../../../../scripts/lib/check-error.ts";
-import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
+import {
+  inspectPosixMetadata,
+  type InspectedEntry,
+} from "../../../../scripts/lib/posix-worktree-metadata.ts";
 import { sameSetupFile } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import {
   checkWindowsWorktreeFiles,
@@ -17,10 +20,14 @@ import {
 
 const runFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
-/** A failed backup step and, when one entry is to blame, that entry's checkout-relative path. */
+/** A failed backup step, the checkout-relative path of its entry, and which copy of it failed. */
 export class WorktreeEntryError extends Schema.TaggedError<WorktreeEntryError>()(
   "WorktreeEntryError",
-  { relativePath: Schema.String, cause: Schema.Defect() },
+  {
+    relativePath: Schema.String,
+    onSavedCopy: Schema.optional(Schema.Boolean),
+    cause: Schema.Defect(),
+  },
 ) {
   override get message() {
     return "A worktree entry could not be backed up or verified.";
@@ -28,18 +35,21 @@ export class WorktreeEntryError extends Schema.TaggedError<WorktreeEntryError>()
 }
 export const isWorktreeEntryError = Schema.is(WorktreeEntryError);
 
+type AtEntry = (relativePath: string, side?: "saved") => void;
+
 /** Runs steps on one entry after another, so a failure in any of them carries its entry's path. */
-export async function namingEntry<A>(
-  first: string,
-  run: (at: (relativePath: string) => void) => Promise<A>,
-): Promise<A> {
+export async function namingEntry<A>(first: string, run: (at: AtEntry) => Promise<A>): Promise<A> {
   let relativePath = first;
+  let onSavedCopy = false;
   try {
-    return await run((next) => {
+    return await run((next, side) => {
       relativePath = next;
+      onSavedCopy = side === "saved";
     });
   } catch (cause) {
-    throw isWorktreeEntryError(cause) ? cause : new WorktreeEntryError({ relativePath, cause });
+    throw isWorktreeEntryError(cause)
+      ? cause
+      : new WorktreeEntryError({ relativePath, onSavedCopy, cause });
   }
 }
 
@@ -183,32 +193,30 @@ const verifyContents = async (
     throw checkError("Independent backup contents changed");
 };
 
-const fileMetadata = "access control list, file flags and extended attributes";
+/** Names the entry that an inspection refused. One that never ran blames no entry. */
+const inspected = <A>(inspection: Promise<A>, side?: "saved") =>
+  inspection.catch((cause: Error & InspectedEntry) => {
+    if (cause.entryPath === undefined) throw cause;
+    throw new WorktreeEntryError({
+      relativePath: cause.entryPath,
+      onSavedCopy: side === "saved" || cause.onSavedCopy === true,
+      cause,
+    });
+  });
 
 const checkMetadata = async (
   root: string,
   provenance: ReadonlyMap<string, string | undefined>,
   signal: AbortSignal,
+  side?: "saved",
 ) => {
   const names = [...provenance.keys()];
-  if (windowsSetupHost)
-    return checkWindowsWorktreeFiles(root, { targets: names, noWriters: true, signal });
-  const passes = (files: readonly string[]) =>
-    inspectPosixMetadata(root, { files, provenance }, signal);
-  if (await passes(names)) return;
-  // One inspection covers every file and only says that one failed. Halve the set to find it.
-  let suspects = names;
-  while (suspects.length > 1) {
-    const half = suspects.slice(0, Math.ceil(suspects.length / 2));
-    suspects = (await passes(half)) ? suspects.slice(half.length) : half;
-  }
-  const unverified = "Independent backup metadata cannot be verified";
-  const [failed] = suspects;
-  if (failed === undefined || (await passes(suspects))) throw checkError(unverified);
-  throw new WorktreeEntryError({
-    relativePath: failed,
-    cause: checkError(unverified, fileMetadata),
-  });
+  await inspected<unknown>(
+    windowsSetupHost
+      ? checkWindowsWorktreeFiles(root, { targets: names, noWriters: true, signal })
+      : inspectPosixMetadata(root, { files: names, provenance }, signal),
+    side,
+  );
 };
 
 export async function verifyCopies(
@@ -236,9 +244,12 @@ export async function verifyCopies(
         const target = NodePath.join(saved, name);
         if (sourcePresent(name)) {
           await checkParent(source);
+          at(name, "saved");
           await checkParent(target);
+          at(name);
           await verifySavedPair(source, target, copy);
         } else {
+          at(name, "saved");
           const st = await regular(target);
           if (stamp(st) !== copy.saved || st.nlink !== BigInt(copy.names.length))
             throw checkError("Missing retained backup alias");
@@ -248,12 +259,12 @@ export async function verifyCopies(
         at(live);
         await verifyContents(NodePath.join(cwd, live), copy.source, copy, signal);
       }
-      at(first);
+      at(first, "saved");
       await verifyContents(NodePath.join(saved, first), copy.saved, copy, signal);
     });
   }
   if (originals.size) await checkMetadata(cwd, originals, signal);
-  if (retained.size) await checkMetadata(saved, retained, signal);
+  if (retained.size) await checkMetadata(saved, retained, signal, "saved");
 }
 
 export type BackupGroup = {
@@ -313,36 +324,39 @@ const copyGroup = async (
   group: BackupGroup,
   copies: SavedCopy[],
   signal: AbortSignal,
-  at: (relativePath: string) => void,
+  at: AtEntry,
 ) => {
   const { names } = group;
-  at(names[0]);
+  at(names[0], "saved");
   const source = NodePath.join(cwd, names[0]);
   const target = NodePath.join(saved, names[0]);
+  await checkParent(target);
+  at(names[0]);
   const stat = await regular(source);
   if (inodeKey(stat) !== group.inode) throw checkError("File changed before independent backup");
-  await checkParent(target);
   const digest = await fileDigest(source, stat, signal);
   let provenance: string | undefined;
   if (windowsSetupHost) {
     await NodeFSP.copyFile(source, target, NodeFS.constants.COPYFILE_EXCL);
   } else {
-    provenance = await inspectPosixMetadata(cwd, { files: [names[0]], copyTo: saved }, signal);
-    if (!provenance)
-      throw checkError("Independent file backup could not preserve metadata", fileMetadata);
+    provenance = await inspected(
+      inspectPosixMetadata(cwd, { files: [names[0]], copyTo: saved }, signal),
+    );
   }
+  at(names[0], "saved");
   const retained = await regular(target);
+  at(names[0]);
+  if (retained.dev !== stat.dev) throw checkError("on another filesystem", { code: "EXDEV" });
+  if (retained.uid !== stat.uid || retained.gid !== stat.gid)
+    throw checkError("owned by another account or group", { code: "EPERM" });
   if (
-    retained.dev !== stat.dev ||
     retained.ino === stat.ino ||
     retained.nlink !== 1n ||
-    retained.uid !== stat.uid ||
-    retained.gid !== stat.gid ||
     retained.mode !== stat.mode ||
     retained.size !== stat.size ||
     retained.mtimeNs !== stat.mtimeNs
   )
-    throw checkError("Independent file backup lost metadata", fileMetadata);
+    throw checkError("Independent file backup differs from its original");
   // Keep the rollback inventory current even if creating a later alias fails.
   const placed: [string, ...string[]] = [names[0]];
   copies.push({
@@ -354,7 +368,7 @@ const copyGroup = async (
   });
   for (const name of names.slice(1)) {
     signal.throwIfAborted();
-    at(name);
+    at(name, "saved");
     const alias = NodePath.join(saved, name);
     await checkParent(alias);
     await NodeFSP.link(target, alias);
@@ -385,10 +399,11 @@ export async function preserveGroup(
       let linked = 0;
       for (const name of names) {
         signal.throwIfAborted();
-        at(name);
         const source = NodePath.join(cwd, name);
         const target = NodePath.join(saved, name);
+        at(name, "saved");
         await checkParent(target);
+        at(name);
         if (linked && inodeKey(await regular(source)) !== group.inode)
           throw checkError("File alias changed before backup");
         try {

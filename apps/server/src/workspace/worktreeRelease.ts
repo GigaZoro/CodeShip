@@ -81,7 +81,7 @@ import {
   type SavedCopy,
 } from "./worktreeBackup.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
-import { checkError } from "../../../../scripts/lib/check-error.ts";
+import { checkError, type CheckFix } from "../../../../scripts/lib/check-error.ts";
 import { matchesFilesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
 import {
   inspectPosixMetadata,
@@ -1265,10 +1265,8 @@ const findInCauses = <A>(error: unknown, find: (current: object) => A | undefine
 
 const errorErrnoCode = (error: unknown) => findInCauses(error, errnoCode);
 
-const failedEntryPath = (error: unknown) =>
-  findInCauses(error, (current) =>
-    isWorktreeEntryError(current) ? current.relativePath : undefined,
-  );
+const failedEntry = (error: unknown) =>
+  findInCauses(error, (current) => (isWorktreeEntryError(current) ? current : undefined));
 
 // The metadata inspector reports its own limit as a DOMException, not as Effect's error.
 const isTimedOut = (error: unknown) =>
@@ -1415,37 +1413,63 @@ class BackupError extends Schema.TaggedError<BackupError>()("WorktreeBackupError
 }
 const isBackupError = Schema.is(BackupError);
 
+// What the system reports when a writer replaced, removed or locked an entry between two steps.
+const CHANGED_ENTRY_CODES: ReadonlySet<string> = new Set([
+  "EAGAIN",
+  "EBUSY",
+  "EEXIST",
+  "EISDIR",
+  "ELOOP",
+  "ENOENT",
+  "ENOTDIR",
+  "ETXTBSY",
+]);
+
 /** Names the file, reason and remedy for a failure while saving files or checking their copies. */
 const savedFileIssue = (
   operation: "capture" | "verification",
   error: unknown,
   saveIgnored: boolean,
 ) => {
-  const relativePath = failedEntryPath(error);
+  const { relativePath, onSavedCopy = false } = failedEntry(error) ?? {};
   const shown = relativePath === undefined ? "ignored files" : displayRelativePath(relativePath);
-  const reason = recognizedErrorReason(error);
+  const reason = `${onSavedCopy ? "saved copy: " : ""}${recognizedErrorReason(error)}`;
   const retrySame = retrySameRelease(saveIgnored);
   // Verification follows the symlink links, which already changed what the setup proof sealed.
   const retryMoved = operation === "capture" ? retryAfterClearing(saveIgnored) : retrySame;
-  const clearing = findInCauses(error, (current) =>
-    "clearing" in current && typeof current.clearing === "string" ? current.clearing : undefined,
-  );
+  // A new copy takes its metadata from the T3 home, so nothing in the checkout needs a change.
+  const place = onSavedCopy ? "the T3 home release directory" : shown;
+  const orMove = onSavedCopy
+    ? `, then ${retrySame}.`
+    : `, or move it outside the checkout, then ${retryMoved}.`;
+  const fix = (name: keyof CheckFix) =>
+    findInCauses(error, (current) => {
+      const value = (current as CheckFix)[name];
+      return typeof value === "string" ? value : undefined;
+    });
   const remedy = () => {
     if (isTimedOut(error))
-      return `Check for a slow disk or mount under ${shown}, then ${retrySame}.`;
-    switch (errorErrnoCode(error)) {
+      return `Check for a slow disk or mount under ${place}, then ${retrySame}.`;
+    const tool = fix("tool");
+    if (tool !== undefined) return `Check that ${tool} runs on this machine, then ${retrySame}.`;
+    const clearing = fix("clearing");
+    if (clearing !== undefined) return `Clear the ${clearing} on ${place}${orMove}`;
+    const code = errorErrnoCode(error);
+    switch (code) {
       case "EPERM":
       case "EACCES":
-        return `Give ${shown} to the account that runs this command with chown and clear any immutable flag, or move it outside the checkout, then ${retryMoved}.`;
+        return windowsSetupHost
+          ? `Give ${place} to the account that runs this command with takeown${orMove}`
+          : `Give ${place} to the user and group that run this command with chown and clear any immutable flag${orMove}`;
       case "ENOSPC":
       case "EDQUOT":
         return `Free disk space on the volume that holds the T3 home, then ${retrySame}.`;
       case "EXDEV":
         return `Backups need the checkout and the T3 home on one filesystem: move ${shown} outside the checkout, then ${retryMoved}.`;
     }
-    return clearing === undefined
-      ? `Stop writers modifying ${shown}, then ${retrySame}.`
-      : `Clear the ${clearing} on ${shown} or move it outside the checkout, then ${retryMoved}.`;
+    return code === undefined || CHANGED_ENTRY_CODES.has(code)
+      ? `Stop writers modifying ${place}, then ${retrySame}.`
+      : `Resolve ${code} on ${place}${orMove}`;
   };
   return new InventoryIssue({
     check: operation === "capture" ? "file-backup" : "independent-copy",
@@ -2044,7 +2068,7 @@ const setupCacheIssue = (
       cause: error,
     });
   }
-  const failingPath = failedEntryPath(error);
+  const failingPath = failedEntry(error)?.relativePath;
   const reason = recognizedErrorReason(error);
   return new InventoryIssue({
     check: "setup-cache-verification",
@@ -3077,9 +3101,12 @@ export const failureText = (error: unknown) => {
   return parts.slice(0, 4).join(": ") || "no error detail";
 };
 
-// A held checkout names what failed, so its owner can tell a slow disk from a changed file.
-const failedCheckHold = (reason: string, check: string, error: unknown) =>
-  isTimedOut(error) ? `${check} timed out` : `${reason} (${failureText(error)})`;
+// A held checkout names what failed, so its owner can tell a slow disk from a changed file. A
+// timed-out backup check also names the entry it had reached.
+const failedCheckHold = (reason: string, check: string, error: unknown) => {
+  if (!isTimedOut(error)) return `${reason} (${failureText(error)})`;
+  return `${check} timed out${findInventoryIssue(error) ? ` (${failureText(error)})` : ""}`;
+};
 
 // A later cleanup cannot turn an unverified installation into an approved one.
 const verifiedSetup = (
@@ -3482,7 +3509,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
                       ) {
                         return;
                       }
-                      const entry = failedEntryPath(cause);
+                      const entry = failedEntry(cause)?.relativePath;
                       yield* Effect.logWarning("Retained unpublished worktree backup", {
                         threadId: input.threadId,
                         backup: NodePath.basename(saved),
