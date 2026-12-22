@@ -72,7 +72,7 @@ export function settleRefusals(input: SettleGateInput): ReadonlyArray<string> {
       );
     } else if (!provesCheckPassed(newest.command)) {
       reasons.push(
-        `The newest receipt shows exit 0 for the shell command, but the check could have been skipped or its failure hidden: ${shown(newest)}. Run the check on its own with t3_command_run.`,
+        `The newest receipt shows exit 0 for the shell command, but the check could have been skipped or its failure hidden: ${shown(newest)}. Run the check on its own with t3_command_run; its result already carries the output tail and log path, so it needs no \`| tail\` or exit-code wrapper.`,
       );
     }
   }

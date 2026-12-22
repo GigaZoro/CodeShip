@@ -45,9 +45,12 @@ export function tokenizeShellList(
     let targetQuote: "'" | '"' | null = null;
     for (; i < command.length; i += 1) {
       const ch = command[i]!;
+      // Escapes and nested expansions move where the target ends.
+      if (ch === "\\" || ch === "`" || (ch === "$" && /[{('"]/.test(command[i + 1] ?? ""))) {
+        return null;
+      }
       if (targetQuote) {
         if (ch === targetQuote) targetQuote = null;
-        else if (ch === "`" || (ch === "$" && command[i + 1] === "(")) return null;
         else target += ch;
         continue;
       }
@@ -56,7 +59,7 @@ export function tokenizeShellList(
         target += "\0";
         continue;
       }
-      if (" \t\n;|&<>(){}`".includes(ch) || (ch === "$" && command[i + 1] === "(")) break;
+      if (" \t\n;|&<>(){}".includes(ch)) break;
       target += ch;
     }
     if (targetQuote !== null || target === "") return null;
@@ -89,6 +92,14 @@ export function tokenizeShellList(
         } else {
           current += ch;
         }
+        continue;
+      }
+      if (ch === "$" && command[i + 1] === "{") {
+        // The shell parses quotes nested in ${...}, so only a plain name or operator is safe.
+        const close = command.indexOf("}", i + 2);
+        if (close < 0 || /['"\\`${]/.test(command.slice(i + 2, close))) return null;
+        current += command.slice(i, close + 1);
+        i = close;
         continue;
       }
       if (ch === "`" || (ch === "$" && command[i + 1] === "(")) return null;
@@ -156,7 +167,7 @@ export function tokenizeShellList(
       ch === "{" ||
       ch === "}" ||
       ch === "`" ||
-      (ch === "$" && command[i + 1] === "(")
+      (ch === "$" && /[('"]/.test(command[i + 1] ?? ""))
     ) {
       return null;
     }

@@ -22,8 +22,19 @@ describe("provesCheckPassed", () => {
     "set -o pipefail\nvp test run a.test.ts 2>&1 | tail -5",
     "cd apps/server &&\n  vp test run a.test.ts\n",
     "vp test run \\\n  a.test.ts;",
+    "set -e; vp test run a.test.ts",
+    "set -eo pipefail; vp test run a.test.ts | tail",
+    "set -euo pipefail\nvp test run a.test.ts 2>&1 | tail -5",
+    "set -e -o pipefail && vp test | tail",
+    'vp test run "${FILE}" > "$TMPDIR/out.log"',
   ])("accepts a zero exit from %s", (command) => {
     expect(ThreadIntent.provesCheckPassed(command)).toBe(true);
+  });
+
+  it("refuses an escaped separator in a redirection target, which makes the check an argument", () => {
+    expect(ThreadIntent.provesCheckPassed(String.raw`true > a\; vp test run a.test.ts`)).toBe(
+      false,
+    );
   });
 
   it("uses the runner's pipefail setting until the shell disables it", () => {

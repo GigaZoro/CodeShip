@@ -277,7 +277,24 @@ export function isVerificationCommand(command: string): boolean {
 }
 
 const SHELL_CONTROL =
-  /^(?:!|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|function|exit|return|exec|eval|source|\.|trap|setopt|unsetopt|builtin|command|emulate)$/;
+  /^(?:!|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|function|exit|return|exec|eval|source|\.|trap|setopt|unsetopt|shopt|builtin|command|enable|disable|alias|emulate)$/;
+const SET_FLAGS = /^([-+])([eux]*)(o?)$/;
+const SET_OPTIONS = /^(?:pipefail|errexit|nounset|xtrace)$/;
+
+/** Pipefail after `set` changes only options that cannot hide a check's exit, or null for any other `set`. */
+function pipefailAfterSet(args: ReadonlyArray<string>, pipefail: boolean): boolean | null {
+  if (args.length === 0) return null;
+  for (let index = 0; index < args.length; index += 1) {
+    const [, sign, flags, named] = SET_FLAGS.exec(args[index]!) ?? [];
+    if (sign === undefined || (flags === "" && named === "")) return null;
+    if (named === "") continue;
+    index += 1;
+    const option = args[index];
+    if (option === undefined || !SET_OPTIONS.test(option)) return null;
+    if (option === "pipefail") pipefail = sign === "-";
+  }
+  return pipefail;
+}
 
 /** Whether a zero exit from this shell list establishes success of every check in it. */
 export function provesCheckPassed(
@@ -292,16 +309,17 @@ export function provesCheckPassed(
   for (const [index, { words, separator }] of steps.entries()) {
     if (separator === "||" || separator === "&") return false;
     const program = words.find((word) => !/^\w+=/.test(word)) ?? "";
-    if (SHELL_CONTROL.test(program)) return false;
+    // An expanded program name can be any builtin, exit and set included.
+    if (SHELL_CONTROL.test(program) || program.includes("$")) return false;
     if (program === "false" && separator === "&&") return false;
     if (program === "set") {
       // A pipeline can run set in a child. A later semicolon can mask a skipped && step.
       const previous = steps[index - 1]?.separator;
       if (previous === "|" || separator === "|" || (previous === "&&" && index <= lastSequence))
         return false;
-      if (words.length !== 3 || words[2] !== "pipefail" || (words[1] !== "-o" && words[1] !== "+o"))
-        return false;
-      pipefail = words[1] === "-o";
+      const next = words[0] === "set" ? pipefailAfterSet(words.slice(1), pipefail) : null;
+      if (next === null) return false;
+      pipefail = next;
     }
     checked ||= isVerificationStep(words);
     if (checked && (separator === ";" || (separator === "|" && !pipefail))) return false;

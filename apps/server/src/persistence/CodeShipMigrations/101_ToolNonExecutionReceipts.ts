@@ -46,8 +46,13 @@ export default ResumableMigration.make({
       [after, last],
     );
     for (const row of rows) {
-      yield* sql`UPDATE failure_events SET class='tool_not_executed',code=${row.kind},
-        masked_template='[masked]' WHERE seq=${row.seq}`;
+      // failure_events caps each row at 32768 bytes; a row the longer class would overflow keeps its class.
+      const updated =
+        yield* sql`UPDATE failure_events SET class='tool_not_executed',code=${row.kind},
+        masked_template='[masked]' WHERE seq=${row.seq} AND length(cast(attempt_id||coalesce(retry_of,'')||
+          producer||stage||'tool_not_executed'||${row.kind}||'[masked]'||facets||environment||evidence AS BLOB))<=32768
+        RETURNING seq`;
+      if (!updated.length) continue;
       // Daily retention follows occurrence time, so the original bucket may already have expired.
       const moved =
         yield* sql`UPDATE failure_daily SET events=events-1,overflow=overflow-${row.compact}
