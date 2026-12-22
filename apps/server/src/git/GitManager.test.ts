@@ -2173,6 +2173,109 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
+  it.effect("the refreshes after one run's end share one host lookup of an open thread", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, ["checkout", "-b", "feature/turn-end"]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "feature/turn-end"]);
+      const { manager, providerCalls } = yield* makeManager();
+      const branch = "feature/turn-end";
+      // The open thread's status already holds the branch's "no pull request".
+      expect((yield* manager.remoteStatus({ cwd: repoDir }))?.pr ?? null).toBeNull();
+      const perLookup = listed(providerCalls).length;
+      expect(perLookup).toBeGreaterThan(0);
+      // What RunFinalizationService and ThreadPullRequestService ask at the run's end.
+      const statusRefresh = (refreshAfter: string) =>
+        manager
+          .remoteStatus(
+            { cwd: repoDir },
+            { refreshUpstream: false, refreshMissingPullRequest: true, refreshAfter },
+          )
+          .pipe(Effect.map((status) => expect(status?.pr ?? null).toBeNull()));
+      const threadRefresh = (refreshAfter?: string) =>
+        manager
+          .branchPullRequest(
+            { cwd: repoDir, branch },
+            { refresh: true, confirmTerminal: false, ...(refreshAfter ? { refreshAfter } : {}) },
+          )
+          .pipe(Effect.map((pullRequest) => expect(pullRequest).toBeNull()));
+      const hostLookupsDuring = <E, R>(refreshes: Effect.Effect<unknown, E, R>) =>
+        Effect.gen(function* () {
+          const before = listed(providerCalls).length;
+          yield* refreshes;
+          return listed(providerCalls).length - before;
+        });
+
+      // The thread's own refresh comes again for the run's checkpoints, after its lookup ran.
+      expect(
+        yield* hostLookupsDuring(
+          Effect.all([statusRefresh("run-1"), threadRefresh("run-1"), threadRefresh("run-1")]),
+        ),
+      ).toBe(perLookup);
+      expect(
+        yield* hostLookupsDuring(Effect.all([threadRefresh("run-2"), statusRefresh("run-2")])),
+      ).toBe(perLookup);
+      expect(
+        yield* hostLookupsDuring(
+          Effect.all([statusRefresh("run-3"), threadRefresh("run-3"), threadRefresh("run-3")], {
+            concurrency: "unbounded",
+          }),
+        ),
+      ).toBe(perLookup);
+
+      // A refresh that names no run, or that follows a push, still asks the host.
+      expect(yield* hostLookupsDuring(threadRefresh())).toBe(perLookup);
+      yield* runGit(repoDir, ["commit", "--allow-empty", "-m", "After the run"]);
+      yield* runGit(repoDir, ["push"]);
+      // Past the age a refresh lets the repository's last git read reach.
+      yield* TestClock.adjust("6 seconds");
+      expect(yield* hostLookupsDuring(threadRefresh("run-3"))).toBe(perLookup);
+    }),
+  );
+
+  it.effect("a run's end still asks about a pull request its status refresh kept", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      const remoteDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
+      yield* runGit(repoDir, ["checkout", "-b", "feature/turn-end-pr"]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "feature/turn-end-pr"]);
+      const { manager, providerCalls } = yield* makeManager({
+        providerScenario: {
+          prListOtherwise: [
+            {
+              number: 21,
+              title: "Turn end",
+              url: "https://github.com/pingdotgg/codething-mvp/pull/21",
+              baseRefName: "main",
+              headRefName: "feature/turn-end-pr",
+            },
+          ],
+        },
+      });
+      expect((yield* manager.remoteStatus({ cwd: repoDir }))?.pr?.number).toBe(21);
+      const perLookup = listed(providerCalls).length;
+      expect(perLookup).toBeGreaterThan(0);
+
+      // The status refresh only asks again about "no pull request", so the answer it kept may
+      // predate the run, which could have merged it.
+      yield* manager.remoteStatus(
+        { cwd: repoDir },
+        { refreshUpstream: false, refreshMissingPullRequest: true, refreshAfter: "run-1" },
+      );
+      expect(listed(providerCalls).length).toBe(perLookup);
+      yield* manager.branchPullRequest(
+        { cwd: repoDir, branch: "feature/turn-end-pr" },
+        { refresh: true, confirmTerminal: false, refreshAfter: "run-1" },
+      );
+      expect(listed(providerCalls).length).toBe(2 * perLookup);
+    }),
+  );
+
   // Each git spawn blocks a Windows server's event loop for ~130 ms, so a sweep over many
   // worktrees must read what they share (configuration, remotes, refs) once per repository.
   it.effect("branch PR lookups of a repository's worktrees share one read of its git state", () =>

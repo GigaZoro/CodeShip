@@ -80,6 +80,7 @@ function layerTestFor(state: {
   remoteInvalidationCalls: number;
   remoteStatusRefreshUpstreamValues?: Array<boolean | undefined>;
   remoteStatusReusedDetails?: Array<boolean>;
+  remoteStatusRefreshAfterValues?: Array<string | undefined>;
   localStatusBranchChanges?: Array<boolean>;
   refSnapshot?: string | null;
   worktreeStamp?: string | null;
@@ -211,6 +212,7 @@ function layerTestFor(state: {
                   state.remoteStatusCalls += 1;
                   state.remoteStatusRefreshUpstreamValues?.push(options?.refreshUpstream);
                   state.remoteStatusReusedDetails?.push(options?.statusDetails !== undefined);
+                  state.remoteStatusRefreshAfterValues?.push(options?.refreshAfter);
                   return state.currentRemoteStatus;
                 }),
               ),
@@ -844,6 +846,25 @@ describe("VcsStatusBroadcaster", () => {
       }).pipe(Effect.provide(layerTestFor(state)));
     },
   );
+
+  it.effect("the turn-end PR lookup names the run it follows to the host lookup", () => {
+    const state: Parameters<typeof layerTestFor>[0] = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: remoteStatusWithPr,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+      remoteStatusRefreshAfterValues: [],
+    };
+
+    return Effect.gen(function* () {
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      yield* broadcaster.refreshStatus("/repo", { localOnly: true });
+      yield* broadcaster.refreshPullRequestStatus("/repo", { refreshAfter: "run-1" });
+      assert.deepStrictEqual(state.remoteStatusRefreshAfterValues, ["run-1"]);
+    }).pipe(Effect.provide(layerTestFor(state)));
+  });
 
   it.effect("the turn-end PR lookup reuses the upstream read it follows, once", () => {
     const state: Parameters<typeof layerTestFor>[0] = {

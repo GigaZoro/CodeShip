@@ -1,4 +1,4 @@
-import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, type RunId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import type {
   OrchestrationV2DomainEvent,
@@ -127,6 +127,8 @@ const REPOSITORY_LOOKUP_CONCURRENCY = 4;
 interface RefreshRequest {
   readonly threadId: ThreadId | null;
   readonly refresh: boolean;
+  /** The run whose end this refresh follows: the refreshes after it share one host lookup. */
+  readonly refreshAfter?: RunId | undefined;
   readonly backfill?: boolean;
 }
 
@@ -171,7 +173,7 @@ export const make = Effect.gen(function* () {
       "id" | "worktreePath" | "branch" | "archivedAt" | "pullRequests" | "linkedPullRequest"
     >,
     project: OrchestrationProjectShell,
-    refresh: boolean,
+    refresh: Pick<RefreshRequest, "refresh" | "refreshAfter">,
   ) {
     const tracked = project.trackedFolders ?? [];
     if (tracked.length === 0 || thread.archivedAt !== null) return;
@@ -195,7 +197,7 @@ export const make = Effect.gen(function* () {
           if (thread.worktreePath !== null && local.refName !== thread.branch) return;
           const detected = yield* git.branchPullRequest(
             { cwd, branch: local.refName },
-            { refresh, confirmTerminal: false },
+            { ...refresh, confirmTerminal: false },
           );
           if (detected === null || detected.state !== "open") return;
           const key = sourceControlDefinitions.parseChangeRequestUrl(detected.url)?.link;
@@ -349,7 +351,11 @@ export const make = Effect.gen(function* () {
               ? null
               : yield* git.branchPullRequest(
                   { cwd, branch: first.branch },
-                  { refresh: request.refresh, confirmTerminal: false },
+                  {
+                    refresh: request.refresh,
+                    refreshAfter: request.refreshAfter,
+                    confirmTerminal: false,
+                  },
                 );
           if (first.branch !== null) noPullRequestRechecks.record(key, nowMs, detected !== null);
           if (detected !== null && !pullRequestMatchesProject(detected, resolvedProject)) {
@@ -520,7 +526,7 @@ export const make = Effect.gen(function* () {
     const requestedProject =
       requested === undefined ? undefined : projects.get(requested.projectId);
     if (requested !== undefined && requestedProject !== undefined) {
-      yield* linkRepositoryPullRequests(requested, requestedProject, request.refresh).pipe(
+      yield* linkRepositoryPullRequests(requested, requestedProject, request).pipe(
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) =>
@@ -536,7 +542,10 @@ export const make = Effect.gen(function* () {
 
   // At most one queued request per thread, so a turn end's events share one lookup.
   // A request after that lookup starts queues another, so later host changes are still read.
-  const queuedThreadRequests = new Map<ThreadId, { threadId: ThreadId; refresh: boolean }>();
+  const queuedThreadRequests = new Map<
+    ThreadId,
+    { threadId: ThreadId; refresh: boolean; refreshAfter?: RunId | undefined }
+  >();
 
   const worker = yield* makeDrainableWorker((request: RefreshRequest) =>
     Effect.suspend(() => {
@@ -555,14 +564,19 @@ export const make = Effect.gen(function* () {
     ),
   );
 
-  const enqueueThread = (threadId: ThreadId, refresh: boolean) =>
+  const enqueueThread = (threadId: ThreadId, refresh: boolean, refreshAfter?: RunId) =>
     Effect.suspend(() => {
       const queued = queuedThreadRequests.get(threadId);
       if (queued !== undefined) {
-        queued.refresh ||= refresh;
+        if (refresh) {
+          // A refresh after no particular event asks the host again whatever joins it.
+          queued.refreshAfter =
+            queued.refresh && queued.refreshAfter === undefined ? undefined : refreshAfter;
+          queued.refresh = true;
+        }
         return Effect.void;
       }
-      const request = { threadId, refresh };
+      const request = { threadId, refresh, refreshAfter: refresh ? refreshAfter : undefined };
       queuedThreadRequests.set(threadId, request);
       return worker.enqueue(request);
     });
@@ -593,8 +607,15 @@ export const make = Effect.gen(function* () {
       case "thread.metadata-updated":
         return enqueueThread(event.threadId, false);
       case "thread.unsettled":
-      case "checkpoint.captured":
         return enqueueThread(event.threadId, true);
+      case "checkpoint.captured": {
+        // A run's checkpoints follow its end, so they share the lookup that end asked for. A
+        // baseline capture belongs to no run and changes nothing on the host.
+        const runId = event.runId ?? event.payload.runId;
+        return runId == null
+          ? enqueueThread(event.threadId, false)
+          : enqueueThread(event.threadId, true, runId);
+      }
       case "run.updated":
         if (
           event.payload.status === "completed" ||
@@ -602,7 +623,7 @@ export const make = Effect.gen(function* () {
           event.payload.status === "cancelled" ||
           event.payload.status === "interrupted"
         ) {
-          return enqueueThread(event.threadId, true);
+          return enqueueThread(event.threadId, true, event.payload.id);
         }
         break;
     }

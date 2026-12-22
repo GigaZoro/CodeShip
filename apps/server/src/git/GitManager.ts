@@ -119,6 +119,8 @@ export interface GitLocalStatusOptions {
 
 export interface GitRemoteStatusOptions extends GitVcsDriver.GitRemoteStatusOptions {
   readonly refreshMissingPullRequest?: boolean;
+  /** The event a refresh follows, such as a run's end: refreshes after it share one lookup. */
+  readonly refreshAfter?: string;
   /** Details the caller just read without fetching; used instead of reading them again. */
   readonly statusDetails?: GitVcsDriver.GitRemoteStatusDetails;
 }
@@ -191,6 +193,8 @@ export class GitManager extends Context.Service<
       input: { readonly cwd: string; readonly branch: string },
       options?: {
         readonly refresh?: boolean;
+        /** The event a refresh follows, such as a run's end: refreshes after it share one lookup. */
+        readonly refreshAfter?: string | undefined;
         readonly freshGitState?: boolean;
         readonly confirmTerminal?: boolean;
         /** Also accept a pull request merged inside a fork when the host searched upstream. */
@@ -1731,6 +1735,25 @@ export const make = Effect.gen(function* () {
     detachStackFrame(Cache.get(prLookupCache, key)).pipe(
       Effect.provideService(AllowCachedPrLookup, allowCached),
     );
+  // Every answer cached since a refresh after an event invalidated its key was asked for after
+  // that event, so the other refreshes after it, such as a run's end, share that lookup.
+  const prLookupRefreshedAfterByKey = new Map<string, string>();
+  const refreshPrLookup = (key: string, refreshAfter: string | undefined, cached: boolean) =>
+    Effect.suspend(() => {
+      if (refreshAfter !== undefined && prLookupRefreshedAfterByKey.get(key) === refreshAfter) {
+        return Effect.void;
+      }
+      // Recorded only once the stale answer is gone, so no reader shares it.
+      return (cached ? Cache.invalidate(prLookupCache, key) : Effect.void).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            if (refreshAfter !== undefined) {
+              setRecent(prLookupRefreshedAfterByKey, key, refreshAfter);
+            }
+          }),
+        ),
+      );
+    });
   // Worktrees of one repository share its configuration and refs, so they share a snapshot keyed
   // by the git common directory. Reading that directory from the worktree's `.git` file costs no
   // process, which is the point.
@@ -1879,8 +1902,9 @@ export const make = Effect.gen(function* () {
       defaultBranch: string | null;
       isDefaultBranch: boolean;
     },
-    refreshMissingPullRequest = false,
+    options: Pick<GitRemoteStatusOptions, "refreshMissingPullRequest" | "refreshAfter"> = {},
   ) {
+    const { refreshMissingPullRequest = false, refreshAfter } = options;
     // Upstream changes must not orphan the same branch's fallback value.
     const branchKey = `${cwd}\u0000${details.branch}`;
     const cacheKey = prLookupCacheKey(cwd, details);
@@ -1889,8 +1913,9 @@ export const make = Effect.gen(function* () {
       const cached = yield* Cache.getOption(prLookupCache, cacheKey).pipe(
         Effect.orElseSucceed(() => Option.none()),
       );
-      if (Option.isSome(cached) && cached.value.latest === null) {
-        yield* Cache.invalidate(prLookupCache, cacheKey);
+      // A cached pull request is kept, so it is no answer from after the event to share.
+      if (Option.isNone(cached) || cached.value.latest === null) {
+        yield* refreshPrLookup(cacheKey, refreshAfter, Option.isSome(cached));
       }
     }
     return yield* getPrLookup(cacheKey, !refreshMissingPullRequest).pipe(
@@ -1977,7 +2002,7 @@ export const make = Effect.gen(function* () {
               defaultBranch: details.defaultBranch,
               isDefaultBranch: details.isDefaultBranch,
             },
-            options?.refreshMissingPullRequest,
+            options,
           )
         : { pr: null, headSha: null };
     // Squash and rebase merges land new commits, so HEAD never becomes reachable from the base.
@@ -3668,6 +3693,7 @@ export const make = Effect.gen(function* () {
     branch: string,
     options: {
       readonly refresh: boolean;
+      readonly refreshAfter?: string | undefined;
       readonly freshGitState: boolean;
       readonly includeHeadRepository?: boolean | undefined;
     },
@@ -3725,9 +3751,15 @@ export const make = Effect.gen(function* () {
     const pushed =
       Option.isSome(previous) &&
       headOfRefs(snapshot, previous.value.watchedRefs) !== previous.value.watchedHead;
-    if (pushed) prLookupNoPullRequestStreakByKey.delete(cacheKey);
+    if (pushed) {
+      prLookupNoPullRequestStreakByKey.delete(cacheKey);
+      yield* Cache.invalidate(prLookupCache, cacheKey);
+    }
+    if (options.refresh) {
+      yield* refreshPrLookup(cacheKey, options.refreshAfter, Option.isSome(previous) && !pushed);
+    }
+    // A refresh that shares an answer still asks the host itself when that answer has expired.
     const force = options.refresh || pushed;
-    if (force && Option.isSome(previous)) yield* Cache.invalidate(prLookupCache, cacheKey);
     let cached = yield* getPrLookup(cacheKey, !force);
     // Lookup may use a fork instead of the saved upstream; verify the remote actually queried.
     const identityRemoteName = (headContext: BranchHeadContext) =>
@@ -3822,6 +3854,7 @@ export const make = Effect.gen(function* () {
           : Number.POSITIVE_INFINITY;
     const pullRequest = yield* lookupBranchPullRequest(cacheCwd, branch, {
       refresh,
+      refreshAfter: options?.refreshAfter,
       freshGitState,
       includeHeadRepository: options?.includeHeadRepository,
     }).pipe(Effect.provideService(RepositorySnapshotMaxAgeMs, snapshotMaxAgeMs));

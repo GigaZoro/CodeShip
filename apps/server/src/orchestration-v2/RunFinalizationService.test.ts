@@ -185,7 +185,7 @@ it.effect.each(
     ] as const
   ).map((scenario) => [scenario.label, scenario] as const),
 )("%s", ([, scenario]) => {
-  const refreshed: string[] = [];
+  const refreshed: Array<{ readonly cwd: string; readonly refreshAfter: string | undefined }> = [];
   const lookedUp = Deferred.makeUnsafe<void>();
   const threadId = ThreadId.make("thread-pr-refresh");
   const runId = RunId.make("completed-run");
@@ -210,8 +210,8 @@ it.effect.each(
           refreshStatus: () =>
             Effect.die("turn completion must preserve known PRs and lookup backoff"),
           // Requested synchronously by refresh; the lookup itself runs in the background.
-          refreshPullRequestStatus: (cwd) => {
-            refreshed.push(cwd);
+          refreshPullRequestStatus: (cwd, options) => {
+            refreshed.push({ cwd, refreshAfter: options?.refreshAfter });
             return Deferred.succeed(lookedUp, undefined).pipe(Effect.as(null));
           },
         }),
@@ -230,7 +230,11 @@ it.effect.each(
     const observer = yield* RunFinalization.RunFinalizationObserver;
     yield* observer.refresh({ cwd: "/repo", threadId, runId });
     if (scenario.expected.length > 0) yield* Deferred.await(lookedUp);
-    assert.deepEqual(refreshed, [...scenario.expected]);
+    // Naming the run lets the thread's own refresh after its end share this lookup.
+    assert.deepEqual(
+      refreshed,
+      scenario.expected.map((cwd) => ({ cwd, refreshAfter: runId })),
+    );
   }).pipe(Effect.provide(layer));
 });
 

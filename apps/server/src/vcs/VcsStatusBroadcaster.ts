@@ -239,6 +239,8 @@ export class VcsStatusBroadcaster extends Context.Service<
     ) => Effect.Effect<VcsRefreshStatusResult, GitManagerServiceError>;
     readonly refreshPullRequestStatus: (
       cwd: string,
+      /** The run whose end this follows: the refreshes after it share one host lookup. */
+      options?: { readonly refreshAfter?: string },
     ) => Effect.Effect<VcsStatusRemoteResult | null, GitManagerServiceError>;
     readonly streamStatus: (
       input: VcsStatusSubscriptionInput,
@@ -841,7 +843,7 @@ export const make = Effect.gen(function* () {
   });
 
   const refreshPullRequestStatus: VcsStatusBroadcaster["Service"]["refreshPullRequestStatus"] =
-    Effect.fn("VcsStatusBroadcaster.refreshPullRequestStatus")(function* (rawCwd) {
+    Effect.fn("VcsStatusBroadcaster.refreshPullRequestStatus")(function* (rawCwd, options) {
       const cwd = yield* withFileSystem(normalizeCwd(rawCwd));
       return yield* withRemoteWriteLock(
         cwd,
@@ -854,6 +856,7 @@ export const make = Effect.gen(function* () {
           const { remote: remoteRead } = yield* readRemoteStatus(cwd, {
             refreshUpstream: false,
             refreshMissingPullRequest: true,
+            ...options,
             ...(statusDetails ? { statusDetails } : {}),
           });
           return yield* updateCachedRemoteStatus(cwd, remoteRead, { publish: true });
