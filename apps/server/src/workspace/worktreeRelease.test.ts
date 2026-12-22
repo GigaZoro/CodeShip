@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Native stamps and sqlite fixtures are part of worktree release tests.
+import type * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
@@ -20,6 +21,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
@@ -66,7 +68,13 @@ type InspectorSpec = { readonly files?: true; readonly copyTo?: string };
 const inspector = vi.hoisted(() => ({
   /** The error Node reports for an inspection, or undefined to run the inspector. */
   failure: (_spec: InspectorSpec): Error | undefined => undefined,
+  /** Changes the program that the inspector runs. */
+  source: (source: string, _spec: InspectorSpec) => source,
 }));
+const inspectorWorks = () => {
+  inspector.failure = () => undefined;
+  inspector.source = (source) => source;
+};
 /** What Node reports when the inspector's own limit of 3 minutes kills it. */
 const killedInspector = () =>
   Object.assign(new Error("Command failed: /usr/bin/python3"), { killed: true, signal: "SIGTERM" });
@@ -79,17 +87,39 @@ vi.mock("node:child_process", async (importOriginal) => {
     (...args: Parameters<typeof actual.execFile>) => actual.execFile(...args),
     {
       [promisify.custom]: (...args: Parameters<typeof run>) => {
-        const spec = args[0] === "/usr/bin/python3" ? args[1]?.[4] : undefined;
-        const failure = spec && inspector.failure(JSON.parse(spec) as InspectorSpec);
+        const [file, program, options] = args;
+        const [isolated, noSite, command, source, spec, ...rest] = program ?? [];
+        if (file !== "/usr/bin/python3" || !isolated || !noSite || !command || !source || !spec)
+          return run(...args);
+        const selection = JSON.parse(spec) as InspectorSpec;
+        const failure = inspector.failure(selection);
         return failure
           ? Object.assign(Promise.reject(failure), {
               child: { stdin: new NodeStream.PassThrough() },
             })
-          : run(...args);
+          : run(
+              file,
+              [isolated, noSite, command, inspector.source(source, selection), spec, ...rest],
+              options,
+            );
       },
     },
   );
   return { ...actual, execFile };
+});
+
+const disk = vi.hoisted(() => ({ isFull: (_folder: string): boolean => false }));
+const diskHasSpace = () => {
+  disk.isFull = () => false;
+};
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  const mkdir = async (...[folder, ...rest]: Parameters<typeof actual.mkdir>) => {
+    if (!disk.isFull(String(folder))) return actual.mkdir(folder, ...rest);
+    throw diskFull();
+  };
+  return { ...actual, mkdir };
 });
 
 const windows = vi.hoisted(() => ({ refusal: undefined as Error | undefined }));
@@ -109,7 +139,8 @@ vi.mock("../../../../scripts/lib/windows-worktree-files.ts", async (importOrigin
 });
 
 afterEach(() => {
-  inspector.failure = () => undefined;
+  inspectorWorks();
+  diskHasSpace();
   windows.refusal = undefined;
 });
 
@@ -2379,7 +2410,9 @@ const refusedRelease = (
         ),
       ),
     );
-    const span = spans.find(({ name }) => name === "WorktreeRelease.inspectIgnored");
+    const span = spans.findLast(({ attributes }) =>
+      attributes.has("worktreeRelease.refusal.check"),
+    );
     const refusal = (key: string) => span?.attributes.get(`worktreeRelease.refusal.${key}`);
     return {
       tag: failure._tag,
@@ -2389,6 +2422,7 @@ const refusedRelease = (
     };
   });
 
+const couldNotInspect = "Could not safely inspect all ignored files: ";
 const couldNotSave = "Could not preserve ignored files by hard link or independent copy: ";
 const savedFileSpan = { operation: "capture", check: "file-backup", path: '"dist/bundle.js"' };
 const verifiedCopySpan = {
@@ -2396,8 +2430,9 @@ const verifiedCopySpan = {
   check: "independent-copy",
   path: '"dist/bundle.js"',
 };
-const moveThenRetry =
-  "or move it outside the checkout, then retry release-worktree with --save-ignored (or omit --save-ignored / pass --no-save-ignored only if the remaining checkout has no ignored files outside verified setup output).";
+const thenRetryMoved =
+  "then retry release-worktree with --save-ignored (or omit --save-ignored / pass --no-save-ignored only if the remaining checkout has no ignored files outside verified setup output).";
+const moveThenRetry = `or move it outside the checkout, ${thenRetryMoved}`;
 const retrySame = "then retry release-worktree with --save-ignored.";
 const notBackedUp = (reason: string, remedy: string) =>
   `${couldNotSave}could not back up "dist/bundle.js" (${reason}). ${remedy}`;
@@ -2439,34 +2474,392 @@ const ignoredBundle = Effect.gen(function* () {
   return { ...fixture, bundle };
 });
 
-it.live(
-  "a file the operating system refuses to link names itself, the error and who may link",
-  () =>
+type BundleFixture = Effect.Success<typeof ignoredBundle>;
+interface SavedFileRefusal {
+  readonly runs: boolean;
+  /** Brings the cause about. `follow` then does what the refusal's remedy says, and no more. */
+  readonly cause: (fixture: BundleFixture) => Promise<{
+    readonly follow: () => unknown;
+    readonly links?: typeof BackupLinks.Service;
+    readonly files?: FileSystem.FileSystem;
+  }>;
+  readonly message: string | ((fixture: BundleFixture) => Promise<string>);
+  readonly span?: Record<keyof typeof savedFileSpan, string | undefined>;
+  /** The check that a kept backup failed. */
+  readonly retained?: string;
+}
+
+const posix = !isWindowsHost;
+const root = process.geteuid?.() === 0;
+const moveAway = (fixture: BundleFixture) => () =>
+  NodeFSP.rename(fixture.bundle, NodePath.join(fixture.root, "moved.js"));
+/** The link the system refuses until the remedy is followed. */
+const refusedLink = (fixture: BundleFixture, code: string, text: string) => ({
+  ...copiedBundle(fixture),
+  link: async (source: NodeFS.PathLike, target: NodeFS.PathLike) => {
+    if (source !== fixture.bundle) return NodeFSP.link(source, target);
+    throw Object.assign(new Error(`${code}: ${text}, link '${source}' -> '${String(target)}'`), {
+      code,
+    });
+  },
+});
+const python = (script: string, ...args: string[]) =>
+  runFile("python3", ["-I", "-S", "-c", script, ...args]);
+const diskFull = () =>
+  Object.assign(new Error("ENOSPC: no space left on device, mkdir"), { code: "ENOSPC" });
+const releaseHomeSpan = {
+  operation: "inventory",
+  check: "backup-directory-unavailable",
+  path: undefined,
+};
+const releaseHome = (fixture: BundleFixture) =>
+  NodePath.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
+
+const savedFileRefusals: Record<string, SavedFileRefusal> = {
+  "a file the operating system refuses to link": {
+    runs: true,
+    cause: async (fixture) => ({
+      links: refusedLink(fixture, "EPERM", "operation not permitted"),
+      follow: () => undefined,
+    }),
+    message: notBackedUp(
+      "EPERM: operation not permitted",
+      isWindowsHost
+        ? `Give "dist/bundle.js" to the account that runs this command with takeown (add /A in an elevated shell) and icacls /reset, ${moveThenRetry}`
+        : `Give "dist/bundle.js" to the user and group that run this command with chown -h and clear any immutable flag, ${moveThenRetry}`,
+    ),
+  },
+  "a file on another filesystem": {
+    runs: true,
+    cause: async (fixture) => ({
+      links: refusedLink(fixture, "EXDEV", "cross-device link not permitted"),
+      follow: moveAway(fixture),
+    }),
+    message: notBackedUp(
+      "EXDEV: cross-device link not permitted",
+      `Use a T3 home on the checkout's filesystem, or move "dist/bundle.js" outside the checkout if only it is on another one, ${thenRetryMoved}`,
+    ),
+  },
+  "a file its own account cannot read": {
+    runs: posix && !root,
+    cause: async ({ bundle }) => {
+      await NodeFSP.chmod(bundle, 0o000);
+      return { follow: () => NodeFSP.chmod(bundle, 0o644) };
+    },
+    message: notBackedUp(
+      "EACCES: permission denied",
+      `Give the account that runs this command access to "dist/bundle.js" with chmod, or with chown if another account owns it, ${moveThenRetry}`,
+    ),
+  },
+  "a folder its own account cannot read": {
+    runs: posix && !root,
+    cause: async ({ bundle }) => {
+      const dist = NodePath.dirname(bundle);
+      await NodeFSP.chmod(dist, 0o000);
+      return { follow: () => NodeFSP.chmod(dist, 0o755) };
+    },
+    message: `${couldNotInspect}could not read directory "dist" (EACCES: permission denied). Give the account that runs this command access to "dist" with chmod, or with chown if another account owns it, or move it outside the checkout, ${retrySame}`,
+    span: { operation: "inventory", check: "filesystem-error", path: '"dist"' },
+  },
+  "metadata that a copy would lose": {
+    runs: posix,
+    cause: async ({ bundle }) => {
+      if (isDarwinHost) {
+        await runFile("/usr/bin/xattr", ["-w", "com.example.copy", "secret-body", bundle]);
+        return { follow: () => runFile("/usr/bin/xattr", ["-d", "com.example.copy", bundle]) };
+      }
+      await python("import os, sys; os.setxattr(sys.argv[1], 'user.copy', b'secret-body')", bundle);
+      return {
+        follow: () => python("import os, sys; os.removexattr(sys.argv[1], 'user.copy')", bundle),
+      };
+    },
+    message: isDarwinHost
+      ? notBackedUp(
+          "extended attributes",
+          `Clear the extended attributes on "dist/bundle.js", ${moveThenRetry}`,
+        )
+      : notBackedUp(
+          "extended attributes or ACL",
+          `Clear the access control list and extended attributes on "dist/bundle.js", ${moveThenRetry}`,
+        ),
+  },
+  "a file flag that a copy would lose": {
+    runs: posix,
+    cause: async ({ bundle }) => {
+      const flag = (linux: string, darwin: string) =>
+        isDarwinHost
+          ? runFile("/usr/bin/chflags", [darwin, bundle])
+          : runFile("chattr", [linux, bundle]);
+      await flag("+d", "nodump");
+      return { follow: () => flag("-d", "dump") };
+    },
+    message: notBackedUp(
+      "file flags",
+      `Clear the file flags on "dist/bundle.js", ${moveThenRetry}`,
+    ),
+  },
+  "permission bits that a copy cannot keep": {
+    runs: posix,
+    cause: async ({ bundle }) => {
+      await NodeFSP.chmod(bundle, 0o2644);
+      return { follow: () => NodeFSP.chmod(bundle, 0o644) };
+    },
+    message: notBackedUp(
+      "setuid, setgid or sticky bit",
+      `Clear the setuid, setgid and sticky bits on "dist/bundle.js", ${moveThenRetry}`,
+    ),
+  },
+  "a file of another group": {
+    runs: posix && new Set(process.getgroups?.()).size > 1,
+    cause: async ({ bundle, root: folder }) => {
+      const { uid, gid } = await NodeFSP.stat(folder);
+      await NodeFSP.chown(
+        bundle,
+        uid,
+        process.getgroups!().find((group) => group !== gid)!,
+      );
+      return { follow: () => NodeFSP.chown(bundle, uid, gid) };
+    },
+    message: async ({ root: folder }) => {
+      const { uid, gid } = await NodeFSP.stat(folder);
+      return notBackedUp(
+        "owned by another account or group",
+        `Change the owner of "dist/bundle.js" to ${uid}:${gid} with chown -h, ${moveThenRetry}`,
+      );
+    },
+  },
+  // macOS stamps each new file. Giving every file a stamp of its own makes the inspector refuse
+  // the copy here as it does there.
+  "a copy that macOS stamps differently": {
+    runs: isLinuxHost,
+    cause: async (fixture) => {
+      inspector.source = (source, { copyTo }) =>
+        copyTo === undefined ? source : source.replaceAll('return b""', "return b'%d' % st.st_ino");
+      return { follow: moveAway(fixture) };
+    },
+    message: notBackedUp(
+      "provenance could not be copied",
+      `Move "dist/bundle.js" outside the checkout, ${thenRetryMoved}`,
+    ),
+  },
+  "a file still open for writing": {
+    runs: isLinuxHost,
+    cause: async ({ bundle }) => {
+      const writer = await NodeFSP.open(bundle, "r+");
+      return { follow: () => writer.close() };
+    },
+    message: notBackedUp(
+      "open for writing in another program",
+      `Stop writers modifying "dist/bundle.js", ${retrySame}`,
+    ),
+  },
+  "a file too large for the time limit": {
+    runs: posix,
+    cause: async (fixture) => {
+      inspector.failure = ({ copyTo }) => (copyTo === undefined ? undefined : killedInspector());
+      return { follow: moveAway(fixture) };
+    },
+    message: notBackedUp(
+      "timed out",
+      `Check for a slow disk or mount, or move "dist/bundle.js" outside the checkout, ${thenRetryMoved}`,
+    ),
+  },
+  "a disk that fills up during the copy": {
+    runs: posix,
+    cause: async () => {
+      inspector.failure = ({ copyTo }) =>
+        copyTo === undefined
+          ? undefined
+          : Object.assign(new Error("Command failed: /usr/bin/python3"), {
+              code: 1,
+              stderr: JSON.stringify({
+                file: 0,
+                onSavedCopy: true,
+                reason: "ENOSPC: No space left on device",
+                fix: { code: "ENOSPC" },
+              }),
+            });
+      return { follow: inspectorWorks };
+    },
+    message: notBackedUp(
+      "saved copy: ENOSPC: No space left on device",
+      `Free disk space on the volume that holds the T3 home, ${retrySame}`,
+    ),
+  },
+  "a disk too full for a backup folder": {
+    runs: true,
+    cause: async (fixture) => {
+      disk.isFull = (folder) =>
+        folder.startsWith(releaseHome(fixture)) && NodePath.basename(folder) === "dist";
+      return { follow: diskHasSpace };
+    },
+    message: `${couldNotInspect}could not create backup directory for "dist" (ENOSPC: no space left on device). Free disk space on the volume that holds the T3 home, ${retrySame}`,
+    span: { operation: "inventory", check: "filesystem-error", path: '"dist"' },
+  },
+  "a disk too full for the backup itself": {
+    runs: true,
+    cause: async ({ fs }) => ({
+      files: FileSystem.makeNoop({
+        ...fs,
+        makeTempDirectory: () =>
+          Effect.fail(
+            PlatformError.systemError({
+              _tag: "Unknown",
+              module: "FileSystem",
+              method: "makeTempDirectory",
+              cause: diskFull(),
+            }),
+          ),
+      }),
+      follow: () => undefined,
+    }),
+    message: `${couldNotInspect}backup directory could not be prepared (ENOSPC: no space left on device). Free disk space on the volume that holds the T3 home, ${retrySame}`,
+    span: releaseHomeSpan,
+  },
+  "a T3 home that its account cannot write to": {
+    runs: posix && !root,
+    cause: async (fixture) => {
+      await NodeFSP.mkdir(releaseHome(fixture), { recursive: true });
+      await NodeFSP.chmod(releaseHome(fixture), 0o500);
+      return { follow: () => NodeFSP.chmod(releaseHome(fixture), 0o700) };
+    },
+    message: `${couldNotInspect}backup directory could not be prepared (EACCES: permission denied). Ensure the T3 home release directory is accessible and retry release-worktree with --save-ignored.`,
+    span: releaseHomeSpan,
+  },
+  "a missing inspector": {
+    runs: posix,
+    cause: async () => {
+      inspector.failure = ({ copyTo }) =>
+        copyTo === undefined
+          ? undefined
+          : Object.assign(new Error("spawn /usr/bin/python3 EACCES"), { code: "EACCES" });
+      return { follow: inspectorWorks };
+    },
+    message: notBackedUp(
+      "POSIX metadata inspector failed (EACCES)",
+      `Check that /usr/bin/python3 runs on this machine, ${retrySame}`,
+    ),
+  },
+  "an access control list that a copy takes from the T3 home": {
+    runs: posix,
+    cause: async (fixture) => {
+      const state = NodePath.join(fixture.root, "state");
+      await NodeFSP.mkdir(state);
+      if (isDarwinHost) {
+        await runFile("/bin/chmod", [
+          "+a",
+          "everyone allow read,file_inherit,directory_inherit",
+          state,
+        ]);
+        return { follow: () => runFile("/bin/chmod", ["-N", releaseHome(fixture)]) };
+      }
+      await python(
+        // The five entries of a default ACL that also lets one more user read.
+        `import os, struct, sys
+acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in (
+    (1, 7, 0xffffffff), (2, 4, 12345), (4, 5, 0xffffffff), (16, 5, 0xffffffff), (32, 5, 0xffffffff)))
+os.setxattr(sys.argv[1], "system.posix_acl_default", acl)`,
+        state,
+      );
+      return {
+        follow: () =>
+          python(
+            "import os, sys\nfor name in os.listxattr(sys.argv[1]): os.removexattr(sys.argv[1], name)",
+            releaseHome(fixture),
+          ),
+      };
+    },
+    message: isDarwinHost
+      ? notBackedUp(
+          "saved copy: extended ACL",
+          `Clear the access control list on the T3 home release directory, ${retrySame}`,
+        )
+      : notBackedUp(
+          "saved copy: extended attributes or ACL",
+          `Clear the access control list and extended attributes on the T3 home release directory, ${retrySame}`,
+        ),
+  },
+  "a file changed after its copy": {
+    runs: posix,
+    cause: async (fixture) => ({
+      links: changedAfterCopy(fixture, () => NodeFSP.appendFile(fixture.bundle, " and more")),
+      follow: () => undefined,
+    }),
+    message: notVerified(
+      "Independent backup identity changed",
+      `Stop writers modifying "dist/bundle.js", ${retrySame}`,
+    ),
+    span: verifiedCopySpan,
+    retained: "Independent backup identity changed",
+  },
+  "a file opened for writing after its copy": {
+    runs: isLinuxHost,
+    cause: async (fixture) => {
+      let writer: NodeFSP.FileHandle | undefined;
+      return {
+        links: changedAfterCopy(fixture, async () => {
+          writer = await NodeFSP.open(fixture.bundle, "r+");
+        }),
+        follow: () => writer?.close(),
+      };
+    },
+    message: notVerified(
+      "open for writing in another program",
+      `Stop writers modifying "dist/bundle.js", ${retrySame}`,
+    ),
+    span: verifiedCopySpan,
+    retained: "open for writing in another program",
+  },
+  "a Windows file with a second data stream": {
+    runs: posix,
+    cause: async (fixture) => ({
+      links: changedAfterCopy(fixture, () => {
+        windows.refusal = new WindowsWorktreeInspectionError("private-stream", {
+          entryPath: "dist/bundle.js",
+        });
+      }),
+      follow: () => {
+        windows.refusal = undefined;
+      },
+    }),
+    message: notVerified(
+      "private-stream at dist/bundle.js",
+      `Clear the alternate data streams on "dist/bundle.js", or move it outside the checkout, ${retrySame}`,
+    ),
+    span: verifiedCopySpan,
+    retained: "private-stream at dist/bundle.js",
+  },
+};
+
+for (const [name, refusal] of Object.entries(savedFileRefusals)) {
+  it.live.skipIf(!refusal.runs)(`${name} is released once the remedy is followed`, () =>
     Effect.gen(function* () {
       const fixture = yield* ignoredBundle;
-      const refused = yield* refusedRelease(fixture, {
-        limit: async () => 10n,
-        link: async (source, target) => {
-          if (source !== fixture.bundle) return NodeFSP.link(source, target);
-          throw Object.assign(
-            new Error(`EPERM: operation not permitted, link '${source}' -> '${String(target)}'`),
-            { code: "EPERM" },
-          );
-        },
-      });
+      const { follow, links, files } = yield* Effect.promise(() => refusal.cause(fixture));
+      const { message } = refusal;
+      const refused = yield* refusedRelease(fixture, links ?? copiedBundle(fixture)).pipe(
+        Effect.provideService(FileSystem.FileSystem, files ?? fixture.fs),
+      );
       expect(refused).toEqual({
         tag: "WorktreeBackupError",
-        message: notBackedUp(
-          "EPERM: operation not permitted",
-          isWindowsHost
-            ? `Give "dist/bundle.js" to the account that runs this command with takeown, ${moveThenRetry}`
-            : `Give "dist/bundle.js" to the user and group that run this command with chown and clear any immutable flag, ${moveThenRetry}`,
-        ),
-        span: savedFileSpan,
-        retained: [],
+        message:
+          typeof message === "string" ? message : yield* Effect.promise(() => message(fixture)),
+        span: refusal.span ?? savedFileSpan,
+        retained:
+          refusal.retained === undefined
+            ? []
+            : [expect.stringContaining(`"reason":"${refusal.retained}"`)],
       });
+
+      yield* Effect.promise(async () => follow());
+
+      yield* queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+        Effect.provideService(BackupLinks, copiedBundle(fixture)),
+      );
+      expect((yield* readQueuedRequest(fixture.checkout)).worktreePath).toBe(fixture.checkout);
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
+  );
+}
 
 it.live("an unreadable hard-link limit names the probe instead of blaming a file", () =>
   Effect.gen(function* () {
@@ -2517,238 +2910,6 @@ it.live("a file replaced while it is saved names itself in the refusal and the k
 );
 
 it.live.skipIf(isWindowsHost)(
-  "a file whose metadata cannot be copied names itself and the metadata to clear",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* ignoredBundle;
-      yield* Effect.promise(() =>
-        isDarwinHost
-          ? runFile("/usr/bin/xattr", ["-w", "com.example.copy", "secret-body", fixture.bundle])
-          : runFile("python3", [
-              "-c",
-              "import os, sys; os.setxattr(sys.argv[1], 'user.copy', b'secret-body')",
-              fixture.bundle,
-            ]),
-      );
-      expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toEqual({
-        tag: "WorktreeBackupError",
-        message: isDarwinHost
-          ? notBackedUp(
-              "extended attributes",
-              `Clear the extended attributes on "dist/bundle.js", ${moveThenRetry}`,
-            )
-          : notBackedUp(
-              "extended attributes or ACL",
-              `Clear the access control list and extended attributes on "dist/bundle.js", ${moveThenRetry}`,
-            ),
-        span: savedFileSpan,
-        retained: [],
-      });
-    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-it.live.skipIf(!isLinuxHost)("a file still open for writing asks to stop its writer", () =>
-  Effect.gen(function* () {
-    const fixture = yield* ignoredBundle;
-    yield* Effect.acquireRelease(
-      Effect.promise(() => NodeFSP.open(fixture.bundle, "r+")),
-      (writer) => Effect.promise(() => writer.close()),
-    );
-    expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toEqual({
-      tag: "WorktreeBackupError",
-      message: notBackedUp(
-        "open for writing in another program",
-        `Stop writers modifying "dist/bundle.js", ${retrySame}`,
-      ),
-      span: savedFileSpan,
-      retained: [],
-    });
-  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-it.live.skipIf(isWindowsHost)("permission bits that a copy cannot keep are named to clear", () =>
-  Effect.gen(function* () {
-    const fixture = yield* ignoredBundle;
-    yield* fixture.fs.chmod(fixture.bundle, 0o2644);
-    expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toEqual({
-      tag: "WorktreeBackupError",
-      message: notBackedUp(
-        "setuid, setgid or sticky bit",
-        `Clear the setuid, setgid and sticky bits on "dist/bundle.js", ${moveThenRetry}`,
-      ),
-      span: savedFileSpan,
-      retained: [],
-    });
-  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-const otherGroup = process.getgroups?.().find((group) => group !== process.getegid?.());
-
-it.live.skipIf(otherGroup === undefined)(
-  "a file of another group is given to the group that saves it",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* ignoredBundle;
-      yield* Effect.promise(() => NodeFSP.chown(fixture.bundle, process.geteuid!(), otherGroup!));
-      expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toMatchObject({
-        message: notBackedUp(
-          "owned by another account or group",
-          `Give "dist/bundle.js" to the user and group that run this command with chown and clear any immutable flag, ${moveThenRetry}`,
-        ),
-        span: savedFileSpan,
-      });
-    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-it.live.skipIf(isWindowsHost)("a full disk is named instead of the file it stopped", () =>
-  Effect.gen(function* () {
-    const fixture = yield* ignoredBundle;
-    inspector.failure = ({ copyTo }) =>
-      copyTo === undefined
-        ? undefined
-        : Object.assign(new Error("Command failed: /usr/bin/python3"), {
-            code: 1,
-            stderr: JSON.stringify({
-              file: 0,
-              onSavedCopy: true,
-              reason: "ENOSPC: No space left on device",
-              fix: { code: "ENOSPC" },
-            }),
-          });
-    expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toEqual({
-      tag: "WorktreeBackupError",
-      message: notBackedUp(
-        "saved copy: ENOSPC: No space left on device",
-        `Free disk space on the volume that holds the T3 home, ${retrySame}`,
-      ),
-      span: savedFileSpan,
-      retained: [],
-    });
-  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-it.live.skipIf(isWindowsHost)("a missing inspector is named instead of a file", () =>
-  Effect.gen(function* () {
-    const fixture = yield* ignoredBundle;
-    inspector.failure = ({ copyTo }) =>
-      copyTo === undefined
-        ? undefined
-        : Object.assign(new Error("spawn /usr/bin/python3 EACCES"), { code: "EACCES" });
-    expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toMatchObject({
-      message: notBackedUp(
-        "POSIX metadata inspector failed (EACCES)",
-        `Check that /usr/bin/python3 runs on this machine, ${retrySame}`,
-      ),
-    });
-  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-it.live.skipIf(isWindowsHost)(
-  "metadata that a copy takes from the T3 home is cleared there, not in the checkout",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* ignoredBundle;
-      const state = fixture.path.join(fixture.root, "state");
-      yield* fixture.fs.makeDirectory(state);
-      yield* Effect.promise(() =>
-        isDarwinHost
-          ? runFile("/bin/chmod", [
-              "+a",
-              "everyone allow read,file_inherit,directory_inherit",
-              state,
-            ])
-          : runFile("python3", [
-              "-c",
-              // The five entries of a default ACL that also lets one more user read.
-              `import os, struct, sys
-acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in (
-    (1, 7, 0xffffffff), (2, 4, 12345), (4, 5, 0xffffffff), (16, 5, 0xffffffff), (32, 5, 0xffffffff)))
-os.setxattr(sys.argv[1], "system.posix_acl_default", acl)`,
-              state,
-            ]),
-      );
-      expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toMatchObject({
-        message: isDarwinHost
-          ? notBackedUp(
-              "saved copy: extended ACL",
-              `Clear the access control list on the T3 home release directory, ${retrySame}`,
-            )
-          : notBackedUp(
-              "saved copy: extended attributes or ACL",
-              `Clear the access control list and extended attributes on the T3 home release directory, ${retrySame}`,
-            ),
-        span: savedFileSpan,
-      });
-    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-it.live.skipIf(isWindowsHost)(
-  "a file changed after its independent copy names itself in the verification refusal",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* ignoredBundle;
-      const refused = yield* refusedRelease(
-        fixture,
-        changedAfterCopy(fixture, () => NodeFSP.appendFile(fixture.bundle, " and more")),
-      );
-      expect(refused).toMatchObject({
-        tag: "WorktreeBackupError",
-        message: notVerified(
-          "Independent backup identity changed",
-          `Stop writers modifying "dist/bundle.js", ${retrySame}`,
-        ),
-        span: verifiedCopySpan,
-      });
-    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-it.live.skipIf(!isLinuxHost)(
-  "a file opened for writing after its copy asks to stop its writer",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* ignoredBundle;
-      let writer: NodeFSP.FileHandle | undefined;
-      yield* Effect.addFinalizer(() => Effect.promise(async () => writer?.close()));
-      const refused = yield* refusedRelease(
-        fixture,
-        changedAfterCopy(fixture, async () => {
-          writer = await NodeFSP.open(fixture.bundle, "r+");
-        }),
-      );
-      expect(refused).toMatchObject({
-        message: notVerified(
-          "open for writing in another program",
-          `Stop writers modifying "dist/bundle.js", ${retrySame}`,
-        ),
-        span: verifiedCopySpan,
-      });
-    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-it.live.skipIf(isWindowsHost)(
-  "a Windows refusal names its file and what to clear, not a writer to stop",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* ignoredBundle;
-      const refused = yield* refusedRelease(
-        fixture,
-        changedAfterCopy(fixture, () => {
-          windows.refusal = new WindowsWorktreeInspectionError("private-stream", {
-            entryPath: "dist/bundle.js",
-          });
-        }),
-      );
-      expect(refused).toMatchObject({
-        message: notVerified(
-          "private-stream at dist/bundle.js",
-          `Clear the alternate data streams on "dist/bundle.js", or move it outside the checkout, ${retrySame}`,
-        ),
-        span: verifiedCopySpan,
-      });
-    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
-);
-
-it.live.skipIf(isWindowsHost)(
   "a hold says which files a timed-out backup check had reached and what to look at",
   () =>
     Effect.gen(function* () {
@@ -2759,7 +2920,7 @@ it.live.skipIf(isWindowsHost)(
       const request = yield* readQueuedRequest(fixture.checkout);
       inspector.failure = ({ files }) => (files ? killedInspector() : undefined);
       expect(yield* releaseHold(request, fixture.project)).toBe(
-        "comparing ignored files with their preserved copy timed out (Independent backup no longer matches the original files: independent copy of ignored files could not be verified (timed out). Check for a slow disk or mount under ignored files, then retry release-worktree with --save-ignored.)",
+        "comparing ignored files with their preserved copy timed out (Independent backup no longer matches the original files: independent copy of ignored files could not be verified (timed out). Check for a slow disk or mount, or move large files outside the checkout, then retry release-worktree with --save-ignored.)",
       );
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );

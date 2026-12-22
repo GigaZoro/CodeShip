@@ -79,6 +79,7 @@ import {
   verifySavedPair,
   type BackupGroup,
   type SavedCopy,
+  type WorktreeEntryError,
 } from "./worktreeBackup.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
 import { checkError, type CheckFix } from "../../../../scripts/lib/check-error.ts";
@@ -1425,18 +1426,24 @@ const CHANGED_ENTRY_CODES: ReadonlySet<string> = new Set([
   "ETXTBSY",
 ]);
 
-/** Names the file, reason and remedy for a failure while saving files or checking their copies. */
-const savedFileIssue = (
-  operation: "capture" | "verification",
+const outOfSpaceRemedy = (error: unknown, retrySame: string) => {
+  const code = errorErrnoCode(error);
+  return code === "ENOSPC" || code === "EDQUOT"
+    ? `Free disk space on the volume that holds the T3 home, then ${retrySame}.`
+    : undefined;
+};
+
+/**
+ * The step that clears a failure on an entry or on its saved copy. Moving the entry outside the
+ * checkout clears any refusal about it. A narrower step is offered only when it is enough alone.
+ */
+const entryRemedy = (
   error: unknown,
-  saveIgnored: boolean,
+  { relativePath, onSavedCopy }: Partial<Pick<WorktreeEntryError, "relativePath" | "onSavedCopy">>,
+  retrySame: string,
+  retryMoved: string,
 ) => {
-  const { relativePath, onSavedCopy = false } = failedEntry(error) ?? {};
   const shown = relativePath === undefined ? "ignored files" : displayRelativePath(relativePath);
-  const reason = `${onSavedCopy ? "saved copy: " : ""}${recognizedErrorReason(error)}`;
-  const retrySame = retrySameRelease(saveIgnored);
-  // Verification follows the symlink links, which already changed what the setup proof sealed.
-  const retryMoved = operation === "capture" ? retryAfterClearing(saveIgnored) : retrySame;
   // A new copy takes its metadata from the T3 home, so nothing in the checkout needs a change.
   const place = onSavedCopy ? "the T3 home release directory" : shown;
   const orMove = onSavedCopy
@@ -1447,30 +1454,46 @@ const savedFileIssue = (
       const value = (current as CheckFix)[name];
       return typeof value === "string" ? value : undefined;
     });
-  const remedy = () => {
-    if (isTimedOut(error))
-      return `Check for a slow disk or mount under ${place}, then ${retrySame}.`;
-    const tool = fix("tool");
-    if (tool !== undefined) return `Check that ${tool} runs on this machine, then ${retrySame}.`;
-    const clearing = fix("clearing");
-    if (clearing !== undefined) return `Clear the ${clearing} on ${place}${orMove}`;
-    const code = errorErrnoCode(error);
-    switch (code) {
-      case "EPERM":
-      case "EACCES":
-        return windowsSetupHost
-          ? `Give ${place} to the account that runs this command with takeown${orMove}`
-          : `Give ${place} to the user and group that run this command with chown and clear any immutable flag${orMove}`;
-      case "ENOSPC":
-      case "EDQUOT":
-        return `Free disk space on the volume that holds the T3 home, then ${retrySame}.`;
-      case "EXDEV":
-        return `Backups need the checkout and the T3 home on one filesystem: move ${shown} outside the checkout, then ${retryMoved}.`;
-    }
-    return code === undefined || CHANGED_ENTRY_CODES.has(code)
-      ? `Stop writers modifying ${place}, then ${retrySame}.`
-      : `Resolve ${code} on ${place}${orMove}`;
-  };
+  if (isTimedOut(error))
+    return `Check for a slow disk or mount, or move ${relativePath === undefined ? "large files" : shown} outside the checkout, then ${retryMoved}.`;
+  const tool = fix("tool");
+  if (tool !== undefined) return `Check that ${tool} runs on this machine, then ${retrySame}.`;
+  const clearing = fix("clearing");
+  if (clearing !== undefined) return `Clear the ${clearing} on ${place}${orMove}`;
+  const owner = fix("owner");
+  if (owner !== undefined) return `Change the owner of ${place} to ${owner} with chown -h${orMove}`;
+  const outOfSpace = outOfSpaceRemedy(error, retrySame);
+  if (outOfSpace !== undefined) return outOfSpace;
+  const code = errorErrnoCode(error);
+  if (code === undefined || CHANGED_ENTRY_CODES.has(code))
+    return `Stop writers modifying ${place}, then ${retrySame}.`;
+  switch (code) {
+    case "EPERM":
+    case "EACCES":
+      if (windowsSetupHost)
+        return `Give ${place} to the account that runs this command with takeown (add /A in an elevated shell) and icacls /reset${orMove}`;
+      return code === "EPERM"
+        ? `Give ${place} to the user and group that run this command with chown -h and clear any immutable flag${orMove}`
+        : `Give the account that runs this command access to ${place} with chmod, or with chown if another account owns it${orMove}`;
+    case "EXDEV":
+      return `Use a T3 home on the checkout's filesystem, or move ${shown} outside the checkout if only it is on another one, then ${retryMoved}.`;
+  }
+  return `Move ${shown} outside the checkout, then ${retryMoved}.`;
+};
+
+/** Names the file, reason and remedy for a failure while saving files or checking their copies. */
+const savedFileIssue = (
+  operation: "capture" | "verification",
+  error: unknown,
+  saveIgnored: boolean,
+) => {
+  const entry = failedEntry(error);
+  const relativePath = entry?.relativePath;
+  const shown = relativePath === undefined ? "ignored files" : displayRelativePath(relativePath);
+  const reason = `${entry?.onSavedCopy ? "saved copy: " : ""}${recognizedErrorReason(error)}`;
+  const retrySame = retrySameRelease(saveIgnored);
+  // Verification follows the symlink links, which already changed what the setup proof sealed.
+  const retryMoved = operation === "capture" ? retryAfterClearing(saveIgnored) : retrySame;
   return new InventoryIssue({
     check: operation === "capture" ? "file-backup" : "independent-copy",
     ...(relativePath === undefined ? {} : { relativePath }),
@@ -1478,7 +1501,7 @@ const savedFileIssue = (
       operation === "capture"
         ? `could not back up ${shown} (${reason})`
         : `independent copy of ${shown} could not be verified (${reason})`,
-    remedy: remedy(),
+    remedy: entryRemedy(error, entry ?? {}, retrySame, retryMoved),
     cause: error,
   });
 };
@@ -2341,25 +2364,29 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
         }
       }
     }
-    const fsStep = async <A>(
-      action: string,
-      relative: string,
-      run: () => Promise<A>,
-    ): Promise<A> => {
-      try {
-        return await run();
-      } catch (cause) {
-        if (isInventoryIssue(cause)) throw cause;
-        const shown = displayRelativePath(relative);
-        throw new InventoryIssue({
-          check: "filesystem-error",
-          relativePath: relative,
-          detail: `could not ${action} ${shown} (${recognizedErrorReason(cause)})`,
-          remedy: `Check permissions and stop writers on ${shown} (or move it outside the checkout), then ${retrySame}.`,
-          cause,
-        });
-      }
-    };
+    const stepOn =
+      (onSavedCopy: boolean) =>
+      async <A>(action: string, relative: string, run: () => Promise<A>): Promise<A> => {
+        try {
+          return await run();
+        } catch (cause) {
+          if (isInventoryIssue(cause)) throw cause;
+          throw new InventoryIssue({
+            check: "filesystem-error",
+            relativePath: relative,
+            detail: `could not ${action} ${displayRelativePath(relative)} (${recognizedErrorReason(cause)})`,
+            remedy: entryRemedy(
+              cause,
+              { relativePath: relative, onSavedCopy },
+              retrySame,
+              retrySame,
+            ),
+            cause,
+          });
+        }
+      };
+    const checkoutStep = stepOn(false);
+    const savedStep = stepOn(true);
     const budget = createEntryBudget(maxEntries);
     if (budget.seed(pending.length)) {
       return yield* failIssue(
@@ -2391,7 +2418,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
               const sourceParent = NodePath.dirname(source);
               const targetParent = NodePath.dirname(target);
               if (
-                (await fsStep("resolve parent directory of", relative, () =>
+                (await checkoutStep("resolve parent directory of", relative, () =>
                   NodeFSP.realpath(sourceParent),
                 )) !== sourceParent
               ) {
@@ -2404,12 +2431,12 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
               }
               if (capture) {
                 signal.throwIfAborted();
-                await fsStep("create backup parent directory for", relative, () =>
+                await savedStep("create backup parent directory for", relative, () =>
                   NodeFSP.mkdir(targetParent, { recursive: true, mode: 0o700 }),
                 );
               }
               if (
-                (await fsStep("resolve saved parent directory for", relative, () =>
+                (await savedStep("resolve saved parent directory for", relative, () =>
                   NodeFSP.realpath(targetParent),
                 )) !== targetParent
               ) {
@@ -2420,21 +2447,23 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                   remedy: `Check the T3 home release directory and ${retrySame}.`,
                 });
               }
-              const original = await fsStep("inspect", relative, () =>
+              const original = await checkoutStep("inspect", relative, () =>
                 NodeFSP.lstat(source, { bigint: true }),
               );
               if (original.isDirectory()) {
                 if (capture) {
                   signal.throwIfAborted();
-                  await fsStep("create backup directory for", relative, () =>
+                  await savedStep("create backup directory for", relative, () =>
                     NodeFSP.mkdir(target, { recursive: true, mode: 0o700 }),
                   );
                 }
-                const realTarget = await fsStep("verify saved directory for", relative, () =>
+                const realTarget = await savedStep("verify saved directory for", relative, () =>
                   NodeFSP.realpath(target),
                 );
-                const savedTargetStat = await fsStep("inspect saved directory for", relative, () =>
-                  NodeFSP.lstat(target),
+                const savedTargetStat = await savedStep(
+                  "inspect saved directory for",
+                  relative,
+                  () => NodeFSP.lstat(target),
                 );
                 if (realTarget !== target || !savedTargetStat.isDirectory()) {
                   throw new InventoryIssue({
@@ -2445,12 +2474,12 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                   });
                 }
                 directories.push({ source, target, relative, stat: original });
-                const children = await fsStep("read directory", relative, () =>
+                const children = await checkoutStep("read directory", relative, () =>
                   NodeFSP.readdir(source),
                 );
                 if (operation === "verify-original") {
                   const savedChildren = new Set(
-                    await fsStep("read saved directory for", relative, () =>
+                    await savedStep("read saved directory for", relative, () =>
                       NodeFSP.readdir(target),
                     ),
                   );
@@ -2539,15 +2568,15 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                   const mode = Number(stat.mode & 0o7777n);
                   if (capture && (mode & 0o7700) === 0o700) {
                     signal.throwIfAborted();
-                    await fsStep("set backup directory permissions for", relative, () =>
+                    await savedStep("set backup directory permissions for", relative, () =>
                       NodeFSP.chmod(target, mode),
                     );
                   }
                   const [current, savedStat] = await Promise.all([
-                    fsStep("re-inspect directory", relative, () =>
+                    checkoutStep("re-inspect directory", relative, () =>
                       NodeFSP.lstat(source, { bigint: true }),
                     ),
-                    fsStep("re-inspect saved directory for", relative, () =>
+                    savedStep("re-inspect saved directory for", relative, () =>
                       NodeFSP.lstat(target, { bigint: true }),
                     ),
                   ]);
@@ -2727,7 +2756,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
         signal: AbortSignal,
       ) => {
         signal.throwIfAborted();
-        const current = await fsStep("re-inspect symlink", entry.relative, () =>
+        const current = await checkoutStep("re-inspect symlink", entry.relative, () =>
           lstat(entry.source, { bigint: true }),
         );
         signal.throwIfAborted();
@@ -2820,7 +2849,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
               entries.map(async (entry) => {
                 signal.throwIfAborted();
                 const shown = displayRelativePath(entry.relative);
-                await fsStep("hard-link symlink", entry.relative, () => {
+                await checkoutStep("hard-link symlink", entry.relative, () => {
                   signal.throwIfAborted();
                   return links.link(entry.source, entry.target);
                 });
@@ -3359,10 +3388,13 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
     });
   const directory = path.join(input.stateDir, WORKTREE_RELEASE_DIRECTORY);
   const failBackupPrep = (error: unknown) => {
+    const retry = retrySameRelease(input.saveIgnored === true);
     const issue = new InventoryIssue({
       check: "backup-directory-unavailable",
       detail: `backup directory could not be prepared (${recognizedErrorReason(error)})`,
-      remedy: `Ensure the T3 home release directory is accessible and ${retrySameRelease(input.saveIgnored === true)}.`,
+      remedy:
+        outOfSpaceRemedy(error, retry) ??
+        `Ensure the T3 home release directory is accessible and ${retry}.`,
       cause: error,
     });
     return annotateRefusalSpan("inventory", issue).pipe(
