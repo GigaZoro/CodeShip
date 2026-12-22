@@ -8,6 +8,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
+import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
 import { startServerProcess, waitForEnvironment } from "./environment.ts";
@@ -80,32 +81,53 @@ it.effect("stops waiting for an unavailable fixture after one minute", () =>
 );
 
 it.live.each([
-  { server: "still runs", rest: "setInterval(() => {}, 1_000);" },
-  { server: "ended by itself", rest: "" },
-])("ends what a fixture server that $server left running and keeps its output", ({ rest }) =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const log = path.join(yield* fs.makeTempDirectoryScoped(), "server.log");
-    const leftover = yield* leaderLeavingChild();
-    yield* Effect.scoped(
-      Effect.gen(function* () {
-        yield* startServerProcess({
-          args: [
-            "-e",
-            `console.log(process.env.FIXTURE); console.error("warned"); ${leftover.source} ${rest}`,
-          ],
-          env: { FIXTURE: "started" },
-          log,
-        });
-        yield* leftover.started;
-      }),
-    );
+  { server: "still runs", endsByItself: false },
+  { server: "ended by itself", endsByItself: true },
+])(
+  "ends what a fixture server that $server left running and keeps its output",
+  ({ endsByItself }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const log = path.join(directory, "server.log");
+      const end = path.join(directory, "end");
+      const leftover = yield* leaderLeavingChild();
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      let server: ChildProcessSpawner.ChildProcessHandle | undefined;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          yield* startServerProcess({
+            args: [
+              "-e",
+              `console.log(process.env.FIXTURE); console.error("warned"); ${leftover.source}
+              setInterval(() => require("node:fs").existsSync(process.env.END) && process.exit(), 20);`,
+            ],
+            env: { FIXTURE: "started", END: end },
+            log,
+          }).pipe(
+            Effect.provideService(
+              ChildProcessSpawner.ChildProcessSpawner,
+              ChildProcessSpawner.make((command) =>
+                spawner
+                  .spawn(command)
+                  .pipe(Effect.tap((child) => Effect.sync(() => (server = child)))),
+              ),
+            ),
+          );
+          // Windows ends the server's job with the server, so the child has to connect first.
+          yield* leftover.started;
+          if (endsByItself) {
+            yield* fs.writeFileString(end, "");
+            expect(yield* server!.exitCode).toBe(0);
+          }
+        }),
+      );
 
-    yield* leftover.ended;
-    const lines = (yield* fs.readFileString(log)).split("\n").filter((line) => line !== "");
-    expect(lines.toSorted()).toEqual(["started", "warned"]);
-  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+      yield* leftover.ended;
+      const lines = (yield* fs.readFileString(log)).split("\n").filter((line) => line !== "");
+      expect(lines.toSorted()).toEqual(["started", "warned"]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 // Windows ends a process without telling it.
@@ -142,7 +164,13 @@ it.live("does not start a fixture server without its log", () =>
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const log = path.join(yield* fs.makeTempDirectoryScoped(), "missing", "server.log");
-    const failure = yield* startServerProcess({ args: ["-e", ""], env: {}, log }).pipe(Effect.flip);
+    const failure = yield* startServerProcess({ args: [], env: {}, log }).pipe(
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() => Effect.die("the server started")),
+      ),
+      Effect.flip,
+    );
     expect(failure._tag).toBe("EnvironmentError");
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
