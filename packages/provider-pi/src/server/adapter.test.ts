@@ -5546,6 +5546,49 @@ describe("PiAdapterV2", () => {
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  it.effect.each([
+    ["accept", "completed"],
+    ["decline", "cancelled"],
+  ] as const)("records the decision on an answered dialog: %s", ([decision, status]) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "ui-decision",
+        method: "confirm",
+        title: "Run project extensions?",
+      });
+      const pending = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      if (pending.type !== "runtime_request.updated") return assert.fail("No pending request");
+      yield* runtime.respondToRuntimeRequest({ requestId: pending.runtimeRequest.id, decision });
+      const resolved = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status !== "pending",
+      );
+      assert.isTrue(resolved.type === "runtime_request.updated");
+      if (resolved.type !== "runtime_request.updated") return;
+      assert.deepInclude(resolved.runtimeRequest, { status: "resolved", decision });
+      const answered = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "approval_request" &&
+          event.turnItem.completedAt !== null,
+      );
+      assert.isTrue(answered.type === "turn_item.updated");
+      if (answered.type !== "turn_item.updated") return;
+      assert.deepInclude(answered.turnItem, { status, decision });
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("cancels startup dialogs when Pi exits before a turn exists", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;

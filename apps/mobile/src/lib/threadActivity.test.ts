@@ -692,6 +692,23 @@ describe("buildThreadFeed", () => {
     expect(summarizeToolGroup([activity.workEntry]).summary).toBe("Changed 3 files");
   });
 
+  it("says a declined request was declined", () => {
+    const item: OrchestrationV2TurnItem = {
+      ...base("declined-request", "2026-06-20T00:00:04.000Z", 3),
+      type: "approval_request",
+      status: "cancelled",
+      requestId: RuntimeRequestId.make("declined-request"),
+      requestKind: "file-change",
+      prompt: "Changed files",
+      decision: "decline",
+    };
+    const activity = buildThreadFeed([projected(item, 0)]).flatMap((entry) =>
+      entry.type === "activity-group" ? entry.activities : [],
+    )[0]!;
+    expect(activity.summary).toBe("Declined: Changed files");
+    expect(workEntryRowLabel(activity.workEntry)).toBe("Declined: Changed files");
+  });
+
   it("labels a running command without command text by its status", () => {
     const item: OrchestrationV2TurnItem = {
       ...base("commandless", "2026-06-20T00:00:02.000Z", 1),

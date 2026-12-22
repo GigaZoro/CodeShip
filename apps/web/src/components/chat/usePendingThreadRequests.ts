@@ -304,6 +304,8 @@ export function usePendingThreadRequests(input: {
     reportFailure: false,
   });
   const userInputResponsesInFlight = useRef(new Set<string>());
+  // Kept after a success: the card stays until the projection drops the request.
+  const answeredApprovals = useRef(new Set<RuntimeRequestId>());
   // In the order the text went into the thread draft, which is how a copy is found again.
   const displacedAnswers = useRef<
     Array<{ readonly draft: string; readonly key: string; readonly text: string }>
@@ -363,7 +365,8 @@ export function usePendingThreadRequests(input: {
       "live"
     )
       return;
-
+    if (answeredApprovals.current.has(requestId)) return;
+    answeredApprovals.current.add(requestId);
     setRespondingRequestIds((existing) =>
       existing.includes(requestId) ? existing : [...existing, requestId],
     );
@@ -376,13 +379,15 @@ export function usePendingThreadRequests(input: {
         ...(feedback === undefined ? {} : { feedback }),
       },
     });
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+    if (result._tag === "Success") return result;
+    if (!isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       setThreadError(
         activeThreadId,
         thrownErrorMessage(error, t) ?? t(msg("Failed to submit approval decision.")),
       );
     }
+    answeredApprovals.current.delete(requestId);
     setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
     return result;
   };

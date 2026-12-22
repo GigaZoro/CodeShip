@@ -1963,7 +1963,38 @@ it.effect("declines an approval only in a full-access run a scheduled task start
           resolvedAt: null,
         },
       } satisfies OrchestrationV2DomainEvent;
-      yield* eventSink.write({ events: [event] });
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`event:unattended-item-${name}`),
+            type: "turn-item.updated",
+            threadId: asking,
+            runId: run.id,
+            nodeId: event.payload.nodeId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`item:unattended-${name}`),
+              threadId: asking,
+              runId: run.id,
+              nodeId: event.payload.nodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1_000_000,
+              status: "waiting",
+              title: null,
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              type: "approval_request",
+              requestId: event.payload.id,
+              requestKind: "file-change",
+            },
+          },
+          event,
+        ],
+      });
       yield* reactor.handle(event);
       return { threadId: asking, requestId: event.payload.id };
     });
@@ -1994,7 +2025,22 @@ it.effect("declines an approval only in a full-access run a scheduled task start
         decision: "decline",
         feedback: Orchestrator.UNATTENDED_DECLINE_FEEDBACK,
       });
+      const items = (yield* projections.getThreadProjection(declined.threadId)).turnItems;
+      assert.deepInclude(
+        items.find((item) => item.type === "approval_request"),
+        { status: "cancelled", decision: "decline" },
+      );
     }
+    const late = yield* orchestrator
+      .dispatch({
+        type: "runtime-request.respond",
+        commandId: CommandId.make("late-answer"),
+        threadId: unattended.threadId,
+        requestId: unattended.requestId,
+        decision: "accept",
+      })
+      .pipe(Effect.flip);
+    assert.propertyVal(late, "cause", "This request has already been answered.");
     for (const pending of [attended, attendedTask, attendedFollowup, approving]) {
       assert.equal((yield* request(pending))?.status, "pending");
     }

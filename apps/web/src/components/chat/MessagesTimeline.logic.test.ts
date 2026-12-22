@@ -408,6 +408,35 @@ describe("deriveMessagesTimelineRows", () => {
     });
   });
 
+  it("says a declined request was declined", () => {
+    const source = makeStreamingTimelineFixture().visibleTurnItems[0]!;
+    if (source.item.type !== "user_message") throw new Error("Expected user message fixture");
+    const {
+      inputIntent: _inputIntent,
+      text: _text,
+      attachments: _attachments,
+      ...base
+    } = source.item;
+    const item: OrchestrationV2ProjectedTurnItem["item"] = {
+      ...base,
+      type: "approval_request",
+      status: "cancelled",
+      title: null,
+      requestId: RuntimeRequestId.make("declined-request"),
+      requestKind: "file-change",
+      prompt: "Changed files",
+      decision: "decline",
+    };
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [{ ...source, item }],
+      optimisticMessages: [],
+    });
+    const entry = entries.find((row) => row.kind === "work");
+    expect(entry?.kind === "work" && workEntryDisplayLabel(entry.entry, undefined)).toBe(
+      "Declined: Changed files",
+    );
+  });
+
   it.each(["waiting", "completed"] as const)(
     "groups approval and user-input requests with commands without expanding them when %s",
     (status) => {
