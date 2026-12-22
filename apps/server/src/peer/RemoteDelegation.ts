@@ -2116,7 +2116,7 @@ const make = Effect.gen(function* () {
         );
         yield* replayReceipts().pipe(
           Effect.ignoreCause({ log: true }),
-          Effect.repeat(Schedule.spaced("30 minutes")),
+          Effect.repeat(Schedule.recurs(0)),
           Effect.forkIn(followers, { startImmediately: true }),
         );
         const open = yield* projections.getOpenRemoteDelegatedTasks;
