@@ -29,6 +29,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
+import { sideChatDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import {
   closestCenter,
@@ -993,7 +994,7 @@ function RightPanelTab(
       : sideChatShell === null
         ? props.title
         : sideChatShell.lineage.sideChat === true
-          ? sideChatShell.title
+          ? sideChatDisplayTitle(sideChatShell.title)
           : formatSubagentDisplayTitle(sideChatShell.title);
   const sideChatState = surface.kind === "thread" ? sideChatTabState(sideChatShell) : null;
   const content = (
@@ -1019,7 +1020,7 @@ function RightPanelTab(
           render={
             <button
               type="button"
-              className="cursor-pointer flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted"
+              className="relative hit-area ml-1.5 mr-1 flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-muted"
               aria-label={
                 audio === "muted" ? t("Unmute {title}", { title }) : t("Mute {title}", { title })
               }

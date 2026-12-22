@@ -60,7 +60,7 @@ export function BranchPicker({
   settled?: boolean;
   notice?: string | null | undefined;
   originControl?: { checked: boolean; onCheckedChange: (checked: boolean) => void } | undefined;
-  popupProps: Omit<ComponentProps<typeof ComboboxPopup>, "children">;
+  popupProps: Omit<ComponentProps<typeof ComboboxPopup>, "children" | "aria-label">;
   renderItem: (value: string, index: number) => ReactNode;
   getItemType?: ((value: string) => string) | undefined;
   children: ReactNode;
@@ -110,7 +110,7 @@ export function BranchPicker({
       value={value}
     >
       {children}
-      <ComboboxPopup {...popupProps}>
+      <ComboboxPopup {...popupProps} aria-label={t("Search refs")}>
         <ComboboxSearchInput
           placeholder={t("Search refs...")}
           value={query}

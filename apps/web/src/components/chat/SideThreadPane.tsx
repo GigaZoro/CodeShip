@@ -3,6 +3,7 @@ import { resolveLatestMergeBackRun } from "@t3tools/client-runtime/state/thread-
 import { t } from "~/i18n";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { sideThreadKindOf } from "@t3tools/client-runtime/side-thread";
+import { sideChatDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isAtomCommandInterrupted,
@@ -193,7 +194,7 @@ export default function SideThreadPane(props: {
         ? t("Side chat")
         : t("Subagent")
       : isSideChat
-        ? thread.title
+        ? sideChatDisplayTitle(thread.title)
         : formatSubagentDisplayTitle(thread.title);
 
   return (

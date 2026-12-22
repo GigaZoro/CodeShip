@@ -1,3 +1,4 @@
+import { sideChatDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { Platform, Pressable, ScrollView, View } from "react-native";
 
@@ -35,6 +36,7 @@ export function ThreadSideChatsRow(props: {
       <ScrollView horizontal showsHorizontalScrollIndicator={false} className="flex-1">
         <View className="flex-row gap-1 pr-4">
           {sideChats.map((sideChat) => {
+            const title = sideChatDisplayTitle(sideChat.title);
             const needs =
               sideChat.hasPendingApprovals || sideChat.pendingSubagentRequest === "approval"
                 ? "approval"
@@ -47,10 +49,10 @@ export function ThreadSideChatsRow(props: {
                 accessibilityRole="button"
                 accessibilityLabel={
                   needs === null
-                    ? t("Open side chat {title}", { title: sideChat.title })
+                    ? t("Open side chat {title}", { title })
                     : needs === "approval"
-                      ? t("Open side chat {title}, needs approval", { title: sideChat.title })
-                      : t("Open side chat {title}, needs input", { title: sideChat.title })
+                      ? t("Open side chat {title}, needs approval", { title })
+                      : t("Open side chat {title}, needs input", { title })
                 }
                 className="max-w-48 flex-row items-center gap-1.5 rounded-full bg-subtle px-2.5 py-1"
                 onPress={() =>
@@ -66,7 +68,7 @@ export function ThreadSideChatsRow(props: {
                   />
                 )}
                 <Text className="shrink text-xs text-foreground" numberOfLines={1}>
-                  {sideChat.title}
+                  {title}
                 </Text>
               </Pressable>
             );

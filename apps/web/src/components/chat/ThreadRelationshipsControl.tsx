@@ -16,6 +16,7 @@ import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
+import { sideChatDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -249,7 +250,9 @@ function relationshipHint(
 function relationshipThreadTitle(input: {
   readonly title: string;
   readonly isSubagent: boolean;
+  readonly isSideChat?: boolean;
 }): string {
+  if (input.isSideChat) return sideChatDisplayTitle(input.title);
   if (!input.isSubagent) return input.title;
   return formatSubagentDisplayTitle(input.title);
 }
@@ -843,6 +846,7 @@ export function ThreadRelationshipsPanel(props: {
           ["pending", "running", "waiting"].includes(agent.nativeStatus))) &&
       agent.startedAt &&
       ["pending", "running", "waiting"].includes(agent.status);
+    const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
     const threadTitle = relationshipThreadTitle({
       title:
         workflowGroup?.workflow.workflowName ??
@@ -854,6 +858,7 @@ export function ThreadRelationshipsPanel(props: {
         agent?.title ??
         threadId,
       isSubagent,
+      isSideChat,
     });
     const provider = providers?.find(
       (entry) =>
@@ -869,7 +874,6 @@ export function ThreadRelationshipsPanel(props: {
       ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
       : "";
     const project = projects.find((project) => project.id === node?.thread?.projectId);
-    const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
     const hint = relationshipHint(edge, props.threadId, isSideChat, t);
     const openProps =
       isSideChat || (isSubagent && !isParent)

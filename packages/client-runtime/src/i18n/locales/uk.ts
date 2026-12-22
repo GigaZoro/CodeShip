@@ -14923,6 +14923,7 @@ const catalog: MessageCatalog = {
   "Search projects...": "Пошук проєктів...",
   "Search pull requests": "Пошук пул-реквестів",
   "Search pull requests, or label:bug": "Пошук пул-реквестів або label:bug",
+  "Search refs": "Пошук посилань",
   "Search refs...": "Пошук посилань...",
   "Search registry": "Пошук у реєстрі",
   "Search release notes": "Пошук у нотатках до випуску",
