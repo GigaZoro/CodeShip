@@ -16640,7 +16640,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: `Runtime request ${command.requestId} was not found.`,
+          cause: "This request is no longer waiting for an answer.",
         });
       }
       if (runtimeRequest.status !== "pending") {

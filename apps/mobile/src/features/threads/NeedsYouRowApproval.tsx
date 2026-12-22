@@ -1,5 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
-import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
+import {
+  AuthOrchestrationOperateScope,
+  type RuntimeRequestId,
+  type ScopedThreadRef,
+} from "@t3tools/contracts";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
@@ -33,7 +37,8 @@ export function NeedsYouRowApproval(props: {
     AuthOrchestrationOperateScope,
   );
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
-  const [responding, setResponding] = useState(false);
+  // Stays set after a success: the row is shown until the thread drops the request.
+  const [respondingId, setRespondingId] = useState<RuntimeRequestId | null>(null);
   const [error, setError] = useState<string | null>(null);
   if (approval === null || approval.responseCapability !== "live" || !canRespond) return null;
   const options = (approval.options ?? defaultApprovalOptions()).filter(
@@ -57,9 +62,9 @@ export function NeedsYouRowApproval(props: {
               title: props.title,
             })}
             tone={option.decision === "accept" ? "primary" : "secondary"}
-            disabled={responding}
+            disabled={respondingId === approval.requestId}
             onPress={() => {
-              setResponding(true);
+              setRespondingId(approval.requestId);
               setError(null);
               void respond({
                 environmentId: props.threadRef.environmentId,
@@ -69,7 +74,8 @@ export function NeedsYouRowApproval(props: {
                   decision: option.decision,
                 },
               }).then((result) => {
-                if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+                if (result._tag === "Success") return;
+                if (!isAtomCommandInterrupted(result)) {
                   const failure = squashAtomCommandFailure(result);
                   setError(
                     failure instanceof Error
@@ -77,7 +83,7 @@ export function NeedsYouRowApproval(props: {
                       : t("Failed to submit approval decision."),
                   );
                 }
-                setResponding(false);
+                setRespondingId(null);
               });
             }}
           />

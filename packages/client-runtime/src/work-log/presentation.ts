@@ -654,6 +654,11 @@ export function resolveViewedImageAsset(
   return { resource: media.resource, alt: media.name, srcFragment: media.srcFragment };
 }
 
+/** False for an edit that failed, was refused or was stopped: its files stayed as they were. */
+export function workEntryChangedItsFiles(entry: WorkLogPresentationEntry): boolean {
+  return entry.toolLifecycleStatus !== "stopped" && !workEntryDisplayIndicatesToolFailure(entry);
+}
+
 function toolGroupActionCount(
   action: ToolGroupAction,
   entries: ReadonlyArray<WorkLogPresentationEntry>,
@@ -675,7 +680,7 @@ function editGroupLabel(
   entries: ReadonlyArray<WorkLogPresentationEntry>,
   resolve: typeof t,
 ): string {
-  const applied = entries.filter((entry) => !workEntryDisplayIndicatesToolFailure(entry));
+  const applied = entries.filter(workEntryChangedItsFiles);
   return applied.length > 0
     ? toolGroupActionLabel("edit", toolGroupActionCount("edit", applied), resolve)
     : tn(

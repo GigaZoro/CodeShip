@@ -456,6 +456,19 @@ describe("summarizeToolGroup edits", () => {
   ])("counts only applied edits as changed: %s", (_case, entries, summary) => {
     expect(summarizeToolGroup(entries)).toEqual({ summary, hasFailure: true });
   });
+
+  // Codex stores a declined edit as cancelled, which the clients show as stopped.
+  it.each([
+    ["a stopped edit", [edit("a.ts", "stopped")], "Couldn't change 1 file"],
+    [
+      "a stopped edit beside an applied one",
+      [edit("a.ts", "stopped"), edit("b.ts", "completed")],
+      "Changed 1 file",
+    ],
+    ["a running edit", [edit("a.ts", "inProgress")], "Changed 1 file"],
+  ])("does not count a stopped edit as changed: %s", (_case, entries, summary) => {
+    expect(summarizeToolGroup(entries)).toEqual({ summary, hasFailure: false });
+  });
 });
 
 describe("summarizeToolGroup approvals", () => {

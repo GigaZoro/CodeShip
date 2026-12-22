@@ -39,6 +39,16 @@ describe("tallyTurnFoldWork", () => {
     ).toEqual({ tools: 2, files: 3, failed: 0, commandMs: 0 });
   });
 
+  it.each(["failed", "declined", "stopped"] as const)(
+    "leaves out the files of a %s edit",
+    (toolLifecycleStatus) => {
+      const refused = entry({ toolLifecycleStatus, changedFiles: ["src/a.ts", "src/b.ts"] });
+      const applied = entry({ toolLifecycleStatus: "completed", changedFiles: ["src/b.ts"] });
+      expect(tallyTurnFoldWork([refused]).files).toBe(0);
+      expect(tallyTurnFoldWork([refused, applied]).files).toBe(1);
+    },
+  );
+
   it("sums the command time adapters reported, skipping unreported spans and monitors", () => {
     const command = (id: string, startedAt: string, completedAt: string, monitor?: true) =>
       entry({
