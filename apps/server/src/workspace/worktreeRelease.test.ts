@@ -617,9 +617,9 @@ const queuedCheckout = () =>
   });
 
 const savedCheckout = Effect.fn("test.savedCheckout")(function* (
-  multipleBatches = false,
-  automatic?: true,
+  options: { readonly multipleBatches?: boolean; readonly automatic?: true } = {},
 ) {
+  const { multipleBatches = false, automatic } = options;
   const fixture = yield* sealedCheckout();
   const { root, project, checkout, path, fs, git } = fixture;
   if (multipleBatches) {
@@ -661,7 +661,7 @@ const savedCheckout = Effect.fn("test.savedCheckout")(function* (
 
 it.live("keeps an idle save publishable and retires its pin without a private origin", () =>
   Effect.gen(function* () {
-    const { checkout, project, save, git, root, path } = yield* savedCheckout(false, true);
+    const { checkout, project, save, git, root, path } = yield* savedCheckout({ automatic: true });
     yield* save;
     const request = yield* readQueuedRequest(checkout);
     expect(request.durableRef.startsWith(SAVED_WORK_PREFIX + "idle/")).toBe(true);
@@ -978,7 +978,7 @@ it.live("claims a saved checkout before a backup and blocks competing homes", ()
 
 it.live("proves the saved tree offline beside its destination and removes the trial", () =>
   Effect.gen(function* () {
-    const { root, checkout, save, fs, path } = yield* savedCheckout(true);
+    const { root, checkout, save, fs, path } = yield* savedCheckout({ multipleBatches: true });
     const indexes = new Set<string>();
     const disks = new Set<string>();
     yield* save.pipe(
@@ -1149,7 +1149,7 @@ it.live.each([
 
 it.live("reserves the full destination for restore even when a single batch fits", () =>
   Effect.gen(function* () {
-    const { project, checkout, save, fs, git } = yield* savedCheckout(true);
+    const { project, checkout, save, fs, git } = yield* savedCheckout({ multipleBatches: true });
     yield* save;
     const request = yield* readQueuedRequest(checkout);
     yield* git(project, "worktree", "remove", "--force", checkout);

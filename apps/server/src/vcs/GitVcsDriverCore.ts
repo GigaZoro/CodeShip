@@ -7410,7 +7410,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           appendTruncationMarker: false,
         },
       );
-      // Git before 2.38 lacks ls-tree --format. Its original reservation remains in force.
+      // Git before 2.36 lacks ls-tree --format. Its original reservation remains in force.
       if (sizes.exitCode === 0) {
         const peakBytes = yield* Effect.try({
           try: () => estimateCheckoutBytes(sizes.stdout),

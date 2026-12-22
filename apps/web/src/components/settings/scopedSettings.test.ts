@@ -203,7 +203,6 @@ describe("scoped settings writes", () => {
             worktreeOnDelete: true,
             worktreeOnMerge: true,
             worktreeUnchanged: false,
-            worktreeKeepWhen: "uncommitted-changes",
           },
         },
       },
@@ -228,7 +227,6 @@ describe("scoped settings writes", () => {
         worktreeOnDelete: false,
         worktreeOnMerge: true,
         worktreeUnchanged: false,
-        worktreeKeepWhen: "uncommitted-changes",
       },
       {
         worktreeAfterDays: null,
@@ -236,7 +234,6 @@ describe("scoped settings writes", () => {
         worktreeOnDelete: false,
         worktreeOnMerge: false,
         worktreeUnchanged: false,
-        worktreeKeepWhen: "uncommitted-changes",
       },
     ]);
   });
@@ -450,7 +447,6 @@ describe("scoped settings writes", () => {
                 worktreeOnDelete: false,
                 worktreeOnMerge: true,
                 worktreeUnchanged: false,
-                worktreeKeepWhen: "uncommitted-changes",
               },
             },
           },
@@ -481,7 +477,6 @@ describe("scoped settings writes", () => {
               worktreeOnDelete: true,
               worktreeOnMerge: true,
               worktreeUnchanged: false,
-              worktreeKeepWhen: "uncommitted-changes",
             },
           },
         },
@@ -496,7 +491,6 @@ describe("scoped settings writes", () => {
               worktreeOnDelete: true,
               worktreeOnMerge: false,
               worktreeUnchanged: false,
-              worktreeKeepWhen: "uncommitted-changes",
             },
           },
         },
