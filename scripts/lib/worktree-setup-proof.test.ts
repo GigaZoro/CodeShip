@@ -614,3 +614,251 @@ it.skipIf(isWindowsHost)(
     }
   },
 );
+
+it.skipIf(isWindowsHost)("keeps an idle install whose link escapes its checkout", async () => {
+  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "idle-link-"));
+  onTestFinished(() => NodeFSP.rm(root, { recursive: true, force: true }));
+  await NodeFSP.mkdir(NodePath.join(root, "node_modules"));
+  await NodeFSP.symlink("../../outside", NodePath.join(root, "node_modules/link"));
+  const signal = AbortSignal.timeout(30_000);
+  const proof = {
+    root,
+    checkout: "v2/2/3/4/5/6",
+    head: "a".repeat(40),
+    marker: "3fde450a-8182-405c-aab1-551634a00013\n",
+    links: [],
+    ...(await setup.sealSetupTrees(root, ["node_modules"], signal)),
+  };
+  expect(await setup.inspectInstallCopy(root, proof, signal, true)).toBeNull();
+});
+
+it.skipIf(isWindowsHost)(
+  "reclaims a sealed idle install without touching dirty sources and wakes it twice offline",
+  async () => {
+    const { idleInstallBytes, releaseIdleInstall, restoreIdleInstall, setupCheckout } =
+      await import("./install-worktree-dependencies.ts");
+    const temp = await NodeFSP.realpath(
+      await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "idle-install-")),
+    );
+    onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
+    const project = NodePath.join(temp, "project");
+    const cwd = NodePath.join(temp, "dirty");
+    await NodeFSP.mkdir(project);
+    const git = (...args: string[]) =>
+      NodeUtil.promisify(NodeChildProcess.execFile)(
+        "git",
+        [
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.org",
+          "-c",
+          "commit.gpgsign=false",
+          ...args,
+        ],
+        { cwd: project, maxBuffer: 8 * 1024 * 1024 },
+      );
+    await git("init", "-q");
+    for (const [name, body] of Object.entries({
+      ".gitignore": "node_modules/\n.t3/\n",
+      "package.json": "{}",
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+      "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+      source: "clean",
+    })) {
+      await NodeFSP.writeFile(NodePath.join(project, name), body);
+    }
+    await git("add", ".");
+    await git("commit", "-qm", "fixture");
+    await git("worktree", "add", "-q", "--detach", cwd, "HEAD");
+    const { admin, head } = (await setupCheckout(cwd, project))!;
+    const marker = "3fde450a-8182-405c-aab1-551634a00013\n";
+    await NodeFSP.mkdir(NodePath.join(cwd, ".t3"));
+    await NodeFSP.writeFile(NodePath.join(cwd, ".t3/setup-done"), marker);
+    const modules = NodePath.join(cwd, "node_modules");
+    const tool = NodePath.join(modules, "tool");
+    const link = NodePath.join(modules, "link");
+    const manifest = NodePath.join(cwd, "package.json");
+    const lockfile = NodePath.join(cwd, "pnpm-lock.yaml");
+    const source = NodePath.join(cwd, "source");
+    await NodeFSP.mkdir(modules);
+    await NodeFSP.writeFile(tool, "body".repeat(32768), { mode: 0o755 });
+    await NodeFSP.symlink("tool", link);
+    const signal = AbortSignal.timeout(30000);
+    await setup.writeSetupProof(admin, NodePath.join(admin, "temporary"), {
+      root: project,
+      head,
+      marker,
+      links: [],
+      checkout: setup.setupFileStamp(
+        await NodeFSP.lstat(NodePath.join(cwd, ".git"), { bigint: true }),
+      ),
+      ...(await setup.sealSetupTrees(cwd, ["node_modules"], signal)),
+      markerMetadataV1: await setup.sealSetupMarkers(cwd, "setup-done", signal),
+    });
+    await NodeFSP.writeFile(source, "unsaved");
+    const release = () => releaseIdleInstall(project, cwd, async () => true);
+    expect(await idleInstallBytes(project, cwd)).toBeNull();
+    const oldStage = NodePath.join(cwd, ".t3/setup-stage");
+    await NodeFSP.mkdir(oldStage);
+    expect(await release()).toBe(false);
+    await NodeFSP.rmdir(oldStage);
+    expect(
+      await releaseIdleInstall(project, cwd, async () => {
+        await expect(idleInstallBytes(project, cwd)).rejects.toThrow(/busy/);
+        return false;
+      }),
+    ).toBe(false);
+    let visits = 0;
+    expect(
+      await releaseIdleInstall(project, cwd, async () => {
+        if (++visits === 2)
+          await NodeFSP.unlink(NodePath.join(admin, "t3-idle-install-v1/receipt"));
+        return true;
+      }),
+    ).toBe(false);
+    expect(await NodeFSP.readFile(tool, "utf8")).toBe("body".repeat(32768));
+    for (let i = 0; i < 2; i++) {
+      expect(await release()).toBe(true);
+      expect(await idleInstallBytes(project, cwd)).toBeGreaterThan(0);
+      await expect(NodeFSP.lstat(modules)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await NodeFSP.readFile(source, "utf8")).toBe("unsaved");
+      expect(await restoreIdleInstall(project, cwd)).toBe(true);
+      expect(await NodeFSP.readlink(link)).toBe("tool");
+      expect((await NodeFSP.stat(tool)).mode & 0o111).toBeGreaterThan(0);
+      expect(await NodeFSP.readFile(tool, "utf8")).toBe("body".repeat(32768));
+    }
+    await NodeFSP.appendFile(manifest, " ");
+    expect(await release()).toBe(false);
+    await NodeFSP.writeFile(manifest, "{}");
+    await NodeFSP.unlink(lockfile);
+    expect(await release()).toBe(false);
+    await NodeFSP.writeFile(lockfile, "lockfileVersion: '9.0'\n");
+    const alias = NodePath.join(cwd, "alias");
+    await NodeFSP.link(tool, alias);
+    expect(await release()).toBe(false);
+    await NodeFSP.unlink(alias);
+    await NodeFSP.appendFile(tool, "customized");
+    expect(await release()).toBe(false);
+    expect((await NodeFSP.readFile(tool, "utf8")).endsWith("customized")).toBe(true);
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "reconciles interrupted multi-root dependency restoration across crash boundaries and preserves genuine edits",
+  async () => {
+    const { idleInstallBytes, releaseIdleInstall, restoreIdleInstall, setupCheckout } =
+      await import("./install-worktree-dependencies.ts");
+    const temp = await NodeFSP.realpath(
+      await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "idle-install-crash-")),
+    );
+    onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
+    const project = NodePath.join(temp, "project");
+    const cwd = NodePath.join(temp, "checkout");
+    await NodeFSP.mkdir(project);
+    const git = (...args: string[]) =>
+      NodeUtil.promisify(NodeChildProcess.execFile)(
+        "git",
+        [
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.org",
+          "-c",
+          "commit.gpgsign=false",
+          ...args,
+        ],
+        { cwd: project, maxBuffer: 8 * 1024 * 1024 },
+      );
+    await git("init", "-q");
+    for (const [name, body] of Object.entries({
+      ".gitignore": "node_modules/\napps/web/node_modules/\n.t3/\n",
+      "package.json": "{}",
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+      "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+      "apps/web/package.json": "{}",
+    })) {
+      const target = NodePath.join(project, name);
+      await NodeFSP.mkdir(NodePath.dirname(target), { recursive: true });
+      await NodeFSP.writeFile(target, body);
+    }
+    await git("add", ".");
+    await git("commit", "-qm", "fixture");
+    await git("worktree", "add", "-q", "--detach", cwd, "HEAD");
+    const { admin, head } = (await setupCheckout(cwd, project))!;
+    const marker = "3fde450a-8182-405c-aab1-551634a00014\n";
+    await NodeFSP.mkdir(NodePath.join(cwd, ".t3"));
+    await NodeFSP.writeFile(NodePath.join(cwd, ".t3/setup-done"), marker);
+    const rootModules = NodePath.join(cwd, "node_modules");
+    const webModules = NodePath.join(cwd, "apps/web/node_modules");
+    await NodeFSP.mkdir(rootModules, { recursive: true });
+    await NodeFSP.mkdir(webModules, { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(rootModules, "pkg.js"), "root-dep".repeat(16_384));
+    await NodeFSP.writeFile(NodePath.join(webModules, "web.js"), "web-dep".repeat(16_384));
+    const signal = AbortSignal.timeout(30_000);
+    await setup.writeSetupProof(admin, NodePath.join(admin, "temporary"), {
+      root: project,
+      head,
+      marker,
+      links: [],
+      checkout: setup.setupFileStamp(
+        await NodeFSP.lstat(NodePath.join(cwd, ".git"), { bigint: true }),
+      ),
+      ...(await setup.sealSetupTrees(cwd, ["node_modules", "apps/web/node_modules"], signal)),
+      markerMetadataV1: await setup.sealSetupMarkers(cwd, "setup-done", signal),
+    });
+
+    for (const boundary of [
+      "after-journal",
+      "after-first-move",
+      "after-all-moves",
+      "after-proof-publish",
+    ] as const) {
+      expect(await releaseIdleInstall(project, cwd, async () => true)).toBe(true);
+      await expect(
+        restoreIdleInstall(project, cwd, {
+          onStage: (stage) => {
+            if (stage === boundary) throw new Error(`simulated crash: ${boundary}`);
+          },
+        }),
+      ).rejects.toThrow(`simulated crash: ${boundary}`);
+
+      if (boundary === "after-first-move") {
+        expect(await NodeFSP.stat(rootModules)).toBeDefined();
+        await expect(NodeFSP.lstat(webModules)).rejects.toMatchObject({ code: "ENOENT" });
+      }
+      // Restart reconciliation completes cleanly without holding the checkout.
+      expect(await restoreIdleInstall(project, cwd)).toBe(true);
+      expect(await idleInstallBytes(project, cwd)).toBeNull();
+      expect(await NodeFSP.readFile(NodePath.join(rootModules, "pkg.js"), "utf8")).toBe(
+        "root-dep".repeat(16_384),
+      );
+      expect(await NodeFSP.readFile(NodePath.join(webModules, "web.js"), "utf8")).toBe(
+        "web-dep".repeat(16_384),
+      );
+    }
+
+    // Crash between unlinking the operation lock and removing the empty idle folder must recover cleanly.
+    const emptyIdleFolder = NodePath.join(admin, "t3-idle-install-v1");
+    await NodeFSP.mkdir(emptyIdleFolder, { mode: 0o700 });
+    expect(await restoreIdleInstall(project, cwd)).toBe(false);
+    await expect(NodeFSP.lstat(emptyIdleFolder)).rejects.toMatchObject({ code: "ENOENT" });
+
+    // Genuine user edit after a mid-move crash is preserved and refused rather than overwritten.
+    expect(await releaseIdleInstall(project, cwd, async () => true)).toBe(true);
+    await expect(
+      restoreIdleInstall(project, cwd, {
+        onStage: (stage) => {
+          if (stage === "after-first-move") throw new Error("simulated crash before edit");
+        },
+      }),
+    ).rejects.toThrow("simulated crash before edit");
+    await NodeFSP.appendFile(NodePath.join(rootModules, "pkg.js"), "\n// user edit");
+    await expect(restoreIdleInstall(project, cwd)).rejects.toThrow(/changed/);
+    expect(
+      (await NodeFSP.readFile(NodePath.join(rootModules, "pkg.js"), "utf8")).endsWith(
+        "// user edit",
+      ),
+    ).toBe(true);
+  },
+);

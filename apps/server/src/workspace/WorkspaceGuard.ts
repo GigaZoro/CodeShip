@@ -1,6 +1,16 @@
+import * as Clock from "effect/Clock";
+import * as Option from "effect/Option";
+import { ServerConfig } from "../config.ts";
+import { retireSavedWorkPin } from "./worktreeProvenance.ts";
+import { GitCommandError } from "@t3tools/contracts/git";
+import {
+  idleInstallBytes,
+  restoreIdleInstall,
+} from "../../../../scripts/lib/install-worktree-dependencies.ts";
+import { inspectQueueCheckout, savedRefsHold } from "./worktreeRelease.ts";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { currentParkedWork } from "@t3tools/contracts/orchestrationV2";
-import type { TerminalCwdNotFoundError } from "@t3tools/contracts/terminal";
+import { TerminalCwdStatError, type TerminalCwdNotFoundError } from "@t3tools/contracts/terminal";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -13,7 +23,13 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { reviewCheckoutProblem } from "../vcs/projectWorktree.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { makeWorktreeRecovery } from "./restoreMissingWorktree.ts";
-import { SAVED_WORK_PREFIX } from "./WorktreeOwnershipStore.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import { recoverSavedWork } from "./savedWorkRecovery.ts";
+import {
+  decodeReleaseRequest,
+  SAVED_WORK_PREFIX,
+  WorktreeOwnershipStore,
+} from "./WorktreeOwnershipStore.ts";
 import { canonicalize, foldedWorkspacePath, withWorkspaceLease } from "./workspaceLease.ts";
 import {
   formatWorkspaceRecoveryNotice,
@@ -88,6 +104,11 @@ const makeWorkspaceGuard = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const recovery = yield* makeWorktreeRecovery;
+  const diskCheck = yield* HostResources.makeWorkspaceDiskCheck;
+  const config = Option.getOrUndefined(yield* Effect.serviceOption(ServerConfig));
+  const gitContext = yield* Effect.context<
+    GitVcsDriver.GitVcsDriver | FileSystem.FileSystem | Path.Path
+  >();
   const { ownershipStore, workspaceRow, isReserved, releaseYields } = yield* makeOwnershipReads;
   const canonicalKey = (worktreePath: string) =>
     canonicalize(fileSystem, path, path.resolve(worktreePath)).pipe(
@@ -137,6 +158,36 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       );
   });
 
+  const restoreDependencies = Effect.fn("WorkspaceGuard.restoreDependencies")(function* (
+    projectRoot: string,
+    worktreePath: string,
+    branch: string | null,
+  ) {
+    const failed = (cause: unknown) => new WorktreeRecreateError({ worktreePath, branch, cause });
+    const peakBytes = yield* Effect.tryPromise({
+      try: () => idleInstallBytes(projectRoot, worktreePath),
+      catch: failed,
+    });
+    if (peakBytes === null) return;
+    const shortage = yield* diskCheck([], worktreePath, { operation: "restore", peakBytes });
+    if (shortage)
+      return yield* failed(
+        new GitCommandError({
+          operation: "WorkspaceGuard.restoreDependencies",
+          command: "restore",
+          cwd: worktreePath,
+          reason: "disk_full",
+          freeBytes: shortage.freeBytes,
+          detail: HostResources.describeDiskShortage(shortage),
+        }),
+      );
+    const restored = yield* Effect.tryPromise({
+      try: () => restoreIdleInstall(projectRoot, worktreePath),
+      catch: failed,
+    }).pipe(Effect.uninterruptible);
+    if (!restored) return yield* failed("The offline installation changed during recovery.");
+  }, HostResources.withWorkspaceDiskReservation);
+
   const ensureManaged = Effect.fn("WorkspaceGuard.ensureManaged")(function* (
     thread: WorktreeThread,
     worktreePath: string,
@@ -145,20 +196,107 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     const { branch } = thread;
     const fail = (reason: WorkspaceMissingReason, extra?: { expectedSha?: string }) =>
       Effect.fail(new WorkspaceMissingDiagnostic({ reason, worktreePath, branch, ...extra }));
-    // A release receipt owns its checkout through every stage, live or not. Only turn start
-    // (and the send that precedes it) restores one; anything else would inherit a missing checkout.
     const findProject = Effect.suspend(() => recovery.findProject(thread.projectId)).pipe(
       Effect.mapError((cause) => new WorktreeRecreateError({ worktreePath, branch, cause })),
     );
     if (yield* isReserved(worktreePath)) {
       const reservation = yield* workspaceRow(worktreePath);
       if (reservation?.releaseStage && reservation.durableRef?.startsWith(SAVED_WORK_PREFIX)) {
-        if (
-          reservation.releaseStage !== "setup" ||
-          reservation.state !== "active" ||
-          (options.entryPoint !== "turn-start" && options.entryPoint !== "send")
-        )
+        if (options.readOnly) return yield* fail("read_only");
+        const contents = reservation.requestJson;
+        if (!contents) return yield* fail("release_pending");
+        if (!ownershipStore) {
+          if (
+            reservation.state === "active" &&
+            reservation.releaseStage === "setup" &&
+            (options.entryPoint === "send" || options.entryPoint === "turn-start")
+          )
+            return { _tag: "reserved" } as const;
           return yield* fail("release_pending");
+        }
+        const request = yield* decodeReleaseRequest(contents).pipe(
+          Effect.orElseSucceed(() => null),
+        );
+        const ownsSavedWork =
+          request?.threadId === thread.id ||
+          request?.family?.some((member) => member.threadId === thread.id) === true;
+        const savedBranchMatches =
+          request?.savedWork?.detached === true ? branch === null : request?.branch === branch;
+        if (
+          !request?.savedWork ||
+          !ownsSavedWork ||
+          !savedBranchMatches ||
+          request.savedWork.projectId !== thread.projectId ||
+          request.worktreePath !== reservation.canonicalPath ||
+          request.durableRef !== reservation.durableRef
+        )
+          return yield* fail("release_held");
+        const project = yield* findProject;
+        if (!project) return yield* fail("project_missing");
+        const verified = Effect.gen(function* () {
+          const live = yield* recovery.inspectWorktree(worktreePath, project.workspaceRoot);
+          const expectedHeadState = request.savedWork?.detached ? "detached" : "branch";
+          if (!live || live.headSha !== request.head || live.headState !== expectedHeadState)
+            return false;
+          const checkout = yield* inspectQueueCheckout(
+            worktreePath,
+            request.savedWork?.detached ? null : request.branch,
+          );
+          return (
+            checkout?.head === request.head &&
+            (reservation.releaseStage !== "queued" || checkout.identity === request.identity) &&
+            (yield* savedRefsHold(request, project.workspaceRoot)) === null
+          );
+        }).pipe(
+          Effect.provide(gitContext),
+          Effect.orElseSucceed(() => false),
+        );
+        if (reservation.state === "active" && reservation.releaseStage === "queued") {
+          if (!(yield* verified)) return yield* fail("diverged", { expectedSha: request.head });
+          if (
+            !(yield* ownershipStore
+              .withdrawRelease({ worktreePath, expectedRequestJson: contents })
+              .pipe(Effect.orElseSucceed(() => false)))
+          )
+            return yield* fail("release_held");
+          if (config)
+            yield* retireSavedWorkPin(request, project.workspaceRoot, config.stateDir).pipe(
+              Effect.provideService(WorktreeOwnershipStore, ownershipStore),
+              Effect.provide(gitContext),
+            );
+          return { _tag: "live" } as const;
+        }
+        if (
+          reservation.state === "released" &&
+          (reservation.releaseStage === "released" || reservation.releaseStage === "restoring")
+        ) {
+          yield* recoverSavedWork(
+            ownershipStore,
+            request,
+            contents,
+            project.workspaceRoot,
+            reservation.releaseStage === "restoring",
+            diskCheck,
+          ).pipe(
+            Effect.provide(gitContext),
+            Effect.mapError((cause) => new WorktreeRecreateError({ worktreePath, branch, cause })),
+            Effect.catchIf(
+              (cause) => options.entryPoint === "send" && isWorkspaceDiskFull(cause),
+              () => Effect.void,
+            ),
+          );
+        } else if (
+          reservation.state !== "active" ||
+          reservation.releaseStage !== "setup" ||
+          (reservation.releaseClaimToken &&
+            options.entryPoint !== "turn-start" &&
+            options.entryPoint !== "send")
+        ) {
+          return yield* fail("release_pending");
+        }
+        if (options.entryPoint !== "turn-start" && options.entryPoint !== "send") {
+          if (!(yield* verified)) return yield* fail("diverged", { expectedSha: request.head });
+        }
         return { _tag: "reserved" } as const;
       }
       if (options.overrideUnheldRelease) {
@@ -178,6 +316,14 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     if (project === undefined) return yield* fail("project_missing");
     const live = yield* recovery.inspectWorktree(worktreePath, project.workspaceRoot);
     if (live !== null) {
+      if (
+        !options.readOnly &&
+        (options.entryPoint === "turn-start" ||
+          options.entryPoint === "terminal" ||
+          options.entryPoint === "session")
+      ) {
+        yield* restoreDependencies(project.workspaceRoot, worktreePath, branch);
+      }
       yield* recordHead(thread, worktreePath, live);
       // A checkout repaired by hand at the same commit must not stay behind a tripped breaker.
       if ((yield* readBreaker(worktreePath)) !== null) yield* writeBreaker(worktreePath, null);
@@ -186,9 +332,18 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     if (options.readOnly) return yield* fail("read_only");
     const row = yield* workspaceRow(worktreePath);
     const lastKnownHeadSha = currentParkedWork(thread)?.sha ?? row?.lastKnownHeadSha ?? null;
-    const epoch = `${branch ?? "detached"}@${lastKnownHeadSha ?? "unknown"}`;
-    if (!options.explicitRetry && (yield* readBreaker(worktreePath)) === epoch) {
-      return yield* fail("circuit_open");
+    const prior = yield* readBreaker(worktreePath);
+    const evidence = recovery
+      .recoveryEvidence(project.workspaceRoot, worktreePath, branch)
+      .pipe(
+        Effect.map((value) => `${branch ?? "detached"}@${lastKnownHeadSha ?? "unknown"}:${value}`),
+      );
+    if (!options.explicitRetry && prior) {
+      const split = prior.lastIndexOf(":");
+      // oxlint-disable-next-line t3code/no-wall-clock-duration -- The retry time survives a process restart.
+      const remaining = Number(prior.slice(split + 1)) - (yield* Clock.currentTimeMillis);
+      if (remaining > 0 && remaining <= 60_000 && prior.slice(0, split) === (yield* evidence))
+        return yield* fail("circuit_open");
     }
     yield* Effect.logWarning("recreating missing worktree", {
       threadId: thread.id,
@@ -207,20 +362,22 @@ const makeWorkspaceGuard = Effect.gen(function* () {
         Effect.catchIf(
           (cause) => !isWorkspaceGitTimeout(cause) && !isWorkspaceDiskFull(cause),
           (cause) =>
-            writeBreaker(worktreePath, epoch).pipe(
-              Effect.flatMap((written) =>
-                Effect.fail(
-                  written && isWorktreeRecreateError(cause) && !cause.breakerTripped
-                    ? new WorktreeRecreateError({
-                        worktreePath: cause.worktreePath,
-                        branch: cause.branch,
-                        cause: cause.cause,
-                        breakerTripped: true,
-                      })
-                    : cause,
-                ),
-              ),
-            ),
+            Effect.gen(function* () {
+              const fingerprint = yield* evidence;
+              const written = yield* writeBreaker(
+                worktreePath,
+                // oxlint-disable-next-line t3code/no-wall-clock-duration -- This deadline is read on subsequent server boots.
+                fingerprint + ":" + ((yield* Clock.currentTimeMillis) + 60_000),
+              );
+              return yield* written && isWorktreeRecreateError(cause) && !cause.breakerTripped
+                ? new WorktreeRecreateError({
+                    worktreePath: cause.worktreePath,
+                    branch: cause.branch,
+                    cause: cause.cause,
+                    breakerTripped: true,
+                  })
+                : cause;
+            }),
         ),
       );
     yield* writeBreaker(worktreePath, null);
@@ -437,8 +594,17 @@ export const makePrepareTerminalLaunch = Effect.fn("WorkspaceGuard.makePrepareTe
         );
       const exists = (target: string) =>
         fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false));
-      // A failure still opens the terminal there, so the person can inspect the folder.
-      if ((yield* exists(worktreePath)) && !(yield* exists(path.join(worktreePath, ".git")))) {
+      const present = yield* exists(worktreePath);
+      if (
+        (yield* guard.isReservedCheckout(worktreePath)) ||
+        (present && (yield* exists(path.join(worktreePath, ".git"))))
+      ) {
+        yield* withWorkspaceLease(
+          path.resolve(worktreePath),
+          guard.ensure(thread, { entryPoint: "terminal" }),
+        ).pipe(Effect.mapError((cause) => new TerminalCwdStatError({ cwd: worktreePath, cause })));
+      } else if (present) {
+        // An unregistered leftover can still be inspected if ordinary recovery fails.
         yield* withWorkspaceLease(
           path.resolve(worktreePath),
           guard.ensure(thread, { entryPoint: "terminal" }),

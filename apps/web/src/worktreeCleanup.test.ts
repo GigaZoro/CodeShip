@@ -3,7 +3,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { DEFAULT_INTERACTION_MODE, DEFAULT_RUNTIME_MODE, type Thread } from "./types";
 import { makeThreadFixture } from "./test-fixtures";
-import { getOrphanedWorktreePathForThread } from "./worktreeCleanup";
+import { getOrphanedWorktreePathForThread, isManagedWorktreePathInConfig } from "./worktreeCleanup";
 
 const localEnvironmentId = EnvironmentId.make("environment-local");
 
@@ -87,5 +87,23 @@ describe("getOrphanedWorktreePathForThread", () => {
     ];
     const result = getOrphanedWorktreePathForThread(threads, ThreadId.make("thread-1"));
     expect(result).toBe("/tmp/repo/worktrees/feature-a");
+  });
+});
+
+describe("isManagedWorktreePathInConfig", () => {
+  it("matches paths inside configured managed roots and rejects external paths", () => {
+    expect(isManagedWorktreePathInConfig("/tmp/worktrees/proj/wt-1", ["/tmp/worktrees"])).toBe(
+      true,
+    );
+    expect(isManagedWorktreePathInConfig("/tmp/worktrees-other/wt-1", ["/tmp/worktrees"])).toBe(
+      false,
+    );
+    expect(
+      isManagedWorktreePathInConfig("C:\\Users\\dev\\.t3\\worktrees\\proj\\wt-1", [
+        "c:/Users/dev/.t3/worktrees/",
+      ]),
+    ).toBe(true);
+    expect(isManagedWorktreePathInConfig("/tmp/any/wt-1", undefined)).toBe(false);
+    expect(isManagedWorktreePathInConfig("/tmp/any/wt-1", [])).toBe(false);
   });
 });
