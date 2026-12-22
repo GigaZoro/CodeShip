@@ -6,6 +6,7 @@ import {
   ScheduledTaskId,
   type ScheduledTask,
 } from "@t3tools/contracts";
+import { getFormattingLocale } from "@t3tools/shared/i18n";
 import { Atom } from "effect/reactivity";
 import { act, type ReactNode } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -344,11 +345,14 @@ describe("scheduled task batched edits", () => {
         saved: appAtomRegistry.get(scheduledTaskEditorSessionAtom)?.current?.draft.schedule
           .timeOfDay,
       }).toEqual({
-        label: `Time${new Date(Date.UTC(2000, 0, 1, 2, 30)).toLocaleTimeString([], {
-          hour: "numeric",
-          minute: "2-digit",
-          timeZone: "UTC",
-        })}`,
+        label: `Time${new Date(Date.UTC(2000, 0, 1, 2, 30)).toLocaleTimeString(
+          getFormattingLocale(),
+          {
+            hour: "numeric",
+            minute: "2-digit",
+            timeZone: "UTC",
+          },
+        )}`,
         pickerTime: [2, 30],
         saved: "02:30",
       });

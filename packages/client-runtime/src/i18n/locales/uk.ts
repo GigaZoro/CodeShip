@@ -2251,6 +2251,8 @@ const catalog: MessageCatalog = {
   "{source}: {platform} available": "{source}: {platform} доступно",
   "{source}: {platform} not available": "{source}: {platform} недоступно",
   "{source}: No accounts reported.": "{source}: даних про облікові записи немає.",
+  "{source}: No Codex, Claude, or Grok accounts. Skipped {providers}.":
+    "{source}: Немає облікових записів Codex, Claude або Grok. Пропущено: {providers}.",
   "{speaker} · {count} characters": {
     one: "{speaker} · {count} символ",
     few: "{speaker} · {count} символи",

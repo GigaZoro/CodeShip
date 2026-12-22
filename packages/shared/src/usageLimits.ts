@@ -1568,6 +1568,15 @@ export function collectLimitNoticeDetails(
           text: noticeLine(subject, source.error),
           diagnostic: source.error,
         });
+      } else if (source.accounts.length === 0 && source.unreadProviders?.length) {
+        notices.push({
+          environmentId,
+          subject,
+          text: resolve(msg("{source}: No Codex, Claude, or Grok accounts. Skipped {providers}."), {
+            source: subject,
+            providers: source.unreadProviders.join(", "),
+          }),
+        });
       } else if (
         (source.kind === "http" ? (source.quotaAccounts?.length ?? 0) : source.accounts.length) ===
         0

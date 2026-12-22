@@ -42,6 +42,10 @@ vi.mock(import("./office/WordDocument"), async () => {
 
 import { expectNoColdModules } from "../../../test/coldModules";
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
+import "./DocumentPages";
+import "./EpubMediaDialog";
+import "./EpubNarration";
+import "./EpubViewer";
 import JSZip from "jszip";
 import { OFFICE_PREVIEW_MAX_COLUMNS, type OfficeWorkerResult } from "./officePreviewProtocol";
 import { WORD_LIMITS } from "./officeArchive";

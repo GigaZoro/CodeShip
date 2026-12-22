@@ -38,6 +38,7 @@ vi.mock("../../state/threads", async () => {
       snapshotAtom: snapshotAtom as never,
       hiddenThreadTagsAtom: () => Atom.make(null),
       stalledAfterMsAtom: () => Atom.make<number | null>(null),
+      connectionPhaseAtom: () => Atom.make("connected"),
       showsLastKnownStateAtom: () => Atom.make(false),
     } as never),
   };

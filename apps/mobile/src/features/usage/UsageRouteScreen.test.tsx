@@ -3,10 +3,13 @@ import { RegistryContext } from "@effect/atom-react";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import {
   AuthDiagnosticsReadScope,
+  type AuthEnvironmentScope,
   AuthOrchestrationReadScope,
+  type AuthSessionState,
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  sessionGrantsScope,
   USAGE_CONTRACT_VERSION,
   type UsageSummaryInput,
 } from "@t3tools/contracts";
@@ -196,6 +199,7 @@ vi.mock("../../state/server", async () => {
   return {
     serverEnvironment: {
       apiCreditUsage: () => apiCredits,
+      configValueAtom: () => Atom.make(null),
       usageModelFilterAtom: () => Atom.make(undefined),
       usageScanSettingsKeyAtom: () => Atom.make("settings"),
       usageSummary: ({
@@ -266,6 +270,13 @@ vi.mock("../../state/session", async () => {
     },
     readEnvironmentScope: () => false,
     useEnvironmentScope: () => false,
+    sessionHasScope: (
+      result: AsyncResult.AsyncResult<AuthSessionState, unknown>,
+      scope: AuthEnvironmentScope,
+    ) => {
+      const session = AsyncResult.getOrElse(result, () => null);
+      return result._tag !== "Failure" && session !== null && sessionGrantsScope(session, scope);
+    },
   };
 });
 vi.mock("../../lib/appState", () => ({

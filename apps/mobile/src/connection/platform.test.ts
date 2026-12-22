@@ -166,6 +166,7 @@ describe("mobile connection signals", () => {
       expect(native.counts()).toEqual({ network: 2, application: 11, reads: 1 });
       native.network(offline);
       for (const reader of statuses) expect(yield* reader.next).toBe("offline");
+      native.app("background");
       native.app("active");
       yield* seed(native, offline);
       for (const reader of statuses) expect(yield* reader.next).toBe("offline");
@@ -195,6 +196,7 @@ describe("mobile connection signals", () => {
       yield* seed(native);
       native.network(wifi);
       expect(yield* first.next).toBe("online");
+      native.app("background");
       native.app("active");
       yield* seed(native, wifi);
       expect(yield* first.next).toBe("online");
@@ -241,6 +243,7 @@ describe("mobile connection signals", () => {
         expect(yield* status.next).toBe("online");
         expect(yield* event.next).toBe("network-changed");
         // A different event exposes any extra wakeup queued by an obsolete seed.
+        native.app("background");
         native.app("active");
         expect(yield* event.next).toBe("application-active-probe");
       }),
@@ -298,7 +301,17 @@ describe("mobile connection signals", () => {
           yield* TestClock.setTime(113_000);
           native.app("active");
           expect(yield* early.next).toBe("application-active-long");
-          expect(yield* late.next).toBe("application-active-probe");
+          if (joiningState === "background") {
+            expect(yield* late.next).toBe("application-active-probe");
+          } else {
+            // Joining during inactive saw no background transition, so active emits no wakeup.
+            setManagedRelaySession(appAtomRegistry, {
+              accountId: `${joiningState}-after`,
+              readClerkToken: () => Promise.resolve("test-token"),
+            });
+            expect(yield* early.next).toBe("credentials-changed");
+            expect(yield* late.next).toBe("credentials-changed");
+          }
         }),
       ),
     ),
@@ -313,6 +326,7 @@ describe("mobile connection signals", () => {
         const first = yield* consume(connectivity.changes);
         const firstWake = yield* consume(wakeups.changes);
         const pendingSeed = yield* Queue.take(native.reads);
+        native.app("background");
         native.app("active");
         const pendingResume = yield* Queue.take(native.reads);
         expect(yield* firstWake.next).toBe("application-active-probe");
@@ -367,6 +381,7 @@ describe("mobile connection signals", () => {
       yield* pathSeed.settled;
       native.network(wifi);
       expect(yield* status.next).toBe("online");
+      native.app("background");
       native.app("active");
       const resume = yield* Queue.take(native.reads);
       resume.reject();
@@ -397,6 +412,7 @@ describe("mobile connection signals", () => {
       for (let i = 0; i < 100; i++) native.network(i % 2 === 0 ? cellular : wifi);
       for (let i = 0; i < 100; i++) expect(yield* fast.next).toBe("network-changed");
       for (let i = 0; i < 100; i++) expect(yield* slow.next).toBe("network-changed");
+      native.app("background");
       native.app("active");
       expect(yield* fast.next).toBe("application-active-probe");
       expect(yield* slow.next).toBe("application-active-probe");

@@ -667,7 +667,7 @@ Third}`;
     const pages = await Promise.all([book.page(0), book.page(1), book.page(2)]);
     expect(pages.map(({ title, html }) => ({ title, html }))).toEqual([
       { title: "Shared", html: "<p>Repeated</p>" },
-      { title: "Once", html: "<p>Unique</p>" },
+      { title: "Once", html: `${"<wbr>".repeat(1_000)}<p>Unique</p>` },
       { title: "Shared", html: "<p>Repeated</p>" },
     ]);
   });

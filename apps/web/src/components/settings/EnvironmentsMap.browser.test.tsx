@@ -210,7 +210,7 @@ describe("EnvironmentsMap", () => {
 
   it("keeps the map search on Escape and Enter that belong to an IME", async () => {
     await using _screen = await renderSettingsMap();
-    const settings = page.getByRole("dialog", { name: "Settings" });
+    const settings = page.getByRole("region", { name: "Settings content" });
     const desk = page.getByRole("button", { name: /^Desk/ });
     const mapSearch = page.getByRole("searchbox", { name: "Find a machine on the map" });
 
@@ -230,7 +230,7 @@ describe("EnvironmentsMap", () => {
           );
       });
       await expect.element(mapSearch).toHaveValue("Desk");
-      expect(settings.element()).toHaveAttribute("data-open");
+      expect(settings.element()).not.toHaveAttribute("data-unhandled-escape");
     }
 
     // An Enter that confirms an IME composition belongs to the IME too.
@@ -269,9 +269,9 @@ describe("EnvironmentsMap", () => {
     await mapSearch.click();
     await userEvent.keyboard("{Escape}");
     await expect.element(mapSearch).toHaveValue("");
-    expect(settings.element()).toHaveAttribute("data-open");
+    expect(settings.element()).not.toHaveAttribute("data-unhandled-escape");
 
     await userEvent.keyboard("{Escape}");
-    await expect.element(settings).not.toBeInTheDocument();
+    await expect.element(settings).toHaveAttribute("data-unhandled-escape", "true");
   });
 });

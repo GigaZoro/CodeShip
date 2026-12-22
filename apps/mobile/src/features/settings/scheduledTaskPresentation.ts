@@ -167,12 +167,18 @@ export function describeSchedule(
   return zone === undefined ? at : `${at} ${zone}`;
 }
 
+// A stored wall time names no date or zone, so format it in UTC where nothing can shift it.
 export function formatScheduledTaskTime(value: string): string {
   const [hours, minutes] = value.split(":").map(Number);
   if (!Number.isInteger(hours) || !Number.isInteger(minutes)) return value;
-  const time = new Date();
-  time.setHours(hours ?? 9, minutes ?? 0, 0, 0);
-  return time.toLocaleTimeString(getFormattingLocale(), { hour: "numeric", minute: "2-digit" });
+  return new Date(Date.UTC(2000, 0, 1, hours ?? 9, minutes ?? 0)).toLocaleTimeString(
+    getFormattingLocale(),
+    {
+      hour: "numeric",
+      minute: "2-digit",
+      timeZone: "UTC",
+    },
+  );
 }
 
 export function isWeekdaysRepeat(weekdays: ReadonlyArray<number>): boolean {

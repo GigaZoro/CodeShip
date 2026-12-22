@@ -85,7 +85,7 @@ vi.mock(import("pdfjs-dist/build/pdf.worker.min.mjs?url"), async () => {
 import { __setClientSettingsForTests, getClientSettings } from "~/hooks/useSettings";
 import { refreshTheme, setAppearanceMode } from "~/hooks/useTheme";
 import { THEME_APPEARANCE_MODE_STORAGE_KEY } from "~/themePalette";
-import { activateLanguage } from "@t3tools/shared/i18n";
+import { activateLanguage, getFormattingLocale } from "@t3tools/shared/i18n";
 import { loadMessageCatalog } from "@t3tools/client-runtime/i18n/catalogs";
 import { expectNoColdModules, loadedModules } from "../../../test/coldModules";
 import { AttachmentFilePreview } from "./AttachmentFilePreview";
@@ -101,6 +101,9 @@ import { decodeImagePreview } from "./decodeImagePreview";
 import { formatArchiveModifiedDate, type BinaryWorkerResult } from "./binaryPreviewProtocol";
 import type { TextPreviewResult } from "./largeTextProtocol";
 import type { ReactElement } from "react";
+import "./EpubMediaDialog";
+import "./EpubNarration";
+import "./EpubViewer";
 import "./FontFilePreview";
 import "./FontViewer";
 import "./MermaidViewer";
@@ -370,7 +373,11 @@ describe("bounded binary previews", () => {
           [...screen.container.querySelectorAll("tbody td")].map((cell) =>
             cell.textContent?.trim(),
           ),
-        ).toEqual(["docs", "3 KB", formatArchiveModifiedDate("2024-10-19T00:00:00.000")]);
+        ).toEqual([
+          "docs",
+          "3 KB",
+          formatArchiveModifiedDate("2024-10-19T00:00:00.000", getFormattingLocale()),
+        ]);
       }, 10_000);
     } finally {
       URL.revokeObjectURL(src);

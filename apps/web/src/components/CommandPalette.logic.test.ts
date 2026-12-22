@@ -133,7 +133,7 @@ describe("reduceCommandPaletteUiState", () => {
     expect(state).toMatchObject({
       mode: "command",
       openIntent: { kind: "recent-threads" },
-      session: 3,
+      session: 4,
     });
   });
 });
