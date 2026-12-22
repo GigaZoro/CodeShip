@@ -1218,6 +1218,7 @@ export const layer = McpToolAccess.toLayer(ProjectToolkit, {
                 exempt: true,
                 ...(caller === undefined ? {} : { requesterThreadId: caller.id }),
                 ...(input.capPriority === undefined ? {} : { priority: input.capPriority }),
+                ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                 use: () => performLaunch(input.capExemption),
               })
             : yield* withRepoSlotOrUserRequest({

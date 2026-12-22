@@ -1285,13 +1285,19 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
   },
 );
 
+export const readPublishedLocalCapacityWithUnits = Effect.fn(
+  "MachinePlacement.readPublishedLocalCapacityWithUnits",
+)(function* (deps: ReadLocalCapacityDeps) {
+  const read = yield* readLocalCapacityWithUnits(deps);
+  if (deps.repoCapTuner === undefined || Option.isNone(deps.repoCapTuner)) return read;
+  const published = yield* deps.repoCapTuner.value.published;
+  return { ...read, capacity: { ...read.capacity, ...published } };
+});
+
 export const readLocalCapacity = Effect.fn("MachinePlacement.readLocalCapacity")(function* (
   deps: ReadLocalCapacityDeps,
 ): Effect.fn.Return<OrchestratorMcpMachineCapacity> {
-  const { capacity } = yield* readLocalCapacityWithUnits(deps);
-  if (deps.repoCapTuner === undefined || Option.isNone(deps.repoCapTuner)) return capacity;
-  const published = yield* deps.repoCapTuner.value.published;
-  return { ...capacity, ...published };
+  return (yield* readPublishedLocalCapacityWithUnits(deps)).capacity;
 });
 
 /**

@@ -1,5 +1,5 @@
 import { assert, describe, it } from "@effect/vitest";
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type {
   OrchestrationV2AppThread,
@@ -8,13 +8,17 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -29,9 +33,12 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import { TEST_MACHINE_SEATS } from "../testUtils/machineSeats.ts";
+import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as RepoSlotReservationWaker from "./RepoSlotReservationWaker.ts";
+import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 
 const PROJECT = ProjectId.make("project:waker");
 const OTHER_PROJECT = ProjectId.make("project:waker-other");
@@ -55,6 +62,7 @@ const makeHarness = (input: {
   const dispatched: Array<OrchestrationV2ServerCommand> = [];
   const checked: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
   const layer = Layer.mergeAll(
+    SecureRandom.layerWebCrypto,
     RepoConcurrencyAdmission.layerTest((check) => {
       checked.push(check);
       return Effect.succeed({
@@ -131,7 +139,9 @@ describe("RepoSlotReservationWaker", () => {
       yield* sweepOnce.pipe(
         Effect.provide(
           RepoConcurrencyAdmission.layerTest((check) =>
-            reservations.take(REQUESTER, PROJECT).pipe(Effect.andThen(admission.check(check))),
+            reservations
+              .take(REQUESTER, PROJECT, REQUEST.scopeKey)
+              .pipe(Effect.andThen(admission.check(check))),
           ),
         ),
       );
@@ -250,6 +260,7 @@ describe("RepoSlotReservationWaker", () => {
     () => {
       const dispatched: Array<OrchestrationV2ServerCommand> = [];
       const layer = Layer.mergeAll(
+        SecureRandom.layerWebCrypto,
         RepoConcurrencyAdmission.layerTest(() =>
           Effect.succeed({
             allowed: false,
@@ -291,14 +302,148 @@ describe("RepoSlotReservationWaker", () => {
     },
   );
 
+  it.effect(
+    "assigns distinct wake commandIds and messageIds to two waiting launches of the same chat in one project",
+    () => {
+      const harness = makeHarness({ allowed: true });
+      return Effect.gen(function* () {
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+        yield* reservations.register({ ...REQUEST, scopeKey: "AB#1" }, 0);
+        yield* reservations.register({ ...REQUEST, scopeKey: "AB#2" }, 0);
+
+        yield* sweepOnce;
+
+        assert.strictEqual(harness.dispatched.length, 2);
+        const [first, second] = harness.dispatched;
+        assert.notStrictEqual(first?.commandId, second?.commandId);
+        assert.strictEqual(first?.type, "message.dispatch");
+        assert.strictEqual(second?.type, "message.dispatch");
+        if (first?.type === "message.dispatch" && second?.type === "message.dispatch") {
+          assert.notStrictEqual(first.messageId, second.messageId);
+        }
+        assert.deepEqual(
+          harness.checked.map((check) => check.scopeKey),
+          ["AB#1", "AB#2"],
+        );
+      }).pipe(Effect.provide(harness.layer));
+    },
+  );
+});
+
+describe("RepoSlotReservationWaker with real OrchestratorV2", () => {
+  const INSTANCE_ID = ProviderInstanceId.make("codex");
+  const MODEL_SELECTION = { instanceId: INSTANCE_ID, model: "gpt-5.1-codex" };
+  const ADAPTER = {
+    instanceId: INSTANCE_ID,
+    driver: ProviderDriverKind.make("codex"),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("No provider process needed for waker retry tests"),
+  } as ProviderAdapter.ProviderAdapterV2["Service"];
+
+  const makeRealOrchestratorHarness = (input: {
+    readonly name: string;
+    readonly threadId: ThreadId;
+    readonly failures: Ref.Ref<number>;
+    readonly decision: RepoConcurrencyAdmission.RepoConcurrencyDecision;
+  }) =>
+    Layer.mergeAll(
+      SecureRandom.layerWebCrypto,
+      RepoSlotReservations.layerMemory,
+      RepoConcurrencyAdmission.layerTest(() => Effect.succeed(input.decision)),
+    ).pipe(
+      Layer.provideMerge(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: input.name },
+          ProviderAdapterRegistry.layerFromAdapters([ADAPTER]),
+          {
+            runEffectWorker: false,
+            wrapProjectionStore: (store) => ({
+              ...store,
+              getThreadRecords: (id, fields, filter) =>
+                Ref.modify(input.failures, (left) =>
+                  id === input.threadId && left > 0 ? [left === 1, left - 1] : [false, left],
+                ).pipe(
+                  Effect.flatMap((failing) =>
+                    failing
+                      ? Effect.fail(new ProjectionStore.ProjectionStoreReadError({ threadId: id }))
+                      : store.getThreadRecords(id, fields, filter),
+                  ),
+                ),
+            }),
+          },
+        ),
+      ),
+    );
+
+  const createOpenThread = (threadId: ThreadId) =>
+    Effect.flatMap(Orchestrator.OrchestratorV2, (orchestrator) =>
+      orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId: PROJECT,
+        title: "Blocker requester",
+        modelSelection: MODEL_SELECTION,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      }),
+    );
+
+  it.effect.each([0, 1, 2, 3, 4])(
+    "delivers an offer wake after read #%s fails inside the real orchestrator (including a stored rejected receipt)",
+    (failAt) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`thread:waker-real-offer-${failAt}`);
+        const failures = yield* Ref.make(0);
+        const layer = makeRealOrchestratorHarness({
+          name: `waker-real-offer-${failAt}`,
+          threadId,
+          failures,
+          decision: {
+            allowed: true,
+            activeCount: 1,
+            requestedCount: 1,
+            limit: 4,
+            repoKey: REQUEST.repositoryKeys[0]!,
+            breakdown: [],
+          },
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+          yield* createOpenThread(threadId);
+          yield* reservations.register({ ...REQUEST, requesterThreadId: threadId }, 0);
+          const waker = yield* RepoSlotReservationWaker.make;
+          yield* Ref.set(failures, failAt);
+          for (let sweep = 0; sweep < 5; sweep += 1) {
+            yield* waker.sweep();
+            yield* TestClock.adjust(Duration.seconds(30));
+          }
+          const [place] = yield* reservations.list;
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.isDefined(place?.offeredAtMs);
+          assert.strictEqual(projection.runs.length, 1);
+          assert.strictEqual(projection.messages.length, 1);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
   it.effect.each(["lapsed", "infeasible"] as const)(
-    "keeps a %s reservation when wake dispatch fails and retries with the same commandId on the next sweep",
-    (ending) => {
-      const attempts: Array<OrchestrationV2ServerCommand> = [];
-      let failNext = true;
-      const layer = Layer.mergeAll(
-        RepoConcurrencyAdmission.layerTest(() =>
-          Effect.succeed({
+    "keeps a %s place when the real orchestrator records a rejected receipt and delivers the wake on the next sweep",
+    (ending) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`thread:waker-real-${ending}`);
+        const failures = yield* Ref.make(0);
+        const layer = makeRealOrchestratorHarness({
+          name: `waker-real-${ending}`,
+          threadId,
+          failures,
+          decision: {
             allowed: false,
             activeCount: 1,
             requestedCount: 3,
@@ -306,48 +451,39 @@ describe("RepoSlotReservationWaker", () => {
             ...(ending === "infeasible" ? { batchLimit: 2 } : {}),
             repoKey: REQUEST.repositoryKeys[0]!,
             breakdown: [],
-          }),
-        ),
-        Layer.mock(ProjectionStore.ProjectionStoreV2)({
-          getThreadShell: () =>
-            Effect.succeed({ archivedAt: null } as unknown as OrchestrationV2ThreadShell),
-        }),
-        Layer.mock(Orchestrator.OrchestratorV2)({
-          dispatch: (command) =>
-            Effect.suspend(() => {
-              attempts.push(command);
-              if (failNext) {
-                failNext = false;
-                return Effect.fail(
-                  new Orchestrator.OrchestratorDispatchError({
-                    commandId: command.commandId,
-                    commandType: command.type,
-                  }),
-                );
-              }
-              return Effect.succeed({ sequence: attempts.length, storedEvents: [] });
-            }),
-        }),
-      ).pipe(Layer.provideMerge(RepoSlotReservations.layerMemory));
-      return Effect.gen(function* () {
-        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
-        yield* reservations.register(REQUEST, 0);
-        if (ending === "lapsed") {
-          yield* TestClock.adjust(
-            Duration.sum(RepoSlotReservations.RESERVATION_LAPSE, Duration.millis(1)),
+          },
+        });
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+          yield* createOpenThread(threadId);
+          yield* reservations.register({ ...REQUEST, requesterThreadId: threadId }, 0);
+          if (ending === "lapsed") {
+            yield* TestClock.adjust(
+              Duration.sum(RepoSlotReservations.RESERVATION_LAPSE, Duration.millis(1)),
+            );
+          }
+          const waker = yield* RepoSlotReservationWaker.make;
+
+          // Read #2 inside message.dispatch fails and causes OrchestratorV2 to persist a rejected
+          // receipt for the base commandId; sweep 1 must keep the place, and sweep 2 must retry
+          // with a fresh commandId, deliver the wake, and remove the place.
+          yield* Ref.set(failures, 2);
+          yield* waker.sweep();
+          assert.strictEqual((yield* reservations.list).length, 1);
+          assert.strictEqual((yield* orchestrator.getThreadProjection(threadId)).runs.length, 0);
+
+          yield* TestClock.adjust(Duration.seconds(30));
+          yield* waker.sweep();
+          assert.deepEqual(yield* reservations.list, []);
+          const projection = yield* orchestrator.getThreadProjection(threadId);
+          assert.strictEqual(projection.runs.length, 1);
+          assert.match(
+            projection.messages[0]?.text ?? "",
+            ending === "lapsed" ? /lapsed after 24 hours/ : /Split it into batches of at most 2/,
           );
-        }
-
-        yield* sweepOnce;
-        assert.strictEqual(attempts.length, 1);
-        assert.strictEqual((yield* reservations.list).length, 1);
-
-        yield* sweepOnce;
-        assert.strictEqual(attempts.length, 2);
-        assert.strictEqual(attempts[0]?.commandId, attempts[1]?.commandId);
-        assert.deepEqual(yield* reservations.list, []);
-      }).pipe(Effect.provide(layer));
-    },
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });
 
@@ -535,6 +671,7 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
       ),
     );
     const layer = Layer.mergeAll(
+      SecureRandom.layerWebCrypto,
       baseDeps,
       RepoConcurrencyAdmission.layerLive(
         input.limit === undefined ? undefined : { limit: input.limit },

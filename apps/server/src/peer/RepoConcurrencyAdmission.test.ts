@@ -5184,6 +5184,122 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
       }).pipe(Effect.provide(layerFor(repository, "8")));
     },
   );
+
+  it.effect(
+    "keeps the first refused blocker's place when the same chat has a second blocker refused in the same project",
+    () => {
+      const repository = makeFullRepository(4);
+      const first = { ...blockerLaunch, scopeKey: "AB#1" };
+      const second = { ...blockerLaunch, scopeKey: "AB#2" };
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+        const a = yield* admission.withReservation(first, () => Effect.void);
+        const b = yield* admission.withReservation(second, () => Effect.void);
+        assert.isDefined(a.decision.reservation);
+        assert.isDefined(b.decision.reservation);
+        const held = (yield* reservations.list).map((entry) => entry.scopeKey);
+        repository.freeOne();
+        repository.freeOne();
+        const ordinary = yield* admission.withReservation(ordinaryLaunch, () => Effect.void);
+        assert.deepEqual(
+          { held, ordinary: ordinary.admitted },
+          { held: ["AB#1", "AB#2"], ordinary: false },
+        );
+      }).pipe(Effect.provide(layerFor(repository)));
+    },
+  );
+
+  it.effect(
+    "counts a chat's older waiting blocker ahead of a second blocker in the same project, and keeps the first place when the second starts",
+    () => {
+      const repository = makeFullRepository(3);
+      const batch = { ...blockerLaunch, scopeKey: "AB#1", requestedCount: 2 };
+      const other = { ...blockerLaunch, scopeKey: "AB#2" };
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+        // With 3 of 4 slots occupied, AB#1 (needs 2) waits and counts ahead of newer AB#2 (needs 1).
+        const refusedBatch = yield* admission.withReservation(batch, () => Effect.void);
+        assert.isFalse(refusedBatch.admitted);
+        const refusedOther = yield* admission.withReservation(other, () => Effect.void);
+        assert.isFalse(refusedOther.admitted);
+        assert.deepEqual(
+          (yield* reservations.list).map((entry) => entry.scopeKey),
+          ["AB#1", "AB#2"],
+        );
+
+        // Once 3 slots are free (active = 1), AB#2 fits beside AB#1 (1 + 2 + 1 = 4) and taking AB#2 leaves AB#1 held.
+        repository.freeOne();
+        repository.freeOne();
+        const startedOther = yield* admission.withReservation(other, () => Effect.void);
+        assert.isTrue(startedOther.admitted);
+        assert.deepEqual(
+          (yield* reservations.list).map((entry) => entry.scopeKey),
+          ["AB#1"],
+        );
+      }).pipe(Effect.provide(layerFor(repository)));
+    },
+  );
+
+  it.effect.each([false, true] as const)(
+    "restores a taken reservation when an admitted start (exempt=%s) is interrupted while taking it",
+    (exempt) => {
+      const repository = makeFullRepository(4);
+      return Effect.gen(function* () {
+        const entered = yield* Deferred.make<void>();
+        const go = yield* Deferred.make<void>();
+        const slowTake = Layer.effect(
+          RepoSlotReservations.RepoSlotReservations,
+          Effect.map(RepoSlotReservations.RepoSlotReservations, (inner) => ({
+            ...inner,
+            take: (thread: ThreadId, project: ProjectId, scopeKey?: string) =>
+              inner.take(thread, project, scopeKey).pipe(
+                Effect.tap(() => Deferred.succeed(entered, undefined)),
+                Effect.tap(() => Deferred.await(go)),
+              ),
+          })),
+        ).pipe(Layer.provide(RepoSlotReservations.layerMemory));
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+          yield* admission.withReservation(blockerLaunch, () => Effect.void);
+          const waiting = yield* reservations.list;
+          if (!exempt) repository.freeOne();
+          let used = false;
+          const start = yield* admission
+            .withReservation(exempt ? { ...blockerLaunch, exempt: true } : blockerLaunch, () =>
+              Effect.sync(() => void (used = true)),
+            )
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(entered);
+          const stop = yield* Fiber.interrupt(start).pipe(Effect.forkChild);
+          yield* Effect.yieldNow;
+          yield* Deferred.succeed(go, undefined);
+          yield* Fiber.join(stop);
+          assert.deepEqual(
+            { used, held: yield* reservations.list },
+            { used: false, held: waiting },
+          );
+        }).pipe(
+          Effect.provide(
+            RepoConcurrencyAdmission.layerLive().pipe(
+              Layer.provideMerge(slowTake),
+              Layer.provide(makeAdmissionDependencies(repository)),
+              Layer.provide(
+                ConfigProvider.layer(
+                  ConfigProvider.fromEnv({
+                    env: { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: TEST_MACHINE_SEATS },
+                  }),
+                ),
+              ),
+            ),
+          ),
+        );
+      });
+    },
+  );
 });
 
 /** Every thread works in its project's repository, as without checkout identities. */

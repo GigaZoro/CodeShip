@@ -1,5 +1,6 @@
 import { CommandId, MessageId } from "@t3tools/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
+import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -80,19 +81,20 @@ export const make = Effect.gen(function* () {
   const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const engine = yield* Orchestrator.OrchestratorV2;
+  const random = yield* SecureRandom.SecureRandom;
 
   const wake = Effect.fn("RepoSlotReservationWaker.wake")(function* (
     reservation: Reservation,
     notice: WakeNotice,
   ) {
     const { kind } = notice;
-    const key = `${kind}:${reservation.requesterThreadId}:${reservation.projectId}:${reservation.renewedAtMs}`;
+    const key = `${kind}:${reservation.requesterThreadId}:${reservation.projectId}:${reservation.scopeKey ?? ""}:${reservation.renewedAtMs}`;
     const messageId = MessageId.make(`message:repo-slot-reservation:${key}`);
     const { text, summary } = wakeContent(reservation, notice);
-    return yield* engine
-      .dispatch({
+    const dispatchWith = (commandId: CommandId) =>
+      engine.dispatch({
         type: "message.dispatch",
-        commandId: CommandId.make(`server:repo-slot-reservation:${key}`),
+        commandId,
         threadId: reservation.requesterThreadId,
         demandId: null,
         messageId,
@@ -107,23 +109,33 @@ export const make = Effect.gen(function* () {
         dispatchMode: { type: "queue_after_active" },
         createdBy: "agent",
         creationSource: "server",
-      })
-      .pipe(
-        Effect.as(true),
-        Effect.catch((error) =>
-          Effect.logError("repo-slot-reservations.wake-failed", {
-            threadId: reservation.requesterThreadId,
-            kind,
-            error,
-          }).pipe(Effect.as(false)),
-        ),
-      );
+      });
+    // Keep one deterministic id on the first attempt so an accepted wake dedups across crashes;
+    // a rejected receipt answers every replay of its id, so retry with a fresh id if it was rejected.
+    const baseCommandId = CommandId.make(`server:repo-slot-reservation:${key}`);
+    return yield* dispatchWith(baseCommandId).pipe(
+      Effect.catchTags({
+        OrchestratorCommandPreviouslyRejectedError: () =>
+          Effect.flatMap(random.uuidV4(), (retryId) =>
+            dispatchWith(CommandId.make(`server:repo-slot-reservation:${key}:retry:${retryId}`)),
+          ),
+      }),
+      Effect.as(true),
+      Effect.catch((error) =>
+        Effect.logError("repo-slot-reservations.wake-failed", {
+          threadId: reservation.requesterThreadId,
+          kind,
+          error,
+        }).pipe(Effect.as(false)),
+      ),
+    );
   });
 
   const logDrop = (reservation: Reservation, reason: string) =>
     Effect.logInfo("repo-slot-reservations.dropped", {
       threadId: reservation.requesterThreadId,
       projectId: reservation.projectId,
+      ...(reservation.scopeKey === undefined ? {} : { scopeKey: reservation.scopeKey }),
       reason,
     });
 
@@ -173,6 +185,7 @@ export const make = Effect.gen(function* () {
       assumeActiveThreadId: reservation.requesterThreadId,
       priority: "blocker",
       requestedCount: reservation.seats,
+      ...(reservation.scopeKey === undefined ? {} : { scopeKey: reservation.scopeKey }),
       ...(reservation.delegatingThreadId === undefined
         ? {}
         : { delegatingThreadId: reservation.delegatingThreadId }),
