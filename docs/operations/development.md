@@ -366,15 +366,21 @@ Use the list to coordinate overlapping changes, especially when two branches are
 Once a host is selected, it pushes `HEAD` to a unique staging ref under `refs/heads/landing-staging/`,
 runs `landing-turn.cjs land --local` (with `--finalize` forwarded and `T3_LANDING_REMOTE_HOST` / `T3_LANDING_REMOTE_DIR` cleared
 so remote git config can never recurse) in a temporary remote git worktree without touching the remote host's main checkout,
-always removes both the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
+cleans up the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
 The remote landing runs detached under `nohup`, with its output and exit code in a run folder (`$TMPDIR/t3-remote-land-<id>`) on the host, so a dropped SSH session does not end it:
 the lander reconnects with backoff and resumes the output from the bytes it already has, and a stopped lander stops the remote run.
-Later launches on the host sweep run folders older than two days, in case a lander never came back for one.
+A finished or failed run removes its own worktree, branch and temporary refs, including a commit its own rebase made, which the worker records in the run folder.
+Later landings on the host clean up abandoned remote worktrees and their temporary refs, preserving active, locked or unrecognized checkouts and any branch holding a commit the run did not make.
+The sweep warns about a run it has kept for over two days.
+Logs left behind after a disconnect remain available for two days.
 Once remote execution has started, a remote check failure, conflict, or lost connection never falls back to local landing so two landers cannot race on the same change.
 The worktree's Git folder remembers the run until the lander knows how it ended,
 so a landing run again after its lander died, or was stopped while the run outlived the stop, follows that run again (`reattached: true`) instead of starting another.
 It starts afresh only once the host says the run ended without landing and main lacks the change.
 When the lander cannot reach the run again for about a quarter of an hour, or the run died without an exit code, and main does not hold the change, it reports `remote-disconnected`: land again later to follow the same run.
+If the run exits without reporting a result (`remote-failed`), inspect its output for the cause.
+To land on this machine after either outcome, first confirm the remote run has stopped and fetch `origin/main`.
+The remote run rebases before it pushes, so retry with `land --local` only if `git cherry origin/main HEAD` still lists a commit with `+` and the problem is specific to the host.
 
 ## Desktop artifacts
 

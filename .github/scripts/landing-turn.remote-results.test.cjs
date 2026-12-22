@@ -10,14 +10,16 @@ const {
     buildRemoteAttachCommand,
     buildRemoteLandCommand,
     buildRemoteStopCommand,
+    remoteAttemptFile,
     syncLocalAfterRemoteLand,
   },
 } = require("./landing-turn.cjs");
-const { main } = require("./landing-turn.api.testkit.cjs");
-const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { landRemote, main } = require("./landing-turn.api.testkit.cjs");
+const { setup, simulatedRemoteHost } = require("./landing-turn.repo.testkit.cjs");
 const { runShell, running } = require("./landing-turn.signals.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
+const { writeRunMeta } = require("./remote-landing-cleanup.cjs");
 const { reportRequiredOutcome } = require("./required-operation.cjs");
 
 test("the initiating command records remote failures once and skips conflicts", async (t) => {
@@ -500,7 +502,7 @@ test(
       assert.equal(sentRemoteTerm, true);
       assert.equal(fs.readFileSync(remoteChildStopped, "utf8"), "term");
       assert.equal(git(remoteCheckout, "branch", "--list", "remote-land-*"), "");
-      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-"), "");
+      assert.equal(git(remoteCheckout, "for-each-ref", "refs/tmp/remote-land-*"), "");
       assert.match(
         git(remoteCheckout, "worktree", "list", "--porcelain"),
         /branch refs\/heads\/offline/,
@@ -546,6 +548,68 @@ test(
       assert.deepEqual(fs.readdirSync(runDir), ["pid"]);
     } finally {
       run.kill("SIGKILL");
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "AB#12959: a restart stops a run that died without an exit code in the checkout its record names, then starts afresh",
+  POSIX_ONLY,
+  async (t) => {
+    const fixture = setup();
+    const { root, clone, commit, git } = fixture;
+    try {
+      const { checkout, tmp, env } = simulatedRemoteHost(fixture);
+      const local = clone("local");
+      git(local, "switch", "-q", "-c", "cs/remote");
+      commit(local, "feature.txt");
+      let stderr = "";
+      t.mock.method(process.stderr, "write", (chunk) => {
+        stderr += chunk;
+        return true;
+      });
+      const landing = {
+        cwd: local,
+        hosts: ["sim-linux"],
+        probeHost: async ({ host }) => ({ host, ok: true, dir: checkout, load1: 0.1, cpus: 4 }),
+      };
+      const answer = (code) => ({ code, signal: null, stdout: "", stderr: "" });
+
+      // The launch is on its way when the first landing looks for its run, so the host has no such run yet.
+      const first = await landRemote({
+        ...landing,
+        execSsh: async ({ remoteCommand }) =>
+          answer(remoteCommand.includes("t3-remote-land-launch") ? 0 : 254),
+      });
+      assert.equal(first.status, "remote-disconnected");
+      const recorded = JSON.parse(fs.readFileSync(remoteAttemptFile(local), "utf8"));
+      assert.equal(recorded.dir, checkout);
+
+      // The run starts after the restart looked for it, and dies before it can write how it ended.
+      const runDir = path.join(tmp, recorded.runName);
+      const branch = recorded.runName.replace(/^t3-/, "");
+      const tmpRef = `refs/tmp/${branch}`;
+      const dead = spawnSync(process.execPath, ["-e", ""]).pid;
+      const second = await landRemote({
+        ...landing,
+        probeHost: async ({ host }) => ({ host, ok: false, fallback: "host-key" }),
+        execSsh: async ({ remoteCommand }) => {
+          if (!remoteCommand.includes("t3-remote-land-stop")) return answer(254);
+          fs.mkdirSync(runDir);
+          fs.writeFileSync(path.join(runDir, "pid"), String(dead));
+          writeRunMeta({ remoteDir: checkout, runDir, branch, tmpRef, tip: recorded.head });
+          git(checkout, "fetch", "-q", local, `HEAD:${tmpRef}`);
+          return runShell(remoteCommand, env);
+        },
+      });
+      assert.match(stderr, /ended without landing [0-9a-f]{12}; this one starts afresh/);
+      assert.equal(second.status, "remote-refused");
+      assert.equal(fs.existsSync(runDir), false);
+      assert.equal(git(checkout, "for-each-ref", tmpRef), "");
+      assert.equal(fs.existsSync(remoteAttemptFile(local)), false);
+    } finally {
+      t.mock.restoreAll();
       fs.rmSync(root, { recursive: true, force: true });
     }
   },
