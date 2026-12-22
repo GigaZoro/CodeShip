@@ -52,6 +52,7 @@ import * as PeerMcpClient from "./PeerMcpClient.ts";
 import * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
+import * as RepoSlotRelease from "./RepoSlotRelease.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import * as AdmissionJournal from "./AdmissionJournal.ts";
 
@@ -793,6 +794,120 @@ describe("RepoConcurrencyAdmission.check", () => {
         assert.isFalse(ordinary.allowed);
         assert.equal(probes, 1);
       }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect.each([
+    ["with no release signalled", false, true],
+    ["after its release was signalled", true, false],
+  ] as const)(
+    "journals a resync admission after an ended turn %s",
+    ([, signalled, missedEvent]) =>
+      Effect.gen(function* () {
+        const holder = ThreadId.make("thread:slot-holder");
+        const records: Array<Record<string, unknown>> = [];
+        const warnings: unknown[] = [];
+        const activeWorkspaces: Array<ActiveTurnWorkspace> = [
+          { threadId: holder, projectId: TARGET_PROJECT_ID, worktreePath: "/wt/codeship-a" },
+        ];
+        const releases = RepoSlotRelease.layer;
+        const layer = Layer.merge(
+          releases,
+          makeAdmissionLayer({
+            activeWorkspaces,
+            threads: new Map([
+              [
+                holder,
+                {
+                  id: holder,
+                  projectId: TARGET_PROJECT_ID,
+                  interactionMode: "default",
+                  archivedAt: null,
+                  deletedAt: null,
+                  settledAt: null,
+                  worktreePath: "/wt/codeship-a",
+                } as unknown as OrchestrationV2AppThread,
+              ],
+            ]),
+            options: { limit: 1 },
+          }).pipe(
+            Layer.provide(defaultModeSettings(8)),
+            Layer.provide(recordingJournal(records)),
+            Layer.provide(releases),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const hub = yield* RepoSlotRelease.RepoSlotRelease;
+          const waiter = "scheduled-task:nightly";
+          const refused = yield* admission.check({ projectId: TARGET_PROJECT_ID, waiter });
+          assert.isFalse(refused.allowed);
+          activeWorkspaces.splice(0, 1);
+          if (signalled) yield* hub.signal(holder);
+          const admitted = yield* admission.check({
+            projectId: TARGET_PROJECT_ID,
+            waiter,
+            trigger: "backstop",
+          });
+          assert.isTrue(admitted.allowed);
+          assert.deepEqual(
+            records.filter((record) => record.backstopAdmission === true),
+            [
+              {
+                backstopAdmission: true,
+                waiter,
+                repoKey: refused.repoKey,
+                trigger: "backstop",
+                cause: "run_ended",
+                threadIds: [holder],
+                missedEvent,
+              },
+            ],
+          );
+          assert.equal(
+            JSON.stringify(warnings).includes("repo-capacity.backstop-missed-event"),
+            missedEvent,
+          );
+        }).pipe(
+          Effect.provide(
+            Layer.merge(layer, Logger.layer([Logger.make(({ message }) => warnings.push(message))])),
+          ),
+          withIsolatedMachineChecks,
+        );
+      }),
+  );
+
+  it.effect("journals nothing for a waiter a release woke", () =>
+    Effect.gen(function* () {
+      const holder = ThreadId.make("thread:slot-holder");
+      const records: Array<Record<string, unknown>> = [];
+      const activeWorkspaces: Array<ActiveTurnWorkspace> = [
+        { threadId: holder, projectId: TARGET_PROJECT_ID, worktreePath: "/wt/codeship-a" },
+      ];
+      const layer = makeAdmissionLayer({ activeWorkspaces, options: { limit: 1 } }).pipe(
+        Layer.provide(defaultModeSettings(8)),
+        Layer.provide(recordingJournal(records)),
+        Layer.provide(RepoSlotRelease.layer),
+      );
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const waiter = "repo-cap-wake:thread:held";
+        assert.isFalse((yield* admission.check({ projectId: TARGET_PROJECT_ID, waiter })).allowed);
+        activeWorkspaces.splice(0, 1);
+        const admitted = yield* admission.check({
+          projectId: TARGET_PROJECT_ID,
+          waiter,
+          trigger: "event",
+        });
+        assert.isTrue(admitted.allowed);
+        assert.deepEqual(
+          records.map((record) => [record.waiter, record.trigger, record.backstopAdmission]),
+          [
+            [waiter, undefined, undefined],
+            [waiter, "event", undefined],
+          ],
+        );
+      }).pipe(Effect.provide(layer), withIsolatedMachineChecks);
     }),
   );
 

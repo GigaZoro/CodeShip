@@ -275,6 +275,7 @@ import * as CpuAdmission from "./resourceTelemetry/CpuAdmission.ts";
 import * as MemoryAdmission from "./resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "./peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "./peer/RepoConcurrencyAdmission.ts";
+import * as RepoSlotRelease from "./peer/RepoSlotRelease.ts";
 import * as AdmissionJournal from "./peer/AdmissionJournal.ts";
 import * as RepoWorktreeCapacity from "./peer/RepoWorktreeCapacity.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
@@ -797,6 +798,8 @@ const layerTaskFolders = TaskFolders.layer.pipe(
 const layerPeerMcpClient = PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer));
 
 const layerRepoConcurrencyAdmission = RepoConcurrencyAdmission.layer.pipe(
+  // Shared by every waiter for a slot: held sends, scheduled tasks, and admission's journal.
+  Layer.provideMerge(RepoSlotRelease.layer),
   Layer.provideMerge(RepoCapTuner.layer),
   Layer.provideMerge(RepoWorktreeCapacity.layer.pipe(Layer.provide(layerGitWorkflow))),
   Layer.provide(RuntimeLayer.layerProjectService),

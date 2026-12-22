@@ -58,6 +58,7 @@ import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as RepoSlotRelease from "../peer/RepoSlotRelease.ts";
 import { UpdateDrain } from "../cloud/updateDrain.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
@@ -3022,14 +3023,14 @@ it.effect(
         const postponedOnce = byId((yield* service.list()).tasks, once.id);
         expect(postponedOnce).toMatchObject({ enabled: true, runCount: 0 });
         expect(Date.parse(postponedOnce!.nextRunAt!)).toBeGreaterThanOrEqual(
-          Date.parse("2026-11-10T12:02:30.000Z"),
+          Date.parse("2026-11-10T12:01:30.000Z"),
         );
 
         // Manual runNow bypasses the repo concurrency cap even while at 4/4.
         yield* service.runNow({ id: autopilot.id });
         expect(yield* Ref.get(launched)).toContain("Autopilot");
 
-        // Free a slot and verify the postponed one-time task runs on its 2-minute retry.
+        // Free a slot with no release signalled: the postponed one-time task runs on its resync.
         yield* Ref.set(blocked, false);
         const onceRan = yield* settled(
           (tasks) => byId(tasks, once.id)?.lastRunStatus === "succeeded",
@@ -3260,7 +3261,7 @@ it.effect.each(["sharing change", "project change", "pause", "no work", "success
           expect(task.nextRunAt).toBe("2026-11-10T12:20:00.000Z");
         } else if (change === "project change") {
           const { task } = yield* save("Renamed", { id, projectId: "project-other" });
-          expect(task.nextRunAt).toBe("2026-11-10T12:12:00.000Z");
+          expect(task.nextRunAt).toBe("2026-11-10T12:11:00.000Z");
         } else if (change === "pause") {
           yield* service.setEnabled({ id, enabled: false }, ScheduledTaskService.CHANGED_IN_APP);
         } else {
@@ -3278,6 +3279,75 @@ it.effect.each(["sharing change", "project change", "pause", "no work", "success
         expect(yield* wait).toEqual([{ repo_wait_since: null, repo_wait_key: null }]);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("hands a freed repository slot to a waiting task on its release, before the resync", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    const full = yield* Ref.make(true);
+    const checked = yield* Ref.make<ReadonlyArray<RepoConcurrencyAdmission.RepoConcurrencyCheckInput>>(
+      [],
+    );
+    const layer = runHistoryLayer(
+      (input) =>
+        Effect.succeed({ threadId: ThreadId.make(`thread:${input.title}`), resumed: false } as never),
+      Layer.empty,
+      MemoryAdmission.layerTest(),
+      layerSharedTaskDependencies(),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      RepoConcurrencyAdmission.layerTest((input) =>
+        Ref.update(checked, (inputs) => [...inputs, input]).pipe(
+          Effect.andThen(Ref.get(full)),
+          Effect.map((blocked) => ({
+            allowed: !blocked,
+            activeCount: blocked ? 1 : 0,
+            requestedCount: 1,
+            limit: 1,
+            repoKey: input.projectId,
+            breakdown: [],
+          })),
+        ),
+      ),
+    ).pipe(Layer.provideMerge(RepoSlotRelease.layer));
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const releases = yield* RepoSlotRelease.RepoSlotRelease;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Waiting", {
+          schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+        }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      yield* TestClock.adjust("35 seconds");
+      expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
+        { skipReason: "repo_capacity" },
+      ]);
+      const resyncAt = (yield* service.list()).tasks.find(({ id }) => id === task.id)?.nextRunAt;
+      expect(Date.parse(resyncAt!)).toBeGreaterThan(Date.parse("2026-11-10T12:01:00.000Z"));
+
+      const broughtForward = yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) =>
+          tasks.some(({ id, nextRunAt }) => id === task.id && nextRunAt !== resyncAt),
+        ),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* Ref.set(full, false);
+      yield* releases.signal(ThreadId.make("thread:slot-holder"));
+      yield* Fiber.join(broughtForward);
+      yield* TestClock.adjust("5 seconds");
+
+      expect((yield* service.listRuns({ id: task.id })).runs[0]).toMatchObject({
+        outcome: "succeeded",
+      });
+      expect((yield* Ref.get(checked)).map(({ waiter, trigger }) => ({ waiter, trigger }))).toEqual(
+        [
+          { waiter: `scheduled-task:${task.id}`, trigger: undefined },
+          { waiter: `scheduled-task:${task.id}`, trigger: "event" },
+        ],
+      );
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
 it.effect.each([

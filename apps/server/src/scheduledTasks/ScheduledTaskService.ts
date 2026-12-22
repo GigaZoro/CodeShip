@@ -148,6 +148,7 @@ import * as RunConditionCheck from "./RunConditionCheck.ts";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as RepoSlotRelease from "../peer/RepoSlotRelease.ts";
 import * as PromptFileReader from "./PromptFileReader.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -523,8 +524,9 @@ const MEMORY_STARVATION_REREAD_NANOS = BigInt(5 * MINUTE_MS) * 1_000_000n;
 // One moment of refusals (a sparse task, or tasks due on the same tick) is not a streak, however
 // long ago it was.
 const MEMORY_STARVATION_MIN_REFUSALS = 2;
-// An automated scheduled occurrence deferred by the per-repo cap retries once a slot can open.
-const REPO_CAPACITY_RETRY = Duration.minutes(2);
+// An automated scheduled occurrence deferred by the per-repo cap looks again when a slot release
+// brings it forward, or after this resync when none came: a slot can free without an event.
+const REPO_CAPACITY_RESYNC = Duration.seconds(60);
 const decodeCapExemption = Schema.decodeUnknownOption(ScheduledTaskCapExemption);
 const RoutingConstraintsJson = Schema.fromJsonString(AutoRoutingConstraints);
 const decodeRoutingConstraintsJson = Schema.decodeUnknownOption(RoutingConstraintsJson);
@@ -1346,6 +1348,12 @@ export const layer = Layer.effect(
     const repoConcurrencyAdmission = yield* Effect.serviceOption(
       RepoConcurrencyAdmission.RepoConcurrencyAdmission,
     );
+    const slotReleases = Option.getOrUndefined(
+      yield* Effect.serviceOption(RepoSlotRelease.RepoSlotRelease),
+    );
+    const releaseEpoch = slotReleases?.epoch ?? Effect.succeed(0);
+    // Waiting tasks a slot release brought forward, until their wait ends or they wait again.
+    const releasedWaiters = new Set<ScheduledTaskId>();
     const quotaRouting = Option.getOrUndefined(yield* Effect.serviceOption(AutoQuotaRouting));
     const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
     const journal = yield* LaunchJournal.LaunchJournal;
@@ -4224,8 +4232,26 @@ export const layer = Layer.effect(
           exempt: true,
         } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
       }
+      // Only tags the admission journal, so an unreadable wait leaves the tag off.
+      const [wait] = yield* sql<{ readonly repo_wait_since: string | null }>`
+        SELECT repo_wait_since FROM scheduled_tasks WHERE task_id = ${task.id}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.tapError((cause) =>
+          Effect.logWarning("Could not read a schedule task's repository wait", {
+            taskId: task.id,
+            cause,
+          }),
+        ),
+        Effect.orElseSucceed(() => []),
+      );
+      const waiting = wait?.repo_wait_since != null;
       return {
         projectId: task.projectId,
+        waiter: `scheduled-task:${task.id}`,
+        ...(waiting && {
+          trigger: releasedWaiters.has(task.id) ? ("event" as const) : ("backstop" as const),
+        }),
         scheduledPurpose: exemption === "drain" ? "drain" : "implementation",
         // A bound run wakes its thread in the checkout it already works in; a new thread starts
         // in the worktree the task names.
@@ -4275,18 +4301,67 @@ export const layer = Layer.effect(
       },
     );
 
+    /**
+     * Brings every task waiting for a repository slot forward to now, for the next tick to look
+     * again; its resync stays the backstop. A wait that landed on the task's own next occurrence
+     * keeps it: starting that occurrence early would run it twice.
+     */
+    const readmitRepoWaits = Effect.fn("ScheduledTaskService.readmitRepoWaits")(function* () {
+      // A drain holds each held task at the time it was due; the drain's end starts them.
+      if (yield* isUpdateDraining()) return;
+      const now = yield* localNow;
+      const nowIso = iso(now);
+      let readmitted = false;
+      let cursor = "";
+      while (true) {
+        const rows = yield* sql<{ task_id: ScheduledTaskId; next_run_at: string }>`
+          SELECT task_id, next_run_at FROM scheduled_tasks
+          WHERE task_id > ${cursor} AND repo_wait_since IS NOT NULL
+            AND next_run_at = repo_retry_at AND next_run_at > ${nowIso}
+            AND enabled = 1 AND last_run_status <> 'running'
+          ORDER BY task_id LIMIT 100
+        `.pipe(NodeSqliteClient.readOnly);
+        for (const row of rows) {
+          const task = yield* findTask(row.task_id);
+          if (task === null || nextRunAt(task, now) === row.next_run_at) continue;
+          // Moving both keeps the wait, and with it the task's place in line.
+          const moved = yield* sql`
+            UPDATE scheduled_tasks SET next_run_at = ${nowIso}, repo_retry_at = ${nowIso}
+            WHERE task_id = ${row.task_id} AND repo_wait_since IS NOT NULL
+              AND next_run_at = ${row.next_run_at} AND repo_retry_at = ${row.next_run_at}
+              AND enabled = 1 AND last_run_status <> 'running'
+            RETURNING task_id
+          `;
+          if (moved.length > 0) {
+            releasedWaiters.add(row.task_id);
+            readmitted = true;
+          }
+        }
+        if (rows.length < 100) break;
+        cursor = rows[rows.length - 1]!.task_id;
+      }
+      if (readmitted) yield* notifyChanged;
+    }, Effect.catchCauseIf(
+      (cause) => !Cause.hasInterruptsOnly(cause),
+      (cause) =>
+        Effect.logWarning("Could not readmit schedule tasks waiting for a repository slot", {
+          cause,
+        }),
+    ));
+
     const recordRepoCapacityDeferral = Effect.fn("ScheduledTaskService.recordRepoCapacityDeferral")(
       function* (
         task: ScheduledTask,
         fire: ScheduledFire,
         decision: RepoConcurrencyAdmission.RepoConcurrencyDecision,
+        epochBeforeCheck: number,
         checked?: CheckedOccurrence,
       ) {
         if (decision.memoryShortage !== undefined) {
           return yield* skippedForMemory(task, fire, checked, decision.memoryShortage);
         }
         const now = yield* localNow;
-        const retryAt = iso(DateTime.addDuration(now, REPO_CAPACITY_RETRY));
+        const retryAt = iso(DateTime.addDuration(now, REPO_CAPACITY_RESYNC));
         const following = nextRunAt(task, now);
         const next =
           task.schedule.type === "once" ||
@@ -4325,6 +4400,9 @@ export const layer = Layer.effect(
               retryAt: next,
             },
           );
+          releasedWaiters.delete(task.id);
+          // A slot that freed during the check found no wait to bring forward: bring it now.
+          if ((yield* releaseEpoch) !== epochBeforeCheck) yield* readmitRepoWaits();
           yield* notifyChanged;
         }
         return true;
@@ -4341,11 +4419,12 @@ export const layer = Layer.effect(
         if (Option.isNone(repoConcurrencyAdmission)) return false;
         const input = yield* repoAdmissionInput(task);
         if (input === null) return false;
+        const epoch = yield* releaseEpoch;
         const decision = yield* repoConcurrencyAdmission.value.check(input);
         if (decision.allowed && !(yield* yieldsToCapacityRetry(task, input, decision))) {
           return false;
         }
-        return yield* recordRepoCapacityDeferral(task, fire, decision, checked);
+        return yield* recordRepoCapacityDeferral(task, fire, decision, epoch, checked);
       },
       (effect, task) =>
         effect.pipe(
@@ -4384,10 +4463,13 @@ export const layer = Layer.effect(
           return "ran" as const;
         }
         const admission = repoConcurrencyAdmission.value;
+        const epoch = yield* releaseEpoch;
         const outcome = yield* admission
           .withReservation(
             input,
-            () => Effect.exit(run()),
+            () => Effect.sync(() => releasedWaiters.delete(task.id)).pipe(
+              Effect.andThen(Effect.exit(run())),
+            ),
             (decision) => yieldsToCapacityRetry(task, input, decision),
           )
           .pipe(
@@ -4408,7 +4490,7 @@ export const layer = Layer.effect(
           return "ran" as const;
         }
         if (!outcome.admitted) {
-          yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
+          yield* recordRepoCapacityDeferral(task, fire, outcome.decision, epoch, checked).pipe(
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) =>
@@ -9089,6 +9171,12 @@ export const layer = Layer.effect(
         cursor = rows[rows.length - 1]!.task_id;
       }
     });
+    if (slotReleases !== undefined) {
+      yield* slotReleases.releases.pipe(
+        Stream.runForEach(readmitRepoWaits),
+        Effect.forkIn(serviceScope),
+      );
+    }
     const registry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
     if (Option.isSome(registry)) {
       yield* Stream.merge(

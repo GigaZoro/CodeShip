@@ -624,6 +624,14 @@ const WAITING_ON_THREAD_REASON = "waiting on another thread";
 /** Holders blocked on another thread, whose seats can run children they delegated. */
 const LENDING_REASONS: ReadonlySet<string> = new Set([WAITING_ON_THREAD_REASON, "active delegate"]);
 
+/** Holders whose slot frees when a turn or command of theirs ends, which a slot release signals. */
+export const RUN_HOLDER_REASONS: ReadonlySet<string> = new Set([
+  "active turn",
+  WAITING_ON_THREAD_REASON,
+  "landing or check command",
+  "running command",
+]);
+
 type SlotHolder = Pick<
   OrchestratorMcpImplementationSlotHolder,
   "threadId" | "reason" | "landingUnitHead"

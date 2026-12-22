@@ -52,6 +52,7 @@ import { makeMainBranchHealth } from "./MainBranchHealth.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
 import * as RepoCapTuner from "./RepoCapTuner.ts";
 import * as RepoCapTuning from "./RepoCapTuning.ts";
+import * as RepoSlotRelease from "./RepoSlotRelease.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import * as AdmissionJournal from "./AdmissionJournal.ts";
 import { isNonImplementationThread } from "./ThreadIntent.ts";
@@ -60,6 +61,8 @@ import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 
 const DEFAULT_REPO_CONCURRENCY_PEER_PROBE_TIMEOUT = Duration.millis(1500);
+// Waiters whose last refusal is kept; the oldest is forgotten first.
+const WAITER_REFUSALS_KEPT = 256;
 // Measured from the last successful capacity probe. A first miss can already be outside it.
 const PEER_COUNT_REUSE_WINDOW = Duration.minutes(10);
 type HoldersByRepo = Readonly<
@@ -217,6 +220,13 @@ export interface RepoConcurrencyCheckInput {
    * holders may be waiting on it, but it holds its seats while it starts so a drain counts them.
    */
   readonly exempt?: boolean;
+  /**
+   * Who asks again after a refusal, such as a held send or a waiting scheduled task. Its last
+   * refusal is kept, so an admission at its resync can journal what freed the slot.
+   */
+  readonly waiter?: string;
+  /** What made a waiter look again: a slot release, or its resync when none came. */
+  readonly trigger?: "event" | "backstop";
 }
 
 export interface RepoConcurrencyAdmissionOptions {
@@ -653,6 +663,13 @@ export const repoCapQueuedReason = (
       ? sent.reason
       : `Older messages wait for a repository slot on this thread. ${REPO_CAP_QUEUED_ADVICE}`;
 
+interface WaiterRefusal {
+  readonly decision: RepoConcurrencyDecision;
+  /** The release count read before the refused check. */
+  readonly epoch: number;
+  readonly atMs: number;
+}
+
 const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   options: RepoConcurrencyAdmissionOptions = {},
 ) {
@@ -681,6 +698,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     )) === "enforce";
   const mainHealthFor = yield* makeMainBranchHealth;
   const journal = yield* AdmissionJournal.AdmissionJournal;
+  const releases = Option.getOrUndefined(
+    yield* Effect.serviceOption(RepoSlotRelease.RepoSlotRelease),
+  );
+  const releaseEpoch = releases?.epoch ?? Effect.succeed(0);
+  const waiterRefusals = new Map<string, WaiterRefusal>();
   let machineReservations = 0;
   let lastFleetSeats: number | undefined;
 
@@ -1294,6 +1316,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       | "slotHolderOnly"
       | "wakeLeavesPassiveIntent"
       | "delegatingThreadId"
+      | "waiter"
+      | "trigger"
     >,
     unitHead?: ThreadId,
   ) {
@@ -1560,6 +1584,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         repoKey: targetKeys[0],
         wakeThreadId: wake?.threadId,
         purpose: scheduledPurpose,
+        waiter: input.waiter,
+        trigger: input.trigger,
         occupied: local.occupied,
         budget,
         availableMemoryBytes: local.availableMemoryBytes,
@@ -1879,9 +1905,100 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       admittedWithout,
     });
 
+  /**
+   * Judges a resync admission against the waiter's last refusal. A cause a release covers, with
+   * no release signalled for the holders that left since that refusal, is a missed event.
+   */
+  const journalBackstopAdmission = Effect.fnUntraced(function* (
+    waiter: string,
+    refusal: WaiterRefusal,
+    admitted: RepoConcurrencyDecision,
+  ) {
+    const closedThreadIds = new Set<ThreadId>();
+    if (Option.isSome(projections)) {
+      const holders =
+        refusal.decision.breakdown.find((entry) => entry.environmentId === "local")?.holders ?? [];
+      for (const holder of holders) {
+        const thread = yield* fallbackOnNonInterrupt(
+          projections.value.getThread(holder.threadId),
+          () => undefined,
+        );
+        if (
+          thread === null ||
+          (thread !== undefined &&
+            (thread.archivedAt !== null ||
+              thread.deletedAt !== null ||
+              (thread.settledAt !== null &&
+                DateTime.toEpochMillis(thread.settledAt) >= refusal.atMs)))
+        ) {
+          closedThreadIds.add(holder.threadId);
+        }
+      }
+    }
+    const { cause, threadIds } = RepoSlotRelease.backstopCause({
+      refused: refusal.decision,
+      admitted,
+      closedThreadIds,
+    });
+    let signalled = false;
+    for (const threadId of threadIds) {
+      if (releases !== undefined && (yield* releases.releasedSince(threadId, refusal.epoch))) {
+        signalled = true;
+      }
+    }
+    const missedEvent = RepoSlotRelease.EVENT_COVERED_CAUSES.has(cause) && !signalled;
+    const repoKey = admitted.repoKey ?? refusal.decision.repoKey;
+    yield* journal.record({
+      backstopAdmission: true,
+      waiter,
+      repoKey,
+      trigger: "backstop",
+      cause,
+      ...(threadIds.length > 0 && { threadIds }),
+      missedEvent,
+    });
+    if (missedEvent) {
+      yield* Effect.logWarning("repo-capacity.backstop-missed-event", {
+        waiter,
+        repoKey,
+        cause,
+        threadIds,
+      });
+    }
+  });
+
+  /** Keeps a waiter's refusal until it is admitted; `epoch` is the release count before the check. */
+  const noteWaiter = Effect.fnUntraced(function* (
+    input: RepoConcurrencyCheckInput,
+    epoch: number,
+    decision: RepoConcurrencyDecision,
+  ) {
+    const { waiter } = input;
+    if (waiter === undefined) return;
+    const refusal = waiterRefusals.get(waiter);
+    waiterRefusals.delete(waiter);
+    if (!decision.allowed) {
+      waiterRefusals.set(waiter, { decision, epoch, atMs: yield* Clock.currentTimeMillis });
+      if (waiterRefusals.size > WAITER_REFUSALS_KEPT) {
+        waiterRefusals.delete(waiterRefusals.keys().next().value!);
+      }
+      return;
+    }
+    if (refusal !== undefined && input.trigger === "backstop") {
+      yield* journalBackstopAdmission(waiter, refusal, decision);
+    }
+  });
+
   const check: RepoConcurrencyAdmission["Service"]["check"] = Effect.fn(
     "RepoConcurrencyAdmission.check",
   )(function* (input) {
+    const epoch = yield* releaseEpoch;
+    const decision = yield* checkDecision(input);
+    yield* noteWaiter(input, epoch, decision);
+    return decision;
+  });
+
+  const checkDecision = Effect.fnUntraced(function* (input: RepoConcurrencyCheckInput) {
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
       yield* journalStart(input, requestedCount, "exempt");
@@ -1917,8 +2034,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       yield* journalStart(input, requestedCount, "exempt");
       return yield* withExemptSeats(requestedCount, use);
     }
+    const epoch = yield* releaseEpoch;
+    const useAdmitted = (decision: RepoConcurrencyDecision) =>
+      noteWaiter(input, epoch, decision).pipe(Effect.andThen(use(decision)));
     const { targets, refusal } = yield* checkDisks(input, requestedCount);
-    if (refusal) return { admitted: false, decision: refusal };
+    if (refusal) {
+      yield* noteWaiter(input, epoch, refusal);
+      return { admitted: false, decision: refusal };
+    }
     const targetKeys = [...new Set(targets.flatMap((target) => target.keys))];
     const unitHead = yield* unitHeadOf(input, requestedCount, targets);
     if (targets.length === 0 && !enforcesDrainAdmission(input.scheduledPurpose)) {
@@ -1931,7 +2054,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         repoKey: null,
         breakdown: [],
       };
-      const value = yield* use(decision);
+      const value = yield* useAdmitted(decision);
       return { admitted: true, decision, value } satisfies RepoConcurrencyReservationResult<A>;
     }
 
@@ -1996,8 +2119,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             ),
           ),
         );
-        if (!result.admitted) return result;
-        const value = yield* restore(use(result.decision));
+        if (!result.admitted) {
+          // A start that yielded to an older waiter was not refused: it keeps its last refusal.
+          if (!result.decision.allowed) yield* noteWaiter(input, epoch, result.decision);
+          return result;
+        }
+        const value = yield* restore(useAdmitted(result.decision));
         return { ...result, value } satisfies RepoConcurrencyReservationResult<A>;
       }).pipe(
         Effect.ensuring(
