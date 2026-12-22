@@ -72,6 +72,12 @@ export const toWire = (
   ...(reservation.offeredAtMs === undefined ? {} : { offeredAt: isoOf(reservation.offeredAtMs) }),
 });
 
+export type SilentDropReason = "requester_deleted" | "requester_archived" | "offer_not_taken";
+
+type ReservationDrop =
+  | { readonly tell: Effect.Effect<boolean> }
+  | { readonly silent: SilentDropReason };
+
 /** Waiting blocker launches, one per chat and project, oldest first. */
 export class RepoSlotReservations extends Context.Service<
   RepoSlotReservations,
@@ -96,8 +102,14 @@ export class RepoSlotReservations extends Context.Service<
       nowMs: number,
       tell: Effect.Effect<boolean>,
     ) => Effect.Effect<void>;
-    /** Removes the place. Whether it did. */
-    readonly drop: (reservation: SlotReservation) => Effect.Effect<boolean>;
+    /**
+     * Removes the place once `ending.tell` succeeds, or silently only for a closed chat or expired
+     * offer. The place cannot change meanwhile. Returns whether it was removed.
+     */
+    readonly drop: (
+      reservation: SlotReservation,
+      ending: ReservationDrop,
+    ) => Effect.Effect<boolean>;
     readonly markWaitsForSeat: (
       reservation: SlotReservation,
       waitsForSeat: boolean,
@@ -300,9 +312,13 @@ const make = Effect.fn("RepoSlotReservations.make")(function* (options?: {
         ),
       ),
     ),
-    drop: Effect.fn("RepoSlotReservations.drop")((reservation) =>
+    drop: Effect.fn("RepoSlotReservations.drop")((reservation, ending) =>
       whileUnchanged(reservation, (current) =>
-        remove(current.requesterThreadId, current.projectId),
+        "silent" in ending
+          ? remove(current.requesterThreadId, current.projectId)
+          : Effect.flatMap(ending.tell, (told) =>
+              told ? remove(current.requesterThreadId, current.projectId) : Effect.undefined,
+            ),
       ).pipe(Effect.map((removed) => removed !== undefined)),
     ),
     markWaitsForSeat: Effect.fn("RepoSlotReservations.markWaitsForSeat")(
