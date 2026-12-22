@@ -2895,10 +2895,10 @@ async function stopDirtyGroup(
   return true;
 }
 
-// Interrupted overflow adds can leave an incomplete entry that Git cannot list or remove by checkout path.
+// Interrupted overflow or private adds can leave an incomplete entry that Git cannot list or remove by checkout path.
 async function removeOverflowRegistration(cwd, directory, { timeoutMs, trackChild, signal }) {
   const name = path.basename(directory);
-  if (!EXTRA_SLOT_NAME.test(name)) return;
+  if (!EXTRA_SLOT_NAME.test(name) && !PRIVATE_SLOT_NAME.test(name)) return;
   const shown = await gitAsync(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"], {
     timeoutMs,
     trackChild,
@@ -2962,11 +2962,16 @@ async function checkoutRegistrations(cwd, options) {
     });
 }
 
-async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, isStopping } = {}) {
+async function removeCheckout(
+  cwd,
+  directory,
+  { timeoutMs, trackChild, signal, isStopping, allowIncompletePrivate = false } = {},
+) {
   const stopped = () => isStopping?.() || signal?.aborted;
   if (stopped()) return;
   const options = { timeoutMs, trackChild, signal };
-  if (EXTRA_SLOT_NAME.test(path.basename(directory))) {
+  const basename = path.basename(directory);
+  if (EXTRA_SLOT_NAME.test(basename)) {
     await fs.promises.rm(directory, RM_OPTIONS);
     if (stopped()) return;
     await removeOverflowRegistration(cwd, directory, options);
@@ -2974,20 +2979,30 @@ async function removeCheckout(cwd, directory, { timeoutMs, trackChild, signal, i
   if (stopped()) return;
   const parent = path.dirname(directory);
   const target = fs.existsSync(parent)
-    ? path.join(fs.realpathSync.native(parent), path.basename(directory))
+    ? path.join(fs.realpathSync.native(parent), basename)
     : path.resolve(directory);
   const registrations = await checkoutRegistrations(cwd, options);
   if (stopped()) return;
   const registered = registrations.find((entry) => path.relative(target, entry.directory) === "");
   if (registered?.locked) throw new Error(`landing: ${target} is ${registered.locked}`);
-  if (
-    PRIVATE_SLOT_NAME.test(path.basename(directory)) &&
-    fs.lstatSync(directory, { throwIfNoEntry: false }) &&
-    (!registered?.detached ||
-      !fs.lstatSync(directory).isDirectory() ||
-      !fs.lstatSync(path.join(directory, ".git"), { throwIfNoEntry: false })?.isFile())
-  )
-    throw new Error("Private checkout registration changed");
+  if (PRIVATE_SLOT_NAME.test(basename)) {
+    const dirStat = fs.lstatSync(directory, { throwIfNoEntry: false });
+    if (
+      dirStat?.isSymbolicLink() ||
+      (registered && !registered.detached) ||
+      (!allowIncompletePrivate &&
+        dirStat &&
+        (!registered?.detached ||
+          !dirStat.isDirectory() ||
+          !fs.lstatSync(path.join(directory, ".git"), { throwIfNoEntry: false })?.isFile()))
+    )
+      throw new Error("Private checkout registration changed");
+    if (allowIncompletePrivate) {
+      if (dirStat) await fs.promises.rm(directory, RM_OPTIONS);
+      if (stopped()) return;
+      await removeOverflowRegistration(cwd, directory, options);
+    }
+  }
   // Git refuses to remove a checkout whose .git file vanished during an interrupted teardown.
   if (!registered || !fs.existsSync(path.join(target, ".git"))) {
     await fs.promises.rm(directory, RM_OPTIONS);
@@ -3120,7 +3135,13 @@ async function prepareCheckout(
  * Best-effort sweep of extra checkouts whose landing is gone, dead local-queue tickets, and old temp-folder checkouts
  * older than any turn. Never throws so a sweep failure cannot abort a new landing.
  */
-async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), { tmpDirs } = {}) {
+async function sweepCheckouts(
+  cwd,
+  folder,
+  now,
+  warmLimit = resolveWarmLimit(),
+  { preserveWarmDirs = false, tmpDirs } = {},
+) {
   let entries = [];
   try {
     entries = fs.readdirSync(folder);
@@ -3128,29 +3149,16 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), 
     if (error?.code !== "ENOENT") warnLanding(`list landing checkouts in ${folder}`, error);
     entries = [];
   }
+  const privateSlots = new Set();
   const extraSlots = new Set();
+  const legacyWarmSlots = new Set();
   for (const name of entries) {
-    if (PRIVATE_SLOT_NAME.test(name) && entries.includes(`${name}.lock`)) {
-      const directory = path.join(folder, name);
-      try {
-        const lock = lockCheckout(folder, name);
-        if (!lock) continue;
-        let removed = false;
-        try {
-          const common = fs.realpathSync.native(commonGitDir(cwd));
-          if (fs.lstatSync(directory).isDirectory() && (await checkoutOf(directory, common))) {
-            await stopDirtyGroup(`${directory}.dirty`);
-            await removeCheckout(cwd, directory, { timeoutMs: CLEANUP_GIT_TIMEOUT_MS });
-            removeDirtyMarker(`${directory}.dirty`);
-            removed = true;
-          }
-        } finally {
-          if (removed) removeLockFile(`${directory}.lock`, lock);
-          else lock.close();
-        }
-      } catch (error) {
-        warnLanding("sweep interrupted private checkout", error);
-      }
+    const privateMatch =
+      /^(private-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(?:lock|dirty(?:\.tmp)?))?$/.exec(
+        name,
+      );
+    if (privateMatch) {
+      privateSlots.add(privateMatch[1]);
       continue;
     }
     const extraMatch =
@@ -3161,9 +3169,59 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), 
       extraSlots.add(extraMatch[1]);
       continue;
     }
-    // Also sweep any legacy numeric overflow slots (>= warmLimit) left by earlier versions.
+    // Sweep legacy numeric overflow slots (>= warmLimit) and, when warm directories are no longer
+    // kept, remove unused legacy warm checkout directories (0..warmLimit - 1) whose lock is free.
     const numMatch = /^(\d+)(?:\.(?:lock|dirty(?:\.tmp)?))?$/.exec(name);
-    if (numMatch && Number(numMatch[1]) >= warmLimit) extraSlots.add(numMatch[1]);
+    if (numMatch) {
+      if (Number(numMatch[1]) >= warmLimit) {
+        extraSlots.add(numMatch[1]);
+      } else if (!preserveWarmDirs && name !== `${numMatch[1]}.lock`) {
+        legacyWarmSlots.add(numMatch[1]);
+      }
+    }
+  }
+  for (const slotName of privateSlots) {
+    const directory = path.join(folder, slotName);
+    const lockPath = path.join(folder, `${slotName}.lock`);
+    const dirtyPath = path.join(folder, `${slotName}.dirty`);
+    try {
+      const lock = lockCheckout(folder, slotName);
+      if (!lock) continue;
+      let cleaned = false;
+      try {
+        await stopDirtyGroup(dirtyPath);
+        await removeCheckout(cwd, directory, {
+          timeoutMs: CLEANUP_GIT_TIMEOUT_MS,
+          allowIncompletePrivate: true,
+        });
+        removeDirtyMarker(dirtyPath);
+        fs.rmSync(`${dirtyPath}.tmp`, { force: true });
+        cleaned = true;
+      } finally {
+        if (cleaned) removeLockFile(lockPath, lock);
+        else lock.close();
+      }
+    } catch (error) {
+      warnLanding(`sweep private landing checkout ${slotName}`, error);
+    }
+  }
+  for (const slotName of legacyWarmSlots) {
+    const directory = path.join(folder, slotName);
+    const dirtyPath = path.join(folder, `${slotName}.dirty`);
+    try {
+      const slot = lockCheckout(folder, slotName);
+      if (!slot) continue;
+      try {
+        await stopDirtyGroup(dirtyPath);
+        await removeCheckout(cwd, directory, { timeoutMs: CLEANUP_GIT_TIMEOUT_MS });
+        removeDirtyMarker(dirtyPath);
+        fs.rmSync(`${dirtyPath}.tmp`, { force: true });
+      } finally {
+        slot.close();
+      }
+    } catch (error) {
+      warnLanding(`sweep legacy warm landing checkout ${slotName}`, error);
+    }
   }
   for (const slotName of extraSlots) {
     try {
@@ -3176,6 +3234,7 @@ async function sweepCheckouts(cwd, folder, now, warmLimit = resolveWarmLimit(), 
         await stopDirtyGroup(dirtyPath);
         await removeCheckout(cwd, path.join(folder, slotName));
         removeDirtyMarker(dirtyPath);
+        fs.rmSync(`${dirtyPath}.tmp`, { force: true });
         cleaned = true;
       } finally {
         if (cleaned) removeLockFile(lockPath, slot);
@@ -3238,6 +3297,7 @@ async function acquireCheckoutSlot({
   role = "preWait",
   warmLimit,
   preferredIndex,
+  preserveWarmDirs = false,
   policy = readMachineCheckPolicy(),
   now = Date.now,
   waitSlot = defaultWaitSlot,
@@ -3344,7 +3404,7 @@ async function acquireCheckoutSlot({
     throw new Error(`landing: could not create overflow checkout lock in ${folder}`);
   }
 
-  await sweepCheckouts(cwd, folder, now, limit);
+  await sweepCheckouts(cwd, folder, now, limit, { preserveWarmDirs });
   throwIfAborted(signal);
   const queueDir = path.join(folder, QUEUE_FOLDER);
   if (!hasLiveWaiter(queueDir)) {
@@ -3562,6 +3622,7 @@ async function withPrivateCheckout(
     role,
     warmLimit,
     preferredIndex,
+    preserveWarmDirs: runInSlot === runInCheckoutSlot,
     now,
     waitSlot,
     localSlotPollMs,

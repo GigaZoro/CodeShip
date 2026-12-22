@@ -1,12 +1,13 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { execFileSync, spawnSync } = require("node:child_process");
+const { execFileSync, spawn, spawnSync } = require("node:child_process");
+const { randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const {
   overlappingWorktrees,
-  testing: { rebaseOnto, withPrivateCheckout },
+  testing: { rebaseOnto, sweepCheckouts, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { land, main, pushChecked } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
@@ -705,4 +706,92 @@ test("gate delivery can use an installed shim outside PATH and keeps the report 
   assert.equal(attempted.options.env?.T3_GATE_CLI ?? attempted.file, shim);
   assert.equal(attempted.args.join(" ").includes(shim), false);
   assert.equal(fs.readFileSync(path.join(folder, "0.json"), "utf8"), attempted.options.input);
+});
+
+test("sweepCheckouts removes incomplete private checkouts, orphan locks, and legacy warm slots while sparing live owners", async () => {
+  const { root, git, clone } = setup();
+  const mine = clone("mine");
+  const pool = path.join(root, "pool");
+  fs.mkdirSync(pool, { recursive: true });
+  let liveHolder = null;
+  try {
+    // 1. Interrupted private checkout whose .git file was already deleted during teardown.
+    const partialPrivate = `private-${randomUUID()}`;
+    const partialDir = path.join(pool, partialPrivate);
+    fs.mkdirSync(path.join(partialDir, "node_modules"), { recursive: true });
+    fs.writeFileSync(path.join(partialDir, "node_modules", "leftover.js"), "x");
+    fs.writeFileSync(`${partialDir}.lock`, "");
+    fs.writeFileSync(`${partialDir}.dirty.tmp`, "{}");
+
+    // 2. Orphan private lock file whose directory was already removed.
+    const orphanPrivate = `private-${randomUUID()}`;
+    const orphanLock = path.join(pool, `${orphanPrivate}.lock`);
+    fs.writeFileSync(orphanLock, "");
+
+    // 3. Unused legacy warm checkout folders 0 and 1.
+    const warm0 = path.join(pool, "0");
+    const warm1 = path.join(pool, "1");
+    git(mine, "worktree", "add", "--quiet", "--detach", warm0, "HEAD");
+    git(mine, "worktree", "add", "--quiet", "--detach", warm1, "HEAD");
+
+    // 4. Live private checkout whose lock is held by a running child process.
+    const livePrivate = `private-${randomUUID()}`;
+    const liveDir = path.join(pool, livePrivate);
+    const liveLock = path.join(pool, `${livePrivate}.lock`);
+    fs.mkdirSync(liveDir, { recursive: true });
+    fs.writeFileSync(path.join(liveDir, "busy.txt"), "alive");
+    liveHolder = spawn(
+      process.execPath,
+      [
+        "-e",
+        `const { DatabaseSync } = require("node:sqlite");
+         const db = new DatabaseSync(process.argv[1], { timeout: 0 });
+         db.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+         process.stdout.write("LOCKED\\n");
+         setInterval(() => {}, 1000);`,
+        liveLock,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    await new Promise((resolve, reject) => {
+      let out = "";
+      liveHolder.stdout.on("data", (chunk) => {
+        out += chunk.toString("utf8");
+        if (out.includes("LOCKED")) resolve();
+      });
+      liveHolder.once("exit", () => {
+        if (!out.includes("LOCKED")) reject(new Error("holder exited before locking"));
+      });
+    });
+
+    const fixedNow = () => 1_700_000_000_000;
+    await sweepCheckouts(mine, pool, fixedNow, 2);
+    assert.equal(fs.existsSync(partialDir), false);
+    assert.equal(fs.existsSync(`${partialDir}.lock`), false);
+    assert.equal(fs.existsSync(`${partialDir}.dirty.tmp`), false);
+    assert.equal(fs.existsSync(orphanLock), false);
+    assert.equal(fs.existsSync(warm0), false);
+    assert.equal(fs.existsSync(warm1), false);
+    assert.equal(fs.existsSync(liveDir), true);
+    assert.equal(fs.existsSync(liveLock), true);
+
+    // Once the live owner is killed, the next sweep removes its private checkout and lock.
+    const exited = new Promise((resolve) => liveHolder.once("exit", () => resolve()));
+    liveHolder.kill("SIGKILL");
+    await exited;
+    liveHolder = null;
+
+    await sweepCheckouts(mine, pool, fixedNow, 2);
+    assert.equal(fs.existsSync(liveDir), false);
+    assert.equal(fs.existsSync(liveLock), false);
+  } finally {
+    if (liveHolder) {
+      try {
+        liveHolder.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

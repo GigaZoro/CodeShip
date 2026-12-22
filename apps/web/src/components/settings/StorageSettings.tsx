@@ -1,4 +1,4 @@
-import { getFormattingLocale, msg, t, tn } from "~/i18n";
+import { getFormattingLocale, t, tn } from "~/i18n";
 import type {
   StorageCleanupReport,
   StorageCleanupSettings,
@@ -275,12 +275,6 @@ function RetentionControl({
   );
 }
 
-const KEEP_WHEN_LABELS = {
-  "any-local-files": msg("Any local files"),
-  "uncommitted-changes": msg("Uncommitted changes"),
-  "tracked-changes": msg("Edited tracked files"),
-} as const;
-
 function lastRunSummary(
   entries: readonly { readonly label: string; readonly counts: string }[],
   machineCount: number,
@@ -526,7 +520,7 @@ function CleanupSection() {
             <span>
               {!hasRules
                 ? t(
-                    "No automatic deletion rules are on. Enable a rule above to choose what Delete now removes; worktrees with local changes are kept according to your rules.",
+                    "No cleanup rules are on. Enable a rule above to choose what Delete now removes; worktrees with local changes are always kept.",
                   )
                 : summaries.map(({ environment, label, description }) => (
                     <span key={environment.environmentId} className="block">
@@ -683,9 +677,9 @@ function WorktreeCleanupSection() {
             title={t("Automatic worktree cleanup")}
             description={
               mode === "off"
-                ? t("Keep this project's worktrees until you delete them manually.")
+                ? t("Keep this project's worktrees until you unload or delete them manually.")
                 : mode === "custom"
-                  ? t("Use these rules for this project.")
+                  ? t("Reclaim idle worktrees automatically and use these rules for this project.")
                   : t("Use each machine's worktree cleanup settings.")
             }
             serverScoped
@@ -744,7 +738,7 @@ function WorktreeCleanupSection() {
               status={ruleStatus("worktreeOnMerge")}
               managedPaths={lockablePath("worktreeOnMerge")}
               description={t(
-                "Remove worktrees whose pull request is merged and whose commits are included in the default branch.",
+                "When you run Delete now, remove worktrees whose pull request is merged and whose commits are included in the default branch.",
               )}
               serverScoped={!isProjectScope}
               control={
@@ -760,7 +754,7 @@ function WorktreeCleanupSection() {
               status={ruleStatus("worktreeAfterDays")}
               managedPaths={lockablePath("worktreeAfterDays")}
               description={t(
-                "Remove worktrees after their threads have been inactive for this many days. Branches and thread history are kept.",
+                "When you run Delete now, remove worktrees after their threads have been inactive for this many days. Branches and thread history are kept.",
               )}
               serverScoped={!isProjectScope}
               control={
@@ -773,10 +767,7 @@ function WorktreeCleanupSection() {
                 />
               }
             />
-            <AdvancedSettings
-              // The keep-when search result lands on this section, not its row.
-              targetIds={["storage-worktrees", searchableSetting("storage-worktree-keep-when").id]}
-            >
+            <AdvancedSettings targetIds={["storage-worktrees"]}>
               {connectedEnvironments.length > 0 &&
                 connectedEnvironments.every(
                   (environment) =>
@@ -795,7 +786,7 @@ function WorktreeCleanupSection() {
                       .filter(Boolean)
                       .join(". ")}
                     description={t(
-                      "Remove worktrees this many days after their thread settles. Set 0 days to remove them at the next cleanup. Branches and thread history are kept.",
+                      "When you run Delete now, remove worktrees this many days after their thread settles. Set 0 days to remove them on the next manual run. Branches and thread history are kept.",
                     )}
                     serverScoped={!isProjectScope}
                     control={
@@ -814,7 +805,9 @@ function WorktreeCleanupSection() {
                 title={t("Delete unchanged worktrees")}
                 status={ruleStatus("worktreeUnchanged")}
                 managedPaths={lockablePath("worktreeUnchanged")}
-                description={t("Remove worktrees with no commits beyond the default branch.")}
+                description={t(
+                  "When you run Delete now, remove worktrees with no commits beyond the default branch.",
+                )}
                 serverScoped={!isProjectScope}
                 control={
                   <Switch
@@ -824,54 +817,6 @@ function WorktreeCleanupSection() {
                   />
                 }
               />
-              {connectedEnvironments.every(
-                (environment) =>
-                  environment.serverConfig?.environment.capabilities.storageCleanupRun === true,
-              ) && (
-                <SettingsRow
-                  {...searchableSetting("storage-worktree-keep-when")}
-                  status={ruleStatus("worktreeKeepWhen")}
-                  managedPaths={lockablePath("worktreeKeepWhen")}
-                  description={
-                    settings.worktreeKeepWhen === "any-local-files"
-                      ? t("Includes ignored files, except node_modules.")
-                      : settings.worktreeKeepWhen === "tracked-changes"
-                        ? t("Deletes untracked and ignored files, including .env.")
-                        : t(
-                            "Keeps edits and untracked files. Deletes ignored files, including .env.",
-                          )
-                  }
-                  serverScoped={!isProjectScope}
-                  control={
-                    <Select
-                      value={ruleStatus("worktreeKeepWhen") ? null : settings.worktreeKeepWhen}
-                      onValueChange={(next) => {
-                        if (
-                          next === "any-local-files" ||
-                          next === "uncommitted-changes" ||
-                          next === "tracked-changes"
-                        )
-                          updateWorktree({ worktreeKeepWhen: next });
-                      }}
-                    >
-                      <SelectTrigger size="sm" aria-label={t("Keep worktrees with local changes")}>
-                        <SelectValue>
-                          {ruleStatus("worktreeKeepWhen")
-                            ? t("Mixed")
-                            : t(KEEP_WHEN_LABELS[settings.worktreeKeepWhen])}
-                        </SelectValue>
-                      </SelectTrigger>
-                      <SelectPopup align="end" alignItemWithTrigger={false}>
-                        <SelectItem value="any-local-files">{t("Any local files")}</SelectItem>
-                        <SelectItem value="uncommitted-changes">
-                          {t("Uncommitted changes")}
-                        </SelectItem>
-                        <SelectItem value="tracked-changes">{t("Edited tracked files")}</SelectItem>
-                      </SelectPopup>
-                    </Select>
-                  }
-                />
-              )}
             </AdvancedSettings>
           </>
         )}

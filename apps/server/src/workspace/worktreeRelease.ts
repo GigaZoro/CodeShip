@@ -93,6 +93,7 @@ import {
   inspectPosixMetadata,
   octalMode,
 } from "../../../../scripts/lib/posix-worktree-metadata.ts";
+import { reconcileIdleInstall } from "../../../../scripts/lib/install-worktree-dependencies.ts";
 import {
   hasSetupOnlyStatus,
   inspectSetupProof,
@@ -128,6 +129,11 @@ import {
   settleFamilyCheckoutHook,
   supportsFamilyCheckoutHook,
 } from "../vcs/familyWorktreeCheckout.ts";
+
+class IdleInstallReconcileError extends Schema.TaggedError<IdleInstallReconcileError>()(
+  "IdleInstallReconcileError",
+  { cause: Schema.Defect() },
+) {}
 
 /** Only a complete subagent or side chat chain within this worktree shares ownership. */
 export function worktreeOwner<T extends Pick<OrchestrationV2ThreadShell, "id" | "lineage">>(
@@ -4592,6 +4598,22 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
   const worktreeTips = new Set([request.head, currentHead]);
   let commitMessage: Buffer | null = null;
   let setupProof: Awaited<ReturnType<typeof readSetupProof>> = null;
+  if (!staged) {
+    const initialAdminEntries = yield* fs.readDirectory(admin);
+    if (initialAdminEntries.some((entry) => entry.startsWith("t3-idle-install-v1"))) {
+      yield* Effect.tryPromise({
+        try: () => reconcileIdleInstall(projectRoot, cwd),
+        catch: (cause) => new IdleInstallReconcileError({ cause }),
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.logWarning("Could not reconcile interrupted offline setup before release", {
+            cwd,
+            cause: error.cause,
+          }),
+        ),
+      );
+    }
+  }
   for (const name of yield* fs.readDirectory(admin)) {
     if (
       ["HEAD", "index", "commondir", "gitdir"].includes(name) ||
