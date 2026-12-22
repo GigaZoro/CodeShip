@@ -16,7 +16,7 @@ import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
-import { sideChatDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -252,7 +252,8 @@ function relationshipThreadTitle(input: {
   readonly isSubagent: boolean;
   readonly isSideChat?: boolean;
 }): string {
-  if (input.isSideChat) return sideChatDisplayTitle(input.title);
+  if (input.isSideChat)
+    return threadDisplayTitle({ title: input.title, lineage: { sideChat: true } });
   if (!input.isSubagent) return input.title;
   return formatSubagentDisplayTitle(input.title);
 }
@@ -806,12 +807,11 @@ export function ThreadRelationshipsPanel(props: {
     }
   };
 
-  const parentTitle =
-    mergeTargetThreadId === null
+  const mergeTarget =
+    mergeTargetThreadId === null || isHiddenRelation(mergeTargetThreadId)
       ? null
-      : isHiddenRelation(mergeTargetThreadId)
-        ? null
-        : (graph.nodes.get(mergeTargetThreadId)?.thread?.title ?? null);
+      : graph.nodes.get(mergeTargetThreadId)?.thread;
+  const parentTitle = mergeTarget ? threadDisplayTitle(mergeTarget) : null;
 
   const renderRelationshipRow = ({ threadId, edge }: ThreadRelationshipWalkRow) => {
     const node = graph.nodes.get(threadId);
@@ -858,7 +858,7 @@ export function ThreadRelationshipsPanel(props: {
         agent?.title ??
         threadId,
       isSubagent,
-      isSideChat,
+      isSideChat: node?.thread?.lineage.sideChat === true,
     });
     const provider = providers?.find(
       (entry) =>

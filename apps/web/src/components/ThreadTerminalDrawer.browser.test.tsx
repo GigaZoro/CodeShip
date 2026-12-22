@@ -21,6 +21,7 @@ import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { extractTerminalLinks } from "../terminal-links";
 import { expect, it, vi } from "vite-plus/test";
 import "~/index.css";
+import { controlsLosingClicks, hasMinimumTarget } from "../../test/hitArea";
 import { act, fakeTimers, render } from "../../test/render";
 import ThreadTerminalDrawer from "./ThreadTerminalDrawer";
 
@@ -256,6 +257,7 @@ vi.mock("../hooks/useSettings", async () => {
 });
 
 function Drawer(props: {
+  terminalIds?: string[];
   threadRef: ScopedThreadRef;
   cwd?: string;
   onCloseTerminal: (terminalId: string, threadRef?: ScopedThreadRef) => void;
@@ -267,9 +269,9 @@ function Drawer(props: {
       threadId={props.threadRef.threadId}
       cwd={props.cwd ?? "/repo"}
       height={240}
-      terminalIds={["term-1"]}
+      terminalIds={props.terminalIds ?? ["term-1"]}
       activeTerminalId="term-1"
-      terminalGroups={[{ id: "group-1", terminalIds: ["term-1"] }]}
+      terminalGroups={[{ id: "group-1", terminalIds: props.terminalIds ?? ["term-1"] }]}
       activeTerminalGroupId="group-1"
       onSplitTerminal={() => {}}
       onSplitTerminalVertical={() => {}}
@@ -700,4 +702,15 @@ it("keeps the terminal actions plain buttons with a target of at least 24 px", a
     // They act on click; announcing a dialog would promise a popup that never opens.
     expect(action.hasAttribute("aria-haspopup")).toBe(false);
   }
+});
+
+it("gives a listed terminal's close button a 24 px target that takes no clicks from its name", async () => {
+  const { original } = setup();
+  await using screen = await render(
+    <Drawer threadRef={original} terminalIds={["term-1", "term-2"]} onCloseTerminal={() => {}} />,
+  );
+  const close = screen.getByRole("button", { name: /^End session in / }).first();
+  await expect.element(close).toBeVisible();
+  expect(hasMinimumTarget(close.element())).toBe(true);
+  expect(controlsLosingClicks(close.element().parentElement!)).toEqual([]);
 });

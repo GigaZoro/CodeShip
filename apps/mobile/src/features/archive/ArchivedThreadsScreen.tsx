@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { NativeScrollView } from "../../native/NativeScrollViewMarker";
 import { Button } from "../../components/ui/Button";
 import type {
@@ -216,7 +217,7 @@ function ArchivedThreadRow(props: {
             className="min-w-0 flex-1 text-base font-t3-bold leading-snug text-foreground"
             numberOfLines={1}
           >
-            {props.thread.title}
+            {threadDisplayTitle(props.thread)}
           </Text>
           <Text className="min-w-[30px] text-right text-xs tabular-nums text-foreground-tertiary">
             <RelativeTime timestamp={props.thread.archivedAt ?? props.thread.updatedAt} />
@@ -261,13 +262,13 @@ function ArchivedThreadRow(props: {
       onSwipeableClose={props.onSwipeableClose}
       onSwipeableWillOpen={props.onSwipeableWillOpen}
       primaryAction={{
-        accessibilityLabel: t("Unarchive {title}", { title: props.thread.title }),
+        accessibilityLabel: t("Unarchive {title}", { title: threadDisplayTitle(props.thread) }),
         icon: "arrow.uturn.backward",
         label: t("Unarchive"),
         onPress: props.onUnarchive,
       }}
       simultaneousWith={props.simultaneousSwipeGesture}
-      threadTitle={props.thread.title}
+      threadTitle={threadDisplayTitle(props.thread)}
     >
       {() => rowContent}
     </ThreadSwipeable>

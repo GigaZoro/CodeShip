@@ -24,7 +24,7 @@ import { userEvent } from "vite-plus/test/browser";
 
 import stylesheet from "~/index.css?inline";
 
-import { hasMinimumTarget } from "../../../test/hitArea";
+import { controlsLosingClicks, hasMinimumTarget } from "../../../test/hitArea";
 import { render } from "../../../test/render";
 import { applyThemePalette, themeColorContrast } from "../../themePalette";
 import {
@@ -990,5 +990,6 @@ it("gives a row's own controls a target of at least 24 px", async () => {
   await vi.waitFor(() => {
     expect(hasMinimumTarget(pin.element())).toBe(true);
     expect(hasMinimumTarget(settle.element())).toBe(true);
+    expect(controlsLosingClicks(settle.element().parentElement!)).toEqual([]);
   });
 });

@@ -77,6 +77,22 @@ describe("Sidebar", () => {
     await expect.element(rail).toHaveAttribute("aria-valuenow", "200");
   });
 
+  it("moves a full step for each quick key press while the width animates", async () => {
+    await page.viewport(1280, 800);
+    const onResize = vi.fn();
+    await using screen = await render(<Harness onResize={onResize} />, {
+      router: false /* no routes involved */,
+    });
+    const rail = screen.getByRole("separator", { name: "Resize Sidebar" });
+    const wrapper = rail.element().closest<HTMLElement>('[data-slot="sidebar-wrapper"]')!;
+    wrapper.dataset.panelAnimations = "true";
+    wrapper.style.setProperty("--panel-animation-duration", "1s");
+    (rail.element() as HTMLElement).focus();
+
+    await userEvent.keyboard("{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}");
+    expect(onResize.mock.calls).toEqual([[272], [288], [304], [320]]);
+  });
+
   it("abandons a rail drag when the sidebar collapses mid-drag", async () => {
     await page.viewport(1280, 800);
     const onResize = vi.fn();

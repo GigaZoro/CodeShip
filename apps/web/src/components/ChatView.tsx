@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { resolveMarkedMessage } from "@t3tools/shared/markedMessage";
 import { IdentityRailMark } from "./IdentityRailMark";
 import { t } from "~/i18n";
@@ -1000,7 +1001,7 @@ export default function ChatView(props: ChatViewProps) {
   const sideChatParent = useQuietThreadShell(sideChatParentRef);
   const parentThreadLink = (() => {
     if (sideChatParentRef !== null) {
-      const title = sideChatParent?.title ?? t("Parent thread");
+      const title = sideChatParent ? threadDisplayTitle(sideChatParent) : t("Parent thread");
       // Embedded in its parent's panel, the parent is the view around it.
       if (embedded && scopedThreadKey(parentPanel.hostRef) === scopedThreadKey(sideChatParentRef)) {
         return { title, sideChat: true };
@@ -1017,7 +1018,9 @@ export default function ChatView(props: ChatViewProps) {
       };
     }
     if (parentSubagentThreadRef !== null) {
-      const title = parentSubagentThread?.title ?? t("Parent thread");
+      const title = parentSubagentThread
+        ? threadDisplayTitle(parentSubagentThread)
+        : t("Parent thread");
       // Embedded in its parent's panel, the parent is the view around it.
       if (
         parentPanel !== undefined &&
@@ -1054,7 +1057,7 @@ export default function ChatView(props: ChatViewProps) {
     if (delegatedFrom === null || delegatedFromRef === null) return null;
     const parentRef = delegatedFromRef;
     return {
-      title: delegatedFromThread?.title ?? delegatedFrom.title,
+      title: delegatedFromThread ? threadDisplayTitle(delegatedFromThread) : delegatedFrom.title,
       environmentLabel: delegatedFromEnvironment?.label ?? activeThread?.linkOrigin?.label ?? "",
       // Only an environment this client is connected to can open the parent.
       ...(delegatedFromEnvironment === null
@@ -1075,7 +1078,9 @@ export default function ChatView(props: ChatViewProps) {
       ? null
       : {
           threadId: parentSubagentThreadRef.threadId,
-          title: parentSubagentThread?.title ?? t("Parent thread"),
+          title: parentSubagentThread
+            ? threadDisplayTitle(parentSubagentThread)
+            : t("Parent thread"),
         };
   const { threadError, sessionDismissal: threadErrorSessionDismissal } = resolveThreadErrorBanner({
     isServerThread,
@@ -4039,7 +4044,7 @@ export default function ChatView(props: ChatViewProps) {
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               isServerThread={isServerThread}
-              activeThreadTitle={activeThread.title}
+              activeThreadTitle={threadDisplayTitle(activeThread)}
               activeThreadLinkOrigin={activeThreadShell?.linkOrigin?.label ?? null}
               activeProject={activeProject ?? null}
               threadPin={threadPin}
@@ -4307,7 +4312,7 @@ export default function ChatView(props: ChatViewProps) {
                               <ArchivedThreadBar
                                 environmentId={environmentId}
                                 threadId={threadId}
-                                title={activeThread?.title ?? ""}
+                                title={activeThread ? threadDisplayTitle(activeThread) : ""}
                                 archivedAt={archivedAt}
                               />
                             )}

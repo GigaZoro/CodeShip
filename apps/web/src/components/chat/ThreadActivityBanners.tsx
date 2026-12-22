@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg, tx } from "~/i18n";
 import type {
   EnvironmentId,
@@ -95,7 +96,7 @@ export function childInputNowItem(
         {index > 0 ? " " : null}
         <span className="whitespace-nowrap">
           <InlineButton tone="muted" onClick={() => onOpenThread(child.id, child.environmentId)}>
-            {child.title}
+            {threadDisplayTitle(child, resolve)}
           </InlineButton>
           {index < childThreadInputs.length - 1 ? "," : null}
         </span>
