@@ -272,6 +272,9 @@ export function isVerificationCommand(command: string): boolean {
 
 const SHELL_CONTROL =
   /^(?:!|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|function|exit|return|exec|eval|source|\.|trap|setopt|unsetopt|shopt|builtin|command|enable|disable|alias|emulate|hash|break|continue|bye|logout|coproc|time|noglob|nocorrect|-)$/;
+// zsh loses a command's exit when a descriptor is redirected twice, and a pipe counts as one.
+// It reads `2>&log` as both output descriptors.
+const KEEPS_EXIT_BEFORE_PIPE = /^2>(?:[^&]|&[ \t]*[\d-]$)/;
 const SET_FLAGS = /^([-+])([eux]*)(o?)$/;
 const SET_OPTIONS = /^(?:pipefail|errexit|nounset|xtrace)$/;
 
@@ -302,7 +305,7 @@ export function provesCheckPassed(
   const lastSequence = steps.findLastIndex((step) => step.separator === ";");
   let pipefail = options.pipefail ?? false;
   let checked = false;
-  for (const [index, { words, separator }] of steps.entries()) {
+  for (const [index, { words, separator, redirects }] of steps.entries()) {
     if (separator === "||" || separator === "&") return false;
     const program = words.find((word) => !/^\w+\+?=/.test(word)) ?? "";
     // An expanded program name can be any builtin, exit and set included.
@@ -315,11 +318,20 @@ export function provesCheckPassed(
       const previous = steps[index - 1]?.separator;
       if (previous === "|" || separator === "|" || (previous === "&&" && index <= lastSequence))
         return false;
-      const next = words[0] === "set" ? pipefailAfterSet(words.slice(1), pipefail) : null;
+      // A redirection that fails, such as one into a missing folder, leaves the option unset.
+      const plain = words[0] === "set" && redirects.length === 0;
+      const next = plain ? pipefailAfterSet(words.slice(1), pipefail) : null;
       if (next === null) return false;
       pipefail = next;
     }
-    checked ||= isVerificationStep(words);
+    const check = isVerificationStep(words);
+    if (
+      check &&
+      separator === "|" &&
+      (redirects.length > 1 || !redirects.every((text) => KEEPS_EXIT_BEFORE_PIPE.test(text)))
+    )
+      return false;
+    checked ||= check;
     if (checked && (separator === ";" || (separator === "|" && !pipefail))) return false;
   }
   return checked;

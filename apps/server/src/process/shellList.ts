@@ -1,6 +1,8 @@
 interface ShellStep {
   readonly words: ReadonlyArray<string>;
   readonly separator: "&&" | "||" | ";" | "&" | "|" | null;
+  /** Each dropped redirection as written, with its descriptor: `2>&1`, `> log`. */
+  readonly redirects: ReadonlyArray<string>;
 }
 
 interface TokenizeOptions {
@@ -21,7 +23,9 @@ export function tokenizeShellList(
   let tokens: Array<string> = [];
   let current = "";
   let inToken = false;
-  let redirected = false;
+  // The shell reads `2> log` as descriptor 2, but `'2'> log` as an argument and descriptor 1.
+  let literal = true;
+  let redirects: Array<string> = [];
   let quote: "'" | '"' | null = null;
 
   const endToken = () => {
@@ -29,6 +33,7 @@ export function tokenizeShellList(
       tokens.push(current);
       current = "";
       inToken = false;
+      literal = true;
     }
   };
 
@@ -110,25 +115,27 @@ export function tokenizeShellList(
     }
     // `&> log` stays two operators, as dash reads it: a background command, then a redirection.
     if (options.redirections && (ch === ">" || ch === "<")) {
-      if (inToken && FD_NUMBER.test(current)) {
+      let descriptor = "";
+      if (inToken && literal && FD_NUMBER.test(current)) {
+        descriptor = current;
         current = "";
         inToken = false;
       }
       endToken();
       const end = skipRedirection(i);
       if (end === null) return null;
+      redirects.push(descriptor + command.slice(i, end + 1));
       i = end;
-      redirected = true;
       continue;
     }
     if (ch === "\n") {
       endToken();
       // A newline ends a command, but a list operator before it continues the list.
       if (tokens.length > 0) {
-        steps.push({ words: tokens, separator: ";" });
+        steps.push({ words: tokens, separator: ";", redirects });
         tokens = [];
-        redirected = false;
-      } else if (redirected) return null;
+        redirects = [];
+      } else if (redirects.length > 0) return null;
       continue;
     }
     if (ch === " " || ch === "\t" || ch === ";" || ch === "|" || ch === "&") {
@@ -140,15 +147,16 @@ export function tokenizeShellList(
           separator = ch === "|" ? "||" : "&&";
           i += 1;
         }
-        steps.push({ words: tokens, separator });
+        steps.push({ words: tokens, separator, redirects });
         tokens = [];
-        redirected = false;
+        redirects = [];
       }
       continue;
     }
     if (ch === "'" || ch === '"') {
       quote = ch;
       inToken = true;
+      literal = false;
       continue;
     }
     if (ch === "\\") {
@@ -157,6 +165,7 @@ export function tokenizeShellList(
       if (next !== "\n") {
         current += next;
         inToken = true;
+        literal = false;
       }
       i += 1;
       continue;
@@ -181,11 +190,11 @@ export function tokenizeShellList(
   if (quote !== null) return null;
   endToken();
   if (tokens.length > 0) {
-    steps.push({ words: tokens, separator: null });
+    steps.push({ words: tokens, separator: null, redirects });
   } else {
     const last = steps.at(-1);
-    if (redirected || last?.separator !== ";") return null;
-    steps[steps.length - 1] = { words: last.words, separator: null };
+    if (redirects.length > 0 || last?.separator !== ";") return null;
+    steps[steps.length - 1] = { ...last, separator: null };
   }
   return steps;
 }

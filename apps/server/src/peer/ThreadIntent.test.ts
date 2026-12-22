@@ -27,6 +27,9 @@ describe("provesCheckPassed", () => {
     "vp test run a.test.ts > log 2>&1",
     'vp test run a.test.ts >> "$S/log" 2>&1 && echo ok',
     "set -o pipefail\nvp test run a.test.ts 2>&1 | tail -5",
+    "set -o pipefail; vp test run a.test.ts 2>&1 | tee log | tail -5",
+    "set -o pipefail; vp test run a.test.ts 2>/dev/null | tail -5",
+    "set -o pipefail; printf input | node scripts/upstream-sync.ts > log 2>&1",
     "cd apps/server &&\n  vp test run a.test.ts\n",
     "vp test run \\\n  a.test.ts;",
     "set -e; vp test run a.test.ts",
@@ -44,6 +47,21 @@ describe("provesCheckPassed", () => {
     expect(ThreadIntent.provesCheckPassed(String.raw`true > a\; vp test run a.test.ts`)).toBe(
       false,
     );
+  });
+
+  it.each([
+    "> log",
+    "> log 2>&1",
+    ">&2",
+    "2> log 2>&1",
+    "2>&log",
+    "'2'> log",
+    String.raw`\2> log`,
+    "02> log",
+  ])("refuses a check that writes one descriptor twice, counting its pipe: %s", (redirection) => {
+    const command = `vp test run a.test.ts ${redirection}`;
+    expect(ThreadIntent.provesCheckPassed(command, { pipefail: true })).toBe(true);
+    expect(ThreadIntent.provesCheckPassed(`${command} | tail`, { pipefail: true })).toBe(false);
   });
 
   it("uses the runner's pipefail setting until the shell disables it", () => {
@@ -118,7 +136,7 @@ for c do (eval "$c") >/dev/null; [ $? -ne 0 ] || printf '%s\\0' "$c"; done`;
       lists = lists.flatMap((list) => pieces.map((piece) => `${list} ${piece}`));
       commands.push(...lists);
     }
-    await expectNoFalsePass(commands);
+    await expectNoFalsePass(commands.flatMap((command) => [command, `set -o pipefail;${command}`]));
   });
 
   it.skipIf(words.length === 0)("never accepts a redirection that hides the check", async () => {
@@ -134,6 +152,11 @@ for c do (eval "$c") >/dev/null; [ $? -ne 0 ] || printf '%s\\0' "$c"; done`;
         `${redirection} ${check}`,
         `${check} ${redirection}`,
         `true ${redirection} && ${check}`,
+        `set -o pipefail; ${check} ${redirection} | true`,
+        `set -o pipefail; ${check} ${redirection} 2>&1 | true`,
+        `set -o pipefail; true | ${check} ${redirection} | true`,
+        `set -o pipefail; ${check} | true ${redirection} | true`,
+        `set -o pipefail ${redirection}; ${check} | true`,
       ]),
     );
   });

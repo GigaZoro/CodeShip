@@ -152,6 +152,8 @@ describe("settleRefusals", () => {
     "exit 0; vp test",
     "builtin exit 0; vp test",
     "vp test run a.test.ts 2>&1 | tail -5",
+    "set -o pipefail; vp test run a.test.ts > log 2>&1 | tail -5",
+    "set -o pipefail 2> missing/log; vp test run a.test.ts | tail -5",
     "vp test run a.test.ts\necho done",
     "vp test run a.test.ts > >(tee log)",
     "sh <<EOF\nvp test\nEOF",
