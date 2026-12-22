@@ -2009,6 +2009,8 @@ interface ChatRuns {
    * "next": the compaction before a returning person's request, which is the next run.
    */
   readonly requests?: ReadonlyArray<"task" | "person" | "next" | "another chat" | null>;
+  /** The places in `statuses` of the runs that only compact the chat. */
+  readonly compactions?: ReadonlyArray<number>;
   /** The provider still works in the background on something a turn started. */
   readonly background?: true;
   readonly continuationPending: boolean;
@@ -2111,13 +2113,14 @@ const withRunConditions = <A, E>(
                       Effect.as({ run: { id: "run:provider", status: "failed" } } as never),
                     ),
                 }),
-            getThreadRecords: (threadId) =>
+            getThreadRecords: (threadId, _fields, filter) =>
               Effect.gen(function* () {
                 // A delegated task's chat is "<chat>/task/<depth>".
                 const [chatId = threadId, depth] = threadId.split("/task/");
                 const {
                   statuses,
                   requests = [],
+                  compactions = [],
                   background,
                   deleted,
                   quiet,
@@ -2179,6 +2182,13 @@ const withRunConditions = <A, E>(
                           : requests[index],
                     providerThreadId: "provider-thread:chat",
                   })),
+                  messages: statuses
+                    .map((_status, index) => ({
+                      id: MessageId.make(`message:chat:${index}`),
+                      role: "user",
+                      text: compactions.includes(index) ? "/compact" : "Go on",
+                    }))
+                    .filter(({ id }) => filter?.messageIds?.includes(id)),
                   providerThreads: [
                     {
                       id: "provider-thread:chat",
@@ -2923,7 +2933,16 @@ it.effect.each([
   {
     name: "finished, failed to compact itself and now works on a person's new request",
     statuses: ["completed", "failed", "running"],
-    requests: ["task", null, "person"],
+    requests: ["task", "task", "person"],
+    compactions: [1],
+    continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "finished and only compacts itself",
+    statuses: ["completed", "running"],
+    requests: ["task", "task"],
+    compactions: [1],
     continuationPending: false,
     skips: false,
   },
@@ -2931,6 +2950,7 @@ it.effect.each([
     name: "finished and compacts itself for a person's new request",
     statuses: ["completed", "running", "queued"],
     requests: ["task", "next", "person"],
+    compactions: [1],
     continuationPending: false,
     skips: false,
   },
@@ -2938,8 +2958,33 @@ it.effect.each([
     name: "finished, was cut while it compacted for a person and now works on the request",
     statuses: ["completed", "interrupted", "running"],
     requests: ["task", "next", "person"],
+    compactions: [1],
     continuationPending: false,
     skips: false,
+  },
+  {
+    name: "failed and compacts itself before it goes on for a person",
+    statuses: ["failed", "running", "queued"],
+    requests: ["task", "next", "person"],
+    compactions: [1],
+    continuationPending: false,
+    skips: true,
+  },
+  {
+    name: "failed, compacted itself and goes on because a person asked it to",
+    statuses: ["failed", "completed", "running"],
+    requests: ["task", "next", "person"],
+    compactions: [1],
+    continuationPending: false,
+    skips: true,
+  },
+  {
+    name: "was interrupted, was compacted by a person and goes on because they asked it to",
+    statuses: ["interrupted", "completed", "running"],
+    requests: ["task", "person", "person"],
+    compactions: [1],
+    continuationPending: false,
+    skips: true,
   },
   {
     name: "resumed its own request, failed and goes on because a person asked it to",

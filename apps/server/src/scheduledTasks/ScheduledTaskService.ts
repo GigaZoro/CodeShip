@@ -24,6 +24,7 @@ import {
   ModelSelection,
 } from "@t3tools/contracts/modelSelection";
 import {
+  isCompactionCommandMessage,
   isOrchestrationV2TerminalRunStatus,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
@@ -336,10 +337,11 @@ type StalledWork = NonNullable<
  */
 const workForTask = (
   chat: ProjectionRecords<"runs" | "subagents" | "providerThreads">,
+  compactionMessageIds: ReadonlySet<MessageId>,
 ): typeof chat => {
   const [first, ...later] = chat.runs.toSorted((left, right) => left.ordinal - right.ordinal);
   if (first === undefined) return chat;
-  // The compaction before a returning person's request names that request, not its own message.
+  // A turn that goes on with a person's request names that request, not its own message.
   const typed = new Set(
     later.map((run) => originalDemandId("message", run.threadId, run.userMessageId)),
   );
@@ -347,6 +349,11 @@ const workForTask = (
   let forTask = true;
   let completed = first.status === "completed";
   for (const run of later) {
+    if (compactionMessageIds.has(run.userMessageId)) {
+      // It only makes room for the next turn, so its end says nothing about the work.
+      if (!completed) own.push(run);
+      continue;
+    }
     const resumesTask = first.demandId != null && run.demandId === first.demandId;
     if (resumesTask) forTask = true;
     else if (run.demandId != null && typed.has(run.demandId)) forTask = !completed;
@@ -4825,7 +4832,16 @@ export const layer = Layer.effect(
           "providerThreads",
         ]);
         if (chat.thread.deletedAt !== null) return [];
-        const records = workForTask(chat);
+        const messages =
+          chat.runs.length < 2
+            ? []
+            : (yield* threadManagement.getThreadRecords(threadId, ["messages"], {
+                messageIds: chat.runs.map((run) => run.userMessageId),
+              })).messages;
+        const records = workForTask(
+          chat,
+          new Set(messages.filter(isCompactionCommandMessage).map((message) => message.id)),
+        );
         if (!(yield* ThreadManagementService.threadStillWorking(threadManagement, records))) {
           return [];
         }
