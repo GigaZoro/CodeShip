@@ -13,12 +13,14 @@ import type {
   IncidentOccurrence,
   MonitoringFindingCode,
 } from "@t3tools/contracts/monitoring";
+import { incidentFixThreadId, incidentOfFixThread } from "@t3tools/contracts/monitoring";
 import {
   isOrchestrationV2TerminalRunStatus,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { threadWorkMayContinue } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -49,6 +51,9 @@ const MAX_FAILURES_PER_HEAD = 2;
 const REVERT_WAIT_MS = 45 * 60 * 1000;
 const MAX_REVERTS_PER_DAY = 2;
 const DEFAULT_REMOTE = "origin";
+const MAX_HISTORY_PER_INCIDENT = 200;
+// Awaited background work can end, and a failed check can recover, without another run ending.
+const OUTCOME_SWEEP_INTERVAL = Duration.minutes(5);
 
 const DEFINITIVE_OUTCOME_REFUSALS = new Set<IncidentFixError["reason"]>([
   "main-unchanged",
@@ -173,50 +178,6 @@ export interface IncidentFixClaim {
   readonly run: OrchestrationV2Run | null;
 }
 
-export interface IncidentClaimHistoryEntry {
-  readonly id: number;
-  readonly incidentId: number;
-  readonly attemptOrdinal: number | null;
-  readonly claimRevision: number;
-  readonly eventType: string;
-  readonly entryPoint: string | null;
-  readonly ownerEnvironmentId: string | null;
-  readonly launchThreadId: string | null;
-  readonly detail: string | null;
-  readonly recordedAt: string;
-}
-
-export interface IncidentStateSnapshot {
-  readonly incidentId: number;
-  readonly projectId: ProjectId;
-  readonly ownerEnvironmentId: EnvironmentId;
-  readonly ownerLabel: string | null;
-  readonly disposition: "code" | "tracking";
-  readonly reproduced: boolean;
-  readonly claimRevision: number;
-  readonly requiredPlatform: IncidentFixPlatform | null;
-  readonly pendingOwner: {
-    readonly reason: string;
-    readonly updatedAt: string;
-  } | null;
-  readonly lastSeenAt: string;
-  readonly latestAttempt: {
-    readonly ordinal: number;
-    readonly claimRevision: number;
-    readonly entryPoint: IncidentFixEntryPoint;
-    readonly launchCommandId: CommandId;
-    readonly launchThreadId: ThreadId;
-    readonly launchMessageId: MessageId;
-    readonly mainSha: string;
-    readonly requiredPlatform: IncidentFixPlatform | null;
-    readonly outcome: "open" | "fixed" | "failed" | "abandoned";
-    readonly revertCulpritSha: string | null;
-    readonly startedAt: string;
-    readonly finishedAt: string | null;
-  } | null;
-  readonly history: ReadonlyArray<IncidentClaimHistoryEntry>;
-}
-
 const incidentOutcomeInstructions =
   "Before you finish this incident fix, call t3_incident_fix_outcome with this incidentId, your own threadId, your fencingRevision, and the outcome (fixed after landing on origin’s default branch, failed if the fix did not work, or abandoned if you stopped early). The server checks the outcome after your run ends.";
 
@@ -249,7 +210,7 @@ export class IncidentFixes extends Context.Service<
       threadIds: ReadonlyArray<ThreadId>,
       code: MonitoringFindingCode,
     ) => Effect.Effect<ReadonlyArray<IncidentEvidenceMatch>, IncidentFixError>;
-    /** Reports the outcome of an open worker; waits until its run ends, then verifies and retires it. */
+    /** Reports the outcome of an open worker; waits until its work ends, then verifies and retires it. */
     readonly reportOutcome: (
       input: IncidentFixOutcome,
       callerId: ThreadId | undefined,
@@ -257,7 +218,7 @@ export class IncidentFixes extends Context.Service<
       { readonly pending: boolean; readonly previousRefusal?: string },
       IncidentFixError
     >;
-    /** Finishes pending worker outcomes after startup and as worker runs end. */
+    /** Finishes pending worker outcomes after startup, as worker runs end, and on a slow sweep. */
     readonly runOutcomeWorker: Effect.Effect<void, never, EventSink.EventSinkV2>;
     /**
      * Serializes incident claims and hands `use` either the existing open worker's persisted launch
@@ -268,10 +229,6 @@ export class IncidentFixes extends Context.Service<
       projectId: ProjectId,
       use: (claim: IncidentFixClaim) => Effect.Effect<A, E, R>,
     ) => Effect.Effect<A, E | IncidentFixError, R>;
-    /** Reads durable incident metadata, visible pending owner, latest attempt, and claim history. */
-    readonly getIncidentState: (
-      incidentId: number,
-    ) => Effect.Effect<IncidentStateSnapshot | null, IncidentFixError>;
   }
 >()("t3/monitoring/IncidentFixes") {}
 
@@ -312,24 +269,11 @@ interface Attempt {
   readonly finished_at: string | null;
 }
 
-interface ClaimHistoryRow {
-  readonly id: number;
-  readonly incident_id: number;
-  readonly attempt_ordinal: number | null;
-  readonly claim_revision: number;
-  readonly event_type: string;
-  readonly entry_point: string | null;
-  readonly owner_environment_id: string | null;
-  readonly launch_thread_id: string | null;
-  readonly detail: string | null;
-  readonly recorded_at: string;
-}
-
 const attemptIds = (incidentId: number, ordinal: number) => {
-  const id = `incident-fix:${incidentId}:${ordinal}`;
+  const threadId = incidentFixThreadId(incidentId, ordinal);
   return {
-    commandId: CommandId.make(id),
-    threadId: ThreadId.make(id),
+    commandId: CommandId.make(threadId),
+    threadId,
     firstMessageId: MessageId.make(`incident-fix-message:${incidentId}:${ordinal}`),
   };
 };
@@ -405,6 +349,7 @@ const make = Effect.gen(function* () {
     }
   });
 
+  /** Adds an entry unless it repeats the incident's newest one, and keeps the newest entries. */
   const appendHistory = Effect.fn("IncidentFixes.appendHistory")(function* (entry: {
     readonly incidentId: number;
     readonly attemptOrdinal: number | null;
@@ -429,7 +374,7 @@ const make = Effect.gen(function* () {
         detail,
         recorded_at
       )
-      VALUES (
+      SELECT
         ${entry.incidentId},
         ${entry.attemptOrdinal},
         ${entry.claimRevision},
@@ -439,7 +384,28 @@ const make = Effect.gen(function* () {
         ${entry.launchThreadId ?? null},
         ${entry.detail ?? null},
         ${recordedAt}
+      WHERE NOT EXISTS (
+        SELECT 1 FROM incident_claim_history
+        WHERE id = (
+            SELECT MAX(id) FROM incident_claim_history WHERE incident_id = ${entry.incidentId}
+          )
+          AND attempt_ordinal IS ${entry.attemptOrdinal}
+          AND claim_revision = ${entry.claimRevision}
+          AND event_type = ${entry.eventType}
+          AND entry_point IS ${entry.entryPoint ?? null}
+          AND owner_environment_id IS ${entry.ownerEnvironmentId ?? null}
+          AND launch_thread_id IS ${entry.launchThreadId ?? null}
+          AND detail IS ${entry.detail ?? null}
       )
+    `.pipe(Effect.mapError(unavailable));
+    yield* sql`
+      DELETE FROM incident_claim_history
+      WHERE incident_id = ${entry.incidentId}
+        AND id <= (
+          SELECT id FROM incident_claim_history
+          WHERE incident_id = ${entry.incidentId}
+          ORDER BY id DESC LIMIT 1 OFFSET ${MAX_HISTORY_PER_INCIDENT}
+        )
     `.pipe(Effect.mapError(unavailable));
   });
 
@@ -480,9 +446,11 @@ const make = Effect.gen(function* () {
     const [stored] = yield* sql<{ readonly owner_label: string | null }>`
       SELECT owner_label FROM monitoring_incidents WHERE incident_id = ${incidentId}
     `.pipe(Effect.orElseSucceed(() => []));
+    // Claims check ownership inside write transactions, where asking the peers would hold every
+    // other write until each one answered.
     const linked = Option.isNone(peerLinks)
       ? undefined
-      : (yield* peerLinks.value.list.pipe(Effect.orElseSucceed(() => []))).find(
+      : (yield* peerLinks.value.names.pipe(Effect.orElseSucceed(() => []))).find(
           (link) => link.environmentId === ownerId,
         )?.label;
     return new IncidentFixError({
@@ -912,6 +880,7 @@ const make = Effect.gen(function* () {
     thread: OrchestrationV2ThreadShell,
     outcome: IncidentFixOutcome["outcome"],
   ) {
+    if (threadWorkMayContinue(thread)) return { kind: "running" as const };
     const { runs } = yield* threads
       .getThreadRecords(thread.id, ["runs"], { turnItemTypes: [] })
       .pipe(Effect.mapError(unavailable));
@@ -987,6 +956,18 @@ const make = Effect.gen(function* () {
         if (latest === undefined) {
           return yield* new IncidentFixError({ reason: "unavailable" });
         }
+        const [named] = yield* sql`
+          SELECT 1 FROM incident_fix_attempts
+          WHERE incident_id = ${incidentId} AND launch_thread_id = ${threadId}
+        `.pipe(Effect.mapError(unavailable));
+        const thread = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
+        if (
+          named === undefined ||
+          callerId === undefined ||
+          (callerId !== threadId && callerId !== thread?.launchedFrom?.threadId)
+        ) {
+          return yield* new IncidentFixError({ reason: "outcome-access" });
+        }
         if (latest.owner_environment_id !== currentEnvironmentId) {
           yield* appendHistory({
             incidentId,
@@ -1018,14 +999,7 @@ const make = Effect.gen(function* () {
           });
           return yield* new IncidentFixError({ reason: "stale-callback" });
         }
-        const thread = yield* threads.getThreadShell(threadId).pipe(Effect.mapError(unavailable));
         if (thread === null) return yield* new IncidentFixError({ reason: "unavailable" });
-        if (
-          callerId === undefined ||
-          (callerId !== threadId && callerId !== thread.launchedFrom?.threadId)
-        ) {
-          return yield* new IncidentFixError({ reason: "outcome-access" });
-        }
         yield* requireWorkerProject(latest, thread);
         const retired =
           latest.outcome === "open" ? yield* recoverRetirement(incidentId, latest) : undefined;
@@ -1105,10 +1079,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  const runOutcomeWorker = Effect.gen(function* () {
-    const events = yield* EventSink.EventSinkV2;
-    // Capture the cursor before recovery so a run ending during the sweep is still observed.
-    const cursor = yield* events.latestSequence();
+  const applyOutstanding = Effect.gen(function* () {
     const outstanding = yield* sql<{ readonly incident_id: number }>`
       SELECT incident_id FROM incident_fix_attempts
       WHERE outcome = 'open' AND (retire_command_id IS NOT NULL OR
@@ -1117,16 +1088,27 @@ const make = Effect.gen(function* () {
     yield* Effect.forEach(outstanding, ({ incident_id }) => applyPending(incident_id), {
       discard: true,
     });
-    yield* events.stream({ afterSequence: cursor, eventType: "run.updated" }).pipe(
+  }).pipe(Effect.withSpan("IncidentFixes.applyOutstanding"));
+
+  const runOutcomeWorker = Effect.gen(function* () {
+    const events = yield* EventSink.EventSinkV2;
+    // Capture the cursor before recovery so a run ending during the sweep is still observed.
+    const cursor = yield* events.latestSequence();
+    yield* applyOutstanding;
+    const applyAsRunsEnd = events.stream({ afterSequence: cursor, eventType: "run.updated" }).pipe(
       Stream.runForEach(({ event }) => {
         if (
           event.type !== "run.updated" ||
           !isOrchestrationV2TerminalRunStatus(event.payload.status)
         )
           return Effect.void;
-        const worker = /^incident-fix:(\d+):\d+$/.exec(event.threadId);
-        return worker === null ? Effect.void : applyPending(Number(worker[1]), event.threadId);
+        const incidentId = incidentOfFixThread(event.threadId);
+        return incidentId === undefined ? Effect.void : applyPending(incidentId, event.threadId);
       }),
+    );
+    yield* Effect.raceFirst(
+      applyAsRunsEnd,
+      Effect.sleep(OUTCOME_SWEEP_INTERVAL).pipe(Effect.andThen(applyOutstanding), Effect.forever),
     );
   }).pipe(
     Effect.tapError((cause) =>
@@ -1135,68 +1117,6 @@ const make = Effect.gen(function* () {
     Effect.retry(outcomeWorkerRetrySchedule),
     Effect.ignore,
   );
-
-  const getIncidentState: IncidentFixes["Service"]["getIncidentState"] = Effect.fn(
-    "IncidentFixes.getIncidentState",
-  )(function* (incidentId) {
-    const [incident] = yield* sql<IncidentRow>`
-      SELECT * FROM monitoring_incidents WHERE incident_id = ${incidentId}
-    `.pipe(Effect.mapError(unavailable));
-    if (incident === undefined) return null;
-    const latest = yield* latestAttempt(incidentId);
-    const historyRows = yield* sql<ClaimHistoryRow>`
-      SELECT * FROM incident_claim_history
-      WHERE incident_id = ${incidentId}
-      ORDER BY id ASC
-    `.pipe(Effect.mapError(unavailable));
-    return {
-      incidentId: incident.incident_id,
-      projectId: ProjectId.make(incident.project_id),
-      ownerEnvironmentId: EnvironmentId.make(incident.owner_environment_id),
-      ownerLabel: incident.owner_label,
-      disposition: incident.disposition,
-      reproduced: incident.reproduced === 1,
-      claimRevision: incident.claim_revision,
-      requiredPlatform: incident.required_platform,
-      pendingOwner:
-        incident.pending_owner_reason === null || incident.pending_owner_updated_at === null
-          ? null
-          : {
-              reason: incident.pending_owner_reason,
-              updatedAt: incident.pending_owner_updated_at,
-            },
-      lastSeenAt: incident.last_seen_at,
-      latestAttempt:
-        latest === undefined
-          ? null
-          : {
-              ordinal: latest.ordinal,
-              claimRevision: latest.claim_revision,
-              entryPoint: latest.entry_point,
-              launchCommandId: CommandId.make(latest.launch_command_id),
-              launchThreadId: ThreadId.make(latest.launch_thread_id),
-              launchMessageId: MessageId.make(latest.launch_message_id),
-              mainSha: latest.main_sha,
-              requiredPlatform: latest.required_platform,
-              outcome: latest.outcome,
-              revertCulpritSha: latest.revert_culprit_sha,
-              startedAt: latest.started_at,
-              finishedAt: latest.finished_at,
-            },
-      history: historyRows.map((row) => ({
-        id: row.id,
-        incidentId: row.incident_id,
-        attemptOrdinal: row.attempt_ordinal,
-        claimRevision: row.claim_revision,
-        eventType: row.event_type,
-        entryPoint: row.entry_point,
-        ownerEnvironmentId: row.owner_environment_id,
-        launchThreadId: row.launch_thread_id,
-        detail: row.detail,
-        recordedAt: row.recorded_at,
-      })),
-    };
-  });
 
   const withClaim: IncidentFixes["Service"]["withClaim"] = Effect.fn("IncidentFixes.withClaim")(
     function* (input, projectId, use) {
@@ -1453,13 +1373,16 @@ const make = Effect.gen(function* () {
                     : (yield* threads
                         .getThreadRecords(ids.threadId, ["runs"], { runIds: [runId] })
                         .pipe(Effect.mapError(unavailable))).runs[0];
+                // A worker waiting on its landing ended its run, not its work.
+                const working = threadWorkMayContinue(thread);
                 const recurred =
+                  !working &&
                   run?.status === "completed" &&
                   run.completedAt != null &&
                   seen > DateTime.toEpochMillis(run.completedAt);
                 const ended = run !== undefined && isOrchestrationV2TerminalRunStatus(run.status);
                 const settledFailure =
-                  thread.settledAt != null && ended && run.status !== "completed";
+                  !working && thread.settledAt != null && ended && run.status !== "completed";
                 if (awaitingVerification || (!closed && !recurred && !settledFailure)) {
                   if (run === undefined) return yield* unavailable();
                   yield* appendHistory({
@@ -1778,7 +1701,6 @@ const make = Effect.gen(function* () {
     reportOutcome,
     runOutcomeWorker,
     withClaim,
-    getIncidentState,
   });
 });
 

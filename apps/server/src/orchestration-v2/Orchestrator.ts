@@ -20,7 +20,7 @@ import {
 import { isReadOnlyGuestShare, pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
 import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
-import { isIncidentFixThreadId } from "@t3tools/contracts/monitoring";
+import { incidentOfFixThread } from "@t3tools/contracts/monitoring";
 import {
   AutoRoutingConstraints,
   hasVendorExclusions,
@@ -158,6 +158,7 @@ import {
   hasPendingBackgroundSubagent,
   isTerminalDelegatedTaskStatus,
   pendingBackgroundTurnItems,
+  threadWorkMayContinue,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -7155,7 +7156,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     if (command.type === "thread.archive") {
-      if (command.retireIncidentFix === true && !isIncidentFixThreadId(thread.id)) {
+      if (command.retireIncidentFix === true && incidentOfFixThread(thread.id) === undefined) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
@@ -7176,7 +7177,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           command.expectedLatestRunId !== undefined &&
           ((observed?.latestRunId ?? observed?.activeRunId ?? null) !==
             command.expectedLatestRunId ||
-            runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status)))
+            runs.some((run) => !isOrchestrationV2TerminalRunStatus(run.status)) ||
+            // Archiving would stop the command or watch the worker waits on, such as its landing.
+            (command.retireIncidentFix === true &&
+              observed !== null &&
+              threadWorkMayContinue(observed)))
         ) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
@@ -18707,7 +18712,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const replaysGoalBlindly =
       delivery === "unconfirmed" && messages.some((message) => parseGoalCommand(message) !== null);
     const replaysIncidentFixBlindly =
-      delivery === "unconfirmed" && isIncidentFixThreadId(command.threadId);
+      delivery === "unconfirmed" && incidentOfFixThread(command.threadId) !== undefined;
     if (
       attempt === undefined ||
       rootNode === undefined ||

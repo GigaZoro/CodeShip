@@ -205,6 +205,9 @@ const layerFor = (
             platform: { os: "linux", arch: "x64" },
           } as unknown as PeerLinkSummary,
         ]),
+        names: Effect.succeed([
+          { environmentId: EnvironmentId.make("incident-owner"), label: "Incident owner VPS" },
+        ]),
       }),
     ),
     Layer.provideMerge(
@@ -1154,6 +1157,23 @@ describe("MonitoringFixChats", () => {
           { thread_id: fixId, action: "dismissed" },
           { thread_id: fixId, action: "restored" },
         ]);
+
+        const limit = MonitoringFixChats.MAX_DISMISSAL_HISTORY_PER_CHAT;
+        const otherChat = ThreadId.make("thread:other-fix");
+        yield* service.setDismissed({ threadId: otherChat, dismissed: true });
+        for (let index = 0; index < limit; index += 1) {
+          yield* service.setDismissed({ threadId: fixId, dismissed: index % 2 === 0 });
+        }
+        const kept = yield* sql<{ readonly thread_id: string; readonly changes: number }>`
+          SELECT thread_id, COUNT(*) AS changes FROM monitoring_fix_chat_dismissal_history
+          GROUP BY thread_id ORDER BY thread_id ASC
+        `;
+        expect(kept).toEqual(
+          [
+            { thread_id: fixId, changes: limit },
+            { thread_id: otherChat, changes: 1 },
+          ].toSorted((left, right) => (left.thread_id < right.thread_id ? -1 : 1)),
+        );
       }).pipe(
         Effect.provide(
           layerFor({ existingProjects: [projectRecord(site, "Site")], shells }, seen).pipe(

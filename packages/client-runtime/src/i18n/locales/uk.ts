@@ -13404,11 +13404,18 @@ const catalog: MessageCatalog = {
   "Reconnecting...": "Перепідключення...",
   "Reconnecting…": "Повторне підключення…",
   "Record again": "Записати ще раз",
+  "Record an incident occurrence": "Записати випадок інциденту",
   "Record snapshot shortcut, currently {shortcut}":
     "Записати скорочення для знімка, зараз {shortcut}",
   "Record ten seconds and play it back. The audio stays on this device.":
     "Запишіть десять секунд і відтворіть. Аудіо залишається на цьому пристрої.",
   "Record while held": "Запис, поки утримуєте",
+  "Recorded {count} incident updates": {
+    one: "Записано {count} оновлення інциденту",
+    few: "Записано {count} оновлення інцидентів",
+    many: "Записано {count} оновлень інцидентів",
+    other: "Записано {count} оновлення інцидентів",
+  },
   "Recorded content after": "Записаний вміст після",
   "Recorded content before": "Записаний вміст до",
   Recording: "Запис",
@@ -13914,6 +13921,7 @@ const catalog: MessageCatalog = {
   "Replying to {names}": "Відповідь на: {names}",
   Repo: "Репозиторій",
   "Repo Skill": "Навичка репозиторію",
+  "Report an incident fix outcome": "Повідомити результат виправлення інциденту",
   "report bug problem t3 team send feedback agents tools automatic when i ask":
     "повідомити про помилку проблема команда t3 надіслати відгук агенти інструменти автоматично на моє прохання",
   "Reports go to the T3 team. A report you ask for is shown to you first in a card, with an outline of recent turns. Turn on Include the conversation there to add the messages of the turns the report is about.":
@@ -16082,6 +16090,7 @@ const catalog: MessageCatalog = {
   "Start a turn with this message": "Почати хід із цим повідомленням",
   "Start a turn with this message ({shortcut})": "Почати хід із цього повідомлення ({shortcut})",
   "Start agent": "Запустити агента",
+  "Start an incident fix": "Почати виправлення інциденту",
   "Start another shell for this thread": "Запустити ще одну оболонку для цього чату",
   "Start another shell in {name}": "Запустити іншу оболонку в {name}",
   "Start chat": "Запустити чат",
@@ -19298,6 +19307,12 @@ const catalog: MessageCatalog = {
     few: "Спроба прочитати квитанції оновлень: {count} рази",
     many: "Спроба прочитати квитанції оновлень: {count} разів",
     other: "Спроба прочитати квитанції оновлень: {count} разу",
+  },
+  "Tried to record {count} incident updates": {
+    one: "Спроба записати {count} оновлення інциденту",
+    few: "Спроба записати {count} оновлення інцидентів",
+    many: "Спроба записати {count} оновлень інцидентів",
+    other: "Спроба записати {count} оновлення інцидентів",
   },
   "Tried to register {count} projects": {
     one: "Спроба зареєструвати {count} проєкт",

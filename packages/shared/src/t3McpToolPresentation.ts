@@ -95,7 +95,8 @@ export type T3McpToolSummaryAction =
   | "terminal"
   | "terminal-write"
   | "visual-studio"
-  | "send-to-user";
+  | "send-to-user"
+  | "incident-record";
 
 export interface T3McpToolDefinition {
   readonly displayName: string;
@@ -458,6 +459,18 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
   t3_theme_read: tool(["Read", "Reading", "Read", "themes"], "theme-read"),
   t3_theme_set: tool(["Set", "Setting", "Set", "the theme"], "theme-set"),
   t3_thread_launch: tool(["Launch", "Launching", "Launched", "a project thread"], "thread-create"),
+  t3_incident_fix_launch: tool(
+    ["Start", "Starting", "Started", "an incident fix"],
+    "thread-create",
+  ),
+  t3_incident_record_occurrence: tool(
+    ["Record", "Recording", "Recorded", "an incident occurrence"],
+    "incident-record",
+  ),
+  t3_incident_fix_outcome: tool(
+    ["Report", "Reporting", "Reported", "an incident fix outcome"],
+    "incident-record",
+  ),
   t3_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),
   t3_project_create: tool(["Register", "Registering", "Registered", "a project"], "project-create"),

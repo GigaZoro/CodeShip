@@ -628,6 +628,17 @@ export function summarizeT3ToolCalls(
         : tn(count, "Tried to send {count} message", "Tried to send {count} messages");
       break;
     }
+    case "incident-record": {
+      const count = selected.length;
+      label = done
+        ? tn(count, "Recorded {count} incident update", "Recorded {count} incident updates")
+        : tn(
+            count,
+            "Tried to record {count} incident update",
+            "Tried to record {count} incident updates",
+          );
+      break;
+    }
     case "thread-list": {
       const count = selected.length;
       label = done

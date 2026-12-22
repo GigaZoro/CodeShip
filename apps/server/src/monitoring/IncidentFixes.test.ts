@@ -62,6 +62,8 @@ const harness = (options: HarnessOptions = {}) => {
   let branch: string | null = "trunk";
   const settled = new Set<ThreadId>();
   const limited = new Set<ThreadId>();
+  const awaitingCommand = new Set<ThreadId>();
+  let peerProbes = 0;
   const stamp = DateTime.makeUnsafe(createdAt);
 
   const rebuild = IncidentFixes.IncidentFixes.pipe(
@@ -85,7 +87,11 @@ const harness = (options: HarnessOptions = {}) => {
               ? []
               : [
                   Layer.mock(PeerLinks.PeerLinks)({
-                    list: Effect.succeed(options.peers),
+                    list: Effect.sync(() => {
+                      peerProbes += 1;
+                      return options.peers ?? [];
+                    }),
+                    names: Effect.succeed(options.peers),
                   }),
                 ]),
             Layer.mock(ThreadManagement.ThreadManagementService)({
@@ -98,11 +104,16 @@ const harness = (options: HarnessOptions = {}) => {
                         launchedFrom: { threadId: launcher },
                         activeRunId: null,
                         latestRunId: runId,
+                        status: workers.get(threadId),
+                        pendingRuntimeRequest: null,
+                        pendingBackgroundTasks: awaitingCommand.has(threadId)
+                          ? [{ taskId: "landing", kind: "command", awaited: true }]
+                          : [],
                         archivedAt: archived.has(threadId) ? stamp : null,
                         settledAt: settled.has(threadId) ? stamp : null,
                         deletedAt: deleted.has(threadId) ? stamp : null,
                         lastErrorClass: limited.has(threadId) ? "usage_limit" : null,
-                      } as OrchestrationV2ThreadShell)
+                      } as unknown as OrchestrationV2ThreadShell)
                     : null,
                 ),
               dispatch: (command) =>
@@ -190,6 +201,8 @@ const harness = (options: HarnessOptions = {}) => {
     },
     settled,
     limited,
+    awaitingCommand,
+    peerProbes: () => peerProbes,
     rejectAncestry: () => {
       ancestryResult = { exitCode: 1 };
     },
@@ -204,6 +217,45 @@ const harness = (options: HarnessOptions = {}) => {
     },
   };
 };
+
+const quietEvents = EventSink.EventSinkV2.of({
+  latestSequence: () => Effect.succeed(0),
+  stream: () => Stream.never,
+} as never);
+
+const incidentState = Effect.fn("incidentState")(function* (incidentId: number) {
+  const sql = yield* SqlClient.SqlClient;
+  const [incident] = yield* sql<{
+    readonly claimRevision: number;
+    readonly requiredPlatform: string | null;
+    readonly pendingOwner: string | null;
+    readonly lastSeenAt: string;
+  }>`
+    SELECT claim_revision AS "claimRevision",
+           required_platform AS "requiredPlatform",
+           pending_owner_reason AS "pendingOwner",
+           last_seen_at AS "lastSeenAt"
+    FROM monitoring_incidents WHERE incident_id = ${incidentId}
+  `;
+  const [latestAttempt] = yield* sql<{ readonly entryPoint: string; readonly outcome: string }>`
+    SELECT ordinal,
+           entry_point AS "entryPoint",
+           claim_revision AS "claimRevision",
+           launch_command_id AS "launchCommandId",
+           launch_thread_id AS "launchThreadId",
+           launch_message_id AS "launchMessageId",
+           outcome
+    FROM incident_fix_attempts WHERE incident_id = ${incidentId} ORDER BY ordinal DESC LIMIT 1
+  `;
+  const history = yield* sql<{ readonly event_type: string }>`
+    SELECT event_type FROM incident_claim_history WHERE incident_id = ${incidentId} ORDER BY id
+  `;
+  return {
+    ...incident,
+    latestAttempt: latestAttempt ?? null,
+    history: history.map((entry) => entry.event_type),
+  };
+});
 
 it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
   it.effect(
@@ -259,11 +311,11 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
         expect(yield* Fiber.join(manual)).toBe(winner);
         expect(yield* Fiber.join(peer)).toBe(winner);
         expect(workers.size).toBe(1);
-        const state = yield* claims.getIncidentState(request.incidentId);
-        expect(state?.claimRevision).toBe(1);
-        expect(state?.latestAttempt?.entryPoint).toBe("starter");
-        expect(state?.history.filter((entry) => entry.eventType === "claimed")).toHaveLength(1);
-        expect(state?.history.filter((entry) => entry.eventType === "reattached")).toHaveLength(4);
+        const state = yield* incidentState(request.incidentId);
+        expect(state.claimRevision).toBe(1);
+        expect(state.latestAttempt?.entryPoint).toBe("starter");
+        expect(state.history.filter((event) => event === "claimed")).toHaveLength(1);
+        expect(state.history.filter((event) => event === "reattached")).toHaveLength(4);
       }),
   );
 
@@ -327,7 +379,7 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
           failure: { reason: "ineligible" },
         });
         expect(workers.size).toBe(0);
-        expect((yield* claims.getIncidentState(input.incidentId))?.latestAttempt).toBeNull();
+        expect((yield* incidentState(input.incidentId)).latestAttempt).toBeNull();
       }),
   );
 
@@ -364,8 +416,8 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
         expect(actual).toEqual(lost);
         expect(yield* recovered.withClaim(input, projectId, start)).toBe(actual.threadId);
         expect(workers.size).toBe(1);
-        const state = yield* recovered.getIncidentState(input.incidentId);
-        expect(state?.latestAttempt).toMatchObject({
+        const state = yield* incidentState(input.incidentId);
+        expect(state.latestAttempt).toMatchObject({
           ordinal: 1,
           claimRevision: lost.fencingRevision,
           launchCommandId: lost.commandId,
@@ -426,9 +478,7 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
       expect(staleRevision.reason).toBe("stale-callback");
 
       // Attempt 2 remains open and untouched; valid revision succeeds.
-      expect((yield* claims.getIncidentState(input.incidentId))?.latestAttempt?.outcome).toBe(
-        "open",
-      );
+      expect((yield* incidentState(input.incidentId)).latestAttempt?.outcome).toBe("open");
       yield* claims.reportOutcome(
         {
           incidentId: input.incidentId,
@@ -438,11 +488,9 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
         },
         secondClaim.threadId,
       );
-      const finalState = yield* claims.getIncidentState(input.incidentId);
-      expect(finalState?.latestAttempt?.outcome).toBe("fixed");
-      expect(
-        finalState?.history.filter((entry) => entry.eventType === "stale_rejected"),
-      ).toHaveLength(2);
+      const finalState = yield* incidentState(input.incidentId);
+      expect(finalState.latestAttempt?.outcome).toBe("fixed");
+      expect(finalState.history.filter((event) => event === "stale_rejected")).toHaveLength(2);
     }),
   );
 
@@ -479,8 +527,8 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
           )
           .pipe(Effect.flip);
         expect(outcomeRefusal.reason).toBe("unknown-project");
-        const state = yield* claims.getIncidentState(openInput.incidentId);
-        expect(state?.pendingOwner?.reason).toContain("registered project");
+        const state = yield* incidentState(openInput.incidentId);
+        expect(state.pendingOwner).toContain("registered project");
         const sql = yield* SqlClient.SqlClient;
         expect(
           yield* sql`SELECT pending_outcome FROM incident_fix_attempts WHERE incident_id = ${openInput.incidentId}`,
@@ -523,19 +571,17 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
         expect(mismatch.reason).toBe("wrong-platform");
         expect(mismatch.message).toContain("Linux VPS (vps-linux)");
         expect(workers.size).toBe(0);
-        const pending = yield* claims.getIncidentState(incidentInput.incidentId);
-        expect(pending?.requiredPlatform).toBe("linux");
-        expect(pending?.pendingOwner?.reason).toContain("Linux VPS (vps-linux)");
-        expect(pending?.history.some((entry) => entry.eventType === "platform_mismatch")).toBe(
-          true,
-        );
+        const pending = yield* incidentState(incidentInput.incidentId);
+        expect(pending.requiredPlatform).toBe("linux");
+        expect(pending.pendingOwner).toContain("Linux VPS (vps-linux)");
+        expect(pending.history.includes("platform_mismatch")).toBe(true);
 
         // On a matching linux host, the fix claims and launches cleanly.
         setHostOs("linux");
         const worker = yield* claims.withClaim(incidentInput, projectId, start);
         expect(worker).toBe("incident-fix:9723:1");
         expect(workers.size).toBe(1);
-        expect((yield* claims.getIncidentState(incidentInput.incidentId))?.pendingOwner).toBeNull();
+        expect((yield* incidentState(incidentInput.incidentId)).pendingOwner).toBeNull();
       }),
   );
 
@@ -655,9 +701,7 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
           .pipe(Effect.flip);
         expect(thirdRefused.reason).toBe("revert-cap-reached");
         expect(workers.size).toBe(2);
-        expect((yield* restarted.getIncidentState(9736))?.pendingOwner?.reason).toBe(
-          thirdRefused.message,
-        );
+        expect((yield* incidentState(9736)).pendingOwner).toBe(thirdRefused.message);
 
         // 7. Next UTC day resets the daily revert allowance.
         yield* TestClock.setTime(Date.parse("2026-12-22T01:00:00.000Z"));
@@ -702,8 +746,8 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
           "blocked",
         );
         expect(workers.size).toBe(2);
-        const blockedState = yield* restarted.getIncidentState(input.incidentId);
-        expect(blockedState?.pendingOwner?.reason).toContain("Blocked-Needs-Human");
+        const blockedState = yield* incidentState(input.incidentId);
+        expect(blockedState.pendingOwner).toContain("Blocked-Needs-Human");
         advanceMain();
         const third = yield* restarted.withClaim(input, projectId, start);
         expect(third).not.toBe(second);
@@ -742,9 +786,7 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
       const recurring = { ...input, lastSeenAt: "2026-12-11T01:00:00.000Z" };
       yield* TestClock.setTime(Date.parse(recurring.lastSeenAt));
       expect(yield* claims.withClaim(recurring, projectId, start)).not.toBe(first);
-      expect((yield* claims.getIncidentState(input.incidentId))?.lastSeenAt).toBe(
-        recurring.lastSeenAt,
-      );
+      expect((yield* incidentState(input.incidentId)).lastSeenAt).toBe(recurring.lastSeenAt);
       expect(archived.has(first)).toBe(true);
     }),
   );
@@ -953,9 +995,9 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
         expect(error.reason).toBe("wrong-environment");
         expect(error.message).toContain("Foreign Box");
         expect(workers.size).toBe(0);
-        const state = yield* claims.getIncidentState(9698);
-        expect(state?.pendingOwner?.reason).toContain("Foreign Box");
-        expect(state?.requiredPlatform).toBe("linux");
+        const state = yield* incidentState(9698);
+        expect(state.pendingOwner).toContain("Foreign Box");
+        expect(state.requiredPlatform).toBe("linux");
       }),
   );
 
@@ -1322,5 +1364,209 @@ it.layer(Sqlite.layerMemory)("IncidentFixes", (it) => {
             .pipe(Effect.flip)).reason,
         ).toBe("resolved");
       }),
+  );
+
+  it.effect(
+    "keeps the worker whose run ended while its landing command is still going, however often the incident recurs",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(createdAt) + 10 * 60 * 1000);
+        const { rebuild, start, workers, archived, settled, awaitingCommand } = harness();
+        const claims = yield* rebuild;
+        const recur = (incidentId: number, minute: number) => ({
+          ...request,
+          incidentId,
+          reproduced: true,
+          lastSeenAt: `2026-12-11T00:0${minute}:00.000Z`,
+        });
+
+        const landing = yield* claims.withClaim(recur(9770, 0), projectId, start);
+        workers.set(landing, "completed");
+        awaitingCommand.add(landing);
+        expect(yield* claims.withClaim(recur(9770, 5), projectId, start)).toBe(landing);
+        expect(yield* claims.withClaim(recur(9770, 6), projectId, start)).toBe(landing);
+
+        // CodeShip keeps the command going when the run that started it fails.
+        const failed = yield* claims.withClaim(recur(9771, 0), projectId, start);
+        workers.set(failed, "failed");
+        settled.add(failed);
+        awaitingCommand.add(failed);
+        expect(yield* claims.withClaim(recur(9771, 5), projectId, start)).toBe(failed);
+        expect(archived.size).toBe(0);
+
+        awaitingCommand.clear();
+        expect(yield* claims.withClaim(recur(9770, 7), projectId, start)).not.toBe(landing);
+        expect(yield* claims.withClaim(recur(9771, 7), projectId, start)).not.toBe(failed);
+        expect([...archived]).toEqual([landing, failed]);
+      }),
+  );
+
+  it.effect(
+    "checks a reported outcome once the worker's awaited command ends without a new run",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(createdAt));
+        const { rebuild, start, workers, archived, awaitingCommand, advanceMain } = harness();
+        const claims = yield* rebuild;
+        const input = { ...request, incidentId: 9772, reproduced: true };
+        const worker = yield* claims.withClaim(input, projectId, start);
+        workers.set(worker, "completed");
+        awaitingCommand.add(worker);
+        expect(
+          yield* claims.reportOutcome(
+            { incidentId: input.incidentId, threadId: worker, outcome: "fixed" },
+            worker,
+          ),
+        ).toEqual({ pending: true });
+        const outcomeWorker = yield* claims.runOutcomeWorker.pipe(
+          Effect.provideService(EventSink.EventSinkV2, quietEvents),
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("1 hour");
+        expect(archived.has(worker)).toBe(false);
+
+        awaitingCommand.delete(worker);
+        advanceMain();
+        yield* TestClock.adjust("5 minutes");
+        expect(archived.has(worker)).toBe(true);
+        expect((yield* incidentState(input.incidentId)).latestAttempt?.outcome).toBe("fixed");
+        yield* Fiber.interrupt(outcomeWorker);
+      }),
+  );
+
+  it.effect("a running outcome worker retries a check that failed and records the wait once", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(createdAt));
+      const { rebuild, start, workers, archived, advanceMain, setFetchFails } = harness();
+      const claims = yield* rebuild;
+      const input = { ...request, incidentId: 9773, reproduced: true };
+      const worker = yield* claims.withClaim(input, projectId, start);
+      yield* claims.reportOutcome(
+        { incidentId: input.incidentId, threadId: worker, outcome: "fixed" },
+        worker,
+      );
+      const outcomeWorker = yield* claims.runOutcomeWorker.pipe(
+        Effect.provideService(EventSink.EventSinkV2, quietEvents),
+        Effect.forkChild,
+      );
+      workers.set(worker, "completed");
+      advanceMain();
+      setFetchFails(true);
+      yield* TestClock.adjust("1 hour");
+      expect(archived.has(worker)).toBe(false);
+      expect(
+        (yield* incidentState(input.incidentId)).history.filter(
+          (event) => event === "outcome_retry_pending",
+        ),
+      ).toHaveLength(1);
+
+      setFetchFails(false);
+      yield* TestClock.adjust("5 minutes");
+      expect(archived.has(worker)).toBe(true);
+      yield* Fiber.interrupt(outcomeWorker);
+    }),
+  );
+
+  it.effect("names the owning environment from stored links, without asking any peer", () =>
+    Effect.gen(function* () {
+      const { rebuild, start, peerProbes } = harness({
+        peers: [
+          { environmentId: EnvironmentId.make("elsewhere"), label: "Linked Box" },
+        ] as unknown as ReadonlyArray<PeerLinkSummary>,
+      });
+      const claims = yield* rebuild;
+      const receipt = {
+        incidentFix: {
+          ...request,
+          incidentId: 9774,
+          environmentId: EnvironmentId.make("elsewhere"),
+          reproduced: true,
+        },
+        projectId,
+        threadId: ThreadId.make("evidence-owner"),
+        code: "run_failures" as const,
+        receiptId: "owner-1",
+        observedAt: "1970-01-01T00:00:00.000Z",
+      };
+      yield* claims.recordOccurrence(receipt);
+      const moved = yield* claims
+        .recordOccurrence({
+          ...receipt,
+          receiptId: "owner-2",
+          incidentFix: { ...receipt.incidentFix, environmentId },
+        })
+        .pipe(Effect.flip);
+      const refused = yield* claims
+        .withClaim(receipt.incidentFix, projectId, start)
+        .pipe(Effect.flip);
+      expect([moved.reason, moved.owner]).toEqual(["wrong-environment", "Linked Box"]);
+      expect([refused.reason, refused.owner]).toEqual(["wrong-environment", "Linked Box"]);
+      expect(peerProbes()).toBe(0);
+    }),
+  );
+
+  it.effect("an unrelated chat cannot write to an incident's history", () =>
+    Effect.gen(function* () {
+      const { rebuild, start } = harness();
+      const claims = yield* rebuild;
+      const input = { ...request, incidentId: 9775, reproduced: true };
+      const worker = yield* claims.withClaim(input, projectId, start);
+      const before = (yield* incidentState(input.incidentId)).history;
+      const unrelated = ThreadId.make("unrelated");
+      for (const [threadId, fencingRevision] of [
+        [unrelated, undefined],
+        [worker, 99],
+        [ThreadId.make("incident-fix:9775:7"), undefined],
+      ] as const) {
+        const refused = yield* claims
+          .reportOutcome(
+            {
+              incidentId: input.incidentId,
+              threadId,
+              outcome: "failed",
+              ...(fencingRevision === undefined ? {} : { fencingRevision }),
+            },
+            unrelated,
+          )
+          .pipe(Effect.flip);
+        expect(refused.reason).toBe("outcome-access");
+      }
+      expect((yield* incidentState(input.incidentId)).history).toEqual(before);
+    }),
+  );
+
+  it.effect("keeps a bounded history of the newest entries for each incident", () =>
+    Effect.gen(function* () {
+      const { rebuild, start } = harness();
+      const claims = yield* rebuild;
+      const input = { ...request, incidentId: 9776, reproduced: true };
+      const other = { ...request, incidentId: 9777, reproduced: true };
+      yield* claims.withClaim(other, projectId, start);
+      const worker = yield* claims.withClaim(input, projectId, start);
+      yield* Effect.forEach(
+        Array.from({ length: 210 }, (_, index) => index + 2),
+        (fencingRevision) =>
+          claims
+            .reportOutcome(
+              {
+                incidentId: input.incidentId,
+                threadId: worker,
+                outcome: "failed",
+                fencingRevision,
+              },
+              worker,
+            )
+            .pipe(Effect.flip),
+        { discard: true },
+      );
+      const sql = yield* SqlClient.SqlClient;
+      const rows = yield* sql<{ readonly detail: string }>`
+        SELECT detail FROM incident_claim_history
+        WHERE incident_id = ${input.incidentId} ORDER BY id DESC
+      `;
+      expect(rows).toHaveLength(200);
+      expect(rows[0]?.detail).toContain("revision=211,");
+      expect((yield* incidentState(other.incidentId)).history).toEqual(["claimed"]);
+    }),
   );
 });

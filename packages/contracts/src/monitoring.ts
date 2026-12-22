@@ -703,9 +703,14 @@ export const IncidentFixOutcome = Schema.Struct({
 });
 export type IncidentFixOutcome = typeof IncidentFixOutcome.Type;
 
-const INCIDENT_FIX_THREAD_ID_PATTERN = /^incident-fix:\d+:\d+$/;
-export const isIncidentFixThreadId = (threadId: string): boolean =>
-  INCIDENT_FIX_THREAD_ID_PATTERN.test(threadId);
+const INCIDENT_FIX_THREAD_ID_PATTERN = /^incident-fix:(\d+):\d+$/;
+export const incidentFixThreadId = (incidentId: number, ordinal: number): ThreadId =>
+  ThreadId.make(`incident-fix:${incidentId}:${ordinal}`);
+/** The incident a fix worker's chat belongs to; undefined for any other chat. */
+export const incidentOfFixThread = (threadId: string): number | undefined => {
+  const incidentId = INCIDENT_FIX_THREAD_ID_PATTERN.exec(threadId)?.[1];
+  return incidentId === undefined ? undefined : Number(incidentId);
+};
 
 /**
  * Starts a chat that traces one weak point to its root cause and fixes it. The chats are this

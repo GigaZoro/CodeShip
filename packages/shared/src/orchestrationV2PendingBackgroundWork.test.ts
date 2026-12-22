@@ -8,6 +8,7 @@ import {
   deriveUndeliveredDelegatedResults,
   isRunningChildThread,
   monitorHoldsWakeCompletion,
+  threadWorkMayContinue,
   UNDELIVERED_RESULTS_SAMPLE_LIMIT,
 } from "./orchestrationV2PendingBackgroundWork.ts";
 
@@ -796,5 +797,45 @@ describe("derivePendingBackgroundWork kinds", () => {
         }),
       ).toBeUndefined();
     }
+  });
+});
+
+describe("threadWorkMayContinue", () => {
+  const ended = {
+    archivedAt: null,
+    deletedAt: null,
+    status: "completed",
+    pendingRuntimeRequest: null,
+    pendingBackgroundTasks: [],
+  } as const;
+  const command = { kind: "command", awaited: true } as const;
+  const undeliveredResults = { count: 1 };
+
+  it.each([
+    ["an ended run", ended, false],
+    ["a running run", { ...ended, status: "running" }, true],
+    ["an awaited command", { ...ended, pendingBackgroundTasks: [command] }, true],
+    [
+      "a failed run with an awaited command",
+      { ...ended, status: "failed", pendingBackgroundTasks: [command] },
+      true,
+    ],
+    [
+      "a failed run with a command it left running",
+      { ...ended, status: "failed", pendingBackgroundTasks: [{ kind: "command" }] },
+      false,
+    ],
+    [
+      "a failed run with an undelivered result",
+      { ...ended, status: "failed", undeliveredResults },
+      false,
+    ],
+    [
+      "an archived chat with an awaited command",
+      { ...ended, archivedAt: "2026-12-22T00:00:00.000Z", pendingBackgroundTasks: [command] },
+      false,
+    ],
+  ] as const)("%s: %#", (_name, thread, expected) => {
+    expect(threadWorkMayContinue(thread)).toBe(expected);
   });
 });

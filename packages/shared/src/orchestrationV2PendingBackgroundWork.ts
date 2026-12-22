@@ -235,6 +235,18 @@ export function isRunningChildThread(thread: RunningChildThreadInput): boolean {
   );
 }
 
+/**
+ * A chat can still act on its task by itself. Unlike {@link isRunningChildThread}, a failed run
+ * does not end that while CodeShip runs an awaited command or watch, whose result wakes the chat.
+ */
+export function threadWorkMayContinue(thread: RunningChildThreadInput): boolean {
+  if (thread.archivedAt !== null || thread.deletedAt !== null) return false;
+  return (
+    isRunningChildThread(thread) ||
+    (thread.pendingBackgroundTasks ?? []).some((task) => task.awaited === true)
+  );
+}
+
 /** Whether the run waits on this task, as against work it started and left running. */
 export function backgroundTaskHoldsCompletion(
   task: Pick<PendingBackgroundWorkTask, "kind" | "awaited">,

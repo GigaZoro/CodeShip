@@ -1372,7 +1372,9 @@ it.effect(
         callerRuns: [run],
         launchShell: (shell) => ({
           ...shell,
-          activeRunId: runId,
+          status: run.status,
+          activeRunId: run.status === "failed" ? null : runId,
+          latestRunId: runId,
           settledAt: run.status === "failed" ? DateTime.makeUnsafe(0) : null,
         }),
         onLaunch: () =>

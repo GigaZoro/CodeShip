@@ -36,6 +36,18 @@ describe("summarizeT3ToolCalls", () => {
     ).toBe("Sent 2 messages to 1 thread");
   });
 
+  it("counts recorded incident updates and failed attempts", () => {
+    const recorded = completed({ incidentId: 314 }, { recorded: true });
+    expect(summarizeT3ToolCalls("incident-record", [recorded, recorded]).label).toBe(
+      "Recorded 2 incident updates",
+    );
+    const refused = { input: { incidentId: 314 }, output: {}, outcome: "failed" } as const;
+    expect(summarizeT3ToolCalls("incident-record", [refused])).toEqual({
+      label: "Tried to record 1 incident update",
+      failedCount: 1,
+    });
+  });
+
   it("counts the pull requests batch link and unlink calls changed", () => {
     const urls = ["https://github.com/o/r/pull/1", "https://github.com/o/r/pull/1", "not-a-pr"];
     const links = completed({ urls }, { linkedCount: 1 });

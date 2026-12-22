@@ -100,6 +100,9 @@ interface WeakPointText {
 const quoted = (text: string) =>
   JSON.stringify(redactSensitiveText(text).replace(/\s+/g, " ").trim());
 
+/** Newest "Not a fix" changes kept for each fix chat. */
+export const MAX_DISMISSAL_HISTORY_PER_CHAT = 50;
+
 const minutes = (ms: number) => `${ms / MINUTE_MS} minutes`;
 const percent = (ratio: number) => `${Math.round(ratio * 100)}%`;
 const NOT_COUNTED =
@@ -708,7 +711,7 @@ const make = Effect.gen(function* () {
     const recordedAt = DateTime.formatIso(yield* DateTime.now);
     const dismissedAt = input.dismissed ? recordedAt : null;
     const action = input.dismissed ? "dismissed" : "restored";
-    // Dismissal is UI metadata only: retain full dismissal history and never treat dismissal as
+    // Dismissal is UI metadata only: keep its recent history and never treat dismissal as
     // incident resolution or mutate incident_fix_attempts.
     yield* sql
       .withTransaction(
@@ -721,6 +724,15 @@ const make = Effect.gen(function* () {
           yield* sql`
             INSERT INTO monitoring_fix_chat_dismissal_history (thread_id, action, recorded_at)
             VALUES (${input.threadId}, ${action}, ${recordedAt})
+          `;
+          yield* sql`
+            DELETE FROM monitoring_fix_chat_dismissal_history
+            WHERE thread_id = ${input.threadId}
+              AND id <= (
+                SELECT id FROM monitoring_fix_chat_dismissal_history
+                WHERE thread_id = ${input.threadId}
+                ORDER BY id DESC LIMIT 1 OFFSET ${MAX_DISMISSAL_HISTORY_PER_CHAT}
+              )
           `;
         }),
       )
