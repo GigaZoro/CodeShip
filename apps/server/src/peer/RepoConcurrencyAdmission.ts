@@ -46,7 +46,7 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import {
-  diskMetadataDirectories,
+  makeDiskMetadataDirectories,
   makeGitDiskDirectoryReader,
   makeWorktreesDirectoryReader,
 } from "../worktreesDirectory.ts";
@@ -838,6 +838,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
   const hostResources = yield* Effect.serviceOption(HostResources.HostResources);
   const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
+  const diskMetadataDirectories = options.commonGitDir
+    ? yield* makeDiskMetadataDirectories(options.commonGitDir)
+    : () => Effect.succeed([]);
   const projections = yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2);
   const worktreeCapacity = Option.getOrUndefined(
     yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
@@ -1242,9 +1245,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const roots = repositories
       .map(({ workspaceRoot, checkoutPath }) => checkoutPath ?? workspaceRoot)
       .filter(Boolean);
-    const metadata = options.commonGitDir
-      ? yield* diskMetadataDirectories(roots, options.commonGitDir)
-      : [];
+    const metadata = yield* diskMetadataDirectories(roots);
     const destination =
       input.createsWorktree && options.worktreesDirectory
         ? yield* options.worktreesDirectory

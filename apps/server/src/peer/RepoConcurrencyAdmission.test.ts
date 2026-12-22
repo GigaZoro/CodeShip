@@ -65,6 +65,7 @@ import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 import * as RepoSlotReservations from "./RepoSlotReservations.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import * as AdmissionJournal from "./AdmissionJournal.ts";
+import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import { TEST_MACHINE_SEATS } from "../testUtils/machineSeats.ts";
 
 const GIB = 1024 ** 3;
@@ -301,6 +302,10 @@ function makeAdmissionLayer(
     Layer.provide(makeAdmissionDependencies(input)),
   );
 }
+
+const layerLiveGit = VcsProcess.layer.pipe(
+  Layer.provideMerge(Layer.merge(NodeServices.layer, layerLiftedProcessDeadlines)),
+);
 
 describe("RepoConcurrencyAdmission helpers", () => {
   it("takes per-machine max across alias keys without double-counting", () => {
@@ -2234,10 +2239,7 @@ describe("RepoConcurrencyAdmission.check", () => {
           ),
         ),
       );
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
-    ),
+    }).pipe(Effect.scoped, Effect.provide(layerLiveGit)),
   );
 
   it.live(
@@ -2266,10 +2268,7 @@ describe("RepoConcurrencyAdmission.check", () => {
         assert.include(logged, "Git metadata");
         assert.notInclude(logged, "private-name");
         assert.notInclude(logged, ".git/config");
-      }).pipe(
-        Effect.scoped,
-        Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer))),
-      ),
+      }).pipe(Effect.scoped, Effect.provide(layerLiveGit)),
   );
 
   it.effect("continues checking the destination when metadata discovery stalls", () =>
@@ -2321,6 +2320,64 @@ describe("RepoConcurrencyAdmission.check", () => {
         });
         assert.include(JSON.stringify(warnings), "Git metadata");
       }).pipe(Effect.provide(Layer.merge(layer, Logger.layer([logger]))));
+    }),
+  );
+
+  it.effect("measures the metadata volume after a slow lookup when a test lifts the deadline", () =>
+    Effect.gen(function* () {
+      const looking = yield* Deferred.make<void>();
+      const found = yield* Deferred.make<string>();
+      const layer = makeAdmissionLayer({
+        options: {
+          commonGitDir: () =>
+            Deferred.succeed(looking, undefined).pipe(Effect.andThen(Deferred.await(found))),
+        },
+        statfs: async (target) => ({
+          blocks: 2 * GIB,
+          bsize: 1,
+          bavail: target === "/other/main/.git" ? GIB : 0,
+        }),
+      }).pipe(Layer.provide(layerLiftedProcessDeadlines));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const fiber = yield* admission
+          .check({ projectId: NONGIT_PROJECT_ID, createsWorktree: true })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(looking);
+        yield* TestClock.adjust("1 minute");
+        yield* Deferred.succeed(found, "/other/main/.git");
+        assert.isUndefined((yield* Fiber.join(fiber)).diskShortage);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("stops the metadata command after a second unless a test lifts the deadline", () =>
+    Effect.gen(function* () {
+      const timeouts: Array<number | undefined> = [];
+      const locate = makeGitDiskDirectoryReader.pipe(
+        Effect.flatMap((read) => read("/checkout")),
+        Effect.provide(
+          Layer.merge(
+            NodeServices.layer,
+            Layer.mock(VcsProcess.VcsProcess)({
+              run: ({ timeoutMs }) =>
+                Effect.sync(() => {
+                  timeouts.push(timeoutMs);
+                  return {
+                    exitCode: ChildProcessSpawner.ExitCode(0),
+                    stdout: "/main/.git\n",
+                    stderr: "",
+                    stdoutTruncated: false,
+                    stderrTruncated: false,
+                  };
+                }),
+            }),
+          ),
+        ),
+      );
+      yield* locate;
+      yield* locate.pipe(Effect.provide(layerLiftedProcessDeadlines));
+      assert.deepEqual(timeouts, [1000, Infinity]);
     }),
   );
 

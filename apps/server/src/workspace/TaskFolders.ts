@@ -63,7 +63,7 @@ import {
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
 import {
-  diskMetadataDirectories,
+  makeDiskMetadataDirectories,
   makeGitDiskDirectoryReader,
   makeWorktreesDirectoryReader,
 } from "../worktreesDirectory.ts";
@@ -342,7 +342,9 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const readWorktreesDirectory = yield* makeWorktreesDirectoryReader;
   const checkWorkspaceDisk = yield* HostResources.makeWorkspaceDiskCheck;
-  const locateMetadata = yield* makeGitDiskDirectoryReader;
+  const diskMetadataDirectories = yield* makeDiskMetadataDirectories(
+    yield* makeGitDiskDirectoryReader,
+  );
   const settings = yield* ServerSettings.ServerSettingsService;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const git = yield* GitWorkflowService.GitWorkflowService;
@@ -835,7 +837,7 @@ const make = Effect.gen(function* () {
     repositories: ReadonlyArray<string>,
     options?: { readonly layoutRoot?: string; readonly operation?: "create" | "add-repository" },
   ) {
-    const metadata = yield* diskMetadataDirectories(repositories, locateMetadata);
+    const metadata = yield* diskMetadataDirectories(repositories);
     const shortage = yield* checkWorkspaceDisk(
       options?.layoutRoot ? [options.layoutRoot, ...metadata] : metadata,
       destination,
