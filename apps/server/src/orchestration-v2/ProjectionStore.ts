@@ -98,7 +98,17 @@ import {
   type ThreadPullRequestSnapshot,
 } from "@t3tools/contracts/threadPullRequest";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
-import { provenTaskResultReadsSql } from "./taskResultReadEvidence.ts";
+import { provenTaskResultReadsSql, waitResultReceiptsSql } from "./taskResultReadEvidence.ts";
+
+// t is the task and spawner its run: a settled_only result left undecided after its spawning run
+// ended, which no delivery path decides on its own.
+const undecidedWaitResultSql = `
+  t.origin = 'app_owned' AND t.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+    AND t.completion_delivery_state IS NULL
+    AND spawner.status IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
+    AND coalesce(CASE WHEN json_valid(t.payload_json)
+      THEN json_extract(t.payload_json, '$.completionWake') END, 'settled_only') = 'settled_only'
+`;
 import { FREE_REVIEW_INTERRUPTIONS } from "./reviewRecord.ts";
 import {
   applyThreadPullRequestLinkUpdate,
@@ -296,7 +306,8 @@ export type ProjectionRecoveryKind =
   | "restart-continuations"
   | "subagent-results"
   | "delegated-completions"
-  | "unread-steers";
+  | "unread-steers"
+  | "undecided-wait-results";
 
 export type ProjectionLimitRecoveryCandidate = Pick<
   OrchestrationV2ThreadShell,
@@ -869,6 +880,14 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
     limit: number,
   ) => Effect.Effect<number, ProjectionStoreV2Error>;
+  /** A thread's undecided settled_only results of ended runs, oldest first, each with the parent's receipt if any. */
+  readonly getUndecidedWaitResults: (threadId: ThreadId) => Effect.Effect<
+    ReadonlyArray<{
+      readonly taskId: NodeId;
+      readonly receipt: { readonly runId: RunId; readonly at: DateTime.Utc } | null;
+    }>,
+    ProjectionStoreV2Error
+  >;
   readonly firstProvenTaskResultRead: (task: OrchestrationV2Subagent) => Effect.Effect<
     {
       readonly runId: RunId;
@@ -7361,6 +7380,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     THEN json_extract(item.payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
                     ELSE 0 END
               `;
+            case "undecided-wait-results":
+              return sql`
+                SELECT t.thread_id FROM orchestration_v2_projection_subagents AS t
+                JOIN orchestration_v2_projection_runs AS spawner
+                  ON spawner.run_id = t.run_id AND spawner.thread_id = t.thread_id
+                WHERE ${sql.literal(undecidedWaitResultSql)}
+              `;
             case "delegated-completions":
               return sql`
                 SELECT thread_id FROM orchestration_v2_projection_runs
@@ -9249,6 +9275,31 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         count: number;
       }>`SELECT COUNT(*) AS count FROM orchestration_v2_projection_runs WHERE thread_id = ${threadId}`.pipe(
         Effect.map((rows) => rows[0]?.count ?? 0),
+        Effect.mapError(controlReadError(threadId)),
+      );
+    const getUndecidedWaitResults: ProjectionStoreV2Shape["getUndecidedWaitResults"] = (threadId) =>
+      sql<{ taskId: NodeId; reader: RunId | null; at: string | null }>`
+        SELECT taskId, json_extract(receipt, '$.reader') AS reader, json_extract(receipt, '$.at') AS at
+        FROM (
+          SELECT t.subagent_id AS taskId, t.completed_at AS completedAt,
+            (SELECT json_object('reader', reader, 'at', at) FROM (${sql.literal(waitResultReceiptsSql)})
+              ORDER BY at, reader LIMIT 1) AS receipt
+          FROM orchestration_v2_projection_subagents AS t
+          JOIN orchestration_v2_projection_runs AS spawner
+            ON spawner.run_id = t.run_id AND spawner.thread_id = t.thread_id
+          WHERE t.thread_id = ${threadId} AND ${sql.literal(undecidedWaitResultSql)}
+        )
+        ORDER BY completedAt, taskId
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({
+            taskId: row.taskId,
+            receipt:
+              row.reader === null || row.at === null
+                ? null
+                : { runId: row.reader, at: DateTime.makeUnsafe(row.at) },
+          })),
+        ),
         Effect.mapError(controlReadError(threadId)),
       );
     const firstProvenTaskResultRead: ProjectionStoreV2Shape["firstProvenTaskResultRead"] = (task) =>
@@ -14246,6 +14297,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getLatestReviewRound: readOnReader(getLatestReviewRound),
       listReviewRecords: readOnReader(listReviewRecords),
       firstProvenTaskResultRead: readOnReader(firstProvenTaskResultRead),
+      getUndecidedWaitResults: readOnReader(getUndecidedWaitResults),
       listActiveCommandCwds: readOnReader(listActiveCommandCwds),
       getNextTurnItemOrdinal: readOnReader(getNextTurnItemOrdinal),
       getTurnItem: readOnReader(getTurnItem),

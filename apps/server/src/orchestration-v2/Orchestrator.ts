@@ -2452,6 +2452,9 @@ function runForSourcePoint(
 }
 
 const DELEGATED_CHILD_RUN_WINDOW = 20;
+// Each wake starts a provider turn in a finished parent chat. Recovery runs at startup and when an
+// update drain ends; the rest wait for later passes, so a backlog never starts a burst of turns.
+export const UNDECIDED_WAIT_RESULT_WAKES_PER_PASS = 8;
 
 type DelegatedChildControls = ProjectionRecords<
   "runs" | "messages" | "subagents" | "providerThreads"
@@ -23871,6 +23874,81 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     Effect.forkScoped,
   );
 
+  // A wait could return a settled_only result before the parent's row settled; once the spawning
+  // run ended no path decided it (AB#14207). The parent's own reply of the result acknowledges it;
+  // without one the result is delivered by an upgraded wake, at most `wakeBudget` parent runs.
+  const settleUndecidedWaitResults = Effect.fn("Orchestrator.settleUndecidedWaitResults")(
+    function* (threadId: ThreadId, wakeBudget: Ref.Ref<number>) {
+      const wakeTaskIds = yield* threadDispatch.withLock(
+        threadId,
+        Effect.gen(function* () {
+          const undecided = yield* projectionStore.getUndecidedWaitResults(threadId);
+          if (undecided.length === 0) return [];
+          const { subagents } = yield* projectionStore.getThreadRecords(threadId, ["subagents"], {
+            subagentIds: undecided.map((row) => row.taskId),
+          });
+          const now = yield* DateTime.now;
+          const acknowledged = undecided.flatMap(({ taskId, receipt }) => {
+            const task = subagents.find((candidate) => candidate.id === taskId);
+            const fingerprint = task === undefined ? null : terminalTaskResultFingerprint(task);
+            if (receipt === null || task === undefined || fingerprint === null) return [];
+            return [
+              {
+                type: "subagent.updated" as const,
+                threadId,
+                ...(task.runId === null ? {} : { runId: task.runId }),
+                nodeId: task.id,
+                driver: task.driver,
+                providerInstanceId: task.providerInstanceId,
+                occurredAt: now,
+                payload: {
+                  ...task,
+                  terminalResultObservation: task.terminalResultObservation ?? {
+                    runId: receipt.runId,
+                    at: receipt.at,
+                    resultFingerprint: fingerprint,
+                  },
+                  completionDelivery: {
+                    state: "acknowledged" as const,
+                    observedByRunId: receipt.runId,
+                    observedAt: DateTime.formatIso(receipt.at),
+                    resultFingerprint: fingerprint,
+                  },
+                  updatedAt: now,
+                },
+              },
+            ];
+          });
+          if (acknowledged.length > 0) yield* writeSystemEvents(acknowledged);
+          // Tasks of one spawning run join one wake, so the budget counts parent runs.
+          const unread = subagents.filter(
+            (task) => !acknowledged.some((event) => event.nodeId === task.id),
+          );
+          const runIds = Array.from(new Set(unread.map((task) => task.runId)));
+          const budget = yield* Ref.get(wakeBudget);
+          const wokenRunIds = new Set(runIds.slice(0, Math.max(0, budget)));
+          yield* Ref.set(wakeBudget, budget - wokenRunIds.size);
+          yield* Effect.logInfo("orchestration-v2.undecided-wait-results-settled", {
+            threadId,
+            acknowledged: acknowledged.length,
+            woken: wokenRunIds.size,
+            deferred: runIds.length - wokenRunIds.size,
+          });
+          return unread.filter((task) => wokenRunIds.has(task.runId)).map((task) => task.id);
+        }),
+      );
+      for (const taskId of wakeTaskIds) {
+        yield* dispatchWithReceipt({
+          type: "delegated_task.wake-policy",
+          commandId: CommandId.make(`command:system:undecided-wait-result-wake:${taskId}`),
+          parentThreadId: threadId,
+          taskId,
+          completionWake: "always",
+        });
+      }
+    },
+  );
+
   const recoverDelegatedTasks = Effect.gen(function* () {
     yield* projectionStore.getRecoveryThreadIds("subagent-results").pipe(
       Effect.tap((threadIds) =>
@@ -23962,6 +24040,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.logWarning("Failed to inspect delegated completion delivery during recovery", {
           cause,
         }),
+      ),
+    );
+    const wakeBudget = yield* Ref.make(UNDECIDED_WAIT_RESULT_WAKES_PER_PASS);
+    yield* projectionStore.getRecoveryThreadIds("undecided-wait-results").pipe(
+      Effect.flatMap((threadIds) =>
+        Effect.forEach(
+          threadIds,
+          (threadId) =>
+            settleUndecidedWaitResults(threadId, wakeBudget).pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("Failed to settle undecided task results", { threadId, cause }),
+              ),
+            ),
+          { discard: true },
+        ),
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Failed to inspect undecided task results during recovery", { cause }),
       ),
     );
     // Recovery leaves a steer the provider had not read pending, and no run update follows it.

@@ -213,3 +213,37 @@ export const recordedTaskReadsSql = `
     AND t.completed_at <= at AND observer.requested_at <= at
     AND (observer.completed_at >= at OR observer.status IN ('preparing','starting','running','waiting'))
 `;
+
+// t is the projected task. The parent's own completed delegate_task or task_status reply is a
+// receipt only when it names this task with its terminal status and the whole result; a working,
+// failed or truncated reply proves nothing. The reply can precede the row settling, so the read
+// counts from the later of the two.
+export const waitResultReceiptsSql = `
+  SELECT reply.run_id AS reader, max(reply.returned_at, t.completed_at) AS at
+  FROM (
+    SELECT i.run_id, json_extract(i.payload_json,'$.completedAt') AS returned_at,
+      CASE WHEN json_type(i.payload_json,'$.output.structuredContent') = 'object'
+          THEN i.payload_json -> '$.output.structuredContent'
+        WHEN json_type(i.payload_json,'$.output.taskId') = 'text' THEN i.payload_json -> '$.output'
+      END AS response
+    FROM orchestration_v2_projection_turn_items i
+    WHERE i.thread_id = t.thread_id AND i.type = 'dynamic_tool' AND i.status = 'completed'
+      AND (json_extract(i.payload_json,'$.toolName') GLOB '*[._]delegate_task'
+        OR json_extract(i.payload_json,'$.toolName') GLOB '*[._]task_status')
+      AND coalesce(json_extract(i.payload_json,'$.outputOmitted'),0) = 0
+      AND json_extract(i.payload_json,'$.output.error') IS NULL
+      AND coalesce(json_extract(i.payload_json,'$.output.isError'),0) = 0
+      AND json_type(i.payload_json,'$.completedAt') = 'text'
+  ) reply
+  JOIN orchestration_v2_projection_runs observer ON observer.run_id = reply.run_id
+    AND observer.thread_id = t.thread_id
+  WHERE t.status IN ('completed','failed','cancelled','interrupted') AND json_type(t.payload_json,'$.result') = 'text'
+    AND json_type(reply.response,'$.taskId') = 'text' AND json_extract(reply.response,'$.taskId') = t.subagent_id
+    AND json_extract(reply.response,'$.status') = t.status
+    AND json_extract(reply.response,'$.workState') = 'result_available'
+    AND json_type(reply.response,'$.summary') = 'text'
+    AND CAST(json_extract(reply.response,'$.summary') AS BLOB) = CAST(json_extract(t.payload_json,'$.result') AS BLOB)
+    AND observer.status != 'rolled_back'
+    AND observer.requested_at <= max(reply.returned_at, t.completed_at)
+    AND observer.completed_at >= max(reply.returned_at, t.completed_at)
+`;
