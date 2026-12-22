@@ -6,7 +6,7 @@ import {
   isMissingGitCwdError,
   parseDefaultBranchFromRemoteHeadRef,
 } from "../vcs/GitVcsDriverCore.ts";
-import { isBranchName } from "./missingWorktreeBranch.ts";
+import { isBranchName } from "./remoteBranches.ts";
 
 /** A shell command a chat ran and what it printed. */
 export interface RecordedCommand {

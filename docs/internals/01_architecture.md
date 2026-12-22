@@ -145,4 +145,11 @@ delegation chain is done: its parent settles as soon as the chat above holds the
 a settled parent alone does not show that nobody still needs the work. A parked settle closes no terminals and runs no
 settle action.
 
+A park takes a chat out of view, so it needs someone who can recover the work without this machine.
+[ParkedWork](../../apps/server/src/orchestration-v2/ParkedWork.ts) pins the tip under a private ref
+first, then parks only when the tracker command took the handoff or
+[remoteBranches](../../apps/server/src/orchestration-v2/remoteBranches.ts) finds the tip on a branch
+its remote advertises now; a tracking ref alone may name a branch deleted since. A commit that is only
+local and a remote that cannot be read both hold the park, and neither path writes to a remote.
+
 See [CodeShip orchestrator tools](../orchestration-v2/orchestrator-mcp-server.md).

@@ -2502,7 +2502,7 @@ export function ThreadsSettingsPanel() {
                 settingKeys={["sidebarAutoParkIdleHours"]}
                 {...searchableSetting("park-idle-threads")}
                 description={t(
-                  "A thread in a worktree that is left open and idle is settled as parked, so it stops holding a repository slot. Its folder and files stay as they are. Unsettle it to continue.",
+                  "A thread in a worktree that is left open and idle is settled as parked once a remote holds its commits, so it stops holding a repository slot. Its folder and files stay as they are. Unsettle it to continue.",
                 )}
                 resetAction={
                   settings.sidebarAutoParkIdleHours !==

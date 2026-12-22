@@ -2156,7 +2156,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         mergedHead: TIP,
         outcome: "held",
       },
-      // The tip is known, so work that cannot be compared is parked rather than kept in a slot.
+      // The tip is known, so work that cannot be compared is still parked once a remote holds it.
       {
         name: "failed comparison",
         repository: { localBranches: { feature: TIP }, failing: ["merge-base"] },
@@ -2215,7 +2215,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
                     status: "parked",
                     sha: input.sha,
                     ref: `refs/t3/parked/${input.threadId}/${input.sha}`,
-                    handoff: "not-configured",
+                    recovery: "remote",
                   } as const),
                 ),
             });
@@ -2233,7 +2233,14 @@ describe("ThreadSettlementServiceV2 worker", () => {
               ).toEqual(testCase.outcome === "held" ? [] : [testCase.outcome]);
               expect(parked, testCase.name).toEqual(
                 testCase.outcome === "parked"
-                  ? [{ threadId: thread.id, repositoryPath: "/workspace/project", sha: TIP }]
+                  ? [
+                      {
+                        threadId: thread.id,
+                        repositoryPath: "/workspace/project",
+                        branch: "feature",
+                        sha: TIP,
+                      },
+                    ]
                   : [],
               );
             }).pipe(Effect.provide(fixture.layer));
@@ -2465,7 +2472,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
                 status: "parked",
                 sha: input.sha,
                 ref: `refs/t3/parked/${input.threadId}/${input.sha}`,
-                handoff: "not-configured",
+                recovery: "remote",
               } as const),
             ),
         });
@@ -2487,6 +2494,50 @@ describe("ThreadSettlementServiceV2 worker", () => {
       }),
     );
 
+    it.effect("parks a removed folder's chat only once a remote holds its commit", () =>
+      Effect.gen(function* () {
+        const held = "refs/t3/parked/x kept; no branch of a remote holds it";
+        for (const copiedAtLook of [2, null]) {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const thread = makeThread(`gone-local-only-${copiedAtLook}`, gone);
+          let looks = 0;
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([thread]),
+            settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+            repository: { localBranches: { feature: TIP } },
+            parkBranchTip: ({ sha }) =>
+              Effect.sync((): ParkedWork.ParkResult => {
+                looks += 1;
+                return looks === copiedAtLook
+                  ? { status: "parked", sha, ref: "refs/t3/parked/x", recovery: "remote" }
+                  : { status: "held", reason: "local-only", detail: held };
+              }),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(yield* Ref.get(fixture.commands)).toEqual([]);
+            const copied = () => looks === copiedAtLook;
+            for (let index = 1; index <= 7 && !copied(); index += 1) {
+              yield* TestClock.adjust("1 hour");
+              yield* sweepThread(fixture, thread.id, index);
+            }
+            expect({
+              looks,
+              settled: (yield* Ref.get(fixture.commands)).map((command) => command.settledReason),
+              findings: (yield* service.recentDecisions)
+                .filter((decision) => decision.reason === "missing-worktree-unknown")
+                .map((decision) => decision.detail),
+            }).toEqual(
+              copiedAtLook === null
+                ? { looks: 6, settled: [], findings: [`the tip was not parked: ${held}`] }
+                : { looks: copiedAtLook, settled: ["parked"], findings: [] },
+            );
+          }).pipe(Effect.provide(fixture.layer));
+        }
+      }),
+    );
+
     it.effect("parks a removed folder's chat as a checkout no other chat can be using", () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(NOW));
@@ -2500,7 +2551,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
               status: "parked",
               sha: input.sha,
               ref: `refs/t3/parked/${input.threadId}/${input.sha}`,
-              handoff: "not-configured",
+              recovery: "remote",
             } as const),
         });
         yield* Effect.gen(function* () {
@@ -2788,7 +2839,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
     status: "parked",
     sha: PARKED_SHA,
     ref: `refs/t3/parked/x/${PARKED_SHA}`,
-    handoff: "not-configured",
+    recovery: "remote",
   };
   const idleThread = (id: string, idleHours = 13, overrides: Partial<SettlementShell> = {}) => {
     const activityAt = DateTime.makeUnsafe(Date.parse(NOW) - idleHours * 3_600_000);
@@ -3001,6 +3052,47 @@ describe("ThreadSettlementServiceV2 worker", () => {
         result: { status: "held", reason: "handoff-failed", detail: "tracker down" },
       });
       expect(outcome).toEqual({ parks: 1, settled: [], decisions: ["park-held-handoff-failed"] });
+    }),
+  );
+
+  it.effect.each([
+    { reason: "handoff-failed", minutes: 15 },
+    { reason: "local-only", minutes: 60 },
+    { reason: "recovery-unknown", minutes: 60 },
+  ] as const)("keeps a chat held as $reason open and looks again after $minutes minutes", (held) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      let looks = 0;
+      const fixture = yield* parkHarness(idleThread(`park-again-${held.reason}`), {
+        park: () =>
+          Effect.sync((): ParkedWork.ParkResult => {
+            looks += 1;
+            return looks === 1
+              ? { status: "held", reason: held.reason, detail: "not yet" }
+              : parkedResult;
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        expect(yield* Ref.get(fixture.commands)).toEqual([]);
+        let minutes = 0;
+        const lookedOnce = () => looks === 1;
+        while (lookedOnce() && minutes < 90) {
+          minutes += 1;
+          yield* Queue.clear(fixture.snapshotReads);
+          yield* TestClock.adjust("1 minute");
+          yield* Queue.take(fixture.snapshotReads);
+          yield* service.drain;
+        }
+        expect(minutes).toBe(held.minutes);
+        expect((yield* Ref.get(fixture.commands)).map((command) => command.settledReason)).toEqual([
+          "parked",
+        ]);
+        expect((yield* service.recentDecisions).map((decision) => decision.reason)).toEqual(
+          expect.arrayContaining(["parked", `park-held-${held.reason}`]),
+        );
+      }).pipe(Effect.provide(fixture.layer));
     }),
   );
 

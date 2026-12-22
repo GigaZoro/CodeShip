@@ -2598,8 +2598,8 @@ const catalog: MessageCatalog = {
   "A thin colored line on sidebar rows and under the chat header that shows which project or machine a chat belongs to. The label or badge stays alongside it.":
     "Тонка кольорова лінія на рядках бічної панелі та під заголовком чату показує, до якого проєкту чи машини належить чат. Назва або значок залишаються поруч.",
   "a thread": "чат",
-  "A thread in a worktree that is left open and idle is settled as parked, so it stops holding a repository slot. Its folder and files stay as they are. Unsettle it to continue.":
-    "Чат у worktree, залишений відкритим без активності, позначається завершеним і запаркованим, тож більше не займає слот репозиторію. Його тека й файли залишаються без змін. Щоб продовжити, поверніть його з завершених.",
+  "A thread in a worktree that is left open and idle is settled as parked once a remote holds its commits, so it stops holding a repository slot. Its folder and files stay as they are. Unsettle it to continue.":
+    "Чат у worktree, залишений відкритим без активності, позначається завершеним і запаркованим, щойно його коміти є у віддаленому репозиторії, тож більше не займає слот репозиторію. Його тека й файли залишаються без змін. Щоб продовжити, поверніть його з завершених.",
   "A token is saved.": "Токен збережено.",
   "A token saved here is used before {envVar} and the {cli} login, so {host} works without the {cliLabel}. Give it {access}.":
     "Збережений тут токен використовується раніше за {envVar} і вхід {cli}, тож {host} працює без {cliLabel}. Надайте йому {access}.",

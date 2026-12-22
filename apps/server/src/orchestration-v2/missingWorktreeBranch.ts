@@ -2,8 +2,9 @@ import * as Effect from "effect/Effect";
 
 import type * as GitManager from "../git/GitManager.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
-import { parkedRefPrefix } from "./ParkedWork.ts";
 import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { parkedRefPrefix } from "./ParkedWork.ts";
+import { isAncestor, isBranchName, isCommit, readRemoteBranches } from "./remoteBranches.ts";
 
 /**
  * Where a chat's branch stands once its worktree folder is gone. `tip` is the commit that holds the
@@ -33,16 +34,6 @@ const unknown = (tip: string | null, detail: string): MissingWorktreeBranch => (
   tip,
   detail,
 });
-
-// git check-ref-format's rules for a branch, so a recorded name cannot act as revision syntax, a
-// ref pattern or an option, any of which could resolve to a commit that did land.
-export const isBranchName = (name: string) =>
-  name.length > 0 &&
-  name !== "@" &&
-  !name.startsWith("-") &&
-  !/[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{|\/\/|^\/|\/$|\.$|\.lock$|\.lock\/|^\.|\/\./.test(name);
-
-const isCommit = (tip: string) => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tip);
 
 /** Each surviving tip needs positive delivery evidence. A reused branch may hide an older pin. */
 export const checkMissingWorktreeBranch = Effect.fn("checkMissingWorktreeBranch")(function* (
@@ -108,31 +99,14 @@ export const checkMissingWorktreeBranch = Effect.fn("checkMissingWorktreeBranch"
   if (input.remoteName !== undefined && remoteName !== input.remoteName) {
     return unknown(null, "the project remote has changed");
   }
-  const listed = yield* driver
-    .executeRemote({
-      operation: "checkMissingWorktreeBranch.lsRemote",
-      cwd,
-      args: [
-        "ls-remote",
-        "--symref",
-        "--",
-        remoteName,
-        "HEAD",
-        ...(branchRef === null ? [] : [branchRef]),
-      ],
-      fallbackErrorDetail: "Listing the remote branch failed.",
-    })
-    .pipe(Effect.result);
-  if (listed._tag === "Failure" || listed.success.stdoutTruncated) {
-    return unresolved("listing the remote branch failed");
-  }
-  const advertised = listed.success.stdout;
-  const defaultBranch = /^ref: refs\/heads\/(\S+)\tHEAD\r?$/mu.exec(advertised)?.[1];
-  const defaultTip = /^([0-9a-f]+)\tHEAD\r?$/mu.exec(advertised)?.[1];
-  const remoteTip = advertised
-    .split(/\r?\n/)
-    .map((line) => line.split("\t"))
-    .find(([, ref]) => ref === branchRef)?.[0];
+  const listed = yield* readRemoteBranches(driver, {
+    cwd,
+    remoteName,
+    branches: branch === null ? [] : [branch],
+  }).pipe(Effect.result);
+  if (listed._tag === "Failure") return unresolved("listing the remote branch failed");
+  const { defaultBranch, defaultTip, tips: remoteTips } = listed.success;
+  const remoteTip = branch === null ? undefined : remoteTips.get(branch);
   if (remoteTip !== undefined && branch !== null && !tips.has(remoteTip)) {
     if (!isCommit(remoteTip)) return unknown(null, "invalid remote tip");
     const fetched = yield* driver
@@ -169,22 +143,11 @@ export const checkMissingWorktreeBranch = Effect.fn("checkMissingWorktreeBranch"
   let unlanded: string | null = null;
   for (const tip of tips) {
     if (!isCommit(tip)) return unknown(null, "invalid branch tip");
-    const ancestor = yield* driver
-      .execute({
-        operation: "checkMissingWorktreeBranch.isAncestor",
-        cwd,
-        args: ["merge-base", "--is-ancestor", tip, defaultTip],
-        env: { GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
-        allowNonZeroExit: true,
-      })
-      .pipe(Effect.result);
-    if (
-      ancestor._tag === "Failure" ||
-      (ancestor.success.exitCode !== 0 && ancestor.success.exitCode !== 1)
-    ) {
-      return unresolved("comparing with the default branch failed");
-    }
-    if (ancestor.success.exitCode === 0) continue;
+    const landed = yield* isAncestor(driver, { cwd, commit: tip, tip: defaultTip }).pipe(
+      Effect.result,
+    );
+    if (landed._tag === "Failure") return unresolved("comparing with the default branch failed");
+    if (landed.success) continue;
     if (unlanded !== null) return unknown(null, "multiple tips remain outside the default branch");
     unlanded = tip;
   }

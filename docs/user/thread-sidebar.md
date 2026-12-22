@@ -219,7 +219,9 @@ off **Auto-settle finished threads an agent started** under **Settings → Threa
 
 CodeShip parks a chat with its own worktree that is still open after 12 hours (configurable) of
 inactivity: it saves a pointer to the branch's latest commit in that repository, then settles the
-chat so it stops holding a repository slot. Nothing is copied or published. The worktree stays on
+chat so it stops holding a repository slot. It does so only when a branch of one of the repository's
+remotes already holds that commit, or your tracker command took the work over, because the pointer
+alone would be lost with the disk. CodeShip never pushes the commit for you. The worktree stays on
 disk with its uncommitted, untracked and ignored files and staged changes: storage cleanup keeps it
 and the project's settle script does not run. Un-settle a parked chat to continue where it stopped.
 Storage cleanup also keeps the worktree of an un-settled chat until the chat runs again.
@@ -240,7 +242,9 @@ worktree is not parked separately. Parking records the verified private Git ref 
 the thread and reports them to the parent in `task_status` and `t3_thread_read` until the thread is
 resumed or unsettled.
 
-A chat stays active when the pointer cannot be saved or the handoff command fails, or when something
+A chat whose latest commit exists only on this machine stays active and keeps its repository slot.
+Push the branch, under any name, and the next hourly check parks it. The chat also stays active when
+a remote cannot be read, the pointer cannot be saved or the handoff command fails, or when something
 else uses the worktree while parking is under way, such as terminal input, a branch switch or a
 turn. Parking leaves the chat's idle terminals open. Chats that span several repositories are not
 parked yet. Change the delay, or turn parking off, under **Settings → Threads → Auto-settle**.
@@ -672,9 +676,10 @@ When a worktree folder disappears, CodeShip checks the thread's recorded commit,
 saved pointers, and local and remote branch tips. Deleting a branch does not prove
 delivery. Each tip must have reached the project's current default branch, either
 directly or through a merged pull request for that exact commit and target in
-the same repository. If CodeShip can preserve one outstanding commit, it saves a
-pointer and marks the thread **Parked**. This protects committed work only.
-When CodeShip can't identify or save the work, the thread stays active.
+the same repository. If one outstanding commit is left, CodeShip saves a pointer to
+it, and marks the thread **Parked** once a branch of a remote holds that commit.
+This protects committed work only. When CodeShip can't identify or save the work, or
+the commit exists only on this machine, the thread stays active.
 After several failed checks, CodeShip logs the problem and waits for the thread
 to change. A checkout that lost its Git metadata also stays active.
 

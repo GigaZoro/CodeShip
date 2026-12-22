@@ -7054,6 +7054,11 @@ describe("subagent worktree ownership", () => {
         });
         const before = yield* state;
 
+        // Parking without a tracker takes work a remote holds.
+        const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+        yield* command(remote, ["init", "--bare", "-b", "main"]);
+        yield* command(worktree, ["remote", "add", "origin", remote]);
+        yield* command(worktree, ["push", "origin", "main", "feature"]);
         const parked = yield* ParkedWork.ParkedWork.pipe(
           Effect.provide(ParkedWork.layer.pipe(Layer.provide(VcsProcess.layer))),
         );

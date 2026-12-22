@@ -25,15 +25,16 @@ const layer = ParkedWork.layer.pipe(
   Layer.provideMerge(services),
 );
 
+/** A checkout whose one commit exists nowhere else. `git` runs there unless given another folder. */
 const repo = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const driver = yield* GitVcsDriver.GitVcsDriver;
   const config = yield* ServerConfig.ServerConfig;
   const parked = yield* ParkedWork.ParkedWork;
   const cwd = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-parked-repo-" });
-  const git = (args: ReadonlyArray<string>) =>
+  const git = (args: ReadonlyArray<string>, at = cwd) =>
     driver
-      .execute({ operation: "test.parked", cwd, args: [...args] })
+      .execute({ operation: "test.parked", cwd: at, args: [...args] })
       .pipe(Effect.map((result) => result.stdout.trim()));
   const commit = (message: string) =>
     git(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "--allow-empty", "-m", message]);
@@ -54,11 +55,56 @@ const repo = Effect.gen(function* () {
   return { cwd, git, commit, fileSystem, parked, input, stateDir: config.stateDir };
 });
 
+/** The same checkout with an origin that holds its main, and `feature` one local commit ahead. */
+const repoWithOrigin = Effect.gen(function* () {
+  const made = yield* repo;
+  const { fileSystem, git, commit, parked, input, cwd } = made;
+  const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-parked-origin-" });
+  const origin = `${root}/origin.git`;
+  yield* git(["init", "--bare", "-b", "main", origin]);
+  yield* git(["remote", "add", "origin", origin]);
+  yield* git(["push", "origin", "main"]);
+  yield* git(["switch", "-c", "feature"]);
+  yield* commit("feature work");
+  const tip = yield* git(["rev-parse", "HEAD"]);
+  /** Runs git in a second clone of the origin, as another machine would. */
+  const elsewhere = Effect.fnUntraced(function* (commands: ReadonlyArray<ReadonlyArray<string>>) {
+    const other = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-parked-other-" });
+    yield* git(["clone", origin, other]);
+    for (const args of commands) {
+      yield* git(["-c", "user.email=t@t", "-c", "user.name=t", ...args], other);
+    }
+  });
+  /** Parks the tip by both ways in: the chat's own checkout, and the project once that is gone. */
+  const parkBothWays = Effect.fnUntraced(function* (
+    threadId: string,
+    branch: string | null = "feature",
+  ) {
+    const result = yield* parked.park({ ...input(threadId), branch });
+    const removed = yield* parked.parkBranchTip({
+      threadId: `${threadId}-removed`,
+      repositoryPath: cwd,
+      branch,
+      sha: tip,
+    });
+    const ref = `refs/t3/parked/${threadId.replace(":", "-")}`;
+    // The pin stays whatever the answer is.
+    assert.equal(yield* git(["rev-parse", `${ref}/${tip}`]), tip);
+    assert.equal(yield* git(["rev-parse", `${ref}-removed/${tip}`]), tip);
+    const outcome = (one: ParkedWork.ParkResult) =>
+      one.status === "parked" ? one.recovery : one.reason;
+    assert.equal(outcome(removed), outcome(result));
+    return outcome(result);
+  });
+  return { ...made, origin, tip, elsewhere, parkBothWays };
+});
+
 it.layer(layer)("ParkedWork", (it) => {
   it.effect("pins the branch tip and leaves the working files and staging as they are", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { git, parked, input, cwd, fileSystem } = yield* repo;
+        const { git, parked, input, cwd, fileSystem } = yield* repoWithOrigin;
+        yield* git(["push", "origin", "feature"]);
         yield* fileSystem.writeFileString(`${cwd}/a.txt`, "staged");
         yield* git(["add", "a.txt"]);
         yield* fileSystem.writeFileString(`${cwd}/new.txt`, "untracked");
@@ -69,7 +115,7 @@ it.layer(layer)("ParkedWork", (it) => {
           status: "parked",
           sha: head,
           ref: `refs/t3/parked/thread-one/${head}`,
-          handoff: "not-configured",
+          recovery: "remote",
         });
         assert.equal(yield* git(["rev-parse", `refs/t3/parked/thread-one/${head}`]), head);
         assert.equal(yield* git(["status", "--porcelain=v1"]), before);
@@ -95,7 +141,8 @@ it.layer(layer)("ParkedWork", (it) => {
           }
           const command = `echo "$T3_PARK_SHA" >> "${marker}"`;
           const first = yield* parked.park(input("thread:handoff", command));
-          assert.equal(first.status === "parked" ? first.handoff : null, "done");
+          // The tracker owns the work now, so a commit that is only here does not hold it.
+          assert.equal(first.status === "parked" ? first.recovery : null, "handoff");
           yield* parked.park(input("thread:handoff", command));
           assert.lengthOf((yield* fileSystem.readFileString(marker)).trim().split("\n"), 1);
           yield* commit("b");
@@ -212,7 +259,15 @@ it.layer(layer)("ParkedWork", (it) => {
     () =>
       Effect.scoped(
         Effect.gen(function* () {
-          const { git, parked, input, cwd, fileSystem, stateDir } = yield* repo;
+          const { git, parked, input, cwd, fileSystem, stateDir, elsewhere } =
+            yield* repoWithOrigin;
+          yield* git(["push", "origin", "feature"]);
+          // The tip has moved on there, so the look for it also fetches.
+          yield* elsewhere([
+            ["switch", "feature"],
+            ["commit", "--allow-empty", "-m", "more"],
+            ["push", "origin", "feature"],
+          ]);
           const ran = `${stateDir}/ran`;
           yield* git(["config", "filter.spy.clean", `touch "${ran}-filter"; cat`]);
           yield* git(["config", "core.fsmonitor", `touch "${ran}-fsmonitor"; false`]);
@@ -224,7 +279,7 @@ it.layer(layer)("ParkedWork", (it) => {
             `#!/bin/sh\ntouch "${ran}-hook"\n`,
           );
           yield* fileSystem.chmod(`${cwd}/.git/hooks/reference-transaction`, 0o755);
-          const result = yield* parked.park(input("thread:spies"));
+          const result = yield* parked.park({ ...input("thread:spies"), branch: "feature" });
           assert.equal(result.status, "parked");
           for (const name of ["filter", "fsmonitor", "hook"]) {
             assert.isFalse(yield* fileSystem.exists(`${ran}-${name}`), `${name} ran`);
@@ -255,10 +310,11 @@ it.layer(layer)("ParkedWork", (it) => {
   it.effect("replaces a symbolic parked ref instead of moving the branch it names", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { git, commit, parked, input } = yield* repo;
+        const { git, commit, parked, input } = yield* repoWithOrigin;
         const first = yield* git(["rev-parse", "HEAD"]);
         yield* git(["branch", "other"]);
         yield* commit("b");
+        yield* git(["push", "origin", "feature"]);
         const head = yield* git(["rev-parse", "HEAD"]);
         const ref = `refs/t3/parked/thread-symbolic/${head}`;
         yield* git(["symbolic-ref", ref, "refs/heads/other"]);
@@ -301,23 +357,126 @@ it.layer(layer)("ParkedWork", (it) => {
       }),
     ),
   );
+
   it.effect("pins a branch tip in the project repository without a checkout of its own", () =>
     Effect.scoped(
       Effect.gen(function* () {
-        const { git, parked, cwd } = yield* repo;
-        const head = yield* git(["rev-parse", "HEAD"]);
+        const { git, parked, cwd, tip } = yield* repoWithOrigin;
+        yield* git(["push", "origin", "feature"]);
         const result = yield* parked.parkBranchTip({
           threadId: "thread:gone",
           repositoryPath: cwd,
-          sha: head,
+          branch: "feature",
+          sha: tip,
         });
         assert.deepEqual(result, {
           status: "parked",
-          sha: head,
-          ref: `refs/t3/parked/thread-gone/${head}`,
-          handoff: "not-configured",
+          sha: tip,
+          ref: `refs/t3/parked/thread-gone/${tip}`,
+          recovery: "remote",
         });
-        assert.equal(yield* git(["rev-parse", `refs/t3/parked/thread-gone/${head}`]), head);
+        assert.equal(yield* git(["rev-parse", `refs/t3/parked/thread-gone/${tip}`]), tip);
+      }),
+    ),
+  );
+
+  it.effect("holds a commit that is only in this repository", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, commit, parkBothWays, parked, input, tip } = yield* repoWithOrigin;
+        assert.equal(yield* parkBothWays("thread:unique"), "local-only");
+        assert.deepEqual(yield* parked.park({ ...input("thread:unique"), branch: "feature" }), {
+          status: "held",
+          reason: "local-only",
+          detail: `refs/t3/parked/thread-unique/${tip} kept; no branch of a remote holds it`,
+        });
+        // An older commit of the branch on the remote is not a copy of the newer one.
+        yield* git(["push", "origin", "feature"]);
+        yield* commit("newer");
+        const newer = yield* parked.park({ ...input("thread:newer"), branch: "feature" });
+        assert.equal(newer.status === "held" ? newer.reason : null, "local-only");
+      }),
+    ),
+  );
+
+  it.effect("holds a commit of a repository without a remote", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { parked, input } = yield* repo;
+        const result = yield* parked.park(input("thread:no-remote"));
+        assert.equal(result.status === "held" ? result.reason : null, "local-only");
+      }),
+    ),
+  );
+
+  it.effect("parks a commit any branch of a remote holds, under whatever name", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parkBothWays, tip, elsewhere, origin } = yield* repoWithOrigin;
+        yield* git(["push", "origin", "feature:parked/copy"]);
+        assert.equal(yield* parkBothWays("thread:renamed"), "remote");
+        assert.equal(yield* parkBothWays("thread:detached", null), "remote");
+
+        // The branch was pushed and moved on from elsewhere, so this repository tracks neither.
+        yield* git(["push", "origin", ":parked/copy", `${tip}:refs/heads/feature`]);
+        yield* elsewhere([
+          ["switch", "feature"],
+          ["commit", "--allow-empty", "-m", "more"],
+          ["push", "origin", "feature"],
+        ]);
+        yield* git(["update-ref", "-d", "refs/remotes/origin/feature"]);
+        assert.equal(yield* parkBothWays("thread:moved"), "remote");
+
+        // A copy on another remote counts as well.
+        yield* git(["push", "origin", ":feature"]);
+        yield* git(["init", "--bare", "-b", "main", `${origin}-backup`]);
+        yield* git(["remote", "add", "backup", `${origin}-backup`]);
+        assert.equal(yield* parkBothWays("thread:no-backup"), "local-only");
+        yield* git(["push", "backup", "feature"]);
+        assert.equal(yield* parkBothWays("thread:backup"), "remote");
+      }),
+    ),
+  );
+
+  it.effect("parks a commit the default branch received after the last fetch", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parkBothWays, elsewhere } = yield* repoWithOrigin;
+        yield* git(["push", "origin", "feature"]);
+        yield* elsewhere([
+          ["merge", "--no-ff", "-m", "land", "origin/feature"],
+          ["push", "origin", "main", ":feature"],
+        ]);
+        assert.equal(yield* parkBothWays("thread:delivered"), "remote");
+      }),
+    ),
+  );
+
+  it.effect("does not take a remote branch deleted since the last fetch for a copy", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parkBothWays, elsewhere, tip } = yield* repoWithOrigin;
+        yield* git(["push", "origin", "feature"]);
+        yield* elsewhere([["push", "origin", ":feature"]]);
+        assert.equal(yield* git(["rev-parse", "refs/remotes/origin/feature"]), tip);
+        assert.equal(yield* parkBothWays("thread:deleted"), "local-only");
+      }),
+    ),
+  );
+
+  it.effect("holds, without calling the work local, when a remote cannot be read", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { git, parkBothWays, origin } = yield* repoWithOrigin;
+        yield* git(["push", "origin", "feature"]);
+        yield* git(["remote", "set-url", "origin", `${origin}-gone`]);
+        assert.equal(yield* parkBothWays("thread:unreadable"), "recovery-unknown");
+
+        // Another remote's answer still counts, and one that holds nothing settles nothing.
+        yield* git(["remote", "add", "backup", origin]);
+        assert.equal(yield* parkBothWays("thread:one-unreadable"), "recovery-unknown");
+        yield* git(["fetch", "backup"]);
+        assert.equal(yield* parkBothWays("thread:one-readable"), "remote");
       }),
     ),
   );
@@ -329,6 +488,7 @@ it.layer(layer)("ParkedWork", (it) => {
         const result = yield* parked.parkBranchTip({
           threadId: "thread:missing",
           repositoryPath: cwd,
+          branch: "feature",
           sha: "0".repeat(40),
         });
         assert.equal(result.status === "held" ? result.reason : null, "ref-failed");

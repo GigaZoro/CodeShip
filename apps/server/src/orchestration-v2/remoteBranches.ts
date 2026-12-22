@@ -1,0 +1,221 @@
+import { GitCommandError } from "@t3tools/contracts/git";
+import * as Effect from "effect/Effect";
+
+import { parseRemoteNamesInGitOrder } from "../git/remoteRefs.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+
+type Driver = GitVcsDriver.GitVcsDriver["Service"];
+
+// Both caps can only hide a copy, which keeps the work in view.
+const REMOTES_ASKED = 4;
+const TRACKED_BRANCHES_ASKED = 16;
+
+// git check-ref-format's rules for a branch, so a recorded name cannot act as revision syntax, a
+// ref pattern or an option, any of which could resolve to a commit that did land.
+export const isBranchName = (name: string) =>
+  name.length > 0 &&
+  name !== "@" &&
+  !name.startsWith("-") &&
+  !/[\x00-\x20\x7f~^:?*[\\]|\.\.|@\{|\/\/|^\/|\/$|\.$|\.lock$|\.lock\/|^\.|\/\./.test(name);
+
+export const isCommit = (tip: string) => /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tip);
+
+/** What a remote answers right now, whatever this repository last fetched from it. */
+export interface RemoteBranches {
+  readonly defaultBranch: string | undefined;
+  readonly defaultTip: string | undefined;
+  /** The tip of each asked branch the remote has, by branch name. */
+  readonly tips: ReadonlyMap<string, string>;
+}
+
+/** Reads a remote's default branch and the named branches. */
+export const readRemoteBranches = Effect.fn("readRemoteBranches")(function* (
+  driver: Driver,
+  input: {
+    readonly cwd: string;
+    readonly remoteName: string;
+    readonly branches: Iterable<string>;
+  },
+): Effect.fn.Return<RemoteBranches, GitCommandError> {
+  const refs = new Map([...input.branches].map((branch) => [`refs/heads/${branch}`, branch]));
+  const { stdout, stdoutTruncated } = yield* driver.executeRemote({
+    operation: "readRemoteBranches",
+    cwd: input.cwd,
+    args: ["ls-remote", "--symref", "--", input.remoteName, "HEAD", ...refs.keys()],
+    fallbackErrorDetail: "Listing the remote branches failed.",
+  });
+  if (stdoutTruncated) {
+    return yield* new GitCommandError({
+      operation: "readRemoteBranches",
+      command: "git ls-remote",
+      cwd: input.cwd,
+      detail: "The remote's branch list was cut off.",
+    });
+  }
+  const tips = new Map<string, string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const [tip, ref] = line.split("\t");
+    // A pattern also matches a longer ref that ends in it, so only the exact name counts.
+    const branch = ref === undefined ? undefined : refs.get(ref);
+    if (tip && branch !== undefined) tips.set(branch, tip);
+  }
+  return {
+    defaultBranch: /^ref: refs\/heads\/(\S+)\tHEAD\r?$/mu.exec(stdout)?.[1],
+    defaultTip: /^([0-9a-f]+)\tHEAD\r?$/mu.exec(stdout)?.[1],
+    tips,
+  };
+});
+
+// A verdict about a commit comes from the objects themselves: no replacement stands in for one, and
+// a partial clone fetches none on demand.
+const COMMIT_EVIDENCE_ENV = {
+  GIT_NO_REPLACE_OBJECTS: "1",
+  GIT_NO_LAZY_FETCH: "1",
+  GIT_ALLOW_PROTOCOL: "",
+};
+
+/** Whether `tip` contains `commit`. Fails when Git cannot tell, as for a tip it does not have. */
+export const isAncestor = (
+  driver: Driver,
+  input: { readonly cwd: string; readonly commit: string; readonly tip: string },
+): Effect.Effect<boolean, GitCommandError> =>
+  driver
+    .execute({
+      operation: "isAncestor",
+      cwd: input.cwd,
+      args: ["merge-base", "--is-ancestor", input.commit, input.tip],
+      env: COMMIT_EVIDENCE_ENV,
+      allowNonZeroExit: true,
+    })
+    .pipe(
+      Effect.flatMap(({ exitCode }) =>
+        exitCode === 0 || exitCode === 1
+          ? Effect.succeed(exitCode === 0)
+          : Effect.fail(
+              new GitCommandError({
+                operation: "isAncestor",
+                command: "git merge-base",
+                cwd: input.cwd,
+                detail: "Git could not compare the commits.",
+                ...(exitCode === null ? {} : { exitCode }),
+              }),
+            ),
+      ),
+    );
+
+/**
+ * Whether a branch of a remote holds a commit now. "unknown" when none is known to and one could
+ * not be asked, so a caller never reads a failed check as an answer.
+ */
+export type RemoteCopy =
+  | { readonly status: "found" }
+  | { readonly status: "none" }
+  | { readonly status: "unknown"; readonly detail: string };
+
+export interface RemoteCopyInput {
+  readonly cwd: string;
+  readonly commit: string;
+  /** The branch the commit belongs to, asked for by name also when nothing here tracks it. */
+  readonly branch: string | null;
+}
+
+/** The branches this repository last saw holding the commit on a remote. */
+const trackedBranches = Effect.fnUntraced(function* (
+  driver: Driver,
+  { cwd, commit }: RemoteCopyInput,
+  remoteName: string,
+) {
+  const prefix = `refs/remotes/${remoteName}/`;
+  const { stdout } = yield* driver.execute({
+    operation: "findRemoteCopy.tracked",
+    cwd,
+    args: [
+      "for-each-ref",
+      `--count=${TRACKED_BRANCHES_ASKED}`,
+      `--contains=${commit}`,
+      "--format=%(refname)",
+      prefix,
+    ],
+    env: COMMIT_EVIDENCE_ENV,
+  });
+  return stdout
+    .split(/\r?\n/)
+    .filter((ref) => ref.startsWith(prefix))
+    .map((ref) => ref.slice(prefix.length))
+    .filter((branch) => branch !== "HEAD" && isBranchName(branch));
+});
+
+const remoteHolds = Effect.fnUntraced(function* (
+  driver: Driver,
+  input: RemoteCopyInput,
+  remoteName: string,
+  tracked: ReadonlyArray<string>,
+) {
+  const { cwd, commit, branch } = input;
+  const named = branch !== null && isBranchName(branch) ? [branch] : [];
+  const asked = new Set([...tracked, ...named]);
+  const remote = yield* readRemoteBranches(driver, { cwd, remoteName, branches: asked });
+  const candidates = new Map(
+    [...asked].flatMap((name) => {
+      const tip = remote.tips.get(name);
+      return tip === undefined ? [] : [[name, tip] as const];
+    }),
+  );
+  // Delivered work is on the default branch, under whatever name it was written.
+  if (remote.defaultBranch !== undefined && remote.defaultTip !== undefined) {
+    candidates.set(remote.defaultBranch, remote.defaultTip);
+  }
+  for (const [remoteBranch, tip] of candidates) {
+    if (tip === commit) return true;
+    if (!isBranchName(remoteBranch) || !isCommit(tip)) continue;
+    const contains = isAncestor(driver, { cwd, commit, tip });
+    const holds = yield* contains.pipe(
+      // The branch moved to a commit that was not fetched yet.
+      Effect.catch(() =>
+        driver
+          .fetchRemoteTrackingBranch({ cwd, remoteName, remoteBranch })
+          .pipe(Effect.andThen(contains)),
+      ),
+    );
+    if (holds) return true;
+  }
+  return false;
+});
+
+/**
+ * Looks for a copy of a commit outside this machine. Remote-tracking refs only say where to look:
+ * the branch may have been deleted since, so the remote itself is asked. It writes nothing there.
+ */
+export const findRemoteCopy = Effect.fn("findRemoteCopy")(
+  function* (driver: Driver, input: RemoteCopyInput) {
+    const { cwd } = input;
+    const listed = yield* driver
+      .execute({ operation: "findRemoteCopy.remotes", cwd, args: ["remote"] })
+      .pipe(Effect.result);
+    if (listed._tag === "Failure") {
+      return { status: "unknown", detail: "listing the remotes failed" } satisfies RemoteCopy;
+    }
+    const names = parseRemoteNamesInGitOrder(listed.success.stdout).toSorted(
+      (a, b) => Number(b === "origin") - Number(a === "origin"),
+    );
+    let failure: GitCommandError | null = null;
+    for (const [index, remoteName] of names.slice(0, REMOTES_ASKED).entries()) {
+      const holds = yield* trackedBranches(driver, input, remoteName).pipe(
+        Effect.flatMap((tracked) =>
+          // Another remote is asked only about a copy seen there, so none is fetched from in vain.
+          index > 0 && tracked.length === 0
+            ? Effect.succeed(false)
+            : remoteHolds(driver, input, remoteName, tracked),
+        ),
+        Effect.result,
+      );
+      if (holds._tag === "Failure") failure ??= holds.failure;
+      else if (holds.success) return { status: "found" } satisfies RemoteCopy;
+    }
+    if (failure === null) return { status: "none" } satisfies RemoteCopy;
+    // The reason is one of a fixed set; what Git printed may hold credentials.
+    const reason = failure.reason === undefined ? "" : ` (${failure.reason})`;
+    return { status: "unknown", detail: `reading a remote failed${reason}` } satisfies RemoteCopy;
+  },
+  Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
+);

@@ -103,9 +103,16 @@ const DECISION_LOG_LIMIT = 200;
 const MISSING_WORKTREE_CHECK_LIMIT = 6;
 // A held parking may have run the handoff command, so it is not repeated on every sweep.
 const PARK_RETRY_AFTER_MS = 15 * 60_000;
+// Work waiting for a copy on a remote is unmerged work, and each look at it is a network request.
+const PARK_RECHECK_MS: Partial<Record<ParkHold, number>> = {
+  "local-only": UNMERGED_WORK_RECHECK_MS,
+  "recovery-unknown": UNMERGED_WORK_RECHECK_MS,
+};
 // One git process lists each folder, so the folders a chat committed in stay well inside the
 // sweep's spawn budget.
 const COMMITTED_BRANCH_FOLDERS_PER_SWEEP = { named: 12, searched: 12 };
+
+type ParkHold = ParkedWork.ParkHoldReason | "unsupported-layout" | "unlanded-branch";
 
 interface SweepOutcome {
   readonly blocked: Array<{
@@ -128,7 +135,7 @@ export interface ThreadSettlementDecision {
     | "unmerged-work"
     | "unlanded-branch"
     | "missing-worktree-unknown"
-    | `park-held-${ParkedWork.ParkHoldReason | "unsupported-layout" | "unlanded-branch"}`;
+    | `park-held-${ParkHold}`;
   readonly blockers: ReadonlyArray<AgentStartedSettlementBlocker>;
   /** What parking reported, such as the failing git output's tail. Absent for other decisions. */
   readonly detail?: string;
@@ -905,6 +912,7 @@ export const make = Effect.gen(function* () {
         : yield* parkedWork.parkBranchTip({
             threadId: thread.id,
             repositoryPath,
+            branch: thread.branch,
             sha: checked.tip,
           });
     if (pinned?.status === "parked") {
@@ -924,7 +932,7 @@ export const make = Effect.gen(function* () {
     }
     const detail =
       pinned?.status === "held"
-        ? `parking the tip failed: ${pinned.detail}`
+        ? `the tip was not parked: ${pinned.detail}`
         : checked.status === "unknown"
           ? checked.detail
           : "the work is not landed and cannot be parked";
@@ -937,7 +945,7 @@ export const make = Effect.gen(function* () {
     }
     missingWorktreeUnknownChecks.delete(thread.id);
     missingWorktreeChecksExhausted.set(thread.id, snapshotMs);
-    yield* Effect.logWarning("the branch of a removed worktree could not be checked", {
+    yield* Effect.logWarning("the work of a removed worktree is left to its owner", {
       threadId: thread.id,
       attempts,
       detail,
@@ -1124,9 +1132,10 @@ export const make = Effect.gen(function* () {
 
   const holdPark = Effect.fnUntraced(function* (
     thread: ProjectionStore.ProjectionSettlementCandidate,
-    reason: `park-held-${ParkedWork.ParkHoldReason | "unsupported-layout" | "unlanded-branch"}`,
+    hold: ParkHold,
     detail: string,
   ) {
+    const reason = `park-held-${hold}` as const;
     yield* Effect.logWarning("parking idle work held", { threadId: thread.id, reason, detail });
     yield* recordDecision({
       threadId: thread.id,
@@ -1138,7 +1147,9 @@ export const make = Effect.gen(function* () {
     // Dated when the attempt ends, so a slow one does not use up its own backoff.
     parkSkips.set(thread.id, {
       activityAtMs: threadActivityAtMs(thread),
-      untilMs: DateTime.toEpochMillis(yield* DateTime.now) + PARK_RETRY_AFTER_MS,
+      untilMs:
+        DateTime.toEpochMillis(yield* DateTime.now) +
+        (PARK_RECHECK_MS[hold] ?? PARK_RETRY_AFTER_MS),
     });
   });
 
@@ -1166,7 +1177,7 @@ export const make = Effect.gen(function* () {
         if (!(yield* fileSystem.exists(path.join(queuedPath, ".git")))) {
           return yield* holdPark(
             thread,
-            "park-held-unsupported-layout",
+            "unsupported-layout",
             `${queuedPath} is not a single checkout`,
           );
         }
@@ -1179,7 +1190,7 @@ export const make = Effect.gen(function* () {
         if (unlanded !== null) {
           return yield* holdPark(
             thread,
-            "park-held-unlanded-branch",
+            "unlanded-branch",
             unlanded === "deferred"
               ? "a repository it committed in could not be read"
               : `${unlanded.branch} in ${unlanded.folder}`,
@@ -1206,10 +1217,10 @@ export const make = Effect.gen(function* () {
           stillIdle,
         });
         if (result.status === "held") {
-          return yield* holdPark(thread, `park-held-${result.reason}`, result.detail);
+          return yield* holdPark(thread, result.reason, result.detail);
         }
         const raced = (what: string) =>
-          holdPark(thread, "park-held-wake-raced", `${result.ref} kept; ${what}`);
+          holdPark(thread, "wake-raced", `${result.ref} kept; ${what}`);
         if (!(yield* stillIdle)) return yield* raced("the chat changed");
         const used = yield* commitPark;
         if (used !== null) return yield* raced(used);
@@ -1246,7 +1257,7 @@ export const make = Effect.gen(function* () {
           threadId,
           ref: result.ref,
           sha: result.sha,
-          handoff: result.handoff,
+          recovery: result.recovery,
         });
         yield* recordDecision({ threadId, outcome: "settled", reason: "parked", blockers: [] });
       }),

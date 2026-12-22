@@ -8597,8 +8597,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const fetchRemoteTrackingBranch: GitVcsDriver.GitVcsDriver["Service"]["fetchRemoteTrackingBranch"] =
     Effect.fn("fetchRemoteTrackingBranch")(function* (input) {
-      // Storage cleanup runs this every sweep, and a killed fetch strands a `tmp_pack_*`.
+      // Storage cleanup runs this every sweep, and a killed fetch strands a `tmp_pack_*`. Git reads
+      // the index for submodules here, which would start the repository's fsmonitor program.
       const args = [
+        "-c",
+        "core.fsmonitor=false",
         "fetch",
         "--quiet",
         "--no-tags",
