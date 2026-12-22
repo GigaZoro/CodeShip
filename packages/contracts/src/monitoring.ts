@@ -175,6 +175,7 @@ export const MonitoringThreadSummary = Schema.Struct({
     workflows: NonNegativeInt,
     failed: NonNegativeInt,
   }),
+  deniedToolCalls: Schema.optionalKey(NonNegativeInt),
   commands: Schema.Struct({
     count: NonNegativeInt,
     failed: NonNegativeInt,
@@ -278,6 +279,7 @@ export const MonitoringRunStep = Schema.Struct({
   costUsd: Schema.NullOr(Schema.Number),
   commands: NonNegativeInt,
   failedCommands: NonNegativeInt,
+  deniedToolCalls: Schema.optionalKey(NonNegativeInt),
   filesChanged: NonNegativeInt,
 });
 export type MonitoringRunStep = typeof MonitoringRunStep.Type;

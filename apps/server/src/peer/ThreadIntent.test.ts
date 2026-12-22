@@ -1,4 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { describe, expect, it } from "@effect/vitest";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeStreamConsumers from "node:stream/consumers";
 
 import * as ThreadIntent from "./ThreadIntent.ts";
 import { fallbackCommandWitnesses, protectedCommandWitnesses } from "./ThreadIntent.testkit.ts";
@@ -6,6 +13,150 @@ import { fallbackCommandWitnesses, protectedCommandWitnesses } from "./ThreadInt
 const { isLandingOrCheckCommand, isLandingOrCheckRun } = ThreadIntent;
 
 const landing = "node .github/scripts/landing-turn.cjs land";
+
+describe("provesCheckPassed", () => {
+  it.each([
+    "cd apps/server && pnpm exec vp test && echo done",
+    "echo setup; npm run check:changed",
+    "set -o pipefail; vp test | tail -5 | cat && echo done",
+    "set -o pipefail && vp test | tee log",
+    "cd apps/server && set -o pipefail && vp test | tail",
+    "printf input | node scripts/upstream-sync.ts",
+    "vp test -t 'a || b & c' && vp test -t \"x; y | z\"",
+    String.raw`vp test -t a\|b`,
+    "vp test run a.test.ts > log 2>&1",
+    'vp test run a.test.ts >> "$S/log" 2>&1 && echo ok',
+    "set -o pipefail\nvp test run a.test.ts 2>&1 | tail -5",
+    "cd apps/server &&\n  vp test run a.test.ts\n",
+    "vp test run \\\n  a.test.ts;",
+    "set -e; vp test run a.test.ts",
+    "set -eo pipefail; vp test run a.test.ts | tail",
+    "set -euo pipefail\nvp test run a.test.ts 2>&1 | tail -5",
+    "set -e -o pipefail && vp test | tail",
+    'vp test run "${FILE}" > "$TMPDIR/out.log"',
+    "cd apps/server && node ~/.agents/tools/test-slots.mjs run -- vp test run a.test.ts > log 2>&1",
+  ])("accepts a zero exit from %s", (command) => {
+    expect(ThreadIntent.provesCheckPassed(command)).toBe(true);
+  });
+
+  it("refuses an escaped separator in a redirection target, which makes the check an argument", () => {
+    expect(ThreadIntent.provesCheckPassed(String.raw`true > a\; vp test run a.test.ts`)).toBe(
+      false,
+    );
+  });
+
+  it("uses the runner's pipefail setting until the shell disables it", () => {
+    const pipeline = "vp test | tail";
+    expect(ThreadIntent.provesCheckPassed(pipeline, { pipefail: true })).toBe(true);
+    expect(ThreadIntent.provesCheckPassed("set +o pipefail; " + pipeline, { pipefail: true })).toBe(
+      false,
+    );
+    expect(ThreadIntent.provesCheckPassed("echo 'set -o pipefail'; " + pipeline)).toBe(false);
+  });
+});
+
+// The predicate reads a command without running it, so a real shell judges what it accepts.
+describe.skipIf(isWindowsHost).each([
+  ["bash", "compgen -b; compgen -k"],
+  ["zsh", "zmodload zsh/parameter; print -rl -- ${(k)builtins} ${(k)reswords}"],
+  // The fallback of a Linux host without bash or zsh. It cannot list its own words.
+  [
+    "dash",
+    "printf '%s\\n' : . break continue eval exec exit export readonly return shift trap unset",
+  ],
+])("provesCheckPassed against %s", (shell, listWords) => {
+  const check = "vp test run a.test.ts";
+  const listed = NodeChildProcess.spawnSync(shell, ["-c", listWords], {
+    encoding: "utf8",
+    timeout: 30_000,
+  });
+  const words = listed.stdout?.split("\n").filter(Boolean) ?? [];
+
+  /** Runs each accepted command with a check that always fails, and expects none to exit 0. */
+  const expectNoFalsePass = async (commands: ReadonlyArray<string>) => {
+    // A replaced shell, such as the `osh` of a cached Vite+ task, lists other words.
+    expect(words).toContain("exit");
+    const accepted = commands.filter((command) => ThreadIntent.provesCheckPassed(command));
+    expect(accepted.length).toBeGreaterThan(20);
+    const cwd = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "check-proof-"));
+    try {
+      // A function instead of a program: starting one takes 40 ms on a busy Mac.
+      const each = `vp() { return 1; }
+for c do (eval "$c") >/dev/null; [ $? -ne 0 ] || printf '%s\\0' "$c"; done`;
+      // The last command does pass, so it is missing when the loop stops early.
+      const judge = NodeChildProcess.spawn(shell, ["-c", each, shell, ...accepted, "true"], {
+        cwd,
+        // Without a terminal, a word such as zsh's `vared` cannot wait for a key.
+        detached: true,
+        stdio: ["ignore", "pipe", "ignore"],
+        timeout: 30_000,
+      });
+      const passed = await NodeStreamConsumers.text(judge.stdout);
+      expect(passed.split("\0").filter(Boolean)).toEqual(["true"]);
+    } finally {
+      NodeFS.rmSync(cwd, { recursive: true, force: true });
+    }
+  };
+
+  it.skipIf(words.length === 0)("never accepts a list whose failed check exits 0", async () => {
+    const pieces = [
+      check,
+      "true",
+      "> log",
+      "&> log",
+      "2>&1",
+      "set -o pipefail;",
+      ";",
+      "\n",
+      "&&",
+      "|",
+    ];
+    let lists: ReadonlyArray<string> = [""];
+    const commands: Array<string> = [];
+    for (let length = 1; length <= 4; length += 1) {
+      lists = lists.flatMap((list) => pieces.map((piece) => `${list} ${piece}`));
+      commands.push(...lists);
+    }
+    await expectNoFalsePass(commands);
+  });
+
+  it.skipIf(words.length === 0)("never accepts a redirection that hides the check", async () => {
+    const operators = [">", ">>", ">|", ">&", "<", "<&", "<>", "<<<", "&>", "&>>", "2>", "2>&"];
+    const targets = ["-", " -", "1", "log", "!", "|", "&", "true", "'-'", '"$x"'];
+    const redirections = operators.flatMap((operator) =>
+      targets.flatMap((target) =>
+        ["", "true", "-", " true", " ; "].map((rest) => operator + target + rest),
+      ),
+    );
+    await expectNoFalsePass(
+      redirections.flatMap((redirection) => [
+        `${redirection} ${check}`,
+        `${check} ${redirection}`,
+        `true ${redirection} && ${check}`,
+      ]),
+    );
+  });
+
+  it.skipIf(words.length === 0)(
+    "never accepts a shell word that hides a failed check",
+    async () => {
+      // These two would signal this test run or stop its shell.
+      const signals = ["kill", "suspend"];
+      const names = [...words.filter((word) => !signals.includes(word)), "x=1", "x+=1", "x[0]=1"];
+      const args = ["", "0", "-n", "exit 0", "vp=true", "options[pipefail]=off", check];
+      await expectNoFalsePass(
+        names
+          .flatMap((name) => args.map((arg) => `${name} ${arg}`))
+          .flatMap((step) => [
+            step,
+            `${step}; ${check}`,
+            `set -o pipefail; ${step}; ${check} | true`,
+          ]),
+      );
+    },
+  );
+});
+
 const wrappedLandings = [
   String.raw`node .github\scripts\landing-turn.cjs land`,
   String.raw`node C:\repo\.github\scripts\landing-turn.cjs land`,
