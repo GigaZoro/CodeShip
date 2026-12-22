@@ -4843,7 +4843,7 @@ export const layer = Layer.effect(
 
     /**
      * Count a stalled chat as busy if we cannot prove the task owns its current run.
-     * A held queue has nothing to stop and does not count as a working run.
+     * One that a person or this machine holds has nothing to stop and does not count as working.
      */
     const workingRunsHere = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
       const live = yield* liveRunThreads(taskId);
@@ -4955,11 +4955,20 @@ export const layer = Layer.effect(
             UNION
             SELECT thread_id FROM orchestration_v2_projection_subagents
             WHERE status IN ('pending', 'running', 'waiting')
+            UNION
+            SELECT thread_id FROM orchestration_v2_projection_provider_threads
+            WHERE CASE WHEN json_valid(payload_json)
+              THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+              ELSE 0 END
           )
-        `.pipe(NodeSqliteClient.readOnly);
+        `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
         yield* Effect.forEach(
           rows,
-          ({ task_id: taskId }) => loadTask(taskId).pipe(Effect.flatMap(stopStalledRunsHere)),
+          ({ task_id: taskId }) =>
+            findTask(taskId).pipe(
+              // Someone may delete a task meanwhile, which leaves the others to check.
+              Effect.flatMap((task) => (task === null ? Effect.void : stopStalledRunsHere(task))),
+            ),
           { discard: true },
         );
       },

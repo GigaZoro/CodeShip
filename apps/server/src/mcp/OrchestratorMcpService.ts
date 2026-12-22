@@ -3657,7 +3657,8 @@ const make = Effect.gen(function* () {
       records !== undefined &&
       (yield* ThreadManagementService.threadStillWorking(threadManagement, records))
     ) {
-      // A stalled chat holds no other machine back; the one it runs on stops it.
+      // A stalled chat holds no other machine back; the one it runs on stops it. One that machine
+      // only holds back still does this occurrence, so no other machine may start it again.
       const stalled = yield* ThreadManagementService.stalledWork(
         threadManagement,
         records,
@@ -3671,7 +3672,7 @@ const make = Effect.gen(function* () {
           }).pipe(Effect.as(undefined)),
         ),
       );
-      if (stalled === undefined) return { ...run, outcome: "working" as const };
+      if (stalled === undefined || stalled.held) return { ...run, outcome: "working" as const };
     }
     if (latest.status === "completed") return { ...run, outcome: "completed" as const };
     // A Stop from the user or an agent leaves an interrupt request; other machines leave it stopped.

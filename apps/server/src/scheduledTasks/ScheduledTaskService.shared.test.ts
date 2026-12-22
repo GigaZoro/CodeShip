@@ -2143,52 +2143,62 @@ it.effect(
     ),
 );
 
+/** Asks peers the real way: each lists the task with these fields, or is off, and grants any claim. */
+const linkedPeersListing = (
+  taskOn: (environmentId: string) => Record<string, unknown> | null,
+): Layer.Layer<SharedTaskPeerCheck.SharedTaskPeerCheck> => {
+  const off = Effect.fail(
+    new OrchestratorMcpFailure({ code: "orchestration_error", message: "It is off." }),
+  );
+  return SharedTaskPeerCheck.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(PeerLinks.PeerLinks)({
+          enabled: Effect.succeed(true),
+          listStored: Effect.succeed([]),
+          get: (environmentId) =>
+            Effect.succeedSome({
+              environmentId,
+              expiresAt: DateTime.makeUnsafe("2100-01-01T00:00:00Z"),
+            } as never),
+        }),
+        Layer.mock(PeerMcpClient.PeerMcpClient)({
+          call: ({ environmentId }) => {
+            const task = taskOn(environmentId);
+            return task === null
+              ? off
+              : (Effect.succeed({
+                  tasks: [{ scheduledTaskId: "scheduled-task:shared", ...task }],
+                  claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
+                }) as never);
+          },
+          callIfAvailable: ({ environmentId, arguments: args }) =>
+            taskOn(environmentId) === null
+              ? off
+              : (Effect.succeedSome({ holder: (args as { holder: string }).holder }) as never),
+        }),
+      ),
+    ),
+  );
+};
+
 // With the first machine off, the third took the occurrence before over late and is still running
 // it when this one comes due: its run started inside this occurrence's window, but is not this one's.
 it.effect("a late takeover of the occurrence before does not count as this occurrence's run", () =>
   Effect.gen(function* () {
     const launches = yield* Queue.unbounded<unknown>();
     const activated = yield* Deferred.make<void>();
-    const off = Effect.fail(
-      new OrchestratorMcpFailure({ code: "orchestration_error", message: "It is off." }),
-    );
-    const peerCheck = SharedTaskPeerCheck.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Layer.mock(PeerLinks.PeerLinks)({
-            enabled: Effect.succeed(true),
-            listStored: Effect.succeed([]),
-            get: (environmentId) =>
-              Effect.succeedSome({
-                environmentId,
-                expiresAt: DateTime.makeUnsafe("2100-01-01T00:00:00Z"),
-              } as never),
-          }),
-          Layer.mock(PeerMcpClient.PeerMcpClient)({
-            call: ({ environmentId }) =>
-              environmentId === OTHER
-                ? off
-                : (Effect.succeed({
-                    tasks: [
-                      {
-                        scheduledTaskId: "scheduled-task:shared",
-                        lastRun: {
-                          at: iso(DUE - 10 * MINUTE_MS),
-                          // Still working, it would hold this occurrence back instead.
-                          outcome: "completed",
-                          occurrence: iso(DUE - HOUR_MS),
-                        },
-                      },
-                    ],
-                    claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
-                  }) as never),
-            callIfAvailable: ({ environmentId, arguments: args }) =>
-              environmentId === OTHER
-                ? off
-                : (Effect.succeedSome({ holder: (args as { holder: string }).holder }) as never),
-          }),
-        ),
-      ),
+    const peerCheck = linkedPeersListing((environmentId) =>
+      environmentId === OTHER
+        ? null
+        : {
+            lastRun: {
+              at: iso(DUE - 10 * MINUTE_MS),
+              // Still working, it would hold this occurrence back instead.
+              outcome: "completed",
+              occurrence: iso(DUE - HOUR_MS),
+            },
+          },
     );
     yield* withService(
       (service, sql) =>
@@ -2213,6 +2223,53 @@ it.effect("a late takeover of the occurrence before does not count as this occur
       [repoProject, plainProject],
       {
         peerCheck,
+        activation: Deferred.await(activated),
+        launch: (input) =>
+          Queue.offer(launches, input).pipe(Effect.as({ threadId: "thread-1" } as never)),
+      },
+    );
+  }),
+);
+
+it.effect.each([
+  { name: "only holds its run, so this one takes the turn", heldRuns: 1, takes: true },
+  { name: "still works on its run, so this one leaves the turn", heldRuns: 0, takes: false },
+])("a one-machine task whose other machine $name", ({ heldRuns, takes }) =>
+  Effect.gen(function* () {
+    const launches = yield* Queue.unbounded<unknown>();
+    const activated = yield* Deferred.make<void>();
+    yield* withService(
+      (service, sql) =>
+        Effect.gen(function* () {
+          yield* service.upsert(
+            upsertInput({
+              shared: oneMachineShared([HERE_ENVIRONMENT_ID, OTHER]),
+              schedule: { type: "interval", everyMs: HOUR_MS },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const scenario = { sql, ...(yield* watchTicks(service, activated)) };
+          if (takes) {
+            yield* scenario.tick(DUE + 1_000);
+            yield* Queue.take(launches);
+            return;
+          }
+          yield* fireWhenDue(scenario);
+          expect(yield* Queue.size(launches)).toBe(0);
+          const { runs } = yield* service.listRuns({ id: SHARED_TASK_ID });
+          expect(runs).toMatchObject([{ outcome: "skipped", skipReason: "live_run_limit" }]);
+        }).pipe(Effect.scoped),
+      [repoProject, plainProject],
+      {
+        peerCheck: linkedPeersListing(() => ({
+          lastRun: {
+            at: iso(DUE - HOUR_MS),
+            outcome: "working",
+            occurrence: iso(DUE - HOUR_MS),
+          },
+          liveRuns: 1,
+          heldRuns,
+        })),
         activation: Deferred.await(activated),
         launch: (input) =>
           Queue.offer(launches, input).pipe(Effect.as({ threadId: "thread-1" } as never)),
@@ -2478,19 +2535,65 @@ const holdForUpdate = UpdateDrain.pipe(
   ),
 );
 /** The chat of the task's run here, whose turn runs or waits as `run` says. */
-const chatOfRun = (run: Record<string, unknown>, subagents: ReadonlyArray<unknown> = []) =>
+const chatOfRun = (
+  run: Record<string, unknown>,
+  subagents: ReadonlyArray<unknown> = [],
+  pendingBackgroundTasks: ReadonlyArray<unknown> = [],
+) =>
   Effect.succeed({
-    thread: { id: "thread-1", deletedAt: null, updatedAt: DateTime.makeUnsafe(NOW - HOUR_MS) },
+    thread: {
+      id: "thread-1",
+      archivedAt: null,
+      deletedAt: null,
+      updatedAt: DateTime.makeUnsafe(NOW - HOUR_MS),
+      activeProviderThreadId: "provider-1",
+    },
     runs: [{ id: "run-1", ordinal: 1, providerThreadId: "provider-1", ...run }],
-    providerThreads: [{ id: "provider-1", driver: "claudeAgent" }],
+    providerThreads: [{ id: "provider-1", driver: "claudeAgent", pendingBackgroundTasks }],
     subagents,
   } as never);
+const DELEGATED_CHAT = {
+  id: "task-1",
+  origin: "app_owned",
+  driver: "claudeAgent",
+  status: "running",
+  childThreadId: "child",
+};
 
-it.effect("a stalled run is stopped during the update it keeps waiting", () =>
+it.effect.each([
+  { name: "a stalled turn is stopped", run: { status: "running" }, stopped: true },
+  {
+    name: "stalled background work of an ended turn is stopped",
+    run: { status: "completed" },
+    background: [{ kind: "background_task" }],
+    stopped: true,
+  },
+  {
+    name: "a stalled delegated task is stopped",
+    run: { status: "completed" },
+    child: { status: "running" },
+    stopped: true,
+  },
+  {
+    name: "a delegated task the update holds goes on after it",
+    run: { status: "completed" },
+    child: { status: "queued", queueHeldByUpdateDrain: true },
+    stopped: false,
+  },
+  {
+    name: "a start that waits for memory goes on after it",
+    run: { status: "preparing", memoryAdmission: { waitingSince: DateTime.makeUnsafe(NOW) } },
+    stopped: false,
+  },
+])("in an update, $name", ({ run, background, child, stopped }) =>
   Effect.gen(function* () {
     const stops = yield* Ref.make<ReadonlyArray<unknown>>([]);
     const threadManagement = {
-      getThreadRecords: () => chatOfRun({ status: "running" }),
+      getThreadRecords: (threadId: string) =>
+        threadId === "child"
+          ? chatOfRun(child!)
+          : chatOfRun(run, child === undefined ? [] : [DELEGATED_CHAT], background),
+      restartContinuationPending: () => Effect.succeed(false),
       dispatch: (command: { readonly type: string }) =>
         Ref.update(stops, (all) => [...all, command]).pipe(Effect.as({ sequence: 1 } as never)),
     } as Partial<ThreadManagementService.ThreadManagementService["Service"]>;
@@ -2504,10 +2607,25 @@ it.effect("a stalled run is stopped during the update it keeps waiting", () =>
           yield* scenario.sql`
             INSERT INTO orchestration_v2_projection_runs
               (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
-            SELECT 'run-1', thread_id, 1, 'codex', 'running', started_at,
+            SELECT 'run-1', thread_id, 1, 'codex', ${run.status}, started_at,
               json_object('userMessageId', prompt_message_id)
             FROM scheduled_task_runs WHERE task_id = ${SHARED_TASK_ID}
           `;
+          yield* scenario.sql`
+            INSERT INTO orchestration_v2_projection_provider_threads
+              (provider_thread_id, thread_id, provider, status, updated_at, payload_json)
+            VALUES ('provider-1', 'thread-1', 'claudeAgent', 'idle', ${iso(NOW)},
+              ${JSON.stringify({ pendingBackgroundTasks: background ?? [] })})
+          `;
+          if (child !== undefined) {
+            yield* scenario.sql`
+              INSERT INTO orchestration_v2_projection_subagents
+                (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin,
+                  status, updated_at, payload_json)
+              VALUES ('task-1', 'thread-1', 'run-1', 'root', 'claudeAgent', 'child', 'app_owned',
+                'running', ${iso(NOW)}, '{}')
+            `;
+          }
           yield* holdForUpdate;
           // Quiet for an hour and a half: it may still work.
           yield* scenario.tick(NOW + 30 * MINUTE_MS);
@@ -2517,12 +2635,12 @@ it.effect("a stalled run is stopped during the update it keeps waiting", () =>
           // Quiet for two hours on Claude, while its next start still waits for the update.
           yield* scenario.tick(DUE + 1_000);
           yield* scenario.settled;
-          expect(yield* Ref.get(stops)).toEqual([
-            expect.objectContaining({ type: "thread.stop", threadId: "thread-1" }),
-          ]);
+          expect(yield* Ref.get(stops)).toEqual(
+            stopped ? [expect.objectContaining({ type: "thread.stop", threadId: "thread-1" })] : [],
+          );
           expect(yield* Queue.size(scenario.launches)).toBe(0);
           const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
-          expect(runs).toMatchObject([{ outcome: "failed" }]);
+          expect(runs).toMatchObject([{ outcome: stopped ? "failed" : "succeeded" }]);
         }),
       undefined,
       undefined,
@@ -2537,7 +2655,7 @@ it.effect.each([
   {
     name: "a follow-up the update holds",
     run: { status: "queued", queueHeldByUpdateDrain: true },
-    held: 1,
+    held: 0,
     heldInUpdate: 1,
   },
   {

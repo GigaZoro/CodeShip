@@ -8869,6 +8869,14 @@ describe("OrchestratorMcpService provider resolution", () => {
         outcome: "failed",
       },
       {
+        name: "started, thread quiet for as long because it waits for account usage",
+        task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
+        runStatus: "queued",
+        run: { queueWaitingForQuota: true },
+        quietHours: 6,
+        outcome: "working",
+      },
+      {
         name: "started, thread still going behind a queued run someone cancelled",
         task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
         runStatus: "running",
@@ -9013,6 +9021,8 @@ describe("OrchestratorMcpService provider resolution", () => {
                               ({
                                 thread: {
                                   id: "thread:last-run",
+                                  archivedAt: null,
+                                  deletedAt: null,
                                   updatedAt: DateTime.subtract(now, {
                                     hours: "quietHours" in row ? row.quietHours : 0,
                                   }),
@@ -9023,6 +9033,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                                     status: runStatus,
                                     threadId: "thread:last-run",
                                     startedAt: "2026-10-05T01:00:00.000Z",
+                                    ...("run" in row ? row.run : {}),
                                     ...("routedModel" in row
                                       ? {
                                           modelSelection: row.routedModel,

@@ -850,7 +850,7 @@ export const stalledWork = Effect.fnUntraced(function* (
   const seen = new Set<ThreadId>([projection.thread.id]);
   let open = openTasks(projection);
   // Stop has something to end: a turn, the chat's tasks or its background work.
-  const stoppable =
+  const hasWork =
     run !== undefined ||
     open.length > 0 ||
     projection.providerThreads.some((providerThread) =>
@@ -878,13 +878,18 @@ export const stalledWork = Effect.fnUntraced(function* (
     now: DateTime.toEpochMillis(now),
     limitMs,
   });
-  return quietMs === null ? undefined : { quietMs, since: lastActivity, stoppable };
+  if (quietMs === null) return undefined;
+  // Quiet because this machine starts nothing in it: the chat goes on by itself, so Stop would cut
+  // sound work. An update that just ended still reads as one, until it started what it held.
+  const held = yield* waitsForMachine(threadManagement, projection, true);
+  return { quietMs, since: lastActivity, held, stoppable: hasWork && !held };
 });
 
 /**
  * For a chat that still works: whether it and the delegated chats it waits on only wait for this
- * machine, for its update, a repository slot or account usage. A turn, background work, a command
- * and work on another machine go on meanwhile; a queue a person holds waits for that person.
+ * machine, for its update, a repository slot or account usage. Anything else in one of them says
+ * no: a turn, background work, a command or work on another machine goes on meanwhile, another
+ * queued start comes by itself, and a queue a person holds or an archived chat waits for a person.
  */
 export const waitsForMachine = Effect.fnUntraced(function* (
   threadManagement: Pick<ThreadManagementServiceShape, "getThreadRecords">,
@@ -896,31 +901,33 @@ export const waitsForMachine = Effect.fnUntraced(function* (
 ) {
   const seen = new Set<ThreadId>([projection.thread.id]);
   const chats = [projection];
+  // Without an update, a start it held or one that waits for memory gets its turn by itself.
+  const machineHolds = (run: OrchestrationV2Run) =>
+    run.status === "queued"
+      ? run.queueHeldByRepoCap === true ||
+        run.queueWaitingForQuota === true ||
+        (draining && run.queueHeldByUpdateDrain === true)
+      : draining && orchestrationV2RunAwaitsMemory(run);
+  let held = false;
   for (let chat = chats.pop(); chat !== undefined; chat = chats.pop()) {
-    const { runs, subagents, providerThreads } = chat;
-    // The update holds a start that waits for memory; without one, it gets its turn by itself.
-    const awaitsMemory = (run: OrchestrationV2Run) =>
-      draining && orchestrationV2RunAwaitsMemory(run);
+    const { thread, runs, subagents, providerThreads } = chat;
+    const unfinished = runs.filter((run) => !isOrchestrationV2TerminalRunStatus(run.status));
+    const undelivered = deriveUndeliveredDelegatedResults({ subagents, runs }) !== undefined;
+    const open = openTasks(chat);
+    const waits = unfinished.length > 0 || undelivered;
     if (
-      runs.some((run) => isActiveRun(run) && !awaitsMemory(run)) ||
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      !unfinished.every(machineHolds) ||
+      (undelivered && !draining) ||
+      (open.length === 0 && !waits) ||
       providerThreads.some((providerThread) =>
         backgroundWorkHoldsCompletion(providerThread.pendingBackgroundTasks ?? []),
       )
     ) {
       return false;
     }
-    const open = openTasks(chat);
-    const held =
-      runs.some(
-        (run) =>
-          awaitsMemory(run) ||
-          (run.status === "queued" &&
-            (run.queueHeldByUpdateDrain === true ||
-              run.queueHeldByRepoCap === true ||
-              run.queueWaitingForQuota === true)),
-      ) ||
-      (draining && deriveUndeliveredDelegatedResults({ subagents, runs }) !== undefined);
-    if (open.length === 0 && !held) return false;
+    held ||= waits;
     for (const task of open) {
       if (
         task.remoteChild !== undefined ||
@@ -940,7 +947,8 @@ export const waitsForMachine = Effect.fnUntraced(function* (
       );
     }
   }
-  return true;
+  // Chats that only wait for each other wait for nothing this machine would give them.
+  return held;
 });
 
 function latestRestartContinuation(

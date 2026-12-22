@@ -482,7 +482,10 @@ the next time after a run finishes starts as usual.
   tasks those wait on, counts as something happening, and a chat waiting on a
   task that runs on another machine never counts as stalled. The next time
   stops the chat and its delegated tasks, and **Run history** marks that chat's
-  run as failed with the reason.
+  run as failed with the reason. A chat that has been quiet only because its
+  machine holds it, such as for an app update, a repository slot, account usage
+  or memory, also no longer counts, but it is not stopped: it goes on once the
+  wait ends.
 - In a task with Full access, when the provider still asks to approve a step
   (such as Claude editing its own settings), in the chat or in a delegated task
   with Full access it started, the step is declined, because

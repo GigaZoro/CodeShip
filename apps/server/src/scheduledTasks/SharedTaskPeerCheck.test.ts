@@ -283,6 +283,13 @@ it.effect.each([
     liveRuns: 1,
   },
   {
+    name: "a count of more held runs than live ones",
+    lastRun: { at: LATE, outcome: "working", occurrence: PREVIOUS },
+    fields: { liveRuns: 1, heldRuns: 2 },
+    ranOn: null,
+    working: false,
+  },
+  {
     // Held or not, its run of this very occurrence must not start a second time.
     name: "a held run of this occurrence",
     lastRun: { at: OCCURRENCE, outcome: "working", occurrence: OCCURRENCE },

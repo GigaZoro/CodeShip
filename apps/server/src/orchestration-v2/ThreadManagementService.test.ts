@@ -3631,3 +3631,234 @@ it.effect(
     }).pipe(Effect.provide(layerTest));
   },
 );
+
+const QUIET_SINCE = DateTime.makeUnsafe("2026-12-22T00:00:00Z");
+const chatOf = (
+  id: string,
+  runs: ReadonlyArray<Record<string, unknown>>,
+  rest: {
+    readonly tasks?: ReadonlyArray<Record<string, unknown>>;
+    readonly background?: ReadonlyArray<Record<string, unknown>>;
+    readonly archivedAt?: DateTime.Utc;
+  } = {},
+) =>
+  ({
+    thread: {
+      id,
+      archivedAt: rest.archivedAt ?? null,
+      deletedAt: null,
+      updatedAt: QUIET_SINCE,
+      activeProviderThreadId: `${id}:provider`,
+    },
+    runs: runs.map((run, index) => ({
+      id: `${id}:run-${index + 1}`,
+      ordinal: index + 1,
+      providerThreadId: `${id}:provider`,
+      ...run,
+    })),
+    subagents: rest.tasks ?? [],
+    providerThreads: [
+      {
+        id: `${id}:provider`,
+        driver: "claudeAgent",
+        pendingBackgroundTasks: rest.background ?? [],
+      },
+    ],
+  }) as unknown as OrchestrationV2ThreadProjection;
+const DONE = { status: "completed" };
+const HELD_BY_UPDATE = { status: "queued", queueHeldByUpdateDrain: true };
+const HELD_BY_REPO_CAP = { status: "queued", queueHeld: true, queueHeldByRepoCap: true };
+const HELD_BY_PERSON = { status: "queued", queueHeld: true };
+const WAITS_FOR_USAGE = { status: "queued", queueWaitingForQuota: true };
+const WAITS_FOR_MEMORY = {
+  status: "preparing",
+  memoryAdmission: { waitingSince: QUIET_SINCE },
+};
+const waitsOn = (childThreadId: string | null, rest: Record<string, unknown> = {}) => ({
+  id: `task:${childThreadId}`,
+  origin: "app_owned",
+  driver: "claudeAgent",
+  status: "running",
+  childThreadId,
+  ...rest,
+});
+const UNDELIVERED = waitsOn("reported", {
+  status: "completed",
+  runId: "chat:run-1",
+  completionDelivery: { state: "pending" },
+  completedAt: QUIET_SINCE,
+  updatedAt: QUIET_SINCE,
+});
+const readsChats = (chats: ReadonlyArray<OrchestrationV2ThreadProjection>) => ({
+  getThreadRecords: (threadId: ThreadId) =>
+    Effect.succeed(chats.find((chat) => chat.thread.id === threadId)!),
+});
+
+it.effect.each([
+  { name: "a turn that runs", chats: [chatOf("chat", [{ status: "running" }])] },
+  { name: "nothing", chats: [chatOf("chat", [DONE])] },
+  { name: "the update", chats: [chatOf("chat", [HELD_BY_UPDATE])], held: "in update" },
+  { name: "a repository slot", chats: [chatOf("chat", [HELD_BY_REPO_CAP])], held: "always" },
+  { name: "account usage", chats: [chatOf("chat", [WAITS_FOR_USAGE])], held: "always" },
+  { name: "memory", chats: [chatOf("chat", [WAITS_FOR_MEMORY])], held: "in update" },
+  {
+    name: "a start that has its memory",
+    chats: [
+      chatOf("chat", [
+        {
+          ...WAITS_FOR_MEMORY,
+          memoryAdmission: { waitingSince: QUIET_SINCE, admittedAt: QUIET_SINCE },
+        },
+      ]),
+    ],
+  },
+  { name: "a person", chats: [chatOf("chat", [HELD_BY_PERSON])] },
+  {
+    name: "a repository slot and a person",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP, HELD_BY_PERSON])],
+  },
+  {
+    name: "a repository slot, beside a message that starts by itself",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP, { status: "queued" }])],
+  },
+  {
+    name: "a delegated result",
+    chats: [chatOf("chat", [DONE], { tasks: [UNDELIVERED] })],
+    held: "in update",
+  },
+  {
+    name: "a delegated result, beside a message a person sent",
+    chats: [chatOf("chat", [DONE, { status: "queued" }], { tasks: [UNDELIVERED] })],
+  },
+  {
+    name: "a delegated result and a task that waits for a slot",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [UNDELIVERED, waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+    ],
+    held: "in update",
+  },
+  {
+    name: "a task that waits for a slot",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+    ],
+    held: "always",
+  },
+  {
+    name: "a task whose own task waits for usage",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [DONE], { tasks: [waitsOn("grandchild")] }),
+      chatOf("grandchild", [WAITS_FOR_USAGE]),
+    ],
+    held: "always",
+  },
+  {
+    name: "one task that waits for a slot and one that works",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child"), waitsOn("other")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+      chatOf("other", [{ status: "running" }]),
+    ],
+  },
+  {
+    name: "a slot, beside background work it waits for",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP], { background: [{ kind: "background_task" }] })],
+  },
+  {
+    name: "a slot, beside a server it left running",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP], { background: [{ kind: "command" }] })],
+    held: "always",
+  },
+  {
+    name: "a slot and a task on another machine",
+    chats: [
+      chatOf("chat", [HELD_BY_REPO_CAP], {
+        tasks: [waitsOn("remote", { remoteChild: { environmentId: "other" } })],
+      }),
+    ],
+  },
+  {
+    name: "a slot and a command",
+    chats: [
+      chatOf("chat", [HELD_BY_REPO_CAP], {
+        tasks: [waitsOn(null, { command: { command: "vp test" } })],
+      }),
+    ],
+  },
+  {
+    name: "a slot and a task that has no chat yet",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP], { tasks: [waitsOn(null)] })],
+  },
+  {
+    name: "a task in an archived chat, whose queue never starts",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP], { archivedAt: QUIET_SINCE }),
+    ],
+  },
+  {
+    name: "a task that waits for it in turn",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [DONE], { tasks: [waitsOn("chat")] }),
+    ],
+  },
+] satisfies ReadonlyArray<{
+  readonly name: string;
+  readonly chats: ReadonlyArray<OrchestrationV2ThreadProjection>;
+  readonly held?: "always" | "in update";
+}>)("a chat that waits for $name waits for its machine: $held", ({ chats, held }) =>
+  Effect.gen(function* () {
+    const waits = (draining: boolean) =>
+      ThreadManagementService.waitsForMachine(readsChats(chats), chats[0]!, draining);
+    expect({ ordinarily: yield* waits(false), inUpdate: yield* waits(true) }).toEqual({
+      ordinarily: held === "always",
+      inUpdate: held !== undefined,
+    });
+  }),
+);
+
+it.effect.each([
+  { name: "whose turn went quiet", chats: [chatOf("chat", [{ status: "running" }])], held: false },
+  { name: "that waits for memory", chats: [chatOf("chat", [WAITS_FOR_MEMORY])], held: true },
+  {
+    name: "whose task went quiet",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [{ status: "running" }]),
+    ],
+    held: false,
+  },
+  {
+    name: "whose task the update held",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_UPDATE]),
+    ],
+    held: true,
+  },
+  {
+    name: "whose task waits for a slot",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+    ],
+    held: true,
+  },
+])(
+  "Stop may end a chat quiet for two hours unless its machine holds it: $name",
+  ({ chats, held }) =>
+    Effect.gen(function* () {
+      const stalledAfter = (minutes: number) =>
+        ThreadManagementService.stalledWork(
+          readsChats(chats),
+          chats[0]!,
+          DateTime.add(QUIET_SINCE, { minutes }),
+        );
+      expect(yield* stalledAfter(119)).toBeUndefined();
+      expect(yield* stalledAfter(120)).toMatchObject({ held, stoppable: !held });
+    }),
+);

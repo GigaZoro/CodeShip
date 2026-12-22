@@ -288,15 +288,13 @@ const make = Effect.gen(function* () {
         // A version before `lastRun` reports no run it started outside the claims.
         if (task.lastRun === undefined) return yield* unreadable("$.tasks[*].lastRun");
         // A peer without live-run counts reports only whether its last run's chat works.
-        const liveRuns = Math.max(
-          0,
+        const liveRuns =
           (task.liveRuns ??
             (task.lastRun !== null &&
             task.lastRun.outcome === "working" &&
             !counts(task.lastRun.occurrence, task.lastRun.at)
               ? 1
-              : 0)) - (task.heldRuns ?? 0),
-        );
+              : 0)) - (task.heldRuns ?? 0);
         const answered = (
           has: PeerAnswer["has"],
           noWork: PeerAnswer["noWork"] = null,
