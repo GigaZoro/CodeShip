@@ -2062,7 +2062,8 @@ it.live.skipIf(isWindowsHost)(
         yield* Effect.promise(() =>
           expect(verify("0".repeat(64))).rejects.toMatchObject({
             relativePath: copy!.names[0],
-            cause: { safeReason: "Independent backup metadata cannot be verified" },
+            onSavedCopy: true,
+            cause: { safeReason: "file provenance changed" },
           }),
         );
       }),

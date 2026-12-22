@@ -3,6 +3,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import * as NodeStream from "node:stream";
 import * as NodeUtil from "node:util";
 import { expect, it } from "@effect/vitest";
 import { afterEach, vi } from "vite-plus/test";
@@ -29,6 +30,7 @@ import {
   setupProofName,
   writeSetupProof,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
+import { WindowsWorktreeInspectionError } from "../../../../scripts/lib/windows-worktree-files.ts";
 import { layerRealGit } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { makeDriverHoldingIndexRefresh } from "../vcs/GitVcsDriverCore.testkit.ts";
@@ -60,10 +62,15 @@ import {
   releasedWorktree,
 } from "./worktreeRelease.ts";
 
-const inspector = vi.hoisted(() => ({ timesOut: false }));
+type InspectorSpec = { readonly files?: true; readonly copyTo?: string };
+const inspector = vi.hoisted(() => ({
+  /** The error Node reports for an inspection, or undefined to run the inspector. */
+  failure: (_spec: InspectorSpec): Error | undefined => undefined,
+}));
+/** What Node reports when the inspector's own limit of 3 minutes kills it. */
+const killedInspector = () =>
+  Object.assign(new Error("Command failed: /usr/bin/python3"), { killed: true, signal: "SIGTERM" });
 
-// The metadata inspector's own limit is 3 minutes; this gives its caller the error Node reports
-// when the limit kills the inspector.
 vi.mock("node:child_process", async (importOriginal) => {
   const { promisify } = await import("node:util");
   const actual = await importOriginal<typeof import("node:child_process")>();
@@ -71,22 +78,39 @@ vi.mock("node:child_process", async (importOriginal) => {
   const execFile = Object.assign(
     (...args: Parameters<typeof actual.execFile>) => actual.execFile(...args),
     {
-      [promisify.custom]: (...args: Parameters<typeof run>) =>
-        inspector.timesOut && args[0] === "/usr/bin/python3"
-          ? Promise.reject(
-              Object.assign(new Error("Command failed: /usr/bin/python3"), {
-                killed: true,
-                signal: "SIGTERM",
-              }),
-            )
-          : run(...args),
+      [promisify.custom]: (...args: Parameters<typeof run>) => {
+        const spec = args[0] === "/usr/bin/python3" ? args[1]?.[4] : undefined;
+        const failure = spec && inspector.failure(JSON.parse(spec) as InspectorSpec);
+        return failure
+          ? Object.assign(Promise.reject(failure), {
+              child: { stdin: new NodeStream.PassThrough() },
+            })
+          : run(...args);
+      },
     },
   );
   return { ...actual, execFile };
 });
 
+const windows = vi.hoisted(() => ({ refusal: undefined as Error | undefined }));
+
+// Takes the Windows branch, and gives the refusal of its inspector, once a test sets one.
+vi.mock("../../../../scripts/lib/windows-worktree-files.ts", async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import("../../../../scripts/lib/windows-worktree-files.ts")>();
+  return {
+    ...actual,
+    get windowsSetupHost() {
+      return actual.windowsSetupHost || windows.refusal !== undefined;
+    },
+    checkWindowsWorktreeFiles: (...args: Parameters<typeof actual.checkWindowsWorktreeFiles>) =>
+      windows.refusal ? Promise.reject(windows.refusal) : actual.checkWindowsWorktreeFiles(...args),
+  };
+});
+
 afterEach(() => {
-  inspector.timesOut = false;
+  inspector.failure = () => undefined;
+  windows.refusal = undefined;
 });
 
 const layerWorktreeReleaseTest = Layer.merge(
@@ -2367,8 +2391,44 @@ const refusedRelease = (
 
 const couldNotSave = "Could not preserve ignored files by hard link or independent copy: ";
 const savedFileSpan = { operation: "capture", check: "file-backup", path: '"dist/bundle.js"' };
+const verifiedCopySpan = {
+  operation: "verification",
+  check: "independent-copy",
+  path: '"dist/bundle.js"',
+};
 const moveThenRetry =
   "or move it outside the checkout, then retry release-worktree with --save-ignored (or omit --save-ignored / pass --no-save-ignored only if the remaining checkout has no ignored files outside verified setup output).";
+const retrySame = "then retry release-worktree with --save-ignored.";
+const notBackedUp = (reason: string, remedy: string) =>
+  `${couldNotSave}could not back up "dist/bundle.js" (${reason}). ${remedy}`;
+const notVerified = (reason: string, remedy: string) =>
+  `Independent backup no longer matches the original files: independent copy of "dist/bundle.js" could not be verified (${reason}). ${remedy}`;
+
+/** Copies the bundle, as if it had no hard link left to give, and links every other file. */
+const copiedBundle = ({ bundle }: { readonly bundle: string }): typeof BackupLinks.Service => ({
+  limit: async () => 10n,
+  link: async (source, target) => {
+    if (source === bundle) throw Object.assign(new Error("EMLINK"), { code: "EMLINK" });
+    return NodeFSP.link(source, target);
+  },
+});
+/** Setup links are inspected after the bundle is copied and before its copy is checked. */
+const changedAfterCopy = (
+  fixture: { readonly bundle: string },
+  change: () => void | Promise<void>,
+): typeof BackupLinks.Service => {
+  let changed = false;
+  return {
+    ...copiedBundle(fixture),
+    lstat: (async (target, options) => {
+      if (!changed) {
+        changed = true;
+        await change();
+      }
+      return NodeFSP.lstat(target, options as never);
+    }) as typeof NodeFSP.lstat,
+  };
+};
 
 const ignoredBundle = Effect.gen(function* () {
   const fixture = yield* sealedCheckout();
@@ -2396,7 +2456,12 @@ it.live(
       });
       expect(refused).toEqual({
         tag: "WorktreeBackupError",
-        message: `${couldNotSave}could not back up "dist/bundle.js" (EPERM: operation not permitted). Give "dist/bundle.js" to the account that runs this command with chown and clear any immutable flag, ${moveThenRetry}`,
+        message: notBackedUp(
+          "EPERM: operation not permitted",
+          isWindowsHost
+            ? `Give "dist/bundle.js" to the account that runs this command with takeown, ${moveThenRetry}`
+            : `Give "dist/bundle.js" to the user and group that run this command with chown and clear any immutable flag, ${moveThenRetry}`,
+        ),
         span: savedFileSpan,
         retained: [],
       });
@@ -2437,7 +2502,10 @@ it.live("a file replaced while it is saved names itself in the refusal and the k
     });
     expect(refused).toMatchObject({
       tag: "WorktreeBackupError",
-      message: `${couldNotSave}could not back up "dist/bundle.js" (Ignored file has no matching retained link). Stop writers modifying "dist/bundle.js", then retry release-worktree with --save-ignored.`,
+      message: notBackedUp(
+        "Ignored file has no matching retained link",
+        `Stop writers modifying "dist/bundle.js", ${retrySame}`,
+      ),
       span: savedFileSpan,
     });
     // The replaced file's old contents live only in the backup, so its log says which file kept it.
@@ -2462,15 +2530,154 @@ it.live.skipIf(isWindowsHost)(
               fixture.bundle,
             ]),
       );
-      const refused = yield* refusedRelease(fixture, {
-        limit: async () => 1n,
-        link: NodeFSP.link,
-      });
-      expect(refused).toEqual({
+      expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toEqual({
         tag: "WorktreeBackupError",
-        message: `${couldNotSave}could not back up "dist/bundle.js" (Independent file backup could not preserve metadata). Clear the access control list, file flags and extended attributes on "dist/bundle.js" ${moveThenRetry}`,
+        message: isDarwinHost
+          ? notBackedUp(
+              "extended attributes",
+              `Clear the extended attributes on "dist/bundle.js", ${moveThenRetry}`,
+            )
+          : notBackedUp(
+              "extended attributes or ACL",
+              `Clear the access control list and extended attributes on "dist/bundle.js", ${moveThenRetry}`,
+            ),
         span: savedFileSpan,
         retained: [],
+      });
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(!isLinuxHost)("a file still open for writing asks to stop its writer", () =>
+  Effect.gen(function* () {
+    const fixture = yield* ignoredBundle;
+    yield* Effect.acquireRelease(
+      Effect.promise(() => NodeFSP.open(fixture.bundle, "r+")),
+      (writer) => Effect.promise(() => writer.close()),
+    );
+    expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toEqual({
+      tag: "WorktreeBackupError",
+      message: notBackedUp(
+        "open for writing in another program",
+        `Stop writers modifying "dist/bundle.js", ${retrySame}`,
+      ),
+      span: savedFileSpan,
+      retained: [],
+    });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)("permission bits that a copy cannot keep are named to clear", () =>
+  Effect.gen(function* () {
+    const fixture = yield* ignoredBundle;
+    yield* fixture.fs.chmod(fixture.bundle, 0o2644);
+    expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toEqual({
+      tag: "WorktreeBackupError",
+      message: notBackedUp(
+        "setuid, setgid or sticky bit",
+        `Clear the setuid, setgid and sticky bits on "dist/bundle.js", ${moveThenRetry}`,
+      ),
+      span: savedFileSpan,
+      retained: [],
+    });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+const otherGroup = process.getgroups?.().find((group) => group !== process.getegid?.());
+
+it.live.skipIf(otherGroup === undefined)(
+  "a file of another group is given to the group that saves it",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* ignoredBundle;
+      yield* Effect.promise(() => NodeFSP.chown(fixture.bundle, process.geteuid!(), otherGroup!));
+      expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toMatchObject({
+        message: notBackedUp(
+          "owned by another account or group",
+          `Give "dist/bundle.js" to the user and group that run this command with chown and clear any immutable flag, ${moveThenRetry}`,
+        ),
+        span: savedFileSpan,
+      });
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)("a full disk is named instead of the file it stopped", () =>
+  Effect.gen(function* () {
+    const fixture = yield* ignoredBundle;
+    inspector.failure = ({ copyTo }) =>
+      copyTo === undefined
+        ? undefined
+        : Object.assign(new Error("Command failed: /usr/bin/python3"), {
+            code: 1,
+            stderr: JSON.stringify({
+              file: 0,
+              onSavedCopy: true,
+              reason: "ENOSPC: No space left on device",
+              fix: { code: "ENOSPC" },
+            }),
+          });
+    expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toEqual({
+      tag: "WorktreeBackupError",
+      message: notBackedUp(
+        "saved copy: ENOSPC: No space left on device",
+        `Free disk space on the volume that holds the T3 home, ${retrySame}`,
+      ),
+      span: savedFileSpan,
+      retained: [],
+    });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)("a missing inspector is named instead of a file", () =>
+  Effect.gen(function* () {
+    const fixture = yield* ignoredBundle;
+    inspector.failure = ({ copyTo }) =>
+      copyTo === undefined
+        ? undefined
+        : Object.assign(new Error("spawn /usr/bin/python3 EACCES"), { code: "EACCES" });
+    expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toMatchObject({
+      message: notBackedUp(
+        "POSIX metadata inspector failed (EACCES)",
+        `Check that /usr/bin/python3 runs on this machine, ${retrySame}`,
+      ),
+    });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "metadata that a copy takes from the T3 home is cleared there, not in the checkout",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* ignoredBundle;
+      const state = fixture.path.join(fixture.root, "state");
+      yield* fixture.fs.makeDirectory(state);
+      yield* Effect.promise(() =>
+        isDarwinHost
+          ? runFile("/bin/chmod", [
+              "+a",
+              "everyone allow read,file_inherit,directory_inherit",
+              state,
+            ])
+          : runFile("python3", [
+              "-c",
+              // The five entries of a default ACL that also lets one more user read.
+              `import os, struct, sys
+acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in (
+    (1, 7, 0xffffffff), (2, 4, 12345), (4, 5, 0xffffffff), (16, 5, 0xffffffff), (32, 5, 0xffffffff)))
+os.setxattr(sys.argv[1], "system.posix_acl_default", acl)`,
+              state,
+            ]),
+      );
+      expect(yield* refusedRelease(fixture, copiedBundle(fixture))).toMatchObject({
+        message: isDarwinHost
+          ? notBackedUp(
+              "saved copy: extended ACL",
+              `Clear the access control list on the T3 home release directory, ${retrySame}`,
+            )
+          : notBackedUp(
+              "saved copy: extended attributes or ACL",
+              `Clear the access control list and extended attributes on the T3 home release directory, ${retrySame}`,
+            ),
+        span: savedFileSpan,
       });
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
@@ -2480,25 +2687,80 @@ it.live.skipIf(isWindowsHost)(
   () =>
     Effect.gen(function* () {
       const fixture = yield* ignoredBundle;
-      let changed = false;
-      const refused = yield* refusedRelease(fixture, {
-        limit: async () => 1n,
-        link: NodeFSP.link,
-        // Setup links are inspected after every file is copied and before the copies are checked.
-        lstat: (async (target, options) => {
-          if (!changed) {
-            changed = true;
-            await NodeFSP.appendFile(fixture.bundle, " and more");
-          }
-          return NodeFSP.lstat(target, options as never);
-        }) as typeof NodeFSP.lstat,
-      });
+      const refused = yield* refusedRelease(
+        fixture,
+        changedAfterCopy(fixture, () => NodeFSP.appendFile(fixture.bundle, " and more")),
+      );
       expect(refused).toMatchObject({
         tag: "WorktreeBackupError",
-        message:
-          'Independent backup no longer matches the original files: independent copy of "dist/bundle.js" could not be verified (Independent backup identity changed). Stop writers modifying "dist/bundle.js", then retry release-worktree with --save-ignored.',
-        span: { ...savedFileSpan, operation: "verification", check: "independent-copy" },
+        message: notVerified(
+          "Independent backup identity changed",
+          `Stop writers modifying "dist/bundle.js", ${retrySame}`,
+        ),
+        span: verifiedCopySpan,
       });
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(!isLinuxHost)(
+  "a file opened for writing after its copy asks to stop its writer",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* ignoredBundle;
+      let writer: NodeFSP.FileHandle | undefined;
+      yield* Effect.addFinalizer(() => Effect.promise(async () => writer?.close()));
+      const refused = yield* refusedRelease(
+        fixture,
+        changedAfterCopy(fixture, async () => {
+          writer = await NodeFSP.open(fixture.bundle, "r+");
+        }),
+      );
+      expect(refused).toMatchObject({
+        message: notVerified(
+          "open for writing in another program",
+          `Stop writers modifying "dist/bundle.js", ${retrySame}`,
+        ),
+        span: verifiedCopySpan,
+      });
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "a Windows refusal names its file and what to clear, not a writer to stop",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* ignoredBundle;
+      const refused = yield* refusedRelease(
+        fixture,
+        changedAfterCopy(fixture, () => {
+          windows.refusal = new WindowsWorktreeInspectionError("private-stream", {
+            entryPath: "dist/bundle.js",
+          });
+        }),
+      );
+      expect(refused).toMatchObject({
+        message: notVerified(
+          "private-stream at dist/bundle.js",
+          `Clear the alternate data streams on "dist/bundle.js", or move it outside the checkout, ${retrySame}`,
+        ),
+        span: verifiedCopySpan,
+      });
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "a hold says which files a timed-out backup check had reached and what to look at",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* ignoredBundle;
+      yield* queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+        Effect.provideService(BackupLinks, copiedBundle(fixture)),
+      );
+      const request = yield* readQueuedRequest(fixture.checkout);
+      inspector.failure = ({ files }) => (files ? killedInspector() : undefined);
+      expect(yield* releaseHold(request, fixture.project)).toBe(
+        "comparing ignored files with their preserved copy timed out (Independent backup no longer matches the original files: independent copy of ignored files could not be verified (timed out). Check for a slow disk or mount under ignored files, then retry release-worktree with --save-ignored.)",
+      );
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
@@ -2509,11 +2771,11 @@ it.live.skipIf(isWindowsHost)(
       const fixture = yield* sealedCheckout();
       yield* queueRelease(fixture, "finished", { saveIgnored: false });
       const request = yield* readQueuedRequest(fixture.checkout);
-      inspector.timesOut = true;
+      inspector.failure = killedInspector;
       expect(yield* releaseHold(request, fixture.project)).toBe(
         "verifying standard setup output timed out",
       );
-      inspector.timesOut = false;
+      inspector.failure = () => undefined;
       expect(yield* releaseHold(request, fixture.project)).toBeNull();
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
