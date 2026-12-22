@@ -252,7 +252,13 @@ import * as DatabaseStorage from "./persistence/DatabaseStorage.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { makePrepareTerminalLaunch } from "./workspace/WorkspaceGuard.ts";
-import { withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
+import { managedWorktreesDirectories, isFilesystemRoot } from "./worktreesDirectory.ts";
+import {
+  withWorkspaceProcessStart,
+  withWorkspaceStreamStart,
+  resolveWorkspacePath,
+  foldedWorkspacePath,
+} from "./workspace/workspaceLease.ts";
 import { terminalOutputStream, withOutputWindow } from "./terminal/OutputProtocol.ts";
 import { withSocketHeartbeat } from "./socketHeartbeat.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
@@ -1692,6 +1698,37 @@ export const layerWsRpc = (
       const serverSettings = yield* ServerSettings.ServerSettingsService;
       const sharedSettings = yield* SharedSettings.SharedSettings;
 
+      const guardDirectRemoval = Effect.fn("Ws.guardDirectRemoval")(function* (input: {
+        cwd: string;
+        path: string;
+      }) {
+        const path = yield* Path.Path;
+        const refuse = new GitCommandError({
+          operation: "GitWorkflow.removeWorktree",
+          command: "git worktree remove",
+          cwd: input.cwd,
+          detail: "Managed checkouts are released automatically after owner and recovery checks.",
+        });
+        if (!path.isAbsolute(input.path) || path.resolve(input.path) !== input.path)
+          return yield* refuse;
+        const settings = yield* serverSettings.getSettings.pipe(Effect.mapError(() => refuse));
+        const roots = managedWorktreesDirectories(
+          settings,
+          config.worktreesDir,
+          path,
+          yield* HostProcess.HomeDirectory,
+        );
+        const candidate = yield* resolveWorkspacePath(input.path).pipe(
+          Effect.mapError(() => refuse),
+        );
+        for (const root of roots) {
+          const real = yield* resolveWorkspacePath(root).pipe(Effect.mapError(() => refuse));
+          if (isFilesystemRoot(real, path)) continue;
+          const within = (target: string, base: string) =>
+            foldedWorkspacePath(target + path.sep).startsWith(foldedWorkspacePath(base + path.sep));
+          if (within(candidate, real) || within(input.path, root)) return yield* refuse;
+        }
+      });
       const hostEnvironment = yield* HostProcess.Environment;
       const hostPlatform = yield* HostProcess.Platform;
       const secretResolver = yield* SecretResolver.SecretResolver;
@@ -2003,6 +2040,28 @@ export const layerWsRpc = (
         const environment = yield* serverEnvironment.getDescriptor;
         const auth = yield* serverAuth.getDescriptor();
         const scratchWorkspaceRoot = yield* managedFolders.scratchRoot;
+        const managedWorktreesRoots = yield* Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const configured = managedWorktreesDirectories(
+            currentSettings,
+            config.worktreesDir,
+            path,
+            yield* HostProcess.HomeDirectory,
+          );
+          const resolved: Array<string> = [];
+          const seen = new Set<string>();
+          for (const root of configured) {
+            const real = yield* resolveWorkspacePath(root).pipe(Effect.orElseSucceed(() => root));
+            for (const candidate of [root, real]) {
+              if (!candidate || isFilesystemRoot(candidate, path)) continue;
+              const key = foldedWorkspacePath(candidate);
+              if (seen.has(key)) continue;
+              seen.add(key);
+              resolved.push(candidate);
+            }
+          }
+          return resolved;
+        });
         const lastEventLoopStall = yield* eventLoopMonitor.latestNoticeableStall;
         const discovery = yield* resolveOpenDiscoveryForConfig({
           editors: externalLauncher.resolveAvailableEditors(),
@@ -2086,6 +2145,7 @@ export const layerWsRpc = (
             onSome: (root) => ({ scratchWorkspaceRoot: root }),
           }),
           newProjectsRoot: managedFolders.namedProjectsRoot,
+          ...(managedWorktreesRoots.length > 0 ? { managedWorktreesRoots } : {}),
           ...(lastEventLoopStall === undefined ? {} : { lastEventLoopStall }),
           serverTime: DateTime.formatIso(yield* DateTime.now),
         };
@@ -3477,7 +3537,7 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.projectsReadFile]: (input) =>
-          workspaceFileSystem.readFile(input).pipe(
+          withWorkspaceProcessStart(workspaceFileSystem.readFile(input), [input.cwd]).pipe(
             Effect.mapError(
               (cause) =>
                 new ProjectReadFileError({
@@ -3488,7 +3548,7 @@ export const layerWsRpc = (
             ),
           ),
         [WS_METHODS.projectsWriteFile]: (input) =>
-          workspaceFileSystem.writeFile(input).pipe(
+          withWorkspaceProcessStart(workspaceFileSystem.writeFile(input), [input.cwd]).pipe(
             Effect.mapError(
               (cause) =>
                 new ProjectWriteFileError({
@@ -3748,7 +3808,12 @@ export const layerWsRpc = (
               Effect.flatMap((removed) =>
                 removed ? Effect.void : gitWorkflow.removeWorktree(input),
               ),
-              (removal) => withWorkspaceProcessStart(removal, [input.path], { subtree: true }),
+              (removal) =>
+                withWorkspaceProcessStart(
+                  guardDirectRemoval(input).pipe(Effect.andThen(removal)),
+                  [input.path],
+                  { subtree: true },
+                ),
               // No project-root refresh here: the client awaits vcs.refreshStatus right after, and a
               // second refresh would queue behind this one and reread an unchanged repository.
               // Subscribers of the removed checkout learn it is no longer a repository.
@@ -3781,23 +3846,37 @@ export const layerWsRpc = (
         [WS_METHODS.reviewGetDiffPreview]: (input) => review.getDiffPreview(input),
         [WS_METHODS.reviewGetDiffFileContents]: (input) => review.getDiffFileContents(input),
         [WS_METHODS.terminalOpen]: (input) =>
-          prepareTerminalLaunch(input).pipe(
-            Effect.flatMap((launch) =>
-              terminalManager
-                .open(launch.input)
-                .pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, launch.recover)),
-            ),
-          ),
-        [WS_METHODS.terminalAttach]: (input, metadata) =>
-          Stream.unwrap(
+          withWorkspaceProcessStart(
             prepareTerminalLaunch(input).pipe(
-              Effect.map((launch) =>
+              Effect.flatMap((launch) =>
                 terminalManager
-                  .attachOutputStream(launch.input, terminalViewerId(metadata))
-                  .pipe(Stream.provideService(TerminalManager.TerminalCwdRecovery, launch.recover)),
+                  .open(launch.input)
+                  .pipe(Effect.provideService(TerminalManager.TerminalCwdRecovery, launch.recover)),
               ),
             ),
+            [input.cwd, input.worktreePath ?? input.cwd],
           ),
+        [WS_METHODS.terminalAttach]: (input, metadata) =>
+          // Without a cwd an attachment can only observe an existing session.
+          input.cwd === undefined
+            ? terminalManager.attachOutputStream(input, terminalViewerId(metadata))
+            : withWorkspaceStreamStart(
+                Stream.unwrap(
+                  prepareTerminalLaunch(input).pipe(
+                    Effect.map((launch) =>
+                      terminalManager
+                        .attachOutputStream(launch.input, terminalViewerId(metadata))
+                        .pipe(
+                          Stream.provideService(
+                            TerminalManager.TerminalCwdRecovery,
+                            launch.recover,
+                          ),
+                        ),
+                    ),
+                  ),
+                ),
+                [input.cwd, input.worktreePath ?? input.cwd],
+              ),
         [WS_METHODS.terminalWrite]: (input, metadata) =>
           terminalManager.write(input, terminalViewerId(metadata)),
         [WS_METHODS.terminalResize]: (input, metadata) =>
