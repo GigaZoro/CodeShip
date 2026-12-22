@@ -47,6 +47,8 @@ const runPath = `actions/workflows/release-fork.yml/runs?branch=main&head_sha=${
 const jobsPath = (id) => `actions/runs/${id}/jobs?filter=all&per_page=100&page=`;
 const artifactsPath = (id) => `actions/runs/${id}/artifacts?per_page=100&page=1`;
 const buildRunsPath = `actions/workflows/release-fork-macos-build.yml/runs?event=workflow_dispatch&head_sha=${sha}&per_page=100&page=1`;
+const recentBuildRunsPath =
+  "actions/workflows/release-fork-macos-build.yml/runs?event=workflow_dispatch&per_page=100";
 const page = (field, items) => ({ total_count: items.length, [field]: items });
 
 /** Answers the GitHub API from `responses`, by path within the repository. */
@@ -188,6 +190,13 @@ test("a macOS build starts from the furthest stage an earlier build finished", (
   const verifyMissed = macJob("Verify", "cancelled", [], noRunner);
   const verifyFailed = macJob("Verify", "failure");
   const fresh = { startStage: "build-verify", sourceRun: 42 };
+  // Preflight gives every build of a round a copy of the same input. The builds that lose
+  // the round, by a miss or by a cancel on their Mac, keep that copy and prove nothing.
+  const stopped = { conclusion: "cancelled", steps: [] };
+  const beside = (artifact, job) => [
+    [{ conclusion: "cancelled" }, [artifact], [macJob(job, "cancelled", [], stopped)]],
+    [{ conclusion: "failure" }, [artifact], [macJob(job, "cancelled", [], noRunner)]],
+  ];
 
   // Each build is [run fields, artifacts, jobs], newest first.
   for (const [name, builds, expected] of [
@@ -216,8 +225,53 @@ test("a macOS build starts from the furthest stage an earlier build finished", (
     ],
     [
       "Verify failed",
-      [[{}, [stage, app], [signed, verifyFailed]]],
-      { startStage: "sign", sourceRun: 60 },
+      [
+        [{}, [stage, app], [signed, verifyFailed]],
+        [{}, [stage], [built, signMissed]],
+      ],
+      { startStage: "sign", sourceRun: 59 },
+    ],
+    [
+      "Verify failed beside builds that lost the round",
+      [
+        ...beside(app, "Verify"),
+        [{}, [app], [verifyFailed]],
+        [{}, [stage, app], [signed, verifyMissed]],
+        [{}, [stage], [built, signMissed]],
+      ],
+      { startStage: "sign", sourceRun: 56 },
+    ],
+    [
+      "Verify failed and its copy of the app expired first",
+      [
+        [{}, [], [verifyFailed]],
+        [{}, [stage, app], [signed, verifyMissed]],
+        [{}, [stage], [built, signMissed]],
+      ],
+      { startStage: "sign", sourceRun: 58 },
+    ],
+    [
+      "Sign failed beside builds that lost the round",
+      [
+        ...beside(stage, "Sign macOS arm64"),
+        [{}, [stage], [signFailed]],
+        [{}, [stage], [built, signMissed]],
+      ],
+      fresh,
+    ],
+    [
+      "launched beside builds that lost the round",
+      [
+        ...beside(app, "Verify"),
+        [{}, [app], [verified]],
+        [{}, [stage, app], [signed, verifyMissed]],
+      ],
+      { startStage: "attach", sourceRun: 58 },
+    ],
+    [
+      "every build of a round lost it",
+      [...beside(app, "Verify"), [{}, [stage, app], [signed, verifyMissed]]],
+      { startStage: "verify", sourceRun: 58 },
     ],
     [
       "crashed on launch",
@@ -292,7 +346,8 @@ function fakeGitHub({ events = [], latest = () => tag } = {}) {
       if (path === releasePath) return release;
       if (path === "actions/runs/42") return run;
       if (path === artifactsPath(42)) return page("artifacts", [bundle]);
-      if (path === buildRunsPath) return page("workflow_runs", [...runs.values()]);
+      if (path === buildRunsPath || path === recentBuildRunsPath)
+        return page("workflow_runs", [...runs.values()]);
       assert.ok(build, `Unexpected API request ${path}`);
       const item = runs.get(Number(build[1]));
       if (build[2] === "jobs") return page("jobs", item.jobs);
@@ -394,6 +449,68 @@ test("a macOS build asks every pool at once and keeps the first that gets a Mac"
   const winner = await fake.build();
   assert.equal(fake.runs.get(winner).runner, second);
   assert.deepEqual(fake.log, [...askAll, `cancel ${first}`, `cancel ${third}`]);
+});
+
+test("a build whose request reported an error is stopped once another build has a Mac", async () => {
+  const fake = fakeGitHub({
+    events: [() => {}, ({ serve }) => serve(second), ({ finish }) => finish(second, "success")],
+  });
+  const { dispatchBuild } = fake.github;
+  let answered = false;
+  fake.github.dispatchBuild = (...args) => {
+    const id = dispatchBuild(...args);
+    if (answered) return id;
+    answered = true;
+    throw new GitHubApiError("HTTP 502");
+  };
+  const winner = await fake.build();
+  assert.equal(fake.runs.get(winner).runner, second);
+  assert.deepEqual(fake.log, [
+    `ask ${first}`,
+    ...askAll,
+    `cancel ${first}`,
+    `cancel ${first}`,
+    `cancel ${third}`,
+  ]);
+});
+
+test("a pool whose new attempt appears after another build has a Mac is stopped", async () => {
+  const fake = fakeGitHub({
+    events: [
+      ({ miss }) => miss(second),
+      ({ serve }) => serve(first),
+      ({ restart }) => restart(second),
+      ({ finish }) => finish(first, "success"),
+    ],
+  });
+  const winner = await fake.build();
+  assert.equal(fake.runs.get(winner).runner, first);
+  assert.deepEqual(fake.log, [
+    ...askAll,
+    `ask ${second} again`,
+    `cancel ${third}`,
+    `cancel ${second}`,
+  ]);
+});
+
+test("a build that GitHub refuses to stop does not cost the release its Mac app", async () => {
+  const fake = fakeGitHub({
+    events: [
+      ({ serve }) => serve(second, "2026-11-24T08:30:05Z"),
+      // A build that lost shows a Mac it got moments earlier.
+      ({ serve }) => serve(first, "2026-11-24T08:30:01Z"),
+      ...Array.from({ length: 20 }, () => () => {}),
+      ({ finish }) => finish(second, "success"),
+    ],
+  });
+  const { cancel } = fake.github;
+  fake.github.cancel = (id) => {
+    if (fake.runs.get(id).runner === third) throw new GitHubApiError("HTTP 500");
+    cancel(id);
+  };
+  const winner = await fake.build();
+  assert.equal(fake.runs.get(winner).runner, second);
+  assert.deepEqual(fake.log, [...askAll, `cancel ${first}`]);
 });
 
 test("a pool that had no Mac is asked again, once per missed attempt", async () => {
@@ -519,12 +636,11 @@ test("a run that ends early cancels every unfinished build", () => {
   const cancelled = [];
   const github = {
     api: answering({
-      "actions/workflows/release-fork-macos-build.yml/runs?event=workflow_dispatch&per_page=100":
-        page("workflow_runs", [
-          { id: 603, status: "queued" },
-          { id: 602, status: "in_progress" },
-          { id: 601, status: "completed" },
-        ]),
+      [recentBuildRunsPath]: page("workflow_runs", [
+        { id: 603, status: "queued" },
+        { id: 602, status: "in_progress" },
+        { id: 601, status: "completed" },
+      ]),
     }),
     cancel: (id) => {
       cancelled.push(id);

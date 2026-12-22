@@ -52,7 +52,13 @@ const Workflow = Schema.Struct({
         Schema.NullOr(
           Schema.Struct({
             inputs: Schema.optional(
-              Schema.Record(Schema.String, Schema.Struct({ type: Schema.String })),
+              Schema.Record(
+                Schema.String,
+                Schema.Struct({
+                  type: Schema.String,
+                  options: Schema.optional(Schema.Array(Schema.String)),
+                }),
+              ),
             ),
           }),
         ),
@@ -319,11 +325,14 @@ describe("fork release", () => {
       "run-name: Release (fork) macOS build v${{ inputs.version }} on ${{ inputs.runner }}\n",
     );
     expect(jobs.desktop_mac_arm64!.name).toBe("Desktop macOS arm64");
-    expect(Object.keys(on!.workflow_dispatch!.inputs!)).toEqual([
-      "version",
-      "runner",
-      "sign_runner",
-    ]);
+    const inputs = on!.workflow_dispatch!.inputs!;
+    expect(Object.keys(inputs)).toEqual(["version", "runner", "sign_runner"]);
+    // GitHub refuses a value outside a choice, so no caller can send a job to another machine.
+    expect(inputs.runner).toMatchObject({ type: "choice", options: images });
+    expect(inputs.sign_runner).toMatchObject({
+      type: "choice",
+      options: [...new Set(MACOS_POOLS.map(({ signRunner }) => signRunner))],
+    });
   });
 
   it("signs only what the published release leads to", () => {

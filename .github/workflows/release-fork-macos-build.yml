@@ -16,11 +16,13 @@ on:
       runner:
         description: "Hosted ARM64 image for Build and Verify."
         required: true
-        type: string
+        type: choice
+        options: [macos-26, macos-15, xcode-27]
       sign_runner:
         description: "Hosted Intel image for Sign, which runs while the ARM64 runner waits."
         required: true
-        type: string
+        type: choice
+        options: [macos-26-intel, macos-15-intel]
 
 permissions:
   # Preflight copies the build's input from another run.

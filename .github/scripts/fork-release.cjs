@@ -221,6 +221,17 @@ function failedOnRunner(job) {
   return job.conclusion === "failure" && Boolean(job.runner_id);
 }
 
+/**
+ * The apps a build run made itself. The builds of one round also hold copies of the same input,
+ * and a copy does not show that the app failed in the build that got the Mac.
+ */
+function madeHere(jobs) {
+  return {
+    unsigned: jobs.some((job) => job.name === BUILD_VERIFY_JOB_NAME && Boolean(job.runner_id)),
+    signed: jobs.some((job) => job.name === SIGN_JOB_NAME && job.conclusion === "success"),
+  };
+}
+
 function launchesTheApp(job) {
   return (
     job.name === VERIFY_JOB_NAME ||
@@ -259,18 +270,17 @@ function macosStagePlan(
   let unsignedRun;
   for (const { id } of builds) {
     const artifacts = availableArtifacts(repo, id, api, now);
-    const signed = artifacts.includes(MACOS_STAGE_ARTIFACTS.verify);
-    const unsigned = artifacts.includes(MACOS_STAGE_ARTIFACTS.sign);
-    if (!signed && !unsigned) continue;
+    const hasSigned = artifacts.includes(MACOS_STAGE_ARTIFACTS.verify);
+    const hasUnsigned = artifacts.includes(MACOS_STAGE_ARTIFACTS.sign);
     const jobs = listPages(api, `${repo}/actions/runs/${id}/jobs`, "jobs");
     const launches = jobs.filter(launchesTheApp);
-    if (signed && launches.some((job) => job.conclusion === "success"))
+    if (hasSigned && launches.some((job) => job.conclusion === "success"))
       return startFrom("attach", id);
-    const signFailedHere = jobs.some((job) => job.name === SIGN_JOB_NAME && failedOnRunner(job));
     launchFailed ||= launches.some(failedOnRunner);
-    signFailed ||= signFailedHere;
-    if (signed && !launchFailed && !signFailedHere) return startFrom("verify", id);
-    if (unsigned && !signFailed) unsignedRun ??= id;
+    signFailed ||= jobs.some((job) => job.name === SIGN_JOB_NAME && failedOnRunner(job));
+    const made = madeHere(jobs);
+    if (hasSigned && made.signed && !launchFailed) return startFrom("verify", id);
+    if (hasUnsigned && made.unsigned && !signFailed) unsignedRun ??= id;
   }
   if (unsignedRun) return startFrom("sign", unsignedRun);
   if (
@@ -328,7 +338,7 @@ async function buildMacos(tag, sha, options) {
     };
   }
 
-  /** The build that got the first Mac, once one did. Every pass repeats safely after an API failure. */
+  /** The build that got the first Mac, once one did. */
   function firstServedBuild() {
     const requests = new Set(MACOS_POOLS.map((pool) => ({ pool, run: undefined, attempt: 1 })));
     const broken = [];
@@ -348,8 +358,6 @@ async function buildMacos(tag, sha, options) {
         )
         .sort((a, b) => a.at - b.at || a.run - b.run);
       if (first) {
-        for (const { request, build } of asked)
-          if (request.run !== first.run && build.status !== "completed") github.cancel(request.run);
         console.error(`::notice::${first.label} serves the build: ${runUrl(first.run)}`);
         return first.run;
       }
@@ -376,6 +384,19 @@ async function buildMacos(tag, sha, options) {
     });
   }
 
+  /**
+   * Stops the builds that lost. GitHub can report an error for a request it accepted, or show a
+   * new attempt late, so this repeats. A build that it cannot stop must not end the one kept.
+   */
+  function stopOthers(keep) {
+    try {
+      cancelMacosBuilds({ repository, github, keep });
+    } catch (error) {
+      if (!(error instanceof GitHubApiError)) throw error;
+      console.error(`::warning::${error.message}`);
+    }
+  }
+
   for (;;) {
     const plan = await poll(() =>
       macosStagePlan(tag, sha, { repository, defaultBranch, api, now: options.now }),
@@ -383,6 +404,7 @@ async function buildMacos(tag, sha, options) {
     if (plan.startStage === "attach") return plan.sourceRun;
     const id = await firstServedBuild();
     const build = await poll(() => {
+      stopOthers(id);
       const current = readBuild(id);
       return current.status === "completed" ? current : undefined;
     });
@@ -398,22 +420,24 @@ async function buildMacos(tag, sha, options) {
   }
 }
 
-/** Only one release run builds at a time, so every unfinished build is its own. */
-function cancelMacosBuilds({ repository, github }) {
+/** Only one release run builds at a time, so every unfinished build but `keep` is its own to stop. */
+function cancelMacosBuilds({ repository, github, keep }) {
   const { workflow_runs: runs } = github.api(
     `repos/${repository}/actions/workflows/${MACOS_BUILD_WORKFLOW}/runs?event=workflow_dispatch&per_page=100`,
   );
   const failures = [];
   for (const run of runs) {
-    if (run.status === "completed") continue;
+    if (run.status === "completed" || run.id === keep) continue;
     try {
       github.cancel(run.id);
     } catch (error) {
+      if (!(error instanceof GitHubApiError)) throw error;
       failures.push(error);
     }
   }
-  if (failures.length > 0)
-    throw new AggregateError(failures, failures.map((error) => error.message).join(" "));
+  if (failures.length > 0) {
+    throw new GitHubApiError(failures.map((error) => error.message).join(" "), { cause: failures });
+  }
 }
 
 function githubActions(repository) {
