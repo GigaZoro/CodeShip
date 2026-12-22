@@ -876,7 +876,8 @@ its partial backup. The refusal names the entry by its path inside the checkout,
 wrong with it (such as a nested repository, an extra extended attribute like macOS's
 `com.apple.metadata:com_apple_backup_excludeItem`, a directory ACL or flag, a special file, the
 entry limit, a file your account may not link, a full disk, or a file that changed while it was
-saved), and gives the step that clears it. When the reason starts with `saved copy`, the file in the
+saved), and gives the step that clears it. When the step gives a choice, moving the entry outside
+the checkout always clears its refusal. When the reason starts with `saved copy`, the file in the
 checkout is fine: the problem is in the T3 home release directory, `worktree-releases` inside the
 T3 home's state folder, for example an access control list that every new copy inherits.
 

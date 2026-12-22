@@ -138,7 +138,12 @@ describe("Windows worktree inspection", () => {
         "unsupported-attributes",
         "entry-owner",
         "open-entry/5",
+        "open-entry/2",
         "open-entry/32",
+        "read-streams/33",
+        "read-streams/1117",
+        "read-extended-attributes/-1073741790",
+        "reparse-point",
         "powershell-bootstrap",
       ].map((check) => {
         const { clearing, tool, code } = new WindowsWorktreeInspectionError(check);
@@ -151,7 +156,12 @@ describe("Windows worktree inspection", () => {
       "unsupported-attributes": "unsupported file attributes",
       "entry-owner": "EPERM",
       "open-entry/5": "EACCES",
+      "open-entry/2": undefined,
       "open-entry/32": undefined,
+      "read-streams/33": undefined,
+      "read-streams/1117": "EIO",
+      "read-extended-attributes/-1073741790": "EIO",
+      "reparse-point": "EIO",
       "powershell-bootstrap": "Windows PowerShell",
     });
   });

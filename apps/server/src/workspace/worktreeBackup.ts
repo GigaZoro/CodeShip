@@ -347,11 +347,11 @@ const copyGroup = async (
   const retained = await regular(target);
   at(names[0]);
   if (retained.dev !== stat.dev) throw checkError("on another filesystem", { code: "EXDEV" });
-  if (retained.uid !== stat.uid || retained.gid !== stat.gid)
-    throw checkError("owned by another account or group", { code: "EPERM" });
   if (
     retained.ino === stat.ino ||
     retained.nlink !== 1n ||
+    retained.uid !== stat.uid ||
+    retained.gid !== stat.gid ||
     retained.mode !== stat.mode ||
     retained.size !== stat.size ||
     retained.mtimeNs !== stat.mtimeNs

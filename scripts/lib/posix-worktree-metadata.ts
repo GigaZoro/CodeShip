@@ -78,6 +78,9 @@ def report_hold(kind, error, trace):
 if spec.get("tracked") or spec.get("modeFiles") or spec.get("files"):
     sys.excepthook = report_hold
     def timed_out(signum, frame):
+        # Both limits can pass, and a second error would interrupt the removal of a partial copy.
+        for limit in (signal.SIGALRM, signal.SIGTERM):
+            signal.signal(limit, lambda signum, frame: None)
         raise MetadataHold("${timedOut}")
     # Return the current relative path before the parent's hard deadline kills the inspector.
     signal.signal(signal.SIGALRM, timed_out)
@@ -113,7 +116,7 @@ if sys.platform == "darwin":
         require(b"com.apple.ResourceFork" not in names.raw[:size].split(b"\0"), "resource fork", clearing="resource fork")
         require(size == len(attr) + 1 and names.raw[:size] == attr + b"\0", "extended attributes", clearing="extended attributes")
         size = libc.fgetxattr(fd, attr, value, len(value), 0, 0x20)
-        require(0 < size <= len(value), "provenance could not be read", clearing="extended attributes")
+        require(0 < size <= len(value), "provenance could not be read", code="EIO")
         return value.raw[:size]
 elif sys.platform == "linux":
     flags = array.array("l", [0])
@@ -449,11 +452,14 @@ def write_sparse(target, data):
 def copy_file(source, st, parent, name, provenance, mode=None):
     # Node's utimes loses sub-microsecond precision. Create exclusively under pinned directories
     # and set the original timestamp through the descriptor, never through a replaceable name.
-    require(st.st_uid == os.geteuid(), "owned by another account", code="EPERM")
     require(not (st.st_mode & 0o7000), "setuid, setgid or sticky bit", clearing="setuid, setgid and sticky bits")
     with saved_copy():
         target = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=parent)
     try:
+        # The folder can pass its own group on to a copy.
+        new = os.fstat(target)
+        require((st.st_uid, st.st_gid) == (new.st_uid, new.st_gid), "owned by another account or group",
+                owner="%d:%d" % (new.st_uid, new.st_gid))
         remaining = st.st_size
         while remaining:
             data = os.read(source, min(remaining, 128 * 1024))
@@ -469,7 +475,8 @@ def copy_file(source, st, parent, name, provenance, mode=None):
             copied = stable_metadata(target, os.fstat(target))
             require(os.path.samestat(os.fstat(target), os.stat(name, dir_fd=parent, follow_symlinks=False)),
                     "replaced while it was written")
-        require(copied == provenance, "provenance could not be copied", clearing="extended attributes")
+        # macOS stamps the copy itself, so clearing the original's stamp cannot make them match.
+        require(copied == provenance, "provenance could not be copied", code="ENOTSUP")
         require(os.fstat(source).st_ctime_ns == st.st_ctime_ns, "changed while it was copied")
     except BaseException:
         # A short write can leave an unrecorded exclusive target. Keep a replacement
@@ -665,7 +672,12 @@ interface FileIssue {
   readonly file: number | null;
   readonly onSavedCopy: boolean;
 }
-const fixNames: readonly string[] = ["clearing", "tool", "code"] satisfies (keyof CheckFix)[];
+const fixNames: readonly string[] = [
+  "clearing",
+  "owner",
+  "tool",
+  "code",
+] satisfies (keyof CheckFix)[];
 const fileIssueFields: FieldChecks<FileIssue> = {
   reason: sentence,
   fix: (value) =>
@@ -709,12 +721,7 @@ async function fileInspectionError(
   files: readonly string[],
 ): Promise<Error & InspectedEntry> {
   const issue = reportedIssue(cause, fileIssueFields);
-  if (!issue) {
-    const failure = await inspectorFailure(cause);
-    return failure instanceof DOMException
-      ? failure
-      : checkError(failure.message, { tool: inspectorPath });
-  }
+  if (!issue) return inspectorFailure(cause);
   const { reason, fix, file, onSavedCopy } = issue;
   const entryPath = file === null ? undefined : files[file];
   return Object.assign(
@@ -730,6 +737,7 @@ async function trackedInspectionError(cause: unknown): Promise<Error> {
 
 /** Says why the inspector itself failed, from its process status alone. */
 async function inspectorFailure(cause: unknown): Promise<Error> {
+  const tool = inspectorPath;
   if (cause instanceof Error) {
     if (killedByTimeout(cause)) return inspectionTimeout();
     if (
@@ -738,22 +746,20 @@ async function inspectorFailure(cause: unknown): Promise<Error> {
       /^[A-Z][A-Z0-9_]{1,48}$/.test(cause.code)
     ) {
       if (cause.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
-        return new Error("The tracked metadata report exceeds the inspection limit.");
+        return checkError("The tracked metadata report exceeds the inspection limit.", { tool });
       if (cause.code === "ENOENT") {
         const available = await NodeFSP.access(inspectorPath).then(
           () => true,
           () => false,
         );
-        return new Error(
-          available
-            ? "ENOENT: POSIX metadata inspector could not start in the checkout directory"
-            : `ENOENT: POSIX metadata inspector ${inspectorPath} is unavailable`,
-        );
+        return available
+          ? checkError("ENOENT: POSIX metadata inspector could not start in the checkout directory")
+          : checkError(`ENOENT: POSIX metadata inspector ${tool} is unavailable`, { tool });
       }
-      return new Error(`POSIX metadata inspector failed (${cause.code})`);
+      return checkError(`POSIX metadata inspector failed (${cause.code})`, { tool });
     }
   }
-  return new Error("POSIX metadata inspector exited without a valid report");
+  return checkError("POSIX metadata inspector exited without a valid report", { tool });
 }
 
 type SetupSelection =
