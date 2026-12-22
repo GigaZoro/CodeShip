@@ -20,6 +20,7 @@ import { useRightPanelStore } from "../rightPanelStore";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { extractTerminalLinks } from "../terminal-links";
 import { expect, it, vi } from "vite-plus/test";
+import "~/index.css";
 import { act, fakeTimers, render } from "../../test/render";
 import ThreadTerminalDrawer from "./ThreadTerminalDrawer";
 
@@ -684,4 +685,19 @@ it("resends a failed resize once in each writable session", async () => {
     input: { threadId: threadRef.threadId, terminalId: "term-1", cols: 57, rows: 41 },
   };
   expect(resizes).toEqual([resize, resize, resize]);
+});
+
+it("keeps the terminal actions plain buttons with a target of at least 24 px", async () => {
+  const { original } = setup();
+  await using screen = await render(<Drawer threadRef={original} onCloseTerminal={() => {}} />);
+  const close = screen.getByRole("button", { name: /^End terminal session/ });
+  await expect.element(close).toBeVisible();
+  const actions = [...close.element().parentElement!.querySelectorAll("button")];
+  expect(actions).toHaveLength(4);
+  for (const action of actions) {
+    const { width, height } = action.getBoundingClientRect();
+    expect({ width: width >= 24, height: height >= 24 }).toEqual({ width: true, height: true });
+    // They act on click; announcing a dialog would promise a popup that never opens.
+    expect(action.hasAttribute("aria-haspopup")).toBe(false);
+  }
 });

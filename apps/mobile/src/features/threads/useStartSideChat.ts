@@ -1,3 +1,4 @@
+import { STORED_SIDE_CHAT_NAME } from "@t3tools/client-runtime/state/side-chat-title";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import type { StartThreadTurnInput } from "@t3tools/client-runtime/operations";
@@ -60,7 +61,7 @@ export function useStartSideChat() {
       input: {
         sourceThreadId: source.threadId,
         targetThreadId,
-        title: t("Side chat"),
+        title: STORED_SIDE_CHAT_NAME,
         creationSource: "mobile",
       },
     });

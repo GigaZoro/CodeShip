@@ -510,6 +510,7 @@ export function AppSidebarLayout({
                   wrapper.clientWidth - nextWidth >= THREAD_MAIN_CONTENT_MIN_WIDTH,
                 storageKey: THREAD_SIDEBAR_WIDTH_STORAGE_KEY,
                 onResize: setSidebarWidth,
+                width: sidebarWidth,
               }}
               style={windowControlsInsetStyle}
             >

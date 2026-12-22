@@ -185,7 +185,7 @@ function ScopeMenu({
         }}
       >
         {trigger}
-        <ComboboxPopup align="start" className="w-80">
+        <ComboboxPopup aria-label={searchLabel} align="start" className="w-80">
           <ComboboxSearchInput
             aria-label={searchLabel}
             placeholder={searchLabel}

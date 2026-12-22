@@ -2,6 +2,8 @@ import { RuntimeRequestId } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
+import "~/index.css";
+import { hasMinimumTarget } from "../../../test/hitArea";
 import { render } from "../../../test/render";
 import { ComposerPendingApprovalActions } from "./ComposerPendingApprovalActions";
 
@@ -33,3 +35,23 @@ it.each(["inline", "composer"] as const)(
     expect(answer).toHaveBeenCalledExactlyOnceWith("replacement", "acceptForSession");
   },
 );
+
+it("gives inline decisions a target of at least 24 px", async () => {
+  await using screen = await render(
+    <div className="p-6 text-xs">
+      <ComposerPendingApprovalActions
+        presentation="inline"
+        requestId={RuntimeRequestId.make("target")}
+        isResponding={false}
+        canRespond
+        onRespondToApproval={async () => {}}
+      />
+    </div>,
+  );
+  const approve = screen.getByRole("button", { name: "Approve", exact: true });
+  await expect.element(approve).toBeVisible();
+  const buttons = [...screen.container.querySelectorAll("button")];
+  expect(buttons.filter((button) => !hasMinimumTarget(button)).map((b) => b.textContent)).toEqual(
+    [],
+  );
+});

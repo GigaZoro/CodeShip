@@ -24,6 +24,7 @@ import { userEvent } from "vite-plus/test/browser";
 
 import stylesheet from "~/index.css?inline";
 
+import { hasMinimumTarget } from "../../../test/hitArea";
 import { render } from "../../../test/render";
 import { applyThemePalette, themeColorContrast } from "../../themePalette";
 import {
@@ -87,6 +88,17 @@ vi.mock(import("../../state/environments"), async (original) => {
     ...actual,
     useEnvironmentConnectionSummary: ((environmentId: EnvironmentId) =>
       mockConnectionByEnvironmentId.get(environmentId) ?? null) as never,
+  };
+});
+
+let grantOperate = false;
+
+vi.mock(import("../../state/session"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useEnvironmentScope: (environmentId, scope) =>
+      actual.useEnvironmentScope(environmentId, scope) || grantOperate,
   };
 });
 
@@ -943,5 +955,40 @@ describe("SidebarThreadRow receded working rows", () => {
     expect(checked.some((label) => label.includes("sidebar-row-slim"))).toBe(true);
     expect(checked.some((label) => label.includes("sidebar-row-line"))).toBe(true);
     expect(failures).toEqual([]);
+  });
+});
+
+it("gives a row's own controls a target of at least 24 px", async () => {
+  using env = setup();
+  grantOperate = true;
+  using _grant = { [Symbol.dispose]: () => void (grantOperate = false) };
+  const style = document.createElement("style");
+  style.textContent = stylesheet;
+  document.head.append(style);
+  using _style = { [Symbol.dispose]: () => style.remove() };
+  const pinned = makeShell(localEnvId, { id: ThreadId.make("thread-pinned"), title: "Pinned" });
+  const plain = makeShell(localEnvId, { id: ThreadId.make("thread-plain"), title: "Plain" });
+  await using screen = await render(
+    <RegistryContext.Provider value={env.registry}>
+      <TooltipProvider delay={0}>
+        <SharedTooltipProvider>
+          <ul className="flex w-72 flex-col gap-2 p-4">
+            <SortableThreadRow {...makeRowProps({ thread: pinned, isPinned: true })} />
+            <SortableThreadRow {...makeRowProps({ thread: plain })} />
+          </ul>
+        </SharedTooltipProvider>
+      </TooltipProvider>
+    </RegistryContext.Provider>,
+  );
+  const unpin = screen.getByRole("button", { name: "Unpin thread" });
+  await userEvent.hover(screen.getByText("Pinned", { exact: true }));
+  await vi.waitFor(() => expect(hasMinimumTarget(unpin.element())).toBe(true));
+
+  await userEvent.hover(screen.getByText("Plain", { exact: true }));
+  const pin = screen.getByRole("button", { name: "Pin thread" });
+  const settle = screen.getByRole("button", { name: "Settle thread" }).last();
+  await vi.waitFor(() => {
+    expect(hasMinimumTarget(pin.element())).toBe(true);
+    expect(hasMinimumTarget(settle.element())).toBe(true);
   });
 });
