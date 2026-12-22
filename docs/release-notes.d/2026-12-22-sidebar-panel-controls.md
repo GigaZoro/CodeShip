@@ -6,6 +6,6 @@
 - Small buttons are easier to hit, among them pin and settle in the sidebar, close on panel tabs, the terminal actions and the approval menu.
 - Screen readers now announce what a searchable list is for, such as the project filter and the branch picker.
 - File search no longer says "More matches available" when no file matches.
-- A side chat nobody renamed shows its name in your interface language everywhere, including its own header, the browser tab and approval requests.
+- A side chat nobody renamed shows its name in your interface language, including in its own header, the browser tab, links, confirmations and approval requests.
 - On mobile, the chat now tells you why the server refused an answer to an approval.
 - A copied chat marks work that is still running or waiting for approval as "(not finished)".

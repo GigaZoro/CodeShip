@@ -508,10 +508,10 @@ export function unmergedWorkSettleConfirmation(
     title: tn(settlingCount, "Settle {count} thread?", "Settle {count} threads?"),
     message: [
       t("These worktrees may have changes that are not merged yet:"),
-      ...flagged.map((thread) =>
-        thread.summary === null
-          ? t("“{title}”: could not be checked", { title: thread.title })
-          : t("“{title}”: {summary}", { title: thread.title, summary: thread.summary }),
+      ...flagged.map(({ title, summary }) =>
+        summary === null
+          ? t("“{title}”: could not be checked", { title })
+          : t("“{title}”: {summary}", { title, summary }),
       ),
     ].join("\n"),
   };

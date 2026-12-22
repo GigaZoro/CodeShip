@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg } from "~/i18n";
 import type { OrchestrationV2RunStatus, RunId } from "@t3tools/contracts";
 import {
@@ -104,7 +105,7 @@ export function nextBackgroundThreadAnnouncement(
       announcements.push(
         resolve(msg("{status}: {title}"), {
           status: resolve(THREAD_STATUS_TEXT[thread.request]),
-          title: thread.title,
+          title: threadDisplayTitle(thread),
         }),
       );
     }
@@ -114,7 +115,7 @@ export function nextBackgroundThreadAnnouncement(
     const anotherRunWorking = thread.activeRunId !== null && thread.activeRunId !== thread.runId;
     if (outcome !== null && thread.runId !== before.settledRunId && !anotherRunWorking) {
       announcements.push(
-        resolve(msg("{status}: {title}"), { status: outcome, title: thread.title }),
+        resolve(msg("{status}: {title}"), { status: outcome, title: threadDisplayTitle(thread) }),
       );
     }
   }

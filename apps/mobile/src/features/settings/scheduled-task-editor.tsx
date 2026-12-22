@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
@@ -44,7 +45,7 @@ export function useScheduledTaskDestinationLabel(
 ): string {
   const thread = useScheduledTaskThread(environmentId, threadId);
   if (environmentId === null || threadId === null) return t("New thread each run");
-  return thread?.title.trim() || t("Thread {id}", { id: threadId });
+  return (thread && threadDisplayTitle(thread).trim()) || t("Thread {id}", { id: threadId });
 }
 
 /** The form draft lives in an atom, so it survives while its native picker routes are on top. */

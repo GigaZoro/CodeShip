@@ -348,7 +348,7 @@ export function useThreadActionMenu(input: {
             toastManager.add({
               type: "success",
               title: t(msg("Project created")),
-              description: thread.title,
+              description: threadDisplayTitle(thread),
             });
           } else if (!isAtomCommandInterrupted(result)) {
             failureToast(

@@ -26,6 +26,7 @@ import {
   type ThreadLastActivityOrder,
   type ThreadListSort,
 } from "./threadSort.ts";
+import { threadDisplayTitle } from "./sideChatTitle.ts";
 import { deadlineStore } from "../clock.ts";
 import { scopedThreadKey } from "../environment/scoped.ts";
 import { type EnvironmentCatalogState, enabledEnvironmentIds } from "./connections.ts";
@@ -222,6 +223,13 @@ const sameRequests = (
 ) =>
   left.size === right.size &&
   [...right].every(([threadId, request]) => left.get(threadId) === request);
+
+export const openChildThreadInputLabel = (
+  child: Pick<EnvironmentThreadShell, "hasPendingApprovals" | "lineage" | "title">,
+): string =>
+  child.hasPendingApprovals
+    ? t("Open approval from {title}", { title: threadDisplayTitle(child) })
+    : t("Open question from {title}", { title: threadDisplayTitle(child) });
 
 export function childThreadInputsTitle(
   children: ReadonlyArray<Pick<EnvironmentThreadShell, "hasPendingApprovals" | "lineage">>,

@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg } from "~/i18n";
 import * as Equal from "effect/Equal";
 
@@ -634,13 +635,13 @@ export function useComposerSend(input: ComposerSendInput) {
                   msg(
                     "This machine's agent can't read \"{title}\". Remove it, or switch back to its machine to send.",
                   ),
-                  { title: strandedThread.title },
+                  { title: threadDisplayTitle(strandedThread) },
                 )
               : t(
                   msg(
                     "This machine's agent can't read \"{title}\". Remove it, or switch back to {owner} to send.",
                   ),
-                  { title: strandedThread.title, owner },
+                  { title: threadDisplayTitle(strandedThread), owner },
                 ),
         }),
       );
@@ -1774,7 +1775,7 @@ export function useComposerSend(input: ComposerSendInput) {
               type: "error",
               title: failureTitle,
               data: { source: "user-action" },
-              description: activeThread.title,
+              description: threadDisplayTitle(activeThread),
               actionProps: {
                 children: t("Open draft"),
                 onClick: () => {

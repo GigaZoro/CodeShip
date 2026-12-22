@@ -11,6 +11,7 @@ import {
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import { inUkrainian } from "../../../test/language";
 import * as DateTime from "effect/DateTime";
 import {
   deriveTimelineEntriesFromVisibleTurnItems,
@@ -19,6 +20,7 @@ import {
   type TimelineEntry,
 } from "../../session-logic";
 import {
+  makeThreadFixture,
   makeStreamingTimelineFixture,
   makeStreamingWorkTimelineFixture,
   withStreamedText,
@@ -38,6 +40,7 @@ import {
   deriveMessagesTimelineRowsWithState,
   isTimelineMinimapTurnVisible,
   resolveAssistantMessageCopyState,
+  threadReadTargetTitle,
   resolveTimelineMinimapHitStrip,
   type MessagesTimelineRow,
   workEntryDisplayLabel,
@@ -6239,4 +6242,16 @@ describe("liveCommandPeekEntryId", () => {
       ),
     ).toBeNull();
   });
+});
+
+it("names a side chat an agent read in the UI language", () => {
+  using _ukrainian = inUkrainian({ "Side chat": "Бічний чат" });
+  const shell = makeThreadFixture();
+  const sideChat = {
+    ...shell,
+    title: "Side chat",
+    deletedAt: null,
+    lineage: { ...shell.lineage, sideChat: true },
+  };
+  expect(threadReadTargetTitle(sideChat)).toBe("Бічний чат");
 });

@@ -671,7 +671,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
               className="shrink-0 rounded-sm text-sm text-primary hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
               aria-label={
                 createdThread.title != null
-                  ? t("Open {title}", { title: createdThread.title })
+                  ? // oxlint-disable-next-line t3code/no-stored-thread-title -- the tool result's title, never a side chat
+                    t("Open {title}", { title: createdThread.title })
                   : t("Open created thread")
               }
               onClick={(event) => {
