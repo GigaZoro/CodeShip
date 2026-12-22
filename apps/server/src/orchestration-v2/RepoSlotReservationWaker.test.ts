@@ -673,7 +673,10 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
           ),
       ConfigProvider.layer(
         ConfigProvider.fromEnv({
-          env: { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: input.seats ?? TEST_MACHINE_SEATS },
+          env: {
+            T3CODE_IMPLEMENTATION_ADMISSION: "shadow",
+            T3CODE_MACHINE_IMPLEMENTATION_SLOTS: input.seats ?? TEST_MACHINE_SEATS,
+          },
         }),
       ),
     );
