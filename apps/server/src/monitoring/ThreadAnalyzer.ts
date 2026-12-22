@@ -25,7 +25,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
 /** Bump when the analysis changes, so stored analyses are made again. */
-export const ANALYZER_VERSION = 8;
+export const ANALYZER_VERSION = 9;
 
 const USAGE_LIMIT: OrchestrationV2ProviderFailureClass = "usage_limit";
 const PERSON_STOP_REASONS: ReadonlySet<string> = new Set([USER_STOP_REASON, FORCE_STOP_REASON]);
@@ -107,6 +107,7 @@ export interface AnalysisItem {
   readonly outputIndicatesFailure: boolean;
   readonly monitor: boolean;
   readonly failureClass: string | null;
+  readonly toolNonExecutionKind: string | null;
   readonly fileName: string | null;
   readonly toModel: string | null;
   /** A stop request's reason; only `PERSON_STOP_REASONS` mean a person stopped the run. */
@@ -818,6 +819,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
   }
 
   const commands: Array<CommandRun> = [];
+  let deniedToolCalls = 0;
   const errors: Record<string, number> = {};
   const markers: Array<MonitoringMarker> = [];
   const files = new Set<string>();
@@ -828,6 +830,10 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
   let unlinkedUserStops = 0;
   const userStoppedRuns = new Set<string>();
   for (const item of input.items) {
+    if (item.toolNonExecutionKind !== null) {
+      deniedToolCalls += 1;
+      continue;
+    }
     switch (item.type) {
       case "command_execution": {
         const start = epoch(item.startedAt);
@@ -1135,6 +1141,8 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
       costUsd: totals?.priced === true ? totals.cost : null,
       commands: runCommands.length,
       failedCommands: runCommands.filter((command) => command.failed).length,
+      deniedToolCalls:
+        itemsByRun.get(run.runId)?.filter((item) => item.toolNonExecutionKind !== null).length ?? 0,
       filesChanged: filesByRun.get(run.runId)?.size ?? 0,
     });
   }
@@ -1435,6 +1443,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
     compactions,
     handoffs,
     helpers,
+    deniedToolCalls,
     commands: { count: commands.length, failed: commandFailures, durationMs: commandMsTotal },
     phases,
     filesChanged: files.size,
