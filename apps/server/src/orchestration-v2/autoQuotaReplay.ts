@@ -29,6 +29,9 @@ const row = Schema.Struct({
   signIn: Schema.Boolean,
   sameDriver: Schema.Boolean,
   tierDistance: amount,
+  modelPreference: Schema.optionalKey(
+    Schema.Struct({ group: Schema.Natural, preferred: Schema.Boolean }),
+  ),
   expiringPlanResetMs: optionalAmount,
   settled: Schema.Boolean,
   accepted: optionalAmount,

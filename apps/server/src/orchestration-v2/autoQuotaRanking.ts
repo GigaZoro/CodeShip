@@ -17,6 +17,8 @@ export interface QuotaRow {
   readonly sameDriver: boolean;
   /** Distance from the requested capability tier. Lower is closer. */
   readonly tierDistance: number;
+  /** Anonymous driver group. Older snapshots and drivers without a preference omit it. */
+  readonly modelPreference?: { readonly group: number; readonly preferred: boolean };
   /** A usable plan allowance that is lost at this final-day weekly reset. */
   readonly expiringPlanResetMs: number | null;
   /** Nothing is pending or reserved on its pools, so a reading is current. */
@@ -222,7 +224,19 @@ export function rankQuota(input: QuotaRanking) {
     "independent_review",
   );
   const uncertain = routes.some((r) => r.accepted === null);
-  routes = minimum(routes, (r) => r.tierDistance);
+  // Only a driver already at the nearest tier may offer its adjustable-effort model.
+  // Keep its other routes through the allowance and workflow checks for fallback.
+  const distance = Math.min(...routes.map((row) => row.tierDistance));
+  const groupsAtTier = new Set(
+    routes.flatMap((row) =>
+      row.tierDistance === distance && row.modelPreference ? [row.modelPreference.group] : [],
+    ),
+  );
+  routes = routes.filter(
+    (row) =>
+      row.tierDistance === distance ||
+      (row.modelPreference?.preferred && groupsAtTier.has(row.modelPreference.group)),
+  );
   const eligible = routes;
   const expiry = new Map<QuotaRow, number | null>();
   if (!uncertain) {
@@ -248,6 +262,18 @@ export function rankQuota(input: QuotaRanking) {
       "workflow_headroom",
     );
   }
+  // Uncertain reservations skip global scoring. Even then a model preference
+  // must not replace a healthy route with an unread or draining one.
+  const modelRanks = new Map<number, number>();
+  const modelRank = (row: QuotaRow) => 2 * quotaTier(row) + Number(!row.modelPreference?.preferred);
+  for (const row of routes) {
+    if (!row.modelPreference) continue;
+    const { group } = row.modelPreference;
+    modelRanks.set(group, Math.min(modelRanks.get(group) ?? Infinity, modelRank(row)));
+  }
+  routes = routes.filter(
+    (row) => !row.modelPreference || modelRank(row) === modelRanks.get(row.modelPreference.group),
+  );
   const groups = Map.groupBy(routes, (r) => r.pool);
   const representatives = [...groups.values()].map((group) => tieBreak(byRoom(group)));
   routes = representatives;
