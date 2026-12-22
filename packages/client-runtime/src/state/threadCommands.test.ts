@@ -375,6 +375,57 @@ describe("interrupt turn", () => {
   );
 });
 
+describe("approval answers", () => {
+  const answer = (
+    h: Effect.Success<ReturnType<typeof makeHarness>>,
+    decision: "accept" | "decline",
+    requestId = APPROVAL.id,
+  ) =>
+    Effect.forkChild(
+      Effect.exit(
+        h.commands.respondToApproval.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: { threadId: THREAD_ID, requestId, decision },
+        }),
+      ),
+      { startImmediately: true },
+    );
+
+  it.effect("sends only the first answer to a request, wherever the next one comes from", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const first = yield* answer(h, "accept");
+      const racing = yield* answer(h, "decline");
+      const sent = yield* Queue.take(h.requests);
+      expect(sent.command).toMatchObject({ requestId: APPROVAL.id, decision: "accept" });
+      yield* Deferred.succeed(sent.reply, { sequence: 1 });
+      const late = yield* answer(h, "decline");
+      const other = yield* answer(h, "decline", RuntimeRequestId.make("other"));
+
+      const next = yield* Queue.take(h.requests);
+      expect(next.command).toMatchObject({ requestId: "other", decision: "decline" });
+      yield* Deferred.succeed(next.reply, { sequence: 2 });
+      const results = yield* Fiber.joinAll([first, racing, late, other]);
+      expect(results.map((result) => result._tag)).toEqual(Array(4).fill("Success"));
+    }),
+  );
+
+  it.effect("sends a new answer after one failed", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const failed = yield* answer(h, "accept");
+      yield* Deferred.fail((yield* Queue.take(h.requests)).reply, new Error("Offline"));
+      expect((yield* Fiber.join(failed))._tag).toBe("Failure");
+
+      const retry = yield* answer(h, "decline");
+      const sent = yield* Queue.take(h.requests);
+      expect(sent.command).toMatchObject({ decision: "decline" });
+      yield* Deferred.succeed(sent.reply, { sequence: 1 });
+      expect((yield* Fiber.join(retry))._tag).toBe("Success");
+    }),
+  );
+});
+
 describe("title regeneration", () => {
   it.effect("resolves with the outcome recorded for its own request", () =>
     Effect.gen(function* () {

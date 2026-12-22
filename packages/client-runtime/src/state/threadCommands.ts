@@ -154,6 +154,24 @@ export function createThreadEnvironmentAtoms<R, E>(
     key: ({ environmentId, input }: { environmentId: string; input: { threadId: string } }) =>
       JSON.stringify([environmentId, input.threadId]),
   };
+  // A request stays on screen in several places until the server's update arrives, so a second tap
+  // gets the first answer's receipt. Answers on a thread take turns, so a racing one finds it here.
+  const approvalReceipts = new Map<
+    string,
+    Effect.Success<ReturnType<typeof respondToThreadApproval>>
+  >();
+  const respondToApprovalOnce = Effect.fn("ThreadCommands.respondToApprovalOnce")(function* (
+    input: Parameters<typeof respondToThreadApproval>[0],
+    _registry: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+  ) {
+    const key = `${concurrency.key({ environmentId, input })}:${input.requestId}`;
+    const sent = approvalReceipts.get(key);
+    if (sent !== undefined) return sent;
+    const receipt = yield* respondToThreadApproval(input);
+    approvalReceipts.set(key, receipt);
+    return receipt;
+  });
   const loadEarlierHistory = Effect.fn("ThreadCommands.loadEarlierHistory")(function* (
     input: LoadEarlierThreadHistoryInput,
   ) {
@@ -465,7 +483,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     respondToApproval: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:respond-to-approval",
-      execute: respondToThreadApproval,
+      execute: respondToApprovalOnce,
       scheduler,
       concurrency,
     }),

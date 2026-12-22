@@ -2031,16 +2031,21 @@ it.effect("declines an approval only in a full-access run a scheduled task start
         { status: "cancelled", decision: "decline" },
       );
     }
-    const late = yield* orchestrator
-      .dispatch({
-        type: "runtime-request.respond",
-        commandId: CommandId.make("late-answer"),
-        threadId: unattended.threadId,
-        requestId: unattended.requestId,
-        decision: "accept",
-      })
-      .pipe(Effect.flip);
-    assert.propertyVal(late, "cause", "This request has already been answered.");
+    for (const [requestId, cause] of [
+      [unattended.requestId, "This request has already been answered."],
+      [RuntimeRequestId.make("unknown"), "This request is no longer waiting for an answer."],
+    ] as const) {
+      const late = yield* orchestrator
+        .dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make(`late-answer:${requestId}`),
+          threadId: unattended.threadId,
+          requestId,
+          decision: "accept",
+        })
+        .pipe(Effect.flip);
+      assert.propertyVal(late, "cause", cause);
+    }
     for (const pending of [attended, attendedTask, attendedFollowup, approving]) {
       assert.equal((yield* request(pending))?.status, "pending");
     }

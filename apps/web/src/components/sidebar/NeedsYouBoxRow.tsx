@@ -148,30 +148,34 @@ function ApprovalRequest(props: {
     AuthOrchestrationOperateScope,
   );
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
-  const [responding, setResponding] = useState(false);
+  // Stays set after a success: the request lingers until the pending list drops it.
+  const [respondingId, setRespondingId] = useState<RuntimeRequestId | null>(null);
   const [error, setError] = useState<string | null>(null);
   const summary = approval ? firstLine(approval.detail || approval.requestKind) : props.fallback;
   const live = props.answerable && approval?.responseCapability === "live";
-  // Stays set after a success: the request lingers until the pending list drops it.
+  // Two keys pressed before a render must not announce two decisions.
   const answeredRef = useRef<RuntimeRequestId | null>(null);
   const answer = async (requestId: RuntimeRequestId, decision: ProviderApprovalDecision) => {
-    if (!canRespond || responding || answeredRef.current === requestId) return;
-    setResponding(true);
+    if (!canRespond || answeredRef.current === requestId) return;
+    answeredRef.current = requestId;
+    setRespondingId(requestId);
     setError(null);
     const result = await respond({
       environmentId: props.threadRef.environmentId,
       input: { threadId: props.threadRef.threadId, requestId, decision },
     });
     if (result._tag === "Success") {
-      answeredRef.current = requestId;
       props.onAnswered(decision);
-    } else if (!isAtomCommandInterrupted(result)) {
+      return result;
+    }
+    if (!isAtomCommandInterrupted(result)) {
       const failure = squashAtomCommandFailure(result);
       setError(
         failure instanceof Error ? failure.message : t("Failed to submit approval decision."),
       );
     }
-    setResponding(false);
+    answeredRef.current = null;
+    setRespondingId(null);
     return result;
   };
   useImperativeHandle(props.handle, () => ({
@@ -192,7 +196,7 @@ function ApprovalRequest(props: {
           <ComposerPendingApprovalActions
             presentation="inline"
             requestId={approval.requestId}
-            isResponding={responding}
+            isResponding={respondingId === approval.requestId}
             canRespond
             disabled={!canRespond}
             options={approval.options}

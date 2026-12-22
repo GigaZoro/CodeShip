@@ -49,4 +49,6 @@ it("shows a failed decision and clears the error when the user retries", async (
   await expect.element(screen.getByRole("alert")).toHaveTextContent("Child environment offline");
   await screen.getByRole("button", { name: "Approve", exact: true }).click();
   await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+  // The card stays until the thread drops the request, and it is already answered.
+  await expect.element(screen.getByRole("button", { name: "Approve", exact: true })).toBeDisabled();
 });
