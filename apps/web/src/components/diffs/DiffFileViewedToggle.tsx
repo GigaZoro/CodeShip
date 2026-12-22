@@ -1,6 +1,7 @@
 import { createContext, use, type ReactNode } from "react";
 
 import { t } from "~/i18n";
+import { cn } from "~/lib/utils";
 
 import { Checkbox } from "../ui/checkbox";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
@@ -35,7 +36,10 @@ export function DiffFileViewedToggle({
       {stat}
       <label
         data-viewed-toggle=""
-        className="flex w-18 shrink-0 cursor-pointer select-none items-center gap-1.5 text-2xs text-muted-foreground"
+        className={cn(
+          "flex w-18 shrink-0 cursor-pointer select-none items-center gap-1.5 text-2xs text-muted-foreground",
+          !stale && "@max-xs:w-6",
+        )}
         onClick={(event) => event.stopPropagation()}
       >
         <Checkbox
