@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - The commands under test are real processes, watched through the files they leave.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeDiagnosticsChannel from "node:diagnostics_channel";
 import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
@@ -345,6 +346,28 @@ const awaitFile = (file: string) =>
     }, 20);
     return Effect.sync(() => clearInterval(timer));
   });
+
+/**
+ * Call before the command starts; what it returns resolves once this process has reaped the child
+ * of that pid. A killed wrapper still answers signal 0 until then, however long ago it was killed.
+ */
+const childReaps = Effect.gen(function* () {
+  const children: NodeChildProcess.ChildProcess[] = [];
+  const onChild = (message: unknown) => {
+    children.push((message as { readonly process: NodeChildProcess.ChildProcess }).process);
+  };
+  yield* Effect.acquireRelease(
+    Effect.sync(() => NodeDiagnosticsChannel.subscribe("child_process", onChild)),
+    () => Effect.sync(() => NodeDiagnosticsChannel.unsubscribe("child_process", onChild)),
+  );
+  return (pid: number) =>
+    Effect.callback<void>((resume) => {
+      const child = children.find((started) => started.pid === pid);
+      if (child === undefined) return resume(Effect.die(`This process never started ${pid}.`));
+      if (child.exitCode !== null || child.signalCode !== null) return resume(Effect.void);
+      child.once("exit", () => resume(Effect.void));
+    });
+});
 
 /** Resolves once each of `threadIds` has been offered a wake. */
 const wakesOf = (threadIds: ReadonlyArray<ThreadId>) =>
@@ -3257,6 +3280,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           ([, name, watching, pidUnrecorded]) =>
             Effect.gen(function* () {
               const chat = yield* liveChat(name);
+              const reaped = yield* childReaps;
               // As a reboot would; what it started lives on.
               const request = keyed({ command: ORPHANING_COMMAND });
               const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
@@ -3276,6 +3300,8 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
                     Effect.tap(({ taskId }) =>
                       go.pipe(
                         Effect.andThen(orphaned),
+                        Effect.andThen(commandRow(taskId)),
+                        Effect.flatMap((row) => reaped(row!.pid!)),
                         Effect.andThen(pidUnrecorded ? forgetPid(taskId) : Effect.void),
                         Effect.andThen(withServer(() => nextWake(chat.threadId))),
                       ),
