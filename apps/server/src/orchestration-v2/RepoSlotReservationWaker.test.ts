@@ -290,6 +290,65 @@ describe("RepoSlotReservationWaker", () => {
       }).pipe(Effect.provide(layer));
     },
   );
+
+  it.effect.each(["lapsed", "infeasible"] as const)(
+    "keeps a %s reservation when wake dispatch fails and retries with the same commandId on the next sweep",
+    (ending) => {
+      const attempts: Array<OrchestrationV2ServerCommand> = [];
+      let failNext = true;
+      const layer = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest(() =>
+          Effect.succeed({
+            allowed: false,
+            activeCount: 1,
+            requestedCount: 3,
+            limit: 3,
+            ...(ending === "infeasible" ? { batchLimit: 2 } : {}),
+            repoKey: REQUEST.repositoryKeys[0]!,
+            breakdown: [],
+          }),
+        ),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThreadShell: () =>
+            Effect.succeed({ archivedAt: null } as unknown as OrchestrationV2ThreadShell),
+        }),
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          dispatch: (command) =>
+            Effect.suspend(() => {
+              attempts.push(command);
+              if (failNext) {
+                failNext = false;
+                return Effect.fail(
+                  new Orchestrator.OrchestratorDispatchError({
+                    commandId: command.commandId,
+                    commandType: command.type,
+                  }),
+                );
+              }
+              return Effect.succeed({ sequence: attempts.length, storedEvents: [] });
+            }),
+        }),
+      ).pipe(Layer.provideMerge(RepoSlotReservations.layerMemory));
+      return Effect.gen(function* () {
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+        yield* reservations.register(REQUEST, 0);
+        if (ending === "lapsed") {
+          yield* TestClock.adjust(
+            Duration.sum(RepoSlotReservations.RESERVATION_LAPSE, Duration.millis(1)),
+          );
+        }
+
+        yield* sweepOnce;
+        assert.strictEqual(attempts.length, 1);
+        assert.strictEqual((yield* reservations.list).length, 1);
+
+        yield* sweepOnce;
+        assert.strictEqual(attempts.length, 2);
+        assert.strictEqual(attempts[0]?.commandId, attempts[1]?.commandId);
+        assert.deepEqual(yield* reservations.list, []);
+      }).pipe(Effect.provide(layer));
+    },
+  );
 });
 
 describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {

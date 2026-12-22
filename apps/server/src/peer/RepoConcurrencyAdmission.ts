@@ -185,7 +185,7 @@ export interface RepoConcurrencyDecision {
   readonly takesNewSlot?: true;
   /** Slots, or on a full machine its seats, held for older blocker launches waiting in line. */
   readonly reservedAhead?: number;
-  /** A batch larger than this can never fit, even with no other starts. */
+  /** A batch larger than this can never fit alongside this requester, even with no other starts. */
   readonly batchLimit?: number;
   /** This requester cannot hold a place because its own turn uses the only seat or slot. */
   readonly cannotHoldPlace?: true;
@@ -2212,12 +2212,11 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         effectiveSlotLimit = Math.min(effectiveSlotLimit, Math.max(0, cap - ownInTarget));
       }
     }
-    const rawBatchLimit = Math.min(rawSeatLimit, rawSlotLimit);
     const effectiveBatchLimit = Math.min(effectiveSeatLimit, effectiveSlotLimit);
     const exceedsRaw = needed.seats > rawSeatLimit || (!enforce && needed.slots > rawSlotLimit);
     const exceedsForRequester =
       needed.seats > effectiveSeatLimit || (!enforce && needed.slots > effectiveSlotLimit);
-    return { rawBatchLimit, effectiveBatchLimit, exceedsRaw, exceedsForRequester };
+    return { effectiveBatchLimit, exceedsRaw, exceedsForRequester };
   });
 
   const check: RepoConcurrencyAdmission["Service"]["check"] = Effect.fn(
@@ -2296,11 +2295,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     }
     const feasibility = yield* checkFeasibility(input, needed, targets);
     if (feasibility.exceedsRaw || feasibility.exceedsForRequester) {
-      if (input.priority === "blocker") {
+      if (input.priority === "blocker" || feasibility.exceedsRaw) {
         return { ...decision, batchLimit: feasibility.effectiveBatchLimit };
-      }
-      if (feasibility.exceedsRaw) {
-        return { ...decision, batchLimit: feasibility.rawBatchLimit };
       }
       return { ...decision, cannotHoldPlace: true as const };
     }

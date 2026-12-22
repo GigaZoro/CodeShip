@@ -35,11 +35,45 @@ const infeasibleText = (
 ) =>
   `Your place in line for ${describeWork(reservation)} was dropped because it no longer fits the current capacity. ${RepoConcurrencyAdmission.formatBatchLimitReason(decision)}`;
 
+type WakeNotice =
+  | { readonly kind: "offer" }
+  | { readonly kind: "lapse" }
+  | {
+      readonly kind: "infeasible";
+      readonly decision: RepoConcurrencyAdmission.RepoConcurrencyDecision;
+    };
+
+const wakeContent = (
+  reservation: Reservation,
+  notice: WakeNotice,
+): { readonly text: string; readonly summary: string } => {
+  switch (notice.kind) {
+    case "offer":
+      return {
+        text: offerText(reservation),
+        summary:
+          reservation.slots === 0
+            ? "A machine seat is held for this chat"
+            : "A repository slot is held for this chat",
+      };
+    case "lapse":
+      return {
+        text: lapseText(reservation),
+        summary: "The wait for a repository slot lapsed",
+      };
+    case "infeasible":
+      return {
+        text: infeasibleText(reservation, notice.decision),
+        summary: "The reserved launch no longer fits capacity",
+      };
+  }
+};
+
 /**
  * Wakes the chat of each waiting blocker reservation, oldest first, once its repository has room
- * for it, and drops reservations that ended: a chat archived or deleted, an offer not taken in
- * time, a wait that lapsed, or a launch that no longer fits current capacity (waking the chat on
- * lapse or capacity drop).
+ * for it, and ends reservations whose chat is closed, whose offer expired, whose wait lapsed, or
+ * whose launch no longer fits current capacity. Every open-chat ending dispatches its wake before
+ * mutating or removing the place, so a failed wake retries on the next sweep.
  */
 export const make = Effect.gen(function* () {
   const reservations = yield* RepoSlotReservations.RepoSlotReservations;
@@ -49,31 +83,12 @@ export const make = Effect.gen(function* () {
 
   const wake = Effect.fn("RepoSlotReservationWaker.wake")(function* (
     reservation: Reservation,
-    notice:
-      | { readonly kind: "offer" }
-      | { readonly kind: "lapse" }
-      | {
-          readonly kind: "infeasible";
-          readonly decision: RepoConcurrencyAdmission.RepoConcurrencyDecision;
-        },
+    notice: WakeNotice,
   ) {
     const { kind } = notice;
     const key = `${kind}:${reservation.requesterThreadId}:${reservation.projectId}:${reservation.renewedAtMs}`;
     const messageId = MessageId.make(`message:repo-slot-reservation:${key}`);
-    const text =
-      notice.kind === "offer"
-        ? offerText(reservation)
-        : notice.kind === "lapse"
-          ? lapseText(reservation)
-          : infeasibleText(reservation, notice.decision);
-    const summary =
-      kind === "offer"
-        ? reservation.slots === 0
-          ? "A machine seat is held for this chat"
-          : "A repository slot is held for this chat"
-        : kind === "lapse"
-          ? "The wait for a repository slot lapsed"
-          : "The reserved launch no longer fits capacity";
+    const { text, summary } = wakeContent(reservation, notice);
     return yield* engine
       .dispatch({
         type: "message.dispatch",
@@ -105,19 +120,30 @@ export const make = Effect.gen(function* () {
       );
   });
 
-  const drop = Effect.fn("RepoSlotReservationWaker.drop")(function* (
+  const logDrop = (reservation: Reservation, reason: string) =>
+    Effect.logInfo("repo-slot-reservations.dropped", {
+      threadId: reservation.requesterThreadId,
+      projectId: reservation.projectId,
+      reason,
+    });
+
+  const dropSilent = Effect.fn("RepoSlotReservationWaker.dropSilent")(function* (
     reservation: Reservation,
-    reason: string,
+    reason: RepoSlotReservations.SilentDropReason,
   ) {
-    const dropped = yield* reservations.drop(reservation);
-    if (dropped) {
-      yield* Effect.logInfo("repo-slot-reservations.dropped", {
-        threadId: reservation.requesterThreadId,
-        projectId: reservation.projectId,
-        reason,
-      });
+    if (yield* reservations.drop(reservation, { silent: reason })) {
+      yield* logDrop(reservation, reason);
     }
-    return dropped;
+  });
+
+  const dropAfterWake = Effect.fn("RepoSlotReservationWaker.dropAfterWake")(function* (
+    reservation: Reservation,
+    reason: "lapsed" | "infeasible",
+    notice: Exclude<WakeNotice, { readonly kind: "offer" }>,
+  ) {
+    if (yield* reservations.drop(reservation, { tell: wake(reservation, notice) })) {
+      yield* logDrop(reservation, reason);
+    }
   });
 
   const consider = Effect.fn("RepoSlotReservationWaker.consider")(function* (
@@ -126,16 +152,19 @@ export const make = Effect.gen(function* () {
   ) {
     const requester = yield* projections.getThreadShell(reservation.requesterThreadId);
     if (requester === null || requester.archivedAt !== null) {
-      yield* drop(reservation, requester === null ? "requester_deleted" : "requester_archived");
+      yield* dropSilent(
+        reservation,
+        requester === null ? "requester_deleted" : "requester_archived",
+      );
       return;
     }
     const expired = !RepoSlotReservations.isLive(reservation, nowMs);
     if (reservation.offeredAtMs !== undefined) {
-      if (expired) yield* drop(reservation, "offer_not_taken");
+      if (expired) yield* dropSilent(reservation, "offer_not_taken");
       return;
     }
     if (expired) {
-      if (yield* drop(reservation, "lapsed")) yield* wake(reservation, { kind: "lapse" });
+      yield* dropAfterWake(reservation, "lapsed", { kind: "lapse" });
       return;
     }
     const decision = yield* admission.check({
@@ -152,9 +181,7 @@ export const make = Effect.gen(function* () {
     });
     if (!decision.allowed) {
       if (decision.batchLimit !== undefined) {
-        if (yield* drop(reservation, "infeasible")) {
-          yield* wake(reservation, { kind: "infeasible", decision });
-        }
+        yield* dropAfterWake(reservation, "infeasible", { kind: "infeasible", decision });
         return;
       }
       const waitsForSeat = decision.gateFailure === "machine_full";

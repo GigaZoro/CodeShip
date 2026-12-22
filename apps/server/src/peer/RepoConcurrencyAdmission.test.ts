@@ -5009,6 +5009,109 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
       }).pipe(Effect.provide(layerFor(repository, "4")));
     },
   );
+
+  it.effect(
+    "counts an idle requester's own wake slot only once when the same chat holds two places in one repository",
+    () => {
+      const repository = makeFullRepository(0);
+      repository.threads.set(BLOCKER, {
+        ...implementationThread,
+        id: BLOCKER,
+        lineage: { rootThreadId: BLOCKER, parentThreadId: null, relationshipToParent: null },
+      } as unknown as OrchestrationV2AppThread);
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+        // One idle implementation chat holds two 1-slot places in the same repository:
+        // together they reserve 1 + 1 + 1 (single wake) = 3 slots of cap 4, leaving slot 4 free.
+        yield* reservations.register(
+          {
+            requesterThreadId: BLOCKER,
+            projectId: TARGET_PROJECT_ID,
+            repositoryKeys: ["github.com/gigazoro/codeship"],
+            slots: 1,
+            seats: 1,
+            createsWorktree: true,
+            waitsForSeat: false,
+          },
+          1_000,
+        );
+        yield* reservations.register(
+          {
+            requesterThreadId: BLOCKER,
+            projectId: ProjectId.make("project:codeship-second"),
+            repositoryKeys: ["github.com/gigazoro/codeship"],
+            slots: 1,
+            seats: 1,
+            createsWorktree: true,
+            waitsForSeat: false,
+          },
+          2_000,
+        );
+
+        const fitsFourthSlot = yield* admission.check({
+          projectId: TARGET_PROJECT_ID,
+          requesterThreadId: ORDINARY,
+        });
+        assert.isTrue(fitsFourthSlot.allowed);
+
+        // At 2 requested slots: 0 + 3 held + 2 > 4 -> refused with reservedAhead: 3 (not 4).
+        const refusedTwo = yield* admission.check({
+          projectId: TARGET_PROJECT_ID,
+          requesterThreadId: ORDINARY,
+          requestedCount: 2,
+        });
+        assert.isFalse(refusedTwo.allowed);
+        assert.strictEqual(refusedTwo.reservedAhead, 3);
+      }).pipe(Effect.provide(layerFor(repository, "8")));
+    },
+  );
+
+  it.effect(
+    "tells a running implementation requester its usable effective batchLimit for over-cap batches and admits the retried batch",
+    () => {
+      const repository = makeFullRepository(0);
+      repository.threads.set(BLOCKER, {
+        ...implementationThread,
+        id: BLOCKER,
+        lineage: { rootThreadId: BLOCKER, parentThreadId: null, relationshipToParent: null },
+      } as unknown as OrchestrationV2AppThread);
+      repository.activeWorkspaces.push({
+        threadId: BLOCKER,
+        projectId: TARGET_PROJECT_ID,
+        worktreePath: null,
+      });
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+        // Running implementation requester asks for 5 (> raw cap 4): own turn uses 1 of 4 slots,
+        // so effective batchLimit is 3 (not 4) for both blocker and ordinary launches.
+        const refusedBlocker = yield* admission.withReservation(
+          { ...blockerLaunch, requestedCount: 5 },
+          () => Effect.void,
+        );
+        assert.isFalse(refusedBlocker.admitted);
+        assert.strictEqual(refusedBlocker.decision.batchLimit, 3);
+        assert.deepEqual(yield* reservations.list, []);
+
+        const refusedOrdinary = yield* admission.withReservation(
+          { projectId: TARGET_PROJECT_ID, requesterThreadId: BLOCKER, requestedCount: 5 },
+          () => Effect.void,
+        );
+        assert.isFalse(refusedOrdinary.admitted);
+        assert.strictEqual(refusedOrdinary.decision.batchLimit, 3);
+
+        // Retrying with the reported batchLimit (3) fits alongside the running requester (1 + 3 = 4).
+        const retried = yield* admission.withReservation(
+          { ...blockerLaunch, requestedCount: 3 },
+          () => Effect.void,
+        );
+        assert.isTrue(retried.admitted);
+      }).pipe(Effect.provide(layerFor(repository, "8")));
+    },
+  );
 });
 
 /** Every thread works in its project's repository, as without checkout identities. */

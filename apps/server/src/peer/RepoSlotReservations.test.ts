@@ -94,3 +94,36 @@ it.effect("orders same-millisecond reservations deterministically", () =>
     );
   }).pipe(Effect.provide(RepoSlotReservations.layerMemory)),
 );
+
+it.effect(
+  "keeps a reservation when a tell-first drop fails, removes it when tell succeeds, and skips tell if renewed",
+  () =>
+    Effect.gen(function* () {
+      const held = yield* afterRestart(({ register }) => register(REQUEST, 1_000));
+      const droppedOnFail = yield* afterRestart(({ drop }) =>
+        drop(held, { tell: Effect.succeed(false) }),
+      );
+      assert.isFalse(droppedOnFail);
+      assert.strictEqual((yield* afterRestart(({ list }) => list)).length, 1);
+
+      const renewed = yield* afterRestart(({ register }) => register(REQUEST, 2_000));
+      let staleTellCalls = 0;
+      const droppedStale = yield* afterRestart(({ drop }) =>
+        drop(held, {
+          tell: Effect.sync(() => {
+            staleTellCalls += 1;
+            return true;
+          }),
+        }),
+      );
+      assert.isFalse(droppedStale);
+      assert.strictEqual(staleTellCalls, 0);
+      assert.strictEqual((yield* afterRestart(({ list }) => list))[0]?.renewedAtMs, 2_000);
+
+      const droppedOnSuccess = yield* afterRestart(({ drop }) =>
+        drop(renewed, { tell: Effect.succeed(true) }),
+      );
+      assert.isTrue(droppedOnSuccess);
+      assert.deepStrictEqual(yield* afterRestart(({ list }) => list), []);
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
