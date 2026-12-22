@@ -270,3 +270,33 @@ test("syncing to a remote landing under another worktree's packed-refs lock leav
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+// AB#12959: a remote worker stopped while the cleanup waits out the lock must find the rebased head already recorded.
+test("a rebase reports its head before clearing refs that wait out another worktree's packed-refs lock", async () => {
+  const { root, git, clone, commit } = setup();
+  try {
+    const cwd = clone("reported");
+    const mover = clone("reported-main");
+    commit(mover, "moved.txt");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    commit(cwd, "topic.txt");
+    git(cwd, "fetch", "-q", "origin", "main");
+    const base = git(cwd, "rev-parse", "origin/main");
+    // Held until the head is reported: the cleanup can clear the refs only if the report came first.
+    const lock = packedRefsLock(git, cwd);
+    fs.writeFileSync(lock, "");
+    const reports = [];
+
+    await rebaseOnto(cwd, base, {
+      onRebasedHead: (head) => {
+        reports.push(head);
+        fs.rmSync(lock, { force: true });
+      },
+    });
+
+    assert.deepEqual(reports, [git(cwd, "rev-parse", "HEAD")]);
+    assert.deepEqual(rebaseLeftovers(git, cwd), [], "the head was reported only after the cleanup");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
