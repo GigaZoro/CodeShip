@@ -4903,6 +4903,7 @@ const make = Effect.gen(function* () {
           incrementalThreadRead: true,
           scheduledTasks: true,
           maxBatchThreads: 20,
+          postCapRebaseReview: true,
         },
       };
     }),

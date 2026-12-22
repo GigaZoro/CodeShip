@@ -14779,6 +14779,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         const result = yield* service.capabilities(scope);
+        assert.isTrue(result.features.postCapRebaseReview);
         assert.isDefined(result.capacity);
         assert.equal(result.capacity?.cpuCores, 12);
         assert.equal(result.capacity?.loadAverage1m, 3.0);

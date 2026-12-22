@@ -10,7 +10,8 @@ See [01 · architecture](../internals/01_architecture.md) for the shared archite
 - whether each provider can run a child task;
 - `limitedUntil` for each account a usage limit stopped: the latest reset it
   reported; and
-- feature flags for polling, cancellation, and batch thread creation.
+- feature flags for polling, cancellation, batch thread creation, and the
+  rebase review after round 3 (`postCapRebaseReview`; absent means not admitted).
 
 `delegate_task`, `create_threads`, and `t3_thread_launch` refuse a new thread
 whose first turn would start on such an account, Auto routing included, before
