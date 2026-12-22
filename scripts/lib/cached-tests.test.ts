@@ -1478,6 +1478,21 @@ describe("cachedTestTasks", () => {
       expect(await executionReceipt(directory, "Selected.test.ts")).toBe("ran");
     }));
 
+  it("does not tell the tests of a retried group that they are the retry", () =>
+    withTestPackage("vp test run", async ({ runtimeEnv, write, runGroup }) => {
+      runtimeEnv.T3_TEST_WORKER_RETRY = "1";
+      await write(
+        "pkg/Selected.test.ts",
+        `import { expect, it } from "vite-plus/test";
+        it("starts another runner", () => {
+          expect(process.env.T3_TEST_WORKER_RETRY).toBeUndefined();
+        });`,
+      );
+
+      const result = runGroup("pkg", "--allow-excluded", "./Selected.test.ts", "--");
+      expect(result.status, result.stdout + result.stderr).toBe(0);
+    }));
+
   const withTestPackage = (test: string, body: Parameters<typeof withFixture>[0]) =>
     withFixture(async (fixture) => {
       await NodeFSP.mkdir(NodePath.join(fixture.directory, "pkg"));

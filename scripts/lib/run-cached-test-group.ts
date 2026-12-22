@@ -560,6 +560,9 @@ async function runCachedTestGroup(args: string[]) {
   const slowTests = new Map<string, SlowPassingTest>();
   const outliersPath = allowExcluded ? process.env.T3_CI_WINDOWS_OUTLIERS : undefined;
   const jobStarted = Number(process.env.T3_CI_WINDOWS_JOB_START);
+  // Read once and dropped, so a runner that a retried test starts is not taken for a retry too.
+  const isRetry = Boolean(process.env.T3_TEST_WORKER_RETRY);
+  delete process.env.T3_TEST_WORKER_RETRY;
   let outlierWriteFailed = false;
   let ambiguousModule: string | undefined;
   let completed = false;
@@ -629,7 +632,7 @@ async function runCachedTestGroup(args: string[]) {
       scheduled = specs;
       const found = new Set(specs.map((spec) => NodePath.resolve(spec.moduleId)));
       const missing = [...requested].filter((file) => !found.has(file));
-      if (missing.length && (!allowExcluded || process.env.T3_TEST_WORKER_RETRY))
+      if (missing.length && (!allowExcluded || isRetry))
         throw new Error("Vitest did not discover: " + missing.join(", "));
       const extra = [...found].filter((file) => !requested.has(file));
       if (extra.length)
@@ -661,7 +664,7 @@ async function runCachedTestGroup(args: string[]) {
         // oxlint-disable-next-line t3code/no-global-process-runtime -- The standalone Vitest reporter runs outside the Effect runtime.
         NodeOS.platform() === "win32" &&
         process.env.T3_CI_WINDOWS_RECEIPT &&
-        !process.env.T3_TEST_WORKER_RETRY &&
+        !isRetry &&
         ambiguousModule === undefined &&
         !_modules.some(
           (module) =>
