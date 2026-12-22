@@ -918,6 +918,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   if (nextOpening !== listOpening) setListOpening(nextOpening);
   const listOpenedOn = nextOpening.mounted ? nextOpening.identity : null;
   const viewportRef = useRef<TimelineViewport | null>(null);
+  const activeScrollRequestRef = useRef<Promise<void> | null>(null);
   const navigateTimeline = () => viewportRef.current?.navigate({ releasesFollow: true });
   const restoreReady = restoringThreadPosition && rows.length > 0;
   // Z: syncs LegendList's scroll position with which thread it shows. The list
@@ -1467,6 +1468,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
     </>
   );
 
+  const initialScrollAtEnd =
+    !findActive && citationRequest === null && rememberedPosition?.atEnd !== false;
+  const shouldCancelInitialScrollOnNavigation = useStableCallback(
+    () => !liveFollowEnabled && initialScrollAtEnd,
+  );
   const registerTimeline = canvas?.registerTimeline;
   const shouldPreserveReadingPosition = useStableCallback(
     () =>
@@ -1495,9 +1501,27 @@ const ConversationTimeline = memo(function ConversationTimeline({
       ? preserveReadingPosition(scrollNode, shouldPreserveReadingPosition)
       : undefined;
     const detachViewport = viewport ? onViewportAttach?.(viewport) : undefined;
-    const stopRememberingRelease = viewport?.onFollowReleased(rememberReleasedPosition);
-    const stopDisclosureReveal = viewport?.subscribe(() => {
+    let hasInitialScroll = initialScrollAtEnd;
+    const stopRememberingRelease = viewport?.onFollowReleased(() => {
+      hasInitialScroll = false;
+      rememberReleasedPosition();
+    });
+    const stopViewportNavigation = viewport?.subscribe((navigation) => {
       disclosureRevealRef.current = null;
+      // LegendList's own scroller listeners miss body-focused scroll keys, overlay scrollbars,
+      // command scrolls, and non-following initial end scrolls; clear them so MVCP stops anchoring on them.
+      if (
+        list &&
+        (navigation.source !== "pointer" || navigation.onScrollbar) &&
+        (activeScrollRequestRef.current !== null ||
+          (hasInitialScroll &&
+            shouldCancelInitialScrollOnNavigation() &&
+            (navigation.source !== "command" || navigation.releasesFollow)))
+      ) {
+        activeScrollRequestRef.current = null;
+        hasInitialScroll = false;
+        list.cancelScroll();
+      }
     });
     let contentSizeFrame: number | null = null;
     // LegendList lays rows out from layout effects; the next frame sees them settled.
@@ -1531,7 +1555,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
       stopListeningToFollow?.();
       stopPreservingReadingPosition?.();
       stopRememberingRelease?.();
-      stopDisclosureReveal?.();
+      stopViewportNavigation?.();
+      activeScrollRequestRef.current = null;
       if (contentSizeFrame !== null) cancelAnimationFrame(contentSizeFrame);
       if (disclosureRevealFrameRef.current !== null) {
         cancelAnimationFrame(disclosureRevealFrameRef.current);
@@ -1550,6 +1575,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   });
 
   const scrollToTimelineRow = (rowIndex: number) => {
+    activeScrollRequestRef.current = null;
     navigateTimeline();
     const result = listRef.current?.scrollToIndex({
       index: rowIndex,
@@ -1558,7 +1584,22 @@ const ConversationTimeline = memo(function ConversationTimeline({
         document.documentElement.dataset.motion !== "off",
       viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
     });
-    void result?.then(() => scheduleMinimapRefresh());
+    if (result) {
+      activeScrollRequestRef.current = result;
+      void result.then(
+        () => {
+          if (activeScrollRequestRef.current === result) {
+            activeScrollRequestRef.current = null;
+          }
+          scheduleMinimapRefresh();
+        },
+        () => {
+          if (activeScrollRequestRef.current === result) {
+            activeScrollRequestRef.current = null;
+          }
+        },
+      );
+    }
     return result;
   };
   const handleJumpToCurrentPrompt = useStableCallback((rowIndex: number) => {
@@ -1946,9 +1987,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 getItemType={getItemType}
                 renderItem={renderItem}
                 estimatedItemSize={TIMELINE_ESTIMATED_ITEM_SIZE[interfaceDensity]}
-                initialScrollAtEnd={
-                  !findActive && citationRequest === null && rememberedPosition?.atEnd !== false
-                }
+                initialScrollAtEnd={initialScrollAtEnd}
                 // Legend needs a data refresh to mount new pins without a scroll event.
                 dataVersion={`${readyCitationRequest?.key ?? listIdentityKey}:${alwaysRenderKeys.join(",")}`}
                 {...(alwaysRender ? { alwaysRender } : {})}
