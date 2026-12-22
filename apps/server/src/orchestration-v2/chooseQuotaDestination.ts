@@ -4,7 +4,7 @@ import { isReasoningEffortOption } from "@t3tools/contracts/model";
 import {
   type AutoRouteExclusion,
   ModelSelection,
-  type AutoRoutingConstraints,
+  type AutoRouteConstraints,
 } from "@t3tools/contracts/modelSelection";
 import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -24,6 +24,7 @@ import {
   withLegacyThinkingLevelOption,
 } from "@t3tools/shared/model";
 import {
+  autoModelTiers,
   quotaAwareAutoTierDistance,
   resolveQuotaAwareAutoProfiles,
   supportsNativeAutoOptions,
@@ -95,7 +96,7 @@ interface DestinationOptions {
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
-  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly routingConstraints?: AutoRouteConstraints | undefined;
 }
 
 const workSeries = (workClass: string, role?: DelegatedTaskRole | null) =>
@@ -499,7 +500,7 @@ function vendorFamilyOfDriver(driver: string, modelSlug?: string | null | undefi
 }
 
 function excludedVendorFamilies(
-  constraints: AutoRoutingConstraints | undefined,
+  constraints: AutoRouteConstraints | undefined,
 ): ReadonlySet<string> {
   if (constraints?.excludeVendorFamily === undefined) return new Set();
   const values =
@@ -518,7 +519,7 @@ function excludedVendorFamilies(
 
 /** Whether `constraints` exclude the vendor family of `model` on `driver`. */
 export function excludesQuotaVendor(
-  constraints: AutoRoutingConstraints | undefined,
+  constraints: AutoRouteConstraints | undefined,
   driver: ServerProvider["driver"],
   model: string,
 ): boolean {
@@ -669,7 +670,6 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   const futureSeats = futurePlans
     .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
     .slice(0, 128);
-  const { capabilityTier, minTier } = options.routingConstraints ?? {};
   const tierDistance = (selection: ModelSelection) =>
     quotaAwareAutoTierDistance(
       context.providers
@@ -683,7 +683,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     context,
     seat,
     options.requiredOptions,
-    capabilityTier !== undefined || minTier !== undefined,
+    autoModelTiers(options.routingConstraints) !== undefined,
     autoEffortTier(options.routingConstraints, role),
   ).filter((selection) => {
     const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;

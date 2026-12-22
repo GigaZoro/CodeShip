@@ -136,5 +136,15 @@ export const AutoRoutingConstraints = Schema.Struct({
 });
 export type AutoRoutingConstraints = typeof AutoRoutingConstraints.Type;
 
+/**
+ * Constraints as an Auto decision stores them. The server reads `turnTier` from the person's own
+ * message, so no caller sends it, and a tier or floor a caller asked for replaces it.
+ */
+export const AutoRouteConstraints = Schema.Struct({
+  ...AutoRoutingConstraints.fields,
+  turnTier: Schema.optional(AutoCapabilityTier),
+});
+export type AutoRouteConstraints = typeof AutoRouteConstraints.Type;
+
 export const hasVendorExclusions = (constraints: AutoRoutingConstraints | null | undefined) =>
   Boolean(constraints?.excludeVendorFamily?.length);

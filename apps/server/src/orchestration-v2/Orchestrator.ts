@@ -22,7 +22,7 @@ import { threadIssueKeysEqual } from "@t3tools/contracts/issue";
 import { managedRuntimeModeCeilingMessage } from "@t3tools/contracts/managedPolicy";
 import { incidentOfFixThread } from "@t3tools/contracts/monitoring";
 import {
-  AutoRoutingConstraints,
+  AutoRouteConstraints,
   hasVendorExclusions,
   ModelSelection,
 } from "@t3tools/contracts/modelSelection";
@@ -1119,7 +1119,7 @@ function dispatchKeepsAuto(
 const threadPullRequestLinksEqual = Schema.toEquivalence(Schema.NullOr(ThreadLinkedPullRequest));
 // Resume must match the whole selection that Auto checked, including the linked allowance.
 const queuedSelectionsEqual = Schema.toEquivalence(ModelSelection);
-const routingConstraintsEqual = Schema.toEquivalence(AutoRoutingConstraints);
+const routingConstraintsEqual = Schema.toEquivalence(AutoRouteConstraints);
 
 function pendingAutoRoute(run: OrchestrationV2Run) {
   const constraints = run.queueRoutingConstraints ?? run.autoRoute?.routingConstraints;
