@@ -3813,7 +3813,7 @@ it.live("save-ignored inventory refusal names the specific undecodable sibling f
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
-it.live(
+it.effect(
   "normalizes disappearing backup directory and inventory timeout errors into WorktreeBackupError without leaking paths",
   () =>
     Effect.gen(function* () {
@@ -3843,19 +3843,27 @@ it.live(
       expect(missingDirFailure.message).not.toContain(stateDir);
       expect(missingDirFailure.message).not.toContain(checkout);
 
-      const inventoryTimeoutFailure = yield* Effect.flip(
-        queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
-          Effect.provideService(WorktreeBackupBatchTimeout, Duration.infinity),
-          Effect.provideService(WorktreeBackupInventoryTimeout, "50 millis"),
-          Effect.provideService(BackupLinks, {
-            link: NodeFSP.link,
-            limit: async (_, signal) =>
-              new Promise<bigint>((_, reject) => {
-                signal.addEventListener("abort", () => reject(signal.reason), { once: true });
-              }),
-          }),
+      const saving = Promise.withResolvers<void>();
+      const timedOutRelease = yield* Effect.forkChild(
+        Effect.flip(
+          queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+            Effect.provideService(WorktreeBackupBatchTimeout, Duration.infinity),
+            Effect.provideService(WorktreeBackupInventoryTimeout, "10 seconds"),
+            Effect.provideService(BackupLinks, {
+              link: NodeFSP.link,
+              limit: async (_, signal) =>
+                new Promise<bigint>((_, reject) => {
+                  signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+                  saving.resolve();
+                }),
+            }),
+          ),
         ),
       );
+      // The limit also covers the inventory before this step, so it may only pass from here on.
+      yield* Effect.promise(() => saving.promise);
+      yield* TestClock.adjust("11 seconds");
+      const inventoryTimeoutFailure = yield* Fiber.join(timedOutRelease);
       expect(inventoryTimeoutFailure._tag).toBe("WorktreeBackupError");
       // The time ran out while saving files, so no inventory entry is to blame.
       expect(inventoryTimeoutFailure.message).toMatch(
