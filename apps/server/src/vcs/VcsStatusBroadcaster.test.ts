@@ -29,6 +29,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import { applyGitStatusStreamEvent } from "@t3tools/shared/git";
 
+import { observeWorkspaceStarts } from "../workspace/workspaceLease.ts";
 import * as VcsAutomaticFetchInterval from "./VcsAutomaticFetchInterval.ts";
 import * as VcsStatusBroadcaster from "./VcsStatusBroadcaster.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
@@ -342,6 +343,31 @@ describe("VcsStatusBroadcaster", () => {
       }).pipe(Effect.provide(layerTestFor(state)));
     },
   );
+
+  it.effect("keeps checkout files while a client is reading full Git status", () => {
+    const state = {
+      currentLocalStatus: baseLocalStatus,
+      currentRemoteStatus: baseRemoteStatus,
+      localStatusCalls: 0,
+      remoteStatusCalls: 0,
+      localInvalidationCalls: 0,
+      remoteInvalidationCalls: 0,
+    };
+    return Effect.gen(function* () {
+      const cwd = process.cwd();
+      const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+      const check = Effect.scoped(Effect.flatten(observeWorkspaceStarts(cwd)));
+      yield* broadcaster.streamStatus({ cwd, includeRemote: false }).pipe(
+        Stream.take(1),
+        Stream.runForEach(() =>
+          Effect.gen(function* () {
+            assert.isNotNull(yield* check);
+          }),
+        ),
+      );
+      assert.isNull(yield* check);
+    }).pipe(Effect.provide(layerTestFor(state)));
+  });
 
   it.effect("keeps a watched cwd's snapshot until its last subscriber leaves", () => {
     const state = {

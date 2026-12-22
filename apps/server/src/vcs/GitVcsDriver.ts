@@ -193,6 +193,8 @@ export interface CreateWorktreeProgress {
 }
 
 export interface CreateWorktreeOptions {
+  /** Only a generated branch has a thread authorized to retire it after delivery. */
+  readonly disposableOwner?: string;
   /** Restore a released ref only after checking the final checkout directory. */
   readonly prepareBranch?: Effect.Effect<void, GitCommandError>;
   readonly progress?: CreateWorktreeProgress;
@@ -254,6 +256,13 @@ export interface GitPushTarget {
   branchName: string;
   /** The tracked upstream is current, yet pushes go to this configured push remote. */
   viaPushRemote: boolean;
+}
+
+export interface GitAutomaticPush {
+  readonly head: string;
+  readonly remoteName: string;
+  readonly branchName: string;
+  readonly urlDigest: string;
 }
 
 export interface GitRangeContext {
@@ -523,7 +532,7 @@ export class GitVcsDriver extends Context.Service<
     readonly pushCurrentBranch: (
       cwd: string,
       fallbackBranch: string | null,
-      options?: { readonly remoteName?: string | null },
+      options?: { readonly remoteName?: string | null; readonly automatic?: GitAutomaticPush },
     ) => Effect.Effect<GitPushResult, GitCommandError>;
     /** The hooks a push from `cwd` would run now; null when it would run none. */
     readonly pushHooks: (cwd: string) => Effect.Effect<PushHooks | null, GitCommandError>;

@@ -845,6 +845,7 @@ export const ServerConfig = Schema.Struct({
   mcpBearerTokenVariables: Schema.optionalKey(Schema.Boolean),
   scratchWorkspaceRoot: Schema.optionalKey(TrimmedNonEmptyString),
   newProjectsRoot: Schema.optionalKey(TrimmedNonEmptyString),
+  managedWorktreesRoots: Schema.optionalKey(Schema.Array(TrimmedNonEmptyString)),
   /**
    * The latest stall long enough to notice, sent only for a few minutes after
    * it. A client that reconnects reads it to say why the host stopped

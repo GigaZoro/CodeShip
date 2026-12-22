@@ -62,6 +62,7 @@ import {
   watchWait,
 } from "@t3tools/shared/AwakeTime";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -99,12 +100,20 @@ import {
 import {
   WorktreeOwnershipStore,
   WorktreeReleaseReceiptError,
+  SETUP_PREPARING_PREFIX,
   getWorkspaceInDatabase,
   releaseDigest,
   setReleaseStageInDatabase,
-  type ReleaseStage,
-  type WorkspaceState,
+  type WorktreeOwnershipStoreShape,
 } from "../workspace/WorktreeOwnershipStore.ts";
+import {
+  SetupProcessProbe,
+  describeHeldSetupClaim,
+  encodeSetupProcessProof,
+  encodeSetupSettled,
+  parseSetupProcessProof,
+  parseSetupSettled,
+} from "../workspace/setupClaimProof.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -259,7 +268,7 @@ class RecoveredWorktreeSetupError extends Schema.TaggedError<RecoveredWorktreeSe
   "RecoveredWorktreeSetupError",
   {
     detail: Schema.String,
-    disposition: Schema.optional(Schema.Literals(["retryable", "cancelled"])),
+    disposition: Schema.optional(Schema.Literals(["retryable", "cancelled", "capacity"])),
   },
 ) {
   override get message(): string {
@@ -510,6 +519,14 @@ const isRetryableSetupError = (cause: object) =>
   Predicate.isTagged(cause, "ProviderSetupError") &&
   Predicate.hasProperty(cause, "retryable") &&
   cause.retryable === true;
+
+export const isWorkspaceCapacityWait = (error: unknown) =>
+  causedBy(
+    error,
+    (cause) =>
+      WorkspaceGuard.isWorkspaceDiskFull(cause) ||
+      (isRecoveredWorktreeSetupError(cause) && cause.disposition === "capacity"),
+  );
 
 /** A full drive, an account refusal or a setup refusal needs a change before retrying. */
 const refusedUntilChanged = (error: unknown): boolean =>
@@ -769,14 +786,7 @@ export const layer: Layer.Layer<
       Option.isSome(ownershipStore)
         ? ownershipStore.value.getWorkspace(canonical)
         : getWorkspaceInDatabase(config.dbPath, canonical);
-    const updateReleaseStage = (input: {
-      readonly worktreePath: string;
-      readonly state: WorkspaceState;
-      readonly releaseStage: ReleaseStage | null;
-      readonly requestJson?: string | null | undefined;
-      readonly holdReason?: string | null | undefined;
-      readonly expectedRequestJson?: string | undefined;
-    }) =>
+    const updateReleaseStage: WorktreeOwnershipStoreShape["setReleaseStage"] = (input) =>
       Option.isSome(ownershipStore)
         ? ownershipStore.value.setReleaseStage(input)
         : setReleaseStageInDatabase(config.dbPath, input);
@@ -922,6 +932,7 @@ export const layer: Layer.Layer<
     const accountRouting = yield* Effect.serviceOption(AccountRouting);
     const quotaRouting = yield* Effect.serviceOption(AutoQuotaRouting);
     const awakeSinceWake = yield* AwakeSinceWake;
+    const setupProcessProbe = yield* SetupProcessProbe;
     const MAX_TRACKED_FAILOVER_RUNS = 256;
     interface RunFailoverState {
       readonly triedInstanceIds: Set<ProviderInstanceId>;
@@ -1144,6 +1155,9 @@ export const layer: Layer.Layer<
     const setupRecoveredWorktree = Effect.fn("ProviderTurnStartService.setupRecoveredWorktree")(
       function* (input: {
         readonly threadId: ThreadId;
+        readonly triggerRunId: string;
+        readonly triggerRunIds?: ReadonlyArray<string>;
+        readonly triggerMessageId: string;
         readonly projectId: string;
         readonly cwd: string;
         readonly worktreePath: string;
@@ -1152,12 +1166,51 @@ export const layer: Layer.Layer<
         readonly contents: string;
         readonly saved?: { readonly head: string; readonly ref: string };
       }) {
-        const { threadId, worktreePath, canonical, contents } = input;
+        const { threadId, triggerRunId, triggerMessageId, worktreePath, canonical, contents } =
+          input;
+        const triggerRunIdSet = new Set(
+          input.triggerRunIds?.length ? input.triggerRunIds : [triggerRunId],
+        );
+        const matchesTrigger = (priorRunId?: string, priorMessageId?: string) =>
+          (priorRunId !== undefined && triggerRunIdSet.has(priorRunId)) ||
+          (priorMessageId !== undefined && priorMessageId === triggerMessageId);
         const retrySetup = `Checkout ${worktreePath}, branch ${input.branch}. Fix the setup action or turn off its worktree trigger in Settings → Projects → Actions, then send a follow-up.`;
+        const alreadyRanMessage = `Setup already ran for this message. Send a new follow-up message to run setup again. Checkout ${worktreePath}, branch ${input.branch}.`;
         const currentSetupMatches = getWorkspaceRow(canonical).pipe(
           Effect.map((row) => row?.releaseStage === "setup" && row.requestJson === contents),
           Effect.mapError((cause) => new RecoveredWorktreeSetupError({ detail: cause.message })),
         );
+        const setupStage = {
+          worktreePath: canonical,
+          state: "active",
+          releaseStage: "setup",
+          expectedReleaseStage: "setup",
+          expectedRequestJson: contents,
+        } as const;
+        const removeLockFile = (lockFile: string | null | undefined) =>
+          lockFile
+            ? fileSystem.remove(lockFile, { force: true }).pipe(Effect.ignore({ log: true }))
+            : Effect.void;
+        const releaseClaim = (claimToken: string, nextSetupToken?: string) =>
+          updateReleaseStage({
+            ...setupStage,
+            claimToken,
+            ...(nextSetupToken !== undefined ? { nextSetupToken } : {}),
+          }).pipe(
+            Effect.tap((released) =>
+              released
+                ? Effect.void
+                : Effect.logWarning("The worktree setup claim changed before its release", {
+                    threadId,
+                  }),
+            ),
+            Effect.catch((cause) =>
+              Effect.logError("Could not release the worktree setup claim", {
+                threadId,
+                cause,
+              }).pipe(Effect.as(false)),
+            ),
+          );
         const ready = yield* withWorkspaceLease(
           worktreePath,
           Effect.gen(function* () {
@@ -1165,9 +1218,115 @@ export const layer: Layer.Layer<
             if (active) return active;
             // Another family member may have finished setup while this turn released its startup lease.
             if (!(yield* currentSetupMatches)) return;
+            const row = yield* getWorkspaceRow(canonical).pipe(
+              Effect.mapError(
+                (cause) => new RecoveredWorktreeSetupError({ detail: cause.message }),
+              ),
+            );
+            if (row?.releaseClaimToken) {
+              const prior = row.releaseClaimToken;
+              const settled = parseSetupSettled(prior);
+              if (prior.startsWith(SETUP_PREPARING_PREFIX)) {
+                if (!(yield* releaseClaim(prior)))
+                  return yield* new RecoveredWorktreeSetupError({
+                    detail: `An earlier setup of this checkout could not be cleared. ${retrySetup}`,
+                  });
+              } else if (settled !== null) {
+                if (matchesTrigger(settled.runId, settled.messageId)) {
+                  return yield* new RecoveredWorktreeSetupError({ detail: alreadyRanMessage });
+                }
+                if (!(yield* releaseClaim(prior)))
+                  return yield* new RecoveredWorktreeSetupError({
+                    detail: `An earlier setup of this checkout could not be cleared. ${retrySetup}`,
+                  });
+              } else {
+                const proof = parseSetupProcessProof(prior);
+                const terminalStopped =
+                  proof === null
+                    ? true
+                    : yield* terminals
+                        .closeAndConfirmStopped({ threadId, terminalId: proof.terminalId })
+                        .pipe(Effect.orElseSucceed(() => false));
+                const processState =
+                  terminalStopped && proof !== null
+                    ? yield* setupProcessProbe.checkStopped(proof)
+                    : terminalStopped
+                      ? ("unknown" as const)
+                      : ("running" as const);
+                if (processState !== "stopped") {
+                  return yield* new RecoveredWorktreeSetupError({
+                    detail: `${describeHeldSetupClaim(prior)} Wait for it to finish or stop it, then send a follow-up. Checkout ${worktreePath}, branch ${input.branch}.`,
+                  });
+                }
+                yield* removeLockFile(proof?.lockFile);
+                if (proof !== null && matchesTrigger(proof.runId, proof.messageId)) {
+                  yield* releaseClaim(
+                    prior,
+                    encodeSetupSettled({
+                      v: 1,
+                      runId: proof.runId ?? triggerRunId,
+                      messageId: proof.messageId ?? triggerMessageId,
+                    }),
+                  );
+                  return yield* new RecoveredWorktreeSetupError({ detail: alreadyRanMessage });
+                }
+                if (!(yield* releaseClaim(prior))) {
+                  return yield* new RecoveredWorktreeSetupError({
+                    detail: `${describeHeldSetupClaim(prior)} Wait for it to finish or stop it, then send a follow-up. Checkout ${worktreePath}, branch ${input.branch}.`,
+                  });
+                }
+              }
+            }
+            let claimToken: string | undefined;
+            let claimedTerminalId: string | undefined;
+            let attemptLockFile: string | undefined;
+            let commandFinished = false;
             const ready = yield* Deferred.make<void, RecoveredWorktreeSetupError>();
             activeSetups.set(contents, ready);
-            let cancelSetup = Effect.void;
+            let cancelSetup: Effect.Effect<boolean> = Effect.succeed(true);
+            const savedCheckoutMatches = Effect.gen(function* () {
+              return (
+                !input.saved ||
+                ((input.branch === ""
+                  ? (yield* gitWorkflow.currentBranch(canonical)) === null
+                  : (yield* gitWorkflow.currentBranch(canonical)) === input.branch) &&
+                  (yield* gitWorkflow.resolveCommit({ cwd: canonical, revision: "HEAD" }))
+                    .commitSha === input.saved.head &&
+                  (yield* gitWorkflow.resolveCommit({ cwd: canonical, revision: input.saved.ref }))
+                    .commitSha === input.saved.head)
+              );
+            });
+            const confirmOwnClaimStopped = Effect.gen(function* () {
+              const terminalStopped = yield* cancelSetup;
+              if (!claimToken) return false;
+              if (claimToken.startsWith(SETUP_PREPARING_PREFIX)) return true;
+              if (!terminalStopped) return false;
+              const proof = parseSetupProcessProof(claimToken);
+              if (proof === null) return false;
+              return (yield* setupProcessProbe.checkStopped(proof)) === "stopped";
+            });
+            const releaseOwnClaim = Effect.suspend(() => {
+              const token = claimToken;
+              if (!token) return removeLockFile(attemptLockFile);
+              if (token.startsWith(SETUP_PREPARING_PREFIX)) {
+                return releaseClaim(token).pipe(
+                  Effect.andThen(removeLockFile(attemptLockFile)),
+                  Effect.asVoid,
+                );
+              }
+              const proof = parseSetupProcessProof(token);
+              return releaseClaim(
+                token,
+                encodeSetupSettled({
+                  v: 1,
+                  runId: proof?.runId ?? triggerRunId,
+                  messageId: proof?.messageId ?? triggerMessageId,
+                }),
+              ).pipe(
+                Effect.andThen(removeLockFile(proof?.lockFile ?? attemptLockFile)),
+                Effect.asVoid,
+              );
+            });
             const setup = Effect.gen(function* () {
               yield* setupTracker.begin({
                 threadId,
@@ -1177,6 +1336,22 @@ export const layer: Layer.Layer<
                 fiber: yield* Effect.fiber,
               });
               yield* setupTracker.update(threadId, (snapshot) => ({ ...snapshot, worktreePath }));
+              const attemptEvent = yield* idAllocator.allocate.event({ threadId });
+              const attemptToken = releaseDigest(
+                [contents, canonical, triggerRunId, triggerMessageId, attemptEvent].join("\0"),
+              );
+              const platform = yield* HostProcess.Platform;
+              if (platform !== "win32") {
+                const locksDir = path.join(config.stateDir, "setup-locks");
+                const lockCandidate = path.join(locksDir, `${attemptToken}.lock`);
+                attemptLockFile = yield* fileSystem
+                  .makeDirectory(locksDir, { recursive: true })
+                  .pipe(
+                    Effect.andThen(fileSystem.writeFileString(lockCandidate, "")),
+                    Effect.as(lockCandidate),
+                    Effect.orElseSucceed(() => undefined),
+                  );
+              }
               const script = yield* WorktreeSetupTracker.runTrackedSetupScript(
                 setupTracker,
                 setupScripts,
@@ -1184,45 +1359,93 @@ export const layer: Layer.Layer<
                   threadId,
                   projectId: input.projectId,
                   projectCwd: input.cwd,
+                  setupAttemptToken: attemptToken,
+                  ...(attemptLockFile ? { setupLockFile: attemptLockFile } : {}),
+                  beforeDispatch: Effect.fn("ProviderTurnStartService.claimSetup")(
+                    function* (_id: string, _command: string, terminal: string) {
+                      const token = SETUP_PREPARING_PREFIX + attemptToken;
+                      const claimed = yield* updateReleaseStage({
+                        ...setupStage,
+                        nextSetupToken: token,
+                      });
+                      if (claimed) {
+                        claimToken = token;
+                        claimedTerminalId = terminal;
+                      }
+                      return claimed;
+                    },
+                    Effect.orElseSucceed(() => false),
+                  ),
+                  beforeWrite: Effect.fn("ProviderTurnStartService.confirmSetupWrite")(
+                    function* (
+                      pid: number | null,
+                      meta?: {
+                        readonly jobControlSafe: boolean;
+                        readonly lockFile: string | null;
+                        readonly envMarker: boolean;
+                      },
+                    ) {
+                      if (
+                        !claimToken?.startsWith(SETUP_PREPARING_PREFIX) ||
+                        claimedTerminalId === undefined ||
+                        !(yield* savedCheckoutMatches)
+                      )
+                        return false;
+                      const startTime =
+                        pid !== null ? yield* setupProcessProbe.captureStartTime(pid) : null;
+                      const recordedAt = yield* Clock.currentTimeMillis;
+                      const token = encodeSetupProcessProof({
+                        v: 1,
+                        token: claimToken.slice(SETUP_PREPARING_PREFIX.length),
+                        host: setupProcessProbe.hostname(),
+                        pid,
+                        recordedAt,
+                        startTime,
+                        terminalId: claimedTerminalId,
+                        runId: triggerRunId,
+                        messageId: triggerMessageId,
+                        lockFile: meta?.lockFile ?? null,
+                        worktreePath: canonical,
+                        jobControlSafe: meta?.jobControlSafe ?? false,
+                        envMarker: meta?.envMarker ?? false,
+                      });
+                      const claimed = yield* updateReleaseStage({
+                        ...setupStage,
+                        claimToken,
+                        nextSetupToken: token,
+                      });
+                      if (claimed) claimToken = token;
+                      return claimed;
+                    },
+                    Effect.orElseSucceed(() => false),
+                    Effect.uninterruptible,
+                  ),
                   worktreePath,
                 },
                 true,
               ).pipe(
                 Effect.tap((script) =>
                   Effect.sync(() => {
-                    cancelSetup = script?.cancel ?? Effect.void;
+                    cancelSetup = script?.cancel ?? Effect.succeed(true);
                   }),
                 ),
                 Effect.uninterruptible,
               );
               if (script) {
-                if (script.async && !input.saved) {
-                  yield* setupTracker.stageStatus(threadId, "agent", "done");
-                  yield* Deferred.succeed(ready, undefined);
-                }
                 const result = yield* script.completion ?? Effect.succeed(null);
+                if (result?.exitCode != null) commandFinished = true;
                 if (result?.exitCode !== 0)
                   return yield* new RecoveredWorktreeSetupError({
                     detail: `${script.scriptName} exited with ${result?.exitCode ?? "no exit code"}. See the command and output in Worktree setup. ${retrySetup}`,
-                    ...(result?.exitCode == null ? { disposition: "retryable" as const } : {}),
                   });
               }
               yield* withWorkspaceLease(
                 worktreePath,
                 Effect.gen(function* () {
                   yield* setupTracker.markUncancellable(threadId);
-                  if (
-                    input.saved &&
-                    ((yield* gitWorkflow.currentBranch(canonical)) !== input.branch ||
-                      (yield* gitWorkflow.resolveCommit({ cwd: canonical, revision: "HEAD" }))
-                        .commitSha !== input.saved.head ||
-                      (yield* gitWorkflow.resolveCommit({
-                        cwd: canonical,
-                        revision: input.saved.ref,
-                      })).commitSha !== input.saved.head)
-                  ) {
+                  if (input.saved && !(yield* savedCheckoutMatches)) {
                     return yield* new RecoveredWorktreeSetupError({
-                      detail: "Setup changed the saved branch or commit.",
+                      detail: `Setup changed the saved branch or commit. Switch ${worktreePath} back to branch ${input.branch} at ${input.saved.head}, then send a follow-up.`,
                     });
                   }
                   const completed =
@@ -1231,18 +1454,26 @@ export const layer: Layer.Layer<
                       worktreePath: canonical,
                       state: "active",
                       releaseStage: null,
+                      ...(input.saved ? { lastKnownHeadSha: input.saved.head } : {}),
                       requestJson: null,
                       holdReason: null,
                       expectedRequestJson: contents,
+                      expectedReleaseStage: "setup",
+                      claimToken,
                     }));
-                  if (input.saved && !completed) {
+                  if (!completed) {
                     return yield* new RecoveredWorktreeSetupError({
                       detail:
                         "The saved checkout changed during setup. Refresh the worktree queue.",
                     });
                   }
-                  if (!script?.async || input.saved)
-                    yield* setupTracker.stageStatus(threadId, "agent", "done");
+                  const completedLock =
+                    parseSetupProcessProof(claimToken)?.lockFile ?? attemptLockFile;
+                  claimToken = undefined;
+                  yield* removeLockFile(completedLock);
+                  if (input.saved)
+                    yield* gitWorkflow.retireSavedWorkPin(contents, input.cwd, config.stateDir);
+                  yield* setupTracker.stageStatus(threadId, "agent", "done");
                   yield* setupTracker.finish(threadId, "done");
                   yield* Deferred.succeed(ready, undefined);
                 }).pipe(Effect.uninterruptible),
@@ -1251,18 +1482,47 @@ export const layer: Layer.Layer<
               Effect.catchCause((cause) => {
                 if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
                 const failure = Cause.squash(cause);
-                const error = isRecoveredWorktreeSetupError(failure)
+                const baseError = isRecoveredWorktreeSetupError(failure)
                   ? failure
                   : new RecoveredWorktreeSetupError({
                       detail: `${failure instanceof Error ? failure.message : String(failure)} ${retrySetup}`,
-                      disposition: "retryable",
+                      ...(claimToken
+                        ? {}
+                        : {
+                            disposition: Predicate.isTagged(failure, "ProjectSetupDiskFullError")
+                              ? ("capacity" as const)
+                              : ("retryable" as const),
+                          }),
                     });
-                return setupTracker
-                  .finish(threadId, "failed", error.message)
-                  .pipe(Effect.andThen(Deferred.fail(ready, error)));
+                return Effect.gen(function* () {
+                  let error = baseError;
+                  if (!claimToken) {
+                    yield* removeLockFile(attemptLockFile);
+                  } else if (claimToken.startsWith(SETUP_PREPARING_PREFIX) || commandFinished) {
+                    yield* releaseOwnClaim;
+                  } else {
+                    const stopped = yield* confirmOwnClaimStopped;
+                    if (stopped) {
+                      yield* releaseOwnClaim;
+                    } else {
+                      error = new RecoveredWorktreeSetupError({
+                        detail: `${describeHeldSetupClaim(claimToken)} Wait for it to finish or stop it, then send a follow-up. Checkout ${worktreePath}, branch ${input.branch}.`,
+                      });
+                    }
+                  }
+                  yield* setupTracker.finish(threadId, "failed", error.message);
+                  yield* Deferred.fail(ready, error);
+                });
               }),
               Effect.onInterrupt(() =>
-                cancelSetup.pipe(
+                confirmOwnClaimStopped.pipe(
+                  Effect.flatMap((stopped) =>
+                    stopped
+                      ? releaseOwnClaim
+                      : !claimToken
+                        ? removeLockFile(attemptLockFile)
+                        : Effect.void,
+                  ),
                   Effect.andThen(setupTracker.finish(threadId, "cancelled")),
                   Effect.andThen(
                     Deferred.fail(
@@ -1348,6 +1608,11 @@ export const layer: Layer.Layer<
         );
         // WorkspaceGuard owns every checkout without a release record.
         if (!released) return "unreserved" as const;
+        if (released.workspace.state === "releasing")
+          return yield* new WorktreeRecreateBlockedError({
+            worktreePath: canonical,
+            reason: "removal",
+          });
         if (released.request.savedWork) {
           if (
             released.stage !== "setup" ||
@@ -1429,6 +1694,7 @@ export const layer: Layer.Layer<
               state: "released",
               releaseStage: "released",
               holdReason: null,
+              expectedReleaseStage: released.stage,
               expectedRequestJson: released.contents,
             });
             if (!promoted) return yield* blocked;
@@ -1452,7 +1718,7 @@ export const layer: Layer.Layer<
         if (!project)
           return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "project" });
         const cwd = project.workspaceRoot;
-        if (branch === null) {
+        if (branch === null && !released.request.savedWork?.detached) {
           yield* Effect.logWarning("provider turn start recovering worktree", {
             threadId: input.thread.id,
             worktreePath,
@@ -1471,6 +1737,7 @@ export const layer: Layer.Layer<
           yield* gitWorkflow.createWorktree({ cwd, refName: commitSha, path: worktreePath });
           return { plainRecreated: { project, worktreePath } } as const;
         }
+        const resolvedBranch = branch ?? "";
         const retryHook = {
           ...(input.followUpAt === undefined ? {} : { followUpAt: input.followUpAt }),
           ...(released.request.trackedModesV1 ? { restore: released.request } : {}),
@@ -1483,6 +1750,7 @@ export const layer: Layer.Layer<
               releaseStage: "setup",
               requestJson: current.contents,
               holdReason: null,
+              expectedReleaseStage: current.stage,
               expectedRequestJson: current.contents,
             });
             if (!prepared)
@@ -1495,7 +1763,7 @@ export const layer: Layer.Layer<
             cwd,
             worktreePath,
             canonical,
-            branch,
+            branch: resolvedBranch,
             contents: current.contents,
             ...(current.request.savedWork
               ? { saved: { head: current.request.head, ref: current.request.durableRef } }
@@ -1504,17 +1772,23 @@ export const layer: Layer.Layer<
         });
         if (exists && released?.stage === "setup") {
           const current = yield* gitWorkflow.currentBranch(canonical);
-          if (current !== branch)
+          const expectedBranch = released.request.savedWork?.detached ? null : resolvedBranch;
+          if (current !== expectedBranch)
             return yield* new RecoveredWorktreeSetupError({
-              detail: `Recovered checkout ${worktreePath} requires branch ${branch}, and currently has ${current ?? "detached HEAD"}. Preserve your changes and return to ${branch}, then send a follow-up.`,
+              detail:
+                expectedBranch === null
+                  ? `Recovered detached checkout ${worktreePath} requires detached HEAD, and currently has branch ${current}.`
+                  : `Recovered checkout ${worktreePath} requires branch ${resolvedBranch}, and currently has ${current ?? "detached HEAD"}. Preserve your changes and return to ${resolvedBranch}, then send a follow-up.`,
             });
-          yield* gitWorkflow.recoverInterruptedWorktree(canonical, cwd, branch, { setup: true });
+          yield* gitWorkflow.recoverInterruptedWorktree(canonical, cwd, resolvedBranch, {
+            setup: true,
+          });
           return yield* prepareSetup(released);
         }
         if (exists && released?.stage === "releasing") {
           // Removal and turn start share this lease. An intact original may accept the new turn.
           yield* gitWorkflow
-            .recoverInterruptedWorktree(canonical, cwd, branch, {
+            .recoverInterruptedWorktree(canonical, cwd, resolvedBranch, {
               original: { ...released.request, backupDirectory: directory },
             })
             .pipe(
@@ -1531,9 +1805,13 @@ export const layer: Layer.Layer<
             releaseStage: null,
             requestJson: null,
             holdReason: null,
+            expectedReleaseStage: released.stage,
             expectedRequestJson: released.contents,
           });
           return;
+        }
+        if (branch === null) {
+          return yield* new WorktreeRecreateNoBaseError({ worktreePath, branch: null });
         }
         yield* Effect.logWarning("provider turn start recovering worktree", {
           threadId: input.thread.id,
@@ -1561,11 +1839,13 @@ export const layer: Layer.Layer<
             worktreePath: canonical,
             state: "released",
             releaseStage: "restoring",
+            expectedReleaseStage: released.stage,
             expectedRequestJson: released.contents,
           });
           if (!reserved)
             return yield* new WorktreeRecreateBlockedError({ worktreePath, reason: "occupied" });
         }
+        if (verifiedRestore) released = { ...released, stage: "restoring" };
         const singletonSetup = verifiedRestore ? undefined : yield* prepareSetup(released);
         const restoreOptions = {
           releasedBranch: {
@@ -2356,6 +2636,7 @@ export const layer: Layer.Layer<
             return;
           }
           const setupFailed = error._tag === "RecoveredWorktreeSetupError";
+          if (isWorkspaceCapacityWait(error)) return yield* error;
           // An automatic run whose recovery tripped the breaker would immediately hit circuit_open
           // on retry, hiding this failure behind the breaker error.
           const breakerBlocksRetry =
@@ -2446,9 +2727,34 @@ export const layer: Layer.Layer<
             "contents" in recreatedOutcome
           ) {
             if (recreatedOutcome.contents !== input.readySetupContents) {
+              const runsById = new Map(projection.runs.map((entry) => [entry.id, entry]));
+              const triggerRunIds: Array<string> = [];
+              const seenRunIds = new Set<string>();
+              let cursor: typeof current | undefined = current;
+              while (cursor && !seenRunIds.has(cursor.id)) {
+                seenRunIds.add(cursor.id);
+                triggerRunIds.push(cursor.id);
+                const parentId = cursor.restartContinuationOfRunId;
+                if (!parentId) break;
+                if (!seenRunIds.has(parentId)) {
+                  const parentRun = runsById.get(parentId);
+                  if (parentRun) {
+                    cursor = parentRun;
+                    continue;
+                  }
+                  seenRunIds.add(parentId);
+                  triggerRunIds.push(parentId);
+                }
+                break;
+              }
               return {
                 receiptContents: recreatedOutcome.contents,
-                ready: setupRecoveredWorktree(recreatedOutcome).pipe(
+                ready: setupRecoveredWorktree({
+                  ...recreatedOutcome,
+                  triggerRunId: run.id,
+                  triggerRunIds,
+                  triggerMessageId: message.id,
+                }).pipe(
                   Effect.as(true),
                   Effect.catch((cause) => failRecovery(cause).pipe(Effect.as(false))),
                 ),

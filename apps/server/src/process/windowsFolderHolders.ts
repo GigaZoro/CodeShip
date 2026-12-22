@@ -88,6 +88,83 @@ public static class FolderHolders {
     return output.ToString();
   }
 
+  public static string FindEnvMarker(string marker) {
+    if (String.IsNullOrEmpty(marker)) return "unknown";
+    foreach (var process in Process.GetProcesses()) {
+      int pid = process.Id;
+      process.Dispose();
+      if (pid == 0 || pid == 4 || pid == Self) continue;
+      IntPtr handle = OpenProcess(QueryLimited | VmRead, false, pid);
+      if (handle == IntPtr.Zero) continue;
+      try {
+        if (EnvHasEntry(handle, marker)) return "alive";
+      } finally { CloseHandle(handle); }
+    }
+    return "dead";
+  }
+
+  static int ScanEnvChunk(byte[] buf, int byteCount, StringBuilder current, ref bool prevNull, string marker) {
+    for (int i = 0; i + 1 < byteCount; i += 2) {
+      char ch = (char)(buf[i] | (buf[i + 1] << 8));
+      if (ch == '\0') {
+        if (current.Length == 0 && prevNull) return -1;
+        if (current.Length > 0) {
+          if (String.Equals(current.ToString(), marker, StringComparison.Ordinal)) return 1;
+          current.Clear();
+        }
+        prevNull = true;
+      } else {
+        prevNull = false;
+        if (current.Length < 65536) current.Append(ch);
+      }
+    }
+    return 0;
+  }
+
+  static bool EnvHasEntry(IntPtr process, string marker) {
+    long envAddr = 0;
+    IntPtr peb32;
+    int needed;
+    if (NtQueryInformationProcess(process, ProcessWow64Information, out peb32, IntPtr.Size, out needed) == 0 &&
+        peb32 != IntPtr.Zero) {
+      var parameters32 = Read(process, peb32.ToInt64() + 0x10, 4);
+      if (parameters32 == null) return false;
+      var env32 = Read(process, BitConverter.ToUInt32(parameters32, 0) + 0x48, 4);
+      if (env32 == null) return false;
+      envAddr = BitConverter.ToUInt32(env32, 0);
+    } else if (IntPtr.Size == 8) {
+      var basic = new BasicInformation();
+      if (NtQueryInformationProcess(process, 0, ref basic, Marshal.SizeOf(basic), out needed) != 0) return false;
+      var parameters = Read(process, basic.Peb.ToInt64() + 0x20, 8);
+      if (parameters == null) return false;
+      var envPtr = Read(process, BitConverter.ToInt64(parameters, 0) + 0x80, 8);
+      if (envPtr == null) return false;
+      envAddr = BitConverter.ToInt64(envPtr, 0);
+    }
+    if (envAddr == 0) return false;
+    const int pageSize = 4096;
+    const int maxBytes = 512 * 1024;
+    var current = new StringBuilder();
+    bool prevNull = false;
+    int offset = 0;
+    while (offset < maxBytes) {
+      long addr = envAddr + offset;
+      int toRead = pageSize - (int)(addr & (pageSize - 1));
+      if (toRead < 2) toRead = pageSize;
+      if (offset + toRead > maxBytes) toRead = maxBytes - offset;
+      var buf = new byte[toRead];
+      IntPtr read;
+      bool ok = ReadProcessMemory(process, new IntPtr(addr), buf, new IntPtr(toRead), out read);
+      int got = (int)read.ToInt64() & ~1;
+      if (got < 2) break;
+      int status = ScanEnvChunk(buf, got, current, ref prevNull, marker);
+      if (status != 0) return status == 1;
+      if (!ok) break;
+      offset += got;
+    }
+    return false;
+  }
+
   static void Scan(List<string> roots, HashSet<string> drives, IDictionary<int, string> holders) {
     var resolvable = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
     foreach (var process in Process.GetProcesses()) {
@@ -251,8 +328,13 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 Add-Type -TypeDefinition ([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String([Console]::In.ReadLine())))
 $request = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$holders = [FolderHolders]::Find([string[]]@($request.folders), [string[]]@($request.entries))
-[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($holders)))
+if ($null -ne $request.envMarker -and $request.envMarker -ne '') {
+  $result = [FolderHolders]::FindEnvMarker([string]$request.envMarker)
+  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($result)))
+} else {
+  $holders = [FolderHolders]::Find([string[]]@($request.folders), [string[]]@($request.entries))
+  [Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($holders)))
+}
 `;
 
 // PowerShell's cold start and Add-Type take seconds on a loaded machine; the scan itself, well under one.
@@ -367,11 +449,7 @@ const asciiJson = (value: unknown) =>
     (character) => "\\u" + character.charCodeAt(0).toString(16).padStart(4, "0"),
   );
 
-const runLookup = (
-  env: NodeJS.ProcessEnv,
-  folders: ReadonlyArray<string>,
-  entries: ReadonlyArray<string>,
-) =>
+const runLookupPayload = (env: NodeJS.ProcessEnv, payload: Record<string, unknown>) =>
   Effect.callback<string, WindowsFolderHoldersError>((resume, signal) => {
     let settled = false;
     const settle = (result: Effect.Effect<string, WindowsFolderHoldersError>) => {
@@ -400,10 +478,35 @@ const runLookup = (
       settle(Effect.fail(new WindowsFolderHoldersError({ reason: "lookup-failed", cause }))),
     );
     // The C# source exceeds CreateProcess's command-line limit once encoded as UTF-16.
-    child.stdin?.end(
-      `${Buffer.from(holdersSource).toString("base64")}\n${asciiJson({ folders, entries })}`,
-    );
+    child.stdin?.end(`${Buffer.from(holdersSource).toString("base64")}\n${asciiJson(payload)}`);
   });
+
+const runLookup = (
+  env: NodeJS.ProcessEnv,
+  folders: ReadonlyArray<string>,
+  entries: ReadonlyArray<string>,
+) => runLookupPayload(env, { folders, entries });
+
+/**
+ * Checks whether any live user-mode Windows process carries an exact `NAME=VALUE` entry in its
+ * PEB environment block (catching detached descendants and orphaned grandchildren).
+ */
+export const hasWindowsEnvMarkerProcess = Effect.fn("WindowsFolderHolders.hasEnvMarker")(function* (
+  marker: string,
+  env: NodeJS.ProcessEnv,
+) {
+  const output = yield* runLookupPayload(env, { envMarker: marker }).pipe(
+    Effect.orElseSucceed(() => ""),
+  );
+  const encoded = output.trim();
+  if (!encoded || !/^[A-Za-z0-9+/]*={0,2}$/.test(encoded)) return "unknown" as const;
+  const decoded = Buffer.from(encoded, "base64").toString("utf8").trim();
+  return decoded === "alive"
+    ? ("alive" as const)
+    : decoded === "dead"
+      ? ("dead" as const)
+      : ("unknown" as const);
+});
 
 const lookUpFolderHolders = Effect.fn("WindowsFolderHolders.lookUp")(function* (
   folders: ReadonlyArray<string>,

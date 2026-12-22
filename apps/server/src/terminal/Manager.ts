@@ -257,6 +257,15 @@ export class TerminalManager extends Context.Service<
     /** Omit terminalId to close all sessions for the thread. */
     readonly close: (input: TerminalCloseInput) => Effect.Effect<void, TerminalError>;
 
+    /**
+     * Closes the terminal (if open) and waits for every stopped process on this key to confirm exit.
+     * Returns true only when termination is confirmed.
+     */
+    readonly closeAndConfirmStopped: (input: {
+      readonly threadId: string;
+      readonly terminalId: string;
+    }) => Effect.Effect<boolean, TerminalError>;
+
     readonly closeOnSettle: (input: { readonly threadId: string }) => Effect.Effect<void>;
 
     readonly closeIdle: (input: {
@@ -407,9 +416,16 @@ type DrainProcessEventAction =
       exitSignal: number | null;
     };
 
+interface PendingTerminalKill {
+  readonly key: string;
+  readonly exited: Deferred.Deferred<void>;
+  readonly fiber: Fiber.Fiber<void, never>;
+  readonly unsubscribeExit: () => void;
+}
+
 interface TerminalManagerState {
   sessions: Map<string, TerminalSessionState>;
-  killFibers: Map<PtyAdapter.PtyProcess, Fiber.Fiber<void, never>>;
+  killFibers: Map<PtyAdapter.PtyProcess, PendingTerminalKill>;
 }
 
 function truncateTerminalWireLabel(value: string): string {
@@ -2343,35 +2359,37 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     process: PtyAdapter.PtyProcess | null,
   ) {
     if (!process) return;
-    const fiber: Option.Option<Fiber.Fiber<void, never>> = yield* modifyManagerState<
-      Option.Option<Fiber.Fiber<void, never>>
+    const pending: Option.Option<PendingTerminalKill> = yield* modifyManagerState<
+      Option.Option<PendingTerminalKill>
     >((state) => {
-      const existing: Option.Option<Fiber.Fiber<void, never>> = Option.fromNullishOr(
+      const existing: Option.Option<PendingTerminalKill> = Option.fromNullishOr(
         state.killFibers.get(process),
       );
       if (Option.isNone(existing)) {
-        return [Option.none<Fiber.Fiber<void, never>>(), state] as const;
+        return [Option.none<PendingTerminalKill>(), state] as const;
       }
       const killFibers = new Map(state.killFibers);
       killFibers.delete(process);
       return [existing, { ...state, killFibers }] as const;
     });
-    if (Option.isSome(fiber)) {
-      yield* Fiber.interrupt(fiber.value).pipe(Effect.ignore);
+    if (Option.isSome(pending)) {
+      pending.value.unsubscribeExit();
+      yield* Fiber.interrupt(pending.value.fiber).pipe(Effect.ignore);
     }
   });
 
   const registerKillFiber = Effect.fn("terminal.registerKillFiber")(function* (
     process: PtyAdapter.PtyProcess,
-    fiber: Fiber.Fiber<void, never>,
+    entry: PendingTerminalKill,
+    isExited: () => boolean,
   ) {
     yield* modifyManagerState((state) => {
-      // Children may finalize before registration; check inside the synchronized update to avoid retaining finished fibers.
-      if (fiber.pollUnsafe() !== undefined) {
+      // Retain finished escalations whose process has not confirmed exit yet so retries stay blocked.
+      if (entry.fiber.pollUnsafe() !== undefined && isExited()) {
         return [undefined, state] as const;
       }
       const killFibers = new Map(state.killFibers);
-      killFibers.set(process, fiber);
+      killFibers.set(process, entry);
       return [undefined, { ...state, killFibers }] as const;
     });
   });
@@ -2380,12 +2398,16 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     process: PtyAdapter.PtyProcess,
     threadId: string,
     terminalId: string,
+    sharedExited?: Deferred.Deferred<void>,
   ) {
     // Subscribe before SIGTERM to catch immediate exits; Effect.ensuring releases even on interruption, unlike JS finally.
-    const exited = Deferred.makeUnsafe<void>();
-    const unsubscribeExit = process.onExit(() => {
-      Deferred.doneUnsafe(exited, Effect.void);
-    });
+    const exited = sharedExited ?? Deferred.makeUnsafe<void>();
+    const unsubscribeExit =
+      sharedExited === undefined
+        ? process.onExit(() => {
+            Deferred.doneUnsafe(exited, Effect.void);
+          })
+        : () => {};
     yield* Effect.gen(function* () {
       // Interactive shells ignore SIGTERM but pass SIGHUP to their background jobs, skipping nohup'd and disowned ones.
       // Windows ignores the signal and node-pty kills the whole tree there.
@@ -2453,26 +2475,61 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     }).pipe(Effect.ensuring(Effect.sync(unsubscribeExit)));
   });
 
+  const removeKillEntry = (process: PtyAdapter.PtyProcess) =>
+    modifyManagerState((state) => {
+      if (!state.killFibers.has(process)) {
+        return [undefined, state] as const;
+      }
+      const killFibers = new Map(state.killFibers);
+      killFibers.delete(process);
+      return [undefined, { ...state, killFibers }] as const;
+    });
+
   const startKillEscalation = Effect.fn("terminal.startKillEscalation")(function* (
     process: PtyAdapter.PtyProcess,
     threadId: string,
     terminalId: string,
   ) {
-    const fiber = yield* runKillEscalation(process, threadId, terminalId).pipe(
+    const key = toSessionKey(threadId, terminalId);
+    const exited = Deferred.makeUnsafe<void>();
+    let exitedAlready = false;
+    let unsubscribeRef: (() => void) | null = null;
+    const unsubscribeExit = () => {
+      const stop = unsubscribeRef;
+      unsubscribeRef = null;
+      stop?.();
+    };
+    const dispose = process.onExit(() => {
+      exitedAlready = true;
+      unsubscribeExit();
+      Deferred.doneUnsafe(exited, Effect.void);
+    });
+    if (exitedAlready) {
+      dispose();
+    } else {
+      unsubscribeRef = dispose;
+    }
+
+    const fiber = yield* runKillEscalation(process, threadId, terminalId, exited).pipe(
       Effect.ensuring(
-        modifyManagerState((state) => {
-          if (!state.killFibers.has(process)) {
-            return [undefined, state] as const;
+        Effect.suspend(() => {
+          if (exitedAlready) {
+            unsubscribeExit();
+            return removeKillEntry(process);
           }
-          const killFibers = new Map(state.killFibers);
-          killFibers.delete(process);
-          return [undefined, { ...state, killFibers }] as const;
+          // Keep the unexited process registered until onExit fires so setup retries cannot overlap it.
+          return Deferred.await(exited).pipe(
+            Effect.andThen(removeKillEntry(process)),
+            Effect.ensuring(Effect.sync(unsubscribeExit)),
+            Effect.forkIn(workerScope),
+            Effect.asVoid,
+          );
         }),
       ),
       Effect.forkIn(workerScope),
     );
 
-    yield* registerKillFiber(process, fiber);
+    yield* registerKillFiber(process, { key, exited, fiber, unsubscribeExit }, () => exitedAlready);
   });
 
   const persistedHistory = new WeakMap<BoundedTerminalHistory, TerminalHistoryPersistenceCursor>();
@@ -3509,10 +3566,11 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       yield* Effect.all(
         [
           Effect.forEach(sessions, cleanupSession, { concurrency: "unbounded", discard: true }),
-          Fiber.awaitAll(pendingKills),
+          Fiber.awaitAll(pendingKills.map((entry) => entry.fiber)),
         ],
         { concurrency: "unbounded", discard: true },
       );
+      for (const entry of pendingKills) entry.unsubscribeExit();
     }).pipe(Effect.ignoreCause({ log: true })),
   );
 
@@ -4407,6 +4465,33 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       }),
     );
 
+  const closeAndConfirmStopped: TerminalManager["Service"]["closeAndConfirmStopped"] = Effect.fn(
+    "terminal.closeAndConfirmStopped",
+  )(function* (input) {
+    const key = toSessionKey(input.threadId, input.terminalId);
+    const pending = yield* withThreadLock(
+      input.threadId,
+      Effect.gen(function* () {
+        yield* closeSession(input.threadId, input.terminalId, false);
+        const state = yield* readManagerState;
+        return [...state.killFibers.values()].filter((entry) => entry.key === key);
+      }),
+    );
+    let allStopped = true;
+    for (const entry of pending) {
+      yield* Fiber.await(entry.fiber);
+      const stopped = yield* Deferred.await(entry.exited).pipe(
+        Effect.as(true),
+        Effect.timeoutOrElse({
+          duration: processKillGraceMs,
+          orElse: () => Effect.succeed(false),
+        }),
+      );
+      if (!stopped) allStopped = false;
+    }
+    return allStopped;
+  });
+
   const commandRunning = Effect.fn("terminal.commandRunning")(function* (
     input: TerminalObserveInput,
   ) {
@@ -4534,6 +4619,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     resize,
     clear,
     close,
+    closeAndConfirmStopped,
     closeIdle,
     closeOnSettle,
     hasActiveSubprocess,

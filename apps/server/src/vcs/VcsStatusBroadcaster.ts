@@ -21,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import { admitWorkspaceProcess } from "../workspace/workspaceLease.ts";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
@@ -1254,6 +1255,9 @@ export const make = Effect.gen(function* () {
     Stream.unwrap(
       Effect.gen(function* () {
         const cwd = yield* withFileSystem(normalizeCwd(input.cwd));
+        // A full Changes subscription reads the checkout. A branch label alone can stay offline.
+        if (yield* fs.exists(cwd).pipe(Effect.orElseSucceed(() => false)))
+          yield* admitWorkspaceProcess([cwd]);
         yield* Effect.acquireRelease(
           Effect.sync(() => {
             const previous = detailedSubscribers.get(cwd) ?? 0;

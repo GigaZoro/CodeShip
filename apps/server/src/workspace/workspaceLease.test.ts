@@ -4,13 +4,35 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
-import { observeWorkspaceStarts, withWorkspaceProcessStart } from "./workspaceLease.ts";
+import {
+  observeWorkspaceStarts,
+  withWorkspaceProcessStart,
+  withWorkspaceStreamStart,
+} from "./workspaceLease.ts";
 import { letAdmissionsRun } from "./workspaceLease.testkit.ts";
 
 // Real folders wherever the tests run from: the guard resolves each path it is given.
 const nested = import.meta.dirname;
 const checkout = nested.replace(/[\\/]workspace$/, "");
+
+it.effect("holds cleanup across terminal preparation until the first snapshot", () =>
+  Effect.gen(function* () {
+    const removal = Effect.scoped(Effect.flatten(observeWorkspaceStarts(checkout)));
+    const attach = Stream.unwrap(
+      Effect.gen(function* () {
+        assert.strictEqual(yield* removal, "a workspace process is starting");
+        return Stream.fromEffect(removal);
+      }),
+    );
+    const output = yield* withWorkspaceStreamStart(attach, [nested]).pipe(
+      Stream.tap(() => removal.pipe(Effect.tap((hold) => Effect.sync(() => assert.isNull(hold))))),
+      Stream.runCollect,
+    );
+    assert.deepStrictEqual(output, ["a workspace process is starting"]);
+  }),
+);
 
 it.effect("makes a use of the checkout wait for a committing operation", () =>
   Effect.gen(function* () {
