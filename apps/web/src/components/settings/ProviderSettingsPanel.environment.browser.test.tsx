@@ -503,6 +503,8 @@ describe("EnvironmentProviderSettings account email", () => {
     for (const animation of button.getAnimations()) animation.finish();
     await expect.element(toggle).toHaveTextContent(email);
 
+    // At its real length the blur can end before a busy machine runs the next line.
+    button.style.transitionDuration = "3600s";
     await act(() => button.click());
     const blur = button
       .getAnimations()
@@ -510,7 +512,6 @@ describe("EnvironmentProviderSettings account email", () => {
         (animation) =>
           animation instanceof CSSTransition && animation.transitionProperty === "filter",
       )!;
-    blur.pause();
     expect(button.textContent).toBe(email);
 
     await act(() => blur.finish());

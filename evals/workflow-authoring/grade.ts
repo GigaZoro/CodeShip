@@ -11,11 +11,7 @@ import * as Path from "effect/Path";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
-import WorkflowsMigration from "../../apps/server/src/persistence/Migrations/110_Workflows.ts";
-import WorkflowRunTagsMigration from "../../apps/server/src/persistence/Migrations/115_WorkflowRunTags.ts";
-import WorkflowMailSenderMigration from "../../apps/server/src/persistence/Migrations/117_WorkflowMailSender.ts";
-import WorkflowPoolsMigration from "../../apps/server/src/persistence/Migrations/118_WorkflowPools.ts";
-import WorkflowRunSubjectMigration from "../../apps/server/src/persistence/Migrations/119_WorkflowRunSubject.ts";
+import { runMigrations } from "../../apps/server/src/persistence/Migrations.ts";
 import type { WorkflowDefinition } from "../../apps/server/src/workflows/workflow.ts";
 import {
   type AgentResult,
@@ -28,6 +24,9 @@ import type { WorkflowRun } from "../../apps/server/src/workflows/WorkflowStore.
 
 export type AgentTurnInput = Parameters<WorkflowAgents["Service"]["start"]>[0];
 
+/** Ends the wait on a run that hangs. A busy Windows runner needs over ten seconds for a good one. */
+const WAIT_LIMIT = "1 minute";
+
 /**
  * One server holding the file's workflows. Each `server` call is one lifetime of it: the file
  * loaded afresh and a new engine on the same database, as after a restart.
@@ -39,13 +38,13 @@ export interface World {
   readonly server: <A>(
     use: (workflows: Workflows.Workflows["Service"]) => Effect.Effect<A, Workflows.WorkflowError>,
   ) => Effect.Effect<A, Workflows.WorkflowError>;
-  /** The run once it is in one of these states, or nothing after ten seconds. */
+  /** The run once it is in one of these states, or nothing after {@link WAIT_LIMIT}. */
   readonly reaches: (
     workflows: Workflows.Workflows["Service"],
     runId: string,
     ...statuses: ReadonlyArray<WorkflowRun["status"]>
   ) => Effect.Effect<Option.Option<WorkflowRun>>;
-  /** The name of the question the run asks a person, or nothing after ten seconds. */
+  /** The name of the question the run asks a person, or nothing after {@link WAIT_LIMIT}. */
   readonly asks: (
     workflows: Workflows.Workflows["Service"],
     runId: string,
@@ -78,15 +77,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
   const path = yield* Path.Path;
   const directory = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-workflow-eval-" });
   const database = NodeSqliteClient.layer({ filename: path.join(directory, "state.sqlite") });
-  yield* Effect.provide(
-    WorkflowsMigration.pipe(
-      Effect.andThen(WorkflowRunTagsMigration),
-      Effect.andThen(WorkflowMailSenderMigration),
-      Effect.andThen(WorkflowPoolsMigration),
-      Effect.andThen(WorkflowRunSubjectMigration),
-    ),
-    database,
-  );
+  yield* Effect.provide(runMigrations(), database);
   const turns: Array<AgentTurnInput> = [];
   const asked = new Map<string, AgentTurnInput>();
   const agents = WorkflowAgents.of({
@@ -134,7 +125,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
     reaches: (workflows, runId, ...statuses) =>
       workflows
         .waitFor(runId, (run) => statuses.includes(run.status))
-        .pipe(Effect.timeoutOption("10 seconds")),
+        .pipe(Effect.timeoutOption(WAIT_LIMIT)),
     asks: (workflows, runId) =>
       workflows.watch.pipe(
         // A question comes in the first list, or in the update where it is asked.
@@ -143,7 +134,7 @@ const world = Effect.fn("gradeWorkflow.world")(function* (
           return question === undefined ? Result.failVoid : Result.succeed(question.name);
         }),
         Stream.runHead,
-        Effect.timeoutOption("10 seconds"),
+        Effect.timeoutOption(WAIT_LIMIT),
         Effect.map(Option.flatten),
       ),
   } satisfies World;
