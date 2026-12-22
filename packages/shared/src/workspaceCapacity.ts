@@ -82,11 +82,12 @@ function tryLock(file: string, timeout: number) {
 function foreignClaims(folder: string, held: WorkspaceClaims | undefined) {
   const amounts = new Map<string, number>();
   const files = NodeFS.readdirSync(folder, { withFileTypes: true });
-  if (files.length > 1024) throw new Error("Too many concurrent workspace claims");
+  let ticketCount = 0;
   for (const entry of files) {
     if (entry.name === "gate") continue;
     const match = ticket.exec(entry.name);
-    if (!match || !entry.isFile()) throw new Error("Unrecognized workspace claim");
+    if (!match || !entry.isFile()) continue;
+    if (++ticketCount > 1024) throw new Error("Too many concurrent workspace claims");
     const [, key, size] = match;
     const file = NodePath.join(folder, entry.name);
     if (held?.get(key!)?.file === file) continue;
@@ -118,7 +119,7 @@ export function claimWorkspaceCapacity<T extends Demand>(
       NodeFS.mkdirSync(folder, { recursive: true, mode: 0o700 });
       if (!NodeFS.lstatSync(folder).isDirectory())
         throw new Error("Invalid workspace claims directory");
-      const lock = tryLock(NodePath.join(folder, "gate"), 100);
+      const lock = tryLock(NodePath.join(folder, "gate"), 2_000);
       if (!lock) throw new Error("Workspace claims busy");
       gate = lock;
     }

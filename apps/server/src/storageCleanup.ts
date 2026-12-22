@@ -143,6 +143,11 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isNetworkPath } from "@t3tools/shared/path";
 import { setupStageName } from "../../../scripts/lib/worktree-setup-proof.ts";
 
+class IdleInstallReleaseError extends Schema.TaggedError<IdleInstallReleaseError>()(
+  "IdleInstallReleaseError",
+  { cause: Schema.Defect() },
+) {}
+
 const decodeCleanupThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2AppThreadJson),
 );
@@ -1484,7 +1489,7 @@ const make = Effect.gen(function* () {
   );
 
   const submoduleRemoval = Effect.fn("StorageCleanup.submoduleRemoval")(
-    function* (cwd: string, _rules: WorktreeCleanupRules) {
+    function* (cwd: string) {
       const inspect = (args: string[], maxOutputBytes = 64 * 1024) =>
         git.execute({
           operation: "StorageCleanup.submodules",
@@ -2689,7 +2694,6 @@ const make = Effect.gen(function* () {
     const scratchKeepReason = Effect.fn("StorageCleanup.scratchKeepReason")(function* (
       folder: string,
       threadIds: ReadonlyArray<string>,
-      _rules: WorktreeCleanupRules,
     ) {
       const realParent = yield* fs.realPath(path.dirname(folder));
       if ((yield* fs.realPath(folder)) !== path.join(realParent, path.basename(folder)))
@@ -2742,7 +2746,7 @@ const make = Effect.gen(function* () {
         if (yield* settingsChanged)
           return { keep: "settings changed since check", force: false, bytes };
         // Before anything is deleted: a submodule may be the reason this checkout stays whole.
-        const submodules = yield* submoduleRemoval(checkoutPath, rules);
+        const submodules = yield* submoduleRemoval(checkoutPath);
         if (submodules.reason !== null)
           return { keep: submodules.reason, force: submodules.force, bytes };
         return {
@@ -3648,8 +3652,7 @@ const make = Effect.gen(function* () {
         if (scratch) {
           const threadIds = group.map((member) => member.id);
           const blocked =
-            (yield* scratchKeepReason(worktreePath, threadIds, settings)) ??
-            (yield* blockedSinceCheck());
+            (yield* scratchKeepReason(worktreePath, threadIds)) ?? (yield* blockedSinceCheck());
           if (blocked !== null) return keep(blocked);
           const inspection = yield* measureWorktreeBounded(worktreePath, "plain-folder");
           if (inspection.reason !== null) return keep(inspection.reason);
@@ -3663,8 +3666,7 @@ const make = Effect.gen(function* () {
               if (file !== undefined) return keep("has local files (" + file + ")");
               // The walk takes time, so the cheap checks run last, right before removal.
               const blockedWhileMeasuring =
-                (yield* scratchKeepReason(worktreePath, threadIds, settings)) ??
-                (yield* blockedSinceCheck());
+                (yield* scratchKeepReason(worktreePath, threadIds)) ?? (yield* blockedSinceCheck());
               if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
               const admissionHold = yield* beginRemoval;
@@ -4011,7 +4013,7 @@ const make = Effect.gen(function* () {
             if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
             const submodules = release
               ? { force: false, reason: null, paths: [] }
-              : yield* submoduleRemoval(worktreePath, settings);
+              : yield* submoduleRemoval(worktreePath);
             if (submodules.reason !== null) return keep(submodules.reason);
             if (submodules.force) {
               const changes = yield* localChangesReason(worktreePath, false);
@@ -4539,8 +4541,19 @@ const make = Effect.gen(function* () {
                     ),
                   ),
               ),
-            catch: () => queueError("Could not verify an independent offline installation."),
-          }).pipe(Effect.uninterruptible);
+            catch: (cause) => new IdleInstallReleaseError({ cause }),
+          }).pipe(
+            Effect.catch((error) =>
+              Effect.logWarning("Could not verify an independent offline installation", {
+                threadId: thread.id,
+                worktreePath,
+                cause: error.cause,
+              }).pipe(
+                Effect.andThen(queueError("Could not verify an independent offline installation.")),
+              ),
+            ),
+            Effect.uninterruptible,
+          );
         }).pipe(Effect.scoped, HostResources.withWorkspaceDiskReservation),
       ),
     );

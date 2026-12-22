@@ -1,6 +1,8 @@
-// @effect-diagnostics nodeBuiltinImport:off - Git index stat data needs bigint lstat, which FileSystem lacks.
+// @effect-diagnostics nodeBuiltinImport:off - Git index stat data needs bigint lstat and session locks use OS-released SQLite locks.
 import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeSqlite from "node:sqlite";
 
 import { GitCommandError } from "@t3tools/contracts/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -17,10 +19,42 @@ import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { indexEntryStat, parseIndex, restatIndex, type IndexEntryStat } from "./gitIndexStat.ts";
 
 // A server can only retire copies it built itself. Concurrent drivers in the same
-// process share the bucket until the final reader has closed it.
+// process share the session directory and its OS-released lock until readers finish.
 const session = NodeCrypto.randomUUID();
+const SESSION_PREFIX = "session-";
+const SESSION_NAME = /^session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+const SESSION_LOCK =
+  /^session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/;
+const LEGACY_BUCKET = /^[0-9a-f]{16}$/;
+const STALE_TEMP = /^\.(?:staging|trash)-/;
+const sessionLocks = new Map<string, NodeSqlite.DatabaseSync>();
 const readers = new Map<string, number>();
 const retiring = new Set<string>();
+
+const tryLockSessionFile = (file: string): NodeSqlite.DatabaseSync | null => {
+  const db = new NodeSqlite.DatabaseSync(file, { timeout: 0 });
+  try {
+    db.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+    if (!NodeFS.existsSync(file)) {
+      db.close();
+      return null;
+    }
+    return db;
+  } catch (cause) {
+    db.close();
+    if (cause instanceof Error && "errcode" in cause && cause.errcode === 5) return null;
+    throw cause;
+  }
+};
+
+const removeSessionLockFile = (file: string, db: NodeSqlite.DatabaseSync) => {
+  try {
+    NodeFS.rmSync(file, { force: true });
+  } finally {
+    db.close();
+  }
+  NodeFS.rmSync(`${file}-journal`, { force: true });
+};
 const REBUILD_AFTER_CHANGED_FILES = 500;
 const STAT_BATCH = 512;
 const TREE_ID = /^[0-9a-f]{40}$/;
@@ -82,6 +116,8 @@ class WorktreeCheckoutCacheError extends Schema.TaggedError<WorktreeCheckoutCach
   }
 }
 
+const isWorktreeCheckoutCacheError = Schema.is(WorktreeCheckoutCacheError);
+
 interface CacheEntry {
   readonly directory: string;
   readonly tree: string;
@@ -110,6 +146,82 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
   // Bumped by `clear`, so a build that started before it does not publish its result.
   let generation = 0;
   const { cacheDir, execute } = input;
+  const sessionName = `${SESSION_PREFIX}${session}`;
+  const sessionDir = path.join(cacheDir, sessionName);
+  const sessionLockPath = path.join(cacheDir, `${sessionName}.lock`);
+
+  const ensureSessionLock = Effect.tryPromise({
+    try: async () => {
+      if (sessionLocks.has(sessionLockPath)) return;
+      await NodeFSP.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+      const db = tryLockSessionFile(sessionLockPath);
+      if (!db) {
+        throw new WorktreeCheckoutCacheError({
+          detail: `Could not lock worktree checkout cache session ${sessionName}`,
+        });
+      }
+      sessionLocks.set(sessionLockPath, db);
+    },
+    catch: (cause) =>
+      isWorktreeCheckoutCacheError(cause)
+        ? cause
+        : new WorktreeCheckoutCacheError({
+            detail: `Could not initialize worktree checkout cache session: ${String(cause)}`,
+          }),
+  });
+
+  const sweepStaleSessions = Effect.fn("WorktreeCheckoutCache.sweepStaleSessions")(function* () {
+    yield* Effect.tryPromise({
+      try: async () => {
+        let entries: string[];
+        try {
+          entries = await NodeFSP.readdir(cacheDir);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+          throw error;
+        }
+        const foreignSessions = new Set<string>();
+        for (const name of entries) {
+          const dirMatch = SESSION_NAME.exec(name);
+          if (dirMatch) {
+            if (name !== sessionName) foreignSessions.add(name);
+            continue;
+          }
+          const lockMatch = SESSION_LOCK.exec(name);
+          if (lockMatch) {
+            const candidate = `${SESSION_PREFIX}${lockMatch[1]}`;
+            if (candidate !== sessionName) foreignSessions.add(candidate);
+            continue;
+          }
+          if (LEGACY_BUCKET.test(name) || STALE_TEMP.test(name)) {
+            await NodeFSP.rm(path.join(cacheDir, name), { recursive: true, force: true });
+          }
+        }
+        for (const foreign of foreignSessions) {
+          const lockPath = path.join(cacheDir, `${foreign}.lock`);
+          const lock = tryLockSessionFile(lockPath);
+          if (!lock) continue;
+          try {
+            await NodeFSP.rm(path.join(cacheDir, foreign), { recursive: true, force: true });
+            removeSessionLockFile(lockPath, lock);
+          } catch {
+            try {
+              lock.close();
+            } catch {
+              // Already closed.
+            }
+          }
+        }
+      },
+      catch: (cause) => new WorktreeCheckoutCacheError({ detail: String(cause) }),
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not sweep stale worktree checkout caches", { cacheDir, cause }),
+      ),
+    );
+  });
+
+  yield* sweepStaleSessions();
 
   const git = (
     operation: string,
@@ -169,7 +281,6 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       .realPath(commonDir)
       .pipe(Effect.orElseSucceed(() => commonDir));
     const repositoryKey = NodeCrypto.createHash("sha256")
-      .update(session)
       .update(realCommonDir)
       .digest("hex")
       .slice(0, 16);
@@ -178,7 +289,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       commit,
       tree,
       indexHook: path.resolve(cwd, indexHook),
-      bucket: path.join(cacheDir, repositoryKey),
+      bucket: path.join(sessionDir, repositoryKey),
     };
   });
 
@@ -665,6 +776,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     const entryFingerprint = yield* fingerprint(worktreePath, target.commonDir);
     if (entryFingerprint === null) return;
     const entryName = `${target.tree}-${entryFingerprint}`;
+    yield* ensureSessionLock;
     yield* fileSystem.makeDirectory(target.bucket, { recursive: true, mode: 0o700 });
     const entries = yield* listEntries(target.bucket);
     const compatible = entries.filter((entry) => entry.fingerprint === entryFingerprint);
@@ -753,7 +865,11 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
       }
       if (yield* fileSystem.exists(bucket)) {
         const names = yield* fileSystem.readDirectory(bucket);
-        if (names.length === 0)
+        for (const name of names) {
+          if (name.startsWith(".trash-")) yield* discard(path.join(bucket, name));
+        }
+        const remaining = yield* fileSystem.readDirectory(bucket);
+        if (remaining.length === 0)
           yield* Effect.tryPromise({
             try: () => NodeFSP.rmdir(bucket),
             catch: () =>
@@ -762,8 +878,22 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
               }),
           });
       }
+      if (yield* fileSystem.exists(sessionDir)) {
+        const remainingBuckets = yield* fileSystem.readDirectory(sessionDir);
+        if (remainingBuckets.length === 0) {
+          yield* Effect.tryPromise({
+            try: () => NodeFSP.rmdir(sessionDir),
+            catch: () =>
+              new WorktreeCheckoutCacheError({
+                detail: "Could not remove the empty checkout cache session directory",
+              }),
+          }).pipe(Effect.ignore);
+        }
+      }
     },
-    Effect.catch(() => Effect.logWarning("Could not retire a private checkout copy")),
+    Effect.catch((cause) =>
+      Effect.logWarning("Could not retire a private checkout copy", { cause }),
+    ),
   );
 
   const create = Effect.fn("WorktreeCheckoutCache.create")(function* (input: CheckoutRequest) {
@@ -822,10 +952,36 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     );
   });
 
-  // Readers own the only copies. Their finalizers remove them even when clearing cancels publication.
-  const clear = Effect.sync(() => {
+  // Cancels in-flight publications, sweeps dead sessions/legacy layouts, and removes idle local copies right away.
+  const clear = Effect.fn("WorktreeCheckoutCache.clear")(function* () {
     generation++;
+    yield* sweepStaleSessions();
+    yield* Effect.tryPromise({
+      try: async () => {
+        let buckets: string[];
+        try {
+          buckets = await NodeFSP.readdir(sessionDir);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+          throw error;
+        }
+        for (const name of buckets) {
+          const bucketPath = path.join(sessionDir, name);
+          if ((readers.get(bucketPath) ?? 0) > 0 || retiring.has(bucketPath)) continue;
+          await NodeFSP.rm(bucketPath, { recursive: true, force: true });
+        }
+        const remaining = await NodeFSP.readdir(sessionDir).catch(() => []);
+        if (remaining.length === 0) {
+          await NodeFSP.rmdir(sessionDir).catch(() => {});
+        }
+      },
+      catch: (cause) => new WorktreeCheckoutCacheError({ detail: String(cause) }),
+    }).pipe(
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not clear worktree checkout cache", { cacheDir, cause }),
+      ),
+    );
   });
 
-  return { create, build, clear };
+  return { create, build, clear: clear() };
 });
