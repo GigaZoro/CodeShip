@@ -862,3 +862,200 @@ it.skipIf(isWindowsHost)(
     ).toBe(true);
   },
 );
+
+it.skipIf(isWindowsHost)(
+  "reconciles interrupted idle-install release across every crash boundary and real SIGKILL",
+  async () => {
+    const {
+      idleInstallBytes,
+      reconcileIdleInstall,
+      releaseIdleInstall,
+      restoreIdleInstall,
+      setupCheckout,
+    } = await import("./install-worktree-dependencies.ts");
+    const temp = await NodeFSP.realpath(
+      await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "idle-release-crash-")),
+    );
+    onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
+    const project = NodePath.join(temp, "project");
+    const cwd = NodePath.join(temp, "checkout");
+    await NodeFSP.mkdir(project);
+    const git = (...args: string[]) =>
+      NodeUtil.promisify(NodeChildProcess.execFile)(
+        "git",
+        [
+          "-c",
+          "user.name=Fixture",
+          "-c",
+          "user.email=fixture@example.org",
+          "-c",
+          "commit.gpgsign=false",
+          ...args,
+        ],
+        { cwd: project },
+      );
+    await git("init", "-b", "main");
+    for (const [name, body] of Object.entries({
+      ".gitignore": "node_modules/\napps/web/node_modules/\n.t3/\n",
+      "package.json": "{}",
+      "pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
+      "pnpm-workspace.yaml": "packages:\n  - apps/*\n",
+      "apps/web/package.json": "{}",
+    })) {
+      const target = NodePath.join(project, name);
+      await NodeFSP.mkdir(NodePath.dirname(target), { recursive: true });
+      await NodeFSP.writeFile(target, body);
+    }
+    await git("add", ".");
+    await git("commit", "-m", "init");
+    await git("worktree", "add", "-b", "feat/release-crash", cwd, "HEAD");
+    const head = (await git("rev-parse", "HEAD")).stdout.trim();
+    const rootModules = NodePath.join(cwd, "node_modules");
+    const webModules = NodePath.join(cwd, "apps/web/node_modules");
+    const marker = "3fde450a-8182-405c-aab1-551634a00014\n";
+    await NodeFSP.mkdir(rootModules, { recursive: true });
+    await NodeFSP.mkdir(webModules, { recursive: true });
+    await NodeFSP.mkdir(NodePath.join(cwd, ".t3"), { recursive: true });
+    await NodeFSP.writeFile(NodePath.join(cwd, ".t3/setup-done"), marker);
+    await NodeFSP.writeFile(NodePath.join(rootModules, "pkg.js"), "root-dep".repeat(16_384));
+    await NodeFSP.writeFile(NodePath.join(webModules, "web.js"), "web-dep".repeat(16_384));
+    const { admin } = (await setupCheckout(cwd, project))!;
+    const signal = AbortSignal.timeout(30_000);
+    await setup.writeSetupProof(admin, NodePath.join(admin, "proof.tmp"), {
+      root: project,
+      head,
+      marker,
+      links: [],
+      checkout: setup.setupFileStamp(
+        await NodeFSP.lstat(NodePath.join(cwd, ".git"), { bigint: true }),
+      ),
+      ...(await setup.sealSetupTrees(cwd, ["node_modules", "apps/web/node_modules"], signal)),
+      markerMetadataV1: await setup.sealSetupMarkers(cwd, "setup-done", signal),
+    });
+
+    // 1. Every pre-commit release crash boundary rolls back losslessly (including mid-move between two roots).
+    for (const boundary of [
+      "after-archive",
+      "after-publish",
+      "after-first-move",
+      "after-all-moves",
+    ] as const) {
+      await expect(
+        releaseIdleInstall(project, cwd, async () => true, undefined, {
+          onStage: (stage) => {
+            if (stage === boundary) throw new Error(`simulated release crash: ${boundary}`);
+          },
+        }),
+      ).rejects.toThrow(`simulated release crash: ${boundary}`);
+
+      if (boundary === "after-first-move") {
+        await expect(NodeFSP.lstat(rootModules)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await NodeFSP.stat(webModules)).toBeDefined();
+      }
+      // Next entry (idleInstallBytes) reconciles cleanly and restores any moved roots without throwing.
+      expect(await idleInstallBytes(project, cwd)).toBeNull();
+      expect(await NodeFSP.readFile(NodePath.join(rootModules, "pkg.js"), "utf8")).toBe(
+        "root-dep".repeat(16_384),
+      );
+      expect(await NodeFSP.readFile(NodePath.join(webModules, "web.js"), "utf8")).toBe(
+        "web-dep".repeat(16_384),
+      );
+      await expect(
+        NodeFSP.lstat(NodePath.join(admin, "t3-idle-install-v1-original")),
+      ).rejects.toMatchObject({ code: "ENOENT" });
+      await expect(NodeFSP.lstat(NodePath.join(admin, "t3-idle-install-v1"))).rejects.toMatchObject(
+        { code: "ENOENT" },
+      );
+    }
+
+    // 2. Crash after verification wrote removing-original journal finishes deleting -original and keeps the published archive.
+    await expect(
+      releaseIdleInstall(project, cwd, async () => true, undefined, {
+        onStage: (stage) => {
+          if (stage === "after-removing-original-journal")
+            throw new Error("simulated crash before rm original");
+        },
+      }),
+    ).rejects.toThrow("simulated crash before rm original");
+    expect(await NodeFSP.stat(NodePath.join(admin, "t3-idle-install-v1-original"))).toBeDefined();
+    expect(await idleInstallBytes(project, cwd)).toBeGreaterThan(0);
+    await expect(
+      NodeFSP.lstat(NodePath.join(admin, "t3-idle-install-v1-original")),
+    ).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await restoreIdleInstall(project, cwd)).toBe(true);
+    expect(await NodeFSP.readFile(NodePath.join(rootModules, "pkg.js"), "utf8")).toBe(
+      "root-dep".repeat(16_384),
+    );
+    expect(await NodeFSP.readFile(NodePath.join(webModules, "web.js"), "utf8")).toBe(
+      "web-dep".repeat(16_384),
+    );
+
+    // 3. Legacy abandoned receiptless t3-idle-install-v1 (e.g. killed mid-tar on older version) is removed cleanly even after node_modules changes.
+    const abandoned = NodePath.join(admin, "t3-idle-install-v1");
+    await NodeFSP.mkdir(abandoned, { mode: 0o700 });
+    await NodeFSP.writeFile(NodePath.join(abandoned, "operation"), "", { mode: 0o600 });
+    await NodeFSP.writeFile(NodePath.join(abandoned, "dependencies.tar.gz"), "partial");
+    await NodeFSP.writeFile(NodePath.join(rootModules, "extra.txt"), "changed");
+    expect(await idleInstallBytes(project, cwd)).toBeNull();
+    expect(await restoreIdleInstall(project, cwd)).toBe(false);
+    await expect(NodeFSP.lstat(abandoned)).rejects.toMatchObject({ code: "ENOENT" });
+    await NodeFSP.unlink(NodePath.join(rootModules, "extra.txt"));
+
+    // 4. Real SIGKILL of a child process midway through moving two install roots releases the OS lock and rolls back cleanly.
+    const modulePath = NodePath.resolve(import.meta.dirname, "install-worktree-dependencies.ts");
+    const child = NodeChildProcess.spawn(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `const { releaseIdleInstall } = await import(${JSON.stringify(modulePath)});
+         await releaseIdleInstall(process.argv[1], process.argv[2], async () => true, undefined, {
+           onStage: async (stage) => {
+             if (stage === "after-first-move") {
+               process.stdout.write("READY\\n");
+               await new Promise(() => {});
+             }
+           },
+         });`,
+        project,
+        cwd,
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    onTestFinished(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        out += chunk.toString("utf8");
+        if (out.includes("READY")) resolve();
+      });
+      child.stderr.on("data", (chunk: Buffer) => {
+        err += chunk.toString("utf8");
+      });
+      child.once("exit", (code, sig) => {
+        if (!out.includes("READY")) reject(new Error(`child exited (${code}/${sig}): ${err}`));
+      });
+    });
+    const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+    child.kill("SIGKILL");
+    await exited;
+
+    expect(await reconcileIdleInstall(project, cwd)).toBe(true);
+    expect(await NodeFSP.readFile(NodePath.join(rootModules, "pkg.js"), "utf8")).toBe(
+      "root-dep".repeat(16_384),
+    );
+    expect(await NodeFSP.readFile(NodePath.join(webModules, "web.js"), "utf8")).toBe(
+      "web-dep".repeat(16_384),
+    );
+    // Subsequent release + restore succeeds end to end.
+    expect(await releaseIdleInstall(project, cwd, async () => true)).toBe(true);
+    expect(await restoreIdleInstall(project, cwd)).toBe(true);
+  },
+);
