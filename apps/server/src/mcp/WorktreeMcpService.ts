@@ -1,11 +1,15 @@
-import { CommandId, MessageId, type ProjectId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, type ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { GitCommandError, VcsListRefsInput, VcsListRefsResult } from "@t3tools/contracts/git";
 import type { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
+import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import {
+  type WorktreeMcpCoOwner,
   type WorktreeMcpContinuationStatus,
   WorktreeMcpFailure,
   type WorktreeMcpHandoffInput,
   type WorktreeMcpHandoffResult,
+  type WorktreeMcpReleaseInput,
+  type WorktreeMcpReleaseResult,
   type WorktreeMcpSetupScriptStatus,
   type WorktreeMcpStatusResult,
 } from "@t3tools/contracts/worktreeMcp";
@@ -17,15 +21,21 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import type * as PlatformError from "effect/PlatformError";
 
+import * as ServerConfig from "../config.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
+import type { ProjectionRecordField } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
+import { queueWorktreeRelease } from "../workspace/worktreeRelease.ts";
+import { WorktreeOwnershipStore } from "../workspace/WorktreeOwnershipStore.ts";
 import type { McpInvocationScope, McpThreadInvocationScope } from "./McpInvocationContext.ts";
 
 export class WorktreeMcpService extends Context.Service<
@@ -38,6 +48,13 @@ export class WorktreeMcpService extends Context.Service<
     readonly status: (
       scope: McpInvocationScope,
     ) => Effect.Effect<WorktreeMcpStatusResult, WorktreeMcpFailure>;
+    readonly release: (
+      scope: McpInvocationScope,
+      input: WorktreeMcpReleaseInput,
+    ) => Effect.Effect<WorktreeMcpReleaseResult, WorktreeMcpFailure>;
+    readonly coOwners: (
+      thread: Pick<OrchestrationV2AppThread, "id" | "worktreePath" | "lineage">,
+    ) => Effect.Effect<ReadonlyArray<WorktreeMcpCoOwner>, WorktreeMcpFailure>;
     readonly listRefs: (
       input: Omit<VcsListRefsInput, "cwd"> & {
         readonly worktreePath: string | null;
@@ -46,6 +63,9 @@ export class WorktreeMcpService extends Context.Service<
     ) => Effect.Effect<VcsListRefsResult, GitCommandError | PlatformError.PlatformError>;
   }
 >()("t3/mcp/WorktreeMcpService") {}
+
+const MAX_CO_OWNERS = 20;
+const RELEASE_GIT_TIMEOUT_MS = 15_000;
 
 function failure(code: WorktreeMcpFailure["code"], message: string): WorktreeMcpFailure {
   return new WorktreeMcpFailure({ code, message });
@@ -74,6 +94,10 @@ const make = Effect.gen(function* () {
   const setupScriptRunner = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const vcsStatusBroadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
   const taskFolders = yield* TaskFolders.TaskFolders;
+  const git = yield* GitVcsDriver.GitVcsDriver;
+  const ownershipStore = yield* WorktreeOwnershipStore;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  const path = yield* Path.Path;
   // The administrator's limit, fixed for the server's life as it is where turns start.
   const maxRuntimeMode = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
 
@@ -85,7 +109,7 @@ const make = Effect.gen(function* () {
       ? Effect.fail(
           failure(
             "thread_credential_required",
-            "Worktree handoff and status act as the calling T3.CodeShip thread, so they need an agent running inside T3.CodeShip.",
+            "Worktree tools act as the calling T3.CodeShip thread, so they need an agent running inside T3.CodeShip.",
           ),
         )
       : Effect.succeed(scope as McpThreadInvocationScope);
@@ -97,8 +121,11 @@ const make = Effect.gen(function* () {
           failure("capability_denied", "This MCP credential does not grant worktree capabilities."),
         );
 
-  const loadThread = (scope: McpThreadInvocationScope) =>
-    threadManagement.getThreadRecords(scope.thread.threadId, []).pipe(
+  const loadThread = <K extends ProjectionRecordField = never>(
+    scope: McpThreadInvocationScope,
+    fields: ReadonlyArray<K> = [],
+  ) =>
+    threadManagement.getThreadRecords(scope.thread.threadId, fields).pipe(
       Effect.mapError((error) =>
         error._tag === "OrchestratorProjectionError"
           ? failure("thread_not_found", `Thread '${scope.thread.threadId}' was not found.`)
@@ -503,6 +530,40 @@ const make = Effect.gen(function* () {
     },
   );
 
+  const coOwners: WorktreeMcpService["Service"]["coOwners"] = Effect.fn(
+    "WorktreeMcpService.coOwners",
+  )(function* (thread) {
+    if (thread.worktreePath === null) return [];
+    const owners = yield* ownershipStore
+      .listLiveCheckoutThreadIds(thread.worktreePath)
+      .pipe(asOperationFailed("Unable to read the threads using this checkout"));
+    return yield* Effect.forEach(
+      owners.filter((id) => id !== thread.id).slice(0, MAX_CO_OWNERS),
+      (id) =>
+        threadManagement.getThreadRecords(ThreadId.make(id), []).pipe(
+          Effect.map(
+            ({ thread: other }): WorktreeMcpCoOwner => ({
+              threadId: other.id,
+              title: other.title,
+              relationship:
+                other.lineage.rootThreadId === thread.lineage.rootThreadId
+                  ? "family"
+                  : "independent",
+            }),
+          ),
+          // The checkout is still shared; an unreadable owner must keep blocking a release.
+          Effect.orElseSucceed(
+            (): WorktreeMcpCoOwner => ({
+              threadId: ThreadId.make(id),
+              title: "",
+              relationship: "independent",
+            }),
+          ),
+        ),
+      { concurrency: 4 },
+    );
+  });
+
   const status: WorktreeMcpService["Service"]["status"] = Effect.fn("WorktreeMcpService.status")(
     function* (callerScope) {
       yield* requireCapability(callerScope);
@@ -530,6 +591,7 @@ const make = Effect.gen(function* () {
         projectWorkspaceRoot: project.workspaceRoot,
         defaultStartFromOrigin,
         unmergedWork,
+        coOwners: yield* coOwners(projection.thread),
       };
       return result;
     },
@@ -546,7 +608,123 @@ const make = Effect.gen(function* () {
     return yield* gitWorkflow.listRefs({ ...refs, cwd });
   });
 
-  return WorktreeMcpService.of({ handoff, status, listRefs });
+  const releaseGit = (cwd: string, args: ReadonlyArray<string>) =>
+    git.execute({
+      operation: "WorktreeMcpService.release",
+      cwd,
+      args,
+      allowNonZeroExit: true,
+      timeoutMs: RELEASE_GIT_TIMEOUT_MS,
+    });
+
+  const release: WorktreeMcpService["Service"]["release"] = Effect.fn("WorktreeMcpService.release")(
+    function* (callerScope, input) {
+      yield* requireCapability(callerScope);
+      const scope = yield* requireThreadScope(callerScope);
+      if (scope.thread.subagent === true)
+        return yield* failure(
+          "capability_denied",
+          "A subagent works inside its parent's checkout; only the parent thread can release it.",
+        );
+      const { thread, runs: ownRuns } = yield* loadThread(scope, ["runs"]);
+      const worktreePath = thread.worktreePath;
+      if (worktreePath === null)
+        return yield* failure("invalid_request", "This thread has no worktree to release.");
+      const taskFolder = yield* taskFolders
+        .find(worktreePath)
+        .pipe(asOperationFailed("Unable to check whether this checkout is a task folder"));
+      if (taskFolder !== null)
+        return yield* failure(
+          "invalid_request",
+          "This thread works in a task folder, which is not released this way.",
+        );
+      const shared = yield* coOwners(thread);
+      const blocking = shared.filter((owner) => owner.relationship === "independent");
+      if (blocking.length > 0)
+        return {
+          status: "blocked",
+          worktreePath,
+          durableRef: null,
+          coOwners: shared,
+          note: `Not queued: ${blocking.length === 1 ? "another unsettled thread uses" : `${blocking.length} other unsettled threads use`} this checkout (see coOwners). Leave it to them, or settle them first; never remove it yourself.`,
+        } satisfies WorktreeMcpReleaseResult;
+      // A shared family checkout belongs to its root, so a member releases it as the root.
+      const root =
+        thread.lineage.rootThreadId === thread.id
+          ? null
+          : yield* threadManagement.getThreadRecords(thread.lineage.rootThreadId, ["runs"]).pipe(
+              Effect.map((records) =>
+                records.thread.deletedAt === null && records.thread.worktreePath === worktreePath
+                  ? records
+                  : null,
+              ),
+              Effect.orElseSucceed(() => null),
+            );
+      const owner = root?.thread ?? thread;
+      const runs = root?.runs ?? ownRuns;
+      const latestRun = runs.reduce<(typeof runs)[number] | undefined>(
+        (latest, run) =>
+          latest === undefined ||
+          run.ordinal > latest.ordinal ||
+          (run.ordinal === latest.ordinal && run.id > latest.id)
+            ? run
+            : latest,
+        undefined,
+      );
+      if (latestRun === undefined)
+        return yield* failure("invalid_request", "This checkout's owner has no run to release.");
+      const durableRef =
+        input.durableRef ??
+        (yield* releaseGit(worktreePath, ["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]).pipe(
+          Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() : "")),
+          asOperationFailed("Unable to read the remote's default branch"),
+        ));
+      if (durableRef === "")
+        return yield* failure(
+          "invalid_request",
+          "This repository has no remote default branch. Pass `durableRef`, the full ref that holds this branch's work.",
+        );
+      const durableRefs = [durableRef, ...(input.alsoDurableRefs ?? [])];
+      const covered = yield* Effect.forEach(durableRefs, (ref) =>
+        releaseGit(worktreePath, ["merge-base", "--is-ancestor", "HEAD", ref]).pipe(
+          Effect.map((result) => result.exitCode === 0),
+          asOperationFailed(`Unable to compare HEAD with ${ref}`),
+        ),
+      );
+      if (!covered.some(Boolean))
+        return yield* failure(
+          "invalid_request",
+          `HEAD is not on ${durableRefs.join(" or ")}. Land or push the work first, or pass the ref that holds it.`,
+        );
+      yield* queueWorktreeRelease({
+        stateDir: serverConfig.stateDir,
+        dbPath: serverConfig.dbPath,
+        threadId: owner.id,
+        runId: latestRun.id,
+        worktreePath,
+        durableRef,
+        ...(input.alsoDurableRefs?.length ? { alsoDurable: input.alsoDurableRefs } : {}),
+        ...(input.saveIgnored ? { saveIgnored: true } : {}),
+      }).pipe(
+        Effect.provideService(GitVcsDriver.GitVcsDriver, git),
+        Effect.provideService(WorktreeOwnershipStore, ownershipStore),
+        Effect.provideService(FileSystem.FileSystem, fileSystem),
+        Effect.provideService(Path.Path, path),
+        Effect.mapError((error) =>
+          failure("operation_failed", `The server refused to queue the release: ${errorMessage(error)}`),
+        ),
+      );
+      return {
+        status: "queued",
+        worktreePath,
+        durableRef,
+        coOwners: shared,
+        note: "Queued. After this run ends the server checks that every tip is on the durable refs, then removes the checkout and its branch. Do not remove it yourself.",
+      } satisfies WorktreeMcpReleaseResult;
+    },
+  );
+
+  return WorktreeMcpService.of({ handoff, status, release, coOwners, listRefs });
 });
 
 export const layer: Layer.Layer<
@@ -561,4 +739,8 @@ export const layer: Layer.Layer<
   | ProjectSetupScriptRunner.ProjectSetupScriptRunner
   | VcsStatusBroadcaster.VcsStatusBroadcaster
   | TaskFolders.TaskFolders
+  | GitVcsDriver.GitVcsDriver
+  | WorktreeOwnershipStore
+  | ServerConfig.ServerConfig
+  | Path.Path
 > = Layer.effect(WorktreeMcpService, make);

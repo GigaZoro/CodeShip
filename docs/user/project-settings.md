@@ -755,11 +755,17 @@ thread is deleted, including archived threads and worktrees left by earlier dele
 server waits for sessions and terminals to stop and retries skipped worktrees after restart.
 Existing prompts for deleting a worktree manually remain available when this policy is off.
 
+While a thread uses a managed worktree, CodeShip locks it with Git's own worktree lock (reason
+`codeship:managed`), so `git worktree remove -f` and `git worktree prune` refuse it. CodeShip
+lifts its lock only when it removes the checkout itself, and never touches a lock you set.
+
 For a single delivered task, the checkout owner can queue a release on the machine running
 the server. Use this for a disposable managed checkout once other users, automation claims
 and external writers have relinquished it. Keep it reserved for the server until removal
-or withdrawal. Pass the thread and run IDs from the task and the full ref containing
-the delivered commits.
+or withdrawal. An agent in the owning chat does this in one call with the `t3_worktree_release`
+tool, which refuses while another unsettled chat still uses the checkout and names that chat.
+From a shell, pass the thread and run IDs from the task and the full ref containing the
+delivered commits.
 
 ```sh
 t3 thread release-worktree "$thread_id" --run "$run_id" --worktree "$checkout" --durable-ref refs/remotes/origin/main

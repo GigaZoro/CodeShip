@@ -42,6 +42,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
 import type * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
+import { WorktreeOwnershipStore } from "../workspace/WorktreeOwnershipStore.ts";
 import * as WorktreeMcpService from "./WorktreeMcpService.ts";
 
 const environmentId = EnvironmentId.make("environment-worktree-test");
@@ -331,6 +332,11 @@ const makeHarness = (options: HarnessOptions = {}) => {
           plan: () => Effect.succeed(null),
           find: () => Effect.succeed(null),
         }),
+        Layer.mock(WorktreeOwnershipStore)({
+          listLiveCheckoutThreadIds: () => Effect.succeed([]),
+        }),
+        Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+        Layer.mock(ServerConfig.ServerConfig)({}),
         Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
           refreshStatus,
         } satisfies Partial<VcsStatusBroadcaster.VcsStatusBroadcaster["Service"]>),

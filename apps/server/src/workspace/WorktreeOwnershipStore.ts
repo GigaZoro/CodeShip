@@ -569,6 +569,10 @@ export interface WorktreeOwnershipStoreShape {
   readonly syncWorkspaceOwnersFromProjection: (
     worktreePath: string,
   ) => Effect.Effect<void, WorktreeOwnershipError>;
+  /** The checkout's active owners, read live from the projection: the threads a release must wait for. */
+  readonly listLiveCheckoutThreadIds: (
+    worktreePath: string,
+  ) => Effect.Effect<ReadonlyArray<string>, WorktreeOwnershipError>;
   readonly importLegacyReleaseReceipts: (
     stateDir: string,
   ) => Effect.Effect<
@@ -1466,55 +1470,75 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
           .pipe(Effect.mapError(wrapSqlError("syncLiveOwnersFromProjection")));
       });
 
+    /** Unsettled, unarchived threads whose checkout resolves to `canonicalPath`; null before the projection exists. */
+    const liveCheckoutThreads = Effect.fn("WorktreeOwnershipStore.liveCheckoutThreads")(function* (
+      operation: string,
+      canonicalPath: string,
+    ) {
+      const hasThreadsTable = yield* sql<{ readonly name: string }>`
+        SELECT name FROM sqlite_master
+        WHERE type = 'table' AND name = 'orchestration_v2_projection_threads'
+      `.pipe(Effect.mapError(wrapSqlError(operation, canonicalPath)));
+      if (hasThreadsTable.length === 0) return null;
+      const candidateThreads = yield* sql<{
+        readonly thread_id: string;
+        readonly project_id: string;
+        readonly worktree_path: string;
+        readonly created_at: string;
+      }>`
+        SELECT
+          thread_id,
+          project_id,
+          json_extract(payload_json, '$.worktreePath') AS worktree_path,
+          created_at
+        FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL
+          AND json_valid(payload_json)
+          AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
+          AND json_extract(payload_json, '$.archivedAt') IS NULL
+          AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
+      `.pipe(Effect.mapError(wrapSqlError(operation, canonicalPath)));
+      const targetBase = NodePath.basename(canonicalPath).toLowerCase();
+      const sameBaseCandidates = candidateThreads.filter(
+        (row) => NodePath.basename(row.worktree_path).toLowerCase() === targetBase,
+      );
+      const unresolvedIds = new Set<string>();
+      const resolvedCandidates = yield* Effect.forEach(
+        sameBaseCandidates,
+        (row) =>
+          canonicalize(row.worktree_path).pipe(
+            Effect.map((resolvedPath) => ({ ...row, resolvedPath })),
+            Effect.catch(() => {
+              unresolvedIds.add(row.thread_id);
+              return Effect.succeed(null);
+            }),
+          ),
+        { concurrency: 8 },
+      );
+      const liveThreads = resolvedCandidates.filter(
+        (row): row is NonNullable<typeof row> => row !== null && row.resolvedPath === canonicalPath,
+      );
+      return { liveThreads, unresolvedIds };
+    });
+
+    const listLiveCheckoutThreadIds: WorktreeOwnershipStoreShape["listLiveCheckoutThreadIds"] =
+      Effect.fn("WorktreeOwnershipStore.listLiveCheckoutThreadIds")(function* (worktreePath) {
+        const canonicalPath = yield* canonicalize(worktreePath);
+        const live = yield* liveCheckoutThreads("listLiveCheckoutThreadIds", canonicalPath);
+        return live === null ? [] : live.liveThreads.map((row) => row.thread_id).toSorted();
+      });
+
     const syncWorkspaceOwnersFromProjection: WorktreeOwnershipStoreShape["syncWorkspaceOwnersFromProjection"] =
       Effect.fn("WorktreeOwnershipStore.syncWorkspaceOwnersFromProjection")(
         function* (worktreePath) {
           const canonicalPath = yield* canonicalize(worktreePath);
           const workspaceId = workspaceIdForPath(canonicalPath);
-          const hasThreadsTable = yield* sql<{ readonly name: string }>`
-            SELECT name FROM sqlite_master
-            WHERE type = 'table' AND name = 'orchestration_v2_projection_threads'
-          `.pipe(Effect.mapError(wrapSqlError("syncWorkspaceOwnersFromProjection", canonicalPath)));
-          if (hasThreadsTable.length === 0) return;
-          const candidateThreads = yield* sql<{
-            readonly thread_id: string;
-            readonly project_id: string;
-            readonly worktree_path: string;
-            readonly created_at: string;
-          }>`
-            SELECT
-              thread_id,
-              project_id,
-              json_extract(payload_json, '$.worktreePath') AS worktree_path,
-              created_at
-            FROM orchestration_v2_projection_threads
-            WHERE deleted_at IS NULL
-              AND json_valid(payload_json)
-              AND json_extract(payload_json, '$.worktreePath') IS NOT NULL
-              AND json_extract(payload_json, '$.archivedAt') IS NULL
-              AND json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
-          `.pipe(Effect.mapError(wrapSqlError("syncWorkspaceOwnersFromProjection", canonicalPath)));
-          const targetBase = NodePath.basename(canonicalPath).toLowerCase();
-          const sameBaseCandidates = candidateThreads.filter(
-            (row) => NodePath.basename(row.worktree_path).toLowerCase() === targetBase,
+          const live = yield* liveCheckoutThreads(
+            "syncWorkspaceOwnersFromProjection",
+            canonicalPath,
           );
-          const unresolvedIds = new Set<string>();
-          const resolvedCandidates = yield* Effect.forEach(
-            sameBaseCandidates,
-            (row) =>
-              canonicalize(row.worktree_path).pipe(
-                Effect.map((resolvedPath) => ({ ...row, resolvedPath })),
-                Effect.catch(() => {
-                  unresolvedIds.add(row.thread_id);
-                  return Effect.succeed(null);
-                }),
-              ),
-            { concurrency: 8 },
-          );
-          const liveThreads = resolvedCandidates.filter(
-            (row): row is NonNullable<typeof row> =>
-              row !== null && row.resolvedPath === canonicalPath,
-          );
+          if (live === null) return;
+          const { liveThreads, unresolvedIds } = live;
           yield* withWorktreeMutex(
             canonicalPath,
             sql
@@ -1913,6 +1937,7 @@ export const makeWorktreeOwnershipStore = Effect.fn("WorktreeOwnershipStore.make
       reconcileStaleReleasing,
       syncLiveOwnersFromProjection,
       syncWorkspaceOwnersFromProjection,
+      listLiveCheckoutThreadIds,
       importLegacyReleaseReceipts,
       readRecoveryBreaker,
       writeRecoveryBreaker,

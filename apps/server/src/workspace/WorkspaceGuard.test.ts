@@ -41,7 +41,7 @@ import {
 } from "../orchestration-v2/ProviderTurnStartService.testkit.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as WorkspaceGuard from "./WorkspaceGuard.ts";
-import { MANAGED_WORKTREE_LOCK_REASON } from "./WorkspaceGuard.ts";
+import { MANAGED_WORKTREE_LOCK_REASON } from "../vcs/managedWorktreeLock.ts";
 import { makeWorktreeOwnershipStore, WorktreeOwnershipStore } from "./WorktreeOwnershipStore.ts";
 
 const projectId = ProjectId.make("project-guard");

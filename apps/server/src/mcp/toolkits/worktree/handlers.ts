@@ -30,13 +30,15 @@ const handlers = {
           message: "The project was not found.",
         });
       const service = yield* WorktreeMcpService.WorktreeMcpService;
-      return yield* service
+      const listed = yield* service
         .listRefs({
           ...refs,
           worktreePath: thread.worktreePath,
           workspaceRoot: project.value.workspaceRoot,
         })
         .pipe(Effect.mapError(unavailable));
+      const coOwners = yield* service.coOwners(thread).pipe(Effect.mapError(unavailable));
+      return { ...listed, coOwners };
     }),
   ),
   t3_worktree_handoff: McpToolAccess.actsAsCaller((input) =>
@@ -44,6 +46,13 @@ const handlers = {
       const scope = yield* McpInvocationContext.McpInvocationContext;
       const service = yield* WorktreeMcpService.WorktreeMcpService;
       return yield* service.handoff(scope, input);
+    }),
+  ),
+  t3_worktree_release: McpToolAccess.actsAsCaller((input) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const service = yield* WorktreeMcpService.WorktreeMcpService;
+      return yield* service.release(scope, input);
     }),
   ),
   t3_worktree_status: McpToolAccess.readsAsCaller(() =>

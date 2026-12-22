@@ -1,10 +1,13 @@
 import { OrchestratorMcpEnvironmentTarget, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { VcsListRefsInput, VcsListRefsResult } from "@t3tools/contracts/git";
+import { VcsListRefsInput } from "@t3tools/contracts/git";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import {
   WorktreeMcpFailure,
   WorktreeMcpHandoffInput,
   WorktreeMcpHandoffResult,
+  WorktreeMcpListResult,
+  WorktreeMcpReleaseInput,
+  WorktreeMcpReleaseResult,
   WorktreeMcpStatusResult,
 } from "@t3tools/contracts/worktreeMcp";
 import * as Schema from "effect/Schema";
@@ -41,7 +44,7 @@ const WorktreeHandoffTool = Tool.make("t3_worktree_handoff", {
 
 const WorktreeStatusTool = Tool.make("t3_worktree_status", {
   description:
-    "Report this thread's worktree: attached or not, path, branch, project root, the `startFromOrigin` default, and its work not yet on the default branch. Check before `t3_worktree_handoff`, and before saying this thread can settle.",
+    "Report this thread's worktree: attached or not, path, branch, project root, the `startFromOrigin` default, its work not yet on the default branch, and other threads using the checkout. Check before `t3_worktree_handoff`, and before saying this thread can settle.",
   // No `parameters`: Tool.make defaults to Tool.EmptyParams, which serializes
   // to a top-level `type: "object"` JSON Schema. An explicit empty
   // Schema.Struct({}) serializes to `anyOf: [object, array]`, which is not a
@@ -59,9 +62,25 @@ const WorktreeStatusTool = Tool.make("t3_worktree_status", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const WorktreeReleaseTool = Tool.make("t3_worktree_release", {
+  description:
+    "Release THIS thread's finished worktree in one call: the server finds the thread, run and checkout family, checks HEAD is on `durableRef`, and removes the checkout and its branch after the run ends. Use it instead of `git worktree remove`, `git worktree prune` or deleting the folder; CodeShip locks the checkout while threads use it. Returns `blocked` with `coOwners` when another unsettled thread shares the checkout.",
+  parameters: WorktreeMcpReleaseInput,
+  success: WorktreeMcpReleaseResult,
+  failure: WorktreeToolFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Release this thread's worktree")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, true)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.visibleToParentThread);
+
 const WorktreeListTool = Tool.make("t3_worktree_list", {
   description:
-    "List branch refs and checkout paths for a thread's workspace. Omit `threadId` for this thread. Detached worktrees with no branch are left out.",
+    "List branch refs and checkout paths for a thread's workspace, and other threads using its checkout. Omit `threadId` for this thread. Detached worktrees with no branch are left out.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     threadId: Schema.optional(ThreadId),
@@ -71,7 +90,7 @@ const WorktreeListTool = Tool.make("t3_worktree_list", {
     refKind: VcsListRefsInput.fields.refKind,
     includeMatchingRemoteRefs: VcsListRefsInput.fields.includeMatchingRemoteRefs,
   }),
-  success: VcsListRefsResult,
+  success: WorktreeMcpListResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
   dependencies: [
@@ -83,8 +102,10 @@ const WorktreeListTool = Tool.make("t3_worktree_list", {
 })
   .annotate(Tool.Readonly, true)
   .annotate(Tool.Destructive, false);
+
 export const WorktreeToolkit = Toolkit.make(
   WorktreeHandoffTool,
   WorktreeStatusTool,
+  WorktreeReleaseTool,
   WorktreeListTool,
 );

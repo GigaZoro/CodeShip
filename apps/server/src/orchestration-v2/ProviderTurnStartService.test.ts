@@ -113,6 +113,7 @@ import {
   writeSetupProof,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
+import { MANAGED_WORKTREE_LOCK_REASON } from "../vcs/managedWorktreeLock.ts";
 import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
@@ -2849,7 +2850,7 @@ for (const state of ["active", "quarantined"] as const) {
           "worktree",
           "lock",
           "--reason",
-          WorkspaceGuard.MANAGED_WORKTREE_LOCK_REASON,
+          MANAGED_WORKTREE_LOCK_REASON,
           worktreePath,
         ]);
         const harness = makeLocalCommandHarness({
@@ -2907,7 +2908,7 @@ for (const state of ["active", "quarantined"] as const) {
             args: ["worktree", "list", "--porcelain"],
           })
           .pipe(Effect.map((result) => result.stdout));
-        expect(worktrees).toContain(`locked ${WorkspaceGuard.MANAGED_WORKTREE_LOCK_REASON}`);
+        expect(worktrees).toContain(`locked ${MANAGED_WORKTREE_LOCK_REASON}`);
       }).pipe(Effect.provide(layerRealGit), Effect.scoped),
   );
 }

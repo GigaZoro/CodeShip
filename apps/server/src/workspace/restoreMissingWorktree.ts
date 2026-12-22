@@ -11,13 +11,17 @@ import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import {
+  ensureManagedWorktreeLock,
+  MANAGED_WORKTREE_LOCK_REASON,
+  registeredWorktreeLock,
+} from "../vcs/managedWorktreeLock.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import { gitObjectIdPattern } from "./WorktreeOwnershipStore.ts";
 import {
   isWorkspaceGitTimeout,
   isWorkspaceMissingDiagnostic,
-  MANAGED_WORKTREE_LOCK_REASON,
   WorkspaceMissingDiagnostic,
   WorktreeRecreateError,
   WorktreeRecreateNoBaseError,
@@ -184,21 +188,31 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
     ),
   );
 
-  const worktreeLock = Effect.fn("WorkspaceGuard.worktreeLock")(function* (
-    cwd: string,
-    worktreePath: string,
-  ) {
-    const listed = yield* readGit(cwd, ["worktree", "list", "--porcelain"]);
-    if (listed.exitCode !== 0) return null;
-    for (const block of listed.stdout.split(/\r?\n\r?\n/)) {
-      const lines = block.split(/\r?\n/);
-      const entry = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length);
-      if (entry === undefined || !(yield* samePath(entry, worktreePath))) continue;
-      const locked = lines.find((line) => line === "locked" || line.startsWith("locked "));
-      return locked === undefined ? null : { entry, reason: locked.slice("locked".length).trim() };
-    }
-    return null;
-  });
+  const worktreeLock = (cwd: string, worktreePath: string) =>
+    registeredWorktreeLock(git.execute, {
+      operation: "WorkspaceGuard.worktreeLock",
+      cwd,
+      worktreePath,
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+
+  /** Fail-safe: a missing lock only weakens protection, so a failure to add one never blocks work. */
+  const ensureManagedLock = (cwd: string, worktreePath: string) =>
+    ensureManagedWorktreeLock(git.execute, {
+      operation: "WorkspaceGuard.ensureManagedLock",
+      cwd,
+      worktreePath,
+    }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+      Effect.catch((cause) =>
+        Effect.logWarning("could not lock the managed worktree", { worktreePath, cause }).pipe(
+          Effect.as("not_linked" as const),
+        ),
+      ),
+    );
 
   const commitOf = (cwd: string, revision: string) =>
     readGit(cwd, ["rev-parse", "--verify", "--quiet", `${revision}^{commit}`]).pipe(
@@ -394,14 +408,7 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
       if (lock !== null) yield* gitOrFail(cwd, ["worktree", "unlock", lock.entry]);
       yield* gitWorkflow.pruneWorktrees({ cwd });
       yield* recreateCheckout(input);
-      if (lock === null) return;
-      yield* gitOrFail(cwd, [
-        "worktree",
-        "lock",
-        "--reason",
-        MANAGED_WORKTREE_LOCK_REASON,
-        worktreePath,
-      ]);
+      yield* ensureManagedLock(cwd, worktreePath);
     }).pipe(
       Effect.onError(() =>
         rescue === undefined ? Effect.void : putBackZombie(worktreePath, rescue),
@@ -460,6 +467,7 @@ export const makeWorktreeRecovery = Effect.gen(function* () {
 
   return {
     inspectWorktree,
+    ensureManagedLock,
     recoverCheckout: (input: Parameters<typeof recoverCheckout>[0]) =>
       recoverCheckout(input).pipe(
         Effect.mapError(mapRecreateError(input.worktreePath, input.branch)),

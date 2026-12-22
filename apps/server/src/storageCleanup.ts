@@ -73,6 +73,7 @@ import {
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { gitErrorLines, isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
+import { ensureManagedWorktreeLock } from "./vcs/managedWorktreeLock.ts";
 import {
   isLinkedWorktree,
   prepareLinkedWorktreeRemoval,
@@ -3804,6 +3805,55 @@ const make = Effect.gen(function* () {
     return yield* Deferred.await(completion);
   });
 
+  // Checkouts made before managed locks, or unlocked by hand, get theirs back once per start.
+  const syncManagedWorktreeLocks = Effect.fn("StorageCleanup.syncManagedWorktreeLocks")(
+    function* () {
+      const { projects, threads } = yield* readThreads();
+      const repositories = new Map(projects.map((project) => [project.id, project.workspaceRoot]));
+      const checkoutsByRepository = new Map<string, Set<string>>();
+      for (const thread of threads) {
+        const repository = repositories.get(thread.projectId);
+        if (
+          repository === undefined ||
+          thread.worktreePath === null ||
+          thread.archivedAt !== null ||
+          thread.settledOverride === "settled" ||
+          !(yield* isManagedWorktreePath(thread.worktreePath)) ||
+          (yield* taskFolders.find(thread.worktreePath).pipe(Effect.orElseSucceed(() => "unknown")))
+        )
+          continue;
+        const checkouts = checkoutsByRepository.get(repository) ?? new Set<string>();
+        checkoutsByRepository.set(repository, checkouts.add(thread.worktreePath));
+      }
+      let locked = 0;
+      yield* Effect.forEach(
+        checkoutsByRepository,
+        ([cwd, worktreePaths]) =>
+          Effect.forEach(
+            worktreePaths,
+            (worktreePath) =>
+              ensureManagedWorktreeLock(git.execute, {
+                operation: "StorageCleanup.syncManagedWorktreeLocks",
+                cwd,
+                worktreePath,
+              }).pipe(
+                Effect.tap((state) =>
+                  Effect.sync(() => {
+                    if (state === "locked") locked++;
+                  }),
+                ),
+                Effect.catch((cause) =>
+                  Effect.logWarning("could not lock a managed worktree", { worktreePath, cause }),
+                ),
+              ),
+            { discard: true },
+          ),
+        { concurrency: 4, discard: true },
+      );
+      if (locked > 0) yield* Effect.logInfo("locked managed worktrees", { locked });
+    },
+  );
+
   const start = Effect.fn("StorageCleanup.start")(function* () {
     const unsubscribe = yield* terminals.subscribeMetadata((event) =>
       Effect.sync(() => {
@@ -3823,6 +3873,13 @@ const make = Effect.gen(function* () {
     const changes = yield* settingsService.subscribeChanges;
     const events = engine.streamDomainEvents;
     let lastSettings = yield* settingsService.getSettings.pipe(Effect.orDie);
+    yield* forkParked(
+      syncManagedWorktreeLocks().pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("managed worktree lock sync failed", { cause }),
+        ),
+      ),
+    );
     yield* forkParked(
       requestSweep.pipe(
         Effect.andThen(worker.drain),

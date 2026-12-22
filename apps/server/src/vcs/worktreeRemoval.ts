@@ -29,6 +29,7 @@ import {
 import { existingWorkspacePath } from "../workspace/workspaceLease.ts";
 import type { ReleaseRequest } from "../workspace/WorktreeOwnershipStore.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
+import { MANAGED_WORKTREE_LOCK_REASON, releaseManagedWorktreeLock } from "./managedWorktreeLock.ts";
 import { removeEmptyDirectory } from "./removeEmptyDirectory.ts";
 
 const INDEX_LIST_MAX_BYTES = 64 * 1024 * 1024;
@@ -638,16 +639,29 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       Effect.map((info) => info.type === "File"),
       Effect.orElseSucceed(() => false),
     ));
+  // CodeShip's own lock lifts only here, after the caller's ownership checks and claim.
+  const releaseManagedLock = releaseManagedWorktreeLock(input.execute, {
+    operation: input.operation,
+    cwd: input.cwd,
+    worktreePath,
+  }).pipe(
+    Effect.provideService(FileSystem.FileSystem, fileSystem),
+    Effect.provideService(Path.Path, path),
+  );
   if (!linked) {
     if (resuming || (windows && input.release)) return yield* notAWorktree;
-    return input.run([
-      ...statusConfig,
-      "worktree",
-      "remove",
-      ...(input.force ? ["--force"] : []),
-      "--",
-      worktreePath,
-    ]);
+    return releaseManagedLock.pipe(
+      Effect.andThen(
+        input.run([
+          ...statusConfig,
+          "worktree",
+          "remove",
+          ...(input.force ? ["--force"] : []),
+          "--",
+          worktreePath,
+        ]),
+      ),
+    );
   }
 
   const gitOutput = (cwd: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
@@ -699,7 +713,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     return yield* notAWorktree;
   // Git counts the file's existence as a lock. T3 passes at most one
   // `--force`, which never removes a locked worktree. Anything but a
-  // confirmed absence refuses.
+  // confirmed absence or CodeShip's own lock refuses.
   const lockFile = path.join(adminDir, "locked");
   const locked = yield* fileSystem.stat(lockFile).pipe(
     Effect.as(true),
@@ -709,21 +723,22 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
         : Effect.fail(refuse(`cannot inspect the lock of '${worktreePath}'`, error)),
     ),
   );
+  const lockReason = locked
+    ? (yield* fileSystem.readFileString(lockFile).pipe(Effect.option)).pipe(
+        Option.map((text) => text.trim()),
+        Option.getOrElse(() => ""),
+      )
+    : "";
   if (
     locked &&
-    !(
-      resuming &&
-      (yield* ownsWindowsRemovalLock(adminDir).pipe(Effect.mapError(() => notAWorktree)))
-    )
+    !(resuming
+      ? yield* ownsWindowsRemovalLock(adminDir).pipe(Effect.mapError(() => notAWorktree))
+      : lockReason === MANAGED_WORKTREE_LOCK_REASON)
   ) {
-    const reason = (yield* fileSystem.readFileString(lockFile).pipe(Effect.option)).pipe(
-      Option.map((text) => text.trim()),
-      Option.getOrElse(() => ""),
-    );
     return yield* refuse(
-      reason === ""
+      lockReason === ""
         ? "cannot remove a locked working tree;\nuse 'remove -f -f' to override or unlock first"
-        : `cannot remove a locked working tree, lock reason: ${reason}\nuse 'remove -f -f' to override or unlock first`,
+        : `cannot remove a locked working tree, lock reason: ${lockReason}\nuse 'remove -f -f' to override or unlock first`,
     );
   }
   const boundEnv = { GIT_DIR: gitFile, GIT_WORK_TREE: worktreePath };
@@ -1025,6 +1040,7 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     } else {
       if (yield* fileSystem.exists(stage))
         return yield* refuse(`worktree removal is already staged at '${stage}'`);
+      yield* releaseManagedLock;
       yield* fileSystem.link(path.join(adminDir, "gitdir"), lockFile);
       yield* fileSystem.rename(worktreePath, stage);
     }

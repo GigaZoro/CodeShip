@@ -116,9 +116,6 @@ export type WorktreeRecoveryError =
   | WorktreeRecreateError
   | WorktreeRecreateNoBaseError;
 
-/** Native worktree lock reason CodeShip owns; any other lock belongs to a person. */
-export const MANAGED_WORKTREE_LOCK_REASON = "codeship:managed";
-
 /** Every way a thread's checkout is used; each passes through the guard first. */
 export type WorkspaceEntryPoint =
   | "turn-start"

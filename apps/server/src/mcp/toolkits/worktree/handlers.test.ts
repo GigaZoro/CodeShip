@@ -25,6 +25,7 @@ import * as ServerSettings from "../../../serverSettings.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
 import * as VcsStatusBroadcaster from "../../../vcs/VcsStatusBroadcaster.ts";
 import * as TaskFolders from "../../../workspace/TaskFolders.ts";
+import { WorktreeOwnershipStore } from "../../../workspace/WorktreeOwnershipStore.ts";
 import {
   approveLayoutCommands,
   layerTaskFoldersWithGit,
@@ -145,6 +146,7 @@ const handoffFrom = <A, E>(
           refreshStatus: () => Effect.die("unused"),
         }),
         ServerSettings.layerTest({}, managedPolicy),
+        Layer.mock(WorktreeOwnershipStore)({}),
       ),
     ),
     Layer.provideMerge(

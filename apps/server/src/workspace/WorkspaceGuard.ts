@@ -32,7 +32,6 @@ import {
 export {
   formatWorkspaceRecoveryNotice,
   layerNoop,
-  MANAGED_WORKTREE_LOCK_REASON,
   WorkspaceGuard,
   WorkspaceMissingDiagnostic,
   WorkspaceMissingReason,
@@ -162,6 +161,8 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     const live = yield* recovery.inspectWorktree(worktreePath, project.workspaceRoot);
     if (live !== null) {
       yield* recordHead(thread, worktreePath, live);
+      // The lock makes `git worktree remove -f` and `prune` refuse while a thread uses it.
+      yield* recovery.ensureManagedLock(project.workspaceRoot, worktreePath);
       // A checkout repaired by hand at the same commit must not stay behind a tripped breaker.
       if ((yield* readBreaker(worktreePath)) !== null) yield* writeBreaker(worktreePath, null);
       return { _tag: "live" } as const;
