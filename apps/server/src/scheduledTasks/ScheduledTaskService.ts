@@ -330,25 +330,32 @@ type StalledWork = NonNullable<
   Effect.Success<ReturnType<typeof ThreadManagementService.stalledWork>>
 >;
 /**
- * The part of a run chat's work that is the task's. Once the task's work completed, a request a
- * person types in the chat is their own and must not hold the task back. Every other turn goes on
- * with the work before it: a retry, a delegated result or another chat's message, which name no
- * request or their sender's.
+ * Once the task's work completed, a request a person types in its chat is their own and must not
+ * hold the task back. Turns that name no typed request go on with the work before them. Only the
+ * task's own turns reopen completed work: one that never started or was undone does not.
  */
 const workForTask = (
   chat: ProjectionRecords<"runs" | "subagents" | "providerThreads">,
 ): typeof chat => {
   const [first, ...later] = chat.runs.toSorted((left, right) => left.ordinal - right.ordinal);
   if (first === undefined) return chat;
+  // The compaction before a returning person's request names that request, not its own message.
+  const typed = new Set(
+    later.map((run) => originalDemandId("message", run.threadId, run.userMessageId)),
+  );
   const own = [first];
   let forTask = true;
+  let completed = first.status === "completed";
   for (const run of later) {
-    if (first.demandId != null && run.demandId === first.demandId) {
-      forTask = true;
-    } else if (run.demandId === originalDemandId("message", run.threadId, run.userMessageId)) {
-      forTask = own.at(-1)?.status !== "completed";
+    const resumesTask = first.demandId != null && run.demandId === first.demandId;
+    if (resumesTask) forTask = true;
+    else if (run.demandId != null && typed.has(run.demandId)) forTask = !completed;
+    if (!forTask) continue;
+    own.push(run);
+    if (run.status === "completed") completed = true;
+    else if (resumesTask && run.startedAt !== null && run.status !== "rolled_back") {
+      completed = false;
     }
-    if (forTask) own.push(run);
   }
   if (own.length === chat.runs.length) return chat;
   const ownIds = new Set(own.map((run) => run.id));

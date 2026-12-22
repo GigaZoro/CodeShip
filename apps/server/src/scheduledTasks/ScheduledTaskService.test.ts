@@ -2004,8 +2004,13 @@ type LaunchInput = Parameters<ThreadLaunchService.ThreadLaunchService["Service"]
 interface ChatRuns {
   /** Oldest first. */
   readonly statuses: ReadonlyArray<OrchestrationV2RunStatus>;
-  /** Whose request each run works for, in the order of `statuses`. "person": typed in this chat. */
-  readonly requests?: ReadonlyArray<"task" | "person" | "another chat" | null>;
+  /**
+   * Whose request each run works for, in the order of `statuses`. "person": typed in this chat.
+   * "next": the compaction before a returning person's request, which is the next run.
+   */
+  readonly requests?: ReadonlyArray<"task" | "person" | "next" | "another chat" | null>;
+  /** The provider still works in the background on something a turn started. */
+  readonly background?: true;
   readonly continuationPending: boolean;
   /** "dropped": a projection rebuild removed the deleted chat. */
   readonly deleted?: "kept" | "dropped";
@@ -2113,6 +2118,7 @@ const withRunConditions = <A, E>(
                 const {
                   statuses,
                   requests = [],
+                  background,
                   deleted,
                   quiet,
                   delegated = [],
@@ -2124,6 +2130,8 @@ const withRunConditions = <A, E>(
                   });
                 }
                 const now = yield* DateTime.now;
+                const typedDemand = (index: number) =>
+                  originalDemandId("message", threadId, `message:chat:${index}`);
                 const tasksAt = (index: number) => {
                   const task = delegated[index];
                   if (task === undefined) return [];
@@ -2155,23 +2163,30 @@ const withRunConditions = <A, E>(
                     deletedAt: deleted === "kept" ? "2026-01-01T00:00:00.000Z" : null,
                     updatedAt: DateTime.subtract(now, { hours: quiet?.hours ?? 0 }),
                   },
-                  runs: statuses.map((status, index) => {
-                    const userMessageId = `message:chat:${index}`;
-                    return {
-                      id: `run:chat:${index}`,
-                      threadId,
-                      ordinal: index + 1,
-                      status,
-                      userMessageId,
-                      demandId:
-                        requests[index] === "person"
-                          ? originalDemandId("message", threadId, userMessageId)
+                  runs: statuses.map((status, index) => ({
+                    id: `run:chat:${index}`,
+                    threadId,
+                    ordinal: index + 1,
+                    status,
+                    // "cancelled" here is a queued run nobody needs any more.
+                    startedAt: status === "queued" || status === "cancelled" ? null : now,
+                    userMessageId: `message:chat:${index}`,
+                    demandId:
+                      requests[index] === "person"
+                        ? typedDemand(index)
+                        : requests[index] === "next"
+                          ? typedDemand(index + 1)
                           : requests[index],
-                      providerThreadId: "provider-thread:chat",
-                    };
-                  }),
+                    providerThreadId: "provider-thread:chat",
+                  })),
                   providerThreads: [
-                    { id: "provider-thread:chat", driver: quiet?.driver ?? "codex" },
+                    {
+                      id: "provider-thread:chat",
+                      driver: quiet?.driver ?? "codex",
+                      ...(background
+                        ? { pendingBackgroundTasks: [{ taskId: "background", kind: "subagent" }] }
+                        : {}),
+                    },
                   ],
                   subagents: tasksAt(0),
                 } as never;
@@ -2882,6 +2897,71 @@ it.effect.each([
     statuses: ["failed", "completed", "running"],
     requests: ["task", "person", "person"],
     continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "was interrupted and goes on because a person asked it to",
+    statuses: ["interrupted", "running"],
+    requests: ["task", "person"],
+    continuationPending: false,
+    skips: true,
+  },
+  {
+    name: "finished, dropped a wake it no longer needed and now works on a person's new request",
+    statuses: ["completed", "cancelled", "running"],
+    requests: ["task", "task", "person"],
+    continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "finished, undid a later turn and now works on a person's new request",
+    statuses: ["completed", "rolled_back", "running"],
+    requests: ["task", "task", "person"],
+    continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "finished, failed to compact itself and now works on a person's new request",
+    statuses: ["completed", "failed", "running"],
+    requests: ["task", null, "person"],
+    continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "finished and compacts itself for a person's new request",
+    statuses: ["completed", "running", "queued"],
+    requests: ["task", "next", "person"],
+    continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "finished, was cut while it compacted for a person and now works on the request",
+    statuses: ["completed", "interrupted", "running"],
+    requests: ["task", "next", "person"],
+    continuationPending: false,
+    skips: false,
+  },
+  {
+    name: "resumed its own request, failed and goes on because a person asked it to",
+    statuses: ["completed", "failed", "running"],
+    requests: ["task", "task", "person"],
+    continuationPending: false,
+    skips: true,
+  },
+  {
+    name: "finished its turn while its own background work goes on",
+    statuses: ["completed"],
+    requests: ["task"],
+    continuationPending: false,
+    background: true,
+    skips: true,
+  },
+  {
+    name: "finished and now has background work after a person's new request",
+    statuses: ["completed", "completed"],
+    requests: ["task", "person"],
+    continuationPending: false,
+    background: true,
     skips: false,
   },
   {
