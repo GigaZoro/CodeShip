@@ -78,15 +78,16 @@ def report_hold(kind, error, trace):
 if spec.get("tracked") or spec.get("modeFiles") or spec.get("files"):
     sys.excepthook = report_hold
     def timed_out(signum, frame):
-        # Both limits can pass, and a second error would interrupt the removal of a partial copy.
-        for limit in (signal.SIGALRM, signal.SIGTERM):
-            signal.signal(limit, lambda signum, frame: None)
+        # Several stops can arrive, and a second error would interrupt the removal of a partial copy.
+        for stop in (signal.SIGALRM, signal.SIGTERM, signal.SIGINT):
+            signal.signal(stop, lambda signum, frame: None)
         raise MetadataHold("${timedOut}")
     # Return the current relative path before the parent's hard deadline kills the inspector.
     signal.signal(signal.SIGALRM, timed_out)
     if spec.get("copyTo"):
-        # Raising also removes a partial copy.
+        # Raising also removes a partial copy. Ctrl-C in a terminal reaches this process as well.
         signal.signal(signal.SIGTERM, timed_out)
+        signal.signal(signal.SIGINT, timed_out)
     signal.alarm(int(sys.argv[2]))
 def record(value):
     digest.update(struct.pack(">I", len(value)))

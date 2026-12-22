@@ -120,10 +120,22 @@ def stopped_again(*args, unlink=os.unlink, **options):
     unlink(*args, **options)
 os.unlink = stopped_again
 `;
+const interruptOnFirstWrite = `
+import os, signal
+def interrupted(*args, lseek=os.lseek):
+    os.lseek = lseek
+    os.kill(os.getpid(), signal.SIGINT)
+    return lseek(*args)
+os.lseek = interrupted
+`;
 
 it.skipIf(isWindowsHost).each([
   { stops: "once", prelude: "" },
   { stops: "again while it removes the part", prelude: stopAgainOnRemoval },
+  {
+    stops: "after Ctrl-C, while it removes the part",
+    prelude: interruptOnFirstWrite + stopAgainOnRemoval,
+  },
 ])("removes the part of a copy that its time limit stops $stops", async ({ prelude }) => {
   const { file, copied, copy } = await filesToSave();
   // Sparse, so that it takes no space here and far longer than the limit to read.

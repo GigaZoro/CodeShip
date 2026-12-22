@@ -1,7 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Native stamps and sqlite fixtures are part of worktree release tests.
-import type * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeStream from "node:stream";
@@ -66,12 +66,14 @@ import {
 
 type InspectorSpec = { readonly files?: true; readonly copyTo?: string };
 const inspector = vi.hoisted(() => ({
+  installed: true,
   /** The error Node reports for an inspection, or undefined to run the inspector. */
   failure: (_spec: InspectorSpec): Error | undefined => undefined,
   /** Changes the program that the inspector runs. */
   source: (source: string, _spec: InspectorSpec) => source,
 }));
 const inspectorWorks = () => {
+  inspector.installed = true;
   inspector.failure = () => undefined;
   inspector.source = (source) => source;
 };
@@ -108,18 +110,46 @@ vi.mock("node:child_process", async (importOriginal) => {
   return { ...actual, execFile };
 });
 
-const disk = vi.hoisted(() => ({ isFull: (_folder: string): boolean => false }));
+const disk = vi.hoisted(() => ({
+  /** The error Node reports for a new folder, or undefined to create it. */
+  refusal: (_folder: string): NodeJS.ErrnoException | undefined => undefined,
+}));
 const diskHasSpace = () => {
-  disk.isFull = () => false;
+  disk.refusal = () => undefined;
+};
+const diskFull = () =>
+  Object.assign(new Error("ENOSPC: no space left on device, mkdir"), {
+    code: "ENOSPC",
+    errno: -NodeOS.constants.errno.ENOSPC,
+  });
+/** libuv has no name for a reached quota. */
+const quotaReached = () => {
+  const code = `Unknown system error -${NodeOS.constants.errno.EDQUOT}`;
+  return Object.assign(new Error(`${code}: ${code}, mkdir`), {
+    code,
+    errno: -NodeOS.constants.errno.EDQUOT,
+  });
 };
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
-  const mkdir = async (...[folder, ...rest]: Parameters<typeof actual.mkdir>) => {
-    if (!disk.isFull(String(folder))) return actual.mkdir(folder, ...rest);
-    throw diskFull();
+  const mkdir = async (...[folder, options]: Parameters<typeof actual.mkdir>) => {
+    const refusal = disk.refusal(String(folder));
+    if (!refusal) return actual.mkdir(folder, options);
+    // Node's recursive mkdir passes on only a few errors and reports every other one as ENOENT.
+    const recursive = typeof options === "object" && options?.recursive;
+    if (recursive && !["EACCES", "ENOSPC", "ENOTDIR", "EPERM"].includes(refusal.code ?? ""))
+      throw Object.assign(new Error("ENOENT: no such file or directory, mkdir"), {
+        code: "ENOENT",
+        errno: -NodeOS.constants.errno.ENOENT,
+      });
+    throw refusal;
   };
-  return { ...actual, mkdir };
+  const access = async (...args: Parameters<typeof actual.access>) => {
+    if (args[0] !== "/usr/bin/python3" || inspector.installed) return actual.access(...args);
+    throw Object.assign(new Error("ENOENT: no such file or directory, access"), { code: "ENOENT" });
+  };
+  return { ...actual, access, mkdir };
 });
 
 const windows = vi.hoisted(() => ({ refusal: undefined as Error | undefined }));
@@ -2447,21 +2477,29 @@ const copiedBundle = ({ bundle }: { readonly bundle: string }): typeof BackupLin
     return NodeFSP.link(source, target);
   },
 });
-/** Setup links are inspected after the bundle is copied and before its copy is checked. */
+/**
+ * Setup links are inspected after the bundle is copied and before its copy is checked. The change
+ * comes back in every release until the remedy is followed.
+ */
 const changedAfterCopy = (
   fixture: { readonly bundle: string },
   change: () => void | Promise<void>,
-): typeof BackupLinks.Service => {
-  let changed = false;
-  return {
+  undo: () => void | Promise<void> = () => undefined,
+) => {
+  let changes = true;
+  const links: typeof BackupLinks.Service = {
     ...copiedBundle(fixture),
     lstat: (async (target, options) => {
-      if (!changed) {
-        changed = true;
-        await change();
-      }
+      if (changes) await change();
       return NodeFSP.lstat(target, options as never);
     }) as typeof NodeFSP.lstat,
+  };
+  return {
+    links,
+    follow: () => {
+      changes = false;
+      return undo();
+    },
   };
 };
 
@@ -2493,11 +2531,16 @@ const posix = !isWindowsHost;
 const root = process.geteuid?.() === 0;
 const moveAway = (fixture: BundleFixture) => () =>
   NodeFSP.rename(fixture.bundle, NodePath.join(fixture.root, "moved.js"));
-/** The link the system refuses until the remedy is followed. */
-const refusedLink = (fixture: BundleFixture, code: string, text: string) => ({
+/** The system refuses to link the bundle for as long as it is there and `refuses` says so. */
+const refusedLink = (
+  fixture: BundleFixture,
+  code: string,
+  text: string,
+  refuses = () => true,
+): typeof BackupLinks.Service => ({
   ...copiedBundle(fixture),
-  link: async (source: NodeFS.PathLike, target: NodeFS.PathLike) => {
-    if (source !== fixture.bundle) return NodeFSP.link(source, target);
+  link: async (source, target) => {
+    if (source !== fixture.bundle || !refuses()) return copiedBundle(fixture).link(source, target);
     throw Object.assign(new Error(`${code}: ${text}, link '${source}' -> '${String(target)}'`), {
       code,
     });
@@ -2505,8 +2548,6 @@ const refusedLink = (fixture: BundleFixture, code: string, text: string) => ({
 });
 const python = (script: string, ...args: string[]) =>
   runFile("python3", ["-I", "-S", "-c", script, ...args]);
-const diskFull = () =>
-  Object.assign(new Error("ENOSPC: no space left on device, mkdir"), { code: "ENOSPC" });
 const releaseHomeSpan = {
   operation: "inventory",
   check: "backup-directory-unavailable",
@@ -2515,13 +2556,75 @@ const releaseHomeSpan = {
 const releaseHome = (fixture: BundleFixture) =>
   NodePath.join(fixture.root, "state", WORKTREE_RELEASE_DIRECTORY);
 
+/** A folder that the volume of the T3 home refuses to create until there is space again. */
+const refusedFolder =
+  (refusal: () => NodeJS.ErrnoException, isRefused: (folder: string, home: string) => boolean) =>
+  async (fixture: BundleFixture) => {
+    disk.refusal = (folder) => (isRefused(folder, releaseHome(fixture)) ? refusal() : undefined);
+    return {
+      files: FileSystem.makeNoop({
+        ...fixture.fs,
+        makeTempDirectory: (options) => {
+          const cause = disk.refusal(
+            NodePath.join(options?.directory ?? "", options?.prefix ?? ""),
+          );
+          return cause === undefined
+            ? fixture.fs.makeTempDirectory(options)
+            : Effect.fail(
+                PlatformError.systemError({
+                  _tag: "Unknown",
+                  module: "FileSystem",
+                  method: "makeTempDirectory",
+                  cause,
+                }),
+              );
+        },
+      }),
+      follow: diskHasSpace,
+    };
+  };
+const isHome = (folder: string, home: string) => folder === home;
+const isBackup = (folder: string, home: string) => folder === NodePath.join(home, "saved-");
+const isBackupFolder = (folder: string, home: string) =>
+  folder.startsWith(home) && NodePath.basename(folder) === "dist";
+const backupFolderSpan = { operation: "inventory", check: "filesystem-error", path: '"dist"' };
+/** What the inspector reports when the system fails it while it writes a copy. */
+const failedCopy = (code: string, text: string) => async () => {
+  inspector.failure = ({ copyTo }) =>
+    copyTo === undefined
+      ? undefined
+      : Object.assign(new Error("Command failed: /usr/bin/python3"), {
+          code: 1,
+          stderr: JSON.stringify({
+            file: 0,
+            onSavedCopy: true,
+            reason: `${code}: ${text}`,
+            fix: { code },
+          }),
+        });
+  return { follow: inspectorWorks };
+};
+/** What Node reports when it cannot start the inspector. */
+const inspectorDoesNotStart = (code: string) => {
+  inspector.failure = ({ copyTo }) =>
+    copyTo === undefined
+      ? undefined
+      : Object.assign(new Error(`spawn /usr/bin/python3 ${code}`), { code });
+};
+
 const savedFileRefusals: Record<string, SavedFileRefusal> = {
   "a file the operating system refuses to link": {
     runs: true,
-    cause: async (fixture) => ({
-      links: refusedLink(fixture, "EPERM", "operation not permitted"),
-      follow: () => undefined,
-    }),
+    // Only an administrator can make a file immutable or give it to another account.
+    cause: async (fixture) => {
+      let immutable = true;
+      return {
+        links: refusedLink(fixture, "EPERM", "operation not permitted", () => immutable),
+        follow: () => {
+          immutable = false;
+        },
+      };
+    },
     message: notBackedUp(
       "EPERM: operation not permitted",
       isWindowsHost
@@ -2666,54 +2769,48 @@ const savedFileRefusals: Record<string, SavedFileRefusal> = {
   },
   "a disk that fills up during the copy": {
     runs: posix,
-    cause: async () => {
-      inspector.failure = ({ copyTo }) =>
-        copyTo === undefined
-          ? undefined
-          : Object.assign(new Error("Command failed: /usr/bin/python3"), {
-              code: 1,
-              stderr: JSON.stringify({
-                file: 0,
-                onSavedCopy: true,
-                reason: "ENOSPC: No space left on device",
-                fix: { code: "ENOSPC" },
-              }),
-            });
-      return { follow: inspectorWorks };
-    },
+    cause: failedCopy("ENOSPC", "No space left on device"),
     message: notBackedUp(
       "saved copy: ENOSPC: No space left on device",
       `Free disk space on the volume that holds the T3 home, ${retrySame}`,
     ),
   },
+  "a disk that fails during the copy": {
+    runs: posix,
+    cause: failedCopy("EIO", "Input/output error"),
+    message: notBackedUp(
+      "saved copy: EIO: Input/output error",
+      `Check the volume that holds the T3 home, or move "dist/bundle.js" outside the checkout, ${thenRetryMoved}`,
+    ),
+  },
   "a disk too full for a backup folder": {
     runs: true,
-    cause: async (fixture) => {
-      disk.isFull = (folder) =>
-        folder.startsWith(releaseHome(fixture)) && NodePath.basename(folder) === "dist";
-      return { follow: diskHasSpace };
-    },
+    cause: refusedFolder(diskFull, isBackupFolder),
     message: `${couldNotInspect}could not create backup directory for "dist" (ENOSPC: no space left on device). Free disk space on the volume that holds the T3 home, ${retrySame}`,
-    span: { operation: "inventory", check: "filesystem-error", path: '"dist"' },
+    span: backupFolderSpan,
   },
   "a disk too full for the backup itself": {
     runs: true,
-    cause: async ({ fs }) => ({
-      files: FileSystem.makeNoop({
-        ...fs,
-        makeTempDirectory: () =>
-          Effect.fail(
-            PlatformError.systemError({
-              _tag: "Unknown",
-              module: "FileSystem",
-              method: "makeTempDirectory",
-              cause: diskFull(),
-            }),
-          ),
-      }),
-      follow: () => undefined,
-    }),
+    cause: refusedFolder(diskFull, isBackup),
     message: `${couldNotInspect}backup directory could not be prepared (ENOSPC: no space left on device). Free disk space on the volume that holds the T3 home, ${retrySame}`,
+    span: releaseHomeSpan,
+  },
+  "a quota reached by a backup folder": {
+    runs: posix,
+    cause: refusedFolder(quotaReached, isBackupFolder),
+    message: `${couldNotInspect}could not create backup directory for "dist" (EDQUOT). Free disk space on the volume that holds the T3 home, ${retrySame}`,
+    span: backupFolderSpan,
+  },
+  "a quota reached by the backup itself": {
+    runs: posix,
+    cause: refusedFolder(quotaReached, isBackup),
+    message: `${couldNotInspect}backup directory could not be prepared (EDQUOT). Free disk space on the volume that holds the T3 home, ${retrySame}`,
+    span: releaseHomeSpan,
+  },
+  "a quota reached by the folder for all backups": {
+    runs: posix,
+    cause: refusedFolder(quotaReached, isHome),
+    message: `${couldNotInspect}backup directory could not be prepared (EDQUOT). Free disk space on the volume that holds the T3 home, ${retrySame}`,
     span: releaseHomeSpan,
   },
   "a T3 home that its account cannot write to": {
@@ -2729,10 +2826,19 @@ const savedFileRefusals: Record<string, SavedFileRefusal> = {
   "a missing inspector": {
     runs: posix,
     cause: async () => {
-      inspector.failure = ({ copyTo }) =>
-        copyTo === undefined
-          ? undefined
-          : Object.assign(new Error("spawn /usr/bin/python3 EACCES"), { code: "EACCES" });
+      inspector.installed = false;
+      inspectorDoesNotStart("ENOENT");
+      return { follow: inspectorWorks };
+    },
+    message: notBackedUp(
+      "ENOENT: POSIX metadata inspector /usr/bin/python3 is unavailable",
+      `Check that /usr/bin/python3 runs on this machine, ${retrySame}`,
+    ),
+  },
+  "an inspector that its account may not run": {
+    runs: posix,
+    cause: async () => {
+      inspectorDoesNotStart("EACCES");
       return { follow: inspectorWorks };
     },
     message: notBackedUp(
@@ -2781,10 +2887,8 @@ os.setxattr(sys.argv[1], "system.posix_acl_default", acl)`,
   },
   "a file changed after its copy": {
     runs: posix,
-    cause: async (fixture) => ({
-      links: changedAfterCopy(fixture, () => NodeFSP.appendFile(fixture.bundle, " and more")),
-      follow: () => undefined,
-    }),
+    cause: async (fixture) =>
+      changedAfterCopy(fixture, () => NodeFSP.appendFile(fixture.bundle, " and more")),
     message: notVerified(
       "Independent backup identity changed",
       `Stop writers modifying "dist/bundle.js", ${retrySame}`,
@@ -2796,12 +2900,13 @@ os.setxattr(sys.argv[1], "system.posix_acl_default", acl)`,
     runs: isLinuxHost,
     cause: async (fixture) => {
       let writer: NodeFSP.FileHandle | undefined;
-      return {
-        links: changedAfterCopy(fixture, async () => {
-          writer = await NodeFSP.open(fixture.bundle, "r+");
-        }),
-        follow: () => writer?.close(),
-      };
+      return changedAfterCopy(
+        fixture,
+        async () => {
+          writer ??= await NodeFSP.open(fixture.bundle, "r+");
+        },
+        () => writer?.close(),
+      );
     },
     message: notVerified(
       "open for writing in another program",
@@ -2812,16 +2917,18 @@ os.setxattr(sys.argv[1], "system.posix_acl_default", acl)`,
   },
   "a Windows file with a second data stream": {
     runs: posix,
-    cause: async (fixture) => ({
-      links: changedAfterCopy(fixture, () => {
-        windows.refusal = new WindowsWorktreeInspectionError("private-stream", {
-          entryPath: "dist/bundle.js",
-        });
-      }),
-      follow: () => {
-        windows.refusal = undefined;
-      },
-    }),
+    cause: async (fixture) =>
+      changedAfterCopy(
+        fixture,
+        () => {
+          windows.refusal = new WindowsWorktreeInspectionError("private-stream", {
+            entryPath: "dist/bundle.js",
+          });
+        },
+        () => {
+          windows.refusal = undefined;
+        },
+      ),
     message: notVerified(
       "private-stream at dist/bundle.js",
       `Clear the alternate data streams on "dist/bundle.js", or move it outside the checkout, ${retrySame}`,
@@ -2835,10 +2942,14 @@ for (const [name, refusal] of Object.entries(savedFileRefusals)) {
   it.live.skipIf(!refusal.runs)(`${name} is released once the remedy is followed`, () =>
     Effect.gen(function* () {
       const fixture = yield* ignoredBundle;
-      const { follow, links, files } = yield* Effect.promise(() => refusal.cause(fixture));
+      const {
+        follow,
+        links = copiedBundle(fixture),
+        files = fixture.fs,
+      } = yield* Effect.promise(() => refusal.cause(fixture));
       const { message } = refusal;
-      const refused = yield* refusedRelease(fixture, links ?? copiedBundle(fixture)).pipe(
-        Effect.provideService(FileSystem.FileSystem, files ?? fixture.fs),
+      const refused = yield* refusedRelease(fixture, links).pipe(
+        Effect.provideService(FileSystem.FileSystem, files),
       );
       expect(refused).toEqual({
         tag: "WorktreeBackupError",
@@ -2853,8 +2964,10 @@ for (const [name, refusal] of Object.entries(savedFileRefusals)) {
 
       yield* Effect.promise(async () => follow());
 
+      // The same system answers again, so only the remedy can have cleared the cause.
       yield* queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
-        Effect.provideService(BackupLinks, copiedBundle(fixture)),
+        Effect.provideService(BackupLinks, links),
+        Effect.provideService(FileSystem.FileSystem, files),
       );
       expect((yield* readQueuedRequest(fixture.checkout)).worktreePath).toBe(fixture.checkout);
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
@@ -3176,6 +3289,46 @@ it("formatDarwinSymlinkLinkFailure pinpoints the failing symlink and strips chec
   expect(backslashIssue.remedy).not.toContain("--no-save-ignored");
 });
 
+it.each([
+  {
+    reason: "No space left on device",
+    remedy: `Free disk space on the volume that holds the T3 home, ${retrySame}`,
+  },
+  {
+    reason: "Disc quota exceeded",
+    detail: "Disk quota exceeded",
+    remedy: `Free disk space on the volume that holds the T3 home, ${retrySame}`,
+  },
+  {
+    reason: "Cross-device link",
+    remedy: `Use a T3 home on the checkout's filesystem, or move "dist/link" outside the checkout if only it is on another one, ${thenRetryMoved}`,
+  },
+  {
+    reason: "No such file or directory",
+    remedy: `Stop writers modifying "dist/link", ${retrySame}`,
+  },
+  {
+    reason: "A reason nobody listed",
+    detail: "exited with code 1",
+    remedy: `Move "dist/link" outside the checkout, ${thenRetryMoved}`,
+  },
+])("a symlink that macOS does not link ($reason) asks for the fitting step", (row) => {
+  const issue = formatDarwinSymlinkLinkFailure({
+    cwd: "/checkout",
+    saved: "/home/saved-1",
+    parent: "/home/saved-1/dist",
+    sources: ["/checkout/dist/link"],
+    error: Object.assign(new Error("Command failed: /bin/ln"), {
+      code: 1,
+      stderr: `ln: /home/saved-1/dist/link: ${row.reason}\n`,
+    }),
+  });
+  expect(issue.detail).toBe(
+    `could not hard-link symlink at "dist/link" (${row.detail ?? row.reason})`,
+  );
+  expect(issue.remedy).toBe(row.remedy);
+});
+
 it("formatDirectoryMetadataProbeFailure maps locale-escaped GNU tar paths without leaking checkout roots", () => {
   const cwd = "/home/example/Проект";
   const saved = "/home/example/.t3/userdata/worktree-releases/saved-1";
@@ -3397,7 +3550,7 @@ it("formatDirectoryMetadataProbeFailure maps locale-escaped GNU tar paths withou
       error: Object.assign(new Error("Command failed: /bin/ln"), {
         code: 1,
         cmd: "/bin/ln -P /wt/app /saved",
-        stderr: "ln: /saved/app: Permission denied: Disk quota exceeded\n",
+        stderr: "ln: /saved/app: Permission denied: Operation timed out\n",
       }),
     });
     expect(lnUnrecognized.relativePath).toBe("app: Permission denied");
