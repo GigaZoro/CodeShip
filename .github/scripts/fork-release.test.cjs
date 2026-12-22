@@ -1,7 +1,10 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const { join } = require("node:path");
+const { mkdtempSync, rmSync, writeFileSync } = require("node:fs");
+const { tmpdir } = require("node:os");
+const { delimiter, join } = require("node:path");
 const { test } = require("node:test");
+const { isWindowsHost } = require("../../packages/shared/src/testing/hostPlatform.ts");
 const {
   GitHubApiError,
   MACOS_POOLS,
@@ -269,6 +272,14 @@ test("a macOS build starts from the furthest stage an earlier build finished", (
       { startStage: "attach", sourceRun: 58 },
     ],
     [
+      "launched, but its copy of the app expired",
+      [
+        [{}, [], [verified]],
+        [{}, [stage, app], [signed, verifyMissed]],
+      ],
+      { startStage: "verify", sourceRun: 59 },
+    ],
+    [
       "every build of a round lost it",
       [...beside(app, "Verify"), [{}, [stage, app], [signed, verifyMissed]]],
       { startStage: "verify", sourceRun: 58 },
@@ -325,8 +336,10 @@ const HOUR = 60 * 60_000;
 function fakeGitHub({ events = [], latest = () => tag } = {}) {
   const runs = new Map();
   const log = [];
+  const requests = [];
   let elapsed = 0;
   let failing = 0;
+  let answer;
   const release = {
     ...marked,
     published_at: time,
@@ -336,9 +349,10 @@ function fakeGitHub({ events = [], latest = () => tag } = {}) {
     log,
     runs,
     api(endpoint) {
+      requests.push(elapsed);
       if (failing > 0) {
         failing -= 1;
-        throw new GitHubApiError("HTTP 502");
+        throw new GitHubApiError(answer);
       }
       const path = endpoint.replace(`repos/${repository}/`, "");
       const build = /^actions\/runs\/(6\d\d)(?:\/(jobs|artifacts))?/.exec(path);
@@ -385,8 +399,9 @@ function fakeGitHub({ events = [], latest = () => tag } = {}) {
   };
   /** What GitHub does between two polls. */
   const does = {
-    fail: (calls) => {
+    fail: (calls, message = "HTTP 502") => {
       failing = calls;
+      answer = message;
     },
     miss: (runner) => {
       const item = macRun(runner);
@@ -414,6 +429,10 @@ function fakeGitHub({ events = [], latest = () => tag } = {}) {
     log,
     runs,
     does,
+    busiestHour: () =>
+      Math.max(
+        ...requests.map((from) => requests.filter((at) => at >= from && at < from + HOUR).length),
+      ),
     build: () =>
       buildMacos(tag, sha, {
         repository,
@@ -429,6 +448,10 @@ function fakeGitHub({ events = [], latest = () => tag } = {}) {
       }),
   };
 }
+// GitHub allows GITHUB_TOKEN 1,000 requests an hour for all workflows of a repository, and each
+// build's "Wait for Mac stage" job takes 60 of them while it waits.
+const QUOTA_SHARE = 300;
+const idle = (looks) => Array.from({ length: looks }, () => () => {});
 const askAll = MACOS_POOLS.map(({ runner }) => `ask ${runner}`);
 const [first, second, third] = MACOS_POOLS.map(({ runner }) => runner);
 const missAll = ({ miss }) => {
@@ -544,17 +567,45 @@ test("a release that is no longer the latest stops asking and names the pools wi
 
 test("asking for a Mac ends after three hours", async () => {
   const events = [];
-  // GitHub gives up on a request after about 15 minutes, which is 30 polls. The twelfth
-  // round ends half a minute inside the limit, and the thirteenth outside it.
+  // GitHub gives up on a request after about 15 minutes, which is 10 polls. The twelfth
+  // round ends inside the limit, and the thirteenth outside it.
   for (let round = 0; round < 24; round += 1) {
-    events[round * 30 + 28] = missAll;
-    events[round * 30 + 29] = ({ restart }) => {
+    events[round * 10 + 8] = missAll;
+    events[round * 10 + 9] = ({ restart }) => {
       for (const { runner } of MACOS_POOLS) restart(runner);
     };
   }
   const fake = fakeGitHub({ events: Array.from(events, (event) => event ?? (() => {})) });
   await assert.rejects(fake.build(), /no hosted runner was acquired/);
   assert.equal(fake.log.filter((entry) => entry === `ask ${first} again`).length, 12);
+  assert.ok(fake.busiestHour() <= QUOTA_SHARE, `${fake.busiestHour()} requests in an hour`);
+});
+
+test("a build that runs for hours stays within the coordinator's share of the quota", async () => {
+  const fake = fakeGitHub({
+    events: [({ serve }) => serve(first), ...idle(130), ({ finish }) => finish(first, "success")],
+  });
+  assert.equal(await fake.build(), 600);
+  assert.ok(fake.busiestHour() <= QUOTA_SHARE, `${fake.busiestHour()} requests in an hour`);
+});
+
+test("a macOS build waits until GitHub renews a quota that other workflows used up", async () => {
+  const usedUp = ({ fail }) => fail(Infinity, "HTTP 403: API rate limit exceeded");
+  const renewed = ({ fail }) => fail(0);
+  const fake = fakeGitHub({
+    events: [
+      usedUp,
+      ...idle(40),
+      renewed,
+      ({ serve }) => serve(first),
+      () => {},
+      usedUp,
+      ...idle(40),
+      renewed,
+      ({ finish }) => finish(first, "success"),
+    ],
+  });
+  assert.equal(await fake.build(), 600);
 });
 
 test("a build whose Sign job had no Mac continues from its staged app", async () => {
@@ -623,7 +674,7 @@ test("a macOS build outlasts a short GitHub API outage but not a long one", asyn
     fakeGitHub({
       events: [
         ({ fail }) => fail(calls),
-        ...Array.from({ length: calls }, () => () => {}),
+        ...idle(calls),
         ({ serve }) => serve(first),
         ({ finish }) => finish(first, "success"),
       ],
@@ -650,6 +701,35 @@ test("a run that ends early cancels every unfinished build", () => {
   assert.throws(() => cancelMacosBuilds({ repository, github }), /HTTP 409/);
   assert.deepEqual(cancelled, [603, 602]);
 });
+
+test(
+  "a refused GitHub call reports GitHub's answer",
+  { skip: isWindowsHost && "The stand-in for gh is a shell script." },
+  () => {
+    const bin = mkdtempSync(join(tmpdir(), "t3-fork-release-gh-"));
+    try {
+      const refusal = "gh: API rate limit exceeded for installation. (HTTP 403)";
+      writeFileSync(join(bin, "gh"), `#!/bin/sh\necho '${refusal}' >&2\nexit 1\n`, { mode: 0o755 });
+      const result = spawnSync(
+        process.execPath,
+        [join(__dirname, "fork-release.cjs"), "cancel-macos-builds"],
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            GITHUB_REPOSITORY: repository,
+            PATH: `${bin}${delimiter}${process.env.PATH}`,
+          },
+        },
+      );
+      assert.equal(result.status, 1);
+      const [error] = result.stderr.split("\n").filter((line) => line.startsWith("::error::"));
+      assert.ok(error?.endsWith(` failed: ${refusal}`), result.stderr);
+    } finally {
+      rmSync(bin, { recursive: true, force: true });
+    }
+  },
+);
 
 test("the macOS commands accept only a run on the tag of their version", () => {
   const command = (name, version, ref) =>

@@ -49,6 +49,10 @@ release is the latest. The builds are separate runs because GitHub fails a whole
 jobs gets no runner. When every pool stays empty, the release run fails and names the images: more
 attempts cannot make GitHub provide a Mac.
 
+GitHub allows `GITHUB_TOKEN` 1,000 requests an hour for all workflows of the repository together, so a
+step that waits must ask rarely. The release run and its three builds take under half of them, and
+they wait out a refusal for the quota.
+
 A build run takes its input from the published release, never from whoever starts it, and checks that
 it runs on that release's tag. `Sign` runs no packaged code and uses a hosted Intel image, so the
 ARM64 job keeps its runner for the launch check: a Linux job watches for the staged app, the isolated

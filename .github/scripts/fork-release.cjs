@@ -33,7 +33,9 @@ const MACOS_POOLS = [
   { runner: "xcode-27", signRunner: "macos-26-intel" },
 ];
 const MACOS_LABELS = MACOS_POOLS.flatMap(({ runner, signRunner }) => [runner, signRunner]);
-const MACOS_POLL_MS = 30_000;
+// All workflows share the 1,000 requests an hour that GitHub allows GITHUB_TOKEN. Waiting for a
+// Mac takes under half of them: 6 a look here, and 60 an hour in each build's "Wait for Mac stage".
+const MACOS_POLL_MS = 90_000;
 const MACOS_API_FAILURES = 10;
 // Leaves a job that GitHub ends after six hours enough time to finish a build that starts last.
 const MACOS_ASK_MS = 3 * 60 * 60_000;
@@ -98,12 +100,13 @@ function gh(args) {
   try {
     return execFileSync("gh", ["api", ...args], {
       encoding: "utf8",
-      stdio: ["ignore", "pipe", "inherit"],
+      stdio: ["ignore", "pipe", "pipe"],
       timeout: 30_000,
       maxBuffer: 16 * 1024 * 1024,
     });
   } catch (cause) {
-    throw new GitHubApiError(`gh api ${args.join(" ")} failed.`, { cause });
+    const answer = (cause.stderr || cause.message).trim().replace(/\s+/g, " ");
+    throw new GitHubApiError(`gh api ${args.join(" ")} failed: ${answer}`, { cause });
   }
 }
 
@@ -320,8 +323,10 @@ async function buildMacos(tag, sha, options) {
         if (answer !== undefined) return answer;
         failures = 0;
       } catch (error) {
-        failures += 1;
-        if (!(error instanceof GitHubApiError) || failures === MACOS_API_FAILURES) throw error;
+        if (!(error instanceof GitHubApiError)) throw error;
+        // GitHub renews the hourly quota, so a refusal for it ends by itself.
+        if (!/rate limit/i.test(error.message)) failures += 1;
+        if (failures === MACOS_API_FAILURES) throw error;
         console.error(`::warning::${error.message} Trying again.`);
       }
       await sleep(MACOS_POLL_MS);
