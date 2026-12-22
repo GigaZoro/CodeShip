@@ -2144,6 +2144,81 @@ layer("ProviderEventIngestorV2", (it) => {
     }),
   );
 
+  it.effect("keeps the recorded answer when a provider sends its settled request again", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const idAllocator = yield* IdAllocator.IdAllocatorV2;
+      const threadEvent = yield* threadCreatedEvent(now);
+      const providerSessionId = yield* idAllocator.allocate.providerSession({
+        providerInstanceId: modelSelection.instanceId,
+        threadId: threadEvent.threadId,
+      });
+      yield* eventSink.write({ events: [threadEvent] });
+      const base = {
+        threadId: threadEvent.threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        status: "completed" as const,
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+      };
+      const approval: Extract<OrchestrationV2TurnItem, { type: "approval_request" }> = {
+        ...base,
+        id: TurnItemId.make("item:answered-approval"),
+        ordinal: 1,
+        type: "approval_request",
+        requestId: RuntimeRequestId.make("request:answered-approval"),
+        requestKind: "command",
+      };
+      const question: Extract<OrchestrationV2TurnItem, { type: "user_input_request" }> = {
+        ...base,
+        id: TurnItemId.make("item:answered-question"),
+        ordinal: 2,
+        type: "user_input_request",
+        requestId: RuntimeRequestId.make("request:answered-question"),
+        questions: [],
+      };
+      const questionAnswer = {
+        requestId: question.requestId,
+        answers: { color: "Blue" },
+        attachmentsByQuestionId: {},
+        questionTextById: { color: "Which color?" },
+      };
+      const send = (turnItem: OrchestrationV2TurnItem) =>
+        ingestor.ingestNormalized({
+          providerSessionId,
+          providerInstanceId: modelSelection.instanceId,
+          threadId: threadEvent.threadId,
+          event: { type: "turn_item.updated", driver: CODEX_DRIVER, turnItem },
+        });
+      const stored = (itemId: TurnItemId) =>
+        projectionStore.getTurnItem({ threadId: threadEvent.threadId, itemId });
+
+      yield* send({ ...approval, decision: "decline" });
+      yield* send({ ...question, questionAnswer });
+      yield* send(approval);
+      yield* send(question);
+
+      assert.deepInclude(yield* stored(approval.id), { decision: "decline" });
+      assert.deepInclude(yield* stored(question.id), { questionAnswer });
+
+      // The provider reports its own decision, or asks again: neither takes the old answer.
+      yield* send({ ...approval, decision: "accept" });
+      assert.deepInclude(yield* stored(approval.id), { decision: "accept" });
+      yield* send({ ...approval, status: "waiting", completedAt: null });
+      assert.notProperty(yield* stored(approval.id), "decision");
+    }),
+  );
+
   it.effect("stores a bounded copy of a large file-change diff in both SQLite tables", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;

@@ -3178,6 +3178,7 @@ it("keeps concurrent approvals actionable outside collapsed work and restores se
             id: TurnItemId.make(`approval-${index}`),
             type: "approval_request" as const,
             status: completed ? ("completed" as const) : ("waiting" as const),
+            ...(completed && index === 0 ? { decision: "accept" as const } : {}),
             requestId: approval.requestId,
             requestKind: approval.requestKind,
             prompt: approval.detail,
@@ -3291,9 +3292,13 @@ it("keeps concurrent approvals actionable outside collapsed work and restores se
   await vi.waitFor(() => expect(screen.text()).not.toContain("Waiting for approval"));
   await screen.getByRole("button", { expanded: false }).click();
   await expect
-    .element(screen.getByRole("button", { name: approvals[0]!.detail!, exact: true }))
+    .element(
+      screen.getByRole("button", { name: `Approved: ${approvals[0]!.detail!}`, exact: true }),
+    )
     .toBeVisible();
   await expect
-    .element(screen.getByRole("button", { name: "Open the current tab", exact: true }))
+    .element(
+      screen.getByRole("button", { name: "Request answered: Open the current tab", exact: true }),
+    )
     .toBeVisible();
 });

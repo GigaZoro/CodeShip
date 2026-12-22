@@ -20,6 +20,7 @@ import {
   type OrchestrationV2Run,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
   isOrchestrationV2WorkActive,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -369,6 +370,24 @@ export const layer: Layer.Layer<
         return events;
       },
     );
+
+    // The server records an answer before the provider settles the request, and most adapters
+    // settle it by sending the item they opened, which holds no answer.
+    const withRecordedAnswer = Effect.fnUntraced(function* (item: OrchestrationV2TurnItem) {
+      if (
+        (item.type !== "approval_request" && item.type !== "user_input_request") ||
+        isOrchestrationV2WorkActive(item.status)
+      )
+        return item;
+      const stored = yield* projections.getTurnItem({ threadId: item.threadId, itemId: item.id });
+      if (item.type === "approval_request")
+        return stored?.type === "approval_request" && stored.decision !== undefined
+          ? { decision: stored.decision, ...item }
+          : item;
+      return stored?.type === "user_input_request" && stored.questionAnswer !== undefined
+        ? { questionAnswer: stored.questionAnswer, ...item }
+        : item;
+    });
 
     /** Providers may reveal native subagent models late; lock full-row updates against concurrent thread commands. */
     const syncSubagentThreadModel = Effect.fn("ProviderEventIngestor.syncSubagentThreadModel")(
@@ -870,7 +889,9 @@ export const layer: Layer.Layer<
                   type: "turn-item.updated",
                   threadId: input.event.turnItem.threadId,
                   payload: boundFileChangeForStorage(
-                    stripUnservedToolOutputImageBytes(input.event.turnItem),
+                    stripUnservedToolOutputImageBytes(
+                      yield* withRecordedAnswer(input.event.turnItem),
+                    ),
                   ),
                   runId: input.event.turnItem.runId,
                   nodeId: input.event.turnItem.nodeId,
