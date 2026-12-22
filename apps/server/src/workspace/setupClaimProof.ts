@@ -252,20 +252,20 @@ const checkLockFileHolders = (
         maxBuffer: 512 * 1024,
       },
       (error, stdout, stderr) => {
+        const hasPid = stdout.split(/\r?\n/).some((line) => /^p\d+$/.test(line.trim()));
         if (!error) {
-          const hasPid = stdout.split(/\r?\n/).some((line) => /^p\d+$/.test(line.trim()));
           resume(Effect.succeed(hasPid ? "alive" : "dead"));
           return;
         }
         const execError: NodeChildProcess.ExecFileException = error;
-        // lsof exits 1 with empty stderr when the file exists and no process holds it open.
+        // lsof exits 1 with empty stderr when no process holds the file, or can still print lines on exit 1.
         if (
           !execError.killed &&
           !execError.signal &&
           execError.code === 1 &&
           stderr.trim() === ""
         ) {
-          resume(Effect.succeed("dead"));
+          resume(Effect.succeed(hasPid ? "alive" : stdout.trim() === "" ? "dead" : "unknown"));
           return;
         }
         resume(Effect.succeed("unknown"));
@@ -448,16 +448,15 @@ const checkMacosWorktreeHolders = (
         if (error) {
           const execError: NodeChildProcess.ExecFileException = error;
           if (
-            !execError.killed &&
-            !execError.signal &&
-            execError.code === 1 &&
-            stderr.trim() === ""
+            execError.killed ||
+            execError.signal ||
+            execError.code !== 1 ||
+            stderr.trim() !== ""
           ) {
-            resume(Effect.succeed({ status: "ok", pids: new Set() }));
+            resume(Effect.succeed({ status: "unknown" }));
             return;
           }
-          resume(Effect.succeed({ status: "unknown" }));
-          return;
+          // lsof can exit 1 with empty stderr while still printing holder lines; always parse stdout.
         }
         const selfPid = String(process.pid);
         const lsofPid = child.pid !== undefined ? String(child.pid) : null;

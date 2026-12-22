@@ -1842,6 +1842,35 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
       assert.strictEqual(row?.headState, "branch");
     }).pipe(Effect.provide(layerGuardWithStore)),
   );
+
+  it.effect(
+    "lets terminals open when offline dependency restoration fails while still blocking turn-start",
+    () =>
+      Effect.gen(function* () {
+        const root = makeRepo();
+        const { worktreesDir } = yield* ServerConfig.ServerConfig;
+        const worktreePath = NodePath.join(worktreesDir, "project", "term-restore");
+        git(root, "worktree", "add", "-q", "-b", "feat/term-restore", worktreePath);
+        const admin = NodePath.resolve(
+          worktreePath,
+          NodeFS.readFileSync(NodePath.join(worktreePath, ".git"), "utf8")
+            .replace(/^gitdir:\s*/, "")
+            .trim(),
+        );
+        // Corrupt the offline install folder's permissions so idleInstallBytes throws.
+        const idleDir = NodePath.join(admin, "t3-idle-install-v1");
+        NodeFS.mkdirSync(idleDir, { mode: 0o755 });
+        NodeFS.chmodSync(idleDir, 0o755);
+
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+        const thread = threadAt(worktreePath, "feat/term-restore");
+        const terminalOutcome = yield* guard.ensure(thread, { entryPoint: "terminal" });
+        assert.strictEqual(terminalOutcome._tag, "live");
+
+        const turnExit = yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+        assert.strictEqual(failureOf(turnExit)?._tag, "WorktreeRecreateError");
+      }).pipe(Effect.provide(layerGuardWithStore)),
+  );
 });
 
 describe("formatWorkspaceRecoveryNotice", () => {

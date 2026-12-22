@@ -24,9 +24,9 @@ import type {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   DEFAULT_SERVER_SETTINGS,
+  WorktreeCleanupRules,
   type ServerSettings,
   type StorageCleanupSettings,
-  type WorktreeKeepWhen,
 } from "@t3tools/contracts/settings";
 import type { TerminalMetadataStreamEvent, TerminalSummary } from "@t3tools/contracts/terminal";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Exercises the real setup script in a linked Git checkout.
@@ -800,12 +800,6 @@ const cleanupFixture = (
       setSettings: (next: Partial<typeof settings>) => {
         settings = { ...settings, ...next };
       },
-      setPolicy: (worktreeKeepWhen: WorktreeKeepWhen) => {
-        settings = {
-          ...settings,
-          storageCleanup: { ...settings.storageCleanup, worktreeKeepWhen },
-        };
-      },
       disable: () => {
         settings = {
           ...settings,
@@ -1252,8 +1246,7 @@ it.live.each(["repository", "uppercase", "bare"] as const)(
   (kind) =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, fs, repo, worktree, command, setPolicy } = yield* cleanupFixture();
-        setPolicy("tracked-changes");
+        const { service, fs, repo, worktree, command } = yield* cleanupFixture();
         const nested = `${worktree}/dist/nested`;
         if (kind === "uppercase") {
           yield* command(repo, ["worktree", "add", "-b", "nested", nested]);
@@ -6719,8 +6712,7 @@ it.live("retains worktree-only history and rejects a release overtaken by a foll
 it.live("keeps a partially removed Windows setup stage during tracked-changes cleanup", () =>
   runCleanupTest(
     Effect.gen(function* () {
-      const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
-      setPolicy("tracked-changes");
+      const { service, fs, worktree } = yield* cleanupFixture();
       const payload = NodePath.join(worktree, ".t3/setup-stage/payload");
       yield* fs.makeDirectory(payload, { recursive: true });
       yield* fs.writeFileString(NodePath.join(payload, "owner.txt"), "keep");
@@ -6733,57 +6725,49 @@ it.live("keeps a partially removed Windows setup stage during tracked-changes cl
   ),
 );
 
-it.live.each([
-  { policy: "tracked-changes", kind: "worktree" },
-  { policy: "tracked-changes", kind: "repository" },
-  { policy: "tracked-changes", kind: "uppercase" },
-  { policy: "tracked-changes", kind: "bare" },
-  { policy: "uncommitted-changes", kind: "worktree" },
-  { policy: "uncommitted-changes", kind: "repository" },
-  { policy: "uncommitted-changes", kind: "uppercase" },
-  { policy: "uncommitted-changes", kind: "bare" },
-] as const)("keeps an ignored nested $policy / $kind", ({ policy, kind }) =>
-  runCleanupTest(
-    Effect.gen(function* () {
-      const { service, fs, repo, worktree, command, setPolicy } = yield* cleanupFixture();
-      setPolicy(policy);
-      const nested = `${worktree}/dist/nested`;
-      if (kind === "worktree" || kind === "uppercase") {
-        yield* command(repo, ["worktree", "add", "-b", "nested", nested]);
-      } else {
-        yield* command(repo, [
-          "clone",
-          "--no-hardlinks",
-          ...(kind === "bare" ? ["--bare"] : []),
-          repo,
-          nested,
-        ]);
-      }
-      if (kind === "uppercase") yield* fs.rename(`${nested}/.git`, `${nested}/.GIT`);
-      yield* fs.writeFileString(`${nested}/uncommitted.txt`, "irreplaceable work\n");
-      expect((yield* command(worktree, ["status", "--porcelain"])).stdout).toBe("");
-      const report = yield* service.runNow;
-      expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
-        outcome: "kept",
-        reason: "Contains a nested Git repository",
-      });
-      expect(yield* fs.readFileString(`${nested}/uncommitted.txt`)).toBe("irreplaceable work\n");
-      expect(
-        (yield* command(nested, [
-          ...(kind === "uppercase"
-            ? [
-                `--git-dir=${(yield* fs.readFileString(`${nested}/.GIT`)).trim().slice(8)}`,
-                "--work-tree=.",
-              ]
-            : []),
-          "-c",
-          "safe.bareRepository=all",
-          "rev-parse",
-          "--is-bare-repository",
-        ])).stdout.trim(),
-      ).toBe(String(kind === "bare"));
-    }),
-  ),
+it.live.each(["worktree", "repository", "uppercase", "bare"] as const)(
+  "keeps an ignored nested %s",
+  (kind) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const { service, fs, repo, worktree, command } = yield* cleanupFixture();
+        const nested = `${worktree}/dist/nested`;
+        if (kind === "worktree" || kind === "uppercase") {
+          yield* command(repo, ["worktree", "add", "-b", "nested", nested]);
+        } else {
+          yield* command(repo, [
+            "clone",
+            "--no-hardlinks",
+            ...(kind === "bare" ? ["--bare"] : []),
+            repo,
+            nested,
+          ]);
+        }
+        if (kind === "uppercase") yield* fs.rename(`${nested}/.git`, `${nested}/.GIT`);
+        yield* fs.writeFileString(`${nested}/uncommitted.txt`, "irreplaceable work\n");
+        expect((yield* command(worktree, ["status", "--porcelain"])).stdout).toBe("");
+        const report = yield* service.runNow;
+        expect(report.entries.find((entry) => entry.path === worktree)).toMatchObject({
+          outcome: "kept",
+          reason: "Contains a nested Git repository",
+        });
+        expect(yield* fs.readFileString(`${nested}/uncommitted.txt`)).toBe("irreplaceable work\n");
+        expect(
+          (yield* command(nested, [
+            ...(kind === "uppercase"
+              ? [
+                  `--git-dir=${(yield* fs.readFileString(`${nested}/.GIT`)).trim().slice(8)}`,
+                  "--work-tree=.",
+                ]
+              : []),
+            "-c",
+            "safe.bareRepository=all",
+            "rev-parse",
+            "--is-bare-repository",
+          ])).stdout.trim(),
+        ).toBe(String(kind === "bare"));
+      }),
+    ),
 );
 
 it.live("keeps a worktree whose ignored folder holds a gitfile pointing nowhere", () =>
@@ -6845,8 +6829,7 @@ it.live.each(["repository", "worktree"] as const)(
   (kind) =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, fs, repo, worktree, command, setPolicy } = yield* cleanupFixture();
-        setPolicy("tracked-changes");
+        const { service, fs, repo, worktree, command } = yield* cleanupFixture();
         const storeDir = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-store-" });
         const nested = `${worktree}/node_modules/.pnpm/nested`;
         yield* command(
@@ -6900,7 +6883,6 @@ describe.skipIf(!isDarwinHost)("automatic cleanup on macOS", () => {
           );
           const cwd = location === "checkout" ? fixture.worktree : fixture.child;
           const fork = `${cwd}/tracked.txt/..namedfork/rsrc`;
-          fixture.setPolicy("tracked-changes");
           lateWrite = { root: fixture.worktree, child: fixture.child, fork };
           yield* fixture.fs.writeFileString(`${fixture.worktree}/.env`, "keep while held");
           expect((yield* fixture.command(cwd, ["status", "--porcelain"])).stdout).toBe("");
@@ -6920,9 +6902,7 @@ describe.skipIf(!isDarwinHost)("automatic cleanup on macOS", () => {
 it.live("keeps an ignored repository inside a registered submodule", () =>
   runCleanupTest(
     Effect.gen(function* () {
-      const { service, fs, repo, worktree, submodule, command, setPolicy } =
-        yield* submoduleCleanupFixture();
-      setPolicy("tracked-changes");
+      const { service, fs, repo, worktree, submodule, command } = yield* submoduleCleanupFixture();
       const nested = `${submodule}/dist/nested`;
       yield* command(repo, ["clone", "--no-hardlinks", repo, nested]);
       yield* fs.writeFileString(`${nested}/uncommitted.txt`, "keep me");
@@ -7103,7 +7083,7 @@ it.live("removes clean submodules recursively, including deinitialized repositor
       const fs = yield* FileSystem.FileSystem;
       const git = yield* GitVcsDriver.GitVcsDriver;
       let editedDuringClean = false;
-      const { service, repo, worktree, submodule, command, recordSubmodules, setPolicy } =
+      const { service, repo, worktree, submodule, command, recordSubmodules } =
         yield* submoduleCleanupFixture().pipe(
           Effect.provideService(GitVcsDriver.GitVcsDriver, {
             ...git,
@@ -7117,7 +7097,6 @@ it.live("removes clean submodules recursively, including deinitialized repositor
               ),
           }),
         );
-      setPolicy("tracked-changes");
       yield* command(submodule, [
         "-c",
         "protocol.file.allow=always",
@@ -7188,16 +7167,13 @@ it.live("removes clean submodules recursively, including deinitialized repositor
 it.live("keeps nested submodule files protected by the current keep rule", () =>
   runCleanupTest(
     Effect.gen(function* () {
-      const { service, fs, worktree, submodule, child, command, setPolicy } =
-        yield* submoduleCleanupFixture();
-      setPolicy("tracked-changes");
+      const { service, fs, worktree, submodule, child, command } = yield* submoduleCleanupFixture();
       yield* fs.writeFileString(`${child}/tracked.txt`, "local edit\n");
       expect(
         (yield* service.runNow).entries.find((entry) => entry.path === worktree),
       ).toMatchObject({ outcome: "kept" });
       expect(yield* fs.readFileString(`${child}/tracked.txt`)).toBe("local edit\n");
       yield* fs.writeFileString(`${child}/tracked.txt`, "original\n");
-      setPolicy("any-local-files");
       yield* fs.writeFileString(`${child}/.env`, "local secret\n");
       expect(
         (yield* service.runNow).entries.find((entry) => entry.path === worktree),
@@ -7216,7 +7192,6 @@ it.live("keeps nested submodule files protected by the current keep rule", () =>
       }).toEqual({ outcome: "kept", contents: "secret after deinit\n" });
 
       yield* fs.remove(`${child}/.env`);
-      setPolicy("uncommitted-changes");
       yield* fs.writeFileString(`${child}/notes.txt`, "notes after deinit\n");
       const untrackedReport = yield* service.runNow;
       expect({
@@ -7309,9 +7284,7 @@ it.live.each(["exclude rules", "configuration", "hook"] as const)(
 it.live("keeps submodules when stored repository metadata is malformed", () =>
   runCleanupTest(
     Effect.gen(function* () {
-      const { service, fs, worktree, submodule, child, command, setPolicy } =
-        yield* submoduleCleanupFixture();
-      setPolicy("tracked-changes");
+      const { service, fs, worktree, submodule, child, command } = yield* submoduleCleanupFixture();
       const childGit = (yield* command(child, ["rev-parse", "--absolute-git-dir"])).stdout.trim();
       yield* command(submodule, ["submodule", "deinit", "child"]);
       yield* fs.writeFileString(`${childGit}/HEAD`, "not a ref\n");
@@ -7542,7 +7515,6 @@ describe("subagent worktree ownership", () => {
         ...DEFAULT_SERVER_SETTINGS.storageCleanup,
         worktreeSettledAfterDays: 0,
         worktreeAfterDays: 8,
-        worktreeKeepWhen: "tracked-changes",
       });
       const { worktree, fs } = fixture;
       yield* fs.writeFileString(`${worktree}/draft.txt`, "untracked\n");
@@ -7571,7 +7543,6 @@ describe("subagent worktree ownership", () => {
       const fixture = yield* cleanupFixture({
         ...DEFAULT_SERVER_SETTINGS.storageCleanup,
         worktreeAfterDays: 8,
-        worktreeKeepWhen: "tracked-changes",
       });
       const { worktree, fs } = fixture;
       yield* fs.writeFileString(`${worktree}/draft.txt`, "untracked\n");
@@ -7606,7 +7577,6 @@ describe("subagent worktree ownership", () => {
       const fixture = yield* cleanupFixture({
         ...DEFAULT_SERVER_SETTINGS.storageCleanup,
         worktreeAfterDays: 8,
-        worktreeKeepWhen: "tracked-changes",
       });
       const { worktree, fs } = fixture;
       yield* fs.writeFileString(`${worktree}/draft.txt`, "untracked\n");
@@ -10205,7 +10175,6 @@ describe("storage cleanup reports and local file policies", () => {
         yield* fixture.fs.writeFileString(NodePath.join(folder, "notes.md"), "scratch\n");
         fixture.setProjectRoots([scratchRoot]);
         fixture.setStoredWorktreePaths([]);
-        fixture.setPolicy("tracked-changes");
         fixture.setThreads([
           shell({ worktreePath: folder, settledAt: at(-20 * DAY_MS), status: "completed" }),
         ]);
@@ -10224,32 +10193,27 @@ describe("storage cleanup reports and local file policies", () => {
   it.effect.each([
     {
       name: "a Git repository in a subfolder",
-      policy: "tracked-changes",
       repository: "clone/.git",
       reason: "Contains a nested Git repository",
     },
     {
       name: "a Git repository of its own",
-      policy: "tracked-changes",
       repository: ".git",
       reason: "Contains a nested Git repository",
     },
     { name: "files under the default keep rule", reason: "Has local files (notes.md)" },
     {
       name: "a scheduled task",
-      policy: "tracked-changes",
       scheduled: true,
       reason: "Thread has a scheduled task",
     },
   ] as const)(
     "keeps an idle No project thread's scratch folder with $name",
     ({
-      policy,
       repository,
       scheduled,
       reason,
     }: {
-      readonly policy?: WorktreeKeepWhen;
       readonly repository?: string;
       readonly scheduled?: boolean;
       readonly reason: string;
@@ -10271,7 +10235,6 @@ describe("storage cleanup reports and local file policies", () => {
           yield* fixture.fs.utimes(leftover, 1, 1);
           fixture.setProjectRoots([scratchRoot]);
           fixture.setStoredWorktreePaths([]);
-          if (policy !== undefined) fixture.setPolicy(policy);
           if (scheduled) fixture.setScheduledThreadIds(["thread-1"]);
           fixture.setThreads([
             shell({ worktreePath: folder, settledAt: at(-20 * DAY_MS), status: "completed" }),
@@ -10595,8 +10558,7 @@ describe("storage cleanup reports and local file policies", () => {
     () =>
       runCleanupTest(
         Effect.gen(function* () {
-          const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
-          setPolicy("tracked-changes");
+          const { service, fs, worktree } = yield* cleanupFixture();
           const sizes = yield* Effect.forEach(yield* fs.readDirectory(worktree), (name) =>
             allocatedBytes(fs, `${worktree}/${name}`),
           );
@@ -10632,7 +10594,7 @@ describe("storage cleanup reports and local file policies", () => {
           const fs = yield* FileSystem.FileSystem;
           const storeDir = yield* fs.makeTempDirectoryScoped({ prefix: "pnpm-store-" });
           const statted: string[] = [];
-          const { service, worktree, setPolicy } = yield* cleanupFixture().pipe(
+          const { service, worktree } = yield* cleanupFixture().pipe(
             Effect.provideService(FileSystem.FileSystem, {
               ...fs,
               lstat: (target) => {
@@ -10651,7 +10613,6 @@ describe("storage cleanup reports and local file policies", () => {
                   ),
             }),
           );
-          setPolicy("tracked-changes");
           const nodeModules = NodePath.join(worktree, "node_modules");
           yield* fs.makeDirectory(`${nodeModules}/.pnpm/pkg@1.0.0`, { recursive: true });
           yield* fs.makeDirectory(`${nodeModules}/.vite`);
@@ -10695,7 +10656,7 @@ describe("storage cleanup reports and local file policies", () => {
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const statted: Array<string> = [];
-        const { service, worktree, setPolicy } = yield* cleanupFixture().pipe(
+        const { service, worktree } = yield* cleanupFixture().pipe(
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
             stat: (target) => {
@@ -10704,7 +10665,6 @@ describe("storage cleanup reports and local file policies", () => {
             },
           }),
         );
-        setPolicy("tracked-changes");
         yield* fs.makeDirectory(`${worktree}/node_modules`);
         yield* fs.writeFileString(
           `${worktree}/node_modules/.modules.yaml`,
@@ -10967,7 +10927,6 @@ describe("storage cleanup reports and local file policies", () => {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* pausedMeasurementFixture();
         const { fs, worktree } = fixture;
-        fixture.setPolicy("tracked-changes");
         yield* fs.writeFileString(`${worktree}/notes.txt`, "untracked\n");
         const cleanup = yield* fixture.service.runNow.pipe(Effect.forkChild);
         yield* Deferred.await(fixture.measuring);
@@ -11139,45 +11098,35 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
-  it.live.each([
-    ["any-local-files", ".env", "kept"],
-    ["uncommitted-changes", ".env", "kept"],
-    ["tracked-changes", ".env", "kept"],
-    ["any-local-files", "notes.txt", "kept"],
-    ["uncommitted-changes", "notes.txt", "kept"],
-    ["tracked-changes", "notes.txt", "kept"],
-    ["any-local-files", "tracked.txt", "kept"],
-    ["uncommitted-changes", "tracked.txt", "kept"],
-    ["tracked-changes", "tracked.txt", "kept"],
-  ] as const)("protects local files under legacy policy %j", ([policy, file, outcome]) =>
-    runCleanupTest(
-      Effect.gen(function* () {
-        const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
-        setPolicy(policy);
-        expect(yield* service.latestReport).toBeNull();
-        yield* fs.writeFileString(`${worktree}/${file}`, "local data\n");
-        const report = yield* service.runNow;
-        yield* service.drain;
-        expect(report.trigger).toBe("manual");
-        expect(report.entries.filter((entry) => entry.kind === "worktree")).toMatchObject([
-          {
-            outcome,
-            path: worktree,
-            threadId: "thread-1",
-            threadTitle: "Thread",
-            bytes: null,
-            files: null,
-          },
-        ]);
-        expect(report.bytesFreed).toBe(0);
-        expect(yield* fs.exists(worktree)).toBe(outcome === "kept");
-        expect(yield* service.latestReport).toEqual(report);
-        if (outcome === "kept")
+  it.live.each([".env", "notes.txt", "tracked.txt"] as const)(
+    "protects local file %s during manual cleanup",
+    (file) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const { service, fs, worktree } = yield* cleanupFixture();
+          expect(yield* service.latestReport).toBeNull();
+          yield* fs.writeFileString(`${worktree}/${file}`, "local data\n");
+          const report = yield* service.runNow;
+          yield* service.drain;
+          expect(report.trigger).toBe("manual");
+          expect(report.entries.filter((entry) => entry.kind === "worktree")).toMatchObject([
+            {
+              outcome: "kept",
+              path: worktree,
+              threadId: "thread-1",
+              threadTitle: "Thread",
+              bytes: null,
+              files: null,
+            },
+          ]);
+          expect(report.bytesFreed).toBe(0);
+          expect(yield* fs.exists(worktree)).toBe(true);
+          expect(yield* service.latestReport).toEqual(report);
           expect(report.entries[0]?.reason).toContain(
             file === ".env" ? "ignored files (.env)" : "uncommitted changes (1 file)",
           );
-      }),
-    ),
+        }),
+      ),
   );
   it.effect.each([
     ["unchanged", "removed", "No commits beyond the project branch"],
@@ -11459,7 +11408,6 @@ describe("storage cleanup reports and local file policies", () => {
     runCleanupTest(
       Effect.gen(function* () {
         const fixture = yield* cleanupFixture();
-        fixture.setPolicy("tracked-changes");
         fixture.editBeforeRemoval();
         const report = yield* fixture.service.runNow;
         expect(report.entries[0]).toMatchObject({ outcome: "failed", bytes: null, files: null });
@@ -11503,8 +11451,7 @@ describe("storage cleanup reports and local file policies", () => {
   it.live("keeps staged edits in tracked-only mode", () =>
     runCleanupTest(
       Effect.gen(function* () {
-        const { service, fs, worktree, setPolicy, command } = yield* cleanupFixture();
-        setPolicy("tracked-changes");
+        const { service, fs, worktree, command } = yield* cleanupFixture();
         yield* fs.writeFileString(`${worktree}/tracked.txt`, "staged\n");
         yield* command(worktree, ["add", "tracked.txt"]);
         expect((yield* service.runNow).entries[0]).toMatchObject({
@@ -11625,16 +11572,14 @@ describe("storage cleanup reports and local file policies", () => {
     ),
   );
   it.live.each([
-    ["any-local-files", "untracked", "Local changes exceed the inspection limit"],
-    ["uncommitted-changes", "untracked", "Local changes exceed the inspection limit"],
-    ["any-local-files", "ignored", "Ignored files exceed the inspection limit"],
+    ["untracked", "Local changes exceed the inspection limit"],
+    ["ignored", "Ignored files exceed the inspection limit"],
   ] as const)(
-    "keeps a worktree under %s when its %s file listing exceeds the inspection limit",
-    ([policy, kind, reason]) =>
+    "keeps a worktree when its %s file listing exceeds the inspection limit",
+    ([kind, reason]) =>
       runCleanupTest(
         Effect.gen(function* () {
-          const { service, fs, worktree, setPolicy } = yield* cleanupFixture();
-          setPolicy(policy);
+          const { service, fs, worktree } = yield* cleanupFixture();
           const files = Array.from({ length: 3000 }, (_, i) =>
             kind === "untracked"
               ? `${worktree}/many/untracked-file-with-a-long-name-${i}.txt`
@@ -13628,3 +13573,15 @@ it.live("writes worktree-pending-cursor only after processing an automatic page"
     }),
   ),
 );
+
+it("reads every WorktreeCleanupRules setting key on the server so no dead setting drifts", () => {
+  const source = NodeFS.readFileSync(
+    NodePath.join(import.meta.dirname, "storageCleanup.ts"),
+    "utf8",
+  );
+  for (const key of Object.keys(WorktreeCleanupRules.fields)) {
+    expect(source, `storageCleanup.ts must read WorktreeCleanupRules.${key}`).toMatch(
+      new RegExp(`\\.${key}\\b`),
+    );
+  }
+});

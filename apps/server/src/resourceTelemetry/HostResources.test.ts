@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import type * as NodeOS from "node:os";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { landingCheckoutsRoot } from "@t3tools/shared/machineCheckPolicy";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -421,6 +422,38 @@ describe("workspace space policy", () => {
       yield* publish(before.blocks * before.bsize + 1);
       assert.isFalse("floorBytes" in (yield* read));
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "ignores stray non-ticket files in the capacity folder and lets existing operations pass when the ledger fails",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const home = yield* fs.makeTempDirectoryScoped();
+        const cacheHome = path.join(home, "cache");
+        const env = { XDG_CACHE_HOME: cacheHome };
+        const capacityDir = path.join(landingCheckoutsRoot(home, env, "linux"), "capacity");
+        yield* fs.makeDirectory(capacityDir, { recursive: true });
+        yield* fs.writeFileString(path.join(capacityDir, ".DS_Store"), "finder metadata");
+        yield* fs.makeDirectory(path.join(capacityDir, "stray-dir"));
+
+        const check = yield* HostResources.makeWorkspaceDiskCheck.pipe(
+          Effect.provide(HostResources.layerWorkspaceStatFs),
+          Effect.provideService(HostProcess.Platform, "linux"),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provideService(HostProcess.Environment, env),
+        );
+        // Stray non-ticket entries must not block work.
+        assert.isNull(yield* check(home, home));
+
+        // Corrupt the capacity ledger path into a regular file so claimWorkspaceCapacity throws.
+        yield* fs.remove(capacityDir, { recursive: true });
+        yield* fs.writeFileString(capacityDir, "not a directory");
+        assert.isNull(yield* check(home, home, "existing"));
+        const blocked = yield* check(home, home);
+        assert.equal(blocked?.unavailable, true);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
 
