@@ -144,6 +144,7 @@ describe("settleRefusals", () => {
     "echo setup | set -o pipefail; vp test | tail",
     "false && set -o pipefail; vp test | tail",
     "(vp test)",
+    "! vp test",
     "if true; then echo ok; vp test; fi",
     "while false; do echo ok; vp test; done",
     "echo $(vp test)",
@@ -187,6 +188,12 @@ describe("settleRefusals", () => {
     "x+=1 exit 0; vp test",
     "hash vp=/usr/bin/true; vp test",
     "set -o pipefail; print -v 'options[pipefail]' off; vp test | tail",
+    ">&-true vp test run a.test.ts",
+    "env CI=1 vp test run a.test.ts; vp test run b.test.ts",
+    "bash -c 'vp test run a.test.ts | tail -5' && vp test run b.test.ts",
+    'zsh -lc "vp test run a.test.ts || true" && vp test run b.test.ts',
+    "vp test run b.test.ts && node run.mjs --shell 'vp test run a.test.ts; echo done'",
+    "vp run --dry-run test",
   ])("refuses a zero exit that cannot prove the newest check passed: %s", (command) => {
     const [reason] = settleRefusals({
       codeOutcome: true,
@@ -194,6 +201,89 @@ describe("settleRefusals", () => {
       receipts: [{ ...passed, command }, passed],
     });
     expect(reason).toContain(command);
+  });
+
+  it.each([
+    "! vp test run a.test.ts",
+    "{ vp test run a.test.ts; } > log 2>&1",
+    "cd apps/server && { vp test run a.test.ts; }",
+    "time -p vp test run a.test.ts",
+    "exec vp test run a.test.ts",
+    "env CI=1 vp test run a.test.ts",
+    "caffeinate -i nice vp test run a.test.ts",
+    "> log vp test run a.test.ts",
+    "bash -c 'cd apps/server && vp test run a.test.ts'",
+    'zsh -lc "vp run check:changed"',
+    "eval 'vp test run a.test.ts'",
+    "out=$(vp test run a.test.ts)",
+    'out="$(vp test run a.test.ts)"; echo "$out"',
+    "echo `vp test run a.test.ts`",
+    "node ~/.agents/tools/test-slots.mjs run -- vp test run a.test.ts",
+    "node ~/.agents/tools/run-supervised.mjs --shell 20000 1000 'vp test run a.test.ts'",
+    "ssh vps 'cd . && vp test run a.test.ts'",
+    'ssh vps "vp run check:changed"',
+    "bash -ceu 'cd . && vp test run a.test.ts'",
+    String.raw`bash -c $'cd .\nvp test run a.test.ts'`,
+    String.raw`echo $'it\'s' ; vp test run a.test.ts; echo 'done'`,
+    "npx concurrently 'vp test run a.test.ts' 'vp build'",
+    `node -e 'require("child_process").execFileSync("vp", ["test", "run"])'`,
+    'CHECK="vp test run a.test.ts"; $CHECK',
+    `echo "result: '$(vp test run a.test.ts 2>&1 | tail -1)'"`,
+    'echo "$(bash -c "vp test run a.test.ts")"',
+    "vp run -w check:changed",
+    "vp run -r test",
+    "vp run --cache --filter a --filter b typecheck",
+    "vp run --log=labeled --parallel a#test",
+    "vp -C apps/server test run a.test.ts",
+    "vpr test",
+    "pnpm --filter x run check:changed",
+    "pnpm --filter x run test",
+    "node_modules/.bin/vp test run a.test.ts",
+    "./node_modules/.bin/vitest run a.test.ts",
+    "node --import ./loader.mjs --test a.test.mjs",
+    String.raw`cmd /c "node scripts\check-changed.ts"`,
+    "vp run --filter 'web^...' test",
+    "vp run --filter '@t3tools/{web,shared}' typecheck",
+    "vp run --filter 'web shared' test",
+    "vp run --filter 'a|b' test",
+    'vp -C "${ROOT}/apps/server" test run a.test.ts',
+    'vp -C "$(git rev-parse --show-toplevel)/apps/server" test run a.test.ts',
+    "vp -C $(git rev-parse --show-toplevel)/apps/server test run a.test.ts",
+    "pnpm --filter '...[origin/main]' test",
+    "vp run t3#test",
+    "vp.cmd run check:changed",
+    'powershell -Command "cd repo; vp.cmd run check:changed"',
+    String.raw`.\node_modules\.bin\vp.cmd run check:changed`,
+    'for task in typecheck test; do vp run "$task"; done',
+    "echo a.test.ts | xargs vp test run",
+    "echo 'vp test run a.test.ts' | cat | sh",
+    "node ./node_modules/vitest/vitest.mjs run a.test.ts",
+  ])("counts a failed check behind other words as the newest one: %s", (command) => {
+    const [reason] = settleRefusals({
+      codeOutcome: true,
+      unmergedWork: landed,
+      receipts: [{ command, status: "exited", exitCode: 1 }, passed],
+    });
+    expect(reason).toContain(command);
+  });
+
+  it.each([
+    "grep -rn vitest package.json",
+    "echo vp test",
+    "git commit -m 'vp test run passes'",
+    "git -C apps/server log --grep 'vp test run'",
+    "git grep -n vitest",
+    "pkill -f vitest",
+    "grep -rn 'vitest$' package.json",
+    "rg 'vp test' docs | head",
+    "git commit -m 'explain `vp test`'",
+    "vp fmt && test -f a.test.ts",
+    "vp run --filter web build-icons test-data",
+    "rm -rf node_modules/vitest",
+    "node ~/.agents/tools/test-slots.mjs status",
+  ])("does not take a command that only names a check for one: %s", (command) => {
+    const receipts = [{ command, status: "exited", exitCode: 1 } as const, passed];
+    expect(settleRefusals({ codeOutcome: true, unmergedWork: landed, receipts })).toEqual([]);
   });
 
   it("names each receipt it saw and why none counted when no check ran", () => {

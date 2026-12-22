@@ -122,10 +122,12 @@ it.effect("joins reports and proof to their own occurrence or fix chat", () =>
         { timedOut: false, resultRun: { status: "completed" } },
       );
       yield* sql`INSERT INTO monitoring_fix_chats VALUES(${threadId},'2026-12-01')`;
-      if (n % 2 !== 0 || n === 0)
+      if (n % 2 !== 0 || n <= 2)
         yield* sql`INSERT INTO command_runs VALUES(${threadId},'2026-12-01','vp test run','exited',0,${n === 1 ? "declared" : null})`;
       if (n === 0)
         yield* sql`INSERT INTO command_runs VALUES(${threadId},'2026-12-02','vp test run | tail','exited',0,NULL)`;
+      if (n === 2)
+        yield* sql`INSERT INTO command_runs VALUES(${threadId},'2026-12-02','env CI=1 vp test run','exited',1,NULL)`;
       yield* recordFixClaim(
         sql,
         { id: "msg" + n, threadId, text: "Fixed the reported defect." },

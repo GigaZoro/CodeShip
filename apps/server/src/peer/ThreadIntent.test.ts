@@ -37,6 +37,15 @@ describe("provesCheckPassed", () => {
     "set -euo pipefail\nvp test run a.test.ts 2>&1 | tail -5",
     "set -e -o pipefail && vp test | tail",
     'vp test run "${FILE}" > "$TMPDIR/out.log"',
+    "cd apps/server && node ~/.agents/tools/test-slots.mjs run -- vp test run a.test.ts > log 2>&1",
+    "vp run --cache --filter t3 --filter web typecheck > log 2>&1",
+    "vp run -r test && vp run -w check:changed",
+    "CI=1 vp -C apps/server test run a.test.ts",
+    "pnpm --filter=t3 run test",
+    "node --import ./loader.mjs --test a.test.mjs",
+    "vpr test && vpr -r typecheck",
+    "vp run t3#test && vpr --filter web t3#check:changed",
+    "vp.cmd run check:changed",
     "pkill -f vitest; git grep -n vitest; vp test run a.test.ts",
     "git commit -m 'vp test run passes' && vp test run a.test.ts",
   ])("accepts a zero exit from %s", (command) => {
@@ -62,6 +71,63 @@ describe("provesCheckPassed", () => {
     const command = `vp test run a.test.ts ${redirection}`;
     expect(ThreadIntent.provesCheckPassed(command, { pipefail: true })).toBe(true);
     expect(ThreadIntent.provesCheckPassed(`${command} | tail`, { pipefail: true })).toBe(false);
+  });
+
+  it("never takes a launcher's exit status for that of the check it runs", () => {
+    const check = "vp test run a.test.ts";
+    const steps = ["bash -c", "bash -ceu", "zsh -lc", "ssh vps", "env CI=1 sh -c"].flatMap(
+      (launcher) =>
+        [check, `${check} | tail`, `${check}; true`, `${check} || true`].flatMap((script) => [
+          `${launcher} '${script}'`,
+          `${launcher} "${script}"`,
+        ]),
+    );
+    const lists = steps.flatMap((step) => [step, `${step} && ${check}`, `${check} && ${step}`]);
+    expect(lists.filter((list) => ThreadIntent.provesCheckPassed(list))).toEqual([]);
+  });
+
+  it("accepts only commands that count as an attempt at a check", () => {
+    const launchers = [
+      "",
+      "CI=1 ",
+      "timeout 10m ",
+      "pnpm exec ",
+      "npx ",
+      "node test-slots.mjs run -- ",
+    ];
+    const runners = ["vp", "vp.cmd", "vpr", "pnpm", "npm", "yarn", "dotnet", "node", "node.exe"];
+    const options = [
+      "",
+      "run",
+      "run -r",
+      "-C 'a b' run",
+      "run --filter 'web^...'",
+      "--import ./x.mjs",
+    ];
+    const checks = [
+      "build",
+      "test",
+      "test:unit",
+      "typecheck",
+      "check",
+      "check:changed",
+      "t3#test",
+      "--test",
+      "scripts/check-changed.ts",
+      "upstream-sync.ts",
+      ".github/scripts/landing-turn.cjs land",
+    ];
+    const commands = launchers.flatMap((launcher) => [
+      `${launcher}vitest run`,
+      ...runners.flatMap((runner) =>
+        options.flatMap((option) =>
+          checks.map((check) => `${launcher}${runner} ${option} ${check}`),
+        ),
+      ),
+    ]);
+    const accepted = commands.filter((command) => ThreadIntent.provesCheckPassed(command));
+    expect(accepted.length).toBeGreaterThan(200);
+    expect(accepted.filter((command) => !ThreadIntent.isVerificationCommand(command))).toEqual([]);
   });
 
   it("uses the runner's pipefail setting until the shell disables it", () => {

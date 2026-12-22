@@ -261,13 +261,77 @@ export function isLandingOrCheckRun(command: string): boolean {
   return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord)));
 }
 
+// The agents' test-slot launcher exits with the status of the command after its `--`.
+const TEST_SLOT_LAUNCHER =
+  /^(?:\w+=\S*\s+)*node(?:\.exe)?\s+(?:\S*[/\\])?test-slots\.mjs\s+run\s+(?:--(?:role|slots|notice-ms)\s+\S+\s+)*--\s+/;
+
+// These choose where, or with which loader, a task runs. The exit status is still the task's.
+const RUNNER_SELECTION =
+  /(?<=^| )(?:(?:(vp)r?|(pnpm))(?:\.cmd)?(?: (?:run|-[rw]|--(?:no-)?cache|(?:-F|-C|--filter)[ =]\S+))*|(node)(?: (?:-r|--require|--import) \S+)+)(?= )/;
+const TASK_PACKAGE = /(?<=(?:^| )vp )[^ #-][^ #]*#(?=[^ ])/;
+
 function isVerificationStep(words: ReadonlyArray<string>): boolean {
-  return isCheckOrTestStep(words) || isLandingOrCheckStep(words);
+  const step = words
+    .map((word) => word.replace(/\s/g, "\0"))
+    .join(" ")
+    .replace(TEST_SLOT_LAUNCHER, "")
+    .replace(RUNNER_SELECTION, "$1$2$3")
+    .replace(TASK_PACKAGE, "")
+    .split(" ");
+  return isCheckOrTestStep(step) || isLandingOrCheckStep(step);
 }
 
-/** Whether a command runs a check, so that its receipt is the newest attempt at one. */
+const STEP_PREFIX = /^(?:!|if|then|elif|else|while|until|do|\w+=.*)$/s;
+const TEXT_STEP =
+  /^(?:rg|echo|printf|which|pgrep|pkill|killall|git(?: -[cC] \S+)* (?:commit|grep|log))(?= |$)/i;
+
+/** Whether a step only prints, searches or stores its words. */
+function isTextStep(words: ReadonlyArray<string>): boolean {
+  const step = words.slice(words.findIndex((word) => !STEP_PREFIX.test(word)));
+  return FILE_READERS.test(step[0] ?? "") || TEXT_STEP.test(step.join(" "));
+}
+
+const program = (names: string) => new RegExp(`(?:^|/)(?:${names})(?:\\.(?:cmd|exe|ps1))?$`, "i");
+const VITEST = /^(?:.*bin\/)?vitest(?:\.(?:cmd|exe|ps1))?$|\/vitest\.mjs$/i;
+const RUNNER_CHECKS: ReadonlyArray<readonly [runner: RegExp, check: RegExp]> = [
+  [program("vpr?"), /^(?:(?:build|test|typecheck)(?::.+)?|check(?::changed)?)$/i],
+  [program("pnpm|dotnet"), /^test$/i],
+  [program("pnpm|npm|yarn|bun"), /^check:changed$/i],
+  [program("node"), /^--test$|(?:check-changed|upstream-sync)\.ts$|landing-turn\.cjs$/i],
+];
+
+/** Whether the text names a runner and one of its checks, also inside quoted words. */
+function namesCheck(text: string, { inOrder }: { readonly inOrder: boolean }): boolean {
+  const words = text.split(/[^\w:./-]+/);
+  if (words.some((word) => VITEST.test(word))) return true;
+  return RUNNER_CHECKS.some(([runner, check]) => {
+    const at = words.findIndex((word) => runner.test(word));
+    return at >= 0 && words.slice(inOrder ? at + 1 : 0).some((word) => check.test(word));
+  });
+}
+
+/**
+ * Whether a command may run a check, so that its receipt is the newest attempt at one. Missing an
+ * attempt hides a failed check behind an older pass, while counting one too many only asks for a
+ * plain rerun. So a launcher or an option needs no entry here, and only plain steps that handle
+ * text are left out.
+ */
 export function isVerificationCommand(command: string): boolean {
-  return someShellStep(command, (tokens) => isVerificationStep(tokens.map(unquoteWord)));
+  if (isCheckOrTestCommand(command) || isLandingOrCheckRun(command)) return true;
+  // The backslashes of a Windows path are no escapes.
+  const steps = tokenizeShellList(command.replace(/\\(?=[\w.])/g, "/"), { redirections: true });
+  // An expansion or nested syntax can run any word of the command, and $'a\nb' holds a line break.
+  if (!steps || /\$[\w{@*]/.test(command)) {
+    return [command, command.replace(/\\[nrt]/g, "\n")].some((text) =>
+      namesCheck(text, { inOrder: false }),
+    );
+  }
+  let runs = false;
+  return steps.toReversed().some(({ words, separator }) => {
+    // Text piped to a command can be what it runs.
+    runs = !isTextStep(words) || (separator === "|" && runs);
+    return runs && namesCheck(words.join(" "), { inOrder: true });
+  });
 }
 
 const SHELL_CONTROL =
@@ -330,6 +394,9 @@ export function provesCheckPassed(
       separator === "|" &&
       (redirects.length > 1 || !redirects.every((text) => KEEPS_EXIT_BEFORE_PIPE.test(text)))
     )
+      return false;
+    // A launcher's exit status need not be that of the check it runs.
+    if (!check && !isTextStep(words) && namesCheck(words.join(" "), { inOrder: true }))
       return false;
     checked ||= check;
     if (checked && (separator === ";" || (separator === "|" && !pipefail))) return false;
