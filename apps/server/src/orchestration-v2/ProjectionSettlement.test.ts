@@ -1,4 +1,5 @@
 import {
+  EnvironmentId,
   EventId,
   MessageId,
   NodeId,
@@ -26,6 +27,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Tracer from "effect/Tracer";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { isParkableThreadState } from "./agentStartedSettlement.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import {
   isAutoSettlementCandidate,
@@ -806,11 +808,6 @@ it.effect(
       const afterParentSettled = new Map(
         (yield* store.getSettlementCandidates()).map((thread) => [thread.id, thread.parentDone]),
       );
-      const worktrees = yield* store.getRepoCapacityWorktrees();
-      assert.equal(
-        worktrees.find((entry) => entry.threadId === delivered)?.parentWorktreePath,
-        "/worktrees/parent",
-      );
       assert.deepEqual(
         [delivered, native, resumed, failed, rerun, misattributed].map((id) =>
           afterParentSettled.get(id),
@@ -819,6 +816,114 @@ it.effect(
       );
     }).pipe(Effect.provide(layerSql)),
 );
+/** A settled coordinator delegated by `root`, and the worker it handed its own checkout to. */
+const createChain = Effect.fn(function* (
+  name: string,
+  root: Partial<OrchestrationV2AppThread>,
+  coordinator: Partial<OrchestrationV2AppThread> = { settledOverride: "settled", settledAt: old },
+) {
+  const rootId = yield* createThread(`${name}-root`, { worktreePath: "/worktrees/root", ...root });
+  const coordinatorId = yield* createThread(`${name}-coordinator`, {
+    worktreePath: "/worktrees/root",
+    lineage: { parentThreadId: rootId, relationshipToParent: "subagent", rootThreadId: rootId },
+    ...coordinator,
+  });
+  const workerId = yield* createThread(`${name}-worker`, {
+    worktreePath: `/worktrees/${name}`,
+    lineage: {
+      parentThreadId: coordinatorId,
+      relationshipToParent: "subagent",
+      rootThreadId: rootId,
+    },
+  });
+  return { rootId, coordinatorId, workerId };
+});
+
+const isParkable = Effect.fn(function* (threadId: ThreadId) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const [candidate] = yield* store.getSettlementCandidates(threadId);
+  assert.isDefined(candidate);
+  assert.isTrue(candidate.parentDone);
+  return isParkableThreadState(candidate);
+});
+
+it.effect("sql: a delegated checkout waits for every chat up its delegation chain", () =>
+  Effect.gen(function* () {
+    const settled = { settledOverride: "settled", settledAt: old } as const;
+    const delegatedFrom = {
+      environmentId: EnvironmentId.make("remote"),
+      threadId: ThreadId.make("remote-parent"),
+      title: "Remote parent",
+    };
+    for (const [name, root, parkable] of [
+      ["open", {}, false],
+      ["settled", settled, true],
+      ["archived", { archivedAt: old }, true],
+      ["deleted", { deletedAt: old }, true],
+      ["remote", { ...settled, delegatedFrom }, false],
+    ] as const) {
+      const { workerId } = yield* createChain(name, root);
+      assert.equal(yield* isParkable(workerId), parkable, name);
+    }
+  }).pipe(Effect.provide(layerSql)),
+);
+
+it.effect("sql: an unreadable delegator keeps its chain active and hides no other chat", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const sql = yield* SqlClient.SqlClient;
+    const { coordinatorId, workerId } = yield* createChain(
+      "unreadable",
+      { settledOverride: "settled", settledAt: old },
+      { deletedAt: old },
+    );
+    const unrelated = yield* createThread("unrelated", { worktreePath: "/worktrees/unrelated" });
+    assert.isTrue(yield* isParkable(workerId));
+    yield* sql`UPDATE orchestration_v2_projection_threads SET payload_json = '{broken'
+      WHERE thread_id = ${coordinatorId}`;
+    assert.isFalse(yield* isParkable(workerId));
+    assert.sameMembers(
+      (yield* store.getSettlementCandidates()).map((thread) => thread.id),
+      [workerId, unrelated],
+    );
+  }).pipe(Effect.provide(layerSql)),
+);
+
+it.effect(
+  "sql: a result on its way can still reopen a settled delegator, not an archived one",
+  () =>
+    Effect.gen(function* () {
+      const settled = { settledOverride: "settled", settledAt: old } as const;
+      const chains = [
+        ["settled", yield* createChain("returning", settled), false],
+        ["archived", yield* createChain("discarded", settled, { archivedAt: old }), true],
+      ] as const;
+      for (const [name, chain, parkableInDelivery] of chains) {
+        const links = [
+          ["worker", chain.coordinatorId, chain.workerId, parkableInDelivery],
+          ["coordinator", chain.rootId, chain.coordinatorId, false],
+        ] as const;
+        for (const [link, parent, child, parkable] of links) {
+          for (const state of ["pending", "claimed", "delivered"] as const) {
+            yield* recordTask(parent, child, `${name}-${link}`, {
+              status: "completed",
+              result: "Done",
+              completionDelivery: { state, observedByRunId: null },
+              startedAt: old,
+              completedAt: old,
+              updatedAt: now,
+            });
+            assert.equal(
+              yield* isParkable(chain.workerId),
+              state === "delivered" || parkable,
+              `${name} ${link} ${state}`,
+            );
+          }
+        }
+      }
+    }).pipe(Effect.provide(layerSql)),
+);
+
 it.effect("sql: a finished subagent waits for its active parent to hold the result", () =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;

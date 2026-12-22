@@ -3089,7 +3089,7 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
               runtimeMode: "full-access",
               interactionMode: "default",
               branch: null,
-              worktreePath: null,
+              worktreePath: threadId === childThreadId ? "/worktrees/settle-race-child" : null,
               activeProviderThreadId: null,
               lineage: {
                 parentThreadId: relationshipToParent === null ? null : parentThreadId,
@@ -3221,6 +3221,45 @@ it.effect("thread.auto-settle rechecks the parent task inside the commit transac
         })
         .pipe(Effect.flip);
       assert.instanceOf(racedSameTime, Orchestrator.OrchestratorDispatchError);
+      assert.isNull((yield* projections.getThread(childThreadId)).settledOverride);
+
+      // Reopening the parent does not change the child's snapshot or its delivered result.
+      const parent = yield* projections.getThread(parentThreadId);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:settle-race:parent-done"),
+            type: "thread.settled",
+            threadId: parentThreadId,
+            occurredAt: secondResultAt,
+            payload: { ...parent, settledOverride: "settled", settledAt: secondResultAt },
+          },
+        ],
+      });
+      interleave = eventSink
+        .write({
+          events: [
+            {
+              id: EventId.make("event:settle-race:parent-reopened"),
+              type: "thread.unsettled",
+              threadId: parentThreadId,
+              occurredAt: secondResultAt,
+              payload: parent,
+            },
+          ],
+        })
+        .pipe(Effect.asVoid);
+      const reopened = yield* orchestrator
+        .dispatch({
+          type: "thread.auto-settle",
+          settledReason: "parked",
+          commandId: CommandId.make("settle-race-parked"),
+          threadId: childThreadId,
+          snapshotAt: createdAt,
+        })
+        .pipe(Effect.flip);
+      assert.instanceOf(reopened, Orchestrator.OrchestratorDispatchError);
+      assert.isNull(interleave);
       assert.isNull((yield* projections.getThread(childThreadId)).settledOverride);
 
       // With the current key and no competing write, settlement commits.

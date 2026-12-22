@@ -232,10 +232,13 @@ in a terminal set to stop when the chat settles. Parking also waits while anothe
 the worktree or a side chat or subagent is still working or running a command there.
 
 A delegated task with its own worktree can be parked once the chat that delegated it is settled,
-archived or deleted. Tasks delegated from another machine stay exempt from idle parking.
-A chat stays active when the pointer cannot be saved or the handoff command fails, or when something else uses the
-worktree while parking is under way, such as terminal input, a branch switch or a turn. Parking leaves the chat's idle
-terminals open. Chats that span several repositories are not parked yet. Change the delay, or turn
+archived or deleted, and so is every chat above that one that passed the work down. It also waits
+for a result still on its way to a settled chat. Work delegated from another machine is never parked
+for being idle, and a subagent or side chat in its parent's worktree is not parked separately.
+
+A chat stays active when the pointer cannot be saved or the handoff command fails, or when something
+else uses the worktree while parking is under way, such as terminal input, a branch switch or a turn.
+Parking leaves the chat's idle terminals open. Chats that span several repositories are not parked yet. Change the delay, or turn
 parking off, under **Settings → Threads → Auto-settle**.
 
 If you configure a tracker command with `sidebarAutoParkHandoffCommand`, use
@@ -690,9 +693,9 @@ like any thread you wrote in. Messages T3.CodeShip sends for you, such as the
 automatic "continue" after a network or usage-limit stop, do not count. A
 subagent or side chat working in its parent's worktree leaves that work to the
 parent. It settles without this check and holds no extra repository slot for that work while
-idle. A delegated task with its own unmerged work stays active while its parent is active or
-on another machine. Once a local parent is settled, archived or deleted, the usual idle parking
-rules apply. A task started on a given commit, as a
+idle. It keeps its slot while the parent is an open plan, review, research, design or brainstorm
+chat, which holds none. A delegated task with its own unmerged work stays active until idle parking
+applies to it. A task started on a given commit, as a
 review is, settles once it hands its result back while its branch is still at that commit with
 no changed files, since that commit is its parent's work. A thread whose message is waiting
 for a repository slot or for an update to finish does not settle by itself.

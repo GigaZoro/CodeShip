@@ -110,7 +110,8 @@ provider-native subagent runs on its parent's run, so no settle takes it while t
 settle on its result rejects once the task has changed, and the ingestor reopens it when the
 provider resumes it. A
 child working in its parent's worktree leaves that worktree's unmerged work and settle action to the
-parent, as storage cleanup does. Listed chats sharing a worktree, such as a chat and one it
+parent, as storage cleanup does. It leaves its repository slot there too, unless the nearest open
+chat above it in that checkout is passive (a plan or review chat holds no slot). Listed chats sharing a worktree, such as a chat and one it
 launched, leave both to whichever of them is still live: a settle skips the unmerged-work check and
 the settle action while another unsettled, unarchived chat uses that worktree. A chat that would
 open its own pull request defers only to one a person wrote in, which can open it too. Deferrals on
@@ -139,7 +140,9 @@ it waits, and an operation that registers while a conflicting one commits is hel
 something in a checkout must admit every checkout it touches, as a subtree use when it changes what
 lies beneath a path; the cleanup that removes one must not, or it waits on itself. Admit outside the
 thread locks, which a committing park needs. What lives only in the database is instead rechecked
-inside the settle's commit, scoped to that checkout. A parked settle closes no terminals and runs no
+inside the settle's commit, scoped to that checkout. A delegate parks only once every chat up its
+delegation chain is done: its parent settles as soon as the chat above holds the parent's result, so
+a settled parent alone does not show that nobody still needs the work. A parked settle closes no terminals and runs no
 settle action.
 
 See [CodeShip orchestrator tools](../orchestration-v2/orchestrator-mcp-server.md).

@@ -972,6 +972,32 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           return { threadId, thread, worktree, activity };
         });
         const { worktreeCapacity } = deps;
+        const implementationIds = new Set(implementationCandidates.map(({ threadId }) => threadId));
+        /**
+         * Whether an idle child's checkout is left to the chats above it there. The nearest open one
+         * decides: a passive chat holds no slot, so the child keeps its own. With none open the work
+         * is finished, except for a side chat, which stays open when its parent is archived.
+         */
+        const leavesWorktreeToParent = Effect.fnUntraced(function* (
+          thread: OrchestrationV2AppThread,
+        ) {
+          let child = thread;
+          let leftOpen = false;
+          for (let depth = 0; depth < LANDING_UNIT_MAX_DEPTH; depth++) {
+            const parentThreadId = child.lineage?.parentThreadId;
+            const parent = parentThreadId == null ? null : yield* readThread(parentThreadId);
+            if (
+              parent === null ||
+              !sharesParentWorktree({ ...child, parentWorktreePath: parent.worktreePath })
+            )
+              break;
+            if (worktreesByThread.has(parent.id)) return implementationIds.has(parent.id);
+            leftOpen ||=
+              parent.archivedAt != null && child.lineage.relationshipToParent !== "subagent";
+            child = parent;
+          }
+          return child !== thread && !leftOpen;
+        });
         const implementationThreads = yield* Effect.forEach(
           candidates,
           Effect.fnUntraced(function* ({ threadId, thread, worktree, activity }) {
@@ -992,19 +1018,13 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             const submittedTo = submittedHeadsOf(thread);
             const cwd = thread.worktreePath;
             // Only the worktree belongs to the parent. The child's own watch can still wake it.
-            const checksWorktree =
-              reason === null
-                ? !sharesParentWorktree({
-                    lineage: thread.lineage,
-                    worktreePath: cwd,
-                    parentWorktreePath: worktree?.parentWorktreePath ?? null,
-                  })
-                : reason === "watched pull request" && submittedTo.length > 0;
             const identity =
-              checksWorktree &&
               worktree !== undefined &&
               cwd != null &&
-              worktreeCapacity !== undefined
+              worktreeCapacity !== undefined &&
+              (reason === null
+                ? !(yield* leavesWorktreeToParent(thread))
+                : reason === "watched pull request" && submittedTo.length > 0)
                 ? (yield* repositories.ofCheckout(thread.projectId, cwd)).identity
                 : null;
             if (
