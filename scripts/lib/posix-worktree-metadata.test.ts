@@ -2,12 +2,17 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { afterEach, expect, it, onTestFinished, vi } from "vite-plus/test";
+import { inspectPosixMetadata } from "./posix-worktree-metadata.ts";
 import { setupCheck } from "./worktree-setup-progress.ts";
 import { matchesSetupFiles, sealSetupTrees } from "./worktree-setup-proof.ts";
 
-const inspector = vi.hoisted(() => ({ timesOut: false, beforeTimeout: () => {} }));
+const inspector = vi.hoisted(() => ({
+  timesOut: false,
+  beforeTimeout: () => {},
+  limitMs: undefined as number | undefined,
+}));
 
 // The inspector's own limit is 3 minutes; this gives its caller the error Node reports when the
 // limit kills the inspector.
@@ -18,8 +23,8 @@ vi.mock("node:child_process", async (importOriginal) => {
   const execFile = Object.assign(
     (...args: Parameters<typeof actual.execFile>) => actual.execFile(...args),
     {
-      [NodeUtil.promisify.custom]: (...args: Parameters<typeof run>) =>
-        inspector.timesOut && args[0] === "/usr/bin/python3"
+      [NodeUtil.promisify.custom]: (...[file, args, options]: Parameters<typeof run>) =>
+        inspector.timesOut && file === "/usr/bin/python3"
           ? (inspector.beforeTimeout(),
             Promise.reject(
               Object.assign(new Error("Command failed: /usr/bin/python3"), {
@@ -27,7 +32,13 @@ vi.mock("node:child_process", async (importOriginal) => {
                 signal: "SIGTERM",
               }),
             ))
-          : run(...args),
+          : run(
+              file,
+              args,
+              inspector.limitMs === undefined
+                ? options
+                : { ...options, timeout: inspector.limitMs },
+            ),
     },
   );
   return { ...actual, execFile };
@@ -36,6 +47,77 @@ vi.mock("node:child_process", async (importOriginal) => {
 afterEach(() => {
   inspector.timesOut = false;
   inspector.beforeTimeout = () => {};
+  inspector.limitMs = undefined;
+});
+
+/** Two ordinary files and an empty backup folder beside them. */
+const filesToSave = async () => {
+  const root = await NodeFSP.realpath(
+    await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "file-inspection-")),
+  );
+  onTestFinished(() => NodeFSP.rm(root, { recursive: true, force: true }));
+  const saved = NodePath.join(root, "saved");
+  await NodeFSP.mkdir(saved);
+  for (const name of ["first", "second"]) await NodeFSP.writeFile(NodePath.join(root, name), name);
+  const signal = AbortSignal.timeout(30_000);
+  return {
+    file: NodePath.join(root, "second"),
+    copied: NodePath.join(saved, "second"),
+    copy: () => inspectPosixMetadata(root, { files: ["second"], copyTo: saved }, signal),
+    check: () => inspectPosixMetadata(root, { files: ["first", "second"] }, signal),
+  };
+};
+
+it.skipIf(!isLinuxHost)("says that a program still has a file open for writing", async () => {
+  const { file, copy, check } = await filesToSave();
+  const writer = await NodeFSP.open(file, "r+");
+  onTestFinished(() => writer.close());
+  const refusal = {
+    safeReason: "open for writing in another program",
+    entryPath: "second",
+    onSavedCopy: false,
+  };
+
+  for (const inspection of [copy, check]) {
+    const error = await inspection().catch((cause: unknown) => cause);
+    expect(error).toMatchObject(refusal);
+    expect(error).not.toHaveProperty("clearing");
+  }
+});
+
+it.skipIf(isWindowsHost)("says which permission bits a copy cannot keep", async () => {
+  const { file, copy } = await filesToSave();
+  await NodeFSP.chmod(file, 0o2644);
+
+  await expect(copy()).rejects.toMatchObject({
+    safeReason: "setuid, setgid or sticky bit",
+    clearing: "setuid, setgid and sticky bits",
+    entryPath: "second",
+    onSavedCopy: false,
+  });
+});
+
+it.skipIf(isWindowsHost)("blames the saved copy for an error while it is written", async () => {
+  const { copied, copy } = await filesToSave();
+  await NodeFSP.writeFile(copied, "taken");
+
+  await expect(copy()).rejects.toMatchObject({
+    safeReason: "EEXIST: File exists",
+    code: "EEXIST",
+    entryPath: "second",
+    onSavedCopy: true,
+  });
+  expect(await NodeFSP.readFile(copied, "utf8")).toBe("taken");
+});
+
+it.skipIf(isWindowsHost)("reports a copy that ran out of time and removes its part", async () => {
+  const { file, copied, copy } = await filesToSave();
+  // Sparse, so that it takes no space here and far longer than the limit to read.
+  await NodeFSP.truncate(file, 1024 ** 4);
+  inspector.limitMs = 1_000;
+
+  await expect(copy()).rejects.toMatchObject({ name: "TimeoutError" });
+  await expect(NodeFSP.lstat(copied)).rejects.toMatchObject({ code: "ENOENT" });
 });
 
 const installedDependencies = async (prefix: string) => {
