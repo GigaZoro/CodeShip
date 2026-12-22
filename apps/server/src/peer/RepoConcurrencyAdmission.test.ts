@@ -352,6 +352,69 @@ describe("RepoConcurrencyAdmission helpers", () => {
     },
   );
 
+  const place = {
+    scopeKey: "AB#1",
+    since: "2026-12-22T08:00:00.000Z",
+    expiresAt: "2026-12-22T10:00:00.000Z",
+  };
+  it.each<
+    Pick<RepoConcurrencyAdmission.RepoConcurrencyDecision, "gateFailure" | "reservation"> & {
+      readonly refusal: string;
+      readonly frees: RegExp;
+      readonly hint?: RegExp;
+    }
+  >([
+    {
+      refusal: "a full repository",
+      frees: /land idle work, or settle or archive an abandoned thread/,
+      hint: /hold the next free slot\./,
+    },
+    {
+      refusal: "a full repository, for a launch that holds a place",
+      reservation: place,
+      frees: /land idle work or settle an abandoned thread to free a slot sooner/,
+    },
+    {
+      refusal: "a full machine",
+      gateFailure: "machine_full",
+      frees: /A seat frees when a running turn ends; idle work holds none/,
+      hint: /hold the next free seat\./,
+    },
+    {
+      refusal: "a full machine, for a launch that holds a place",
+      gateFailure: "machine_full",
+      reservation: { ...place, seatOnly: true },
+      frees: /A seat frees when a running turn ends; idle work holds none/,
+    },
+    {
+      refusal: "red main",
+      gateFailure: "main_red",
+      frees: /Repairing main lets it start sooner; freeing a slot or a seat does not/,
+    },
+    {
+      refusal: "red main, for a launch that holds a place",
+      gateFailure: "main_red",
+      reservation: { ...place, seatOnly: true },
+      frees: /Repairing main lets it start sooner; freeing a slot or a seat does not/,
+    },
+  ])("says only what ends the refusal for $refusal", ({ refusal: _, frees, hint, ...refused }) => {
+    const { message } = RepoConcurrencyAdmission.formatRepoConcurrencyFailure(
+      {
+        allowed: false,
+        activeCount: 2,
+        requestedCount: 1,
+        limit: 2,
+        repoKey: "github.com/gigazoro/codeship",
+        breakdown: [],
+        ...refused,
+      },
+      { canHoldPlace: true },
+    );
+    assert.match(message, frees);
+    if (refused.gateFailure) assert.notMatch(message, /[Ff]ree a slot|abandoned thread/);
+    if (hint) assert.match(message, hint);
+  });
+
   it("refuses a start short of memory as memory_short, not as a full repository", () => {
     const failure = RepoConcurrencyAdmission.formatRepoConcurrencyFailure({
       allowed: false,
@@ -5405,7 +5468,7 @@ describe("RepoConcurrencyAdmission blocker reservations (AB#13471)", () => {
         assert.isTrue(refused.decision.reservation?.seatOnly);
         assert.match(
           RepoConcurrencyAdmission.formatRepoConcurrencyFailure(refused.decision).message,
-          /holds the next free seat on this machine since/,
+          /holds the next free seat on this machine since .* A seat frees when a running turn ends/,
         );
 
         yield* TestClock.adjust("1 minute");

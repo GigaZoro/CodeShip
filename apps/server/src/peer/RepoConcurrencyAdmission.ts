@@ -471,6 +471,19 @@ function describeHeldPlace(
   return `${holds}; retry the same call then, with capPriority: "blocker" and scopeKey: ${JSON.stringify(reservation.scopeKey)}. Do not poll. The place lapses at ${reservation.expiresAt} unless a refused retry renews it.`;
 }
 
+/** What lets a refused launch start. Idle work takes a repository slot, but no machine seat. */
+function describeRelease(decision: RepoConcurrencyDecision): string {
+  if (decision.gateFailure === "main_red") {
+    return "Repairing main lets it start sooner; freeing a slot or a seat does not.";
+  }
+  if (decision.gateFailure === "machine_full") {
+    return "A seat frees when a running turn ends; idle work holds none, so landing or settling it does not help.";
+  }
+  return decision.reservation === undefined
+    ? "Wait for running work to finish, land idle work, or settle or archive an abandoned thread. Retry after a pending worktree check has finished."
+    : "Meanwhile, land idle work or settle an abandoned thread to free a slot sooner.";
+}
+
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
   options?: {
@@ -538,24 +551,18 @@ export function formatRepoConcurrencyFailure(
   const holderDetails = holders.length === 0 ? "" : `\nSlot holders:\n${holders.join("\n")}`;
   const next =
     heldPlace ??
-    `Free a slot before starting another implementation. Work that will not land takes no slot: pass a passive intent (research, review, plan, design or brainstorm). Pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.${
+    `${decision.gateFailure ? "" : "Free a slot before starting another implementation. "}Work that will not land takes no slot: pass a passive intent (research, review, plan, design or brainstorm). Pass capExemption: "broken_main" or "incident" only for broken-main fixes or money/production incidents.${
       // No place in line helps while main is red, outside a repository, or when the chat itself takes the only seat/slot.
       options?.canHoldPlace !== true ||
       decision.gateFailure === "main_red" ||
       decision.repoKey === null ||
       decision.cannotHoldPlace === true
         ? ""
-        : ' For a Priority 1 or blocking work item, retry with capPriority: "blocker" and a scopeKey to hold the next free slot.'
+        : ` For a Priority 1 or blocking work item, retry with capPriority: "blocker" and a scopeKey to hold the next free ${decision.gateFailure === "machine_full" ? "seat" : "slot"}.`
     }`;
-  const release =
-    heldPlace === undefined
-      ? "Wait for running work to finish, land idle work, or settle or archive an abandoned thread. Retry after a pending worktree check has finished."
-      : decision.gateFailure === "main_red"
-        ? "Repairing main lets it start sooner; freeing a slot does not."
-        : "Meanwhile, land idle work or settle an abandoned thread to free a slot sooner.";
   return new OrchestratorMcpFailure({
     code: "repo_capacity_full",
-    message: `${describeRepoConcurrencyFull(decision)} ${next} ${release}${holderDetails}`,
+    message: `${describeRepoConcurrencyFull(decision)} ${next} ${describeRelease(decision)}${holderDetails}`,
     ...(decision.gateFailure && { gateFailure: decision.gateFailure }),
   });
 }
