@@ -489,12 +489,52 @@ describe("X", () => { test("Y > Z", () => {}); });
         counts: { flagged: 0, within: 2, unmeasured: 2, unknown: 0, ambiguous: 0 },
         verdict: "incomplete",
       },
-      // node reports no start for the tests of a skipped suite, so only the skipped test counts.
+      // node reports no start for the tests of a skipped suite, so the suite's name alone takes
+      // the identity of the tests in the other suite of that name.
       skipped: {
-        counts: { flagged: 0, within: 3, unmeasured: 0, unknown: 0, ambiguous: 1 },
+        counts: { flagged: 0, within: 2, unmeasured: 0, unknown: 0, ambiguous: 2 },
         verdict: "incomplete",
       },
       leaks: [],
+    },
+  );
+});
+
+test("node --test gives no identity of its own to a test in a suite named like a skipped one, whichever of the two is skipped", (t) => {
+  const space = workspace(t);
+  // Had the test in the suite that ran kept an identity, each run would time another test under it.
+  const runWith = (records, first, second) =>
+    nodeTest(
+      space,
+      {
+        "alternate.test.cjs": `const { describe, test } = require("node:test");
+describe${first}("g", () => { test("x", () => {}); });
+describe${second}("g", () => { test("x", () => {}); });
+test("y", () => {});
+`,
+      },
+      { records: path.join(space.temp, records) },
+    ).run;
+  const firstSkipped = runWith("first", ".skip", "");
+  const secondSkipped = runWith("second", "", ".skip");
+  const history = mediansFor([...firstSkipped.cases, ...secondSkipped.cases]);
+  const first = assessRun(firstSkipped, history);
+  const after = updateHistory(history, first) ?? history;
+  const outcome = ({ counts, verdict }) => ({ counts, verdict });
+  const shared = { flagged: 0, within: 1, unmeasured: 0, unknown: 0, ambiguous: 1 };
+
+  assert.deepEqual(
+    {
+      ids: new Set([...firstSkipped.cases, ...secondSkipped.cases].map(({ id }) => id)).size,
+      first: outcome(first),
+      kept: after.cases.size,
+      second: outcome(assessRun(secondSkipped, after)),
+    },
+    {
+      ids: 2,
+      first: { counts: shared, verdict: "incomplete" },
+      kept: 1,
+      second: { counts: shared, verdict: "incomplete" },
     },
   );
 });

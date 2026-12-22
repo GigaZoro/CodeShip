@@ -51,14 +51,17 @@ export default async function* caseTimings(source: AsyncIterable<NodeTestReporte
   // A worker that exits mid-file reports neither its summary nor a result for the file.
   const endedFiles = new Set<string>();
   // Only a file's summary shows every test in it started: without it, a test that shares a case's
-  // names may never have, so none of the file's cases has an identity of its own.
+  // names may never have. node starts no test of a skipped suite or test, so a case has an identity
+  // of its own only when each suite and test around it has one too.
   const flush = (file: string, summarized: boolean) => {
     const started = names.get(file)?.started;
+    const once = (path: ReadonlyArray<string>) =>
+      path.every((_, at) => started?.get(JSON.stringify(path.slice(0, at + 1))) === 1);
     for (const [record, path] of pending.get(file) ?? []) {
       records?.case({
         id: caseDigest("node", repoPath(file), path),
         ...record,
-        distinct: summarized && started?.get(JSON.stringify(path)) === 1,
+        distinct: summarized && once(path),
       });
     }
     pending.delete(file);

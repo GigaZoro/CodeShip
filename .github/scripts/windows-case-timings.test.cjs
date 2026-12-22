@@ -649,6 +649,105 @@ test("cases named alike are never compared and drop their history, so neither in
   );
 });
 
+test("a name two cases share drops its history even in a run too incomplete to add times, so the one left alone has no median to stall against", () => {
+  const history = parseHistory(
+    JSON.stringify({
+      version: 1,
+      runs: 5,
+      cases: {
+        [id(1)]: { durations: [200, 200, 200], seen: 5 },
+        [id(2)]: { durations: [20, 20, 20], seen: 5 },
+      },
+    }),
+  );
+  const alike = { distinct: false };
+  const nodeScope = runScope("node", ".");
+  const cut = readCaseRun(
+    JSON.stringify({ type: "start", runner: "node", scope: nodeScope }) + '\n{"type":"ca',
+  );
+  const together = assessTimings(
+    [
+      jobTimings("Web", [SCOPE, nodeScope], started, EXACT, [
+        webRun([attempt(1, 150, alike), attempt(1, 20_000, alike), attempt(2, 20)]),
+        cut,
+      ]),
+    ],
+    ["Web"],
+    history,
+  );
+  const after = updateHistory(history, together);
+  const alone = assessWeb(after ?? history, [attempt(1, 20_000), attempt(2, 20)]);
+
+  assert.deepEqual(
+    {
+      together: [together.covered, together.counts],
+      after: after && { runs: after.runs, cases: [...after.cases] },
+      alone: [alone.verdict, alone.counts],
+    },
+    {
+      together: [false, { flagged: 0, within: 1, unmeasured: 0, unknown: 0, ambiguous: 2 }],
+      after: { runs: 5, cases: [[id(2), { durations: [20, 20, 20], seen: 5 }]] },
+      alone: ["incomplete", { flagged: 0, within: 1, unmeasured: 1, unknown: 0, ambiguous: 0 }],
+    },
+  );
+});
+
+test("a case without a valid time leaves the run incomplete though another case shares its name, so no time joins the history", () => {
+  // Joined to the history, 500 ms would move case 1's median from 100 to 300 ms and let the next
+  // run's 15,200 ms attempt pass as within it.
+  const history = parseHistory(
+    JSON.stringify({
+      version: 1,
+      runs: 5,
+      cases: {
+        [id(1)]: { durations: [100, 100, 500], seen: 5 },
+        [id(2)]: { durations: [10, 10, 10], seen: 5 },
+      },
+    }),
+  );
+  const alike = { distinct: false };
+  const first = assessWeb(history, [
+    attempt(1, 500),
+    attempt(2, 10, { ...alike, durationMs: null }),
+    attempt(2, 10, alike),
+  ]);
+  const after = updateHistory(history, first);
+  const next = assessWeb(after ?? history, [attempt(1, 15_200)]);
+
+  assert.deepEqual(
+    {
+      first: [first.covered, first.counts],
+      after: after && { runs: after.runs, cases: [...after.cases] },
+      next: next.verdict,
+    },
+    {
+      first: [false, { flagged: 0, within: 1, unmeasured: 0, unknown: 1, ambiguous: 1 }],
+      after: { runs: 5, cases: [[id(1), { durations: [100, 100, 500], seen: 5 }]] },
+      next: "stall",
+    },
+  );
+});
+
+test("a job reported twice gives no two cases one name, so its cases keep their history", () => {
+  const history = parseHistory(
+    JSON.stringify({
+      version: 1,
+      runs: 5,
+      cases: { [id(1)]: { durations: [20, 20, 20], seen: 5 } },
+    }),
+  );
+  const report = () => jobTimings("Web", [SCOPE], started, EXACT, [webRun([attempt(1, 20)])]);
+  const twice = assessTimings([report(), report()], ["Web"], history);
+
+  assert.deepEqual(
+    { twice: [twice.covered, twice.counts], after: updateHistory(history, twice) },
+    {
+      twice: [false, { flagged: 0, within: 2, unmeasured: 0, unknown: 0, ambiguous: 0 }],
+      after: undefined,
+    },
+  );
+});
+
 test("missing jobs, missing runs and unrecorded cases keep a run from qualifying or adding to the history, and shared identities from qualifying", (t) => {
   const space = workspace(t);
   const artifacts = artifactsOf(space, [

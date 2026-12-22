@@ -168,11 +168,15 @@ otherwise. A failed first attempt may have timed a hook that failed before the t
 it can show a stall but never a clean run; an expected failure (`test.fails`, `expectFailure`)
 passes on such a hook too, so its time is never compared. A case is known by its file and the names
 of its suites and its own. One whose names another test or suite in its file shares, skipped ones
-included, or whose file node --test ended without its summary, has no identity of its own: its time
-is never compared, its history is dropped, and its run cannot read clean. The
-`t3code/no-duplicate-test-title` lint rule refuses such a test, and an `.each` title without a
-placeholder, which gives every row one name. A renamed test starts a new history; two different
-tests that one name stands for in different runs share one. Only a run in which every job recorded
+included, has no identity of its own. node --test starts no test of a skipped suite or test, so
+there a case also has none inside a suite or test whose names another shares, nor in a file that
+node --test ended without its summary. Such a case's time is never compared, its run cannot read
+clean, and every run that finds it, complete or not, drops its history; a first attempt without a
+valid start or duration still keeps its run from adding to the history. The
+`t3code/no-duplicate-test-title` lint rule refuses a test whose names another test or suite in its
+file shares, suites of one name in a node:test file, and an `.each` title without a placeholder,
+which gives every row one name. A renamed test starts a new history; two different tests that one
+name stands for in different runs share one. Only a run in which every job recorded
 first attempts and reported each of its test runs complete, with every first attempt timed within
 its job, adds to the history, which the Actions cache keeps: each passed first attempt that was no
 stall and has an identity of its own. That is how a case with no median yet gets one; a case

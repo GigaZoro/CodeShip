@@ -10,8 +10,10 @@ const ROWS = new Set(["each", "for"]);
 const CONDITIONS = new Set(["skipIf", "runIf"]);
 const FUNCTIONS = new Set(["ArrowFunctionExpression", "FunctionExpression"]);
 const EFFECT_VITEST = "@effect/vitest";
-// Vitest fills these from each row: printf-style `%s`, the row's index `%#`, or an object row's `$name`.
-const ROW_PLACEHOLDER = /%[sdifjoOc#$]|\$[\w$]/u;
+const NODE_TEST = "node:test";
+// Vitest fills these from each row: printf-style `%s`, the row's index `%#`, or an object row's
+// `$name`, whose name may hold any letter, as in Vitest's own pattern.
+const ROW_PLACEHOLDER = /%[sdifjoOc#$]|\$[$\p{ID_Continue}]/u;
 
 const staticTitle = (node: ESTree.CallExpression): string | undefined => {
   const first = node.arguments[0];
@@ -20,6 +22,16 @@ const staticTitle = (node: ESTree.CallExpression): string | undefined => {
     return first.quasis[0]?.value.cooked ?? undefined;
   }
   return undefined;
+};
+
+// `require("node:test")`, alone or under a property such as `.test`.
+const requiresNodeTest = (init: ESTree.Expression | null): boolean => {
+  if (init?.type === "MemberExpression") return requiresNodeTest(init.object);
+  if (init?.type !== "CallExpression" || init.callee.type !== "Identifier") return false;
+  const [source] = init.arguments;
+  return (
+    init.callee.name === "require" && source?.type === "Literal" && source.value === NODE_TEST
+  );
 };
 
 interface TestFunction {
@@ -76,8 +88,9 @@ export default defineRule({
           return undefined;
         return testFunction(node.object);
       }
-      if (node.type !== "CallExpression") return undefined;
-      const target = unwrapExpression(node.callee);
+      // it.each`table` takes its rows as a template.
+      if (node.type !== "CallExpression" && node.type !== "TaggedTemplateExpression") return undefined;
+      const target = unwrapExpression(node.type === "CallExpression" ? node.callee : node.tag);
       if (Option.isNone(target) || target.value.type !== "MemberExpression") return undefined;
       const property = Option.getOrUndefined(
         resolvePropertyName(context.sourceCode, target.value.property),
@@ -126,16 +139,21 @@ export default defineRule({
       return path;
     };
 
-    // Vitest and the timing reports know a case by its file, its suites' names and its own. Suites may share
-    // a name; a test may share it with neither another test nor a suite.
+    // Vitest and the timing reports know a case by its file, its suites' names and its own. A test may
+    // share them with neither another test nor a suite. Vitest suites may share a name, but node --test
+    // starts no test of a skipped suite, so the reports cannot tell its tests from another suite's.
     const named = new Map<string, "suite" | "test">();
+    let nodeTest = false;
 
     return {
       Program(program) {
         for (const statement of program.body) {
-          if (statement.type !== "ImportDeclaration" || statement.source.value !== EFFECT_VITEST) {
-            continue;
+          if (statement.type === "VariableDeclaration") {
+            nodeTest ||= statement.declarations.some(({ init }) => requiresNodeTest(init));
           }
+          if (statement.type !== "ImportDeclaration") continue;
+          if (statement.source.value === NODE_TEST) nodeTest = true;
+          if (statement.source.value !== EFFECT_VITEST) continue;
           for (const specifier of statement.specifiers) {
             if (specifier.type === "ImportSpecifier") effectVitestNames.add(specifier.local.name);
           }
@@ -158,10 +176,10 @@ export default defineRule({
 
         const key = JSON.stringify([...suitePath(node), ["title", title]]);
         const earlier = named.get(key);
-        if (earlier === "test" || (earlier === "suite" && called.kind === "test")) {
+        if (earlier !== undefined && (earlier === "test" || called.kind === "test" || nodeTest)) {
           context.report({
             node: node.arguments[0] ?? node,
-            message: `Another ${earlier} in this scope is named "${title}". Vitest reports them under one name, so a stale copy hides and neither keeps a timing history; rename one or delete the duplicate.`,
+            message: `Another ${earlier} in this scope is named "${title}". The test reports cannot tell their cases apart, so a stale copy hides and neither keeps a timing history; rename one or delete the duplicate.`,
           });
         }
         if (earlier !== "test") named.set(key, called.kind);

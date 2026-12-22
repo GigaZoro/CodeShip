@@ -140,6 +140,12 @@ describe("t3code/no-duplicate-test-title", () => {
       it.effect.each([{ name: "a" }])("named $name", () => Effect.void);
       describe.for([1, 2])("row %#", () => {});
       it.each([1])("100%% of %i", () => {});
+      it.each([{ імʼя: "a" }])("named $імʼя", () => {});
+      it.each\`
+        a
+        \${1}
+        \${2}
+      \`("row $a", () => {});
     `,
   );
 
@@ -149,6 +155,19 @@ describe("t3code/no-duplicate-test-title", () => {
       import { it } from "vitest";
 
       it.each([1, 2])("same", () => {});
+    `,
+  );
+
+  rule.invalid(
+    "reports a title every row of an .each table shares",
+    `
+      import { it } from "vitest";
+
+      it.each\`
+        a
+        \${1}
+        \${2}
+      \`("same", () => {});
     `,
   );
 
@@ -255,7 +274,7 @@ describe("t3code/no-duplicate-test-title", () => {
   );
 
   rule.valid(
-    "allows describe blocks that share a title",
+    "allows Vitest describe blocks that share a title",
     `
       import { describe } from "vitest";
 
@@ -263,7 +282,37 @@ describe("t3code/no-duplicate-test-title", () => {
       describe("same", () => {});
     `,
   );
+
+  rule.invalid(
+    "reports node:test suites that share a title, since node --test starts no test of a skipped one",
+    `
+      import { describe, it } from "node:test";
+
+      describe("same", () => {
+        it("runs", () => {});
+      });
+      describe.skip("same", () => {
+        it("other", () => {});
+      });
+    `,
+  );
 });
+
+const scriptRule = createOxlintRuleHarness("t3code/no-duplicate-test-title", {
+  filename: "fixture.test.cjs",
+});
+
+scriptRule.invalid(
+  "reports suites that share a title in a script that requires node:test",
+  `
+    const { describe, test } = require("node:test");
+
+    describe("same", () => {
+      test("runs", () => {});
+    });
+    describe("same", () => {});
+  `,
+);
 
 const productionRule = createOxlintRuleHarness("t3code/no-duplicate-test-title");
 

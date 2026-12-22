@@ -376,6 +376,7 @@ export interface AssessedCase {
   readonly job: string;
   readonly record: CaseRecord;
   readonly status: CaseStatus;
+  readonly shared: boolean;
   readonly medianMs: number | undefined;
   readonly minute: number | undefined;
   readonly exactMinute: boolean;
@@ -408,8 +409,9 @@ export function assessTimings(
   }
   if (unexpected > 0) uncovered(`${unexpected} unexpected jobs reported timings`);
   if (names.size !== jobs.length) uncovered("a job reported its timings twice");
+  // A job reported twice repeats its own cases, which gives no two tests one name.
   const seen = new Map<string, number>();
-  for (const { runs } of jobs)
+  for (const { runs } of new Map(jobs.map((timings) => [timings.job, timings])).values())
     for (const { cases } of runs) for (const { id } of cases) seen.set(id, (seen.get(id) ?? 0) + 1);
 
   const cases: AssessedCase[] = [];
@@ -442,11 +444,13 @@ export function assessTimings(
       for (const record of run.cases) {
         // A case cannot start before its job, so such a start is no time on the job's clock.
         const beforeJob = jobStart !== undefined && record.startTime < jobStart;
+        const shared = !record.distinct || (seen.get(record.id) ?? 0) > 1;
+        // A case without a valid time leaves the run uncovered whatever its identity.
         const result =
-          !record.distinct || (seen.get(record.id) ?? 0) > 1
-            ? { status: "ambiguous" as const }
-            : beforeJob
-              ? { status: "unknown" as const }
+          beforeJob || !observed(record)
+            ? { status: "unknown" as const }
+            : shared
+              ? { status: "ambiguous" as const }
               : classifyCase(record, history.cases.get(record.id)?.durations);
         const minute =
           jobStart !== undefined && record.startTime >= jobStart
@@ -456,6 +460,7 @@ export function assessTimings(
           job,
           record,
           status: result.status,
+          shared,
           medianMs: "medianMs" in result ? result.medianMs : undefined,
           minute,
           exactMinute: minute !== undefined && origin === "exact" && record.clock === "exact",
@@ -508,17 +513,20 @@ export type TimingAssessment = ReturnType<typeof assessTimings>;
 
 // A stall stays out of its case's history, where it would move a short median toward the next
 // stall; a case that stays slow adds nothing, so its history expires and its new times form one.
-// Either of two cases of one name may be the one the history timed, so it goes. Durations are kept
-// as measured, since a rounded median moves the 15 s boundary.
+// Either of two cases of one name may be the one the history timed, so it goes, even when the run
+// is too incomplete to add times. Durations are kept as measured, since a rounded median moves the
+// 15 s boundary.
 export function updateHistory(
   history: CaseHistory,
   { covered, cases }: Pick<TimingAssessment, "covered" | "cases">,
 ): CaseHistory | undefined {
-  if (!covered) return undefined;
-  const runs = history.runs + 1;
   const next = new Map(history.cases);
+  for (const { record, shared } of cases) if (shared) next.delete(record.id);
+  if (!covered) {
+    return next.size === history.cases.size ? undefined : { runs: history.runs, cases: next };
+  }
+  const runs = history.runs + 1;
   for (const { record, status } of cases) {
-    if (status === "ambiguous") next.delete(record.id);
     if (status !== "within" && status !== "unmeasured") continue;
     if (record.state !== "passed" || !observed(record)) continue;
     const previous = next.get(record.id)?.durations ?? [];
