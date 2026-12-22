@@ -1035,9 +1035,9 @@ describe("MessagesTimeline messages", () => {
       message(`Answer ${index}`, { role: "assistant" }, `assistant-${index}`),
     ]).flat();
 
-  /** On a slow machine the list can still owe a follow; held here, it cannot take the step back. */
+  /** On a slow machine the list can still owe a scroll to its end; a reader's wheel makes it drop that. */
   const stepUpTurnsOn = async (viewport: HTMLElement, next: HTMLElement) => {
-    using _follow = vi.spyOn(viewport, "scrollTo").mockImplementation(() => {});
+    viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: -30, bubbles: true }));
     viewport.scrollTop -= 30;
     await vi.waitFor(() => expect(next).not.toBeDisabled());
   };
