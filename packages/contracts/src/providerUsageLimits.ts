@@ -426,7 +426,7 @@ export type ProviderLimitAlternative = typeof ProviderLimitAlternative.Type;
 export const ProviderThreadLimitWaitReason = Schema.Literals([
   "pinned_provider",
   "switching_off",
-  "all_providers_limited",
+  "all_accounts_limited",
   "no_other_accounts",
   "funding_unverified",
 ]);
@@ -446,7 +446,7 @@ export const ProviderThreadLimitStandResult = Schema.Struct({
       /** Accounts of other providers that can run work now, in the saved failover order. */
       alternatives: ForwardCompatibleArray(ProviderLimitAlternative),
       /** Why automatic switching did not move this chat to another account. */
-      reason: Schema.optional(ProviderThreadLimitWaitReason),
+      reason: ForwardCompatibleOptional(ProviderThreadLimitWaitReason),
     }),
   ),
 });

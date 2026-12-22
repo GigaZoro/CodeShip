@@ -105,12 +105,21 @@ export function limitRecoveryCommand(
     return null;
   const identity = `${thread.id}:${thread.latestRunId}:${resetMs}`;
   const recovery = thread.limitRecovery;
+  // The resume refuses a thread moved to another account since its stop, so none is promised either.
+  if (
+    thread.latestRunProviderInstanceId != null &&
+    thread.latestRunProviderInstanceId !== thread.providerInstanceId
+  )
+    return null;
   if (recovery?.runId !== thread.latestRunId || recovery.resetAt !== thread.usageLimitResetAt) {
     if (nowMs - resetMs > MAX_OVERDUE_ARM_MS) return null;
     if (!autoResume && (!snooze || resetMs <= nowMs)) return null;
     return {
       type: "thread.limit-recovery.arm",
-      commandId: CommandId.make(`limit-arm:${identity}`),
+      // A switch to another account clears the recovery; the way back must be able to arm it again.
+      commandId: CommandId.make(
+        `limit-arm:${identity}:${DateTime.toEpochMillis(thread.updatedAt)}`,
+      ),
       threadId: thread.id,
       limitRecovery: {
         runId: thread.latestRunId,
@@ -126,9 +135,6 @@ export function limitRecoveryCommand(
   const early = resetMs > nowMs ? target : null;
   if (
     !recovery.autoResume ||
-    // The resume refuses a thread moved to another account since its stop.
-    (thread.latestRunProviderInstanceId != null &&
-      thread.latestRunProviderInstanceId !== thread.providerInstanceId) ||
     (resetMs > nowMs && (early === null || early.roomAtMs > nowMs)) ||
     // Resumes that hit the limit again back off past the reset instead of retrying on it.
     (early === null && nowMs < limitResumeNotBeforeMs(thread)) ||
@@ -495,17 +501,44 @@ export function resetCreditResumeCommand(input: LimitRecoveryInput): DispatchCom
 }
 
 /**
- * Whether the sweep would continue this limited run now, or within minutes at its reset, so queued
- * work must leave the turn to it. Work behind any other stop may start on an account with room.
+ * The command that arms or sends this run's reset-time resume once the reset, its backoff and any
+ * snooze have passed; null when nothing will resume it then.
  */
-export function limitedRunRecoversNow(input: LimitRecoveryInput): boolean {
-  const { thread, nowMs } = input;
-  if (waitingRunId({ ...thread, snoozedUntil: null }, nowMs) === null) return false;
-  if (Date.parse(thread.usageLimitResetAt ?? "") <= nowMs + MIN_FAILOVER_WAIT_MS) return true;
-  return (
-    limitFailoverCommand(input) !== null ||
-    resetCreditResumeCommand(input) !== null ||
-    limitRecoveryCommand(thread, true, nowMs, false, limitRecoveryTarget(input))?.type ===
-      "message.dispatch"
+export function resetResumeCommand(
+  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
+  nowMs: number,
+): ArmCommand | DispatchCommand | null {
+  const snoozedUntilMs =
+    thread.snoozedUntil == null ? 0 : DateTime.toEpochMillis(thread.snoozedUntil);
+  return limitRecoveryCommand(
+    thread,
+    true,
+    Math.max(nowMs, limitResumeNotBeforeMs(thread), snoozedUntilMs),
   );
+}
+
+/**
+ * The commands the sweep would send to continue this limited run now, or within minutes at its
+ * reset. While one of them can still succeed, queued work must leave the turn to it; behind any
+ * other stop it may start on an account with room.
+ */
+export function limitedRunRecoveryCommands(
+  input: LimitRecoveryInput,
+): ReadonlyArray<ArmCommand | DispatchCommand> {
+  const { thread, nowMs } = input;
+  const soonMs = nowMs + MIN_FAILOVER_WAIT_MS;
+  // A snooze that ends with the wait does not put the resume off.
+  if (waitingRunId(thread, soonMs) === null) return [];
+  if (Date.parse(thread.usageLimitResetAt ?? "") <= soonMs) {
+    const resume = resetResumeCommand(thread, nowMs);
+    return resume === null ? [] : [resume];
+  }
+  const target = limitRecoveryTarget(input);
+  return [
+    limitFailoverCommand(input),
+    resetCreditResumeCommand(input),
+    target !== null && target.roomAtMs <= nowMs
+      ? limitRecoveryCommand(thread, true, nowMs, false, target)
+      : null,
+  ].filter((command) => command !== null);
 }

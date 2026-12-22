@@ -7805,8 +7805,8 @@ const catalog: MessageCatalog = {
   "Every machine has the same settings": "На всіх комп’ютерах однакові налаштування",
   "Every millisecond": "Щомілісекунди",
   "Every minute": "Щохвилини",
-  "Every other eligible provider is also out of usage.":
-    "Усі інші доступні провайдери також вичерпали ліміт.",
+  "Every other account that could run this chat is also out of usage.":
+    "Усі інші облікові записи, які могли б продовжити цей чат, теж вичерпали ліміт.",
   "Every plugin your marketplaces offer is installed. Add a marketplace to find more.":
     "Усі плагіни, які пропонують ваші маркетплейси, встановлено. Додайте маркетплейс, щоб знайти більше.",
   "Every project is hidden": "Усі проєкти приховано",

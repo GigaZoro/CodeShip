@@ -52,7 +52,8 @@ import {
   limitFailoverDecision,
   limitRecoveryCommand,
   limitRecoveryTarget,
-  limitedRunRecoversNow,
+  limitedRunRecoveryCommands,
+  resetResumeCommand,
   limitResumeNotBeforeMs,
   resumeBackoffMs,
   resetCreditResumeCommand,
@@ -753,6 +754,7 @@ describe("limitRecoveryTarget", () => {
             streamChanges: Stream.never,
           }),
           Layer.mock(AccountRouting.AccountRouting)({
+            workspaceFundingForThreads: () => Effect.succeed(new Map()),
             releaseAllowedHolds: Effect.succeed(false),
             creditAccess: input.creditAccess ?? (() => Effect.succeed(NO_CREDIT_ACCESS)),
           }),
@@ -1122,6 +1124,21 @@ describe("limitRecoveryTarget", () => {
     const moved = { ...stopped, providerInstanceId: ProviderInstanceId.make("claude_first") };
     assert.isNull(limitRecoveryCommand(moved, true, now, false, recoveryTarget()));
     assert.isNull(limitRecoveryCommand(moved, true, Date.parse(resetAt)));
+    // The switch cleared the armed recovery; arming it again would be refused on every sweep.
+    assert.isNull(limitRecoveryCommand({ ...moved, limitRecovery: null }, true, now));
+  });
+
+  it("arms the resume again after a thread left its account and came back", () => {
+    const first = limitRecoveryCommand({ ...stopped, limitRecovery: null }, true, now);
+    const back = limitRecoveryCommand(
+      { ...stopped, limitRecovery: null, updatedAt: DateTime.makeUnsafe(now) },
+      true,
+      now,
+    );
+    assert.equal(first?.type, "thread.limit-recovery.arm");
+    assert.equal(back?.type, "thread.limit-recovery.arm");
+    // A command id already accepted once would change nothing the second time.
+    assert.notEqual(back?.commandId, first?.commandId);
   });
 });
 
@@ -1168,7 +1185,10 @@ it.effect("idle sweeps skip SQL until the next wake time or a relevant event", (
             getProviders: Effect.succeed([]),
             streamChanges: Stream.fromQueue(providerChanges),
           }),
-          Layer.mock(AccountRouting.AccountRouting)({ releaseAllowedHolds: Effect.succeed(false) }),
+          Layer.mock(AccountRouting.AccountRouting)({
+            workspaceFundingForThreads: () => Effect.succeed(new Map()),
+            releaseAllowedHolds: Effect.succeed(false),
+          }),
         ),
       ),
     );
@@ -1340,6 +1360,7 @@ it.effect.each([
             streamChanges: Stream.never,
           }),
           Layer.mock(AccountRouting.AccountRouting)({
+            workspaceFundingForThreads: () => Effect.succeed(new Map()),
             releaseAllowedHolds: Effect.succeed(false),
             creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
           }),
@@ -1418,6 +1439,7 @@ it.effect("a signed-out thread wakes when its fallback provider's limit ends", (
             streamChanges: Stream.never,
           }),
           Layer.mock(AccountRouting.AccountRouting)({
+            workspaceFundingForThreads: () => Effect.succeed(new Map()),
             releaseAllowedHolds: Effect.succeed(false),
             creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
           }),
@@ -2470,6 +2492,7 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
                 streamChanges: Stream.never,
               }),
               Layer.mock(AccountRouting.AccountRouting)({
+                workspaceFundingForThreads: () => Effect.succeed(new Map()),
                 releaseAllowedHolds: Effect.succeed(false),
                 creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
               }),
@@ -2536,6 +2559,7 @@ describe("null-reset zero-work scheduled task failover (AB#11712)", () => {
                 streamChanges: Stream.never,
               }),
               Layer.mock(AccountRouting.AccountRouting)({
+                workspaceFundingForThreads: () => Effect.succeed(new Map()),
                 releaseAllowedHolds: Effect.succeed(false),
                 creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
               }),
@@ -2608,6 +2632,7 @@ it.effect("backs off instead of tight-looping when limit recovery is deferred", 
             streamChanges: Stream.never,
           }),
           Layer.mock(AccountRouting.AccountRouting)({
+            workspaceFundingForThreads: () => Effect.succeed(new Map()),
             releaseAllowedHolds: Effect.succeed(false),
             creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
           }),
@@ -2747,12 +2772,12 @@ it.effect(
 );
 
 // regression: AB#14880 queued work waited days behind stops that nothing would continue.
-describe("limitedRunRecoversNow", () => {
+describe("limitedRunRecoveryCommands", () => {
   const recovers = (
     overrides: Partial<ProjectionStore.ProjectionLimitRecoveryCandidate>,
     accounts = [provider("claudeAgent"), provider("claude_first")],
   ) =>
-    limitedRunRecoversNow({
+    limitedRunRecoveryCommands({
       mcpSignInsNeeded: new Map(),
       thread: { ...thread, ...overrides },
       settings,
@@ -2764,7 +2789,7 @@ describe("limitedRunRecoversNow", () => {
         ],
       ]),
       nowMs: now,
-    });
+    }).length > 0;
 
   it("keeps queued work behind a stop that another account can continue", () => {
     assert.isTrue(recovers({}));
@@ -2784,7 +2809,36 @@ describe("limitedRunRecoversNow", () => {
       { limitRecovery: { runId, resetAt, autoResume: false } },
       undefined,
     ],
+    [
+      "its reset passed over a day ago and nothing armed it",
+      {
+        usageLimitResetAt: "2026-10-28T11:00:00.000Z",
+        latestRunCompletedAt: DateTime.makeUnsafe(now - 48 * 3_600_000),
+      },
+      [provider("claudeAgent")],
+    ],
+    [
+      "it was moved to another account since it stopped",
+      {
+        usageLimitResetAt: "2026-10-29T12:04:00.000Z",
+        providerInstanceId: ProviderInstanceId.make("claude_first"),
+      },
+      undefined,
+    ],
   ] as const)("lets queued work go first when %s", (_, overrides, accounts) => {
     assert.isFalse(recovers(overrides, accounts === undefined ? undefined : [...accounts]));
+  });
+
+  it("waits for a resume that a snooze or backoff puts after the reset", () => {
+    const snoozedUntil = DateTime.makeUnsafe(Date.parse(resetAt) + 3_600_000);
+    const snoozed = {
+      ...thread,
+      limitRecovery: { runId, resetAt, autoResume: true },
+      snoozedUntil,
+    };
+    assert.equal(resetResumeCommand(snoozed, now)?.type, "message.dispatch");
+    assert.isNull(
+      resetResumeCommand({ ...snoozed, limitRecovery: { runId, resetAt, autoResume: false } }, now),
+    );
   });
 });

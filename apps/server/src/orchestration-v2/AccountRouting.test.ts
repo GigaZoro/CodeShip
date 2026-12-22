@@ -3192,11 +3192,29 @@ describe("a thread whose provider has no account with room", () => {
         driver: codex,
         until: spareReset,
         alternatives: [],
-        reason: "all_providers_limited",
+        reason: "all_accounts_limited",
       });
       const off = stand(limited, { switching: false });
       assert.equal(off?.until, mainReset);
       assert.equal(off?.reason, "switching_off");
+    });
+
+    it("says the chat's own accounts are limited when no other provider is set up", () => {
+      const base = input(codexOut);
+      assert.equal(
+        threadLimitStand({
+          ...base,
+          providers: base.providers.filter((account) => account.driver === codex),
+        })?.reason,
+        "all_accounts_limited",
+      );
+      assert.equal(
+        threadLimitStand({
+          ...base,
+          providers: base.providers.filter((account) => account.instanceId === codexMain),
+        })?.reason,
+        "no_other_accounts",
+      );
     });
 
     it("explains why an Auto chat waits when every eligible provider is out of usage", () => {
@@ -3216,7 +3234,7 @@ describe("a thread whose provider has no account with room", () => {
           driver: codex,
           until: earlierClaudeReset,
           alternatives: [],
-          reason: "all_providers_limited",
+          reason: "all_accounts_limited",
         },
       );
     });
@@ -7355,6 +7373,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           };
           const queue = {
             threadLimited: false,
+            staysOnAccount: false,
             runtimeMode: "full-access",
             sameDriverOnly: false,
             runId,
@@ -7785,6 +7804,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
             discoverMcpSignIns: false,
             queue: {
               threadLimited: true,
+              staysOnAccount: false,
               auto: false,
               runtimeMode: "full-access",
               sameDriverOnly: true,

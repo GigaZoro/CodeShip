@@ -369,7 +369,6 @@ const makeSweep = Effect.gen(function* () {
     const workspaceFundingByThread =
       routing === null ||
       !switching ||
-      !Object.hasOwn(accountRouting, "workspaceFundingForThreads") ||
       accountRouting.workspaceFundingForThreads === undefined ||
       activeThreads.length === 0
         ? new Map()

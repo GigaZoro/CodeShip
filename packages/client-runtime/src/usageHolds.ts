@@ -137,8 +137,8 @@ export function describeLimitWaitReason(
       });
     case "switching_off":
       return t("Automatic account switching is off in Settings → Threads.");
-    case "all_providers_limited":
-      return t("Every other eligible provider is also out of usage.");
+    case "all_accounts_limited":
+      return t("Every other account that could run this chat is also out of usage.");
     case "no_other_accounts":
       return t("No other signed-in subscription account is available.");
     case "funding_unverified":

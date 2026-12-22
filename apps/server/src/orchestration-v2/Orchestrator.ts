@@ -96,6 +96,7 @@ import {
 import {
   isProviderInstanceBackgroundAllowed,
   resolveProjectProviderInstanceEnabled,
+  type ServerSettings as ServerSettingsValue,
   usageLimitRecoveryChoice,
 } from "@t3tools/contracts/settings";
 import { sameThreadFolder } from "@t3tools/contracts/threadFolders";
@@ -120,7 +121,7 @@ import {
   usageLimitBlockedRun,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { originalDemandId } from "./demandId.ts";
-import { limitedRunRecoversNow } from "./LimitRecoveryDecision.ts";
+import { limitedRunRecoveryCommands, resetResumeCommand } from "./LimitRecoveryDecision.ts";
 import { networkRecoveryPlans } from "./NetworkRecoveryPlan.ts";
 import { resultFingerprint } from "./taskResultReadEvidence.ts";
 import { withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
@@ -1034,15 +1035,21 @@ function wakeWorkStartedAt(
 function clearLimitRecovery(
   thread: OrchestrationV2AppThread,
   now?: DateTime.Utc,
+  options?: { readonly keepDecline: boolean },
 ): OrchestrationV2AppThread {
-  if (thread.limitRecovery == null) return thread;
+  const recovery = thread.limitRecovery;
+  if (recovery == null) return thread;
   const ownsSnooze =
-    thread.limitRecovery.snooze &&
+    recovery.snooze &&
     thread.snoozedUntil != null &&
-    DateTime.toEpochMillis(thread.snoozedUntil) === Date.parse(thread.limitRecovery.resetAt);
+    DateTime.toEpochMillis(thread.snoozedUntil) === Date.parse(recovery.resetAt);
+  const { snoozeBySettings: _bySettings, ...declined } = { ...recovery, snooze: false };
   return {
     ...thread,
-    limitRecovery: null,
+    limitRecovery:
+      options?.keepDecline === true && limitRecoveryDeclined(recovery, recovery.runId)
+        ? declined
+        : null,
     ...(ownsSnooze
       ? {
           snoozedUntil: null,
@@ -1060,7 +1067,8 @@ function withThreadModelSelection(
   now?: DateTime.Utc,
 ): OrchestrationV2AppThread {
   const switchedAccount = modelSelection.instanceId !== thread.providerInstanceId;
-  const base = switchedAccount ? clearLimitRecovery(thread, now) : thread;
+  // A person who stopped the resume still wants that if they switch back to this account.
+  const base = switchedAccount ? clearLimitRecovery(thread, now, { keepDecline: true }) : thread;
   return {
     ...base,
     providerInstanceId: modelSelection.instanceId,
@@ -4049,6 +4057,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return new Map(updates.map((run) => [run.id, run] as const));
   });
 
+  /** The thread's stopped run while the recovery sweep may still continue it. */
+  const limitRecoveryCandidateFor = Effect.fn("Orchestrator.limitRecoveryCandidateFor")(function* (
+    thread: OrchestrationV2AppThread,
+    stoppedRunId: RunId,
+    settings: ServerSettingsValue,
+    now: DateTime.Utc,
+  ) {
+    if (
+      !settings.autoResumeLimitedThreads ||
+      limitRecoveryDeclined(thread.limitRecovery, stoppedRunId)
+    )
+      return undefined;
+    const candidates = yield* projectionStore.getLimitRecoveryCandidates({
+      failedThreadId: thread.id,
+      now,
+      autoResume: true,
+      snooze: settings.snoozeLimitedThreads,
+      waiting:
+        usageLimitRecoveryChoice(settings) === "switch-and-resume" || settings.redeemUsageResets,
+    });
+    return candidates.find(
+      (candidate) => candidate.latestRunId === stoppedRunId && !candidate.latestRunStopRequested,
+    );
+  });
+
+  /** A command refused once stays refused under its id, so it holds no queued work back. */
+  const recoveryStillPossible = Effect.fn("Orchestrator.recoveryStillPossible")(function* (
+    commands: ReadonlyArray<{ readonly commandId: CommandId }>,
+  ) {
+    for (const { commandId } of commands) {
+      const receipt = yield* commandReceipts.getByCommandId(commandId);
+      if (Option.isNone(receipt) || receipt.value.status !== "rejected") return true;
+    }
+    return false;
+  });
+
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(function* (
     threadId: ThreadId,
     options?: {
@@ -4383,18 +4427,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadLimited &&
           failedRun?.status === "failed" &&
           failedRun.providerInstanceId === originalRun.providerInstanceId &&
-          projection.thread.providerInstanceId === failedRun.providerInstanceId &&
-          settings.autoResumeLimitedThreads &&
-          !limitRecoveryDeclined(projection.thread.limitRecovery, failedRun.id)
-            ? (yield* projectionStore.getLimitRecoveryCandidates({
-                failedThreadId: threadId,
-                now: nowForLimits ?? (yield* DateTime.now),
-                autoResume: true,
-                snooze: settings.snoozeLimitedThreads,
-                waiting: switching || settings.redeemUsageResets,
-              })).find(
-                (candidate) =>
-                  candidate.latestRunId === failedRun.id && !candidate.latestRunStopRequested,
+          projection.thread.providerInstanceId === failedRun.providerInstanceId
+            ? yield* limitRecoveryCandidateFor(
+                projection.thread,
+                failedRun.id,
+                settings,
+                nowForLimits ?? (yield* DateTime.now),
               )
             : undefined;
         if (limitRecoveryCandidate !== undefined) {
@@ -4407,7 +4445,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // Unread accounts are not evidence that the stopped turn lost its claim.
           if (
             context === null ||
-            limitedRunRecoversNow({ ...context, thread: limitRecoveryCandidate })
+            (yield* recoveryStillPossible(
+              limitedRunRecoveryCommands({ ...context, thread: limitRecoveryCandidate }),
+            ))
           )
             return yield* quotaWait;
         }
@@ -4415,25 +4455,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // the selection and drops the previous account's decision.
         const originalAuto = queuedRunKeepsAuto(projection.thread, originalRun, storedMessage);
         let nextRun = originalRun;
-        // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
         // Buffered notifications and linked seats belong to their original provider.
-        if (
-          !wake &&
-          Option.isSome(accountRouting) &&
-          switching &&
-          storedMessage !== undefined &&
-          !isBufferedProviderNotification(storedMessage) &&
-          originalRun.autoRoute?.linkedBinding === undefined
-        ) {
+        const staysOnAccount =
+          storedMessage === undefined ||
+          isBufferedProviderNotification(storedMessage) ||
+          originalRun.autoRoute?.linkedBinding !== undefined;
+        // Both ordinary starts and repo-cap admissions reach this point under the thread lock.
+        const accountChecked =
+          !wake && Option.isSome(accountRouting) && switching && (!staysOnAccount || threadLimited);
+        if (accountChecked) {
           const route = yield* accountRouting.value.failoverLaunch({
             selection: originalRun.modelSelection,
             projectId: projection.thread.projectId,
             cwd: projection.thread.worktreePath,
             requesterThreadId: threadId,
-            scheduled: storedMessage.scheduledTaskId !== undefined,
+            scheduled: storedMessage?.scheduledTaskId !== undefined,
             discoverMcpSignIns: false,
             queue: {
               threadLimited,
+              staysOnAccount,
               auto: originalAuto,
               runtimeMode: projection.thread.runtimeMode,
               sameDriverOnly: projection.thread.reviewAssignment !== undefined,
@@ -4457,7 +4497,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
         // A fresh route accounts for later successes and model-specific limits. An old
         // error on the destination thread cannot tell whether that account recovered.
-        if (!wake && nextRun === originalRun && threadLimited)
+        if (!wake && threadLimited && !accountChecked)
           return switching ? yield* quotaWait : undefined;
         const queuedRun = wake ?? nextRun;
         selectedRunId = queuedRun.id;
@@ -12367,14 +12407,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         queueSettings!.retryThreadsAfterNetworkErrors,
         command.threadId,
       ).pipe(mapDispatchError(command))).some((plan) => plan.heldQueue);
+    // With account switching off, only the stopped run's own resume can start queued work again.
     const queueForUsageLimit =
       unattendedStart &&
       latestRun?.status === "failed" &&
-      usageLimitHoldsQueue(projection, modelSelection.instanceId, nowForQueue) &&
       queueSettings !== null &&
+      usageLimitHoldsQueue(projection, modelSelection.instanceId, nowForQueue) &&
       (usageLimitRecoveryChoice(queueSettings) === "switch-and-resume" ||
-        (queueSettings.autoResumeLimitedThreads &&
-          !limitRecoveryDeclined(projection.thread.limitRecovery, latestRun.id)));
+        (yield* limitRecoveryCandidateFor(
+          projection.thread,
+          latestRun.id,
+          queueSettings,
+          nowForQueue,
+        ).pipe(
+          Effect.flatMap((candidate) => {
+            const resume =
+              candidate === undefined
+                ? null
+                : resetResumeCommand(candidate, DateTime.toEpochMillis(nowForQueue));
+            return recoveryStillPossible(resume === null ? [] : [resume]);
+          }),
+          mapDispatchError(command),
+        )));
     const shouldQueue =
       queueForToolLimit ||
       queueForProviderRecovery ||

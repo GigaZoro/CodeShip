@@ -22237,6 +22237,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
   const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
   const makeProviders = (
     now: DateTime.Utc,
+    codexFree: boolean,
     codexAlternateFree: boolean,
     claudeFree: boolean,
   ): ServerProvider[] => {
@@ -22259,7 +22260,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               id: "weekly",
               kind: "weekly",
               label: "Weekly",
-              usedPercent: 100,
+              usedPercent: codexFree ? 10 : 100,
               resetsAt: farReset,
             },
           ],
@@ -22326,6 +22327,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       },
     ];
   };
+  let codexHasRoom = false;
   let codexAlternateHasRoom = false;
   let claudeHasRoom = true;
   // Accounts whose workspace funding the registry has a recent reading for.
@@ -22350,7 +22352,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         }).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.map(DateTime.now, (now) =>
-            makeProviders(now, codexAlternateHasRoom, claudeHasRoom),
+            makeProviders(now, codexHasRoom, codexAlternateHasRoom, claudeHasRoom),
           ),
           observedWorkspaceFunding: () => Effect.sync(() => (fundingRead ? "included" : "unknown")),
           fundingForWorkspace: ({ provider }) =>
@@ -22389,13 +22391,19 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
     (it) => {
       const setupLimitedThread = Effect.fnUntraced(function* (
         threadId: ThreadId,
-        options: { readonly queueUserMessage?: boolean; readonly snooze?: boolean } = {},
+        options: {
+          readonly queueUserMessage?: boolean;
+          readonly snooze?: boolean;
+          /** The provider named no reset, so nothing arms a resume. */
+          readonly unknownReset?: boolean;
+          readonly switching?: boolean;
+        } = {},
       ) {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
         const settings = yield* ServerSettings.ServerSettingsService;
         yield* settings.updateSettings({
-          failoverLimitedThreads: true,
+          failoverLimitedThreads: options.switching !== false,
           autoResumeLimitedThreads: true,
           providerInstanceFailoverOrder: [
             modelSelection.instanceId,
@@ -22489,7 +22497,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
                 updatedAt: now,
                 failure: {
                   class: "usage_limit",
-                  resetAt,
+                  resetAt: options.unknownReset === true ? null : resetAt,
                   message: "Usage limit reached",
                   code: "chatgpt_usage_limit",
                   retryable: null,
@@ -22512,17 +22520,45 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             },
           ],
         });
-        yield* orchestrator.autoArmLimitRecovery({
-          commandId: CommandId.make(`${threadId}:arm`),
-          threadId,
-          limitRecovery: {
-            runId: failedRun.id,
-            resetAt,
-            autoResume: true,
-            snooze: options.snooze === true,
-          },
-        });
+        if (options.unknownReset !== true)
+          yield* orchestrator.autoArmLimitRecovery({
+            commandId: CommandId.make(`${threadId}:arm`),
+            threadId,
+            limitRecovery: {
+              runId: failedRun.id,
+              resetAt,
+              autoResume: true,
+              snooze: options.snooze === true,
+            },
+          });
         return { failedRun, queuedRun, resetAt };
+      });
+
+      const wakeUp = Effect.fnUntraced(function* (threadId: ThreadId) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:wake`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:wake`),
+          text: "Background command completed.",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "completed",
+            summary: "Command finished",
+          },
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        return yield* wakeRunOf(threadId);
+      });
+      const wakeRunOf = Effect.fnUntraced(function* (threadId: ThreadId) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === MessageId.make(`${threadId}:wake`),
+        );
       });
 
       it.effect(
@@ -22706,22 +22742,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             claudeHasRoom = true;
             const failoverThreadId = ThreadId.make("ab14880:wakeup-failover");
             yield* setupLimitedThread(failoverThreadId);
-            yield* orchestrator.dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make(`${failoverThreadId}:wake`),
-              threadId: failoverThreadId,
-              messageId: MessageId.make(`${failoverThreadId}:wake`),
-              text: "Background command completed.",
-              notification: {
-                source: { kind: "background_task" },
-                outcome: "completed",
-                summary: "Command finished",
-              },
-              attachments: [],
-              dispatchMode: { type: "queue_after_active" },
-              createdBy: "agent",
-              creationSource: "server",
-            });
+            yield* wakeUp(failoverThreadId);
             const afterFailover = yield* orchestrator.getThreadProjection(failoverThreadId);
             const wakeRun = afterFailover.runs.find(
               (run) => run.userMessageId === MessageId.make(`${failoverThreadId}:wake`),
@@ -22734,22 +22755,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             codexAlternateHasRoom = true;
             const owedThreadId = ThreadId.make("ab14880:wakeup-owed");
             yield* setupLimitedThread(owedThreadId);
-            yield* orchestrator.dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make(`${owedThreadId}:wake`),
-              threadId: owedThreadId,
-              messageId: MessageId.make(`${owedThreadId}:wake`),
-              text: "Background command completed.",
-              notification: {
-                source: { kind: "background_task" },
-                outcome: "completed",
-                summary: "Command finished",
-              },
-              attachments: [],
-              dispatchMode: { type: "queue_after_active" },
-              createdBy: "agent",
-              creationSource: "server",
-            });
+            yield* wakeUp(owedThreadId);
             const afterOwed = yield* orchestrator.getThreadProjection(owedThreadId);
             const heldWake = afterOwed.runs.find(
               (run) => run.userMessageId === MessageId.make(`${owedThreadId}:wake`),
@@ -22771,22 +22777,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             yield* setupLimitedThread(threadId);
             fundingRead = false;
             fundingProbes.length = 0;
-            yield* orchestrator.dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make(`${threadId}:wake`),
-              threadId,
-              messageId: MessageId.make(`${threadId}:wake`),
-              text: "Background command completed.",
-              notification: {
-                source: { kind: "background_task" },
-                outcome: "completed",
-                summary: "Command finished",
-              },
-              attachments: [],
-              dispatchMode: { type: "queue_after_active" },
-              createdBy: "agent",
-              creationSource: "server",
-            });
+            yield* wakeUp(threadId);
             const held = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
               (run) => run.userMessageId === MessageId.make(`${threadId}:wake`),
             );
@@ -22851,6 +22842,95 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             const resumed = yield* orchestrator.getThreadProjection(resumedThreadId);
             assert.equal(resumed.thread.limitRecovery?.runId, failedRun.id);
             assert.isTrue(resumed.thread.limitRecovery?.autoResume);
+          }),
+      );
+
+      it.effect.each([
+        {
+          state: "the person cancelled its resume and the reset passed",
+          id: "declined",
+          setup: {},
+          decline: true,
+          wait: "5 days",
+        },
+        {
+          state: "no reset was reported and only this account can run it",
+          id: "unknown-reset",
+          setup: { unknownReset: true },
+          decline: false,
+          wait: "6 hours",
+        },
+        {
+          state: "account switching is off and no reset was reported",
+          id: "resume-only",
+          setup: { unknownReset: true, switching: false },
+          decline: false,
+          wait: "6 hours",
+        },
+      ] as const)(
+        "starts a wake-up on the chat's own account once it has room: $state",
+        (scenario) =>
+          Effect.gen(function* () {
+            recordedLimits.clear();
+            codexHasRoom = false;
+            codexAlternateHasRoom = false;
+            claudeHasRoom = false;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make(`ab14880:own-room-${scenario.id}`);
+            const { failedRun, resetAt } = yield* setupLimitedThread(threadId, scenario.setup);
+            if (scenario.decline)
+              yield* orchestrator.dispatch({
+                type: "thread.metadata.update",
+                commandId: CommandId.make(`${threadId}:decline`),
+                threadId,
+                limitRecovery: { runId: failedRun.id, resetAt, autoResume: false, snooze: false },
+              });
+
+            // With switching off and no known reset, no resume is coming that a wake-up could wait for.
+            const waiting = scenario.id === "resume-only" ? undefined : yield* wakeUp(threadId);
+            if (waiting !== undefined) assert.equal(waiting.status, "queued");
+
+            yield* TestClock.adjust(scenario.wait);
+            yield* TestClock.adjust("1 minute");
+            codexHasRoom = true;
+            if (waiting === undefined) yield* wakeUp(threadId);
+            else yield* orchestrator.resumeQueuedRuns;
+            const started = yield* wakeRunOf(threadId);
+            assert.equal(started?.status, "starting");
+            assert.equal(started?.providerInstanceId, modelSelection.instanceId);
+          }).pipe(Effect.ensuring(Effect.sync(() => void (codexHasRoom = false)))),
+      );
+
+      it.effect(
+        "keeps a cancelled resume cancelled when the chat leaves its account and returns",
+        () =>
+          Effect.gen(function* () {
+            recordedLimits.clear();
+            codexAlternateHasRoom = false;
+            claudeHasRoom = true;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make("ab14880:decline-survives-switch");
+            const { failedRun, resetAt } = yield* setupLimitedThread(threadId);
+            yield* orchestrator.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`${threadId}:decline`),
+              threadId,
+              limitRecovery: { runId: failedRun.id, resetAt, autoResume: false, snooze: false },
+            });
+            for (const [step, selection] of [
+              ["away", claudeSelection],
+              ["back", modelSelection],
+            ] as const)
+              yield* orchestrator.dispatch({
+                type: "provider.switch",
+                commandId: CommandId.make(`${threadId}:${step}`),
+                threadId,
+                modelSelection: selection,
+              });
+            const { thread } = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(thread.providerInstanceId, modelSelection.instanceId);
+            assert.equal(thread.limitRecovery?.runId, failedRun.id);
+            assert.isFalse(thread.limitRecovery?.autoResume);
           }),
       );
     },

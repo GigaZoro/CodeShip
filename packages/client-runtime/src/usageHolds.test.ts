@@ -154,7 +154,7 @@ describe("describeLimitStand", () => {
 
   it.each([
     ["switching_off", "Automatic account switching is off in Settings → Threads."],
-    ["all_providers_limited", "Every other eligible provider is also out of usage."],
+    ["all_accounts_limited", "Every other account that could run this chat is also out of usage."],
     ["no_other_accounts", "No other signed-in subscription account is available."],
     [
       "funding_unverified",

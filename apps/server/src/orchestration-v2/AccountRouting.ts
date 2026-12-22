@@ -704,6 +704,19 @@ export function autoDiagnosticModel(provider: ServerProvider, model: string | nu
     : null;
 }
 
+/** The limit that holds `model` on this account, and whether its provider allows more usage at all. */
+function usageStanding(provider: ServerProvider, input: LimitInput, model: string) {
+  const onCredits = runsOnCredits(provider, input, model);
+  return {
+    limit: usageLimitDetail(provider, input, model),
+    onCredits,
+    usageAllowed:
+      onCredits ||
+      hasUsableApiCredit(provider, input.nowMs) ||
+      provider.usageLimits?.usageAllowed !== false,
+  };
+}
+
 /** Checks a proposed automatic pick before ranking it or waiting for its usage to reset. */
 export function automaticAccountEligibility(
   provider: ServerProvider,
@@ -721,12 +734,7 @@ export function automaticAccountEligibility(
   const { funding, source } = autoFundingEvidence(provider, model, input);
   if (isPayPerUseAccount(provider)) return { kind: "metered" } as const;
   if (funding === "metered") return { kind: "metered" } as const;
-  const limit = usageLimitDetail(provider, input, model);
-  const onCredits = runsOnCredits(provider, input, model);
-  const usageAllowed =
-    onCredits ||
-    hasUsableApiCredit(provider, input.nowMs) ||
-    provider.usageLimits?.usageAllowed !== false;
+  const { limit, onCredits, usageAllowed } = usageStanding(provider, input, model);
   // A scoped reset cannot lift a separate account refusal whose end is unknown.
   const recovery =
     usageAllowed || knownLimitEnd(usageLimitDetail(provider, input)) !== null
@@ -1225,7 +1233,10 @@ export type LaunchFailover =
 interface LaunchInput {
   /** Recheck a queued selection only for exhaustion, preserving its other launch choices. */
   readonly queue?: {
+    /** The thread's last run on this account stopped on its usage limit. */
     readonly threadLimited: boolean;
+    /** Work that belongs to this account waits for it instead of moving. */
+    readonly staysOnAccount: boolean;
     readonly runtimeMode: RuntimeMode;
     readonly sameDriverOnly: boolean;
     readonly auto: boolean;
@@ -1590,11 +1601,23 @@ function routeQueuedLaunch(
 ): LaunchRoute {
   const { selection } = input;
   const current = input.providers.find((provider) => provider.instanceId === selection.instanceId);
-  if (!current || !input.settings.failoverLimitedThreads) return { selection, failover: null };
+  if (!input.settings.failoverLimitedThreads) return { selection, failover: null };
+  if (!current)
+    return {
+      selection,
+      failover: null,
+      ...(queue.threadLimited ? { queueBlocked: true as const } : {}),
+    };
   const end = accountLimitEnd(current, input, selection.model);
-  if (!queue.threadLimited && end === null) return { selection, failover: null };
+  // The account's own limits decide, not the thread's old failure: it can have room again.
+  if (
+    end === null &&
+    (!queue.threadLimited || runnableModel(current, { ...input, model: selection.model }) !== null)
+  )
+    return { selection, failover: null };
   const blocked = { selection, failover: null, queueBlocked: true } as const;
-  if (end !== null && end <= input.nowMs + MIN_FAILOVER_WAIT_MS) return blocked;
+  if (queue.staysOnAccount || (end !== null && end <= input.nowMs + MIN_FAILOVER_WAIT_MS))
+    return blocked;
   const target = autoLimitFailoverTarget({ ...input, queue, runtimeMode: queue.runtimeMode });
   if (!target || target.instanceId === current.instanceId) return blocked;
   const destination = input.providers.find((provider) => provider.instanceId === target.instanceId);
@@ -2265,10 +2288,14 @@ export function threadLimitStand(
   const wait = startedThreadWait(input);
   if (wait === null) return null;
   let sawFundingUnverified = false;
-  let sawCrossProviderLimited = false;
+  let sawOtherLimited = false;
   const observeEligibility = (_id: ProviderInstanceId, kind: AccountEligibility) => {
     if (kind === "funding_unverified") sawFundingUnverified = true;
-    else if (kind === "usage_limited") sawCrossProviderLimited = true;
+    else if (kind === "usage_limited") sawOtherLimited = true;
+  };
+  const noRoomReason = (): ProviderThreadLimitWaitReason => {
+    if (sawFundingUnverified) return "funding_unverified";
+    return sawOtherLimited ? "all_accounts_limited" : "no_other_accounts";
   };
   if (input.settings.failoverLimitedThreads) {
     const siblingSearch = {
@@ -2287,9 +2314,10 @@ export function threadLimitStand(
         !supportsRuntimeMode(provider, input.runtimeMode)
       )
         continue;
-      if (accountSearchEligibility(provider, siblingSearch).kind === "funding_unverified") {
-        sawFundingUnverified = true;
-      }
+      observeEligibility(
+        provider.instanceId,
+        accountSearchEligibility(provider, siblingSearch).kind,
+      );
     }
   }
   const seenAlternatives = new Set<ProviderInstanceId>();
@@ -2367,11 +2395,7 @@ export function threadLimitStand(
         driver: wait.driver,
         until,
         alternatives: [],
-        reason: sawFundingUnverified
-          ? "funding_unverified"
-          : sawCrossProviderLimited
-            ? "all_providers_limited"
-            : "no_other_accounts",
+        reason: noRoomReason(),
       };
     }
     const until = limitEndIso(wait.end);
@@ -2389,11 +2413,7 @@ export function threadLimitStand(
     ? "switching_off"
     : alternatives.length > 0
       ? "pinned_provider"
-      : sawFundingUnverified
-        ? "funding_unverified"
-        : sawCrossProviderLimited
-          ? "all_providers_limited"
-          : "no_other_accounts";
+      : noRoomReason();
   return {
     driver: wait.driver,
     until,
@@ -2931,11 +2951,7 @@ export const layer = Layer.effect(
       readonly projectRoots?: Map<ProjectId, string | null>;
     }) {
       if (input.cwd) return input.cwd;
-      if (
-        input.requesterThreadId !== undefined &&
-        Object.hasOwn(projections, "getThreadShell") &&
-        projections.getThreadShell !== undefined
-      ) {
+      if (input.requesterThreadId !== undefined) {
         const shell = yield* projections
           .getThreadShell(input.requesterThreadId)
           .pipe(
@@ -2948,7 +2964,7 @@ export const layer = Layer.effect(
       if (input.projectRoots?.has(input.projectId)) {
         return input.projectRoots.get(input.projectId) ?? null;
       }
-      if (projectStore === undefined || !Object.hasOwn(projectStore, "get")) return null;
+      if (projectStore === undefined) return null;
       const project = yield* projectStore
         .get(input.projectId)
         .pipe(
@@ -3007,12 +3023,7 @@ export const layer = Layer.effect(
             nowMs: input.nowMs,
             ...(input.creditAccess === undefined ? {} : { creditAccess: input.creditAccess }),
           };
-          const limit = usageLimitDetail(provider, limitInput, model);
-          const onCredits = runsOnCredits(provider, limitInput, model);
-          const usageAllowed =
-            onCredits ||
-            hasUsableApiCredit(provider, input.nowMs) ||
-            provider.usageLimits?.usageAllowed !== false;
+          const { limit, usageAllowed } = usageStanding(provider, limitInput, model);
           if (limit !== null || !usageAllowed) continue;
           pairs.set(`${provider.instanceId}\0${model}`, { provider, model });
         }

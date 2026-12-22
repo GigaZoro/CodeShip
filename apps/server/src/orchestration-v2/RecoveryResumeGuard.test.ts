@@ -4823,6 +4823,7 @@ describe("Orchestrator recovery guards end-to-end", () => {
               }),
               Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
               Layer.mock(AccountRouting.AccountRouting)({
+                workspaceFundingForThreads: () => Effect.succeed(new Map()),
                 releaseAllowedHolds: Effect.succeed(false),
                 creditAccess: () => Effect.succeed({ spent: new Map(), requesters: [] }),
               }),
