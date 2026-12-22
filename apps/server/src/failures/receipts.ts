@@ -35,8 +35,10 @@ interface LocalRow {
   recovered: string | null;
 }
 
-function category(row: LocalRow) {
+function category(row: LocalRow, effortRefusal: boolean) {
   if (row.recovered) return row.recovered === "usage_limit" ? "rotation" : row.class;
+  if (row.class === "tool_not_executed") return "metric";
+  if (effortRefusal || row.code === "option_not_supported") return "contract";
   if (row.code === "mcp_is_error") return "mcp";
   if (row.class === "required_operation_failed")
     return row.stage === "scheduled_final" ? "schedule" : "gate";
@@ -167,10 +169,7 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       attempt: local("attempt", row.attempt_id),
       chat: row.thread ? local("thread", row.thread) : null,
       account: exported.variant.account?.split(":")[1] ?? null,
-      kind:
-        !row.recovered && (refusal || row.code === "option_not_supported")
-          ? "contract"
-          : category(row),
+      kind: category(row, Boolean(refusal)),
       at: Date.parse(exported.firstSeen),
       config: row.config && /^[0-9a-f]{40}$/.test(row.config) ? row.config : null,
       build: row.build && /^[0-9a-f]{40}$/.test(row.build) ? row.build : null,
