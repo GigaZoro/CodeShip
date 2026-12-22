@@ -1029,6 +1029,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
         onSizeChanged: handleAnchorSizeChanged,
       }
     : undefined;
+  const maintainsScrollAtEnd =
+    liveFollowEnabled &&
+    !anchoredEndSpace &&
+    !citationPositioning &&
+    !(restoringThreadPosition && rememberedPosition?.atEnd === false) &&
+    fullscreenAppRowId === null;
   const maintainVisibleContentPosition = {
     data: true,
     size: true,
@@ -1080,6 +1086,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
     },
   );
 
+  const minimapScrollTopRef = useRef(0);
   const refreshMinimap = useStableCallback(() => {
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
@@ -1119,11 +1126,21 @@ const ConversationTimeline = memo(function ConversationTimeline({
     });
     // The exact bottom, not the follow re-arm zone: Next can still scroll inside that zone.
     const viewport = listRef.current?.getScrollableNode() ?? undefined;
+    const scrollTop = viewport?.scrollTop ?? 0;
+    const atBottom =
+      viewport !== undefined && viewport.scrollHeight - scrollTop - viewport.clientHeight <= 1;
+    // A streaming turn grows below the bottom until the smooth follow catches up. The list is
+    // still at its end then, or Next would switch on and off with every delta. A step up by the
+    // reader leaves the end, also a small one that keeps the follow armed.
+    const followingFromBottom =
+      maintainsScrollAtEnd &&
+      state.isFollowingEnd &&
+      minimapPosition.read().atEnd &&
+      scrollTop >= minimapScrollTopRef.current;
+    minimapScrollTopRef.current = scrollTop;
     minimapPosition.write({
       currentPromptIndex: nextCurrentIndex,
-      atEnd:
-        viewport !== undefined &&
-        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 1,
+      atEnd: atBottom || followingFromBottom,
     });
     refreshStickyPromptVisibility(state, visibleRange.start);
   });
@@ -1924,11 +1941,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
                 contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
                 maintainScrollAtEnd={
-                  citationPositioning ||
-                  (restoringThreadPosition && rememberedPosition?.atEnd === false) ||
-                  anchoredEndSpace ||
-                  !liveFollowEnabled ||
-                  fullscreenAppRowId !== null
+                  !maintainsScrollAtEnd
                     ? false
                     : isWorking &&
                         !syncing &&

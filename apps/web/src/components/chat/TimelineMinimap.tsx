@@ -35,7 +35,7 @@ function onMouseButtonsReleased(onRelease: () => void): () => void {
 export interface TimelineMinimapPosition {
   /** The prompt on screen, as an index into the minimap's prompts. */
   readonly currentPromptIndex: number | null;
-  /** Whether the list sits at its exact bottom. */
+  /** Whether the list sits at its exact bottom, or follows it down from there. */
   readonly atEnd: boolean;
 }
 

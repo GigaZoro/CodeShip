@@ -59,6 +59,8 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
 const GIT_STATUS_UPDATES = 20;
 const HISTORY_TURNS = 20;
 const STREAM_DELTAS = 30;
+// Frames the browser paints after each delta: none on a fast machine, several on a loaded one.
+const STREAM_FRAMES_PER_DELTA = [0, 2, 4];
 const TYPED_TEXT = "fix the flaky tests!";
 const TERMINAL_UPDATES = 20;
 const SIDEBAR_ROW_COUNT = 300;
@@ -88,6 +90,8 @@ async function quiet() {
     { interval: 100, timeout: 15_000 },
   );
 }
+
+const nextFrame = () => new Promise((resolve) => requestAnimationFrame(resolve));
 
 const threadPath = (threadId: ThreadId) => `/${ENVIRONMENT_ID}/${threadId}`;
 const lastAnswer = (threadId: ThreadId) =>
@@ -156,7 +160,7 @@ it("app-mount-thread", async () => {
   await report("app-mount-thread", [stopCounting()]);
 });
 
-it("app-stream-assistant-turn", async () => {
+async function streamAssistantTurn(framesPerDelta: number): Promise<RenderReport> {
   await using _app = await openThread(LIVE);
   expect(isThreadSubscribed(LIVE)).toBe(true);
   const live = runningRun(LIVE, "live-run", HISTORY_TURNS + 1, "live-user");
@@ -185,20 +189,35 @@ it("app-stream-assistant-turn", async () => {
           ),
         }),
       );
+      for (let frame = 0; frame < framesPerDelta; frame++) await nextFrame();
     }
     await expect
       .element(page.getByText(`word${STREAM_DELTAS - 1}`, { exact: false }))
       .toBeVisible();
   });
+  const paced = `${framesPerDelta} frames per delta`;
   // Only the streaming row changes. The timeline renders once for the new item, not per delta,
   // and history rows not at all. The scroll the stream drives (the new turn's anchor animation
   // and the follow) reaches the minimap's own store, so its frame timing adds no timeline render.
-  expect(counted.components.ConversationTimeline).toBe(1);
-  expect(counted.components.UserTimelineRow).toBeUndefined();
-  expect(counted.components.AssistantTimelineRow).toBe(STREAM_DELTAS);
+  expect(counted.components.ConversationTimeline, paced).toBe(1);
+  expect(counted.components.UserTimelineRow, paced).toBeUndefined();
+  expect(counted.components.AssistantTimelineRow, paced).toBe(STREAM_DELTAS);
   // Each delta adds a paragraph block, and only that block renders; finished blocks keep theirs.
-  expect(counted.components.MarkdownSource).toBe(STREAM_DELTAS);
-  await report("app-stream-assistant-turn", [counted], { commits: false });
+  expect(counted.components.MarkdownSource, paced).toBe(STREAM_DELTAS);
+  // The follow stays at the end however many frames it takes, so the minimap renders for the new
+  // turn only, not each time the scroll catches up with a delta.
+  expect(counted.components.TimelineMinimap, paced).toBeLessThanOrEqual(3);
+  return counted;
+}
+
+// One budget for every pace: the slowest machine must stay within it too.
+it("app-stream-assistant-turn", async () => {
+  const counted: Array<RenderReport> = [];
+  for (const framesPerDelta of STREAM_FRAMES_PER_DELTA) {
+    counted.push(await streamAssistantTurn(framesPerDelta));
+  }
+  const most = counted.reduce((a, b) => (b.renders > a.renders ? b : a));
+  await report("app-stream-assistant-turn", [most], { commits: false });
 });
 
 it("app-terminal-updates-in-other-thread", async () => {

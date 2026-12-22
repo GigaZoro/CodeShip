@@ -917,6 +917,56 @@ describe("MessagesTimeline messages", () => {
     });
   });
 
+  it("keeps the minimap's next turn button off while the list follows a streaming turn", async () => {
+    setup();
+    const props = { ...baseProps(), isWorking: true };
+    const history = Array.from({ length: 16 }, (_, index) => [
+      message(`Question ${index}`, {}, `user-${index}`),
+      message(`Answer ${index}`, { role: "assistant" }, `assistant-${index}`),
+    ]).flat();
+    const streamed = (paragraphs: number) => [
+      ...history.slice(0, -1),
+      message("Streamed reply\n\n".repeat(paragraphs), { role: "assistant" }, "streamed"),
+    ];
+    await using screen = await renderTimeline(streamed(1), props);
+    const viewport = props.listRef.current!.getScrollableNode()!;
+    const distanceFromEnd = () =>
+      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+    await vi.waitFor(() => {
+      expect(viewport.scrollTop).toBeGreaterThan(0);
+      expect(distanceFromEnd()).toBeLessThan(2);
+      expect(screen.button("Previous turn")).not.toBeDisabled();
+      expect(screen.button("Next turn")).toBeDisabled();
+    });
+
+    let furthest = 0;
+    viewport.addEventListener("scroll", () => {
+      furthest = Math.max(furthest, distanceFromEnd());
+    });
+    let enabled = 0;
+    const next = screen.button("Next turn");
+    const watch = new MutationObserver(() => {
+      if (!next.hasAttribute("disabled")) enabled++;
+    });
+    watch.observe(next, { attributeFilter: ["disabled"] });
+    for (let paragraphs = 2; paragraphs <= 6; paragraphs++) {
+      const height = viewport.scrollHeight;
+      await screen.rerender(<MessagesTimeline {...props} timelineEntries={streamed(paragraphs)} />);
+      await vi.waitFor(() => {
+        expect(viewport.scrollHeight).toBeGreaterThan(height);
+        expect(distanceFromEnd()).toBeLessThan(2);
+      });
+    }
+    // The smooth follow was behind the new text, or this test proves nothing.
+    expect(furthest).toBeGreaterThan(2);
+    expect(enabled).toBe(0);
+    expect(screen.button("Next turn")).toBe(next);
+
+    viewport.scrollTop -= 30;
+    await vi.waitFor(() => expect(next).not.toBeDisabled());
+    watch.disconnect();
+  });
+
   it("keeps the minimap off the copy button when the chat lane is shifted left", async () => {
     setup();
     const pageSize = { width: window.innerWidth, height: window.innerHeight };
