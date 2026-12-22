@@ -949,10 +949,14 @@ provider, account, model and effort. You can also choose Auto as the default for
 threads, for a scheduled task or for a delegated role. An agent can start a thread in
 Auto, as can `t3 thread start --auto`. There is nothing to configure.
 
-Auto checks which accounts can run the request in this project and runs the strongest
-model each provider offers at extra-high effort: Gemini Neon on Antigravity, Claude Opus
-on Claude and GPT Astra on Codex. Other providers can participate with an eligible model
-from their own catalog. Naming a model or effort keeps that requirement.
+Auto checks which accounts can run the request in this project. On Codex it prefers
+GPT-6.3 Astra or a newer Astra. It uses low effort for fast tasks, medium for routine
+work, high for complex tasks and reviews, and extra high for frontier work or tasks
+that require a deep minimum. If Astra runs out of allowance, Auto can use an earlier
+eligible model that meets the minimum. Naming a model or effort keeps that requirement.
+
+Auto uses extra-high effort for Gemini Neon on Antigravity and Claude Opus on Claude.
+Other providers can participate with an eligible model from their own catalog.
 
 Auto reads the usage left and reset times of each account. It spends allowance that
 resets soonest first, so usage does not expire unused, and balances new work so providers

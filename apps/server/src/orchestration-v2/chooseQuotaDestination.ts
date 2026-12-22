@@ -35,6 +35,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import {
   autoDiagnosticModel,
+  autoEffortTier,
   autoFundingEvidence,
   automaticAccountEligibility,
   type AutoQuotaCandidateContext,
@@ -220,6 +221,7 @@ function selectionsForSeat(
   seat?: ProviderWorkflowParticipant,
   required: NonNullable<ModelSelection["options"]> = [],
   includeTierAlternatives = false,
+  effortTier = autoEffortTier(undefined, seat?.role),
 ) {
   const selections: ModelSelection[] = [];
   if (new Set(required.map((option) => option.id)).size !== required.length) return selections;
@@ -265,6 +267,7 @@ function selectionsForSeat(
           funded,
           options,
           includeTierAlternatives,
+          effortTier,
         ))
           append(profile);
         continue;
@@ -283,7 +286,13 @@ function selectionsForSeat(
       if (!supportsNativeAutoOptions(model, options)) continue;
       const defaults =
         model.slug === base?.model
-          ? resolveQuotaAwareAutoProfiles(account, (slug) => slug === model.slug)[0]?.options
+          ? resolveQuotaAwareAutoProfiles(
+              account,
+              (slug) => slug === model.slug,
+              [],
+              false,
+              effortTier,
+            )[0]?.options
           : undefined;
       const merged = new Map((defaults ?? []).map((o) => [o.id, o]));
       for (const option of options) merged.set(option.id, option);
@@ -675,6 +684,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     seat,
     options.requiredOptions,
     capabilityTier !== undefined || minTier !== undefined,
+    autoEffortTier(options.routingConstraints, role),
   ).filter((selection) => {
     const provider = context.providers.find((p) => p.instanceId === selection.instanceId)!;
     if (options.accepts && !options.accepts(provider, selection)) return false;

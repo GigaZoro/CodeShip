@@ -1,4 +1,5 @@
 import { usageAccountKey } from "@t3tools/provider-core/server/usageLimits";
+import { prefersTieredAutoModel } from "@t3tools/shared/serverSettings";
 import { ACTIVE_RUN_HEADROOM_PENALTY } from "@t3tools/shared/usageLimits";
 import {
   rankQuota,
@@ -168,8 +169,19 @@ export function quotaRanking(
   requestId?: string,
 ): QuotaRanking {
   const pools = new Map<string, number>();
+  // Only drivers with a tiered model need a request-local group in the replay.
+  const preferred = new Set(
+    candidates.filter(({ entitlement, route }) =>
+      prefersTieredAutoModel(entitlement.driver, route.selection.model),
+    ),
+  );
+  const groups = new Map<AutoQuotaEntitlement["driver"], number>();
+  for (const { entitlement } of preferred) {
+    if (!groups.has(entitlement.driver)) groups.set(entitlement.driver, groups.size);
+  }
   const rows = candidates.map((candidate, index) => {
     const { entitlement, route, facts, budgets } = candidate;
+    const group = groups.get(entitlement.driver);
     const signature = quotaPoolSignature(candidate);
     const pool = pools.get(signature) ?? pools.size;
     pools.set(signature, pool);
@@ -183,6 +195,9 @@ export function quotaRanking(
       signIn: facts.needsSignIn,
       sameDriver: entitlement.driver === reviewOfDriver,
       tierDistance: tierDistance?.(candidate) ?? 0,
+      ...(group === undefined
+        ? {}
+        : { modelPreference: { group, preferred: preferred.has(candidate) } }),
       expiringPlanResetMs: route.expiringPlanResetMs ?? null,
       settled:
         facts.knownChargePath &&
