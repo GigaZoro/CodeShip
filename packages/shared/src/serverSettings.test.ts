@@ -1426,6 +1426,32 @@ describe("quotaAwareAutoProfiles", () => {
     expect(resolveQuotaAwareAutoProfile(destination)?.model).toBe("claude-opus-5-9");
   });
 
+  it("never synthesizes missing or prompt-injected Codex effort", () => {
+    const descriptor = select("reasoningEffort", ["medium", "xhigh"]);
+    const destination = account("codex", [
+      model("gpt-6.3-astra", [{ ...descriptor, promptInjectedValues: ["medium"] }]),
+    ]);
+    for (const tier of ["fast", "standard"] as const) {
+      expect(
+        resolveQuotaAwareAutoProfiles(destination, undefined, [], true, tier)[0]?.options,
+      ).toEqual([{ id: "reasoningEffort", value: "xhigh" }]);
+    }
+  });
+
+  it("uses the requested native Astra effort even without a native xhigh option", () => {
+    const destination = account("codex", [
+      model("gpt-6.3-astra", [select("reasoningEffort", ["low", "medium", "high"])]),
+    ]);
+    expect(resolveQuotaAwareAutoProfiles(destination, undefined, [], true, "deep")).toEqual([
+      {
+        instanceId: destination.instanceId,
+        model: "gpt-6.3-astra",
+        options: [{ id: "reasoningEffort", value: "high" }],
+      },
+    ]);
+    expect(resolveQuotaAwareAutoProfiles(destination, undefined, [], true, "frontier")).toEqual([]);
+  });
+
   it("dispatches opaque Neon IDs only when the provider identifies their family", () => {
     const options = [select("thinking_level", ["xhigh"])];
     const models = [

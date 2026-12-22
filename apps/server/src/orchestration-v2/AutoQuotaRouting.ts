@@ -216,6 +216,10 @@ export const layer = Layer.effect(
                 input.accepts(provider, selection)
             : input.accepts,
           ...(input.requiredOptions?.length ? { requiredOptions: input.requiredOptions } : {}),
+          effortTier: AccountRouting.autoEffortTier(
+            input.routingConstraints,
+            input.role ?? input.linkedSeat?.participant.role,
+          ),
           includeTierAlternatives:
             input.routingConstraints?.capabilityTier !== undefined ||
             input.routingConstraints?.minTier !== undefined,

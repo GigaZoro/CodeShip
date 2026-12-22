@@ -778,6 +778,7 @@ const selectAccount = (
     cwd: "/project",
     registered: new Set([account.instanceId]),
     requiredOptions: options,
+    effortTier: AccountRouting.autoEffortTier(routingConstraints),
     includeTierAlternatives:
       routingConstraints?.capabilityTier !== undefined || routingConstraints?.minTier !== undefined,
   };
@@ -1103,6 +1104,116 @@ it("reads vendor families across driver kinds and multi-vendor model slugs", () 
   expect(excludes("anthropic", "opencode", "anthropic/claude-sonnet-4-5")).toBe(true);
   expect(excludes("grok", "opencode", "xai/grok-4")).toBe(true);
 });
+
+const codexCatalog = (): ServerProvider => ({
+  ...provider("codex"),
+  models: ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.2-astra", "gpt-6.3-astra"].map((slug) => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "reasoningEffort",
+          label: "Reasoning effort",
+          type: "select",
+          options: ["low", "medium", "high", "xhigh", "max", "ultra"].map((id) => ({
+            id,
+            label: id,
+          })),
+        },
+      ],
+    },
+  })),
+});
+
+it.effect("matches Astra effort to the request without overriding explicit selections", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = codexCatalog();
+    const effort = (value: string) => [{ id: "reasoningEffort", value }];
+    for (const [routing, expected] of [
+      [{}, "medium"],
+      [{ capabilityTier: "fast" }, "low"],
+      [{ capabilityTier: "standard" }, "medium"],
+      [{ capabilityTier: "deep" }, "high"],
+      [{ capabilityTier: "frontier" }, "xhigh"],
+      [{ capabilityTier: "fast", minTier: "standard" }, "medium"],
+      [{ capabilityTier: "fast", minTier: "deep" }, "xhigh"],
+    ] as const) {
+      const choice = yield* selectAccount(account, [], undefined, undefined, routing);
+      expect.soft(choice).toMatchObject({
+        kind: "selected",
+        decision: { selection: { model: "gpt-6.3-astra", options: effort(expected) } },
+      });
+    }
+    const review = yield* chooseQuotaDestination(
+      {
+        ...context,
+        providers: [account],
+        executableInstanceIds: new Set([account.instanceId]),
+        selections: [{ instanceId: account.instanceId, model: "gpt-6.3-astra" }],
+      },
+      "delegated",
+      { role: "review" },
+    );
+    expect(review).toMatchObject({
+      kind: "selected",
+      decision: { selection: { model: "gpt-6.3-astra", options: effort("high") } },
+    });
+    const pinned = yield* selectAccount(account, [], "gpt-6.3-astra", undefined, {
+      capabilityTier: "fast",
+    });
+    expect(pinned).toMatchObject({
+      kind: "selected",
+      decision: { selection: { model: "gpt-6.3-astra", options: effort("low") } },
+    });
+    for (const model of [undefined, "gpt-6.2-sol"]) {
+      const choice = yield* selectAccount(account, effort("ultra"), model, undefined, {
+        capabilityTier: "standard",
+      });
+      expect(choice).toMatchObject({
+        kind: "selected",
+        decision: { selection: { model: model ?? "gpt-6.3-astra", options: effort("ultra") } },
+      });
+    }
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("uses the preceding Astra when the newest model alone has exhausted its allowance", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = codexCatalog();
+    const limits = account.usageLimits!;
+    const choice = yield* selectAccount(
+      {
+        ...account,
+        usageLimits: {
+          ...limits,
+          windows: [
+            ...limits.windows,
+            {
+              ...limits.windows[0]!,
+              id: "model-limit",
+              scope: { models: ["gpt-6.3-astra"] },
+              usedPercent: 100,
+            },
+          ],
+        },
+      },
+      [],
+      undefined,
+      undefined,
+      { capabilityTier: "deep", minTier: "deep" },
+    );
+    expect(choice).toMatchObject({
+      kind: "selected",
+      decision: { selection: { model: "gpt-6.2-astra" } },
+    });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
 
 it.effect("honors Auto routing constraints over native profiles with available allowance", () =>
   Effect.gen(function* () {
