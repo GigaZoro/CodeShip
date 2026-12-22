@@ -403,6 +403,18 @@ interface AdmissionTarget {
 /** What a start with no repository is checked against for the machine gate. */
 const NO_REPOSITORY_TARGET: AdmissionTarget = { keys: [], workspaceRoot: "" };
 
+export function formatBatchLimitReason(
+  decision: Pick<RepoConcurrencyDecision, "limit" | "batchLimit" | "requestedCount">,
+): string {
+  if (decision.limit === 0) {
+    return "This machine has no implementation seats configured.";
+  }
+  if (decision.batchLimit === 0) {
+    return "This chat's own turn uses the only available implementation seat or repository slot, so it cannot hold a place to wake and start another implementation.";
+  }
+  return `This request needs ${decision.requestedCount} implementation slots. Split it into batches of at most ${decision.batchLimit}.`;
+}
+
 export function formatRepoConcurrencyFailure(
   decision: RepoConcurrencyDecision,
   options?: {
@@ -426,12 +438,7 @@ export function formatRepoConcurrencyFailure(
   if (decision.batchLimit !== undefined) {
     return new OrchestratorMcpFailure({
       code: "repo_capacity_full",
-      message:
-        decision.limit === 0
-          ? "This machine has no implementation seats configured. No place was reserved."
-          : decision.batchLimit === 0
-            ? "This chat's own turn uses the only available implementation seat or repository slot, so it cannot hold a place to wake and start another implementation. No place was reserved."
-            : `This request needs ${decision.requestedCount} implementation slots. Split it into batches of at most ${decision.batchLimit}. No place was reserved.`,
+      message: `${formatBatchLimitReason(decision)} No place was reserved.`,
     });
   }
   const holders = decision.breakdown.flatMap((entry) => {
@@ -1432,15 +1439,26 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         readRepositoryIdentity,
       }).pipe(Effect.map((wake) => ({ place, wake }))),
     );
-    const seats = aheadWithWake.reduce(
-      (sum, { place, wake }) =>
-        RepoSlotReservations.holdsSeat(place) ? sum + place.seats + wake.seats : sum,
-      0,
-    );
-    const localSlots = aheadWithWake.reduce(
-      (sum, { place, wake }) => (overlaps(place) ? sum + place.slots + wake.slots : sum),
-      0,
-    );
+    const seenSeatRequesters = new Set<ThreadId>();
+    const seenSlotRequesters = new Set<ThreadId>();
+    let seats = 0;
+    let localSlots = 0;
+    for (const { place, wake } of aheadWithWake) {
+      if (RepoSlotReservations.holdsSeat(place)) {
+        seats += place.seats;
+        if (wake.seats > 0 && !seenSeatRequesters.has(place.requesterThreadId)) {
+          seenSeatRequesters.add(place.requesterThreadId);
+          seats += wake.seats;
+        }
+      }
+      if (overlaps(place)) {
+        localSlots += place.slots;
+        if (wake.slots > 0 && !seenSlotRequesters.has(place.requesterThreadId)) {
+          seenSlotRequesters.add(place.requesterThreadId);
+          localSlots += wake.slots;
+        }
+      }
+    }
     const peerAhead = (other: OrchestratorMcpSlotReservation) => {
       if (!overlaps(other) || !(Date.parse(other.expiresAt) > nowMs)) return false;
       const peerSinceMs = Date.parse(other.since);
@@ -2227,9 +2245,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         if (feasibility.exceedsRaw || feasibility.exceedsForRequester) {
           return {
             ...decision,
-            batchLimit: feasibility.exceedsRaw
-              ? feasibility.rawBatchLimit
-              : feasibility.effectiveBatchLimit,
+            batchLimit: feasibility.effectiveBatchLimit,
           };
         }
       }
@@ -2279,12 +2295,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       return decision;
     }
     const feasibility = yield* checkFeasibility(input, needed, targets);
-    if (feasibility.exceedsRaw) {
-      return { ...decision, batchLimit: feasibility.rawBatchLimit };
-    }
-    if (feasibility.exceedsForRequester) {
+    if (feasibility.exceedsRaw || feasibility.exceedsForRequester) {
       if (input.priority === "blocker") {
         return { ...decision, batchLimit: feasibility.effectiveBatchLimit };
+      }
+      if (feasibility.exceedsRaw) {
+        return { ...decision, batchLimit: feasibility.rawBatchLimit };
       }
       return { ...decision, cannotHoldPlace: true as const };
     }

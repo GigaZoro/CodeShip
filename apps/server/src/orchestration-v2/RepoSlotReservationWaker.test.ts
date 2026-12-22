@@ -245,43 +245,51 @@ describe("RepoSlotReservationWaker", () => {
     },
   );
 
-  it.effect("drops a stored reservation whose requirements no longer fit the machine", () => {
-    const dispatched: Array<OrchestrationV2ServerCommand> = [];
-    const layer = Layer.mergeAll(
-      RepoConcurrencyAdmission.layerTest(() =>
-        Effect.succeed({
-          allowed: false,
-          activeCount: 1,
-          requestedCount: 2,
-          limit: 1,
-          batchLimit: 0,
-          repoKey: REQUEST.repositoryKeys[0]!,
-          breakdown: [],
-          gateFailure: "machine_full" as const,
-        }),
-      ),
-      Layer.mock(ProjectionStore.ProjectionStoreV2)({
-        getThreadShell: () =>
-          Effect.succeed({ archivedAt: null } as unknown as OrchestrationV2ThreadShell),
-      }),
-      Layer.mock(Orchestrator.OrchestratorV2)({
-        dispatch: (command) =>
-          Effect.sync(() => {
-            dispatched.push(command);
-            return { sequence: dispatched.length, storedEvents: [] };
+  it.effect(
+    "drops a stored reservation and wakes its chat when current capacity can no longer fit it",
+    () => {
+      const dispatched: Array<OrchestrationV2ServerCommand> = [];
+      const layer = Layer.mergeAll(
+        RepoConcurrencyAdmission.layerTest(() =>
+          Effect.succeed({
+            allowed: false,
+            activeCount: 1,
+            requestedCount: 3,
+            limit: 3,
+            batchLimit: 2,
+            repoKey: REQUEST.repositoryKeys[0]!,
+            breakdown: [],
           }),
-      }),
-    ).pipe(Layer.provideMerge(RepoSlotReservations.layerMemory));
-    return Effect.gen(function* () {
-      const reservations = yield* RepoSlotReservations.RepoSlotReservations;
-      yield* reservations.register(REQUEST, 0);
+        ),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThreadShell: () =>
+            Effect.succeed({ archivedAt: null } as unknown as OrchestrationV2ThreadShell),
+        }),
+        Layer.mock(Orchestrator.OrchestratorV2)({
+          dispatch: (command) =>
+            Effect.sync(() => {
+              dispatched.push(command);
+              return { sequence: dispatched.length, storedEvents: [] };
+            }),
+        }),
+      ).pipe(Layer.provideMerge(RepoSlotReservations.layerMemory));
+      return Effect.gen(function* () {
+        const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+        yield* reservations.register(REQUEST, 0);
 
-      yield* sweepOnce;
+        yield* sweepOnce;
 
-      assert.deepEqual(yield* reservations.list, []);
-      assert.deepEqual(dispatched, []);
-    }).pipe(Effect.provide(layer));
-  });
+        assert.deepEqual(yield* reservations.list, []);
+        assert.strictEqual(dispatched.length, 1);
+        const [wake] = dispatched;
+        assert.strictEqual(wake?.type === "message.dispatch" && wake.threadId, REQUESTER);
+        assert.match(
+          wake?.type === "message.dispatch" ? wake.text : "",
+          /no longer fits the current capacity.*Split it into batches of at most 2/,
+        );
+      }).pipe(Effect.provide(layer));
+    },
+  );
 });
 
 describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
@@ -319,7 +327,11 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
     deletedAt: null,
   });
 
-  const makeLiveHarness = (input: { readonly seats?: string; readonly peerRepoCount?: number }) => {
+  const makeLiveHarness = (input: {
+    readonly seats?: string;
+    readonly limit?: number;
+    readonly peerRepoCount?: number;
+  }) => {
     const dispatched: Array<OrchestrationV2ServerCommand> = [];
     const threads = new Map<ThreadId, OrchestrationV2AppThread>();
     const activeWorkspaces: Array<ProjectionStore.ActiveTurnWorkspace> = [];
@@ -465,10 +477,9 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
     );
     const layer = Layer.mergeAll(
       baseDeps,
-      RepoConcurrencyAdmission.layerLive().pipe(
-        Layer.provideMerge(RepoSlotReservations.layerMemory),
-        Layer.provide(baseDeps),
-      ),
+      RepoConcurrencyAdmission.layerLive(
+        input.limit === undefined ? undefined : { limit: input.limit },
+      ).pipe(Layer.provideMerge(RepoSlotReservations.layerMemory), Layer.provide(baseDeps)),
     );
     return { dispatched, addThread, startTurn, stopTurn, layer };
   };
@@ -672,5 +683,92 @@ describe("RepoSlotReservationWaker with live RepoConcurrencyAdmission", () => {
         assert.deepEqual(yield* reservations.list, []);
       }).pipe(Effect.provide(harness.layer), withIsolatedMachineChecks);
     },
+  );
+
+  it.effect(
+    "wakes the chat with the new batch limit when the repository cap drops or seats become 0 while a reservation waits",
+    () =>
+      Effect.gen(function* () {
+        // 1. Cap drops from 4 to 3 while an implementation chat waits for a 3-slot batch ->
+        // requester + 3 slots = 4 > 3, so waker drops the place and wakes the chat with batchLimit 2.
+        const capFour = makeLiveHarness({ limit: 4 });
+        const capThree = makeLiveHarness({ limit: 3 });
+        const busy = ThreadId.make("thread:busy-cap-drop");
+        const blocker = ThreadId.make("thread:blocker-batch");
+        for (const h of [capFour, capThree]) {
+          h.addThread(busy, { projectId: PROJECT });
+          h.addThread(blocker, { projectId: PROJECT });
+          h.startTurn(busy);
+          h.startTurn(blocker);
+        }
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+          const refused = yield* admission.withReservation(
+            {
+              projectId: PROJECT,
+              requesterThreadId: blocker,
+              priority: "blocker",
+              requestedCount: 3,
+              scopeKey: "AB#13471",
+            },
+            () => Effect.void,
+          );
+          assert.isFalse(refused.admitted);
+          assert.strictEqual((yield* reservations.list).length, 1);
+
+          capThree.stopTurn(blocker);
+          yield* sweepOnce.pipe(
+            Effect.provide(capThree.layer),
+            Effect.provideService(RepoSlotReservations.RepoSlotReservations, reservations),
+          );
+
+          assert.deepEqual(yield* reservations.list, []);
+          assert.strictEqual(capThree.dispatched.length, 1);
+          const [wake] = capThree.dispatched;
+          assert.match(
+            wake?.type === "message.dispatch" ? wake.text : "",
+            /no longer fits the current capacity.*Split it into batches of at most 2/,
+          );
+        }).pipe(Effect.provide(capFour.layer), withIsolatedMachineChecks);
+
+        // 2. Machine seats become 0 -> waker drops the waiting place and tells the chat.
+        const seatsTwo = makeLiveHarness({ seats: "2" });
+        const seatsZero = makeLiveHarness({ seats: "0" });
+        const busy2 = ThreadId.make("thread:busy-seats-zero");
+        const blocker2 = ThreadId.make("thread:blocker-seats-zero");
+        for (const h of [seatsTwo, seatsZero]) {
+          h.addThread(busy2, { projectId: OTHER_PROJECT });
+          h.addThread(blocker2, { projectId: PROJECT, worktreePath: "/wt/seats-zero" });
+          h.startTurn(busy2);
+          h.startTurn(blocker2);
+        }
+        yield* Effect.gen(function* () {
+          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+          const refused = yield* admission.withReservation(
+            { projectId: PROJECT, requesterThreadId: blocker2, priority: "blocker" },
+            () => Effect.void,
+          );
+          assert.isFalse(refused.admitted);
+          assert.strictEqual((yield* reservations.list).length, 1);
+
+          seatsZero.stopTurn(blocker2);
+          yield* sweepOnce.pipe(
+            Effect.provide(seatsZero.layer),
+            Effect.provideService(RepoSlotReservations.RepoSlotReservations, reservations),
+          );
+
+          assert.deepEqual(yield* reservations.list, []);
+          assert.strictEqual(seatsZero.dispatched.length, 1);
+          const [wake] = seatsZero.dispatched;
+          assert.match(
+            wake?.type === "message.dispatch" ? wake.text : "",
+            /no implementation seats configured/,
+          );
+        }).pipe(Effect.provide(seatsTwo.layer), withIsolatedMachineChecks);
+      }),
   );
 });
