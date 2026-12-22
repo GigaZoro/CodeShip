@@ -5,6 +5,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import { expect, it } from "@effect/vitest";
+import { afterEach, vi } from "vite-plus/test";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { linkDirectory } from "@t3tools/shared/testing/symlinks";
 import { isDarwinHost, isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
@@ -34,8 +35,8 @@ import { makeDriverHoldingIndexRefresh } from "../vcs/GitVcsDriverCore.testkit.t
 import { workspacePathOverlaps } from "./workspaceLease.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { WORKTREE_RELEASE_DIRECTORY } from "../config.ts";
-import { BackupLinks } from "./worktreeBackup.ts";
-import { isSetupCacheError, savedCacheDigest } from "./setupCacheBackup.ts";
+import { BackupLinks, isWorktreeEntryError } from "./worktreeBackup.ts";
+import { savedCacheDigest } from "./setupCacheBackup.ts";
 import {
   WorktreeOwnershipStore,
   layer as WorktreeOwnershipStoreLayer,
@@ -58,6 +59,35 @@ import {
   releaseHold,
   releasedWorktree,
 } from "./worktreeRelease.ts";
+
+const inspector = vi.hoisted(() => ({ timesOut: false }));
+
+// The metadata inspector's own limit is 3 minutes; this gives its caller the error Node reports
+// when the limit kills the inspector.
+vi.mock("node:child_process", async (importOriginal) => {
+  const { promisify } = await import("node:util");
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  const run = promisify(actual.execFile);
+  const execFile = Object.assign(
+    (...args: Parameters<typeof actual.execFile>) => actual.execFile(...args),
+    {
+      [promisify.custom]: (...args: Parameters<typeof run>) =>
+        inspector.timesOut && args[0] === "/usr/bin/python3"
+          ? Promise.reject(
+              Object.assign(new Error("Command failed: /usr/bin/python3"), {
+                killed: true,
+                signal: "SIGTERM",
+              }),
+            )
+          : run(...args),
+    },
+  );
+  return { ...actual, execFile };
+});
+
+afterEach(() => {
+  inspector.timesOut = false;
+});
 
 const layerWorktreeReleaseTest = Layer.merge(
   layerRealGit,
@@ -670,6 +700,8 @@ it("the ship skill confirms a queued release through release-queue, not a reques
     namesRequestDirectory: releaseStep.includes(WORKTREE_RELEASE_DIRECTORY),
     handlesInventoryRefusal:
       releaseStep.includes("Could not safely inspect all ignored files") &&
+      releaseStep.includes("Could not preserve ignored files by hard link or independent copy") &&
+      releaseStep.includes("Independent backup no longer matches the original files") &&
       releaseStep.includes("publishes no release request") &&
       !releaseStep.includes("`Could not safely inspect all ignored files` wrote nothing") &&
       releaseStep.includes("Retained unpublished worktree backup") &&
@@ -2186,11 +2218,8 @@ it.live(
           (error: unknown) => error,
         ),
       );
-      expect(isSetupCacheError(seedCacheError)).toBe(true);
-      if (isSetupCacheError(seedCacheError)) {
-        expect(seedCacheError.detail).toBe("Saved cache exceeds entry limit");
-        expect(seedCacheError.relativePath).toBeUndefined();
-      }
+      expect(seedCacheError).toMatchObject({ safeReason: "Saved cache exceeds entry limit" });
+      expect(isWorktreeEntryError(seedCacheError)).toBe(false);
 
       const bigCacheError = yield* Effect.promise(() =>
         savedCacheDigest(
@@ -2204,11 +2233,11 @@ it.live(
           (error: unknown) => error,
         ),
       );
-      expect(isSetupCacheError(bigCacheError)).toBe(true);
-      if (isSetupCacheError(bigCacheError)) {
-        expect(bigCacheError.detail).toBe("Saved cache exceeds entry limit");
-        expect(bigCacheError.relativePath).toBe("node_modules/.cache");
-      }
+      expect(isWorktreeEntryError(bigCacheError)).toBe(true);
+      expect(bigCacheError).toMatchObject({
+        relativePath: "node_modules/.cache",
+        cause: { safeReason: "Saved cache exceeds entry limit" },
+      });
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
@@ -2294,6 +2323,236 @@ it.live(
       }
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
+
+/** Refuses a release and returns what its user, its trace and its log get to see. */
+const refusedRelease = (
+  fixture: Parameters<typeof queueRelease>[0],
+  links: typeof BackupLinks.Service,
+) =>
+  Effect.gen(function* () {
+    const spans: Tracer.NativeSpan[] = [];
+    const tracer = Tracer.make({
+      span: (options) => {
+        const span = new Tracer.NativeSpan(options);
+        spans.push(span);
+        return span;
+      },
+    });
+    const logged: string[] = [];
+    const failure = yield* Effect.flip(
+      queueRelease(fixture, "finished", { saveIgnored: true }).pipe(
+        Effect.provideService(BackupLinks, links),
+        Effect.provideService(Tracer.Tracer, tracer),
+        Effect.provide(
+          Logger.layer(
+            [
+              Logger.make(({ message }) => {
+                logged.push(JSON.stringify(message));
+              }),
+            ],
+            { mergeWithExisting: false },
+          ),
+        ),
+      ),
+    );
+    const span = spans.find(({ name }) => name === "WorktreeRelease.inspectIgnored");
+    const refusal = (key: string) => span?.attributes.get(`worktreeRelease.refusal.${key}`);
+    return {
+      tag: failure._tag,
+      message: failure.message,
+      span: { operation: refusal("operation"), check: refusal("check"), path: refusal("path") },
+      retained: logged.filter((entry) => entry.includes("Retained unpublished worktree backup")),
+    };
+  });
+
+const couldNotSave = "Could not preserve ignored files by hard link or independent copy: ";
+const savedFileSpan = { operation: "capture", check: "file-backup", path: '"dist/bundle.js"' };
+const moveThenRetry =
+  "or move it outside the checkout, then retry release-worktree with --save-ignored (or omit --save-ignored / pass --no-save-ignored only if the remaining checkout has no ignored files outside verified setup output).";
+
+const ignoredBundle = Effect.gen(function* () {
+  const fixture = yield* sealedCheckout();
+  const { fs, path, checkout } = fixture;
+  const bundle = path.join(checkout, "dist", "bundle.js");
+  yield* fs.makeDirectory(path.dirname(bundle));
+  yield* fs.writeFileString(bundle, "output");
+  return { ...fixture, bundle };
+});
+
+it.live(
+  "a file the operating system refuses to link names itself, the error and who may link",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* ignoredBundle;
+      const refused = yield* refusedRelease(fixture, {
+        limit: async () => 10n,
+        link: async (source, target) => {
+          if (source !== fixture.bundle) return NodeFSP.link(source, target);
+          throw Object.assign(
+            new Error(`EPERM: operation not permitted, link '${source}' -> '${String(target)}'`),
+            { code: "EPERM" },
+          );
+        },
+      });
+      expect(refused).toEqual({
+        tag: "WorktreeBackupError",
+        message: `${couldNotSave}could not back up "dist/bundle.js" (EPERM: operation not permitted). Give "dist/bundle.js" to the account that runs this command with chown and clear any immutable flag, ${moveThenRetry}`,
+        span: savedFileSpan,
+        retained: [],
+      });
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("an unreadable hard-link limit names the probe instead of blaming a file", () =>
+  Effect.gen(function* () {
+    const fixture = yield* ignoredBundle;
+    const refused = yield* refusedRelease(fixture, {
+      limit: async () => {
+        throw Object.assign(new Error("spawn /usr/bin/getconf ENOENT"), { code: "ENOENT" });
+      },
+      link: NodeFSP.link,
+    });
+    expect(refused).toEqual({
+      tag: "WorktreeBackupError",
+      message: `${couldNotSave}the checkout's hard-link limit could not be read (ENOENT). Check that getconf LINK_MAX answers in the checkout, then retry release-worktree with --save-ignored.`,
+      span: { operation: "capture", check: "hard-link-limit", path: undefined },
+      retained: [],
+    });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("a file replaced while it is saved names itself in the refusal and the kept backup", () =>
+  Effect.gen(function* () {
+    const fixture = yield* ignoredBundle;
+    const { path, root, bundle } = fixture;
+    const refused = yield* refusedRelease(fixture, {
+      limit: async () => 10n,
+      link: async (source, target) => {
+        await NodeFSP.link(source, target);
+        if (source !== bundle) return;
+        const replacement = path.join(root, "replacement.js");
+        await NodeFSP.writeFile(replacement, "newer output");
+        await NodeFSP.rename(replacement, bundle);
+      },
+    });
+    expect(refused).toMatchObject({
+      tag: "WorktreeBackupError",
+      message: `${couldNotSave}could not back up "dist/bundle.js" (Ignored file has no matching retained link). Stop writers modifying "dist/bundle.js", then retry release-worktree with --save-ignored.`,
+      span: savedFileSpan,
+    });
+    // The replaced file's old contents live only in the backup, so its log says which file kept it.
+    expect(refused.retained).toHaveLength(1);
+    expect(refused.retained[0]).toContain(JSON.stringify(JSON.stringify("dist/bundle.js")));
+    expect(refused.retained[0]).toContain("Ignored file has no matching retained link");
+    expect(refused.retained[0]).not.toContain(root);
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "a file whose metadata cannot be copied names itself and the metadata to clear",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* ignoredBundle;
+      yield* Effect.promise(() =>
+        isDarwinHost
+          ? runFile("/usr/bin/xattr", ["-w", "com.example.copy", "secret-body", fixture.bundle])
+          : runFile("python3", [
+              "-c",
+              "import os, sys; os.setxattr(sys.argv[1], 'user.copy', b'secret-body')",
+              fixture.bundle,
+            ]),
+      );
+      const refused = yield* refusedRelease(fixture, {
+        limit: async () => 1n,
+        link: NodeFSP.link,
+      });
+      expect(refused).toEqual({
+        tag: "WorktreeBackupError",
+        message: `${couldNotSave}could not back up "dist/bundle.js" (Independent file backup could not preserve metadata). Clear the access control list, file flags and extended attributes on "dist/bundle.js" ${moveThenRetry}`,
+        span: savedFileSpan,
+        retained: [],
+      });
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "a file changed after its independent copy names itself in the verification refusal",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* ignoredBundle;
+      let changed = false;
+      const refused = yield* refusedRelease(fixture, {
+        limit: async () => 1n,
+        link: NodeFSP.link,
+        // Setup links are inspected after every file is copied and before the copies are checked.
+        lstat: (async (target, options) => {
+          if (!changed) {
+            changed = true;
+            await NodeFSP.appendFile(fixture.bundle, " and more");
+          }
+          return NodeFSP.lstat(target, options as never);
+        }) as typeof NodeFSP.lstat,
+      });
+      expect(refused).toMatchObject({
+        tag: "WorktreeBackupError",
+        message:
+          'Independent backup no longer matches the original files: independent copy of "dist/bundle.js" could not be verified (Independent backup identity changed). Stop writers modifying "dist/bundle.js", then retry release-worktree with --save-ignored.',
+        span: { ...savedFileSpan, operation: "verification", check: "independent-copy" },
+      });
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live.skipIf(isWindowsHost)(
+  "a hold says that the setup output check timed out when its metadata inspection did",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* sealedCheckout();
+      yield* queueRelease(fixture, "finished", { saveIgnored: false });
+      const request = yield* readQueuedRequest(fixture.checkout);
+      inspector.timesOut = true;
+      expect(yield* releaseHold(request, fixture.project)).toBe(
+        "verifying standard setup output timed out",
+      );
+      inspector.timesOut = false;
+      expect(yield* releaseHold(request, fixture.project)).toBeNull();
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it("parseDarwinDirectoryListing blames metadata on the saved folder on the T3 home, not on the checkout", () => {
+  const clean = "drwxr-xr-x  2 501 20 - 64 Dec 20 12:00 /wt/dist";
+  const refusal = (...saved: string[]) => {
+    try {
+      parseDarwinDirectoryListing([clean, ...saved].join("\n"), ["dist"]);
+    } catch (error) {
+      const { check, detail, remedy } = error as { check: string; detail: string; remedy: string };
+      return { check, detail, remedy };
+    }
+    return expect.unreachable("expected a refusal about the saved folder");
+  };
+  const home = "on the T3 home release directory, then retry release-worktree with --save-ignored.";
+  expect(refusal("drwxr-xr-x  2 501 20 hidden 64 Dec 20 12:00 /saved/dist")).toEqual({
+    check: "directory-flags",
+    detail: 'directory flags (hidden) on saved backup of "dist"',
+    remedy: `Clear BSD flags with chflags ${home}`,
+  });
+  expect(
+    refusal(
+      "drwxr-xr-x+ 2 501 20 - 64 Dec 20 12:00 /saved/dist",
+      " 0: group:everyone inherited allow readattr",
+    ),
+  ).toEqual({
+    check: "directory-acl",
+    detail: 'directory ACL on saved backup of "dist"',
+    remedy: `Remove the inherited ACL with chmod -N ${home}`,
+  });
+  expect(
+    refusal("drwxr-xr-x@ 2 501 20 - 64 Dec 20 12:00 /saved/dist", "\tcom.example.inherited\t 10"),
+  ).toEqual({
+    check: "directory-extended-attribute",
+    detail: 'extra extended attribute com.example.inherited on saved backup of "dist"',
+    remedy: `Strip the listed extended attribute with xattr -d ${home}`,
+  });
+});
 
 it("parseDarwinDirectoryListing reports extra extended attributes, flags, ACLs, and provenance mismatches by path", () => {
   const clean = [
@@ -3175,8 +3434,9 @@ it.live(
         ),
       );
       expect(inventoryTimeoutFailure._tag).toBe("WorktreeBackupError");
+      // The time ran out while saving files, so no inventory entry is to blame.
       expect(inventoryTimeoutFailure.message).toMatch(
-        /^Could not safely inspect all ignored files: ignored file inventory timed out/,
+        /^Could not preserve ignored files by hard link or independent copy: saving ignored files timed out\. /,
       );
       expect(inventoryTimeoutFailure.message).not.toContain(stateDir);
       expect(inventoryTimeoutFailure.message).not.toContain(checkout);
@@ -3206,6 +3466,9 @@ it.live(
         ),
       );
       expect(captureFailure._tag).toBe("WorktreeBackupError");
+      expect(captureFailure.message).toMatch(
+        /^Could not preserve ignored files by hard link or independent copy: could not back up "[^"]+" \(ENOSPC\)\. Free disk space on the volume that holds the T3 home, then retry release-worktree with --save-ignored\.$/,
+      );
 
       // Setup-cache digest timeout is normalized into WorktreeBackupError without leaking paths.
       const cacheDir = path.join(fixture.modules, ".vite-temp");
