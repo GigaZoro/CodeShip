@@ -1156,23 +1156,29 @@ it.live.each(["cache", "cache and dist", "copied cache and dist", "dist"] as con
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
-it.live("holds a release whose recorded setup caches are missing or not the saved ones", () =>
-  Effect.gen(function* () {
-    const { project, request } = yield* idleSavedCheckout("cache");
-    const { savedSetupCaches, ...legacy } = request;
-    expect(yield* releaseHold(legacy, project)).not.toBeNull();
-    for (const roots of [["../outside"], ["node_modules/.vite", "node_modules/.vite"]]) {
-      expect(
-        yield* releaseHold(
-          { ...request, savedSetupCaches: { roots, digest: savedSetupCaches!.digest } },
-          project,
-        ),
-      ).not.toBeNull();
-    }
-  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+// Without the list, `cache` has nothing left to compare. `cache and dist` still has `dist`, so only
+// the unlisted cache folder in the backup holds it.
+it.live.each(["cache", "cache and dist"] as const)(
+  "holds a saved %s whose recorded setup caches are missing or not the saved ones",
+  (kind) =>
+    Effect.gen(function* () {
+      const { project, request } = yield* idleSavedCheckout(kind);
+      expect(yield* releaseHold(request, project)).toBeNull();
+      const { savedSetupCaches, ...legacy } = request;
+      expect(yield* releaseHold(legacy, project)).not.toBeNull();
+      for (const roots of [["../outside"], ["node_modules/.vite", "node_modules/.vite"]]) {
+        expect(
+          yield* releaseHold(
+            { ...request, savedSetupCaches: { roots, digest: savedSetupCaches!.digest } },
+            project,
+          ),
+        ).not.toBeNull();
+      }
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
-// `dist` adds the late file to a saved folder, `cache` in a folder the backup does not have.
+// The late file goes to `dist`: a folder the backup has for `dist` and every kind with both, and one
+// it does not have for `cache`.
 it.live.each(["cache", "dist"] as const)(
   "holds work added after saving %s until it is gone",
   (kind) =>
@@ -1190,13 +1196,16 @@ it.live.each(["cache", "dist"] as const)(
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+// The damaged file is the cache where there is one, so its digest holds `cache` and every kind with
+// both, and the comparison with the original holds `dist`.
 it.live.each(
-  (["cache", "copied cache and dist", "dist"] as const).flatMap((kind) =>
+  (["cache", "dist"] as const).flatMap((kind) =>
     (["lost", "replaced"] as const).map((damage) => ({ kind, damage })),
   ),
 )("holds a checkout whose saved $kind was $damage", ({ kind, damage }) =>
   Effect.gen(function* () {
     const { fs, project, request, saved, recover } = yield* idleSavedCheckout(kind);
+    expect(yield* releaseHold(request, project)).toBeNull();
     yield* fs.remove(saved[0]!);
     if (damage === "replaced") yield* fs.writeFileString(saved[0]!, "replaced");
     expect(yield* releaseHold(request, project)).not.toBeNull();
@@ -1755,9 +1764,9 @@ it.live.each([
   }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
-it.live("holds active merge/rebase metadata and non-empty MERGE_RR", () =>
+it.live("holds a non-empty MERGE_RR", () =>
   Effect.gen(function* () {
-    const { fs, path, project, admin, head, request } = yield* queuedCheckout();
+    const { fs, path, project, admin, request } = yield* queuedCheckout();
     expect(yield* releaseHold(request, project)).toBeNull();
 
     const mergeRr = path.join(admin, "MERGE_RR");
@@ -1771,7 +1780,13 @@ it.live("holds active merge/rebase metadata and non-empty MERGE_RR", () =>
     expect(yield* releaseHold(request, project)).toBe(
       "worktree metadata MERGE_RR requires its owner",
     );
-    yield* fs.remove(mergeRr, { recursive: true });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("holds active merge/rebase metadata", () =>
+  Effect.gen(function* () {
+    const { fs, path, project, admin, head, request } = yield* queuedCheckout();
+    expect(yield* releaseHold(request, project)).toBeNull();
 
     for (const fileName of ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"] as const) {
       const marker = path.join(admin, fileName);
