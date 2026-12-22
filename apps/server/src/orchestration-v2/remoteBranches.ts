@@ -15,6 +15,9 @@ const LOOK_FETCHES_FOR_MS = 2 * 60_000;
 // A remote that gave no answer is left alone this long, so idle chats do not each wait for it.
 const SILENT_REMOTE_REST_MS = 10 * 60_000;
 
+// A changed wall clock must neither stretch nor cut these waits.
+const monotonicMillis = Clock.monotonicTimeNanos.pipe(Effect.map((ns) => Number(ns / 1_000_000n)));
+
 /** When each silent remote is asked again, by repository and remote name. */
 const silentUntilMs = new Map<string, number>();
 
@@ -47,7 +50,7 @@ const askRemote = Effect.fnUntraced(function* <A>(
       args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
     })
     .pipe(Effect.map(({ stdout }) => `${stdout.trim()}\0${remoteName}`));
-  const nowMs = yield* Clock.currentTimeMillis;
+  const nowMs = yield* monotonicMillis;
   for (const [key, untilMs] of silentUntilMs) if (untilMs <= nowMs) silentUntilMs.delete(key);
   if (silentUntilMs.size > 0 && silentUntilMs.has(yield* remoteKey)) {
     return yield* new GitCommandError({
@@ -61,7 +64,7 @@ const askRemote = Effect.fnUntraced(function* <A>(
   return yield* ask.pipe(
     Effect.tapError(({ reason }) =>
       reason === "timed_out" || reason === "remote_unreachable"
-        ? Effect.all([remoteKey, Clock.currentTimeMillis]).pipe(
+        ? Effect.all([remoteKey, monotonicMillis]).pipe(
             Effect.map(([key, failedAtMs]) =>
               silentUntilMs.set(key, failedAtMs + SILENT_REMOTE_REST_MS),
             ),
@@ -240,7 +243,7 @@ const remoteHolds = Effect.fnUntraced(function* (
   }
   let failure: GitCommandError | null = null;
   for (const { remoteBranch, contains } of moved) {
-    if ((yield* Clock.currentTimeMillis) >= fetchesUntilMs) {
+    if ((yield* monotonicMillis) >= fetchesUntilMs) {
       failure ??= new GitCommandError({
         operation: "findRemoteCopy",
         command: "git fetch",
@@ -277,7 +280,7 @@ export const findRemoteCopy = Effect.fn("findRemoteCopy")(
     const names = parseRemoteNamesInGitOrder(listed.success.stdout).toSorted(
       (a, b) => Number(b === "origin") - Number(a === "origin"),
     );
-    const fetchesUntilMs = (yield* Clock.currentTimeMillis) + LOOK_FETCHES_FOR_MS;
+    const fetchesUntilMs = (yield* monotonicMillis) + LOOK_FETCHES_FOR_MS;
     let failure: GitCommandError | null = null;
     for (const [index, remoteName] of names.slice(0, REMOTES_ASKED).entries()) {
       const holds = yield* trackedBranches(driver, input, remoteName).pipe(
