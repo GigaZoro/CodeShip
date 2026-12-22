@@ -150,6 +150,7 @@ const layerDispatchChokepointTest =
     options: {
       /** The thread already ran, so Auto keeps it on the account it last ran on. */
       readonly started?: boolean;
+      readonly tailRunId?: RunId | null;
       readonly restrictedReview?: boolean;
       readonly autoRouteOwnerRunId?: RunId;
       readonly latestRunModelSelection?: OrchestrationV2ThreadShell["modelSelection"];
@@ -178,6 +179,7 @@ const layerDispatchChokepointTest =
         : options.latestRunModelSelection
           ? RunId.make("last-auto-run")
           : null,
+      ...(options.tailRunId === undefined ? {} : { tailRunId: options.tailRunId }),
       latestRunModelSelection: options.latestRunModelSelection,
       lineage: {
         relationshipToParent: options.restrictedReview ? "subagent" : "root",
@@ -646,6 +648,91 @@ it.effect.each([
           requestedModelSelection: { quotaAwareAuto: true },
           autoRoute: { selection },
           autoRoutePreviousRunId: runId,
+        },
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "stamps autoRoutePreviousRunId from shell.tailRunId when queued runs sit behind a usage-limit failure (AB#14880)",
+  () => {
+    const { accounts, first, paid, settingsLayer, modelSelection, routing } = claudeAccounts();
+    const [, plan, sibling] = accounts;
+    const owner = { instanceId: paid, model: modelSelection.model };
+    const failedRunId = RunId.make("run:thread-management:started");
+    const queuedRunId = RunId.make("run:thread-management:queued-tail");
+    const providers: ServerProvider[] = [
+      {
+        ...plan!,
+        instanceId: paid,
+        usageLimits: {
+          ...sibling!.usageLimits!,
+          windows: [{ ...sibling!.usageLimits!.windows[0]!, usedPercent: 100 }],
+        },
+      },
+      plan!,
+      sibling!,
+    ].map((provider) => ({ ...provider, auth: { status: "authenticated", funding: "included" } }));
+    const dispatched: OrchestrationV2ServerCommand[] = [];
+    const layer = layerDispatchChokepointTest(settingsLayer, {
+      started: true,
+      tailRunId: queuedRunId,
+      modelSelection: { ...owner, quotaAwareAuto: true },
+      latestRunModelSelection: owner,
+      autoRouteOwnerRunId: failedRunId,
+      runs: () => [
+        { id: failedRunId, status: "failed", modelSelection: owner, providerInstanceId: paid },
+        { id: queuedRunId, status: "queued", modelSelection: owner, providerInstanceId: paid },
+      ],
+      accountRouting: routing(providers),
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+        select: (request) => {
+          const chosen = providers.find((p) =>
+            request.accepts(p, { ...owner, instanceId: p.instanceId }),
+          );
+          if (!chosen)
+            return Effect.fail(
+              new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No account" }),
+            );
+          return Effect.succeed({
+            version: 1,
+            selection: { ...owner, instanceId: chosen.instanceId },
+            driver: chosen.driver,
+            entitlement: "claude-plan",
+            workClass: "interactive",
+            decidedAt: chosen.checkedAt,
+            reason: "only_available",
+            alternative: null,
+            observedAt: null,
+            resetsAt: null,
+            inventory: "measured",
+          });
+        },
+      }),
+    })(dispatched);
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z"));
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:resume-auto-tail-cas"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:resume-auto-tail-cas"),
+        text: "Resume with queued runs behind failure",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const selection = { ...owner, instanceId: first };
+      expect(dispatched).toMatchObject([
+        {
+          modelSelection: selection,
+          requestedModelSelection: { quotaAwareAuto: true },
+          autoRoute: { selection },
+          autoRoutePreviousRunId: queuedRunId,
         },
       ]);
     }).pipe(Effect.provide(layer));

@@ -1538,10 +1538,12 @@ const make = Effect.gen(function* () {
           thread.id,
           selection,
         );
+        const previousRunId =
+          thread.tailRunId !== undefined ? thread.tailRunId : thread.latestRunId;
         return {
           ...command,
           continuationAutoRoute: route,
-          ...(thread.latestRunId ? { continuationPreviousRunId: thread.latestRunId } : {}),
+          ...(previousRunId ? { continuationPreviousRunId: previousRunId } : {}),
         };
       });
     }
@@ -1577,6 +1579,7 @@ const make = Effect.gen(function* () {
       const restricted = input.scheduled && hasVendorExclusions(input.routingConstraints);
       const started =
         !input.newThread && (thread.activeProviderThreadId !== null || thread.latestRunId !== null);
+      const previousRunId = thread.tailRunId !== undefined ? thread.tailRunId : thread.latestRunId;
       const projectId = input.projectId ?? thread.projectId;
       const strategy =
         command.type === "delegated_task.request" ? command.workspaceStrategy : undefined;
@@ -1743,9 +1746,7 @@ const make = Effect.gen(function* () {
                   ? { degradedReason: "no-dissimilar-provider-available" as const }
                   : {}),
                 autoRoute,
-                ...(thread.latestRunId === null
-                  ? {}
-                  : { autoRoutePreviousRunId: thread.latestRunId }),
+                ...(previousRunId === null ? {} : { autoRoutePreviousRunId: previousRunId }),
               };
             }
           }
@@ -1759,8 +1760,8 @@ const make = Effect.gen(function* () {
         return {
           ...command,
           modelSelection: autoRoute.selection,
-          ...(started && thread.latestRunId !== null
-            ? { autoRoutePreviousRunId: thread.latestRunId, requestedModelSelection: selection }
+          ...(started && previousRunId !== null
+            ? { autoRoutePreviousRunId: previousRunId, requestedModelSelection: selection }
             : {}),
           ...(excludesQuotaVendor(
             input.routingConstraints,
@@ -3340,7 +3341,8 @@ const make = Effect.gen(function* () {
     return (
       hasStoppableRun ||
       hasPendingRecovery ||
-      child.thread.limitRecovery?.autoResume === true ||
+      (child.thread.limitRecovery?.autoResume === true &&
+        (latestRun === undefined || child.thread.limitRecovery.runId === latestRun.id)) ||
       (child.thread.pullRequests ?? []).some((link) => link.watch !== undefined) ||
       derivePendingBackgroundWork({
         latestRun,

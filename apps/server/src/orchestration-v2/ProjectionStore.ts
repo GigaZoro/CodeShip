@@ -283,6 +283,7 @@ export type ProjectionSignedOutCandidate = Pick<
   /** The run started a fresh session, which a resend keeps. */
   readonly freshContext?: true;
   readonly runtimeMode?: OrchestrationV2ThreadShell["runtimeMode"];
+  readonly worktreePath?: string | null;
   readonly message: Pick<
     OrchestrationV2ConversationMessage,
     "text" | "context" | "attachments" | "scheduledTaskId"
@@ -318,6 +319,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "snoozedUntil"
 > & {
   readonly observationOnly?: true;
+  readonly worktreePath?: string | null;
   /** The thread's runtime mode, used to filter cross-provider Auto failover targets. */
   readonly runtimeMode?: OrchestrationV2ThreadShell["runtimeMode"];
   /** The account the limited run used; the thread may point elsewhere since. */
@@ -2066,6 +2068,7 @@ type ShellThreadRow = {
   readonly forked_from_run_source_thread_id: string | null;
   readonly worktree_path: string | null;
   readonly latest_run_id: string | null;
+  readonly tail_run_id: string | null;
   readonly latest_run_status: string | null;
   readonly latest_run_requested_at: string | null;
   readonly latest_run_started_at: string | null;
@@ -2903,6 +2906,9 @@ export function threadShellFromProjection(
       ? {}
       : { launchedFrom: projection.thread.launchedFrom }),
     latestRunId: latestRun?.id ?? null,
+    ...((projection.runs.at(-1)?.id ?? null) !== (latestRun?.id ?? null)
+      ? { tailRunId: projection.runs.at(-1)?.id ?? null }
+      : {}),
     latestRunRequestedAt: latestRun?.requestedAt ?? null,
     latestRunStartedAt: latestRun?.startedAt ?? null,
     latestRunCompletedAt: latestRun?.completedAt ?? null,
@@ -3066,6 +3072,7 @@ type ShellThreadState = {
   readonly lastRunReadOnly: boolean;
   readonly scheduledTaskId: ScheduledTaskId | null;
   readonly latestRunId: RunId | null;
+  readonly tailRunId: RunId | null;
   readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
   readonly latestRunRequestedAt: DateTime.Utc | null;
   readonly latestRunStartedAt: DateTime.Utc | null;
@@ -3260,6 +3267,9 @@ function shellFromState(input: {
       ? {}
       : { scheduledTaskId: input.state.scheduledTaskId }),
     latestRunId: input.state.latestRunId,
+    ...(input.state.tailRunId !== input.state.latestRunId
+      ? { tailRunId: input.state.tailRunId }
+      : {}),
     latestRunRequestedAt: input.state.latestRunRequestedAt,
     latestRunStartedAt: input.state.latestRunStartedAt,
     latestRunCompletedAt: input.state.latestRunCompletedAt,
@@ -6593,6 +6603,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ? { autoRouteOwnerRunId: thread.autoRouteOwnerRunId }
             : {}),
           runtimeMode: thread.runtimeMode,
+          ...(thread.worktreePath !== null ? { worktreePath: thread.worktreePath } : {}),
           latestRunProviderInstanceId:
             row.provider_instance_id === null
               ? null
@@ -6830,6 +6841,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             settledOverride: thread.settledOverride,
             snoozedUntil: thread.snoozedUntil ?? null,
             runtimeMode: thread.runtimeMode,
+            ...(thread.worktreePath !== null ? { worktreePath: thread.worktreePath } : {}),
             latestRunId: RunId.make(row.run_id),
             latestRunProviderInstanceId:
               row.provider_instance_id === null
@@ -11129,6 +11141,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               END AS forked_from_run_source_thread_id,
               json_extract(t.payload_json, '$.worktreePath') AS worktree_path,
               presented.run_id AS latest_run_id,
+              (
+                SELECT tail.run_id
+                FROM orchestration_v2_projection_runs tail
+                WHERE tail.thread_id = t.thread_id
+                ORDER BY tail.ordinal DESC, tail.run_id DESC
+                LIMIT 1
+              ) AS tail_run_id,
               presented.status AS latest_run_status,
               presented.requested_at AS latest_run_requested_at,
               json_extract(presented.payload_json, '$.startedAt') AS latest_run_started_at,
@@ -13205,6 +13224,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             ? null
             : yield* decodeTurnItemPayload(row.terminal_failure_payload_json);
         let latestRunId = row.latest_run_id === null ? null : RunId.make(row.latest_run_id);
+        const tailRunId = row.tail_run_id === null ? null : RunId.make(row.tail_run_id);
         let latestRunStatus = shellStatusFromStoredRunStatus(row.latest_run_status);
         let latestRunRequestedAt =
           row.latest_run_requested_at === null
@@ -13263,6 +13283,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         return {
           thread,
           latestRunId,
+          tailRunId,
           latestRunStatus,
           latestRunRequestedAt,
           latestRunStartedAt,

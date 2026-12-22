@@ -3278,6 +3278,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   /** The scheduled task whose prompt opened this chat; absent for a chat a person or another chat started. */
   scheduledTaskId: Schema.optional(ScheduledTaskId),
   latestRunId: Schema.NullOr(RunId),
+  /** Highest-ordinal run on the thread when `latestRunId` presents an earlier run (e.g. a usage-limit failure ahead of queued runs, or a silent idle compaction). Omitted when equal to `latestRunId`. */
+  tailRunId: Schema.optional(Schema.NullOr(RunId)),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunCompletedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),

@@ -82,7 +82,7 @@ import {
   THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT,
 } from "./threadHistoryPaging.ts";
 import { buildBoundedThreadStreamSnapshot } from "./ThreadStream.ts";
-import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import { limitRecoveryCommand } from "./LimitRecoveryDecision.ts";
 
 import { layerReaderDatabase, traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 
@@ -13403,8 +13403,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       )!;
       assert.equal(queuedMemoryShell.status, "failed");
       assert.equal(queuedMemoryShell.latestRunId, original.id);
+      assert.equal(queuedMemoryShell.tailRunId, queuedRunId);
       assert.equal(queuedSqlShell.status, "failed");
       assert.equal(queuedSqlShell.latestRunId, original.id);
+      assert.equal(queuedSqlShell.tailRunId, queuedRunId);
       assert.equal(queuedProjection.runs.find((run) => run.id === queuedRunId)?.status, "queued");
       const cancelledRunId = RunId.make("run:limit-shell:cancelled-queued");
       yield* store.apply({
