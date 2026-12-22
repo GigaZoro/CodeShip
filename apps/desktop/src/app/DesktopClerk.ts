@@ -121,6 +121,8 @@ const refuseWindowsPackageVirtualization = Effect.fnUntraced(function* (
     homeDirectory,
   });
   if (redirected === undefined) return;
+  // The user may follow the advice while this box is open; that launch must not hand off here.
+  yield* electronApp.releaseSingleInstanceLock;
   const dialog = yield* ElectronDialog.ElectronDialog;
   yield* dialog.showErrorBox(
     t("T3.CodeShip cannot start from this app"),

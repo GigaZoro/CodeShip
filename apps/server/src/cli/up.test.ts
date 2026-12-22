@@ -20,6 +20,7 @@ import { afterEach, vi } from "vite-plus/test";
 
 import packageJson from "../../package.json" with { type: "json" };
 import * as BootService from "../cloud/bootService.ts";
+import { WindowsPackageVirtualizationError } from "../windowsPackageVirtualization.ts";
 import { hostShellWord } from "./invocation.ts";
 import { upsertServiceEnv } from "./service.ts";
 import { publishServer } from "./service.testkit.ts";
@@ -165,6 +166,8 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
     readonly label: string;
     readonly installed: boolean;
     readonly status?: Partial<BootService.BootServiceStatus>;
+    /** The service refuses to read its state, as inside another Windows app's AppData redirection. */
+    readonly statusRefused?: boolean;
     readonly installFails?: boolean;
     readonly restartFails?: boolean;
     readonly fails?: boolean;
@@ -276,6 +279,19 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
       envAfter: "T3CODE_LAN=false\n",
     },
     {
+      label: "a refused service status stops before any question or write",
+      installed: true,
+      statusRefused: true,
+      fails: true,
+      answer: "y",
+      omits: "Current setup",
+      env: "T3CODE_LAN=false\n",
+      args: [],
+      installs: 0,
+      restarts: 0,
+      envAfter: "T3CODE_LAN=false\n",
+    },
+    {
       label: "another home's service supplies no local network default",
       installed: true,
       status: { current: false, otherBaseDir: "/srv/t3 home" },
@@ -352,7 +368,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer))
         Layer.succeed(
           BootService.BootService,
           BootService.BootService.of({
-            status: Effect.succeed(status),
+            status:
+              input.statusRefused === true
+                ? Effect.fail(
+                    new WindowsPackageVirtualizationError({
+                      packageFamilyName: "Claude_pzs8sxrjxfjjc",
+                      folder: "C:\\Users\\theo\\AppData",
+                    }),
+                  )
+                : Effect.succeed(status),
             withStopped: () => Effect.die("unexpected withStopped"),
             restart: Effect.sync(() => restarts++).pipe(
               Effect.andThen(

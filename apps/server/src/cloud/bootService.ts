@@ -1079,10 +1079,17 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       installBinDir || serviceUnitEnvironmentValueOf(unit, "T3CODE_INSTALL_BIN_DIR");
     return effectiveInstallBinDir ? { ...plan, installBinDir: effectiveInstallBinDir } : plan;
   };
-  const requireManager = Effect.suspend(() =>
-    detectedManager === undefined
-      ? new BootServiceUnsupportedError({ platform })
-      : Effect.succeed(detectedManager),
+  // The task's definition lives under LOCALAPPDATA. Inside another app's redirection this
+  // process would write that app's copy and read the real service as missing.
+  const refuseRedirectedAppData = refuseWindowsPackageVirtualization(platform);
+  const requireManager = refuseRedirectedAppData.pipe(
+    Effect.andThen(
+      Effect.suspend(() =>
+        detectedManager === undefined
+          ? new BootServiceUnsupportedError({ platform })
+          : Effect.succeed(detectedManager),
+      ),
+    ),
   );
 
   const logFailure = (error: { readonly message: string }) =>
@@ -1296,8 +1303,6 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     readonly allowDowngrade?: boolean;
     readonly start?: boolean;
   }) {
-    // The task's definition under LOCALAPPDATA would land in the app's private copy.
-    yield* refuseWindowsPackageVirtualization(platform);
     let manager = yield* requireManager;
     if (manager.kind === "systemd" && systemdUnsafeValue(plan)) {
       return yield* new BootServiceBaseDirUnsupportedError({ baseDir: input.baseDir });
@@ -1566,6 +1571,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     E | BootServiceError,
     R
   > {
+    yield* refuseRedirectedAppData;
     const unmanaged = Effect.map(operation, (result) => ({ result, restarted: false }));
     if (detectedManager === undefined) return yield* unmanaged;
     const manager = detectedManager;
@@ -1632,7 +1638,7 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
     return true;
   }).pipe(Effect.withSpan("cloud.boot_service.uninstall"));
 
-  const status: BootService["Service"]["status"] = Effect.gen(function* () {
+  const readStatus = Effect.gen(function* () {
     const manager = detectedManager;
     if (manager === undefined) {
       return { supported: false, installed: false, current: false, unitPath, logPath };
@@ -1687,8 +1693,9 @@ export const make = Effect.fn("cloud.boot_service.make")(function* (input: {
       unitPath,
       logPath,
     };
-  }).pipe(
-    Effect.mapError((cause) => new BootServiceInstallError({ cause })),
+  }).pipe(Effect.mapError((cause) => new BootServiceInstallError({ cause })));
+  const status: BootService["Service"]["status"] = refuseRedirectedAppData.pipe(
+    Effect.andThen(readStatus),
     Effect.withSpan("cloud.boot_service.status"),
   );
 

@@ -37,6 +37,7 @@ const {
       | { readonly packageFamilyName: string; readonly folder: string }
       | undefined,
     errorBoxes: [] as Array<readonly [title: string, content: string]>,
+    homeDirectories: [] as string[],
   },
 }));
 
@@ -49,7 +50,10 @@ vi.mock("@clerk/electron/storage", () => ({
 }));
 
 vi.mock("@t3tools/shared/windowsPackageVirtualization", () => ({
-  detectWindowsPackageVirtualization: () => packageRedirect.current,
+  detectWindowsPackageVirtualization: (input: { readonly homeDirectory: string }) => {
+    packageRedirect.homeDirectories.push(input.homeDirectory);
+    return packageRedirect.current;
+  },
 }));
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
@@ -102,6 +106,9 @@ const layerDesktopClerk = (
       events.push("requestSingleInstanceLock");
       return requestSingleInstanceLockMock();
     }),
+    releaseSingleInstanceLock: Effect.sync(() => {
+      events.push("releaseSingleInstanceLock");
+    }),
     quit: Effect.sync(() => {
       events.push("quit");
     }),
@@ -149,6 +156,7 @@ beforeEach(() => {
   storageMock.mockReset();
   packageRedirect.current = undefined;
   packageRedirect.errorBoxes.length = 0;
+  packageRedirect.homeDirectories.length = 0;
 });
 
 describe("DesktopClerk", () => {
@@ -376,7 +384,11 @@ describe("DesktopClerk", () => {
   );
 
   it.effect.each([
-    { name: "refuses the first launch", primary: true, after: ["showErrorBox", "exit:1"] },
+    {
+      name: "refuses the first launch",
+      primary: true,
+      after: ["releaseSingleInstanceLock", "showErrorBox", "exit:1"],
+    },
     { name: "hands a second launch to the running app", primary: false, after: ["quit"] },
   ])("inside another Windows app's AppData redirection, $name", ({ primary, after }) =>
     Effect.gen(function* () {
@@ -407,6 +419,7 @@ describe("DesktopClerk", () => {
         ),
         primary ? [true] : [],
       );
+      assert.deepEqual(packageRedirect.homeDirectories, primary ? ["/tmp/home"] : []);
     }),
   );
 });

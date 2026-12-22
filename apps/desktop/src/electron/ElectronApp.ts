@@ -49,6 +49,7 @@ export class ElectronApp extends Context.Service<
     readonly preferredSystemLanguages: Effect.Effect<ReadonlyArray<string>>;
     readonly whenReady: Effect.Effect<void, ElectronAppWhenReadyError>;
     readonly requestSingleInstanceLock: Effect.Effect<boolean>;
+    readonly releaseSingleInstanceLock: Effect.Effect<void>;
     readonly quit: Effect.Effect<void>;
     readonly exit: (code: number) => Effect.Effect<void>;
     readonly relaunch: (options: Electron.RelaunchOptions) => Effect.Effect<void>;
@@ -169,6 +170,9 @@ export const make = ElectronApp.of({
     });
   }),
   requestSingleInstanceLock: Effect.sync(() => Electron.app.requestSingleInstanceLock()),
+  releaseSingleInstanceLock: Effect.sync(() => {
+    Electron.app.releaseSingleInstanceLock();
+  }),
   quit: Effect.sync(() => {
     Electron.app.quit();
   }),
