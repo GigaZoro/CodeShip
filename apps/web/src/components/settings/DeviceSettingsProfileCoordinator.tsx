@@ -18,6 +18,7 @@ import {
 } from "../../hooks/useSettings";
 import { usePrimaryEnvironment } from "../../state/environments";
 import { toastManager } from "../ui/toast";
+import { offerLanguageReload } from "./languageReload";
 
 // One per app: the switch and the coordinator must agree on which publishes still count.
 const publishes = makeDeviceSettingsProfilePublishes();
@@ -42,19 +43,11 @@ function applyProfile(plan: Extract<DeviceSettingsProfileSyncPlan, { kind: "appl
       ),
     });
   }
-  // Every module reads the language once at startup; reloading unasked would drop work in progress.
   if (Object.hasOwn(plan.values, "language")) {
-    const id = toastManager.add({
-      type: "info",
+    offerLanguageReload({
       title: t("Language changed on your other devices"),
       description: t("Reload to use it on this device too."),
-      actionProps: {
-        children: t("Reload"),
-        onClick: () => {
-          toastManager.close(id);
-          void saved.then(() => window.location.reload());
-        },
-      },
+      saved,
     });
   }
 }

@@ -1260,6 +1260,18 @@ const catalog: MessageCatalog = {
     many: "{count} прихованих тестів",
     other: "{count} прихованого тесту",
   },
+  "{count} themes added": {
+    one: "{count} тему додано",
+    few: "{count} теми додано",
+    many: "{count} тем додано",
+    other: "{count} теми додано",
+  },
+  "{count} themes updated": {
+    one: "{count} тему оновлено",
+    few: "{count} теми оновлено",
+    many: "{count} тем оновлено",
+    other: "{count} теми оновлено",
+  },
   "{count} threads could not be imported.": {
     one: "Не вдалося імпортувати {count} чат.",
     few: "Не вдалося імпортувати {count} чати.",
@@ -1902,6 +1914,7 @@ const catalog: MessageCatalog = {
   "{name} (setup)": "{name} (під час налаштування)",
   "{name} {state}": "{name}: {state}",
   "{name} account options": "Параметри облікового запису {name}",
+  "{name} updated": "{name} оновлено",
   "{name} added": "{name} додано",
   "{name} can link back only when this link has full access. Otherwise link this machine from {name}.":
     "{name} може з'єднатися у відповідь лише тоді, коли це з'єднання має повний доступ. Інакше з'єднайте цю машину з {name}.",
@@ -9712,6 +9725,7 @@ const catalog: MessageCatalog = {
   language: "мова",
   Language: "Мова",
   "Language changed on your other devices": "Мову змінено на ваших інших пристроях",
+  "Language reset": "Мову скинуто",
   "Language unsupported": "Мова не підтримується",
   "Language: {language}": "Мова: {language}",
   Laptop: "Ноутбук",
@@ -13677,6 +13691,7 @@ const catalog: MessageCatalog = {
     other: "Знято призупинення: {count} облікового запису",
   },
   Reload: "Перезавантажити",
+  "Reload to use the default language.": "Перезавантажте, щоб застосувати типову мову.",
   "Reload {title}": "Перезавантажити {title}",
   "Reload app": "Перезавантажити застосунок",
   "Reload changes": "Перезавантажити зміни",
@@ -13938,7 +13953,7 @@ const catalog: MessageCatalog = {
   "Replay in {project}": "Відтворити у проєкті {project}",
   "Replay needs a dev server with a project and the Replay (dev) provider.":
     "Для відтворення потрібен сервер розробки з проєктом і провайдером Replay (dev).",
-  "Replay panel animation preview": "Попередній перегляд анімації панелі Replay",
+  "Replay panel animation preview": "Повторити перегляд анімації панелі",
   "Replay: {model}": "Відтворення: {model}",
   Reply: "Відповісти",
   "Reply could not be posted": "Не вдалося опублікувати відповідь",
@@ -17865,6 +17880,10 @@ const catalog: MessageCatalog = {
     "У цих worktree можуть бути ще не злиті зміни:",
   Thinking: "Міркує",
   "Third-party notices": "Повідомлення про сторонні компоненти",
+  "This font is not installed on this device, so it was not applied.":
+    "Цей шрифт не встановлено на цьому пристрої, тому його не застосовано.",
+  "This font is not monospace, so it was not applied.":
+    "Цей шрифт не моноширинний, тому його не застосовано.",
   "This {build} build can't update from the {saved} track on its own. Switch the update track back to {build}, or use Review beside Update track to retry the switch to {saved}.":
     "Ця збірка {build} не може самостійно оновлюватися з каналу {saved}. Поверніть канал оновлень на {build} або натисніть «Переглянути» біля параметра «Канал оновлень», щоб повторити перехід на {saved}.",
   "This {build} build ignores {track} releases. Review the update track in Settings to finish the switch.":

@@ -1,4 +1,4 @@
-import { t } from "~/i18n";
+import { t, tn } from "~/i18n";
 import {
   CheckIcon,
   CopyIcon,
@@ -93,6 +93,18 @@ function downloadThemeFile(filename: string, contents: string): void {
   anchor.click();
   // Delay revocation so browsers can open the download stream.
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+function importedToastTitle(themes: ReadonlyArray<ThemeDefinition>, updated: boolean): string {
+  const only = themes.length === 1 ? themes[0] : undefined;
+  if (only) {
+    return updated
+      ? t("{name} updated", { name: only.label })
+      : t("{name} added", { name: only.label });
+  }
+  return updated
+    ? tn(themes.length, "{count} theme updated", "{count} themes updated")
+    : tn(themes.length, "{count} theme added", "{count} themes added");
 }
 
 function ThemeVariantTooltip({ label, children }: { label: string; children: ReactElement }) {
@@ -325,7 +337,7 @@ function ThemeLibraryCard({
                     variantNavigation?.collectionLabel,
                     isActive,
                   )}
-                  className="min-w-0 cursor-pointer truncate rounded-sm text-left text-sm font-medium text-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
+                  className="min-h-6 min-w-6 cursor-pointer truncate rounded-sm text-left text-sm font-medium text-foreground outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-card"
                   type="button"
                   onClick={(event) => {
                     event.stopPropagation();
@@ -944,14 +956,10 @@ export function ThemeLibrary({
       <ThemeImportDialog
         onImportedMany={(importedThemes, { updated }) => {
           if (updated) refreshTheme();
-          const verb = updated ? "updated" : "added";
           toastManager.add(
             stackedThreadToast({
               type: "success",
-              title:
-                importedThemes.length === 1
-                  ? `${importedThemes[0]!.label} ${verb}`
-                  : `${importedThemes.length} themes ${verb}`,
+              title: importedToastTitle(importedThemes, updated),
               description: importedThemes.map((imported) => imported.label).join(", "),
             }),
           );

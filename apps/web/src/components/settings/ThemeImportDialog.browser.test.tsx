@@ -306,6 +306,26 @@ describe("ThemeImportDialog JSONC imports", () => {
   });
 });
 
+it("offers one file control to the keyboard", async () => {
+  searchOpenVsxThemes.mockReset();
+  searchOpenVsxThemes.mockResolvedValue([]);
+  await using _screen = await render(
+    <ThemeImportDialog
+      open
+      onOpenChange={() => {}}
+      onImported={() => true}
+      onImportedMany={() => {}}
+    />,
+  );
+  const choose = page.getByRole("button", { name: "Choose files" });
+  await expect.element(choose).toBeVisible();
+  choose.element().focus();
+
+  await userEvent.keyboard("{Tab}");
+
+  await expect.element(page.getByLabelText("Theme JSON")).toHaveFocus();
+});
+
 it("does not install a pending community theme after leaving Appearance", async () => {
   using _themes = isolateThemes();
   searchOpenVsxThemes.mockReset();
