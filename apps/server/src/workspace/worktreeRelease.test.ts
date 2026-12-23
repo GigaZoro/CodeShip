@@ -91,7 +91,7 @@ vi.mock("node:child_process", async (importOriginal) => {
       [promisify.custom]: (...args: Parameters<typeof run>) => {
         const [file, program, options] = args;
         const [isolated, noSite, command, source, spec, ...rest] = program ?? [];
-        // Tests also run python3 themselves, without the inspector's -S.
+        // Tests also run python3 themselves, by its bare name or without the inspector's -S.
         if (
           file !== "/usr/bin/python3" ||
           noSite !== "-S" ||
@@ -121,10 +121,10 @@ vi.mock("node:child_process", async (importOriginal) => {
 const disk = vi.hoisted(() => ({
   /** The error Node reports for a new folder, or undefined to create it. */
   refusal: (_folder: string): NodeJS.ErrnoException | undefined => undefined,
-  /** What a new folder waits for, or undefined to create it at once. */
-  turn: (_folder: string): Promise<void> | undefined => undefined,
-  /** Told of each folder whose entries are read. */
-  read: (_folder: string) => {},
+  /** What a call waits for, or undefined to run it at once. */
+  turn: (_call: "mkdir" | "lstat", _path: string): Promise<void> | undefined => undefined,
+  /** Told of each path that a call has read. */
+  read: (_call: "readdir" | "lstat", _path: string) => {},
 }));
 const diskHasSpace = () => {
   disk.refusal = () => undefined;
@@ -150,7 +150,7 @@ const quotaReached = () => {
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   const mkdir = async (...[folder, options]: Parameters<typeof actual.mkdir>) => {
-    await disk.turn(String(folder));
+    await disk.turn("mkdir", String(folder));
     const refusal = disk.refusal(String(folder));
     if (!refusal) return actual.mkdir(folder, options);
     // Node's recursive mkdir passes on only a few errors and reports every other one as ENOENT.
@@ -166,11 +166,18 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     if (args[0] !== "/usr/bin/python3" || inspector.installed) return actual.access(...args);
     throw Object.assign(new Error("ENOENT: no such file or directory, access"), { code: "ENOENT" });
   };
-  const readdir = ((...args: Parameters<typeof actual.readdir>) => {
-    disk.read(String(args[0]));
-    return actual.readdir(...args);
+  const readdir = (async (...args: Parameters<typeof actual.readdir>) => {
+    const entries = await actual.readdir(...args);
+    disk.read("readdir", String(args[0]));
+    return entries;
   }) as typeof actual.readdir;
-  return { ...actual, access, mkdir, readdir };
+  const lstat = (async (...args: Parameters<typeof actual.lstat>) => {
+    await disk.turn("lstat", String(args[0]));
+    const entry = await actual.lstat(...args);
+    disk.read("lstat", String(args[0]));
+    return entry;
+  }) as typeof actual.lstat;
+  return { ...actual, access, lstat, mkdir, readdir };
 });
 
 const windows = vi.hoisted(() => ({ refusal: undefined as Error | undefined }));
@@ -194,6 +201,7 @@ afterEach(() => {
   diskHasSpace();
   diskIsIdle();
   windows.refusal = undefined;
+  vi.restoreAllMocks();
 });
 
 const layerWorktreeReleaseTest = Layer.merge(
@@ -2555,6 +2563,7 @@ interface SavedFileRefusal {
 
 const posix = !isWindowsHost;
 const root = process.geteuid?.() === 0;
+const otherGroup = (gid: number) => process.getgroups!().find((group) => group !== gid)!;
 const moveAway = (fixture: BundleFixture) => () =>
   NodeFSP.rename(fixture.bundle, NodePath.join(fixture.root, "moved.js"));
 /** The system refuses to link the bundle for as long as it is there and `refuses` says so. */
@@ -2742,11 +2751,7 @@ const savedFileRefusals: Record<string, SavedFileRefusal> = {
     runs: posix && new Set(process.getgroups?.()).size > 1,
     cause: async ({ bundle, root: folder }) => {
       const { uid, gid } = await NodeFSP.stat(folder);
-      await NodeFSP.chown(
-        bundle,
-        uid,
-        process.getgroups!().find((group) => group !== gid)!,
-      );
+      await NodeFSP.chown(bundle, uid, otherGroup(gid));
       return { follow: () => NodeFSP.chown(bundle, uid, gid) };
     },
     message: async ({ root: folder }) => {
@@ -2756,6 +2761,23 @@ const savedFileRefusals: Record<string, SavedFileRefusal> = {
         `Change the owner of "dist/bundle.js" to ${uid}:${gid} with chown -h, ${moveThenRetry}`,
       );
     },
+  },
+  "a T3 home whose group its account is not in": {
+    // Elsewhere a new folder takes the account's own group.
+    runs: isDarwinHost && !root && new Set(process.getgroups?.()).size > 1,
+    cause: async (fixture) => {
+      const { uid, gid } = await NodeFSP.stat(fixture.root);
+      const home = releaseHome(fixture);
+      await NodeFSP.mkdir(home, { recursive: true });
+      await NodeFSP.chown(home, uid, otherGroup(gid));
+      vi.spyOn(process, "getgroups").mockReturnValue([gid]);
+      return { follow: () => runFile("/usr/bin/chgrp", [String(gid), home]) };
+    },
+    message: async (fixture) => {
+      const { uid, gid } = await NodeFSP.stat(fixture.root);
+      return `${couldNotInspect}directory owner ${uid}:${gid} on ".t3" differs from backup owner ${uid}:${(await NodeFSP.stat(releaseHome(fixture))).gid}. Change the group of the T3 home release directory to ${gid} with chgrp, or move ".t3" outside the checkout, ${thenRetryMoved}`;
+    },
+    span: { operation: "inventory", check: "directory-owner", path: '".t3"' },
   },
   // macOS stamps each new file. Giving every file a stamp of its own makes the inspector refuse
   // the copy here as it does there.
@@ -3001,40 +3023,184 @@ for (const [name, refusal] of Object.entries(savedFileRefusals)) {
   );
 }
 
-it.live.skipIf(isWindowsHost)(
-  "names the same one of two refused folders whichever of them is saved last",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* ignoredBundle;
-      const folders = ["one", "two"].map((name) => NodePath.join(fixture.checkout, "dist", name));
-      for (const folder of folders) {
-        yield* fixture.fs.makeDirectory(folder);
-        yield* Effect.promise(() =>
-          isDarwinHost
-            ? runFile("/usr/bin/xattr", ["-w", "com.example.folder", "private data", folder])
-            : python(
-                "import os, sys; os.setxattr(sys.argv[1], 'user.folder', b'private data')",
-                folder,
-              ),
+interface RefusedTwins {
+  /** Creates two entries that are both refused. */
+  readonly create: (
+    fixture: BundleFixture,
+    twins: readonly [string, string],
+  ) => Promise<typeof BackupLinks.Service>;
+  /** The late twin holds this call until the early one has been listed. */
+  readonly holds: { readonly call: "mkdir" | "lstat"; readonly onSavedCopy: boolean };
+  /** The last call on a twin before it is listed. */
+  readonly lists: { readonly call: "readdir" | "lstat"; readonly onSavedCopy: boolean };
+  readonly check: string;
+}
+const inspection = { call: "lstat", onSavedCopy: false } as const;
+const systemRefusal = (code: string) => Object.assign(new Error(code), { code });
+/** The system answers with `code` when a file other than the setup output is linked. */
+const linksRefused = (fixture: BundleFixture, code: string): typeof BackupLinks.Service => ({
+  limit: async () => 10n,
+  link: async (source, target) => {
+    if (String(source).startsWith(NodePath.dirname(fixture.bundle))) throw systemRefusal(code);
+    return NodeFSP.link(source, target);
+  },
+});
+const refusedTwins: Record<string, RefusedTwins> = {
+  folders: {
+    create: async (fixture, twins) => {
+      for (const folder of twins) {
+        await NodeFSP.mkdir(folder);
+        if (isDarwinHost)
+          await runFile("/usr/bin/xattr", ["-w", "com.example.folder", "private data", folder]);
+        else
+          await python(
+            "import os, sys; os.setxattr(sys.argv[1], 'user.folder', b'private data')",
+            folder,
+          );
+      }
+      return copiedBundle(fixture);
+    },
+    holds: { call: "mkdir", onSavedCopy: true },
+    lists: { call: "readdir", onSavedCopy: false },
+    check: "directory-extended-attribute",
+  },
+  files: {
+    create: async (fixture, twins) => {
+      for (const file of twins) await NodeFSP.writeFile(file, "output");
+      return linksRefused(fixture, "EPERM");
+    },
+    holds: inspection,
+    lists: inspection,
+    check: "file-backup",
+  },
+  "names of one file": {
+    create: async (fixture, [name, alias]) => {
+      await NodeFSP.writeFile(name, "output");
+      await NodeFSP.link(name, alias);
+      return linksRefused(fixture, "EPERM");
+    },
+    holds: inspection,
+    lists: inspection,
+    check: "file-backup",
+  },
+  symlinks: {
+    create: async (fixture, twins) => {
+      for (const link of twins) await NodeFSP.symlink("bundle.js", link);
+      return {
+        ...copiedBundle(fixture),
+        lstat: (async (target, options) => {
+          if (twins.includes(String(target))) throw systemRefusal("EIO");
+          return NodeFSP.lstat(target, options as never);
+        }) as typeof NodeFSP.lstat,
+      };
+    },
+    holds: inspection,
+    lists: inspection,
+    check: "filesystem-error",
+  },
+  "copied files": {
+    create: async (fixture, twins) => {
+      for (const file of twins) await NodeFSP.writeFile(file, "output");
+      const { links } = changedAfterCopy(fixture, async () => {
+        for (const file of twins) await NodeFSP.appendFile(file, " and more");
+      });
+      return { ...links, link: linksRefused(fixture, "EMLINK").link };
+    },
+    holds: { call: "lstat", onSavedCopy: true },
+    lists: { call: "lstat", onSavedCopy: true },
+    check: "independent-copy",
+  },
+};
+
+for (const [kind, { create, holds, lists, check }] of Object.entries(refusedTwins)) {
+  it.live.skipIf(isWindowsHost)(
+    `names the same one of two refused ${kind} whichever of them is listed last`,
+    () =>
+      Effect.gen(function* () {
+        const fixture = yield* ignoredBundle;
+        const names = ["one", "two"] as const;
+        const inCheckout = (name: string) => NodePath.join(fixture.checkout, "dist", name);
+        const links = yield* Effect.promise(() =>
+          create(fixture, [inCheckout(names[0]), inCheckout(names[1])]),
         );
-      }
-      const refusals = [];
-      for (const [early, late] of [folders, folders.toReversed()] as const) {
-        const { promise, resolve } = Promise.withResolvers<void>();
-        const lateCopy = NodePath.join("dist", NodePath.basename(late!));
-        disk.turn = (folder) =>
-          folder.startsWith(releaseHome(fixture)) && folder.endsWith(lateCopy)
-            ? promise
-            : undefined;
-        // A folder's entries are read right after its own copy is there.
-        disk.read = (folder) => {
-          if (folder === early) resolve();
-        };
-        refusals.push(yield* refusedRelease(fixture, copiedBundle(fixture)));
-      }
-      expect(refusals[0]?.span).toMatchObject({ check: "directory-extended-attribute" });
-      expect(refusals[1]).toEqual(refusals[0]);
-    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+        const isTwin = (path: string, name: string, onSavedCopy: boolean) =>
+          onSavedCopy
+            ? path.startsWith(releaseHome(fixture)) && path.endsWith(NodePath.join("dist", name))
+            : path === inCheckout(name);
+        const refusals = [];
+        for (const [early, late] of [names, [names[1], names[0]]] as const) {
+          const { promise: listed, resolve } = Promise.withResolvers<void>();
+          disk.turn = (call, path) =>
+            call === holds.call && isTwin(path, late, holds.onSavedCopy) ? listed : undefined;
+          disk.read = (call, path) => {
+            if (call === lists.call && isTwin(path, early, lists.onSavedCopy)) resolve();
+          };
+          const { message, span, retained } = yield* refusedRelease(fixture, links);
+          refusals.push({
+            message,
+            span,
+            retained: retained.map((entry) => /"entry":"[^,]*"/.exec(entry)?.[0]),
+          });
+        }
+        expect(refusals[0]?.span).toMatchObject({ check });
+        expect(refusals[1]).toEqual(refusals[0]);
+      }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+  );
+}
+
+it.live("names the earliest refused file even if a later one is refused first", () =>
+  Effect.gen(function* () {
+    const fixture = yield* ignoredBundle;
+    const dist = NodePath.dirname(fixture.bundle);
+    for (let part = 0; part < 20; part++)
+      yield* fixture.fs.writeFileString(NodePath.join(dist, `part-${part}.js`), "output");
+    const [first, second] = (yield* Effect.promise(() => NodeFSP.readdir(dist))).map((name) =>
+      NodePath.join(dist, name),
+    );
+    const { promise: laterRefused, resolve } = Promise.withResolvers<void>();
+    let linked = 0;
+    const { span } = yield* refusedRelease(fixture, {
+      limit: async () => 10n,
+      link: async (source, target) => {
+        // 16 files are saved at a time. Only the worker of the first one goes on to a 17th.
+        if (++linked === 17) {
+          resolve();
+          throw systemRefusal("EPERM");
+        }
+        if (source !== first) await laterRefused;
+        if (source === second) throw systemRefusal("EPERM");
+        return NodeFSP.link(source, target);
+      },
+    });
+    expect(span).toEqual({
+      ...savedFileSpan,
+      path: `"dist/${NodePath.basename(second!)}"`,
+    });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
+it.live("names the first of two unreadable saved caches even if the second fails sooner", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const saved = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-cache-order-" }),
+    );
+    const roots = ["node_modules/.cache", "node_modules/.vite"] as const;
+    for (const cache of roots)
+      yield* fs.makeDirectory(NodePath.join(saved, cache), { recursive: true });
+    const { promise: secondFailed, resolve } = Promise.withResolvers<void>();
+    const failure = yield* Effect.promise(() =>
+      savedCacheDigest(saved, roots, new AbortController().signal, (async (file) => {
+        if (file === NodePath.join(saved, roots[1])) resolve();
+        else await secondFailed;
+        throw systemRefusal("EIO");
+      }) as typeof NodeFSP.lstat).then(
+        () => null,
+        (error: unknown) => error,
+      ),
+    );
+    expect(failure).toMatchObject({ relativePath: roots[0] });
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
 it.live("an unreadable hard-link limit names the probe instead of blaming a file", () =>

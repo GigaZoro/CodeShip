@@ -8,7 +8,12 @@ import {
   type readSetupProof,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import type { ReleaseRequest } from "./WorktreeOwnershipStore.ts";
-import { createEntryBudget, namingEntry, WorktreeEntryError } from "./worktreeBackup.ts";
+import {
+  allCompleted,
+  createEntryBudget,
+  namingEntry,
+  WorktreeEntryError,
+} from "./worktreeBackup.ts";
 
 // Idle cleanup removes the other hard link, changing ctime and the link count. Bind the
 // retained cache names and identities while the originals are still available.
@@ -32,7 +37,7 @@ export const savedCacheDigest = async (
   while (pending.length) {
     signal.throwIfAborted();
     const batch = pending.splice(-64);
-    const entries = await Promise.all(
+    const entries = await allCompleted(
       batch.map((name) =>
         namingEntry(name, async () => {
           const file = NodePath.join(saved, name);

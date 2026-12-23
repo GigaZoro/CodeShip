@@ -53,6 +53,15 @@ export async function namingEntry<A>(first: string, run: (at: AtEntry) => Promis
   }
 }
 
+/** Waits for every task, then reports the failure of the first one in the list, not of the fastest. */
+export async function allCompleted<A>(tasks: Promise<A>[]) {
+  const results = await Promise.allSettled(tasks);
+  return results.map((result) => {
+    if (result.status === "rejected") throw result.reason;
+    return result.value;
+  });
+}
+
 export const BackupLinks = Context.Reference<{
   limit: (cwd: string, signal: AbortSignal) => Promise<bigint>;
   link: typeof NodeFSP.link;

@@ -69,6 +69,7 @@ import {
   type TrackedFiles,
 } from "./worktreeModes.ts";
 import {
+  allCompleted,
   BackupLinks,
   createEntryBudget,
   discardCopies,
@@ -1010,14 +1011,6 @@ type BackupCapture = {
   allocatedBytes: number;
 };
 
-async function allCompleted<A>(tasks: Promise<A>[]) {
-  const results = await Promise.allSettled(tasks);
-  return results.map((result) => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
-}
-
 export const WorktreeBackupInventoryLimit = Context.Reference<number>(
   "t3/workspace/WorktreeBackupInventoryLimit",
   { defaultValue: () => 2_000_000 },
@@ -1447,6 +1440,15 @@ const outOfSpaceRemedy = (error: unknown, retrySame: string) => {
 };
 
 /**
+ * Gives an entry the owner of its saved copy. An account can only use groups that it is in: a copy
+ * in any other took that group from the T3 home, so the change belongs there.
+ */
+const ownerRemedy = (shown: string, owner: string, retryMoved: string) =>
+  process.geteuid?.() === 0 || process.getgroups?.().includes(Number(owner.split(":")[1]))
+    ? `Change the owner of ${shown} to ${owner} with chown -h, or move it outside the checkout, then ${retryMoved}.`
+    : `Change the group of the T3 home release directory to ${process.getegid?.()} with chgrp, or move ${shown} outside the checkout, then ${retryMoved}.`;
+
+/**
  * The step that clears a failure on an entry or on its saved copy. Moving the entry outside the
  * checkout clears any refusal about it. A narrower step is offered only when it is enough alone.
  */
@@ -1474,7 +1476,7 @@ const entryRemedy = (
   const clearing = fix("clearing");
   if (clearing !== undefined) return `Clear the ${clearing} on ${place}${orMove}`;
   const owner = fix("owner");
-  if (owner !== undefined) return `Change the owner of ${place} to ${owner} with chown -h${orMove}`;
+  if (owner !== undefined) return ownerRemedy(shown, owner, retryMoved);
   const outOfSpace = outOfSpaceRemedy(error, retrySame);
   if (outOfSpace !== undefined) return outOfSpace;
   const code = errorErrnoCode(error);
@@ -1957,22 +1959,38 @@ async function saveGroups(
     });
   });
   const capacity = { limit, link: links.link };
-  const pending = groups.values();
+  const ordered = [...groups.values()];
+  let next = 0;
+  // Groups start in order and each one that started finishes, so the earliest group that fails is
+  // always among these, whichever fails soonest.
+  const failures: Array<{ readonly position: number; readonly error: unknown }> = [];
   const worker = async () => {
-    for (const group of pending) {
-      signal.throwIfAborted();
-      const bytes = await preserveGroup(cwd, saved, group, capacity, capture.copies, signal);
-      capture.allocatedBytes += bytes;
+    while (!failures.length && next < ordered.length) {
+      const position = next++;
+      try {
+        signal.throwIfAborted();
+        const bytes = await preserveGroup(
+          cwd,
+          saved,
+          ordered[position]!,
+          capacity,
+          capture.copies,
+          signal,
+        );
+        capture.allocatedBytes += bytes;
+      } catch (error) {
+        failures.push({ position, error });
+      }
     }
   };
-  await allCompleted(
-    Array.from({ length: Math.min(groups.size, 16) }, () =>
-      worker().catch((error: unknown) => {
-        groups.clear();
-        throw error;
-      }),
-    ),
+  await Promise.all(Array.from({ length: Math.min(ordered.length, 16) }, worker));
+  // Copies are recorded as they are made. Whatever checks or discards them stops at the first bad one.
+  const positions = new Map(ordered.map(({ names }, position) => [names[0], position]));
+  capture.copies.sort(
+    (left, right) => positions.get(left.names[0])! - positions.get(right.names[0])!,
   );
+  const [earliest] = failures.sort((left, right) => left.position - right.position);
+  if (earliest) throw earliest.error;
 }
 
 async function verifySavedDirectories(
@@ -2557,28 +2575,18 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                   remedy: `Stop any process using ${shown}, move or remove it outside the checkout, then ${retryClear}.`,
                 });
               }
-              if (capture && original.isFile()) {
-                const inode = inodeKey(original);
-                const group = groups.get(inode);
-                if (group) group.names.push(relative);
-                else groups.set(inode, { inode, names: [relative] });
-                return { relative, children: [] as string[] };
-              }
+              if (capture && original.isFile())
+                return { relative, file: inodeKey(original), children: [] as string[] };
               if (capture && original.isSymbolicLink()) {
-                const inode = inodeKey(original);
-                if (!symlinkInodes.has(inode)) {
-                  symlinkInodes.add(inode);
-                  capture.allocatedBytes += Number(original.blocks * 512n);
-                }
-                deferredSymlinks.push({
+                const symlink = {
                   relative,
                   source,
                   target,
                   targetParent,
-                  inode,
+                  inode: inodeKey(original),
                   stat: original,
-                });
-                return { relative, children: [] as string[] };
+                };
+                return { relative, symlink, children: [] as string[] };
               }
               if (independent.delete(relative)) return { relative, children: [] as string[] };
               await verifySavedPair(source, target).catch((cause: unknown) => {
@@ -2593,7 +2601,6 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
               return { relative, children: [] as string[] };
             }),
           ).then(async (entries) => {
-            // In the batch's order, so that a refusal names the same folder on every retry.
             const directories = entries.flatMap(({ directory }) => directory ?? []);
             await verifySavedDirectories(platform, cwd, saved, directories, signal, saveIgnored);
             if (platform !== "win32") {
@@ -2642,11 +2649,12 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                     });
                   }
                   if (current.uid !== savedStat.uid || current.gid !== savedStat.gid) {
+                    const owner = `${savedStat.uid}:${savedStat.gid}`;
                     throw new InventoryIssue({
                       check: "directory-owner",
                       relativePath: relative,
-                      detail: `directory owner ${current.uid}:${current.gid} on ${shown} differs from backup owner ${savedStat.uid}:${savedStat.gid}`,
-                      remedy: `Change its owner to ${savedStat.uid}:${savedStat.gid} with chown or move ${shown} outside the checkout, then ${retryClear}.`,
+                      detail: `directory owner ${current.uid}:${current.gid} on ${shown} differs from backup owner ${owner}`,
+                      remedy: ownerRemedy(shown, owner, retryClear),
                     });
                   }
                 }),
@@ -2694,7 +2702,21 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
           return issue ? annotateRefusalSpan(inventoryOperation, issue) : Effect.void;
         }),
       );
-      for (const { relative, children } of results) {
+      // Entries finish in any order. Listing them in the batch's order makes a refusal name the
+      // same one on every retry.
+      for (const { relative, file, symlink, children } of results) {
+        if (file !== undefined) {
+          const group = groups.get(file);
+          if (group) group.names.push(relative);
+          else groups.set(file, { inode: file, names: [relative] });
+        }
+        if (symlink) {
+          if (capture && !symlinkInodes.has(symlink.inode)) {
+            symlinkInodes.add(symlink.inode);
+            capture.allocatedBytes += Number(symlink.stat.blocks * 512n);
+          }
+          deferredSymlinks.push(symlink);
+        }
         if (budget.add(children.length)) {
           const shown = displayRelativePath(relative || ".");
           return yield* failIssue(
