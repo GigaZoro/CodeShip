@@ -203,7 +203,6 @@ const parserFactory = RpcSerialization.ndJsonRpc();
 // session, so frames are split here and each nonblank one goes through the strict codec.
 const makeStrictNdJsonRpcParser = () => {
   const codec = RpcSerialization.jsonRpc().makeUnsafe();
-  const decoder = new TextDecoder();
   let buffer = "";
   const decodeLine = (line: string): ReadonlyArray<AcpDecodedWireMessage> =>
     codec.decode(line).map((message) => ({
@@ -214,8 +213,7 @@ const makeStrictNdJsonRpcParser = () => {
     }));
   return {
     // Every message in a batch line is charged the whole line.
-    decode: (bytes: Uint8Array | string): ReadonlyArray<AcpDecodedWireMessage> => {
-      const chunk = typeof bytes === "string" ? bytes : decoder.decode(bytes, { stream: true });
+    decode: (chunk: string): ReadonlyArray<AcpDecodedWireMessage> => {
       const lastNewline = chunk.lastIndexOf("\n");
       // Splitting the whole buffer per chunk is quadratic for multi-megabyte lines.
       if (lastNewline === -1) {
@@ -228,7 +226,7 @@ const makeStrictNdJsonRpcParser = () => {
     },
     // A truncated final line is left to the exit status, which explains a crash better.
     end: (): ReadonlyArray<AcpDecodedWireMessage> => {
-      const line = buffer + decoder.decode();
+      const line = buffer;
       buffer = "";
       try {
         return line.trim() === "" ? [] : decodeLine(line);
@@ -840,18 +838,20 @@ export const makeAcpPatchedProtocol = Effect.fn("makeAcpPatchedProtocol")(functi
   };
 
   yield* options.stdio.stdin.pipe(
-    Stream.runForEach((data) =>
+    // Decoded once for the log and the parser: a chunk can end inside a character.
+    Stream.decodeText(),
+    Stream.runForEach((text) =>
       (options.logIncoming
         ? logProtocol({
             direction: "incoming",
             stage: "raw",
-            payload: typeof data === "string" ? data : new TextDecoder().decode(data),
+            payload: text,
           })
         : Effect.void
       ).pipe(
         Effect.flatMap(() =>
           Effect.try({
-            try: () => parser.decode(data),
+            try: () => parser.decode(text),
             catch: (cause) =>
               new AcpError.AcpProtocolParseError({
                 operation: "decode-wire-message",

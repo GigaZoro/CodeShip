@@ -1624,17 +1624,20 @@ describe("AcpSessionRuntime", () => {
     );
   });
 
-  it.effect("the mock agent logs a prompt longer than one stdin chunk as one line", () => {
+  it.effect("the mock agent logs a prompt longer than one stdin chunk as it was sent", () => {
     const tempDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "acp-runtime-"));
     const requestLogPath = NodePath.join(tempDir, "requests.ndjson");
-    // A pipe hands its reader at most 64 KiB at a time.
-    const text = "x".repeat(200_000);
+    // A pipe hands its reader at most 64 KiB at a time, which ends inside a 3-byte character.
+    const text = "€".repeat(70_000);
     return Effect.gen(function* () {
       const runtime = yield* AcpSessionRuntime.AcpSessionRuntime;
       yield* runtime.start();
       yield* runtime.prompt({ prompt: [{ type: "text", text }] });
 
-      expect(readReceived(requestLogPath, ["session/prompt"])).toEqual(["session/prompt"]);
+      const prompts = readFinishedLines(requestLogPath)
+        .map((line) => JSON.parse(line) as { method?: string; params?: { prompt?: unknown } })
+        .filter((message) => message.method === "session/prompt");
+      expect(prompts.map((message) => message.params?.prompt)).toEqual([[{ type: "text", text }]]);
     }).pipe(
       Effect.provide(
         AcpSessionRuntime.layer({
