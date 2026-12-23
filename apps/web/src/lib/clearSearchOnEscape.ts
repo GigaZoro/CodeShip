@@ -6,9 +6,13 @@ export function clearSearchOnEscape(
   query: string,
   clear: () => void,
 ): void {
-  if (event.key !== "Escape" || query.length === 0) return;
-  // An input method uses Escape to cancel the word being composed.
-  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+  if (event.key !== "Escape") return;
+  // An input method uses Escape to cancel the word being composed, so the page must not see it.
+  if (event.nativeEvent.isComposing || event.keyCode === 229) {
+    event.stopPropagation();
+    return;
+  }
+  if (query.length === 0) return;
   event.preventDefault();
   clear();
 }

@@ -338,23 +338,6 @@ function restorable(
   };
 }
 
-/** For a setting that decides what is deleted: a reset never makes it delete sooner. */
-function restorableTo<K extends RestorableKey>(
-  page: RestorePage,
-  label: Message,
-  key: K,
-  reset: (current: UnifiedSettings[K]) => UnifiedSettings[K],
-): RestorableSettings {
-  return {
-    page,
-    keys: [key],
-    label,
-    changedLabels: (settings) =>
-      Equal.equals(settings[key], reset(settings[key])) ? [] : [t(label)],
-    patch: (settings) => ({ [key]: reset(settings[key]) }) as ScopedSettingsPatch,
-  };
-}
-
 const BACKGROUND_ACTIVITY_KEYS = [
   "backgroundActivity",
   "backgroundActivityProfile",
@@ -384,14 +367,12 @@ const BROWSER_DEFAULT_KEYS = [
   "browserAutoShowFloatingPreview",
 ] as const satisfies ReadonlyArray<RestorableKey>;
 
-/** Null keeps forever. */
-function longerRetention(days: number | null, defaultDays: number | null): number | null {
-  return days === null || defaultDays === null ? null : Math.max(days, defaultDays);
-}
-
 const DEFAULT_IDLE_COMPACTION = globalIdleCompaction(DEFAULT_UNIFIED_SETTINGS);
 
-/** Every setting a reset restores, by the page that shows it. Theme lives in local storage and is handled apart. */
+/**
+ * Every setting a reset restores, by the page that shows it. Theme lives in local storage and is handled apart.
+ * Rules for what is deleted and when a chat settles or parks stay out: Undo cannot bring back what they end.
+ */
 export const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/appearance", msg("Contrast"), ["appearanceContrast"]),
   restorable("/settings/appearance", msg("Glass opacity"), ["glassOpacity"]),
@@ -437,12 +418,6 @@ export const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
     "confirmTerminalClose",
   ]),
   restorable("/settings/maintenance", msg("Workflows"), ["workflowsEnabled"]),
-  restorableTo(
-    "/settings/maintenance",
-    msg("Skipped runs kept"),
-    "workflowSkippedRunsKept",
-    (kept) => Math.max(kept, DEFAULT_UNIFIED_SETTINGS.workflowSkippedRunsKept),
-  ),
   restorable("/settings/maintenance", msg("Agent feedback"), ["agentFeedback"]),
   restorable("/settings/keybindings", msg("Quit shortcut"), ["confirmQuit"]),
   restorable("/settings/keybindings", msg("Keep running in the tray"), ["closeWindowToTray"]),
@@ -456,23 +431,6 @@ export const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/chat", msg("Show skills in slash menu"), ["showSkillsInSlashMenu"]),
   restorable("/settings/chat", msg("Rich text composer"), ["composerRichTextEnabled"]),
   restorable("/settings/chat", msg("Follow-up behavior"), ["followUpBehavior"]),
-  restorable("/settings/threads", msg("Auto-settle inactive threads"), [
-    "sidebarAutoSettleAfterDays",
-  ]),
-  restorable("/settings/threads", msg("Auto-settle finished threads whose work landed"), [
-    "sidebarAutoSettleIdleLandedHours",
-  ]),
-  restorable("/settings/threads", msg("Park idle worktree threads"), ["sidebarAutoParkIdleHours"]),
-  restorable("/settings/threads", msg("Keep threads with a PR"), [
-    "sidebarAutoSettleKeepPullRequests",
-  ]),
-  restorable("/settings/threads", msg("Open a PR for unmerged work"), [
-    "sidebarAutoSettleOpensPullRequests",
-  ]),
-  restorable("/settings/threads", msg("Auto-settle finished threads an agent started"), [
-    "sidebarAutoSettleScheduledThreads",
-  ]),
-  restorable("/settings/threads", msg("Auto-settle merged threads"), ["sidebarAutoSettleOnMerge"]),
   restorable("/settings/threads", msg("When a thread hits a usage limit"), [
     "autoResumeLimitedThreads",
     "snoozeLimitedThreads",
@@ -594,13 +552,6 @@ export const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/maintenance", msg("Memory limits for automated starts"), [
     "automatedStartMemoryGuard",
   ]),
-  restorableTo("/settings/maintenance", msg("Artifacts and logs"), "storageCleanup", (current) => ({
-    ...DEFAULT_UNIFIED_SETTINGS.storageCleanup,
-    toolOutputAfterDays: longerRetention(
-      current.toolOutputAfterDays,
-      DEFAULT_UNIFIED_SETTINGS.storageCleanup.toolOutputAfterDays,
-    ),
-  })),
   restorable("/settings/source-control", msg("Worktree location"), ["worktreesDirectory"]),
   restorable("/settings/source-control", msg("Fast worktree checkout"), ["fastWorktreeCheckout"]),
   restorable("/settings/source-control", msg("Submodules"), ["worktreeSubmodules"]),

@@ -1,8 +1,9 @@
 import { expect, it } from "vite-plus/test";
-import { page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import { Combobox, ComboboxSearchInput } from "./combobox";
+import { Input } from "./input";
 import { Menu, MenuItem, MenuPopup, MenuSearchInput, MenuTrigger } from "./menu";
 
 it.each(["combobox", "menu"] as const)(
@@ -54,3 +55,19 @@ it("moves focus from MenuSearchInput to the last item on ArrowUp", async () => {
 
   await expect.element(page.getByRole("menuitem", { name: "Gamma" })).toHaveFocus();
 });
+
+it.each([false, true])(
+  "Escape during a composition does not empty a search field (nativeInput: %s)",
+  async (nativeInput) => {
+    await using screen = await render(
+      <Input type="search" aria-label="Search" nativeInput={nativeInput} />,
+      { router: false /* input focus does not involve navigation */ },
+    );
+    const field = screen.getByRole("searchbox", { name: "Search" });
+    await userEvent.click(field);
+    await userEvent.keyboard("kept");
+    await cdp().send("Input.imeSetComposition", { text: "に", selectionStart: 1, selectionEnd: 1 });
+    await userEvent.keyboard("{Escape}");
+    await expect.element(field).toHaveValue(expect.stringContaining("kept"));
+  },
+);

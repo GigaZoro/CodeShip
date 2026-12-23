@@ -2633,7 +2633,7 @@ function ResetAllSettingsRow() {
     <SettingsRow
       title={t("Reset all settings")}
       description={t(
-        "Restore the settings on these pages to their defaults. Connections, accounts and your own lists stay as they are.",
+        "Restore the settings on these pages to their defaults. Connections, accounts, your own lists and the rules for deleting data and settling or parking threads stay as they are.",
       )}
       control={
         <Button
