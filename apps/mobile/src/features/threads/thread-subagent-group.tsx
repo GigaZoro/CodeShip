@@ -11,13 +11,11 @@ import {
   subagentGroupSummary,
   summarizeSubagentStatuses,
 } from "@t3tools/client-runtime/state/subagent-display";
-import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
-import type {
-  EnvironmentId,
-  OrchestrationV2Subagent,
-  OrchestrationV2TurnItem,
-  ServerConfig,
-} from "@t3tools/contracts";
+import {
+  isActiveSubagentStatus,
+  type SubagentTurnItem,
+} from "@t3tools/client-runtime/state/subagentRuntime";
+import type { EnvironmentId, OrchestrationV2Subagent, ServerConfig } from "@t3tools/contracts";
 import { Pressable, View, type ColorValue } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -38,7 +36,6 @@ import { WorkLogBlock } from "./work-log-layout";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
 
-type SubagentItem = Extract<OrchestrationV2TurnItem, { type: "subagent" }>;
 type AgentTiming = Pick<OrchestrationV2Subagent, "status" | "startedAt" | "completedAt">;
 
 function SubagentElapsed({ agents }: { readonly agents: ReadonlyArray<AgentTiming> }) {
@@ -52,7 +49,7 @@ function SubagentElapsed({ agents }: { readonly agents: ReadonlyArray<AgentTimin
 
 function SubagentAvatar(props: {
   readonly isCommand: boolean;
-  readonly item: SubagentItem;
+  readonly item: SubagentTurnItem;
   readonly config: ServerConfig | null | undefined;
 }) {
   const providers = props.config?.providers ?? [];
@@ -148,7 +145,7 @@ export function ThreadSubagentGroup(props: {
   const expanded = props.expandedRows[props.anchorKey] ?? false;
   const serverConfigs = useServerConfigs();
   // A task in a linked environment runs a provider instance of that environment.
-  const configOf = (item: SubagentItem) =>
+  const configOf = (item: SubagentTurnItem) =>
     item.remoteChild === undefined ? config : serverConfigs.get(item.remoteChild.environmentId);
   return (
     <WorkLogBlock>
@@ -215,7 +212,7 @@ export function ThreadSubagentGroup(props: {
                 accessibilityRole={target === null ? undefined : "link"}
                 accessibilityHint={
                   isBackgroundCommand(agent)
-                    ? t("Background command")
+                    ? undefined
                     : target === null
                       ? t("Provider-managed agent")
                       : target.linked === undefined

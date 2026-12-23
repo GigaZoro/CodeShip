@@ -3,9 +3,10 @@ import { msg, t, tn } from "@t3tools/shared/i18n";
 import * as DateTime from "effect/DateTime";
 import { worktreeSetupAgentStarted } from "@t3tools/client-runtime/worktree-setup";
 import { resolveUserMessagePresentation } from "@t3tools/client-runtime/user-message";
+import { waitingOnTasksLabel } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isLiveSubagentTurnItem,
-  waitingOnSubagentsLabel,
+  type SubagentTurnItem,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
@@ -1628,8 +1629,8 @@ export function liveCommandPeekEntryId(
 }
 
 /** Reads entries before tool visibility filters them, so hidden newer parent work still counts. */
-function runningSubagentsAtRunTail(entries: ReadonlyArray<TimelineEntry>, runId: RunId): number {
-  let running = 0;
+function runningTasksAtRunTail(entries: ReadonlyArray<TimelineEntry>, runId: RunId) {
+  const running: Array<SubagentTurnItem> = [];
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
     // The run's own finished reply is the parent parking on the children, not new work.
@@ -1644,7 +1645,7 @@ function runningSubagentsAtRunTail(entries: ReadonlyArray<TimelineEntry>, runId:
     if (entry.kind !== "event") break;
     const { item } = entry.projectedItem;
     if (item.type !== "subagent" || item.runId !== runId) break;
-    if (isLiveSubagentTurnItem(item)) running += 1;
+    if (isLiveSubagentTurnItem(item)) running.push(item);
   }
   return running;
 }
@@ -2752,14 +2753,12 @@ export function deriveMessagesTimelineRows(
       nextRows.push(...viewedImagesRows(groupId, failedGroupAnchor.createdAt, groupedEntries));
     } else {
       const waitingOn =
-        unsettledRunId === null
-          ? 0
-          : runningSubagentsAtRunTail(input.timelineEntries, unsettledRunId);
+        unsettledRunId === null ? [] : runningTasksAtRunTail(input.timelineEntries, unsettledRunId);
       nextRows.push({
         kind: "thinking",
         id: LIVE_ACTIVITY_ROW_ID,
         createdAt: input.activeTurnStartedAt ?? null,
-        ...(waitingOn > 0 ? { label: waitingOnSubagentsLabel(waitingOn) } : {}),
+        ...(waitingOn.length > 0 ? { label: waitingOnTasksLabel(waitingOn) } : {}),
       });
     }
   }

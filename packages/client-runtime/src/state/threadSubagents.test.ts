@@ -319,8 +319,43 @@ describe("deriveThreadTurnSubagents", () => {
 
     expect(turn?.subagents.map((entry) => entry.id)).toEqual(["idle", "workflow"]);
     expect(resolveSubagentPillSegment(turn)).toEqual({
+      kind: "agents",
       label: "1 done",
       accessibilityLabel: "1 agent done",
     });
+  });
+
+  it("names commands apart from agents, and a mix of both as tasks", () => {
+    const command = {
+      childThreadId: null,
+      command: { command: "vp test run", cwd: "/repo", logPath: "/logs/test", timeoutMinutes: 5 },
+    };
+    const pill = (status: "running" | "failed", first: object, second: object) =>
+      resolveSubagentPillSegment(
+        deriveThreadTurnSubagents({
+          runs: [activeRun],
+          subagents: [
+            subagent({ ...first, id: "a", status }),
+            subagent({ ...second, id: "b", status: "failed" }),
+          ],
+        }),
+      );
+
+    expect(pill("failed", command, command)).toEqual({
+      kind: "commands",
+      label: "2 done",
+      accessibilityLabel: "2 commands done",
+    });
+    expect(pill("failed", command, {})).toMatchObject({
+      kind: "tasks",
+      accessibilityLabel: "2 tasks done",
+    });
+    expect(pill("failed", {}, {})).toMatchObject({
+      kind: "agents",
+      accessibilityLabel: "2 agents done",
+    });
+    expect(pill("running", command, command)?.accessibilityLabel).toBe("1 of 2 commands running");
+    expect(pill("running", command, {})?.accessibilityLabel).toBe("1 of 2 tasks running");
+    expect(pill("running", {}, {})?.accessibilityLabel).toBe("1 of 2 agents working");
   });
 });

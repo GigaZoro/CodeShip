@@ -1489,6 +1489,22 @@ describe("buildThreadFeed", () => {
       thinkingLabel(
         present([
           {
+            ...child("background", 5, "running"),
+            origin: "app_owned",
+            command: {
+              command: "vp test run",
+              cwd: "/repo",
+              logPath: "/logs/test",
+              timeoutMinutes: 5,
+            },
+          } as OrchestrationV2TurnItem,
+        ]),
+      ),
+    ).toBe("Waiting on 3 tasks");
+    expect(
+      thinkingLabel(
+        present([
+          {
             ...assistantMessage("2026-06-20T00:00:05.000Z"),
             id: TurnItemId.make("foreign"),
             messageId: MessageId.make("foreign"),

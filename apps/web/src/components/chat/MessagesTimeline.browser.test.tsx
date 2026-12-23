@@ -506,6 +506,34 @@ describe("MessagesTimeline work rows", () => {
     });
   });
 
+  it("keeps a failed delegate a delegate when it reports a command's exit", async () => {
+    setup();
+    const entry: Entry = {
+      kind: "event",
+      id: "delegate",
+      createdAt: CREATED_AT,
+      projectedItem: v2Item("subagent", {
+        id: "delegate",
+        subagentId: NodeId.make("delegate"),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: ThreadId.make("delegate-thread"),
+        title: "Reproducing ownership",
+        status: "failed",
+        result: "Exited with code 1 after 55s.",
+      }),
+    };
+    await using screen = await renderTimeline([entry], { foldFinishedWork: "never" });
+    await vi.waitFor(() => {
+      const row = screen.container.querySelector('[data-v2-item-type="subagent"]');
+      expect(row?.getAttribute("aria-description")).toBe("Failed");
+      expect(row?.textContent).toContain("Exited with code 1 after 55s.");
+      expect(row?.querySelector(".lucide-terminal")).toBeNull();
+      expect(screen.text()).not.toContain("Command failed");
+    });
+  });
+
   it.each([
     { isCommand: true, shown: ["Background command", "Command failed"], hidden: "Not reported" },
     { isCommand: false, shown: ["Not reported", "failed"], hidden: "ommand" },
@@ -582,7 +610,8 @@ describe("MessagesTimeline work rows", () => {
     await vi.waitFor(() => {
       expect(screen.text()).toContain("Command failed");
       expect(screen.text()).toContain("Exited with code 1 after 55s.");
-      expect(screen.container.querySelector('[aria-description="Command failed"]')).not.toBeNull();
+      const row = screen.container.querySelector('[aria-description="Command failed"]');
+      expect(row?.querySelector(".lucide-terminal")).not.toBeNull();
     });
   });
 

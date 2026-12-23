@@ -25,20 +25,42 @@ export function isBackgroundCommand(task: TaskIdentity) {
   );
 }
 
+export type TaskGroupKind = "agents" | "commands" | "tasks";
+
+/** What these tasks are called together: a background command is not an agent. */
+export function taskGroupKind(tasks: ReadonlyArray<TaskIdentity>): TaskGroupKind {
+  const commands = tasks.filter(isBackgroundCommand).length;
+  if (commands === 0) return "agents";
+  return commands === tasks.length ? "commands" : "tasks";
+}
+
+function taskGroupLabel(tasks: ReadonlyArray<TaskIdentity>): string {
+  switch (taskGroupKind(tasks)) {
+    case "agents":
+      return tn(tasks.length, "{count} subagent", "{count} subagents");
+    case "commands":
+      return tn(tasks.length, "{count} command", "{count} commands");
+    case "tasks":
+      return tn(tasks.length, "{count} task", "{count} tasks");
+  }
+}
+
+export function waitingOnTasksLabel(tasks: ReadonlyArray<TaskIdentity>): string {
+  switch (taskGroupKind(tasks)) {
+    case "agents":
+      return tn(tasks.length, "Waiting on a subagent", "Waiting on {count} subagents");
+    case "commands":
+      return tn(tasks.length, "Waiting on a command", "Waiting on {count} commands");
+    case "tasks":
+      return tn(tasks.length, "Waiting on a task", "Waiting on {count} tasks");
+  }
+}
+
 export function subagentGroupSummary(
   members: ReadonlyArray<TaskIdentity & { readonly status: OrchestrationV2TurnItemStatus }>,
 ) {
-  let commands = 0;
-  for (const member of members) {
-    if (isBackgroundCommand(member)) commands += 1;
-  }
   return {
-    label:
-      commands === 0
-        ? tn(members.length, "{count} subagent", "{count} subagents")
-        : commands === members.length
-          ? tn(commands, "{count} command", "{count} commands")
-          : tn(members.length, "{count} task", "{count} tasks"),
+    label: taskGroupLabel(members),
     active: members.some(({ status }) => isActiveSubagentStatus(status)),
     failed: members.some(({ status }) => status === "failed"),
   };

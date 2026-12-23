@@ -6,6 +6,7 @@ import {
   subagentCardDetail,
   subagentDetailPreview,
   subagentGroupSummary,
+  waitingOnTasksLabel,
 } from "./subagentDisplay.js";
 
 describe("background command presentation", () => {
@@ -27,6 +28,16 @@ describe("background command presentation", () => {
       failed: true,
       active: true,
     });
+  });
+
+  it.each([
+    { tasks: [command], label: "Waiting on a command" },
+    { tasks: [command, command], label: "Waiting on 2 commands" },
+    { tasks: [command, agent], label: "Waiting on 2 tasks" },
+    { tasks: [agent], label: "Waiting on a subagent" },
+    { tasks: [agent, agent], label: "Waiting on 2 subagents" },
+  ])("says what a parked run waits on: $label", ({ tasks, label }) => {
+    expect(waitingOnTasksLabel(tasks)).toBe(label);
   });
 
   it("requires an app-owned command without a local or remote child", () => {

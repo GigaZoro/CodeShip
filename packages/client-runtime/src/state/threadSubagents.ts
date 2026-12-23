@@ -4,6 +4,7 @@ import * as DateTime from "effect/DateTime";
 import type { OrchestrationV2Subagent, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 
+import { taskGroupKind, type TaskGroupKind } from "./subagentDisplay.ts";
 import { isActiveSubagentStatus, isTerminalSubagentStatus } from "./subagentRuntime.ts";
 import { resolveActiveThreadRun } from "./threadWorkflows.ts";
 
@@ -22,6 +23,7 @@ export interface ThreadTurnSubagents {
 }
 
 export interface SubagentPillSegment {
+  readonly kind: TaskGroupKind;
   readonly label: string;
   readonly accessibilityLabel: string;
 }
@@ -92,6 +94,23 @@ export function deriveThreadTurnSubagents(
   };
 }
 
+const WORKING_LABELS = {
+  agents: msg("{live} of {total} agents working"),
+  commands: msg("{live} of {total} commands running"),
+  tasks: msg("{live} of {total} tasks running"),
+} as const satisfies Record<TaskGroupKind, string>;
+
+function settledLabel(kind: TaskGroupKind, count: number): string {
+  switch (kind) {
+    case "agents":
+      return tn(count, "{count} agent done", "{count} agents done");
+    case "commands":
+      return tn(count, "{count} command done", "{count} commands done");
+    case "tasks":
+      return tn(count, "{count} task done", "{count} tasks done");
+  }
+}
+
 export function resolveSubagentPillSegment(
   turn: ThreadTurnSubagents | null,
   resolve: typeof t = t,
@@ -106,18 +125,18 @@ export function resolveSubagentPillSegment(
   ) {
     return null;
   }
+  const kind = taskGroupKind(turn.subagents);
   const total = turn.subagents.length;
   if (turn.liveCount > 0) {
     return {
+      kind,
       label: `${turn.liveCount}/${total}`,
-      accessibilityLabel: resolve(msg("{live} of {total} agents working"), {
-        live: turn.liveCount,
-        total,
-      }),
+      accessibilityLabel: resolve(WORKING_LABELS[kind], { live: turn.liveCount, total }),
     };
   }
   return {
+    kind,
     label: resolve(msg("{count} done"), { count: turn.settledCount }),
-    accessibilityLabel: tn(turn.settledCount, "{count} agent done", "{count} agents done"),
+    accessibilityLabel: settledLabel(kind, turn.settledCount),
   };
 }
