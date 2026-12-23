@@ -191,7 +191,9 @@ export function SubagentTooltipContent(props: {
   return (
     <ThreadHoverCard title={props.title}>
       <div className="flex min-w-0 items-center gap-2">
-        {driver ? (
+        {props.isCommand ? (
+          <TerminalIcon aria-hidden className="size-3 shrink-0" />
+        ) : driver ? (
           <ProviderInstanceIcon
             driverKind={driver}
             displayName={entry?.displayName ?? props.provider?.displayName ?? driver}
@@ -207,7 +209,11 @@ export function SubagentTooltipContent(props: {
         )}
         <span className="inline-flex min-w-0 items-center gap-1 text-foreground/75">
           <span className="min-w-0 truncate">
-            {showInstanceBadge ? `${modelLabel} · ${entry.displayName}` : modelLabel}
+            {props.isCommand
+              ? t("Background command")
+              : showInstanceBadge
+                ? `${modelLabel} · ${entry.displayName}`
+                : modelLabel}
           </span>
           {effort || speed?.speedIcon ? (
             <span className="inline-flex shrink-0 items-center gap-1">

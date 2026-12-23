@@ -41,6 +41,7 @@ import { MessagesTimeline } from "./MessagesTimeline";
 import { stepTimelineFailure } from "./timelineOutlineStore";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { resolveTimelineIsAtEnd } from "./MessagesTimeline.logic";
+import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { makeStreamingTimelineFixture } from "../../test-fixtures";
 import {
   type PendingApproval,
@@ -498,10 +499,30 @@ describe("MessagesTimeline work rows", () => {
       expect(screen.button("2 commands").getAttribute("aria-expanded")).toBe("true");
       expect(screen.text()).toContain("Command failed");
       expect(screen.text()).toContain("Exited with code 1 after 55s.");
-      expect(screen.container.querySelectorAll('[aria-description="Command failed"]')).toHaveLength(
-        2,
-      );
+      const rows = [...screen.container.querySelectorAll('[aria-description="Command failed"]')];
+      expect(rows).toHaveLength(2);
+      expect(rows.every((row) => row.querySelector(".lucide-terminal"))).toBe(true);
+      expect(screen.button("2 commands").querySelector(".lucide-terminal")).not.toBeNull();
     });
+  });
+
+  it.each([
+    { isCommand: true, shown: ["Background command", "Command failed"], hidden: "Not reported" },
+    { isCommand: false, shown: ["Not reported", "failed"], hidden: "ommand" },
+  ])("names the work in the hover card when isCommand is $isCommand", async (expected) => {
+    await using screen = await renderElement(
+      <SubagentTooltipContent
+        isCommand={expected.isCommand}
+        title="Reproducing ownership"
+        model={null}
+        origin="app_owned"
+        driver={ProviderDriverKind.make("codex")}
+        providerInstanceId={ProviderInstanceId.make("codex")}
+        status="failed"
+      />,
+    );
+    for (const text of expected.shown) expect(screen.text()).toContain(text);
+    expect(screen.text()).not.toContain(expected.hidden);
   });
 
   it("uses live command metadata when the original card has no command", async () => {

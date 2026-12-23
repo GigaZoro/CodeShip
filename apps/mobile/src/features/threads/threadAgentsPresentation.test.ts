@@ -74,8 +74,12 @@ describe("resolveSubagentRowPresentation", () => {
       detail: failed.result,
       tone: "failed",
       canOpenThread: false,
+      isCommand: true,
     });
-    expect(resolveSubagentRowPresentation(failed).statusLabel).toBe("Failed");
+    expect(resolveSubagentRowPresentation(failed)).toMatchObject({
+      statusLabel: "Failed",
+      isCommand: false,
+    });
   });
 
   it("falls back to a trimmed prompt when the agent has no title", () => {

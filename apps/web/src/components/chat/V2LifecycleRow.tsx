@@ -51,6 +51,7 @@ import {
   EraserIcon,
   GitForkIcon,
   MessageSquareIcon,
+  TerminalIcon,
 } from "lucide-react";
 
 import { Tooltip, TooltipTrigger } from "../ui/tooltip";
@@ -217,6 +218,7 @@ export function SubagentElapsed({ agent }: { agent: Parameters<typeof AgentElaps
 }
 
 function SubagentAvatar({
+  isCommand,
   driver,
   displayName,
   iconUrl,
@@ -226,6 +228,7 @@ function SubagentAvatar({
   status,
   className,
 }: {
+  isCommand?: boolean;
   driver?: ProviderDriverKind | undefined;
   displayName?: string | undefined;
   iconUrl?: string | undefined;
@@ -243,7 +246,9 @@ function SubagentAvatar({
         className,
       )}
     >
-      {driver ? (
+      {isCommand ? (
+        <TerminalIcon className="size-3.5 text-muted-foreground" />
+      ) : driver ? (
         <ProviderInstanceIcon
           driverKind={driver}
           displayName={displayName ?? driver}
@@ -278,6 +283,7 @@ export function EnvironmentSubagentAvatar({
   remote,
   ...props
 }: {
+  isCommand?: boolean;
   environmentId: EnvironmentId;
   providerInstanceId: ProviderInstanceId;
   driver?: ProviderDriverKind | undefined;
@@ -480,6 +486,7 @@ function SubagentTimelineLink(props: {
   const content = (
     <>
       <EnvironmentSubagentAvatar
+        isCommand={isCommand}
         environmentId={props.parentRef.environmentId}
         providerInstanceId={props.providerInstanceId}
         driver={props.driver}
