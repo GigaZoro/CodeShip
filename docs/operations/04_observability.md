@@ -75,6 +75,9 @@ limit. Chats the user starts are never gated.
   panic, so only the share holds the gate shut.
 - A probe that fails or times out admits the start. Linux without `MemAvailable` admits
   too, because free memory leaves out the reclaimable page cache.
+- A run condition is one short process and may be what frees the machine, as Machine
+  health's is, so only critical pressure holds it back. The chat it calls for passes the
+  gate like any other.
 - Readings go stale. The scheduler judges again after a run condition answers, and after
   a prompt-file read that waited for the network. That run already shows as running, so a
   shortage there fails it instead of skipping it.

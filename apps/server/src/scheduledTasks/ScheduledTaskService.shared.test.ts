@@ -161,6 +161,7 @@ const withService = <A, E>(
     readonly asleep?: Ref.Ref<boolean>;
     readonly threadManagement?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
     readonly repoAdmission?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>;
+    readonly memory?: Layer.Layer<MemoryAdmission.MemoryAdmission>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -178,7 +179,7 @@ const withService = <A, E>(
             : extras.asleep === undefined
               ? Scheduler.layer
               : layerSleepingScheduler(extras.asleep),
-          MemoryAdmission.layerTest(),
+          extras.memory ?? MemoryAdmission.layerTest(),
           ManagedPolicy.layerTest(),
           layerSharedTaskDependencies(projects, extras.peerCheck, extras.runConditionCheck),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)(
@@ -1370,6 +1371,7 @@ const runScenario = <A, E>(
   checkAnswer: ScheduledTaskRunCheck = { outcome: "run", failure: null, exitCode: 0, detail: null },
   threadManagement?: Partial<ThreadManagementService.ThreadManagementService["Service"]>,
   repoAdmission?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>,
+  memory?: Layer.Layer<MemoryAdmission.MemoryAdmission>,
 ) =>
   Effect.gen(function* () {
     const launches = yield* Queue.unbounded<unknown>();
@@ -1472,6 +1474,7 @@ const runScenario = <A, E>(
             }),
         ...(threadManagement === undefined ? {} : { threadManagement }),
         ...(repoAdmission === undefined ? {} : { repoAdmission }),
+        ...(memory === undefined ? {} : { memory }),
       },
     );
   });
@@ -2289,16 +2292,20 @@ const OUT_OF_USAGE = Layer.mock(AccountRouting.AccountRouting)({
 });
 const SHARED_TASK_ID = "scheduled-task:shared" as ScheduledTaskId;
 /** Waits until this machine is done with the first occurrence: it moved on and checks nothing. */
-const movedOn = (scenario: {
-  readonly service: ScheduledTaskService.ScheduledTaskService["Service"];
-}) =>
+const movedOn = (
+  scenario: { readonly service: ScheduledTaskService.ScheduledTaskService["Service"] },
+  isNext = (nextRunAt: string | null) => nextRunAt === iso(DUE + HOUR_MS),
+) =>
   scenario.service.subscribeList().pipe(
     Stream.filter(({ tasks }) =>
-      tasks.some((task) => task.nextRunAt === iso(DUE + HOUR_MS) && task.runCheckStartedAt == null),
+      tasks.some((task) => isNext(task.nextRunAt) && task.runCheckStartedAt == null),
     ),
     Stream.runHead,
     Effect.forkChild,
   );
+/** As `movedOn`, for an occurrence this machine may itself retry sooner than the next one. */
+const checked = (scenario: Parameters<typeof movedOn>[0]) =>
+  movedOn(scenario, (nextRunAt) => nextRunAt !== iso(DUE));
 
 // A claim held by a machine that skips its run would keep every other machine from taking it.
 it.effect(
@@ -2390,6 +2397,110 @@ it.effect(
         checks,
       );
     }).pipe(Effect.provide(OUT_OF_USAGE)),
+);
+
+const memoryPressure = (pressure: "warn" | "critical") =>
+  MemoryAdmission.layerTest({ kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure });
+
+it.effect("a machine short of memory still runs a task's check, which settles the occurrence", () =>
+  Effect.gen(function* () {
+    const checks = yield* Ref.make(0);
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          const done = yield* checked(scenario);
+          yield* scenario.tick(DUE + 1_000);
+          yield* Fiber.join(done);
+          const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+          expect(runs).toMatchObject([
+            { outcome: "skipped", skipReason: "no_work", check: { detail: "Repaired" } },
+          ]);
+          expect(yield* Ref.get(checks)).toBe(1);
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+        }),
+      { type: "interval", everyMs: HOUR_MS },
+      checks,
+      { outcome: "skip", failure: null, exitCode: 10, detail: "Repaired" },
+      undefined,
+      undefined,
+      memoryPressure("warn"),
+    );
+  }),
+);
+
+it.effect(
+  "a machine short of memory whose check found work gives the claimed occurrence up to the next machine",
+  () =>
+    Effect.gen(function* () {
+      const checks = yield* Ref.make(0);
+      yield* runScenario(
+        [HERE_ENVIRONMENT_ID, OTHER],
+        NO_RUN_THERE,
+        (scenario) =>
+          Effect.gen(function* () {
+            const done = yield* checked(scenario);
+            yield* scenario.tick(DUE + 1_000);
+            yield* Fiber.join(done);
+            const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+            expect(runs).toMatchObject([
+              { outcome: "skipped", skipReason: "memory", check: { outcome: "run" } },
+            ]);
+            expect(yield* Ref.get(checks)).toBe(1);
+            expect(yield* claimsOf(scenario.sql)).toEqual([
+              { occurrence_at: iso(DUE), holder_environment_id: HERE_ENVIRONMENT_ID },
+            ]);
+            expect(
+              yield* scenario.service.claimOccurrence({
+                taskId: SHARED_TASK_ID,
+                occurrence: iso(DUE),
+                holder: OTHER as never,
+                replaces: HERE_ENVIRONMENT_ID,
+                by: OTHER as never,
+              }),
+            ).toBe(OTHER);
+            expect(yield* Queue.size(scenario.launches)).toBe(0);
+          }),
+        { type: "interval", everyMs: HOUR_MS },
+        checks,
+        undefined,
+        undefined,
+        undefined,
+        memoryPressure("warn"),
+      );
+    }),
+);
+
+it.effect.each([
+  { refused: "a check at critical pressure", pressure: "critical", hasCheck: true },
+  { refused: "a task without a check at a pressure warning", pressure: "warn", hasCheck: false },
+] as const)("a machine short of memory claims nothing for $refused", ({ pressure, hasCheck }) =>
+  Effect.gen(function* () {
+    const checks = yield* Ref.make(0);
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          const done = yield* checked(scenario);
+          yield* scenario.tick(DUE + 1_000);
+          yield* Fiber.join(done);
+          const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+          expect(runs).toMatchObject([{ outcome: "skipped", skipReason: "memory" }]);
+          expect(yield* Ref.get(checks)).toBe(0);
+          expect(yield* Ref.get(scenario.peerClaims)).toEqual([]);
+          expect(yield* claimsOf(scenario.sql)).toEqual([]);
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+        }),
+      { type: "interval", everyMs: HOUR_MS },
+      hasCheck ? checks : undefined,
+      undefined,
+      undefined,
+      undefined,
+      memoryPressure(pressure),
+    );
+  }),
 );
 
 it.effect(

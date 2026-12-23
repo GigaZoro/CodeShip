@@ -1853,6 +1853,143 @@ it.effect.each([
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+const FOUND_NO_WORK = {
+  outcome: "skip",
+  failure: null,
+  exitCode: 10,
+  detail: "Nothing new",
+} as const;
+const FOUND_WORK = { outcome: "run", failure: null, exitCode: 0, detail: null } as const;
+const macMemory = (pressure: "warn" | "critical") =>
+  ({ kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure }) as const;
+const compressorMemory = (pressure: "normal" | "critical") =>
+  ({
+    kind: "compressor",
+    totalBytes: 24 * 1024 ** 3,
+    compressorBytes: 10 * 1024 ** 3,
+    compressorShareLimit: 0.35,
+    pressure,
+  }) as const;
+
+// The check may be what frees the machine, as Machine health's is, so only the chat waits.
+it.effect.each([
+  {
+    reading: "a pressure warning",
+    shortage: macMemory("warn"),
+    answer: "finds no work",
+    check: FOUND_NO_WORK,
+    recorded: { skipReason: "no_work", check: FOUND_NO_WORK },
+    checked: 1,
+  },
+  {
+    reading: "a pressure warning",
+    shortage: macMemory("warn"),
+    answer: "finds work",
+    check: FOUND_WORK,
+    recorded: { skipReason: "memory", check: FOUND_WORK, memory: macMemory("warn") },
+    checked: 1,
+  },
+  {
+    reading: "a full compressor",
+    shortage: compressorMemory("normal"),
+    answer: "finds work",
+    check: FOUND_WORK,
+    recorded: { skipReason: "memory", check: FOUND_WORK, memory: compressorMemory("normal") },
+    checked: 1,
+  },
+  {
+    reading: "little available memory",
+    shortage: {
+      kind: "available",
+      totalBytes: 8 * 1024 ** 3,
+      availableBytes: 1024 ** 3,
+      reserveBytes: 2 * 1024 ** 3,
+    },
+    answer: "finds no work",
+    check: FOUND_NO_WORK,
+    recorded: { skipReason: "no_work", check: FOUND_NO_WORK },
+    checked: 1,
+  },
+  {
+    reading: "critical pressure",
+    shortage: macMemory("critical"),
+    answer: "never starts",
+    check: FOUND_WORK,
+    recorded: { skipReason: "memory", memory: macMemory("critical") },
+    checked: 0,
+  },
+  {
+    reading: "a full compressor at critical pressure",
+    shortage: compressorMemory("critical"),
+    answer: "never starts",
+    check: FOUND_WORK,
+    recorded: { skipReason: "memory", memory: compressorMemory("critical") },
+    checked: 0,
+  },
+] as const)(
+  "with $reading, a scheduled task's check $answer and no chat starts",
+  ({ shortage, check, recorded, checked }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(
+        DateTime.toEpochMillis(
+          DateTime.makeZonedUnsafe(
+            { year: 2026, month: 11, day: 10, hour: 6, minute: 59, second: 0, millisecond: 0 },
+            { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+          ),
+        ),
+      );
+      const launched = yield* Ref.make(0);
+      const checks = yield* Ref.make(0);
+      const layer = runHistoryLayer(
+        () =>
+          Ref.update(launched, (count) => count + 1).pipe(
+            Effect.as({ threadId: ThreadId.make("thread-checked"), resumed: false } as never),
+          ),
+        Layer.empty,
+        MemoryAdmission.layerTest(shortage),
+        layerSharedTaskDependencies(
+          [
+            {
+              id: "project-run-history",
+              title: "Run history",
+              workspaceRoot: "/work/run-history",
+              canonicalKey: null,
+            },
+          ],
+          undefined,
+          Layer.mock(RunConditionCheck.RunConditionCheck)({
+            run: () => Ref.update(checks, (count) => count + 1).pipe(Effect.as(check)),
+          }),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* historyTask("Checked", { runCondition: { command: "node ~/check.mjs" } }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const movedOn = yield* service.subscribeList().pipe(
+          Stream.filter(({ tasks }) =>
+            tasks.some(
+              (entry) =>
+                entry.id === task.id &&
+                entry.nextRunAt !== task.nextRunAt &&
+                entry.runCheckStartedAt == null,
+            ),
+          ),
+          Stream.runHead,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("90 seconds");
+        yield* Fiber.join(movedOn);
+        const { runs } = yield* service.listRuns({ id: task.id });
+        expect(runs).toMatchObject([{ outcome: "skipped", ...recorded }]);
+        expect(runs[0]?.check != null).toBe(checked === 1);
+        expect([yield* Ref.get(checks), yield* Ref.get(launched)]).toEqual([checked, 0]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect.each([
   {
     from: "Europe/Kyiv",
