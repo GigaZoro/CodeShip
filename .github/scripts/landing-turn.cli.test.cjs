@@ -728,6 +728,11 @@ test("sweepCheckouts removes incomplete private checkouts, orphan locks, and leg
     const orphanLock = path.join(pool, `${orphanPrivate}.lock`);
     fs.writeFileSync(orphanLock, "");
 
+    // Abandoned private checkout that Git still has registered, as every killed landing leaves it.
+    const registeredDir = path.join(pool, `private-${randomUUID()}`);
+    git(mine, "worktree", "add", "--quiet", "--detach", registeredDir, "HEAD");
+    fs.writeFileSync(`${registeredDir}.lock`, "");
+
     // 3. Unused legacy warm checkout folders 0 and 1.
     const warm0 = path.join(pool, "0");
     const warm1 = path.join(pool, "1");
@@ -770,6 +775,12 @@ test("sweepCheckouts removes incomplete private checkouts, orphan locks, and leg
     assert.equal(fs.existsSync(`${partialDir}.lock`), false);
     assert.equal(fs.existsSync(`${partialDir}.dirty.tmp`), false);
     assert.equal(fs.existsSync(orphanLock), false);
+    assert.equal(fs.existsSync(registeredDir), false);
+    assert.equal(fs.existsSync(`${registeredDir}.lock`), false);
+    assert.equal(
+      git(mine, "worktree", "list", "--porcelain").includes(path.basename(registeredDir)),
+      false,
+    );
     assert.equal(fs.existsSync(warm0), false);
     assert.equal(fs.existsSync(warm1), false);
     assert.equal(fs.existsSync(liveDir), true);
