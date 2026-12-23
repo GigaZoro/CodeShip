@@ -71,6 +71,15 @@ function makeProps() {
 }
 
 describe("ProviderInstanceCard account and API credits status", () => {
+  it("names the display name field", async () => {
+    await using detail = await render(
+      <ProviderInstanceCard {...makeProps()} mode="editor" liveProvider={baseProvider} />,
+    );
+    await expect
+      .element(detail.getByRole("textbox", { name: "Display name" }))
+      .toHaveValue("akucheri");
+  });
+
   it("keeps an enabled account distinct from its sign-in status and discloses diagnostics on request", async () => {
     const message = "Use the CLI from /example/provider to sign in.";
     const provider: ServerProvider = {

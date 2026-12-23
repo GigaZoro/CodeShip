@@ -9,6 +9,7 @@ import {
   createContext,
   type ReactNode,
   use,
+  useInsertionEffect,
   useRef,
   useState,
 } from "react";
@@ -64,6 +65,34 @@ function useDialogActionInitialFocus() {
     );
   };
   return { popupRef, initialFocus };
+}
+
+const dialogAround = (element: Element | null) =>
+  element?.closest('[role="dialog"], [role="alertdialog"]') ?? null;
+
+/**
+ * Base UI notes the focused element after a field's `autoFocus` has already moved focus into the
+ * popup, so closing returned to whatever opened an earlier popup. An insertion effect runs first.
+ */
+function useDialogReturnFocus() {
+  const open = use(ControlledOpenContext);
+  const openerRef = useRef<Element | null>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the DOM focus at the moment the popup opens, before autoFocus moves it
+  useInsertionEffect(() => {
+    if (open) openerRef.current = document.activeElement;
+  }, [open]);
+  if (open === undefined) return undefined;
+  return () => {
+    const opener = openerRef.current;
+    const active = document.activeElement;
+    const movedElsewhere =
+      active !== null && active !== document.body && dialogAround(active) === dialogAround(opener);
+    if (movedElsewhere) return false;
+    // Safari does not focus a clicked button, so a container here means Base UI knows better.
+    return opener instanceof HTMLElement && opener.isConnected && opener.tabIndex >= 0
+      ? opener
+      : true;
+  };
 }
 
 const DialogPortal = DialogPrimitive.Portal;
@@ -124,6 +153,7 @@ function DialogPopup({
   mediaControlsPlacement?: "inside" | "outside";
 }) {
   const { popupRef, initialFocus } = useDialogActionInitialFocus();
+  const finalFocus = useDialogReturnFocus();
   const popup = useRender({
     ref: popupRef,
     render: (
@@ -137,6 +167,7 @@ function DialogPopup({
         )}
         data-slot="dialog-popup"
         initialFocus={initialFocus}
+        finalFocus={finalFocus}
         render={renderRetainedPopup}
         {...props}
       >
@@ -271,6 +302,7 @@ export {
   DialogClose,
   DialogAction,
   useDialogActionInitialFocus,
+  useDialogReturnFocus,
   DialogBackdrop,
   DialogBackdrop as DialogOverlay,
   DialogPopup,

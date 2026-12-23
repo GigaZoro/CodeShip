@@ -326,32 +326,42 @@ export function createWorkspaceFocusController(doc: Document) {
     const areaName = workspaceArea(lost)?.dataset.workspaceArea;
     const recoveryArea = areaName === "conversation" ? "composer" : areaName;
     const label = lost.getAttribute("aria-label");
+    const popup = lost.closest<HTMLElement>(FOCUS_BOUNDARY_SELECTOR);
+    // It may be back on by the next frame, with focus already gone.
+    const turnedOff = lost.matches(":disabled");
     // A window losing focus keeps its focused control, so there is nothing to look for.
     const nearest =
       areaName === "conversation" || !doc.hasFocus() ? undefined : rememberNeighbours(lost);
-    requestAnimationFrame(() => {
+    const restoreFocus = () => {
+      const parked = popup !== null && popup !== lost && doc.activeElement === popup;
       if (
-        doc.activeElement !== doc.body ||
+        (doc.activeElement !== doc.body && !parked) ||
         !doc.hasFocus() ||
         // Scrolling swaps these out; focusing elsewhere would pull a screen reader's cursor along.
         lost.closest("[inert][data-workspace-scroll-swap]") ||
-        (isWorkspaceElementVisible(lost) && !lost.matches(":disabled"))
+        (!turnedOff && isWorkspaceElementVisible(lost) && !lost.matches(":disabled"))
       )
         return;
-      const remounted = Array.from(doc.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).find(
-        (element) =>
-          element.tagName === lost.tagName &&
-          ((lost.id && element.id === lost.id) ||
-            (label && element.getAttribute("aria-label") === label)) &&
-          isWorkspaceElementVisible(element) &&
-          !element.matches(":disabled"),
-      );
+      const comesBack = (element: HTMLElement) =>
+        isWorkspaceElementVisible(element) && !element.matches(":disabled");
+      const remounted = comesBack(lost)
+        ? lost
+        : Array.from(doc.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).find(
+            (element) =>
+              element.tagName === lost.tagName &&
+              ((lost.id && element.id === lost.id) ||
+                (label && element.getAttribute("aria-label") === label)) &&
+              comesBack(element),
+          );
       const target = remounted ?? nearest?.();
       if (target) {
         target.focus({ preventScroll: true });
         if (!remounted) revealInScrollers(target);
-      } else if (!recoveryArea || !focus(recoveryArea)) focus("content");
-    });
+      } else if (!parked && (!recoveryArea || !focus(recoveryArea))) focus("content");
+    };
+    // Base UI parks focus on the popup when a control inside it is removed, and again on the next
+    // frame, so the nearest control is chosen after that.
+    requestAnimationFrame(popup ? () => requestAnimationFrame(restoreFocus) : restoreFocus);
   };
   doc.addEventListener("focusout", recover);
 
