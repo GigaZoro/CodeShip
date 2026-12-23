@@ -2925,6 +2925,22 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect.skipIf(isWindowsHost)("lets a file in a temp dir under /tmp keep a setgid bit", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const platform = isLinuxHost ? "linux" : "darwin";
+      const file = NodePath.join(
+        yield* makeScopedTempDir(fs, "t3-ccs-", platform, "/tmp"),
+        "group-file",
+      );
+      NodeFS.writeFileSync(file, "");
+
+      NodeFS.chmodSync(file, 0o2644);
+
+      assert.strictEqual(NodeFS.statSync(file).mode & 0o7777, 0o2644);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
   it.effect.each([0, 1])(
     "isolates TMPDIR/TEMP/TMP for a step and removes leaked files after exit code %s",
     (exitCode) =>

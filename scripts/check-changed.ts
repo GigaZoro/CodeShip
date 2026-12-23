@@ -1942,6 +1942,12 @@ export const makeScopedTempDir = (
   Effect.acquireRelease(
     fs.makeTempDirectory({ prefix, ...(directory !== undefined ? { directory } : {}) }),
     (created) => removeTempDirectory(created, platform),
+  ).pipe(
+    // On macOS a new file takes its folder's group, and an account that is not in /tmp's group can
+    // neither keep a setgid bit on such a file nor give a file back to that group.
+    Effect.tap((created) =>
+      platform === "darwin" ? fs.chown(created, -1, NodeOS.userInfo().gid) : Effect.void,
+    ),
   );
 
 export const spawnVpIsolated = (
