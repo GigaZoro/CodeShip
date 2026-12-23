@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
@@ -471,10 +472,7 @@ describe("ACP Registry probe", () => {
         expect(result.probe.ready).toBe(true);
         expect(result.probe.sessionManagement.canDelete).toBe(true);
 
-        const requests = (yield* fs.readFileString(requestLogPath))
-          .split("\n")
-          .filter((line) => line.length > 0)
-          .map((line) => JSON.parse(line));
+        const requests = readFinishedLines(requestLogPath).map((line) => JSON.parse(line));
         expect(requests.filter((request) => request.method === "session/delete")).toEqual([
           expect.objectContaining({ params: { sessionId: "mock-session-1" } }),
         ]);
@@ -523,9 +521,7 @@ describe("ACP Registry probe", () => {
       }).pipe(Effect.provideService(AcpRegistrySupport.AcpRegistryCatalog, catalog));
       expect(result.probe.ready).toBe(true);
 
-      const sessionNew = (yield* fs.readFileString(requestLogPath))
-        .split("\n")
-        .filter((line) => line.length > 0)
+      const sessionNew = readFinishedLines(requestLogPath)
         .map((line) => JSON.parse(line))
         .find((request) => request.method === "session/new");
       expect(sessionNew).toBeDefined();
@@ -664,10 +660,7 @@ await import(pathToFileURL(agentPath).href);
           _tag: "Failure",
           failure: { detail: "The ACP text generation request failed." },
         });
-        const requests = (yield* fs.readFileString(requestLogPath))
-          .split("\n")
-          .filter((line) => line.length > 0)
-          .map((line) => JSON.parse(line));
+        const requests = readFinishedLines(requestLogPath).map((line) => JSON.parse(line));
         expect(
           requests.filter((request) => request.method === "session/set_config_option"),
         ).toHaveLength(writes);

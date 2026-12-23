@@ -496,6 +496,10 @@
       "types": "./src/testing/hostSleep.ts",
       "import": "./src/testing/hostSleep.ts"
     },
+    "./testing/finishedLines": {
+      "types": "./src/testing/finishedLines.ts",
+      "import": "./src/testing/finishedLines.ts"
+    },
     "./testing/freedProcessGroups": {
       "types": "./src/testing/freedProcessGroups.ts",
       "import": "./src/testing/freedProcessGroups.ts"

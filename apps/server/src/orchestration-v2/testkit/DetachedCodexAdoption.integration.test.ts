@@ -15,6 +15,7 @@ import { CodexSettings } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -65,10 +66,7 @@ interface PeerLogRecord {
 }
 
 const readPeerLog = (logPath: string): ReadonlyArray<PeerLogRecord> =>
-  NodeFS.readFileSync(logPath, "utf8")
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map((line) => JSON.parse(line) as PeerLogRecord);
+  readFinishedLines(logPath).map((line) => JSON.parse(line) as PeerLogRecord);
 
 const readTranscriptLines = (): ReadonlyArray<string> =>
   NodeFS.readFileSync(TRANSCRIPT, "utf8")

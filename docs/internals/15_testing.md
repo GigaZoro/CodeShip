@@ -23,6 +23,7 @@ Rules for writing tests, and for asking for them in review.
   - `drain()` runs only what the outbox holds when it looks. Automatic starts held for memory (restart, network and usage-limit continuations) get their start effects later, one at a time, from the admission queue's own fiber, so drain until the outcome the test asserts instead of counting rounds.
   - No per-test timeout argument or `retry`. The project timeout is the ceiling, and flaky tests are fixed, not retried.
   - Give a live test over real processes a few checks, not every case in one body. A stalled Windows runner takes seconds over each process start, so a test that starts hundreds reaches the ceiling while its neighbours pass. Share the setup in a helper and split by what is checked.
+  - Read a line log that another process still writes, such as a mock agent's request log, with `readFinishedLines` (`@t3tools/shared/testing/finishedLines`). On Linux a read during an append can end mid-line.
   - No `performance.now()` or `Date.now()` deltas. Assert on events and counts, not elapsed time.
   - Browser tests assert through `expect.element` or `vi.waitFor`, never `requestAnimationFrame` or `transitionend`.
   - Browser tests on the fake environment (`apps/web/test/fakeEnvironment.ts`) reach an element with `await locator.findElement()`, never `.element()`, which throws when the control is not there yet. The session and each RPC answer separately, so a control gated on permissions can appear after the list it sits in.
