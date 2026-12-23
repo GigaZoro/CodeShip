@@ -19,6 +19,8 @@ import { claudeOAuthTokenExpiry } from "./claudeOAuthToken.ts";
 const KEYCHAIN_SERVICE = "Claude Code-credentials";
 // Claude Code's Keychain item is readable by `security` without a prompt; a dialog still ends here.
 const KEYCHAIN_READ_TIMEOUT_MS = 5_000;
+// `security` exits with the low byte of its status; this is errSecItemNotFound.
+const KEYCHAIN_ITEM_NOT_FOUND = 44;
 const CREDENTIALS_FILE = ".credentials.json";
 
 /** Decode the saved login metadata without carrying OAuth tokens into the application. */
@@ -66,6 +68,16 @@ export const parseClaudeLoginExpiry = (document: string): string | undefined => 
   });
 };
 
+/** The Keychain did not say whether it holds a login, for instance because it is locked. */
+export class ClaudeKeychainRefusedError extends Schema.TaggedError<ClaudeKeychainRefusedError>()(
+  "ClaudeKeychainRefusedError",
+  { exitCode: Schema.Number },
+) {
+  override get message(): string {
+    return `The macOS Keychain refused to look up Claude's login (exit code ${this.exitCode}).`;
+  }
+}
+
 const readKeychainItem = Effect.fn("claudeLoginExpiry.readKeychainItem")(function* (
   service: string,
 ) {
@@ -80,7 +92,9 @@ const readKeychainItem = Effect.fn("claudeLoginExpiry.readKeychainItem")(functio
       [collectStreamAsString(child.stdout), child.exitCode.pipe(Effect.map(Number))],
       { concurrency: "unbounded" },
     );
-    return exitCode === 0 ? Option.some(stdout) : Option.none<string>();
+    if (exitCode === 0) return Option.some(stdout);
+    if (exitCode === KEYCHAIN_ITEM_NOT_FOUND) return Option.none<string>();
+    return yield* new ClaudeKeychainRefusedError({ exitCode });
   }).pipe(Effect.scoped, Effect.timeout(KEYCHAIN_READ_TIMEOUT_MS));
 });
 
@@ -108,20 +122,26 @@ export const confirmClaudeCredentials = Effect.fn("claudeLoginExpiry.confirmCred
     store: ClaudeCredentialStore,
   ): Effect.fn.Return<
     Option.Option<string>,
-    Cause.TimeoutError | PlatformError.PlatformError,
+    Cause.TimeoutError | PlatformError.PlatformError | ClaudeKeychainRefusedError,
     ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
   > {
+    const savedInFile = readCredentialsFile(store.configDir).pipe(
+      Effect.asSome,
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeedNone),
+    );
     if ((yield* HostProcess.Platform) === "darwin") {
       const stored = yield* readKeychainItem(claudeKeychainService(store.claudeConfigDirEnv)).pipe(
         Effect.catchReason("PlatformError", "NotFound", () => Effect.succeedNone),
+        // Claude keeps its login in the file when the Keychain refuses it, as in an SSH session.
+        Effect.catchTags({
+          ClaudeKeychainRefusedError: (refused) =>
+            savedInFile.pipe(Effect.filterOrFail(Option.isSome, () => refused)),
+        }),
       );
       // The Keychain holds the login Claude is using; a file left by an older login must not outvote it.
       if (Option.isSome(stored)) return stored;
     }
-    return yield* readCredentialsFile(store.configDir).pipe(
-      Effect.asSome,
-      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeedNone),
-    );
+    return yield* savedInFile;
   },
 );
 

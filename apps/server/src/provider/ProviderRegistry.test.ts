@@ -3699,6 +3699,10 @@ it.layer(
               Effect.gen(function* () {
                 if (cwd === "/timeout")
                   return yield* Effect.die(new Cause.TimeoutError("sensitive-provider-error"));
+                if (cwd === "/stuck") return yield* Effect.never;
+                if (cwd === "/busy") yield* Effect.sleep("20 seconds");
+                if (cwd === "/unchecked")
+                  return { ...provider, status: "error", auth: { status: "unknown" } } as const;
                 yield* Ref.update(catalogReads, (count) => count + 1);
                 yield* Deferred.succeed(catalogStarted, undefined);
                 yield* Deferred.await(releaseCatalog);
@@ -3848,6 +3852,35 @@ it.layer(
               "AutoStartAccountUnanswered",
               "AutoStartAccountUnanswered",
               "AutoStartAccountUnanswered",
+            ]);
+
+            // regression: AB#15580 a catalog read past 8 seconds refused the start as "no models"
+            const catalogAtStart = (cwd: string) =>
+              registry.observeAutoStartModels!({ provider: current, cwd }).pipe(
+                Effect.map((models) => models?.[0]?.slug ?? models),
+                Effect.catchTags({
+                  AutoStartAccountUnanswered: ({ detail }) => Effect.succeed(detail),
+                }),
+              );
+            const catalogs = yield* Effect.all(
+              [
+                lookup("/busy", false),
+                catalogAtStart("/busy"),
+                catalogAtStart("/different-login"),
+                catalogAtStart("/stuck"),
+                catalogAtStart("/timeout"),
+                catalogAtStart("/unchecked"),
+              ],
+              { concurrency: "unbounded" },
+            ).pipe(Effect.forkChild({ startImmediately: true }));
+            yield* TestClock.adjust("60 seconds");
+            assert.deepStrictEqual(yield* Fiber.join(catalogs), [
+              null,
+              "other",
+              null,
+              "its auto_catalog check gave no answer (timeout).",
+              "its auto_catalog check gave no answer (timeout).",
+              "its auto_catalog check gave no answer (account_unready).",
             ]);
           }).pipe(Effect.provide(runtimeServices));
         }),
@@ -5849,6 +5882,21 @@ it.layer(
         });
         assert.isFalse(yield* confirm("unsupported"));
         assert.isFalse(yield* registry.confirmAutoCredentialOwner!(ready));
+        // Antigravity is ready before its first limits read, which names the credential.
+        const unread = { ...ready, usageLimits: undefined };
+        assert.isFalse(yield* registry.confirmAutoCredentialOwner!(unread));
+        assert.include(
+          yield* Effect.flip(
+            registry.confirmAutoCredentialOwner!({
+              ...unread,
+              driver: ProviderDriverKind.make("antigravity"),
+            }),
+          ),
+          {
+            _tag: "AutoStartAccountUnanswered",
+            detail: "its credential_owner check gave no answer (no_usage).",
+          },
+        );
       }),
     );
 

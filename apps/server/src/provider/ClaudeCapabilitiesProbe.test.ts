@@ -507,6 +507,98 @@ it.effect(
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
+// regression: AB#15580 settings that could not be read refused the start as if they had said no
+it.effect.each([
+  { settings: "no unusual", expected: "included" },
+  { settings: "a malformed organization cache", cache: "{", expected: "unknown" },
+  { settings: "an unread organization cache", cache: "folder", expected: "unanswered" },
+  {
+    settings: "a missing --settings file",
+    launchArgs: "--settings flag.json",
+    expected: "unknown",
+  },
+  {
+    settings: "an unread --settings file",
+    launchArgs: "--settings flag.json",
+    flag: "folder",
+    expected: "unanswered",
+  },
+  {
+    settings: "a missing --project-config-root",
+    launchArgs: "--project-config-root ROOT",
+    expected: "unknown",
+  },
+  ...(isWindowsHost || process.getuid?.() === 0
+    ? []
+    : [
+        {
+          settings: "an unread --project-config-root",
+          launchArgs: "--project-config-root ROOT",
+          root: "closed",
+          expected: "unanswered",
+        },
+      ]),
+])("answers $expected for a setup token under $settings settings", (row) =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const homePath = yield* fs.makeTempDirectoryScoped();
+    const root = path.join(cwd, "root").replaceAll("\\", "/");
+    const place = (file: string, content: string | undefined) =>
+      content === undefined
+        ? Effect.void
+        : content === "folder"
+          ? fs.makeDirectory(file)
+          : fs.writeFileString(file, content);
+    yield* place(path.join(homePath, "remote-settings.json"), row.cache);
+    yield* place(path.join(cwd, "flag.json"), row.flag);
+    if (row.root !== undefined) yield* fs.makeDirectory(root, { mode: 0o000 });
+    const env = { HOME: homePath, CLAUDE_CODE_OAUTH_TOKEN: "sk-ant-oat01-unread-settings-fixture" };
+    const observedAt = "1970-01-01T00:00:00.000Z";
+    const funding = yield* claudeWorkspaceFunding(
+      yield* decodeClaudeSettings({
+        enabled: true,
+        homePath,
+        launchArgs: row.launchArgs?.replace("ROOT", root) ?? "",
+      }),
+      env,
+      {
+        cwd,
+        provider: {
+          instanceId: ProviderInstanceId.make("unread_settings"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: "1",
+          checkedAt: observedAt,
+          auth: {
+            status: "authenticated",
+            profileId: claudeOAuthTokenProfileId(env)!,
+            type: "oauthToken",
+            fundingScope: "workspace",
+          },
+          usageLimits: {
+            checkedAt: observedAt,
+            windows: [],
+            overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
+            overageObservedAt: observedAt,
+          },
+          models: [],
+          slashCommands: [],
+          skills: [],
+        },
+      },
+      () => Effect.fail(new Error("setup tokens must not spawn probeClaudeCapabilities") as never),
+    ).pipe(
+      Effect.catchTags({ AutoStartAccountUnanswered: () => Effect.succeed("unanswered") }),
+      Effect.provideService(HostProcess.HomeDirectory, homePath),
+    );
+    assert.equal(funding, row.expected);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
 it.effect("refuses setup-token funding under a decomposed home when no config folder is set", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

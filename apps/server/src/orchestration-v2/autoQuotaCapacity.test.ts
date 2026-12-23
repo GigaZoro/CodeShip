@@ -488,6 +488,32 @@ describe("autoQuotaCapacities", () => {
     }),
   );
 
+  const unsupported = (account: ServerProvider): ServerProvider => ({
+    ...account,
+    usageLimits: { ...account.usageLimits!, unavailable: { reason: "unsupported" } },
+  });
+
+  // regression: AB#15580 Antigravity limits it does not offer, or had not read yet, ended the turn
+  effectIt.effect.each([
+    { limits: "unsupported", observed: unsupported(owner(b)), confirm: () => Effect.succeed(true) },
+    {
+      limits: "not read yet",
+      observed: { ...owner(b), usageLimits: undefined },
+      confirm: undefined,
+    },
+  ])("leaves a start on an unnamed account whose limits are $limits to a retry", (row) =>
+    Effect.gen(function* () {
+      const failure = yield* verifySavedLogin(
+        owner(a, "google-account"),
+        row.observed,
+        row.confirm,
+        true,
+      ).pipe(Effect.flip);
+      expect(failure).toBeInstanceOf(AutoStartAccountUnanswered);
+      expect(failure.message).toContain("credential_owner");
+    }),
+  );
+
   effectIt.effect("refuses an account that differs from the chosen one and will not be named", () =>
     Effect.gen(function* () {
       const chosen = owner(a, "google-account");
@@ -497,20 +523,16 @@ describe("autoQuotaCapacities", () => {
         auth: { ...owner(b).auth, profileId: "oauth-token:0123456789abcdef" },
       };
       const custom = { ...owner(b), driver: ProviderDriverKind.make("custom") };
-      const signedOut = owner(b);
+      const { credentialFingerprint: _none, ...noCredential } = owner(b).usageLimits!;
+      const signedOut = unsupported({ ...owner(b), usageLimits: noCredential });
       for (const [saved, observed, isOwner] of [
         [chosen, owner(b, "another-account"), true],
         [chosen, owner(b), false],
         [{ ...chosen, driver: setupToken.driver }, setupToken, true],
         [{ ...chosen, driver: custom.driver }, custom, true],
-        [
-          chosen,
-          {
-            ...signedOut,
-            usageLimits: { ...signedOut.usageLimits!, unavailable: { reason: "unsupported" } },
-          },
-          true,
-        ],
+        [{ ...chosen, driver: custom.driver }, { ...custom, usageLimits: undefined }, true],
+        [chosen, signedOut, true],
+        [chosen, unsupported(owner(b)), false],
       ] as const) {
         const refusal = yield* verifySavedLogin(
           saved,

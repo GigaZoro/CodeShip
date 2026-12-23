@@ -835,8 +835,14 @@ export interface AutoQuotaCandidateRequest {
   readonly acceptsSelection?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly includeTierAlternatives?: boolean;
   readonly seats: readonly ProviderWorkflowParticipant[];
-  /** A pending first prompt re-probes its own destination while using cached observations for peers. */
-  readonly refreshWorkspaceInstanceId?: ProviderInstanceId;
+  /**
+   * The account a pending first prompt starts on, with the catalog the registry just observed for
+   * it. Its credits are counted now, while `cachedOnly` still serves its peers.
+   */
+  readonly starting?: {
+    readonly instanceId: ProviderInstanceId;
+    readonly models: ServerProvider["models"] | null | undefined;
+  };
   /** An excluded fallback cannot cover a stale negative snapshot on another provider. */
   readonly refreshUnavailable?: boolean;
   readonly retrying?: boolean;
@@ -3615,20 +3621,18 @@ export const layer = Layer.effect(
         const workspaceCatalogs = Effect.fn("AccountRouting.workspaceCatalogs")(function* (
           rows: ReadonlyArray<ServerProvider>,
           cachedOnly: boolean,
-          refresh?: ProviderInstanceId,
         ) {
           const read = providerRegistry.autoWorkspaceModels;
-          const cwd = input.cwd;
+          const { cwd, starting } = input;
           if (!read) return rows;
           return yield* Effect.forEach(
             rows,
             (provider) =>
               local(provider)
-                ? read({
-                    provider,
-                    cwd,
-                    cachedOnly: cachedOnly && provider.instanceId !== refresh,
-                  }).pipe(
+                ? (provider.instanceId === starting?.instanceId
+                    ? Effect.succeed(starting.models)
+                    : read({ provider, cwd, cachedOnly })
+                  ).pipe(
                     Effect.map((models) => {
                       if (models === undefined) return provider;
                       if (models === null || models.some((model) => model.funding === "unknown"))
@@ -3671,11 +3675,7 @@ export const layer = Layer.effect(
             snapshots = yield* providerRegistry.getProviders;
           }
         }
-        const initial = yield* workspaceCatalogs(
-          snapshots,
-          input.cachedOnly === true,
-          input.refreshWorkspaceInstanceId,
-        );
+        const initial = yield* workspaceCatalogs(snapshots, input.cachedOnly === true);
         const availableById = new Map(
           initial.map((provider) => [provider.instanceId, catalog(provider).models]),
         );
@@ -3844,7 +3844,7 @@ export const layer = Layer.effect(
           settings,
           providers,
           input.requesterThreadId,
-          input.cachedOnly && input.refreshWorkspaceInstanceId === undefined ? nowMs : undefined,
+          input.cachedOnly && input.starting === undefined ? nowMs : undefined,
         );
         return {
           providers,

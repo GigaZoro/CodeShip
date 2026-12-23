@@ -7,7 +7,7 @@ import {
   type ProviderInstanceId,
 } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SECRET_READ_HINT, type SecretReference } from "@t3tools/contracts/secretReference";
-import { usageLoginAccountKey } from "@t3tools/contracts/providerUsageLimits";
+import { usageLimitsPending, usageLoginAccountKey } from "@t3tools/contracts/providerUsageLimits";
 import {
   isProviderWorkspaceSnapshotPending,
   type ProviderRuntimeModeLimit,
@@ -21,7 +21,13 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import { AUTO_START_CHECK_TIMEOUT, autoProbeFailureReason, failAutoProbe } from "./autoProbe.ts";
+import {
+  AUTO_START_CHECK_TIMEOUT,
+  type AutoProbe,
+  autoProbeFailureReason,
+  failAutoProbe,
+  unansweredAutoProbe,
+} from "./autoProbe.ts";
 import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -89,6 +95,14 @@ export class ProviderRegistry extends Context.Service<
       readonly cwd: string | null;
       readonly cachedOnly: boolean;
     }) => Effect.Effect<ServerProvider["models"] | null | undefined>;
+    /**
+     * The catalog, read now, of the account a turn is about to start on. Undefined keeps the
+     * machine catalog; null means the account does not run in this workspace.
+     */
+    readonly observeAutoStartModels?: (input: {
+      readonly provider: ServerProvider;
+      readonly cwd: string;
+    }) => Effect.Effect<ServerProvider["models"] | null | undefined, AutoStartAccountUnanswered>;
     /** Undefined means this driver has no native credential-owner check. */
     readonly confirmAutoCredentialOwner?: (
       provider: ServerProvider,
@@ -852,23 +866,18 @@ export const layer = Layer.effect(
         .getInstance(instance.instanceId)
         .pipe(Effect.map((current) => current === instance));
 
-    const confirmCredential = Effect.fn("ProviderRegistry.confirmCredential")(function* (
-      instance: ProviderInstance,
-      fingerprint: string,
-      limit: Duration.Input,
-    ) {
-      if (!instance.enabled || !instance.confirmCredentialOwner) return false;
-      const confirmed = yield* instance
-        .confirmCredentialOwner(fingerprint)
-        .pipe(
-          Effect.timeout(limit),
-          Effect.catchCause(failAutoProbe("credential_owner")),
-          Effect.annotateLogs("instanceId", instance.instanceId),
-        );
-      return (yield* isCurrentInstance(instance))
-        ? confirmed
-        : yield* new AutoStartAccountUnanswered({});
-    });
+    const confirmCredential = Effect.fn("ProviderRegistry.confirmCredential")(
+      function* (instance: ProviderInstance, fingerprint: string, limit: Duration.Input) {
+        if (!instance.enabled || !instance.confirmCredentialOwner) return false;
+        const confirmed = yield* instance
+          .confirmCredentialOwner(fingerprint)
+          .pipe(Effect.timeout(limit), Effect.catchCause(failAutoProbe("credential_owner")));
+        return (yield* isCurrentInstance(instance))
+          ? confirmed
+          : yield* unansweredAutoProbe("credential_owner", "instance_replaced");
+      },
+      (effect, instance) => effect.pipe(Effect.annotateLogs("instanceId", instance.instanceId)),
+    );
 
     const bootInstances = yield* instanceRegistry.listInstances;
     const optionalSecretIssuesRef = yield* Ref.make<
@@ -2034,12 +2043,19 @@ export const layer = Layer.effect(
       readonly observedAt: number;
     };
     const workspaceReadings = new WeakMap<ServerProvider, FundingObservation[]>();
+    const annotateProvider = <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+      { provider }: { readonly provider: ServerProvider },
+    ) => effect.pipe(Effect.annotateLogs("instanceId", provider.instanceId));
     /** The account's latest row, unless its own check failed while another check of it ran. */
     const answeredRow = Effect.fn("ProviderRegistry.answeredRow")(function* (
       instanceId: ProviderInstanceId,
+      probe: AutoProbe,
     ) {
       const row = (yield* Ref.get(providersRef)).find((row) => row.instanceId === instanceId);
-      return row && accountCheckUnanswered(row) ? yield* new AutoStartAccountUnanswered({}) : row;
+      return row && accountCheckUnanswered(row)
+        ? yield* unansweredAutoProbe(probe, "account_unready")
+        : row;
     });
     const readWorkspaceFunding = Effect.fn("ProviderRegistry.readWorkspaceFunding")(function* (
       input: WorkspaceFundingInput,
@@ -2049,13 +2065,10 @@ export const layer = Layer.effect(
       if (!instance?.enabled || !instance.fundingForWorkspace) return "unknown";
       const funding = yield* instance
         .fundingForWorkspace(input)
-        .pipe(
-          Effect.timeout(limit),
-          Effect.catchCause(failAutoProbe("workspace_funding")),
-          Effect.annotateLogs("instanceId", instance.instanceId),
-        );
-      if (!(yield* isCurrentInstance(instance))) return yield* new AutoStartAccountUnanswered({});
-      const current = yield* answeredRow(input.provider.instanceId);
+        .pipe(Effect.timeout(limit), Effect.catchCause(failAutoProbe("workspace_funding")));
+      if (!(yield* isCurrentInstance(instance)))
+        return yield* unansweredAutoProbe("workspace_funding", "instance_replaced");
+      const current = yield* answeredRow(input.provider.instanceId, "workspace_funding");
       const matches =
         current?.enabled &&
         current.status === "ready" &&
@@ -2074,7 +2087,7 @@ export const layer = Layer.effect(
         ...prior.filter((row) => row.cwd !== input.cwd || row.model !== input.model).slice(0, 31),
       ]);
       return funding;
-    });
+    }, annotateProvider);
     type WorkspaceCatalogReading = {
       owner: ServerProvider;
       at: number;
@@ -2082,49 +2095,31 @@ export const layer = Layer.effect(
     };
     type WorkspaceCatalogProbe = {
       owner: ServerProvider;
-      done: Deferred.Deferred<ServerProvider["models"] | null>;
+      done: Deferred.Deferred<ServerProvider["models"] | null, AutoStartAccountUnanswered>;
     };
     const activeCatalogProbes = new WeakMap<ProviderInstance, Map<string, WorkspaceCatalogProbe>>();
     const autoCatalogs = new WeakMap<ProviderInstance, Map<string, WorkspaceCatalogReading>>();
     const sameCatalogAccount = (a: ServerProvider, b: ServerProvider) =>
       Equal.equals(a.auth, b.auth) &&
       Equal.equals(usageAccountIdentity(a), usageAccountIdentity(b));
-    return {
-      getProviders: Ref.get(providersRef).pipe(Effect.flatMap(withBilling)),
-      autoWorkspaceModels: Effect.fn("ProviderRegistry.autoWorkspaceModels")(function* ({
-        provider,
-        cwd,
-        cachedOnly,
-      }) {
+    /** Joins or starts the live catalog read of `cwd`, which every caller shares. */
+    const readWorkspaceModels = Effect.fn("ProviderRegistry.readWorkspaceModels")(
+      function* ({ provider, cwd }: { readonly provider: ServerProvider; readonly cwd: string }) {
         const instance = yield* instanceRegistry.getInstance(provider.instanceId);
         const readCatalog = instance?.autoCatalogForCwd;
         if (!instance || !readCatalog) return undefined;
-        if (!cwd) return null;
-        const live = () =>
-          Ref.get(providersRef).pipe(
-            Effect.map((providers) => providers.find((p) => p.instanceId === provider.instanceId)),
-          );
-        const current = yield* live();
+        const live = answeredRow(provider.instanceId, "auto_catalog");
+        const current = yield* live;
         if (!instance.enabled || !current?.enabled || !sameCatalogAccount(current, provider))
           return null;
-        const now = DateTime.toEpochMillis(yield* DateTime.now);
         const readings = autoCatalogs.get(instance) ?? new Map<string, WorkspaceCatalogReading>();
-        if (cachedOnly) {
-          const reading = readings.get(cwd);
-          return reading &&
-            now >= reading.at &&
-            now - reading.at <= 60_000 &&
-            sameCatalogAccount(current, reading.owner)
-            ? reading.models
-            : null;
-        }
         const probes =
           activeCatalogProbes.get(instance) ?? new Map<string, WorkspaceCatalogProbe>();
         const running = probes.get(cwd);
-        const done =
+        const done: WorkspaceCatalogProbe["done"] =
           running && sameCatalogAccount(current, running.owner)
             ? running.done
-            : Deferred.makeUnsafe<ServerProvider["models"] | null>();
+            : Deferred.makeUnsafe();
         if (running?.done !== done) {
           const pending = { owner: current, done };
           probes.set(cwd, pending);
@@ -2133,16 +2128,19 @@ export const layer = Layer.effect(
           autoCatalogs.set(instance, readings);
           // A caller can leave while another admission still depends on the native result.
           yield* Effect.gen(function* () {
-            const scoped = yield* readCatalog.call(instance, cwd).pipe(
-              Effect.timeout("8 seconds"),
-              Effect.catchCause(failAutoProbe("auto_catalog")),
-              Effect.orElseSucceed(() => null),
-            );
-            const active = yield* instanceRegistry.getInstance(provider.instanceId);
+            const scoped = yield* readCatalog
+              .call(instance, cwd)
+              .pipe(
+                Effect.timeout(AUTO_START_CHECK_TIMEOUT),
+                Effect.catchCause(failAutoProbe("auto_catalog")),
+              );
+            if (accountCheckUnanswered(scoped))
+              return yield* unansweredAutoProbe("auto_catalog", "account_unready");
+            if (!(yield* isCurrentInstance(instance)) || probes.get(cwd) !== pending)
+              return yield* unansweredAutoProbe("auto_catalog", "instance_replaced");
             const at = DateTime.toEpochMillis(yield* DateTime.now);
-            const owner = yield* live();
+            const owner = yield* live;
             if (
-              !scoped ||
               scoped.status !== "ready" ||
               !scoped.enabled ||
               !scoped.installed ||
@@ -2152,9 +2150,7 @@ export const layer = Layer.effect(
               scoped.instanceId !== provider.instanceId ||
               scoped.driver !== provider.driver ||
               !owner?.enabled ||
-              !sameCatalogAccount(owner, current) ||
-              active !== instance ||
-              probes.get(cwd) !== pending
+              !sameCatalogAccount(owner, current)
             )
               return null;
             const models = scoped.models.map((model) =>
@@ -2177,11 +2173,47 @@ export const layer = Layer.effect(
           );
         }
         const models = yield* Effect.interruptible(Deferred.await(done));
-        if (!models || (yield* instanceRegistry.getInstance(provider.instanceId)) !== instance)
-          return null;
-        const owner = yield* live();
+        if (!(yield* isCurrentInstance(instance)))
+          return yield* unansweredAutoProbe("auto_catalog", "instance_replaced");
+        const owner = yield* live;
         return owner?.enabled && sameCatalogAccount(owner, current) ? models : null;
-      }, Effect.uninterruptible),
+      },
+      Effect.uninterruptible,
+      annotateProvider,
+    );
+    return {
+      getProviders: Ref.get(providersRef).pipe(Effect.flatMap(withBilling)),
+      autoWorkspaceModels: Effect.fn("ProviderRegistry.autoWorkspaceModels")(function* ({
+        provider,
+        cwd,
+        cachedOnly,
+      }) {
+        const instance = yield* instanceRegistry.getInstance(provider.instanceId);
+        if (!instance?.autoCatalogForCwd) return undefined;
+        if (!cwd) return null;
+        // Ranking must not hold up a turn, so a slower answer serves only the next read.
+        if (!cachedOnly)
+          return yield* readWorkspaceModels({ provider, cwd }).pipe(
+            Effect.timeout("8 seconds"),
+            Effect.orElseSucceed(() => null),
+          );
+        const current = (yield* Ref.get(providersRef)).find(
+          (row) => row.instanceId === provider.instanceId,
+        );
+        const reading = autoCatalogs.get(instance)?.get(cwd);
+        const age = reading && DateTime.toEpochMillis(yield* DateTime.now) - reading.at;
+        return instance.enabled &&
+          current?.enabled &&
+          sameCatalogAccount(current, provider) &&
+          reading &&
+          age !== undefined &&
+          age >= 0 &&
+          age <= 60_000 &&
+          sameCatalogAccount(current, reading.owner)
+          ? reading.models
+          : null;
+      }),
+      observeAutoStartModels: readWorkspaceModels,
       observedWorkspaceFunding: Effect.fn("ProviderRegistry.observedWorkspaceFunding")(function* ({
         provider,
         cwd,
@@ -2265,12 +2297,15 @@ export const layer = Layer.effect(
           if (!instance.confirmCredentialOwner) return undefined;
           const fingerprint = provider.usageLimits?.credentialFingerprint;
           if (!fingerprint)
-            return provider.usageLimits?.unavailable?.reason === "probeFailed"
-              ? yield* new AutoStartAccountUnanswered({})
+            return provider.usageLimits?.unavailable?.reason === "probeFailed" ||
+              usageLimitsPending(provider.driver, provider.usageLimits)
+              ? yield* unansweredAutoProbe("credential_owner", "no_usage").pipe(
+                  Effect.annotateLogs("instanceId", instance.instanceId),
+                )
               : false;
           if (!(yield* confirmCredential(instance, fingerprint, AUTO_START_CHECK_TIMEOUT)))
             return false;
-          const current = yield* answeredRow(provider.instanceId);
+          const current = yield* answeredRow(provider.instanceId, "credential_owner");
           return (
             current?.enabled === true &&
             current.status === "ready" &&

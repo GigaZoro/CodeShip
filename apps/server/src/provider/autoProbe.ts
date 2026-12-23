@@ -12,7 +12,7 @@ const isUnanswered = Schema.is(AutoStartAccountUnanswered);
  */
 export const AUTO_START_CHECK_TIMEOUT = "60 seconds";
 
-type AutoProbe =
+export type AutoProbe =
   | "auto_catalog"
   | "credential_owner"
   | "workspace_funding"
@@ -32,7 +32,12 @@ export const autoProbeFailureReason = (cause: Cause.Cause<unknown>) =>
 /** Fails a probe that did not finish, logging the one record of which probe it was and why. */
 export const unansweredAutoProbe = (
   probe: AutoProbe,
-  reason: ReturnType<typeof autoProbeFailureReason> | "no_usage" | "no_owner",
+  reason:
+    | ReturnType<typeof autoProbeFailureReason>
+    | "no_usage"
+    | "no_owner"
+    | "account_unready"
+    | "instance_replaced",
 ): Effect.Effect<never, AutoStartAccountUnanswered> =>
   Effect.logWarning("provider.auto-probe-failed", { probe, reason }).pipe(
     Effect.andThen(

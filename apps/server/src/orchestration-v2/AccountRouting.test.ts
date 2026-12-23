@@ -4439,6 +4439,15 @@ describe("verified funding for automatic admission", () => {
       const cache = new Map<string, ServerProvider["models"]>();
       const probes: string[] = [];
       let revoked = false;
+      const readCatalog = (cwd: string) => {
+        probes.push(cwd);
+        const models =
+          cwd === "/empty"
+            ? []
+            : [cwd === "/project-a" ? native("showcase", !revoked) : native("other", false)];
+        cache.set(cwd, models);
+        return models;
+      };
       const layer = Layer.mergeAll(
         ServerSettings.layerTest({
           ...DEFAULT_SERVER_SETTINGS,
@@ -4454,20 +4463,7 @@ describe("verified funding for automatic admission", () => {
           autoWorkspaceModels: ({ cwd, cachedOnly }) =>
             Effect.sync(() => {
               if (!cwd) return null;
-              if (!cachedOnly) {
-                probes.push(cwd);
-                cache.set(
-                  cwd,
-                  cwd === "/empty"
-                    ? []
-                    : [
-                        cwd === "/project-a"
-                          ? native("showcase", !revoked)
-                          : native("other", false),
-                      ],
-                );
-              }
-              return cache.get(cwd) ?? null;
+              return cachedOnly ? (cache.get(cwd) ?? null) : readCatalog(cwd);
             }),
         }),
       );
@@ -4500,11 +4496,22 @@ describe("verified funding for automatic admission", () => {
           [selection],
         );
         assert.deepEqual(probes, ["/project-a", "/empty", "/project-b"]);
+        let silent = false;
         const recheck = verifyInitializedAutoRoute({
           ...request,
           threadId: ThreadId.make("cold-replay"),
           accounts,
-          registry: { observeAutoStartAccount: () => Effect.succeed(machine) },
+          registry: {
+            observeAutoStartAccount: () => Effect.succeed(machine),
+            observeAutoStartModels: ({ cwd }) =>
+              Effect.suspend(() => {
+                if (silent) return Effect.fail(new AutoStartAccountUnanswered({}));
+                const models = readCatalog(cwd);
+                // Another chat's read of this workspace can drop the cached catalog at any time.
+                cache.clear();
+                return Effect.succeed(models);
+              }),
+          },
           decision: {
             version: 1,
             driver: machine.driver,
@@ -4522,7 +4529,9 @@ describe("verified funding for automatic admission", () => {
         cache.clear();
         assert.isNull(yield* recheck);
         revoked = true;
-        assert.equal((yield* Effect.result(recheck))._tag, "Failure");
+        assert.include(yield* Effect.flip(recheck), { _tag: "AutoQuotaFundingUnverified" });
+        silent = true;
+        assert.include(yield* Effect.flip(recheck), { _tag: "AutoStartAccountUnanswered" });
         assert.deepEqual(probes, [
           "/project-a",
           "/empty",
@@ -5298,7 +5307,10 @@ describe("prepaid Codex credits", () => {
           (yield* routing.quotaCandidateContext(request)).creditAccess!.spent.has(paid),
         );
         yield* Ref.set(reading, codexAccount(paid, { balance: "22" }));
-        yield* routing.quotaCandidateContext({ ...request, refreshWorkspaceInstanceId: paid });
+        yield* routing.quotaCandidateContext({
+          ...request,
+          starting: { instanceId: paid, models: undefined },
+        });
         assert.deepEqual(yield* ledger, [{ last_balance: 22, spent_credits: 3 }]);
         yield* sql`DELETE FROM prepaid_credit_spend WHERE instance_id = ${paid}`;
         assert.isFalse(
