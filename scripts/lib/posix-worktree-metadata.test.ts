@@ -2,7 +2,7 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isDarwinHost, isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { afterEach, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { inspectPosixMetadata } from "./posix-worktree-metadata.ts";
 import { setupCheck } from "./worktree-setup-progress.ts";
@@ -53,12 +53,20 @@ afterEach(() => {
   inspector.prelude = "";
 });
 
-/** Two ordinary files and an empty backup folder beside them. */
-const filesToSave = async () => {
+const temporaryFolder = async (prefix: string) => {
   const root = await NodeFSP.realpath(
-    await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "file-inspection-")),
+    await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), prefix)),
   );
   onTestFinished(() => NodeFSP.rm(root, { recursive: true, force: true }));
+  // On macOS a new file takes its folder's group, and /private/tmp gives one that this account is
+  // not in: a file there silently loses its setgid bit.
+  if (isDarwinHost) await NodeFSP.chown(root, -1, NodeOS.userInfo().gid);
+  return root;
+};
+
+/** Two ordinary files and an empty backup folder beside them. */
+const filesToSave = async () => {
+  const root = await temporaryFolder("file-inspection-");
   const saved = NodePath.join(root, "saved");
   await NodeFSP.mkdir(saved);
   for (const name of ["first", "second"]) await NodeFSP.writeFile(NodePath.join(root, name), name);
@@ -163,10 +171,7 @@ it.skipIf(isWindowsHost)("does not blame the inspector for a checkout that is go
 });
 
 const installedDependencies = async (prefix: string) => {
-  const root = await NodeFSP.realpath(
-    await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), prefix)),
-  );
-  onTestFinished(() => NodeFSP.rm(root, { recursive: true, force: true }));
+  const root = await temporaryFolder(prefix);
   await NodeFSP.mkdir(NodePath.join(root, "node_modules/package"), { recursive: true });
   await NodeFSP.writeFile(NodePath.join(root, "node_modules/package/index.js"), "");
   return root;
