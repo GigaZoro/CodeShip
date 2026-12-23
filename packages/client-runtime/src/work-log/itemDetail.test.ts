@@ -251,6 +251,21 @@ describe("tool argument previews", () => {
     expect(JSON.stringify(lines).length).toBeLessThan(32 * 1024);
     expect(JSON.stringify(lines)).toContain("…");
   });
+  it("lists every argument when an earlier one is too large to show whole", () => {
+    const lines = toolCallLines({
+      args: {
+        content: "x".repeat(100_000),
+        edits: Array(10_000).fill("y"),
+        file_path: "/repo/src/index.ts",
+        options: { body: "z".repeat(100_000), mode: "append" },
+      },
+    });
+    expect(lines.args?.map(([key]) => key)).toEqual(["content", "edits", "file_path", "options"]);
+    expect(lines.args?.[2]?.[1]).toBe("/repo/src/index.ts");
+    expect(lines.args?.[3]?.[1]).toContain('"mode":"append"');
+    expect(JSON.stringify(lines).length).toBeLessThan(32 * 1024);
+  });
+
   it("bounds depth and breadth while retaining intentional empty values", () => {
     const deep: unknown[] = [];
     deep.push(deep);

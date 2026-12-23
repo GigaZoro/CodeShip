@@ -141,43 +141,68 @@ const ARGUMENT_CHARS = 8_192;
 const ARGUMENT_NODES = 256;
 const ARGUMENT_DEPTH = 12;
 
+interface ArgumentBudget {
+  chars: number;
+  nodes: number;
+}
+
 export function toolArgumentPreview(input: unknown): unknown {
-  let remaining = ARGUMENT_CHARS;
-  let nodes = ARGUMENT_NODES;
-  const preview = (value: unknown, depth: number): unknown => {
-    if (--nodes < 0 || depth > ARGUMENT_DEPTH || remaining <= 0) return "…";
-    if (typeof value === "string") {
-      const limit = remaining;
-      remaining -= value.length;
-      return remaining >= 0
-        ? value
-        : value.slice(0, splitsSurrogatePair(value, limit) ? limit - 1 : limit) + "…";
-    }
-    if (Array.isArray(value)) {
-      const items: unknown[] = [];
-      for (const item of value) {
-        if (nodes <= 0 || remaining <= 0) {
-          items.push("…");
-          break;
-        }
-        items.push(preview(item, depth + 1));
-      }
-      return items;
-    }
-    if (!isRecord(value)) return value;
-    const fields: Record<string, unknown> = Object.create(null);
-    for (const key in value) {
-      if (!Object.hasOwn(value, key)) continue;
-      if (nodes <= 0 || key.length > remaining || remaining <= 0) {
-        fields["…"] = "…";
+  return previewArgument(input, 0, { chars: ARGUMENT_CHARS, nodes: ARGUMENT_NODES });
+}
+
+/** Takes what it shows from `budget`, so the caller can pass on what is left. */
+function previewArgument(value: unknown, depth: number, budget: ArgumentBudget): unknown {
+  if (--budget.nodes < 0 || depth > ARGUMENT_DEPTH || budget.chars <= 0) return "…";
+  if (typeof value === "string") {
+    const limit = budget.chars;
+    budget.chars = Math.max(0, limit - value.length);
+    return value.length <= limit
+      ? value
+      : value.slice(0, splitsSurrogatePair(value, limit) ? limit - 1 : limit) + "…";
+  }
+  if (Array.isArray(value)) {
+    const items: unknown[] = [];
+    for (const item of value) {
+      if (budget.nodes <= 0 || budget.chars <= 0) {
+        items.push("…");
         break;
       }
-      remaining -= key.length;
-      fields[key] = preview(value[key], depth + 1);
+      items.push(previewArgument(item, depth + 1, budget));
     }
-    return fields;
-  };
-  return preview(input, 0);
+    return items;
+  }
+  if (!isRecord(value)) return value;
+  const keys: string[] = [];
+  let complete = true;
+  for (const key in value) {
+    if (!Object.hasOwn(value, key)) continue;
+    if (keys.length >= budget.nodes) {
+      complete = false;
+      break;
+    }
+    keys.push(key);
+  }
+  const fields: Record<string, unknown> = Object.create(null);
+  // A file body often comes before its path, so each argument gets an equal share of what is left.
+  for (const [index, key] of keys.entries()) {
+    if (key.length >= budget.chars) {
+      complete = false;
+      break;
+    }
+    budget.chars -= key.length;
+    const keysLeft = keys.length - index;
+    const share = {
+      chars: Math.ceil(budget.chars / keysLeft),
+      nodes: Math.ceil(budget.nodes / keysLeft),
+    };
+    budget.chars -= share.chars;
+    budget.nodes -= share.nodes;
+    fields[key] = previewArgument(value[key], depth + 1, share);
+    budget.chars += share.chars;
+    budget.nodes += Math.max(0, share.nodes);
+  }
+  if (!complete) fields["…"] = "…";
+  return fields;
 }
 
 export function toolCallLines(input: {
