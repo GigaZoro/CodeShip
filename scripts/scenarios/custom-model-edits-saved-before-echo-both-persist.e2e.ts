@@ -133,8 +133,10 @@ test(
     const saveReplies = () => browser.evaluate(() => window.configHold!.saveReplies.size);
     const rename = async (slug: string, name: string) => {
       await screen.getByRole("button", `Edit ${slug}`, { exact: true }).tap();
-      await screen.getByRole("textbox", "Display name", { exact: true }).fill(name);
-      await screen.getByRole("button", "Save", { exact: true }).tap();
+      // The provider's own settings on this page also have a "Display name" field.
+      const editor = screen.getByRole("group", `Edit ${slug}`, { exact: true });
+      await editor.getByRole("textbox", "Display name", { exact: true }).fill(name);
+      await editor.getByRole("button", "Save", { exact: true }).tap();
     };
 
     const settings = await runPromise(settingsFile);
