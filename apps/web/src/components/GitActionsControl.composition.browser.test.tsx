@@ -1,3 +1,4 @@
+import { VcsActionRemoteFailureError } from "@t3tools/client-runtime/state/vcs";
 import { EnvironmentId, SourceControlProviderKind, ThreadId } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
@@ -11,6 +12,7 @@ import { GitActionsControl, PublishRepositoryDialog } from "./GitActionsControl"
 
 const publish = vi.hoisted(() => ({ run: vi.fn() }));
 const commit = vi.hoisted(() => ({ run: vi.fn() }));
+const checkout = vi.hoisted(() => ({ status: {} }));
 
 vi.mock(import("~/state/session"), async (original) => ({
   ...(await original()),
@@ -40,6 +42,7 @@ vi.mock("~/state/query", () => ({
       aheadCount: 0,
       behindCount: 0,
       pr: null,
+      ...checkout.status,
       sources: [],
       versionControlSystems: [],
       sourceControlProviders: [
@@ -111,45 +114,101 @@ it("keeps composition Enter in the repository path from publishing", async () =>
   expect(publish.run).toHaveBeenCalledOnce();
 });
 
+const environmentId = EnvironmentId.make("environment");
+// A draft belongs to its checkout, so each test has its own.
+const gitActions = (cwd: string) => (
+  <GitActionsControl
+    target={{ key: cwd, cwd, name: "repo" }}
+    threadRef={{ environmentId, threadId: ThreadId.make("thread") }}
+    showChanges={false}
+  />
+);
+const commitMessage = page.getByLabelText("Commit message (optional)");
+const laterFile = page.getByRole("button", { name: "Open later.txt in editor" });
+
+async function openCommitDialog() {
+  await page.getByRole("button", { name: "Git action options" }).click();
+  await page.getByRole("menuitem", { name: "Commit", exact: true }).click();
+}
+
+async function commitWithoutLaterFile() {
+  await openCommitDialog();
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.getByRole("checkbox", { name: "Include later.txt" }).click();
+  await commitMessage.fill("Commit the first change");
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Commit", exact: true }).click();
+  expect(commit.run).toHaveBeenCalledWith(expect.objectContaining({ filePaths: ["include.txt"] }));
+  await expect.element(dialog).not.toBeInTheDocument();
+}
+
+const hookFailure = AsyncResult.failure(Cause.fail(new Error("Commit rejected by hook")));
+
 it("keeps the message and excluded files of a commit that failed after its controls closed", async () => {
+  checkout.status = {};
   const failed = Promise.withResolvers<unknown>();
   commit.run.mockReturnValue(failed.promise);
-  const environmentId = EnvironmentId.make("environment");
-  const controls = (
-    <GitActionsControl
-      target={{ key: "/repo", cwd: "/repo", name: "repo" }}
-      threadRef={{ environmentId, threadId: ThreadId.make("thread") }}
-      showChanges={false}
-    />
-  );
-  const openCommitDialog = async () => {
-    await page.getByRole("button", { name: "Git action options" }).click();
-    await page.getByRole("menuitem", { name: "Commit", exact: true }).click();
-  };
-  const laterFile = page.getByRole("button", { name: "Open later.txt in editor" });
   {
-    await using _screen = await render(controls);
-    await openCommitDialog();
-    await page.getByRole("button", { name: "Edit", exact: true }).click();
-    await page.getByRole("checkbox", { name: "Include later.txt" }).click();
-    await page.getByLabelText("Commit message (optional)").fill("Commit the first change");
-    await page.getByRole("dialog").getByRole("button", { name: "Commit", exact: true }).click();
-    expect(commit.run).toHaveBeenCalledWith(
-      expect.objectContaining({ filePaths: ["include.txt"] }),
-    );
+    await using _screen = await render(gitActions("/failed"));
+    await commitWithoutLaterFile();
   }
-  failed.resolve(AsyncResult.failure(Cause.fail(new Error("Commit rejected by hook"))));
+  failed.resolve(hookFailure);
 
-  await using _screen = await render(controls);
+  await using _screen = await render(gitActions("/failed"));
   await openCommitDialog();
   await expect.element(laterFile).toMatchTextContent("Excluded");
-  await expect
-    .element(page.getByLabelText("Commit message (optional)"))
-    .toHaveValue("Commit the first change");
+  await expect.element(commitMessage).toHaveValue("Commit the first change");
 
   // Cancel gives the draft up, so the next commit starts with every file.
   await page.getByRole("button", { name: "Cancel" }).click();
   await openCommitDialog();
   await expect.element(laterFile).not.toMatchTextContent("Excluded");
-  await expect.element(page.getByLabelText("Commit message (optional)")).toHaveValue("");
+  await expect.element(commitMessage).toHaveValue("");
 });
+
+it.each([
+  {
+    outcome: "commits",
+    button: "Commit",
+    status: {},
+    result: AsyncResult.success({
+      action: "commit",
+      branch: { status: "skipped_not_requested" },
+      commit: { status: "created", commitSha: "0123456789", subject: "Everything" },
+      push: { status: "skipped_not_requested" },
+      pr: { status: "skipped_not_requested" },
+      toast: { title: "Committed", cta: { kind: "none" } },
+    }),
+  },
+  {
+    outcome: "commits and then fails to push",
+    button: "Commit & push",
+    status: { hasPrimaryRemote: true, isDefaultRef: false, pr: { state: "open" } },
+    result: AsyncResult.failure(
+      Cause.fail(
+        new VcsActionRemoteFailureError({
+          actionId: "action",
+          transportActionId: "action",
+          action: "commit_push",
+          environmentId,
+          cwd: "/repo",
+          phase: "push",
+          remoteMessageLength: 0,
+        }),
+      ),
+    ),
+  },
+])(
+  "drops the draft of a failed commit when the quick button $outcome",
+  async ({ button, status, result }) => {
+    checkout.status = status;
+    commit.run.mockResolvedValueOnce(hookFailure).mockResolvedValueOnce(result);
+    await using _screen = await render(gitActions(`/${button}`));
+    await commitWithoutLaterFile();
+    await page.getByRole("button", { name: button, exact: true }).click();
+
+    await openCommitDialog();
+    await expect.element(commitMessage).toHaveValue("");
+    await expect.element(laterFile).not.toMatchTextContent("Excluded");
+  },
+);

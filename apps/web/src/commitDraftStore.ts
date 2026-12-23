@@ -1,5 +1,4 @@
 import type { EnvironmentId } from "@t3tools/contracts";
-import type { SetStateAction } from "react";
 import { create } from "zustand";
 
 interface CommitDraft {
@@ -31,13 +30,10 @@ const useCommitDraftStore = create<CommitDraftStore>((set) => ({
     }),
 }));
 
-const resolve = <T>(action: SetStateAction<T>, current: T): T =>
-  typeof action === "function" ? (action as (current: T) => T)(current) : action;
-
 /**
- * A checkout's commit message and excluded files. They outlive the controls that edit them: the
- * details card and the command palette both unmount theirs, and a commit that fails afterwards must
- * not come back with the excluded files in it.
+ * A checkout's commit message and excluded files. They stay until a commit is made or the person
+ * cancels, and outlive the controls that edit them: the details card and the command palette both
+ * unmount theirs, and a commit that fails afterwards must not come back with the excluded files in it.
  */
 export function useCommitDraft({ environmentId, cwd }: Checkout) {
   const key = `${environmentId ?? ""}\u0000${cwd ?? ""}`;
@@ -45,13 +41,18 @@ export function useCommitDraft({ environmentId, cwd }: Checkout) {
   const update = useCommitDraftStore((state) => state.update);
   return {
     message: draft.message,
-    setMessage: (action: SetStateAction<string>) =>
-      update(key, (current) => ({ ...current, message: resolve(action, current.message) })),
+    setMessage: (message: string) => update(key, (current) => ({ ...current, message })),
     excludedFiles: draft.excludedFiles,
-    setExcludedFiles: (action: SetStateAction<ReadonlySet<string>>) =>
+    setExcludedFiles: (excludedFiles: ReadonlySet<string>) =>
+      update(key, (current) => ({ ...current, excludedFiles })),
+    /** Drops the draft as this render saw it, so what is written during a commit stays. */
+    clear: () =>
       update(key, (current) => ({
-        ...current,
-        excludedFiles: resolve(action, current.excludedFiles),
+        message: current.message === draft.message ? "" : current.message,
+        excludedFiles:
+          current.excludedFiles === draft.excludedFiles
+            ? EMPTY_DRAFT.excludedFiles
+            : current.excludedFiles,
       })),
   };
 }

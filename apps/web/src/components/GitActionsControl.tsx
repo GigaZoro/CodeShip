@@ -23,6 +23,7 @@ import type {
 } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { memo, type ReactNode, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { useDeadlinePassed } from "../hooks/useDeadline";
 import { useNowSecond } from "../hooks/useNowSecond";
@@ -70,6 +71,7 @@ import {
   resolveQuickAction,
   summarizeGitActionResult,
   summarizePullResult,
+  VcsActionRemoteFailureError,
 } from "@t3tools/client-runtime/state/vcs";
 import { WizardPopup, WizardHeader, WizardSteps, WizardPanel, WizardFooter } from "./ui/wizard";
 import { StartTruncatedPath } from "./StartTruncatedPath";
@@ -157,6 +159,8 @@ export interface GitActionsBranchFollower {
   readonly canFollow: () => boolean;
   readonly follow: (branch: string) => void;
 }
+
+const isRemoteFailure = Schema.is(VcsActionRemoteFailureError);
 
 interface GitActionsViewProps {
   showActions?: boolean;
@@ -1009,6 +1013,7 @@ function CheckoutGitActionsControl({
     setMessage: setDialogCommitMessage,
     excludedFiles,
     setExcludedFiles,
+    clear: clearCommitDraft,
   } = useCommitDraft(sourceControlScope);
   const vcsActionState = useAtomValue(vcsActionManager.stateAtom(sourceControlScope));
   const inlineSuccessExpired = useDeadlinePassed(inlineSuccess?.expiresAtMs ?? null);
@@ -1159,7 +1164,7 @@ function CheckoutGitActionsControl({
       !readEnvironmentScope(activeEnvironmentId, AuthSourceControlWriteScope) ||
       (featureBranch && branchFollower !== undefined && !branchFollower.canFollow())
     )
-      return false;
+      return;
     const actionBranch = gitStatusForActions?.refName ?? null;
     const actionIsDefaultBranch = featureBranch ? false : isDefaultRef;
     const actionCanCommit =
@@ -1178,7 +1183,7 @@ function CheckoutGitActionsControl({
         action !== "commit_push" &&
         action !== "commit_push_pr"
       ) {
-        return false;
+        return;
       }
       setPendingDefaultBranchAction({
         action,
@@ -1187,7 +1192,7 @@ function CheckoutGitActionsControl({
         ...(commitMessage ? { commitMessage } : {}),
         ...(filePaths ? { filePaths } : {}),
       });
-      return false;
+      return;
     }
     setInlineSuccess(null);
 
@@ -1207,10 +1212,13 @@ function CheckoutGitActionsControl({
 
     if (result._tag === "Failure") {
       if (isAtomCommandInterrupted(result)) {
-        return false;
+        return;
       }
 
       const error = squashAtomCommandFailure(result);
+      const failedPhase = isRemoteFailure(error) ? error.phase : null;
+      // The push and the change request come after the commit.
+      if (includesCommit && (failedPhase === "push" || failedPhase === "pr")) clearCommitDraft();
       toastManager.add(
         stackedThreadToast({
           type: "error",
@@ -1220,20 +1228,17 @@ function CheckoutGitActionsControl({
           ...(scopedToastData !== undefined ? { data: scopedToastData } : {}),
         }),
       );
-      return false;
+      return;
     }
 
     const actionResult = result.value;
-    if (actionResult.commit.status === "created") {
-      setExcludedFiles((current) => (current === excludedFiles ? new Set() : current));
-    }
+    if (actionResult.commit.status === "created") clearCommitDraft();
     const branchUpdate = resolveThreadBranchUpdate(actionResult);
     if (branchUpdate) branchFollower?.follow(branchUpdate.branch);
     setInlineSuccess({
       ...summarizeGitActionResult(actionResult, changeRequestTerminology),
       expiresAtMs: inlineSuccessExpiresAt(),
     });
-    return true;
   }
 
   const continuePendingDefaultBranchAction = (featureBranch: boolean) => {
@@ -1251,10 +1256,10 @@ function CheckoutGitActionsControl({
     });
   };
 
-  // Keep a typed message for the retry unless the user already started a new one.
-  const restoreDialogCommitMessageOnFailure = (commitMessage: string) => (committed: boolean) => {
-    if (committed || !commitMessage) return;
-    setDialogCommitMessage((current) => current || commitMessage);
+  const cancelCommit = () => {
+    setIsCommitDialogOpen(false);
+    clearCommitDraft();
+    setIsEditingFiles(false);
   };
 
   const runDialogActionOnNewBranch = () => {
@@ -1262,7 +1267,6 @@ function CheckoutGitActionsControl({
     const commitMessage = dialogCommitMessage.trim();
 
     setIsCommitDialogOpen(false);
-    setDialogCommitMessage("");
     setIsEditingFiles(false);
 
     void runGitActionWithToast({
@@ -1271,7 +1275,7 @@ function CheckoutGitActionsControl({
       ...(!allSelected ? { filePaths: selectedFiles.map((f) => f.path) } : {}),
       featureBranch: true,
       skipDefaultBranchPrompt: true,
-    }).then(restoreDialogCommitMessageOnFailure(commitMessage));
+    });
   };
 
   const runPull = async () => {
@@ -1336,13 +1340,12 @@ function CheckoutGitActionsControl({
     if (!isCommitDialogOpen) return;
     const commitMessage = dialogCommitMessage.trim();
     setIsCommitDialogOpen(false);
-    setDialogCommitMessage("");
     setIsEditingFiles(false);
     void runGitActionWithToast({
       action: "commit",
       ...(commitMessage ? { commitMessage } : {}),
       ...(!allSelected ? { filePaths: selectedFiles.map((f) => f.path) } : {}),
-    }).then(restoreDialogCommitMessageOnFailure(commitMessage));
+    });
   };
 
   const openChangedFileInEditor = (filePath: string) => {
@@ -1696,12 +1699,7 @@ function CheckoutGitActionsControl({
       <Dialog
         open={isCommitDialogOpen}
         onOpenChange={(open) => {
-          if (!open) {
-            setIsCommitDialogOpen(false);
-            setDialogCommitMessage("");
-            setExcludedFiles(new Set());
-            setIsEditingFiles(false);
-          }
+          if (!open) cancelCommit();
         }}
       >
         <DialogPopup>
@@ -1815,15 +1813,9 @@ function CheckoutGitActionsControl({
                                     aria-label={t("Include {file}", { file: file.path })}
                                     checked={!isExcluded}
                                     onCheckedChange={() => {
-                                      setExcludedFiles((prev) => {
-                                        const next = new Set(prev);
-                                        if (next.has(file.path)) {
-                                          next.delete(file.path);
-                                        } else {
-                                          next.add(file.path);
-                                        }
-                                        return next;
-                                      });
+                                      const next = new Set(excludedFiles);
+                                      if (!next.delete(file.path)) next.add(file.path);
+                                      setExcludedFiles(next);
                                     }}
                                   />
                                   {fileSummary}
@@ -1881,16 +1873,7 @@ function CheckoutGitActionsControl({
             </div>
           </DialogPanel>
           <DialogFooter variant="bare">
-            <Button
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                setIsCommitDialogOpen(false);
-                setDialogCommitMessage("");
-                setExcludedFiles(new Set());
-                setIsEditingFiles(false);
-              }}
-            >
+            <Button variant="outline" size="sm" onClick={cancelCommit}>
               {t("Cancel")}
             </Button>
             <Button

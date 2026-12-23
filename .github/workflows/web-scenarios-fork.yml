@@ -27,6 +27,8 @@ defaults:
     shell: bash
 
 env:
+  # A broken run reports a higher exit code, or an error outside every scenario.
+  COMPLETE: .run.exitCode <= 1 and (.run.errors | length) == 0
   # The titles of the scenarios that did not pass, with their files.
   FAILURES: >-
     .run.results[] | select(.status | IN("failed", "timed-out", "interrupted"))
@@ -61,7 +63,7 @@ jobs:
         run: sudo "$(node -p process.execPath)" apps/server/src/bin.ts browser setup --base-dir "$RUNNER_TEMP/browser-setup"
 
       # The step's own limit fails it, so a hung shard still uploads what it has.
-      # An exit code above 1 means the run broke, and Verdict cannot trust it.
+      # Verdict cannot trust a broken run, so the shard fails.
       - name: Run
         id: run
         timeout-minutes: 55
@@ -69,7 +71,7 @@ jobs:
         run: |
           vp run scenarios --target web --shard ${{ matrix.shard }}/${{ strategy.job-total }} \
             --video retain-on-failure --trace retain-on-failure || true
-          jq -e '.run.exitCode <= 1' .e2e/report.json
+          jq -e "$COMPLETE" .e2e/report.json
           jq -r "$FAILURES" .e2e/report.json > .e2e/failures.tsv
           if [ -s .e2e/failures.tsv ]; then echo "failures=true" >> "$GITHUB_OUTPUT"; fi
 
@@ -139,12 +141,16 @@ jobs:
           mapfile -t files < "$RUNNER_TEMP/files.txt"
           vp run scenarios --target web "${files[@]}" \
             --video retain-on-failure --trace retain-on-failure || true
-          jq -e '.run.exitCode <= 1' .e2e/report.json
+          jq -e "$COMPLETE" .e2e/report.json
           jq -r "$FAILURES" .e2e/report.json | sort -u > .e2e/failures.tsv
           green=$(gh run list -R "$GITHUB_REPOSITORY" -w "$GITHUB_WORKFLOW" -b "$GITHUB_REF_NAME" \
-            -s success -L 1 --json headSha --jq '.[0].headSha // "none yet"')
+            -s success -L 1 --json headSha --jq '.[0].headSha[:11] // "none yet"' || echo unknown)
+          # GitHub keeps ten errors per step, so the first one holds the total.
+          if [ -s .e2e/failures.tsv ]; then
+            echo "::error title=Web scenarios::$(wc -l < .e2e/failures.tsv) failed twice. Last green run: $green"
+          fi
           while IFS=$'\t' read -r file title; do
-            echo "::error file=scripts/$file,title=Web scenario failed::$file > $title (last green run: $green)"
+            echo "::error file=scripts/$file,title=Web scenario failed::$file > $title"
           done < .e2e/failures.tsv
           comm -23 "$RUNNER_TEMP/failures.tsv" .e2e/failures.tsv | while IFS=$'\t' read -r file title; do
             echo "::warning file=scripts/$file,title=Flaky web scenario::$file > $title (passed on the second runner)"
