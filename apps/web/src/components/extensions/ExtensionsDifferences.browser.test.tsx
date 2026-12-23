@@ -725,6 +725,17 @@ it("Escape clears the plugin search instead of leaving the page", async () => {
   using _listener = { [Symbol.dispose]: () => window.removeEventListener("keydown", listener) };
   const search = page.getByRole("searchbox");
   await search.fill("kept");
+  // An input method's own Escape cancels the word being composed, not the search.
+  search.element().dispatchEvent(
+    new KeyboardEvent("keydown", {
+      key: "Escape",
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    }),
+  );
+  await expect.element(search).toHaveValue("kept");
+  pageEscape.mockClear();
   await userEvent.keyboard("{Escape}");
   await expect.element(search).toHaveValue("");
   await userEvent.keyboard("{Escape}");

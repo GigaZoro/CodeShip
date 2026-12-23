@@ -1,4 +1,5 @@
 import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
+import { clearSearchOnEscape } from "~/lib/clearSearchOnEscape";
 import { t, tn, tx } from "~/i18n";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { ContextMenuSource } from "@t3tools/contracts";
@@ -468,11 +469,11 @@ export function ArchivedThreadsPanel() {
         placeholder={t("Search archived threads")}
         value={query}
         onChange={(event) => setQuery(event.currentTarget.value)}
-        onKeyDown={(event) => {
-          if (event.key !== "Escape" || query.length === 0) return;
-          event.preventDefault();
-          setQuery("");
-        }}
+        onKeyDown={(event) =>
+          clearSearchOnEscape(event, query, () => {
+            setQuery("");
+          })
+        }
       />
     </InputGroup>
   );

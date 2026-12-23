@@ -1,4 +1,9 @@
-import { ClientSettingsSchema, DEFAULT_UNIFIED_SETTINGS, ServerSettings } from "@t3tools/contracts";
+import {
+  ClientSettingsSchema,
+  DEFAULT_UNIFIED_SETTINGS,
+  ServerSettings,
+  StorageCleanupSettings,
+} from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -152,6 +157,7 @@ const KEPT_ON_RESET: Partial<Record<keyof typeof DEFAULT_UNIFIED_SETTINGS, strin
   boringSidebarEnabled: "internal state or file-only, no control shows it",
   runLoopGuard: "internal state or file-only, no control shows it",
   sidebarAutoParkHandoffCommand: "internal state or file-only, no control shows it",
+  worktreeCleanup: "a project's own choice of what is deleted, changed on its own row",
   usageHistoryRetentionDays: "internal state or file-only, no control shows it",
   defaultTheme: "the theme reset handles the look",
   defaultThemeSetAt: "the theme reset handles the look",
@@ -308,7 +314,7 @@ describe("page reset", () => {
     const settings = {
       ...DEFAULT_UNIFIED_SETTINGS,
       keepAwakeWhileAgentsWork: false,
-      storageCleanup: { ...DEFAULT_UNIFIED_SETTINGS.storageCleanup, toolOutputAfterDays: 8 },
+      storageCleanup: { ...DEFAULT_UNIFIED_SETTINGS.storageCleanup, toolOutputAfterDays: 3 },
     };
     for (const page of ["/settings/maintenance", null]) {
       expect(onOneMachine(settings, page)).toEqual({
@@ -319,6 +325,57 @@ describe("page reset", () => {
         },
       });
     }
+  });
+
+  it("never deletes sooner than the user chose", () => {
+    const defaults = DEFAULT_UNIFIED_SETTINGS.storageCleanup;
+    // Every rule measured in days, so a new one is covered too.
+    const dayRules = Object.keys(StorageCleanupSettings.fields).filter((key) =>
+      key.endsWith("AfterDays"),
+    );
+    expect(dayRules).toContain("toolOutputAfterDays");
+    for (const page of ["/settings/maintenance", null]) {
+      for (const rule of dayRules) {
+        for (const days of [null, 365]) {
+          const settings = {
+            ...DEFAULT_UNIFIED_SETTINGS,
+            storageCleanup: { ...defaults, logsAfterDays: 30, [rule]: days },
+          };
+          const { patch } = onOneMachine(settings, page);
+          const reset: number | null | undefined = Reflect.get(
+            patch.storageCleanup ?? settings.storageCleanup,
+            rule,
+          );
+          expect(reset === null || (reset ?? 0) >= (days ?? Infinity), `${rule} ${days}`).toBe(
+            true,
+          );
+        }
+      }
+      for (const toolOutputAfterDays of [null, 365]) {
+        expect(
+          onOneMachine(
+            {
+              ...DEFAULT_UNIFIED_SETTINGS,
+              storageCleanup: { ...defaults, toolOutputAfterDays },
+              workflowSkippedRunsKept: 10_000,
+            },
+            page,
+          ),
+        ).toEqual({ labels: [], patch: {} });
+      }
+      expect(
+        onOneMachine({ ...DEFAULT_UNIFIED_SETTINGS, workflowSkippedRunsKept: 3 }, page),
+      ).toEqual({ labels: ["Skipped runs kept"], patch: { workflowSkippedRunsKept: 500 } });
+    }
+  });
+
+  it("keeps a project's own worktree cleanup, which may be what stops the machine's rules", () => {
+    const plan = projectScopedRestorePlan(
+      { ...DEFAULT_UNIFIED_SETTINGS, worktreeCleanup: { mode: "off" } },
+      null,
+      new Set(["worktreeCleanup", "skillAvailability"]),
+    );
+    expect(plan.clearKeys).toEqual(["skillAvailability"]);
   });
 
   it("knows for every setting whether a reset restores or keeps it", () => {

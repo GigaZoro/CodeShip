@@ -9,6 +9,7 @@ import { BlocksIcon, PlusIcon, RefreshCwIcon, SearchIcon, Trash2Icon } from "luc
 import { useId, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
+import { clearSearchOnEscape } from "~/lib/clearSearchOnEscape";
 import { useDeadlinePassed } from "../../hooks/useDeadline";
 import { readLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
@@ -558,11 +559,11 @@ function ProviderPluginsPanel(props: {
                   typedAt: Date.now(),
                 })
               }
-              onKeyDown={(event) => {
-                if (event.key !== "Escape" || search.text.length === 0) return;
-                event.preventDefault();
-                setSearch({ text: "", submitted: "", typedAt: null });
-              }}
+              onKeyDown={(event) =>
+                clearSearchOnEscape(event, search.text, () => {
+                  setSearch({ text: "", submitted: "", typedAt: null });
+                })
+              }
             />
           </InputGroup>
           <Tooltip>

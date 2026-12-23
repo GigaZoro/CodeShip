@@ -426,7 +426,7 @@ export function SidebarNeedsYouSystemGroup(props: {
                 aria-expanded={showAll}
                 onClick={() => setShowAll((current) => !current)}
               >
-                {showAll ? t("Show fewer") : tn(hidden, "and {count} more", "and {count} more")}
+                {showAll ? t("Show fewer") : t("and {count} more", { count: hidden })}
               </InlineButton>
             </li>
           ) : null}

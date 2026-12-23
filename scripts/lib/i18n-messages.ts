@@ -16,9 +16,9 @@ export const I18N_SOURCE_DIRS = [
 ];
 
 export interface SourceMessage {
-  readonly plural: boolean;
+  plural: boolean;
   /** The English singular, for plural messages. */
-  readonly one?: string;
+  one?: string;
   /** Used by both `t` and `tn`. */
   mixed?: true;
   readonly files: Set<string>;
@@ -556,7 +556,12 @@ export function collectSourceMessages(
       const existing = messages.get(key);
       if (existing) {
         existing.files.add(entry.relPath);
-        if (existing.plural !== plural) existing.mixed = true;
+        if (existing.plural !== plural) {
+          // Plural forms serve both calls, whichever file is read first.
+          existing.mixed = true;
+          existing.plural = true;
+          if (one !== undefined) existing.one = one;
+        }
       } else
         messages.set(key, {
           plural,
