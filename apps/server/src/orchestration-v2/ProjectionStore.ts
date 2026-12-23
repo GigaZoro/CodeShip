@@ -375,6 +375,8 @@ export interface ProjectionThreadGitWrites {
   readonly commands: ReadonlyArray<{ readonly input: string; readonly output: string }>;
   /** Where the thread's command tasks ran, whose own output stays in their log files. */
   readonly commandTaskFolders: ReadonlyArray<string>;
+  /** True when the command list hit GIT_WRITE_COMMANDS_LIMIT or any candidate row was malformed. */
+  readonly capped: boolean;
 }
 
 /**
@@ -1234,6 +1236,14 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadGitWrites: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionThreadGitWrites, ProjectionStoreV2Error>;
+  /** The paths the thread's file changes wrote, moved-from paths included; sets `capped` on truncation or malformed rows. */
+  readonly getThreadEditedFiles: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ProjectionThreadEditedFiles, ProjectionStoreV2Error>;
+  /** Bounded shell commands, command-task cwds, and dynamic/MCP tool inputs recorded for scratch settle checks. */
+  readonly getThreadScratchActivity: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ProjectionScratchActivity, ProjectionStoreV2Error>;
   /** The revision the thread's latest worktree run started its worktree from, as the run named it. */
   readonly getThreadWorktreeBaseRef: (
     threadId: ThreadId,
@@ -2392,6 +2402,27 @@ function booleanInt(value: boolean): 0 | 1 {
 
 // A machine has a few dozen chats; the queue is read a page at a time and only its head starts.
 const MEMORY_ADMISSION_QUEUE_LIMIT = 200;
+export const EDITED_FILES_LIMIT = 500;
+export const SCRATCH_ACTIVITY_ITEMS_LIMIT = 500;
+const SCRATCH_ACTIVITY_INPUT_CHARS_MAX = 65_536;
+
+export interface ProjectionThreadEditedFiles {
+  readonly paths: ReadonlyArray<string>;
+  readonly capped: boolean;
+}
+
+export interface ProjectionScratchActivity {
+  readonly capped: boolean;
+  readonly commandExecutions: ReadonlyArray<{
+    readonly command: string;
+    readonly cwd: string | null;
+  }>;
+  readonly commandTaskFolders: ReadonlyArray<string>;
+  readonly dynamicTools: ReadonlyArray<{
+    readonly toolName: string | null;
+    readonly inputJson: string;
+  }>;
+}
 // More turns than a machine runs at once.
 const RUNS_UNDERWAY_LIMIT = 200;
 
@@ -2399,7 +2430,7 @@ const RUNS_UNDERWAY_LIMIT = 200;
 const RESUME_DEPTH_LIMIT = 12;
 
 // Busy chats record a few hundred git commits and pushes; older ones are rarely still unlanded.
-const GIT_WRITE_COMMANDS_LIMIT = 500;
+export const GIT_WRITE_COMMANDS_LIMIT = 500;
 const GIT_WRITE_OUTPUT_EDGE_CHARS = 16 * 1024;
 
 // Server-emitted workspace setup uses command_execution without a provider turn; it is not agent work.
@@ -12790,45 +12821,370 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    const isBlankText = (value: Statement.Fragment) =>
+      sql`length(trim(${value}, ' ' || char(9) || char(10) || char(13))) = 0`;
+
+    // Empty input is valid here: ACP, Pi and Muse store it when a command sends none.
+    // getThreadScratchActivity still treats blank input as unknown.
+    const malformedCommandRow = sql`CASE
+      WHEN NOT json_valid(payload_json) THEN 1
+      WHEN COALESCE(json_type(payload_json, '$.input'), '') != 'text' THEN 1
+      WHEN COALESCE(json_type(payload_json, '$.output'), 'null') NOT IN ('text', 'null') THEN 1
+      ELSE 0
+    END`;
+
     // Every command a long chat ran can hold megabytes of output; git prints the branches it
-    // committed to or pushed near an output's start or end, after any hook output.
+    // committed to or pushed near an output's start or end, after any hook output. The inner query
+    // walks the thread's ordinal index newest first, so it stops at the limit without sorting.
+    const readNewestGitWrites = (threadId: ThreadId) =>
+      sql<{ readonly input: string; readonly output: string }>`
+        SELECT
+          input,
+          CASE
+            WHEN length(output) <= ${GIT_WRITE_OUTPUT_EDGE_CHARS * 2} THEN output
+            ELSE substr(output, 1, ${GIT_WRITE_OUTPUT_EDGE_CHARS}) || char(10)
+              || substr(output, ${-GIT_WRITE_OUTPUT_EDGE_CHARS})
+          END AS output
+        FROM (
+          SELECT
+            json_extract(payload_json, '$.input') AS input,
+            COALESCE(json_extract(payload_json, '$.output'), '') AS output
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND type = 'command_execution'
+            AND CASE
+              WHEN ${malformedCommandRow} THEN 0
+              ELSE json_extract(payload_json, '$.input') LIKE '%git%'
+                AND (
+                  json_extract(payload_json, '$.input') LIKE '%commit%'
+                  OR json_extract(payload_json, '$.input') LIKE '%push%'
+                  OR json_extract(payload_json, '$.input') LIKE '%cherry-pick%'
+                  OR json_extract(payload_json, '$.input') LIKE '%revert%'
+                )
+            END
+          ORDER BY ordinal DESC, turn_item_id DESC
+          LIMIT ${GIT_WRITE_COMMANDS_LIMIT + 1}
+        )
+      `;
+
+    const hasMalformedCommand = (threadId: ThreadId) =>
+      sql<{ readonly found: number }>`
+        SELECT 1 AS found
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
+          AND type = 'command_execution'
+          AND ${malformedCommandRow}
+        LIMIT 1
+      `.pipe(Effect.map((rows) => rows.length > 0));
+
+    // Malformed rows or results past GIT_WRITE_COMMANDS_LIMIT set `capped: true` so callers can
+    // fail closed.
     const getThreadGitWrites: ProjectionStoreV2Shape["getThreadGitWrites"] = (threadId) =>
       Effect.all({
-        commands: sql<{ readonly input: string; readonly output: string }>`
-          SELECT input, CASE WHEN length(output) <= ${GIT_WRITE_OUTPUT_EDGE_CHARS * 2} THEN output
-            ELSE substr(output, 1, ${GIT_WRITE_OUTPUT_EDGE_CHARS}) || char(10)
-              || substr(output, ${-GIT_WRITE_OUTPUT_EDGE_CHARS}) END AS output
+        writes: Effect.gen(function* () {
+          const newest = yield* readNewestGitWrites(threadId);
+          const exceeded = newest.length > GIT_WRITE_COMMANDS_LIMIT;
+          return {
+            commands: exceeded ? newest.slice(0, GIT_WRITE_COMMANDS_LIMIT) : newest,
+            capped: exceeded || (yield* hasMalformedCommand(threadId)),
+          };
+        }),
+        commandTasks: sql<{ readonly isInvalid: number; readonly cwd: string | null }>`
+          SELECT DISTINCT is_invalid AS isInvalid, cwd
           FROM (
-            SELECT json_extract(payload_json, '$.input') AS input,
-              COALESCE(json_extract(payload_json, '$.output'), '') AS output
-            FROM orchestration_v2_projection_turn_items
+            SELECT
+              CASE
+                WHEN NOT json_valid(payload_json) THEN 1
+                WHEN COALESCE(json_type(payload_json, '$.command.cwd'), 'null') NOT IN ('text', 'null') THEN 1
+                WHEN ${isBlankText(sql`json_extract(payload_json, '$.command.cwd')`)} THEN 1
+                ELSE 0
+              END AS is_invalid,
+              CASE
+                WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.command.cwd')
+              END AS cwd
+            FROM orchestration_v2_projection_subagents
             WHERE thread_id = ${threadId}
-              AND type = 'command_execution'
-              AND json_valid(payload_json)
-              AND json_extract(payload_json, '$.input') LIKE '%git%'
-              AND (
-                json_extract(payload_json, '$.input') LIKE '%commit%'
-                OR json_extract(payload_json, '$.input') LIKE '%push%'
-                OR json_extract(payload_json, '$.input') LIKE '%cherry-pick%'
-                OR json_extract(payload_json, '$.input') LIKE '%revert%'
-              )
-            ORDER BY ordinal DESC, turn_item_id DESC
-            LIMIT ${GIT_WRITE_COMMANDS_LIMIT}
+              AND origin = 'app_owned'
           )
+          WHERE is_invalid = 1 OR cwd IS NOT NULL
         `,
-        commandTaskFolders: sql<{ readonly cwd: string }>`
-          SELECT DISTINCT json_extract(payload_json, '$.command.cwd') AS cwd
+      }).pipe(
+        Effect.map(({ writes, commandTasks }) => ({
+          commands: writes.commands,
+          commandTaskFolders: commandTasks.flatMap((row) =>
+            row.isInvalid === 1 || row.cwd === null ? [] : [row.cwd],
+          ),
+          capped: writes.capped || commandTasks.some((row) => row.isInvalid === 1),
+        })),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
+    // Codex lists every file of a change in `changes`, and `fileName` names only the first. Malformed
+    // rows or results past EDITED_FILES_LIMIT set `capped: true` so callers fail closed.
+    const getThreadEditedFiles: ProjectionStoreV2Shape["getThreadEditedFiles"] = (threadId) =>
+      Effect.all({
+        paths: sql<{ readonly path: string }>`
+          WITH change_items AS (
+            SELECT payload_json FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ${threadId} AND type = 'file_change' AND json_valid(payload_json)
+          ),
+          changes AS (
+            SELECT change.value, change.type FROM change_items,
+              json_each(change_items.payload_json, '$.changes') AS change
+            WHERE json_type(change_items.payload_json, '$.changes') = 'array'
+          )
+          SELECT path FROM (
+            SELECT json_extract(payload_json, '$.fileName') AS path FROM change_items
+            UNION
+            SELECT CASE WHEN type = 'object' THEN json_extract(value, '$.path') ELSE value END
+            FROM changes
+            UNION
+            SELECT CASE WHEN type = 'object' THEN json_extract(value, '$.oldPath') END FROM changes
+          )
+          WHERE typeof(path) = 'text'
+          LIMIT ${EDITED_FILES_LIMIT + 1}
+        `,
+        invalidRows: sql<{ readonly count: number }>`
+          SELECT COUNT(*) AS count
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND type = 'file_change'
+            AND (
+              NOT json_valid(payload_json)
+              OR COALESCE(json_type(payload_json, '$.fileName'), '') != 'text'
+              OR ${isBlankText(sql`json_extract(payload_json, '$.fileName')`)}
+              OR (
+                json_type(payload_json, '$.changes') IS NOT NULL
+                AND json_type(payload_json, '$.changes') NOT IN ('array', 'null')
+              )
+              OR (
+                json_type(payload_json, '$.changes') = 'array'
+                AND EXISTS (
+                  SELECT 1
+                  FROM json_each(payload_json, '$.changes') AS change
+                  WHERE (
+                    change.type = 'object'
+                    AND (
+                      COALESCE(json_type(change.value, '$.path'), '') != 'text'
+                      OR ${isBlankText(sql`json_extract(change.value, '$.path')`)}
+                      OR (
+                        json_type(change.value, '$.oldPath') IS NOT NULL
+                        AND json_type(change.value, '$.oldPath') NOT IN ('text', 'null')
+                      )
+                    )
+                  )
+                  OR (
+                    change.type = 'text'
+                    AND ${isBlankText(sql`change.value`)}
+                  )
+                  OR (change.type NOT IN ('object', 'text'))
+                )
+              )
+            )
+        `,
+      }).pipe(
+        Effect.map(({ paths, invalidRows }): ProjectionThreadEditedFiles => {
+          const exceeded = paths.length > EDITED_FILES_LIMIT;
+          const hasInvalid = (invalidRows[0]?.count ?? 0) > 0;
+          return {
+            paths: (exceeded ? paths.slice(0, EDITED_FILES_LIMIT) : paths).map((row) => row.path),
+            capped: exceeded || hasInvalid,
+          };
+        }),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
+    const getThreadScratchActivity: ProjectionStoreV2Shape["getThreadScratchActivity"] = (
+      threadId,
+    ) =>
+      Effect.all({
+        turnItems: sql<{
+          readonly type: string;
+          readonly valid: number;
+          readonly inputType: string | null;
+          readonly commandInput: string | null;
+          readonly cwdType: string | null;
+          readonly commandCwd: string | null;
+          readonly toolName: unknown;
+          readonly toolInputJson: string | null;
+          readonly toolInputOversized: number;
+        }>`
+          SELECT
+            type,
+            json_valid(payload_json) AS valid,
+            CASE
+              WHEN json_valid(payload_json) AND type = 'command_execution'
+                THEN typeof(json_extract(payload_json, '$.input'))
+              ELSE NULL
+            END AS inputType,
+            CASE
+              WHEN json_valid(payload_json)
+                AND type = 'command_execution'
+                AND length(json_extract(payload_json, '$.input')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
+                THEN json_extract(payload_json, '$.input')
+              ELSE NULL
+            END AS commandInput,
+            CASE
+              WHEN json_valid(payload_json) AND type = 'command_execution'
+                THEN json_type(payload_json, '$.cwd')
+              ELSE NULL
+            END AS cwdType,
+            CASE
+              WHEN json_valid(payload_json)
+                AND type = 'command_execution'
+                AND json_type(payload_json, '$.cwd') = 'text'
+                AND length(json_extract(payload_json, '$.cwd')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
+                THEN json_extract(payload_json, '$.cwd')
+              ELSE NULL
+            END AS commandCwd,
+            CASE
+              WHEN json_valid(payload_json) AND type = 'dynamic_tool'
+                THEN json_extract(payload_json, '$.toolName')
+              ELSE NULL
+            END AS toolName,
+            CASE
+              WHEN json_valid(payload_json)
+                AND type = 'dynamic_tool'
+                AND length(COALESCE(payload_json -> '$.input', 'null')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
+                THEN COALESCE(payload_json -> '$.input', 'null')
+              ELSE NULL
+            END AS toolInputJson,
+            CASE
+              WHEN json_valid(payload_json)
+                AND type = 'dynamic_tool'
+                AND length(COALESCE(payload_json -> '$.input', 'null')) > ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
+                THEN 1
+              ELSE 0
+            END AS toolInputOversized
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND type IN ('command_execution', 'dynamic_tool')
+          LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}
+        `,
+        commandTasks: sql<{
+          readonly valid: number;
+          readonly cwdType: string | null;
+          readonly cwd: string | null;
+          readonly commandType: string | null;
+          readonly command: string | null;
+          readonly oversized: number;
+        }>`
+          SELECT
+            json_valid(payload_json) AS valid,
+            CASE
+              WHEN json_valid(payload_json)
+                THEN json_type(payload_json, '$.command.cwd')
+              ELSE NULL
+            END AS cwdType,
+            CASE
+              WHEN json_valid(payload_json)
+                AND json_type(payload_json, '$.command.cwd') = 'text'
+                AND length(json_extract(payload_json, '$.command.cwd')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
+                THEN json_extract(payload_json, '$.command.cwd')
+              ELSE NULL
+            END AS cwd,
+            CASE
+              WHEN json_valid(payload_json)
+                THEN json_type(payload_json, '$.command.command')
+              ELSE NULL
+            END AS commandType,
+            CASE
+              WHEN json_valid(payload_json)
+                AND json_type(payload_json, '$.command.command') = 'text'
+                AND length(json_extract(payload_json, '$.command.command')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
+                THEN json_extract(payload_json, '$.command.command')
+              ELSE NULL
+            END AS command,
+            CASE
+              WHEN json_valid(payload_json)
+                AND json_type(payload_json, '$.command.command') = 'text'
+                AND length(json_extract(payload_json, '$.command.command')) > ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
+                THEN 1
+              ELSE 0
+            END AS oversized
           FROM orchestration_v2_projection_subagents
           WHERE thread_id = ${threadId}
             AND origin = 'app_owned'
-            AND json_valid(payload_json)
-            AND json_type(payload_json, '$.command.cwd') = 'text'
+            AND (NOT json_valid(payload_json) OR json_type(payload_json, '$.command') = 'object')
+          LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}
         `,
       }).pipe(
-        Effect.map(({ commands, commandTaskFolders }) => ({
-          commands,
-          commandTaskFolders: commandTaskFolders.map((row) => row.cwd),
-        })),
+        Effect.map(({ turnItems, commandTasks }): ProjectionScratchActivity => {
+          const turnItemsExceeded = turnItems.length > SCRATCH_ACTIVITY_ITEMS_LIMIT;
+          const commandTasksExceeded = commandTasks.length > SCRATCH_ACTIVITY_ITEMS_LIMIT;
+          let capped = turnItemsExceeded || commandTasksExceeded;
+          const boundedTurnItems = turnItemsExceeded
+            ? turnItems.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)
+            : turnItems;
+          const boundedCommandTasks = commandTasksExceeded
+            ? commandTasks.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)
+            : commandTasks;
+          const commandExecutions: Array<{
+            readonly command: string;
+            readonly cwd: string | null;
+          }> = [];
+          const commandTaskFolders = new Set<string>();
+          const dynamicTools: Array<{
+            readonly toolName: string | null;
+            readonly inputJson: string;
+          }> = [];
+          for (const item of boundedTurnItems) {
+            if (item.valid !== 1) {
+              capped = true;
+              continue;
+            }
+            if (item.type === "command_execution") {
+              const badCwd =
+                item.cwdType !== null &&
+                item.cwdType !== "null" &&
+                (item.cwdType !== "text" ||
+                  item.commandCwd === null ||
+                  item.commandCwd.trim().length === 0);
+              if (
+                item.inputType !== "text" ||
+                item.commandInput === null ||
+                item.commandInput.trim().length === 0 ||
+                badCwd
+              ) {
+                capped = true;
+              } else {
+                commandExecutions.push({ command: item.commandInput, cwd: item.commandCwd });
+                if (item.commandCwd !== null) commandTaskFolders.add(item.commandCwd);
+              }
+            } else if (item.type === "dynamic_tool") {
+              if (item.toolInputOversized === 1 || item.toolInputJson === null) {
+                capped = true;
+              } else {
+                dynamicTools.push({
+                  toolName: typeof item.toolName === "string" ? item.toolName : null,
+                  inputJson: item.toolInputJson,
+                });
+              }
+            }
+          }
+          for (const task of boundedCommandTasks) {
+            const badTaskCwd =
+              task.cwdType !== null &&
+              task.cwdType !== "null" &&
+              (task.cwdType !== "text" || task.cwd === null || task.cwd.trim().length === 0);
+            const badTaskCommand =
+              task.commandType !== "text" ||
+              task.command === null ||
+              task.command.trim().length === 0;
+            if (task.valid !== 1 || task.oversized === 1 || badTaskCwd || badTaskCommand) {
+              capped = true;
+              continue;
+            }
+            if (task.cwd !== null) commandTaskFolders.add(task.cwd);
+            commandExecutions.push({ command: task.command, cwd: task.cwd });
+          }
+          return {
+            capped,
+            commandExecutions,
+            commandTaskFolders: [...commandTaskFolders],
+            dynamicTools,
+          };
+        }),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
@@ -14247,6 +14603,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getTurnCommandCheckouts: (threadId) =>
         getTurnCommandCheckouts(threadId).pipe(NodeSqliteClient.readOnly),
       getThreadGitWrites: readOnReader(getThreadGitWrites),
+      getThreadEditedFiles: readOnReader(getThreadEditedFiles),
+      getThreadScratchActivity: readOnReader(getThreadScratchActivity),
       getThreadWorktreeBaseRef: readOnReader(getThreadWorktreeBaseRef),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),

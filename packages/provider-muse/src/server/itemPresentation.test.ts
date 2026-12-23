@@ -92,4 +92,40 @@ describe("Muse item presentation", () => {
       results: [{ url: "https://nodejs.org/en/about", snippet: "About Node.js" }],
     });
   });
+
+  it("captures trimmed command cwd across aliases and omits blank values", () => {
+    expect(
+      museToolPresentation(
+        item({
+          tool: "bash",
+          args: JSON.stringify({ command: "git status", cwd: " /repo/muse " }),
+        }),
+      ),
+    ).toMatchObject({
+      type: "command_execution",
+      input: "git status",
+      cwd: "/repo/muse",
+    });
+    expect(
+      museToolPresentation(
+        item({
+          kind: "userShell",
+          commandText: "ls",
+          args: JSON.stringify({ cwd: "  ", workdir: "/repo/fallback" }),
+        }),
+      ),
+    ).toMatchObject({
+      type: "command_execution",
+      input: "ls",
+      cwd: "/repo/fallback",
+    });
+    const blank = museToolPresentation(
+      item({
+        tool: "exec_command",
+        args: JSON.stringify({ command: "pwd", cwd: " \t\n " }),
+      }),
+    );
+    expect(blank).toMatchObject({ type: "command_execution", input: "pwd" });
+    expect("cwd" in blank ? blank.cwd : undefined).toBeUndefined();
+  });
 });
