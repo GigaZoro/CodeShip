@@ -52,6 +52,31 @@ describe("vitest configs", () => {
     expect(unguarded).toEqual([]);
   });
 
+  // A config that lists its own setup files, or has no test settings, leaves timeouts unexplained.
+  // Browser projects run outside Node, where the setup file cannot work.
+  it("every package whose test script runs vitest explains its timeouts", () => {
+    const manifests = NodeFS.globSync(
+      "{evals,oxlint-plugin-t3code,scripts,apps/*,infra/*,packages/*}/package.json",
+      { cwd: root },
+    );
+    const testScript = (file: string): string =>
+      JSON.parse(NodeFS.readFileSync(NodePath.join(root, file), "utf8")).scripts?.test ?? "";
+    const tested = manifests.filter((file) => /\bvp test run\b/.test(testScript(file)));
+    const unexplained = tested.filter((file) => {
+      if (/ --config (?:\.\.\/)+vite\.config\.ts\b/.test(testScript(file))) return false;
+      const config = NodePath.join(root, NodePath.dirname(file), "vite.config.ts");
+      const source = NodeFS.readFileSync(config, "utf8");
+      const count = (pattern: RegExp) => source.match(pattern)?.length ?? 0;
+      return (
+        !/\bbaseConfig\.test\b/.test(source) &&
+        (count(/testing\/timeoutReport\.ts["']/g) === 0 ||
+          count(/testing\/timeoutReport\.ts["']/g) !== count(/testing\/providerEnv\.ts["']/g))
+      );
+    });
+    expect(tested.length).toBeGreaterThan(30);
+    expect(unexplained).toEqual([]);
+  });
+
   // Without a config beside it, `vp test run <file>` from the package folder uses Vitest's defaults
   // (5 s timeouts, real timers), so a test passes or fails depending on how it was started.
   it("every package whose test script runs vitest has a Vite config beside it", () => {

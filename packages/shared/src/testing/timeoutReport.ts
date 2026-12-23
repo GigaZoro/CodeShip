@@ -18,6 +18,8 @@ const platform = HostProcess.Platform.defaultValue();
 // PowerShell's cold start alone takes several seconds on a busy Windows host.
 const LISTING_TIMEOUT_MS = platform === "win32" ? 30_000 : 10_000;
 const LISTING_MAX_BYTES = 16 * 1024 * 1024;
+// Also from the load: a test may replace PATH, which Linux needs to find `ps`.
+const LISTING_ENV = { ...process.env, LC_ALL: "C" };
 const MAX_CHILDREN = 25;
 
 // Neither command reads arguments or environment values, which may hold secrets.
@@ -114,7 +116,7 @@ const childReport = (): string => {
   const startedAt = now();
   const listing = spawnSync(listingCommand, listingArgs, {
     encoding: "utf8",
-    env: { ...process.env, LC_ALL: "C" },
+    env: LISTING_ENV,
     killSignal: "SIGKILL",
     maxBuffer: LISTING_MAX_BYTES,
     stdio: ["ignore", "pipe", "ignore"],
@@ -151,10 +153,11 @@ beforeEach(({ signal }) => {
       const idle = loopUse(loopAtStart).idle;
       const cpu = process.cpuUsage(cpuAtStart);
       const limit = Number(/timed out in (\d+)ms/.exec(error.message)?.[1] ?? Number.NaN);
-      // The limit starts with the test's own function or hook, after any hook that ran before it.
-      const late = Number.isNaN(limit)
-        ? ""
-        : ` (at most ${seconds((elapsed - limit) / 1000)} late)`;
+      // A test's limit starts after its beforeEach hooks. When a hook's limit started is unknown.
+      const late =
+        error.name !== "TestTimeoutError" || Number.isNaN(limit)
+          ? ""
+          : ` (at most ${seconds((elapsed - limit) / 1000)} late)`;
       const before = error.message;
       error.message = [
         before,
