@@ -1,10 +1,12 @@
-import { createRef } from "react";
+import { type ComponentProps, createRef, useState } from "react";
 import { describe, expect, it } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { requestConfirmDialog, resetConfirmDialogForTests } from "~/confirmDialog";
 import { act, render } from "../../../test/render";
+import { createWorkspaceFocusController } from "../../lib/workspaceFocus";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
+import { AlertDialog, AlertDialogPopup, AlertDialogTitle } from "./alert-dialog";
 import { Button } from "./button";
 import {
   Dialog,
@@ -14,6 +16,91 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "./dialog";
+import { Sheet, SheetPopup, SheetTitle } from "./sheet";
+
+function OpenedByState({
+  label,
+  root: Root,
+  popup: Popup,
+  title: Title,
+  onSave,
+}: {
+  label: string;
+  root: (
+    props: Pick<ComponentProps<typeof Dialog>, "open" | "onOpenChange" | "children">,
+  ) => React.ReactNode;
+  popup: (props: { children: React.ReactNode }) => React.ReactNode;
+  title: (props: { children: React.ReactNode }) => React.ReactNode;
+  onSave?: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button onClick={() => setOpen(true)}>{label}</Button>
+      {open ? (
+        <Root open onOpenChange={setOpen}>
+          <Popup>
+            <Title>Name it</Title>
+            <input autoFocus aria-label="Name" />
+            <Button
+              onClick={() => {
+                setOpen(false);
+                onSave?.();
+              }}
+            >
+              Save
+            </Button>
+          </Popup>
+        </Root>
+      ) : null}
+    </>
+  );
+}
+
+describe("dialog return focus", () => {
+  it.each([
+    { kind: "dialog", root: Dialog, popup: DialogPopup, title: DialogTitle },
+    { kind: "alert", root: AlertDialog, popup: AlertDialogPopup, title: AlertDialogTitle },
+    { kind: "sheet", root: Sheet, popup: SheetPopup, title: SheetTitle },
+  ])("returns to the button that opened a $kind whose field takes focus", async (parts) => {
+    await using _screen = await render(
+      <>
+        <OpenedByState {...parts} label="First" />
+        <OpenedByState {...parts} label="Second" />
+      </>,
+    );
+    for (const name of ["First", "Second"]) {
+      const opener = page.getByRole("button", { name });
+      await act(() => opener.element().focus());
+      await userEvent.keyboard("{Enter}");
+      await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveFocus();
+      await userEvent.keyboard("{Escape}");
+      await expect.element(opener).toHaveFocus();
+    }
+  });
+
+  it("leaves focus where closing moved it", async () => {
+    const target = createRef<HTMLInputElement>();
+    await using _screen = await render(
+      <>
+        <input ref={target} aria-label="Message" />
+        <OpenedByState
+          label="Open"
+          root={Dialog}
+          popup={DialogPopup}
+          title={DialogTitle}
+          onSave={() => target.current?.focus()}
+        />
+      </>,
+    );
+    await act(() => page.getByRole("button", { name: "Open" }).element().focus());
+    await userEvent.keyboard("{Enter}");
+    await act(() => page.getByRole("button", { name: "Save" }).element().focus());
+    await userEvent.keyboard("{Enter}");
+    await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+    await expect.element(page.getByRole("textbox", { name: "Message" })).toHaveFocus();
+  });
+});
 
 describe("dialog initial focus", () => {
   it.each([
@@ -105,4 +192,32 @@ describe("dialog initial focus", () => {
 
     await expect.element(page.getByRole("dialog")).toHaveFocus();
   });
+});
+
+it("moves to the nearest control when a focused row is removed from a dialog", async () => {
+  using cleanup = new DisposableStack();
+  const controller = createWorkspaceFocusController(document);
+  cleanup.defer(() => controller.dispose());
+  function Rows() {
+    const [rows, setRows] = useState(["one", "two", "three"]);
+    return (
+      <Dialog defaultOpen>
+        <DialogPopup>
+          <DialogTitle>Options</DialogTitle>
+          {rows.map((row) => (
+            <div key={row}>
+              <Button onClick={() => setRows(rows.filter((other) => other !== row))}>
+                Remove {row}
+              </Button>
+            </div>
+          ))}
+        </DialogPopup>
+      </Dialog>
+    );
+  }
+  await using screen = await render(<Rows />);
+  const button = (row: string) => screen.getByRole("button", { name: `Remove ${row}` });
+  (button("three").element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(button("two")).toHaveFocus();
 });

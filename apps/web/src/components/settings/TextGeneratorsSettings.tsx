@@ -797,8 +797,10 @@ function TextGeneratorModelsDialog({
           <Button
             variant="outline"
             aria-busy={refreshing}
-            disabled={refreshing}
-            onClick={() => void refresh()}
+            aria-disabled={refreshing}
+            onClick={() => {
+              if (!refreshing) void refresh();
+            }}
           >
             <RefreshIcon refreshing={refreshing} />
             {t("Refresh")}
