@@ -183,6 +183,30 @@ describe("i18n-diff-gate", () => {
     });
   });
 
+  it("fails when a plural word is also used without a count", () => {
+    withTempWorkspace((dir) => {
+      writeFile(dir, "apps/web/src/Age.tsx", 'tn(age, "day", "days");');
+      writeFile(dir, "apps/web/src/Unit.tsx", 't("days");');
+      writeFile(
+        dir,
+        "packages/client-runtime/src/i18n/locales/uk.ts",
+        [
+          "const catalog = {",
+          '  "days": { "one": "день", "few": "дні", "many": "днів", "other": "дня" },',
+          "};\n",
+          "export default catalog;",
+        ].join("\n"),
+      );
+      const cli = NodeChildProcess.spawnSync(
+        process.execPath,
+        [CATALOG_SCRIPT_PATH, "check", "--cwd", dir, "--source-dir", "apps/web/src"],
+        { encoding: "utf8" },
+      );
+      expect(cli.stderr).toContain('"days": used by both t() and tn()');
+      expect(cli.status).toBe(1);
+    });
+  });
+
   it("compares an explicit source locale file against multiple target locales", () => {
     withTempWorkspace((dir) => {
       writeFile(dir, "locales/en.json", JSON.stringify({ greeting: "Hello", save: "Save" }));

@@ -4,6 +4,11 @@ import {
   type ScopedSettingsPatch,
 } from "./scopedSettings";
 import type { ProjectScopedServerSettingKey } from "@t3tools/contracts";
+import {
+  isDefaultThreadDetailsVisibility,
+  resolveThreadDetailsVisibility,
+  RESET_THREAD_DETAILS_ITEMS,
+} from "../chat/threadDetailsItems";
 import type { SettingsPath } from "./settingsSearch";
 import type {
   BackgroundActivityProfile,
@@ -15,7 +20,7 @@ import type {
   SidebarProjectGroupingMode,
   UnifiedSettings,
 } from "@t3tools/contracts";
-import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts/settings";
+import { DEFAULT_UNIFIED_SETTINGS, globalIdleCompaction } from "@t3tools/contracts/settings";
 import {
   getBackgroundActivityBaseProfile,
   getBackgroundActivityPresetSettings,
@@ -362,8 +367,10 @@ const BROWSER_DEFAULT_KEYS = [
   "browserAutoShowFloatingPreview",
 ] as const satisfies ReadonlyArray<RestorableKey>;
 
+const DEFAULT_IDLE_COMPACTION = globalIdleCompaction(DEFAULT_UNIFIED_SETTINGS);
+
 /** Every setting a reset restores, by the page that shows it. Theme lives in local storage and is handled apart. */
-const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
+export const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/appearance", msg("Contrast"), ["appearanceContrast"]),
   restorable("/settings/appearance", msg("Glass opacity"), ["glassOpacity"]),
   restorable("/settings/chat", msg("Diff colors"), ["diffColorScheme"]),
@@ -503,6 +510,122 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   },
   restorable("/settings/browser", msg("Agent browser access"), ["enableAgentBrowserAccess"]),
   restorable("/settings/browser", msg("Agent terminal access"), ["agentTerminalAccess"]),
+  restorable("/settings/general", msg("Language"), ["language"]),
+  {
+    page: "/settings/general",
+    label: msg("Group threads"),
+    keys: ["sidebarGroupByProject"],
+    changedLabels: (settings) =>
+      settings.sidebarGroupByProject === true ? [t("Group threads")] : [],
+    patch: () => ({ sidebarGroupByProject: false }),
+  },
+  restorable("/settings/general", msg("Group threads by machine"), ["sidebarGroupByMachine"]),
+  restorable("/settings/general", msg("Two-line folder rows"), ["boringSidebarMultilineRows"]),
+  restorable("/settings/general", msg("Show new scheduled tasks in"), [
+    "scheduledTaskDefaultPlacement",
+  ]),
+  restorable("/settings/appearance", msg("Font smoothing"), ["fontSmoothing"]),
+  restorable("/settings/chat", msg("Tool calls in chat"), ["toolCallVisibility"]),
+  {
+    page: "/settings/chat",
+    label: msg("Thread details"),
+    keys: ["threadDetailsItems"],
+    changedLabels: (settings) =>
+      isDefaultThreadDetailsVisibility(resolveThreadDetailsVisibility(settings))
+        ? []
+        : [t("Thread details")],
+    patch: () => RESET_THREAD_DETAILS_ITEMS,
+  },
+  restorable("/settings/chat", msg("Screen reader announcements"), ["screenReaderAnnouncements"]),
+  restorable("/settings/chat", msg("Screen reader window title"), ["screenReaderWindowTitle"]),
+  restorable("/settings/chat", msg("Suggest next prompt"), ["promptSuggestionsEnabled"]),
+  restorable("/settings/chat", msg("Window capture"), [
+    "snapShotEnabled",
+    "snapShotIncludeAccessibility",
+    "snapShotShortcut",
+    "snapShotPlaySound",
+    "snapShotSound",
+    "snapShotFlash",
+    "snapShotAnimations",
+  ]),
+  restorable("/settings/threads", msg("Permissions"), ["defaultRuntimeMode"]),
+  restorable("/settings/threads", msg("Mark stalled threads"), ["stalledThreadAfterMinutes"]),
+  {
+    page: "/settings/threads",
+    keys: ["idleCompaction", "compactIdleThreads"],
+    label: msg("Compact idle threads"),
+    changedLabels: (settings) =>
+      globalIdleCompaction(settings) === DEFAULT_IDLE_COMPACTION
+        ? []
+        : [t(msg("Compact idle threads"))],
+    // Each server gets the field it reads when the patch is planned.
+    patch: () => ({ idleCompaction: DEFAULT_IDLE_COMPACTION }),
+  },
+  restorable("/settings/maintenance", msg("Keep awake while agents work"), [
+    "keepAwakeWhileAgentsWork",
+  ]),
+  restorable("/settings/maintenance", msg("Memory limits for automated starts"), [
+    "automatedStartMemoryGuard",
+  ]),
+  restorable("/settings/maintenance", msg("Worktree cleanup"), ["worktreeCleanup"]),
+  restorable("/settings/maintenance", msg("Artifacts and logs"), ["storageCleanup"]),
+  restorable("/settings/source-control", msg("Worktree location"), ["worktreesDirectory"]),
+  restorable("/settings/source-control", msg("Fast worktree checkout"), ["fastWorktreeCheckout"]),
+  restorable("/settings/source-control", msg("Submodules"), ["worktreeSubmodules"]),
+  restorable("/settings/source-control", msg("Automatically pull"), ["defaultAutoPull"]),
+  restorable("/settings/source-control", msg("Worktree branch naming"), [
+    "branchNamingMode",
+    "branchNamePrefix",
+    "branchNameInstructions",
+  ]),
+  restorable("/settings/source-control", msg("Remove agent credits when merging"), [
+    "removeAgentCreditsOnMerge",
+  ]),
+  restorable("/settings/source-control", msg("Default merge method"), ["pullRequestMergeMethod"]),
+  restorable("/settings/source-control", msg("Commit and pull request writing"), [
+    "sourceControlWritingStyle",
+  ]),
+  restorable("/settings/source-control", msg("Review guides (beta)"), ["reviewGuidesEnabled"]),
+  restorable("/settings/source-control", msg("Review guide instructions"), [
+    "reviewGuideInstructions",
+  ]),
+  {
+    page: "/settings/providers",
+    label: msg("Delegated tasks"),
+    keys: ["delegatedTaskModelSelections"],
+    changedLabels: (settings) =>
+      Object.values(settings.delegatedTaskModelSelections).some((selection) => selection !== null)
+        ? [t("Delegated tasks")]
+        : [],
+    // Each role clears by name: the server merges this record, so an empty one changes nothing.
+    patch: (settings) => ({
+      delegatedTaskModelSelections: Object.fromEntries(
+        Object.keys(settings.delegatedTaskModelSelections).map((role) => [role, null]),
+      ),
+    }),
+  },
+  restorable("/settings/browser", msg("Use devices"), ["enableDeviceSupport"]),
+  restorable("/settings/browser", msg("Agents can use devices"), ["enableAgentDeviceAccess"]),
+  restorable("/settings/browser", msg("Simlock device hosts (alpha)"), [
+    "simlockDeviceHostsEnabled",
+  ]),
+  restorable("/settings/voice", msg("Dictation shortcut"), ["voiceShortcutMode"]),
+  restorable("/settings/voice", msg("Transcription language"), [
+    "speechLanguage",
+    "speechTranslateToEnglish",
+  ]),
+  restorable("/settings/voice", msg("Silence filtering"), ["speechSilenceFiltering"]),
+  restorable("/settings/voice", msg("Remove filler words"), ["speechRemoveFillerWords"]),
+  restorable("/settings/voice", msg("Streaming transcription"), ["speechStreaming"]),
+  restorable("/settings/voice", msg("Transcription hardware and model unloading"), [
+    "speechAcceleration",
+    "speechModelUnloadTimeout",
+  ]),
+  restorable("/settings/voice", msg("Clean up transcripts"), [
+    "speechPostProcessingPrompt",
+    "speechPostProcessingModelSelection",
+  ]),
+  restorable("/settings/voice", msg("Correction cue"), ["speechCorrectionWord"]),
 ];
 
 /**

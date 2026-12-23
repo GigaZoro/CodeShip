@@ -2622,7 +2622,7 @@ function ResetAllSettingsRow() {
     <SettingsRow
       title={t("Reset all settings")}
       description={t(
-        "Restore every setting on these pages to its default. Each page also has its own reset.",
+        "Restore the settings on these pages to their defaults. Connections, accounts and your own lists stay as they are.",
       )}
       control={
         <Button
