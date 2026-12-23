@@ -23352,7 +23352,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             const waiting = yield* wakeUp(threadId);
             assert.equal(waiting?.status, "queued");
             const [candidate] = yield* store.getLimitRecoveryCandidates({
-              failedThreadId: threadId,
+              threadId,
               now: yield* DateTime.now,
               autoResume: true,
               snooze: false,

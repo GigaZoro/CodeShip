@@ -5,7 +5,7 @@ import type {
   AutoRoutingConstraints,
   ModelSelection,
 } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
+import { isDelegatedAppThread, type OrchestrationV2Run } from "@t3tools/contracts/orchestrationV2";
 import { isProviderAvailable } from "@t3tools/contracts/provider";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import {
@@ -109,6 +109,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { waitingRunId } from "./ResumeEligibility.ts";
 
 export interface AccountRoutingContext {
   readonly settings: Pick<
@@ -1230,17 +1231,75 @@ export type LaunchFailover =
   | { readonly reason: "signedOut" }
   | { readonly reason: "mcpSignIn"; readonly mcpServers: ReadonlyArray<string> };
 
+/** What decides how far a usage limit may move one turn. */
+export type LimitedTurn =
+  | {
+      readonly auto: true;
+      /** Its provider must enforce the review's tool limits. */
+      readonly restrictedReview: boolean;
+    }
+  | {
+      readonly auto: false;
+      /** Another agent drives the chat (`isDelegatedAppThread`), restricted reviews included. */
+      readonly delegated: boolean;
+      /** The saved fallbacks of the scheduled run this turn belongs to, if it has any. */
+      readonly scheduled: ProjectionStore.ScheduledRunFallbacks | undefined;
+    };
+
+export type LimitReach =
+  | { readonly kind: "own_provider" }
+  | { readonly kind: "any_provider" }
+  | { readonly kind: "saved_fallbacks"; readonly selections: ReadonlyArray<ModelSelection> };
+
+/**
+ * Where a turn stopped by a usage limit may run besides its own provider. Recovery, queued and
+ * direct messages and the limit notice all ask here: a path that decided for itself would move a
+ * chat the others keep, or hide the notice of one that stays.
+ */
+export function limitReach(turn: LimitedTurn): LimitReach {
+  if (turn.auto) return { kind: turn.restrictedReview ? "own_provider" : "any_provider" };
+  if (turn.scheduled !== undefined)
+    return turn.scheduled.workDone
+      ? { kind: "own_provider" }
+      : { kind: "saved_fallbacks", selections: turn.scheduled.selections };
+  return { kind: turn.delegated ? "own_provider" : "any_provider" };
+}
+
+export function isAutoThread(
+  thread: Pick<
+    ProjectionStore.ProjectionLimitRecoveryCandidate,
+    "modelSelection" | "autoRouteOwnerRunId"
+  >,
+): boolean {
+  return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
+}
+
+/** Where recovery may move the limited run it works on. */
+export function recoveryReach(
+  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
+): LimitReach {
+  return limitReach(
+    isAutoThread(thread)
+      ? { auto: true, restrictedReview: thread.restrictedReview === true }
+      : {
+          auto: false,
+          delegated: thread.delegated === true,
+          scheduled: thread.scheduledFallbacks,
+        },
+  );
+}
+
 interface LaunchInput {
-  /** Recheck a queued selection only for exhaustion, preserving its other launch choices. */
-  readonly queue?: {
+  /** Moves an existing chat's selection only for exhaustion, preserving its other launch choices. */
+  readonly recheck?: {
     /** The thread's last run on this account stopped on its usage limit. */
     readonly threadLimited: boolean;
     /** Work that belongs to this account waits for it instead of moving. */
     readonly staysOnAccount: boolean;
-    readonly runtimeMode: RuntimeMode;
-    readonly sameDriverOnly: boolean;
-    readonly auto: boolean;
-    readonly runId: RunId;
+    readonly runtimeMode: RuntimeMode | undefined;
+    readonly reach: LimitReach;
+    /** The run whose Auto request this is; a chat that names its provider has none. */
+    readonly autoRunId?: RunId;
   };
   readonly selection: ModelSelection;
   readonly projectId: ProjectId;
@@ -1595,25 +1654,37 @@ function planFirstMove(
 // A cooldown this short is cheaper to wait out than to move the thread to another account for good.
 export const MIN_FAILOVER_WAIT_MS = 5 * 60_000;
 
-function routeQueuedLaunch(
+function recheckLaunch(
   input: AccountRoutingContext & McpSignIns & LaunchInput,
-  queue: NonNullable<LaunchInput["queue"]>,
+  { threadLimited, staysOnAccount, runtimeMode, reach }: NonNullable<LaunchInput["recheck"]>,
+  observe?: ObserveAccount,
 ): LaunchRoute {
   const { selection } = input;
   const current = input.providers.find((provider) => provider.instanceId === selection.instanceId);
-  const canMove = input.settings.failoverLimitedThreads && !queue.staysOnAccount;
-  if (!current || (!canMove && !queue.threadLimited)) return { selection, failover: null };
+  const canMove = input.settings.failoverLimitedThreads && !staysOnAccount;
+  if (!current || (!canMove && !threadLimited)) return { selection, failover: null };
   const end = accountLimitEnd(current, input, selection.model);
   // The account's own limits decide, not the thread's old failure: it can have room again.
   if (
     end === null &&
-    (!queue.threadLimited || runnableModel(current, { ...input, model: selection.model }) !== null)
+    (!threadLimited || runnableModel(current, { ...input, model: selection.model }) !== null)
   )
     return { selection, failover: null };
   const blocked = { selection, failover: null, queueBlocked: true } as const;
   if (!canMove || (end !== null && end <= input.nowMs + MIN_FAILOVER_WAIT_MS)) return blocked;
-  const target = autoLimitFailoverTarget({ ...input, queue, runtimeMode: queue.runtimeMode });
-  if (!target || target.instanceId === current.instanceId) return blocked;
+  // A saved fallback can be another model of this account.
+  const target =
+    reach.kind === "saved_fallbacks"
+      ? scheduledRunTarget(
+          { ...input, runtimeMode, fallbackModelSelections: reach.selections },
+          current.driver,
+          "recovery",
+        )
+      : autoLimitFailoverTarget(
+          { ...input, runtimeMode, ownProviderOnly: reach.kind === "own_provider" },
+          observe,
+        );
+  if (!target) return blocked;
   const destination = input.providers.find((provider) => provider.instanceId === target.instanceId);
   return {
     selection: pinnedModelSelection(target),
@@ -1630,10 +1701,11 @@ function routeQueuedLaunch(
  */
 export function failoverLimitedLaunch(
   input: AccountRoutingContext & McpSignIns & LaunchInput,
+  observe?: ObserveAccount,
 ): LaunchRoute {
   if (input.selection.quotaAwareAuto === true)
     return { selection: input.selection, failover: null };
-  if (input.queue) return routeQueuedLaunch(input, input.queue);
+  if (input.recheck) return recheckLaunch(input, input.recheck, observe);
   const primary = routeNamedLaunch(input);
   const backgroundDisallowed =
     isBackgroundContext(input) &&
@@ -1687,16 +1759,16 @@ function selectionForAccount(
 }
 
 /**
- * Failover target for a started Auto thread whose current account/model hit a usage limit.
- * Prefers subscription plan allowance (same-provider account, then the Auto model nearest the
- * task's tier, its own provider's first when equally near) over prepaid credits, and never selects
- * a pay-per-use account.
+ * Failover target for an existing chat at a usage limit, never on a pay-per-use account. Plan usage
+ * comes before prepaid credits: a same-provider account, then the Auto model nearest the task's tier.
+ * A chat that names its provider keeps its model there and leaves only for another's plan usage.
  */
 export function autoLimitFailoverTarget(
   context: AccountRoutingContext &
     McpSignIns &
     LaunchInput & {
       readonly runtimeMode?: RuntimeMode | undefined;
+      readonly ownProviderOnly: boolean;
     },
   observe?: ObserveAccount,
 ): ModelSelection | undefined {
@@ -1718,15 +1790,15 @@ export function autoLimitFailoverTarget(
     ),
   };
   const original = canonicalModel(current, input.selection.model);
-  const alternatives =
-    input.queue && !input.queue.auto
-      ? []
-      : driverFailoverModels(
-          input.settings,
-          input.providers,
-          current.driver,
-          input.routingConstraints,
-        ).filter((profile) => canonicalModel(current, profile.model) !== original);
+  const named = input.recheck !== undefined && input.recheck.autoRunId === undefined;
+  const alternatives = named
+    ? []
+    : driverFailoverModels(
+        input.settings,
+        input.providers,
+        current.driver,
+        input.routingConstraints,
+      ).filter((profile) => canonicalModel(current, profile.model) !== original);
   let plan: { readonly selection: ModelSelection; readonly tierDistance: number } | undefined;
   let credit: ModelSelection | undefined;
   for (const profile of [input.selection, ...alternatives]) {
@@ -1736,13 +1808,13 @@ export function autoLimitFailoverTarget(
         ...input,
         driver: current.driver,
         model: profile.model,
-        automatic: input.queue?.auto !== false,
+        automatic: !named,
       },
       sameModel ? observe : undefined,
     );
     // A queue refusal can precede its account projection. Never retry it on that account.
     const target = accounts.find(
-      (account) => (!sameModel && !input.queue) || account.instanceId !== current.instanceId,
+      (account) => (!sameModel && !input.recheck) || account.instanceId !== current.instanceId,
     );
     if (!target) continue;
     const selection = {
@@ -1757,7 +1829,7 @@ export function autoLimitFailoverTarget(
     plan = { selection, tierDistance: profile.tierDistance };
     break;
   }
-  const cross = input.queue?.sameDriverOnly
+  const cross = input.ownProviderOnly
     ? undefined
     : crossProviderRoutes(
         { ...input, selection: pinnedModelSelection(input.selection) },
@@ -1767,61 +1839,83 @@ export function autoLimitFailoverTarget(
   if (plan && (!cross || cross.onCredits || plan.tierDistance <= cross.tierDistance)) {
     return plan.selection;
   }
-  if (!cross || (cross.onCredits && credit)) return credit;
+  if (!cross || (cross.onCredits && (credit || named))) return credit;
   return { ...cross.selection, quotaAwareAuto: true };
+}
+
+interface FailoverRoomInput extends AccountRoutingContext {
+  readonly projectId: ProjectId;
+  readonly selection: ModelSelection;
+  readonly runtimeMode?: RuntimeMode | undefined;
+  readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+  readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly ownProviderOnly?: boolean | undefined;
+}
+
+/** The earliest known reset among the accounts that could run any of `searches`. */
+function nextRoomAt(
+  input: FailoverRoomInput,
+  searches: ReadonlyArray<{
+    readonly driver: ProviderDriverKind;
+    readonly model: string;
+    readonly automatic: boolean;
+  }>,
+): number | null {
+  const ends = searches.flatMap((search) =>
+    accountsByLimitEnd({ ...input, background: true, funding: "verified", ...search }).flatMap(
+      ({ instanceId, end }) =>
+        end !== null &&
+        Number.isFinite(end) &&
+        supportsRuntimeMode(
+          input.providers.find((provider) => provider.instanceId === instanceId),
+          input.runtimeMode,
+        )
+          ? [end]
+          : [],
+    ),
+  );
+  return ends.length === 0 ? null : Math.min(...ends);
+}
+
+function crossProviderRoomSearches(input: FailoverRoomInput, driver: ProviderDriverKind) {
+  return alternateLaunches(
+    { ...input, selection: pinnedModelSelection(input.selection), background: true },
+    driver,
+    { allowWhenFailoverOff: true },
+  ).map(({ selection, driver, automatic }) => ({ driver, model: selection.model, automatic }));
 }
 
 /**
  * Earliest known reset time at which another Auto-eligible model or provider gets room for a
  * started Auto thread waiting on limits.
  */
-export function nextAutoFailoverRoomAt(
-  input: AccountRoutingContext & {
-    readonly projectId: ProjectId;
-    readonly selection: ModelSelection;
-    readonly runtimeMode?: RuntimeMode | undefined;
-    readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-    readonly routingConstraints?: AutoRoutingConstraints | undefined;
-  },
-): number | null {
+export function nextAutoFailoverRoomAt(input: FailoverRoomInput): number | null {
   const current = input.providers.find(
     (provider) => provider.instanceId === input.selection.instanceId,
   );
   if (current === undefined) return null;
-  let earliest = Infinity;
-  const recordEnds = (driver: ProviderDriverKind, model: string, automatic: boolean) => {
-    for (const account of accountsByLimitEnd({
-      ...input,
-      background: true,
-      funding: "verified",
-      driver,
-      model,
-      automatic,
-    })) {
-      if (account.end === null || !Number.isFinite(account.end)) continue;
-      const provider = input.providers.find((entry) => entry.instanceId === account.instanceId);
-      if (!supportsRuntimeMode(provider, input.runtimeMode)) continue;
-      earliest = Math.min(earliest, account.end);
-    }
-  };
   const currentCanonical = canonicalModel(current, input.selection.model);
-  for (const candidate of driverFailoverModels(
-    input.settings,
-    input.providers,
-    current.driver,
-    input.routingConstraints,
-  )) {
-    if (canonicalModel(current, candidate.model) === currentCanonical) continue;
-    recordEnds(current.driver, candidate.model, true);
-  }
-  for (const { selection: alternate, driver, automatic } of alternateLaunches(
-    { ...input, selection: pinnedModelSelection(input.selection), background: true },
-    current.driver,
-    { allowWhenFailoverOff: true },
-  )) {
-    recordEnds(driver, alternate.model, automatic);
-  }
-  return Number.isFinite(earliest) ? earliest : null;
+  return nextRoomAt(input, [
+    ...driverFailoverModels(
+      input.settings,
+      input.providers,
+      current.driver,
+      input.routingConstraints,
+    )
+      .filter((candidate) => canonicalModel(current, candidate.model) !== currentCanonical)
+      .map(({ model }) => ({ driver: current.driver, model, automatic: true })),
+    ...(input.ownProviderOnly ? [] : crossProviderRoomSearches(input, current.driver)),
+  ]);
+}
+
+/** Earliest known reset time at which another provider gets room for a waiting chat that names its own. */
+export function nextCrossProviderRoomAt(input: FailoverRoomInput): number | null {
+  const current = input.providers.find(
+    (provider) => provider.instanceId === input.selection.instanceId,
+  );
+  return current === undefined
+    ? null
+    : nextRoomAt(input, crossProviderRoomSearches(input, current.driver));
 }
 
 /**
@@ -2266,21 +2360,33 @@ export interface ThreadLimitStand {
 /**
  * Whether a thread has no account left on its provider and stays there until the user moves it
  * (or until usage returns), which accounts of other providers could take it, and why automatic
- * switching did not move it. Null when its provider has room, when Auto moves on its own, or when
- * usage is not what prevents the turn.
+ * switching did not move it. Null when its provider has room, when the thread moves on its own, or
+ * when usage is not what prevents the turn.
  */
 export function threadLimitStand(
-  input: AccountRoutingContext & {
-    readonly selection: ModelSelection;
-    readonly projectId: ProjectId;
-    readonly autoRouted?: boolean | undefined;
-    readonly runtimeMode?: RuntimeMode | undefined;
-    readonly routingConstraints?: AutoRoutingConstraints | undefined;
-  },
+  input: AccountRoutingContext &
+    McpSignIns & {
+      readonly selection: ModelSelection;
+      readonly projectId: ProjectId;
+      readonly runtimeMode: RuntimeMode;
+      readonly autoRouted?: boolean | undefined;
+      readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      readonly reach: LimitReach;
+    },
 ): ThreadLimitStand | null {
   const isAuto = input.selection.quotaAwareAuto === true || input.autoRouted === true;
   const wait = startedThreadWait(input);
   if (wait === null) return null;
+  const { runtimeMode, reach } = input;
+  const ownProviderOnly = reach.kind === "own_provider";
+  if (
+    !isAuto &&
+    failoverLimitedLaunch({
+      ...input,
+      recheck: { threadLimited: false, staysOnAccount: false, runtimeMode, reach },
+    }).failover !== null
+  )
+    return null;
   let sawFundingUnverified = false;
   let sawOtherLimited = false;
   const observeEligibility = (_id: ProviderInstanceId, kind: AccountEligibility) => {
@@ -2343,7 +2449,7 @@ export function threadLimitStand(
   );
   if (isAuto) {
     if (input.settings.failoverLimitedThreads) {
-      if (alternatives.length > 0) return null;
+      if (alternatives.length > 0 && !ownProviderOnly) return null;
       const current = input.providers.find(
         (provider) => provider.instanceId === input.selection.instanceId,
       );
@@ -2378,12 +2484,8 @@ export function threadLimitStand(
           if (room) return null;
         }
       }
-      const nextAutoReset = nextAutoFailoverRoomAt(input);
-      const earliestEnd =
-        nextAutoReset !== null && Number.isFinite(nextAutoReset)
-          ? Math.min(wait.end, nextAutoReset)
-          : wait.end;
-      const until = limitEndIso(earliestEnd);
+      const nextAutoReset = nextAutoFailoverRoomAt({ ...input, ownProviderOnly });
+      const until = limitEndIso(Math.min(wait.end, nextAutoReset ?? Infinity));
       if (until === null) return null;
       return {
         driver: wait.driver,
@@ -2401,18 +2503,27 @@ export function threadLimitStand(
       reason: "switching_off",
     };
   }
-  const until = limitEndIso(wait.end);
+  const switching = input.settings.failoverLimitedThreads;
+  const nextRoom =
+    switching && reach.kind === "any_provider" && alternatives.length === 0
+      ? nextCrossProviderRoomAt(input)
+      : null;
+  const until = limitEndIso(Math.min(wait.end, nextRoom ?? Infinity));
   if (until === null) return null;
-  const reason: ProviderThreadLimitWaitReason = !input.settings.failoverLimitedThreads
+  // A chat that may leave its provider can still wait out a near reset or a tool sign-in beside an
+  // account with room. No reason describes that.
+  const reason: ProviderThreadLimitWaitReason | undefined = !switching
     ? "switching_off"
-    : alternatives.length > 0
-      ? "pinned_provider"
-      : noRoomReason();
+    : alternatives.length === 0
+      ? noRoomReason()
+      : ownProviderOnly
+        ? "pinned_provider"
+        : undefined;
   return {
     driver: wait.driver,
     until,
     alternatives,
-    reason,
+    ...(reason === undefined ? {} : { reason }),
   };
 }
 
@@ -2444,19 +2555,25 @@ interface ScheduledUsageRequest {
   readonly cachedOnly?: boolean;
 }
 
-function scheduledContinuationTarget(
-  input: AccountRoutingContext & McpSignIns & LaunchInput & ScheduledContinuation,
+/** Where a limited scheduled run goes: another account of its provider, else its saved fallbacks. */
+function scheduledRunTarget(
+  input: AccountRoutingContext &
+    McpSignIns &
+    Pick<LaunchInput, "projectId" | "selection"> & {
+      readonly runtimeMode?: RuntimeMode | undefined;
+      readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+    },
+  driver: ProviderDriverKind,
+  siblingFunding?: "recovery",
 ): ModelSelection | undefined {
-  if (!input.settings.failoverLimitedThreads) return undefined;
   const { instanceId, model } = input.selection;
-  const source = input.providers.find((entry) => entry.instanceId === instanceId);
-  if (source === undefined || accountLimitEnd(source, input, model) === null) return undefined;
   const sibling = accountsWithRoom({
     ...input,
     background: true,
-    driver: source.driver,
+    driver,
     model,
     preferEarliestReset: true,
+    ...(siblingFunding && { funding: siblingFunding }),
   }).find(
     (account) =>
       account.instanceId !== instanceId &&
@@ -2469,6 +2586,17 @@ function scheduledContinuationTarget(
     { ...input, fallbackModelSelections: input.fallbackModelSelections ?? [] },
     sibling,
   );
+}
+
+function scheduledContinuationTarget(
+  input: AccountRoutingContext & McpSignIns & LaunchInput & ScheduledContinuation,
+): ModelSelection | undefined {
+  if (!input.settings.failoverLimitedThreads) return undefined;
+  const { instanceId, model } = input.selection;
+  const source = input.providers.find((entry) => entry.instanceId === instanceId);
+  return source === undefined || accountLimitEnd(source, input, model) === null
+    ? undefined
+    : scheduledRunTarget(input, source.driver);
 }
 
 function continuationWait(input: AccountRoutingContext & LaunchInput & ScheduledContinuation) {
@@ -2696,6 +2824,11 @@ export class AccountRouting extends Context.Service<
       input: LaunchInput &
         CreditRequest & {
           readonly discoverMcpSignIns?: boolean;
+          /**
+           * Lets a recheck start providers to prove the funding of the accounts it could move to.
+           * Leave it out while holding a thread's lock: only proofs already read count then.
+           */
+          readonly probeFunding?: true;
         },
     ) => Effect.Effect<LaunchRoute>;
     /**
@@ -2735,6 +2868,8 @@ export class AccountRouting extends Context.Service<
         readonly worktreePath?: string | null | undefined;
         readonly modelSelection: ModelSelection;
         readonly auto?: boolean | undefined;
+        /** The thread may leave its provider without a saved fallback (`limitReach`). */
+        readonly crossProvider?: boolean | undefined;
         readonly fallbackModelSelections?: ReadonlyArray<ModelSelection> | undefined;
         readonly routingConstraints?: AutoRoutingConstraints | undefined;
       }>;
@@ -4098,6 +4233,32 @@ export const layer = Layer.effect(
                 .getAutoRoutingConstraints(threadId)
                 .pipe(Effect.orElseSucceed(() => undefined))
             : undefined;
+          // The shell can describe a message queued behind the limited run, so only recovery's own
+          // record says whether it still moves that run. Otherwise the next turn is the person's.
+          const recovering = (yield* projections.getLimitRecoveryCandidates({
+            threadId,
+            now,
+            autoResume: settings.autoResumeLimitedThreads,
+            snooze: settings.snoozeLimitedThreads,
+            waiting: true,
+          })).find((candidate) => waitingRunId(candidate, nowMs) !== null);
+          const reach =
+            recovering !== undefined
+              ? recoveryReach(recovering)
+              : limitReach(
+                  isAuto
+                    ? {
+                        auto: true,
+                        restrictedReview:
+                          (yield* projections.getThreadRecords(threadId, [])).thread
+                            .reviewAssignment !== undefined,
+                      }
+                    : {
+                        auto: false,
+                        delegated: isDelegatedAppThread(shell),
+                        scheduled: undefined,
+                      },
+                );
           const workspaceFundingByModel = yield* resolveWorkspaceFundingForSelection(
             {
               cwd: shell.worktreePath,
@@ -4119,15 +4280,22 @@ export const layer = Layer.effect(
           return threadLimitStand({
             selection: shell.modelSelection,
             ...(shell.autoRouteOwnerRunId === undefined ? {} : { autoRouted: true }),
-            runtimeMode: shell.runtimeMode,
+            reach,
             ...(routingConstraints === undefined ? {} : { routingConstraints }),
             ...(workspaceFundingByModel === undefined ? {} : { workspaceFundingByModel }),
             projectId: shell.projectId,
+            runtimeMode: shell.runtimeMode,
             settings,
             providers,
             recordedLimits,
             nowMs,
             creditAccess,
+            mcpSignInsNeeded: yield* readMcpSignIns(mcp, {
+              settings,
+              providers,
+              nowMs,
+              mode: "loaded",
+            }),
           });
         },
         // A notice must not break the chat it describes: with no reading, no limit is shown.
@@ -4187,7 +4355,7 @@ export const layer = Layer.effect(
           );
           // An account missing from the registry shows no room for its limited thread's queue.
           if (namedAccount === undefined)
-            return input.queue?.threadLimited ? { ...stay, queueBlocked: true as const } : stay;
+            return input.recheck?.threadLimited ? { ...stay, queueBlocked: true as const } : stay;
           const { driver } = namedAccount;
           const billingPriority = isPayPerUseAccount(namedAccount);
           const backgroundDisallowed =
@@ -4197,17 +4365,17 @@ export const layer = Layer.effect(
             !settings.failoverLimitedThreads &&
             !backgroundDisallowed &&
             !billingPriority &&
-            !input.queue?.threadLimited
+            !input.recheck?.threadLimited
           ) {
             return stay;
           }
           const routingConstraints =
-            input.queue?.auto && input.requesterThreadId !== undefined
+            input.recheck?.autoRunId !== undefined && input.requesterThreadId !== undefined
               ? yield* projections
-                  .getAutoRoutingConstraints(input.requesterThreadId, input.queue.runId)
+                  .getAutoRoutingConstraints(input.requesterThreadId, input.recheck.autoRunId)
                   .pipe(Effect.mapError(() => "routing_constraints" as const))
               : input.routingConstraints;
-          const recordedLimits = input.queue
+          const recordedLimits = input.recheck
             ? yield* projections
                 .getUsageLimitedProviderInstances(now, runLiftsScope(providers))
                 .pipe(Effect.mapError(() => "usage_history" as const))
@@ -4218,10 +4386,16 @@ export const layer = Layer.effect(
             providers,
             input.requesterThreadId,
           );
+          if (input.probeFunding) {
+            // Most messages go to an account with room, and those must not wait for a check.
+            const limits = { settings, recordedLimits, nowMs, creditAccess };
+            const end = accountLimitEnd(namedAccount, limits, named.model);
+            if (end === null || end <= nowMs + MIN_FAILOVER_WAIT_MS) return stay;
+          }
           // Queue admission holds the thread lock, so it reads proofs `proveQueuedFunding` left and
-          // never starts a provider. Only a queued move needs its destination proven here.
+          // never starts a provider. Only an existing chat's move needs its destination proven here.
           const workspaceFundingByModel =
-            input.queue === undefined
+            input.recheck === undefined
               ? undefined
               : yield* resolveWorkspaceFundingForSelection(
                   {
@@ -4234,13 +4408,13 @@ export const layer = Layer.effect(
                     recordedLimits,
                     nowMs,
                     creditAccess,
-                    includeCrossProvider: !input.queue.sameDriverOnly,
-                    includeSameDriverAutoModels: input.queue.auto,
+                    includeCrossProvider: input.recheck.reach.kind === "any_provider",
+                    includeSameDriverAutoModels: input.recheck.autoRunId !== undefined,
                     routingConstraints,
                     background: true,
                     scheduled: input.scheduled,
                   },
-                  "cached",
+                  input.probeFunding ? "probe" : "cached",
                 );
           const context = {
             ...input,
@@ -4301,7 +4475,7 @@ export const layer = Layer.effect(
                 Effect.as({
                   selection: input.selection,
                   failover: null,
-                  ...(input.queue ? { queueBlocked: true as const } : {}),
+                  ...(input.recheck ? { queueBlocked: true as const } : {}),
                 } satisfies LaunchRoute),
               );
             }),
@@ -4420,7 +4594,7 @@ export const layer = Layer.effect(
               nowMs: input.nowMs,
               ...(creditAccess === undefined ? {} : { creditAccess }),
               includeCrossProvider:
-                thread.auto === true || (thread.fallbackModelSelections?.length ?? 0) > 0,
+                thread.crossProvider === true || (thread.fallbackModelSelections?.length ?? 0) > 0,
               includeSameDriverAutoModels: thread.auto === true,
               ...(thread.fallbackModelSelections === undefined
                 ? {}
@@ -4487,9 +4661,9 @@ export const layer = Layer.effect(
             recordedLimits,
             nowMs,
             creditAccess,
-            includeCrossProvider: true,
+            includeCrossProvider: recoveryReach(thread).kind !== "own_provider",
             includeSameDriverAutoModels: true,
-            fallbackModelSelections: thread.scheduledTaskFallbackModelSelections,
+            fallbackModelSelections: thread.scheduledFallbacks?.selections,
             routingConstraints: thread.routingConstraints,
             background: true,
           });
@@ -4568,7 +4742,7 @@ export const layer = Layer.effect(
           const cwd = yield* resolveCwd({ cwd: shell.worktreePath, projectId: shell.projectId });
           if (cwd === null) return false;
           const stopped = (yield* projections.getLimitRecoveryCandidates({
-            failedThreadId: threadId,
+            threadId,
             now,
             autoResume: settings.autoResumeLimitedThreads,
             snooze: settings.snoozeLimitedThreads,
@@ -4582,7 +4756,7 @@ export const layer = Layer.effect(
               selection: work.modelSelection,
               includeCrossProvider: thread.reviewAssignment === undefined,
               includeSameDriverAutoModels: true,
-              fallbackModelSelections: stopped?.scheduledTaskFallbackModelSelections,
+              fallbackModelSelections: stopped?.scheduledFallbacks?.selections,
               routingConstraints: yield* projections.getAutoRoutingConstraints(threadId, work.id),
               background: true,
             });

@@ -45,7 +45,7 @@ import { AutoStartAccountUnanswered } from "../../provider/ProviderRegistry.ts";
 import { CommandPolicyCapabilityUnsupportedError } from "../CommandPolicy.ts";
 import { runLiftsScope } from "../AccountRouting.ts";
 import { networkRecoveryPlans } from "../NetworkRecoveryPlan.ts";
-import { limitFailoverCommand } from "../UsageLimitRecoveryWorker.ts";
+import { limitFailoverCommand } from "../LimitRecoveryDecision.ts";
 import {
   ClaudeAgentSdkQueryRunnerError,
   ClaudeAppendSystemPromptFileError,

@@ -376,7 +376,7 @@ describe("limitFailoverCommand", () => {
     });
 
     it("records the chosen account as eligible", () => {
-      const { evidence } = UsageLimitRecoveryWorker.limitFailoverDecision({
+      const { evidence } = limitFailoverDecision({
         settings: switching,
         thread,
         providers: [provider("claudeAgent"), codexAccount()],

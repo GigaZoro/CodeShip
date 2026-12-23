@@ -181,7 +181,7 @@ import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
-import { AccountRouting, MIN_FAILOVER_WAIT_MS } from "./AccountRouting.ts";
+import { AccountRouting, limitReach, MIN_FAILOVER_WAIT_MS } from "./AccountRouting.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import {
   drainHoldsStart,
@@ -4070,7 +4070,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     )
       return undefined;
     const candidates = yield* projectionStore.getLimitRecoveryCandidates({
-      failedThreadId: thread.id,
+      threadId: thread.id,
       now,
       autoResume: true,
       snooze: settings.snoozeLimitedThreads,
@@ -4479,13 +4479,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             requesterThreadId: threadId,
             scheduled: storedMessage?.scheduledTaskId !== undefined,
             discoverMcpSignIns: false,
-            queue: {
+            recheck: {
               threadLimited,
               staysOnAccount,
-              auto: originalAuto,
               runtimeMode: projection.thread.runtimeMode,
-              sameDriverOnly: projection.thread.reviewAssignment !== undefined,
-              runId: originalRun.id,
+              reach: limitReach(
+                originalAuto
+                  ? {
+                      auto: true,
+                      restrictedReview: projection.thread.reviewAssignment !== undefined,
+                    }
+                  : {
+                      auto: false,
+                      delegated: isDelegatedAppThread(projection.thread),
+                      scheduled: yield* projectionStore.getScheduledRunFallbacks(
+                        threadId,
+                        originalRun.id,
+                      ),
+                    },
+              ),
+              ...(originalAuto ? { autoRunId: originalRun.id } : {}),
             },
           });
           // RepoCapWakeQueue owns its own retry and its slot. Ordinary queues have no such wake.
