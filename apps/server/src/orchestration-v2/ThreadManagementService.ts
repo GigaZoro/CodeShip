@@ -104,7 +104,7 @@ import {
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
-import { typedByPersonInClient } from "./CommandPolicy.ts";
+import { isNativeMaintenanceCommand, typedByPersonInClient } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { originalDemandId } from "./demandId.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -1807,6 +1807,37 @@ const make = Effect.gen(function* () {
                 }),
           };
         }
+      }
+      // A person's message belongs to no scheduled run, even in a chat one started.
+      const reach = AccountRouting.limitReach({
+        auto: false,
+        delegated: isDelegatedAppThread(thread),
+        scheduled: undefined,
+      });
+      // Recovery and scheduled runs choose their own account, and a busy chat's next turn is
+      // rechecked when it leaves the queue.
+      if (
+        started &&
+        command.type === "message.dispatch" &&
+        command.launchAlreadyRouted !== true &&
+        command.automaticContinuationOfRunId === undefined &&
+        command.usageLimitContinuationOfRunId === undefined &&
+        !input.scheduled &&
+        thread.activeRunId === null &&
+        reach.kind !== "own_provider" &&
+        !isNativeMaintenanceCommand(command)
+      ) {
+        const launch = yield* routing.failoverLaunch({
+          selection,
+          projectId,
+          cwd: thread.worktreePath,
+          ...(background ? { background: true } : {}),
+          discoverMcpSignIns: false,
+          probeFunding: true,
+          requesterThreadId: input.threadId,
+          recheck: { threadLimited: false, staysOnAccount: false, runtimeMode, reach },
+        });
+        if (launch.failover !== null) return { ...command, modelSelection: launch.selection };
       }
       const activeProviderThread =
         !input.newThread && thread.activeProviderThreadId !== null

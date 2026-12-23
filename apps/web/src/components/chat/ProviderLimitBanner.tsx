@@ -24,8 +24,8 @@ import { t } from "~/i18n";
 
 /**
  * Where a chat stands when every account of its provider is out of usage and it will not move by
- * itself (pinned, switching off, or no other provider has room). Null when it can run or moves on
- * its own, and on servers that do not offer the answer.
+ * itself (switching off, kept on its provider, or no other plan has room). Null when it can run or
+ * moves on its own, and on servers that do not offer the answer.
  */
 export function useThreadLimitStand(
   environmentId: EnvironmentId,
