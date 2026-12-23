@@ -379,6 +379,102 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
+  // Main edits the same lines last in every case, so the merge conflicts however main got there.
+  // Main edits the same lines last in every case, so only its history tells them apart.
+  const land = ["cherry-pick", "feature"];
+  const revert = ["revert", "--no-edit", "HEAD"];
+  it.effect.each<[state: string, expected: number, main: ReadonlyArray<ReadonlyArray<string>>]>([
+    ["reverted", 1, [land, revert]],
+    ["reverted, then landed again", 0, [land, revert, land]],
+    ["deleted, then written again", 0, [land, ["rm", "code.py"], ["commit", "-m", "delete"]]],
+    [
+      "left out of the merge that brought it",
+      1,
+      [
+        ["switch", "-c", "side"],
+        land,
+        ["switch", "main"],
+        ["merge", "--no-ff", "-s", "ours", "-m", "merge", "side"],
+      ],
+    ],
+  ])("counts a landed commit by what main did before editing its lines: %s", ([, expected, main]) =>
+    Effect.gen(function* () {
+      const { cwd, overlap, count } = yield* divergedLanding;
+      for (const args of main) yield* git(cwd, args);
+      yield* overlap;
+
+      assert.equal(yield* count(true), expected);
+    }),
+  );
+
+  it.effect("accepts a landing main later reworked in part, one place at a time", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, count } = yield* divergedLanding;
+      const lines = (first: string, last: string) => `${first}\n1\n2\n3\n4\n5\n6\n${last}\n`;
+      yield* commit({ "two.txt": lines("a", "z") });
+      yield* git(cwd, ["switch", "-C", "feature"]);
+      yield* commit({ "two.txt": lines("A", "Z") });
+      yield* git(cwd, ["switch", "main"]);
+      yield* commit({ "other.txt": "more\n" });
+      yield* git(cwd, ["cherry-pick", "feature"]);
+      yield* commit({ "two.txt": lines("A", "z") });
+      yield* commit({ "two.txt": lines("edited", "z") });
+
+      assert.equal(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("counts a landed commit main reverted after renaming its file", () =>
+    Effect.gen(function* () {
+      const { cwd, land, count } = yield* divergedLanding;
+      yield* land;
+      yield* git(cwd, ["mv", "code.py", "moved.py"]);
+      yield* git(cwd, ["commit", "-m", "rename"]);
+      yield* git(cwd, ["revert", "--no-edit", "HEAD~1"]);
+
+      assert.equal(yield* count(true), 1);
+    }),
+  );
+
+  it.effect("counts a redone commit main took only before its revert", () =>
+    Effect.gen(function* () {
+      const { cwd, overlap, count } = yield* divergedLanding;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* git(cwd, ["revert", "--no-edit", "HEAD"]);
+      yield* git(cwd, ["cherry-pick", "HEAD~1"]);
+      yield* git(cwd, ["switch", "main"]);
+      yield* git(cwd, ["cherry-pick", "main..feature~1"]);
+      yield* overlap;
+
+      assert.isAbove(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("accepts a landing whose later commit removes what an earlier one added", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, overlap, count } = yield* divergedLanding;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* commit({ "notes.txt": "old\ndraft\n" });
+      yield* commit({ "notes.txt": "old\n" });
+      yield* git(cwd, ["switch", "main"]);
+      yield* git(cwd, ["cherry-pick", "main..feature"]);
+      yield* overlap;
+
+      assert.equal(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("accepts an overlapped landing that a merge driver would merge cleanly", () =>
+    Effect.gen(function* () {
+      const { cwd, land, overlap, count } = yield* divergedLanding;
+      yield* writeTextFile(cwd, ".git/info/attributes", "code.py merge=union\n");
+      yield* land;
+      yield* overlap;
+
+      assert.equal(yield* count(true), 0);
+    }),
+  );
+
   it.effect("counts a commit whose landing left out what a merge driver dropped", () =>
     Effect.gen(function* () {
       const { cwd, commit, count } = yield* divergedLanding;
