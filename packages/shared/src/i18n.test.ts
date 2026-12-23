@@ -70,6 +70,15 @@ describe("translation", () => {
     expect(tn(1000, "{count} line", "{count} lines")).toBe("1,000 lines");
   });
 
+  it("translates a message that other code uses with or without plural forms", () => {
+    withLanguage({ ...UKRAINIAN, "{count} failed": "{count} з помилкою" }, () => {
+      expect(t("{count} files", { count: 3 })).toBe("3 файли");
+      expect(t("{count} files", { count: "5" })).toBe("5 файлів");
+      expect(translateToParts("{count} files", { count: 1 })).toEqual([1, " файл"]);
+      expect(tn(2, "{count} failed", "{count} failed")).toBe("2 з помилкою");
+    });
+  });
+
   it("picks the same plural category as the CLDR rules for every app language", () => {
     const counts = [
       ...Array.from({ length: 1201 }, (_, count) => count),

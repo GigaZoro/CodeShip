@@ -19,6 +19,8 @@ export interface SourceMessage {
   readonly plural: boolean;
   /** The English singular, for plural messages. */
   readonly one?: string;
+  /** Used by both `t` and `tn`. */
+  mixed?: true;
   readonly files: Set<string>;
 }
 
@@ -552,8 +554,10 @@ export function collectSourceMessages(
     }
     for (const { key, plural, one } of extractFromSourceFile(sourceFile, checker, virtualFiles)) {
       const existing = messages.get(key);
-      if (existing) existing.files.add(entry.relPath);
-      else
+      if (existing) {
+        existing.files.add(entry.relPath);
+        if (existing.plural !== plural) existing.mixed = true;
+      } else
         messages.set(key, {
           plural,
           ...(one === undefined ? {} : { one }),

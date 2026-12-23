@@ -184,7 +184,7 @@ function MachineQueue({
             <Button
               size="sm"
               variant="outline"
-              disabled={pending}
+              aria-disabled={pending}
               onClick={() => void load(page?.query ?? {})}
             >
               {pending ? t("Loading…") : page ? t("Refresh") : t("Show queue")}
@@ -215,12 +215,12 @@ function MachineQueue({
                 aria-label={t("Search worktrees")}
                 placeholder={t("Search by branch, project or chat")}
                 maxLength={256}
-                disabled={pending}
+                readOnly={pending}
                 value={search}
                 onChange={(event) => setSearch(event.target.value)}
               />
             </div>
-            <Button type="submit" variant="outline" size="sm" disabled={pending}>
+            <Button type="submit" variant="outline" size="sm" aria-disabled={pending}>
               {t("Search")}
             </Button>
           </form>
@@ -264,7 +264,8 @@ function MachineQueue({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={pending || failure !== null}
+                    disabled={failure !== null}
+                    aria-disabled={pending}
                     aria-label={
                       entry.action === "resume"
                         ? t("Resume {branch}", { branch: entry.branch })
@@ -272,9 +273,10 @@ function MachineQueue({
                           ? t("Cancel unload for {branch}", { branch: entry.branch })
                           : t("Unload {branch}", { branch: entry.branch })
                     }
-                    onClick={() =>
-                      entry.action === "unload" ? setConfirm(entry) : void load(page.query, entry)
-                    }
+                    onClick={() => {
+                      if (entry.action !== "unload") void load(page.query, entry);
+                      else if (!pending) setConfirm(entry);
+                    }}
                   >
                     {entry.action === "resume"
                       ? t("Resume")
@@ -292,7 +294,7 @@ function MachineQueue({
                 <Button
                   size="sm"
                   variant="ghost"
-                  disabled={pending}
+                  aria-disabled={pending}
                   onClick={() => void load(page.query.search ? { search: page.query.search } : {})}
                 >
                   {t("First page")}
@@ -302,7 +304,7 @@ function MachineQueue({
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={pending}
+                  aria-disabled={pending}
                   onClick={() => void load({ ...page.query, after: page.data.next! })}
                 >
                   {t("Next page")}

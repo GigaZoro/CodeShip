@@ -1,4 +1,4 @@
-import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts";
+import { ClientSettingsSchema, DEFAULT_UNIFIED_SETTINGS, ServerSettings } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -7,6 +7,7 @@ import {
   hasChangedBackgroundActivitySettings,
   pageRestorePlan,
   projectScopedRestorePlan,
+  RESTORABLE_SETTINGS,
 } from "./SettingsPanels.logic";
 
 describe("background activity settings restore", () => {
@@ -90,6 +91,73 @@ describe("getChangedBrowserSettingLabels", () => {
     ).toEqual(["Search engine"]);
   });
 });
+
+/** Settings a reset leaves alone, with the reason. */
+const KEPT_ON_RESET: Partial<Record<keyof typeof DEFAULT_UNIFIED_SETTINGS, string>> = {
+  usageModelFilter: "a filter on the Usage page, cleared there",
+  browserProfiles: "the user's own list or content",
+  browserAssistants: "the user's own list or content",
+  customAgentActions: "the user's own list or content",
+  defaultProjectScripts: "the user's own list or content",
+  projectScriptOverrides: "the user's own list or content",
+  speechCustomWords: "the user's own list or content",
+  speechProjectCustomWords: "the user's own list or content",
+  threadFolders: "the user's own list or content",
+  hiddenThreadTags: "the user's own list or content",
+  favorites: "the user's own list or content",
+  browserDefaultProfileId: "names a profile, device or download that exists on this machine",
+  voiceMicrophone: "names a profile, device or download that exists on this machine",
+  voiceMicrophones: "names a profile, device or download that exists on this machine",
+  speechModelId: "names a profile, device or download that exists on this machine",
+  environmentIcon: "names a profile, device or download that exists on this machine",
+  previousWorktreesDirectories: "names a profile, device or download that exists on this machine",
+  providerInstances: "accounts, sources and credentials",
+  providerInstanceFailoverOrder: "accounts, sources and credentials",
+  textGenerators: "accounts, sources and credentials",
+  secretProviders: "accounts, sources and credentials",
+  sourceControlHosts: "accounts, sources and credentials",
+  offeredSourceControlProviders: "accounts, sources and credentials",
+  usageLimitSources: "accounts, sources and credentials",
+  cloudSpeechCredentials: "accounts, sources and credentials",
+  threadPage: "accounts, sources and credentials",
+  observability: "accounts, sources and credentials",
+  requireConnectDeviceApproval: "decides which machines, devices or guests connect and share",
+  enablePreviewTunnel: "decides which machines, devices or guests connect and share",
+  guestSharingEnabled: "decides which machines, devices or guests connect and share",
+  linkedEnvironmentsEnabled: "decides which machines, devices or guests connect and share",
+  followSharedSettings: "decides which machines, devices or guests connect and share",
+  followSharedScheduledTasks: "decides which machines, devices or guests connect and share",
+  followDeviceSettingsProfile: "decides which machines, devices or guests connect and share",
+  deviceSettingsProfile: "decides which machines, devices or guests connect and share",
+  deviceSettingsProfileBase: "decides which machines, devices or guests connect and share",
+  deviceHosts: "decides which machines, devices or guests connect and share",
+  easDeviceHosts: "decides which machines, devices or guests connect and share",
+  simlockDeviceHosts: "decides which machines, devices or guests connect and share",
+  loadBalancingEnabled: "decides which machines, devices or guests connect and share",
+  loadBalancingWeights: "decides which machines, devices or guests connect and share",
+  projectSettingsOverrides: "belongs to one project or repository",
+  projectAgentBrowserAccessOverrides: "belongs to one project or repository",
+  projectAutoPullOverrides: "belongs to one project or repository",
+  pullRequestMergeMethodOverrides: "belongs to one project or repository",
+  sidebarProjectGroupingOverrides: "belongs to one project or repository",
+  providerModelPreferences: "set where it is used, not on a settings page",
+  persistComposerContextStrip: "set where it is used, not on a settings page",
+  sidebarThreadSortOrder: "set where it is used, not on a settings page",
+  hideTaggedThreads: "set where it is used, not on a settings page",
+  usagePriceOverrides: "set where it is used, not on a settings page",
+  usageModelAliases: "set where it is used, not on a settings page",
+  onboardingCompletedAt: "internal state or file-only, no control shows it",
+  deviceOnboardingCompleted: "internal state or file-only, no control shows it",
+  projectSettingsFolded: "internal state or file-only, no control shows it",
+  boringSidebarEnabled: "internal state or file-only, no control shows it",
+  runLoopGuard: "internal state or file-only, no control shows it",
+  sidebarAutoParkHandoffCommand: "internal state or file-only, no control shows it",
+  usageHistoryRetentionDays: "internal state or file-only, no control shows it",
+  defaultTheme: "the theme reset handles the look",
+  defaultThemeSetAt: "the theme reset handles the look",
+  defaultAppearance: "the theme reset handles the look",
+  defaultAppearanceSetAt: "the theme reset handles the look",
+};
 
 describe("page reset", () => {
   const changed = {
@@ -214,6 +282,56 @@ describe("page reset", () => {
       labels: ["Continue threads after restarts", "Retry threads after network errors"],
       patch: { continueThreadsAfterServerUpdate: true, retryThreadsAfterNetworkErrors: true },
     });
+  });
+
+  it.each(["off", "beforeCacheExpires"] as const)(
+    "restores idle compaction from %s, whichever field holds it",
+    (mode) => {
+      for (const held of [
+        { idleCompaction: mode, compactIdleThreads: mode === "beforeCacheExpires" },
+        { compactIdleThreads: mode },
+      ]) {
+        expect(onOneMachine({ ...DEFAULT_UNIFIED_SETTINGS, ...held }, "/settings/threads")).toEqual(
+          { labels: ["Compact idle threads"], patch: { idleCompaction: "onReturn" } },
+        );
+      }
+      expect(
+        onOneMachine(
+          { ...DEFAULT_UNIFIED_SETTINGS, idleCompaction: "onReturn" },
+          "/settings/threads",
+        ).labels,
+      ).toEqual([]);
+    },
+  );
+
+  it("restores a changed setting whose row the reset list used to miss", () => {
+    const settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      keepAwakeWhileAgentsWork: false,
+      storageCleanup: { ...DEFAULT_UNIFIED_SETTINGS.storageCleanup, toolOutputAfterDays: 8 },
+    };
+    for (const page of ["/settings/maintenance", null]) {
+      expect(onOneMachine(settings, page)).toEqual({
+        labels: ["Keep awake while agents work", "Artifacts and logs"],
+        patch: {
+          keepAwakeWhileAgentsWork: true,
+          storageCleanup: DEFAULT_UNIFIED_SETTINGS.storageCleanup,
+        },
+      });
+    }
+  });
+
+  it("knows for every setting whether a reset restores or keeps it", () => {
+    const restored = new Set<string>(RESTORABLE_SETTINGS.flatMap((entry) => entry.keys));
+    const kept = Object.keys(KEPT_ON_RESET);
+    expect(kept.filter((key) => restored.has(key))).toEqual([]);
+    // A new setting goes in RESTORABLE_SETTINGS when a settings page shows it, else in KEPT_ON_RESET.
+    expect(
+      // The schemas, not the defaults: an optional setting has no default value.
+      Object.keys({ ...ServerSettings.fields, ...ClientSettingsSchema.fields }).filter(
+        (key) => !restored.has(key) && !kept.includes(key),
+      ),
+    ).toEqual([]);
   });
 
   it("covers every page when resetting everything", () => {

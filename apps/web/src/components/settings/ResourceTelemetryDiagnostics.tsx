@@ -17,6 +17,7 @@ import {
 import type {
   BackgroundBooleanState,
   EnvironmentId,
+  HostPowerThermalState,
   ResourceAttributionEntry,
   ResourceTelemetryAggregate,
   ResourceTelemetryHistoryBucket,
@@ -62,8 +63,9 @@ import {
   shouldShowResourceMonitorRetry,
   visibleResourceTelemetryProcesses,
 } from "./ResourceTelemetryDiagnostics.logic";
+import { DiagnosticsRefreshButton } from "./DiagnosticsRefreshButton";
 import { SettingsSection } from "./settingsLayout";
-import { msg, t, tn, tx } from "~/i18n";
+import { msg, t, tn, tx, type Message } from "~/i18n";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 const HISTORY_WINDOWS = [
@@ -72,6 +74,22 @@ const HISTORY_WINDOWS = [
   { label: msg("30m"), windowMs: 30 * 60_000, bucketMs: 60_000 },
   { label: msg("1h"), windowMs: 60 * 60_000, bucketMs: 2 * 60_000 },
 ] as const;
+
+const SOURCE_STATUS_LABELS: Record<ResourceTelemetrySourceStatus, Message> = {
+  starting: msg("starting"),
+  healthy: msg("healthy"),
+  degraded: msg("degraded"),
+  unavailable: msg("unavailable"),
+  stopped: msg("stopped"),
+};
+
+const THERMAL_STATE_LABELS: Record<HostPowerThermalState, Message> = {
+  unknown: msg("unknown"),
+  nominal: msg("nominal"),
+  fair: msg("fair"),
+  serious: msg("serious"),
+  critical: msg("critical"),
+};
 
 function formatRate(value: number): string {
   return t("{value}/s", { value: formatBytes(value) });
@@ -186,7 +204,7 @@ function SourceStatusBadge({
           tone === "danger" && "bg-destructive",
         )}
       />
-      {label} {presentation?.label ?? status}
+      {label} {presentation?.label ?? t(SOURCE_STATUS_LABELS[status])}
     </span>
   );
 }
@@ -229,11 +247,11 @@ function IconStat({
         <span className="text-muted-foreground/55 transition-colors group-hover:text-foreground/65">
           {icon}
         </span>
-        <span className="truncate">{label}</span>
+        <span className="min-w-0 wrap-anywhere">{label}</span>
       </div>
       <div
         className={cn(
-          "mt-2.5 truncate font-mono text-2xl font-semibold tracking-tighter tabular-nums text-foreground",
+          "mt-2.5 wrap-anywhere font-mono text-2xl font-semibold tracking-tighter tabular-nums text-foreground",
           tone === "warning" && "text-warning-foreground",
           tone === "danger" && "text-destructive-foreground",
         )}
@@ -241,7 +259,7 @@ function IconStat({
         {value}
       </div>
       {detail ? (
-        <div className="mt-1.5 truncate text-3xs text-muted-foreground/60">{detail}</div>
+        <div className="mt-1.5 wrap-anywhere text-3xs text-muted-foreground/60">{detail}</div>
       ) : null}
     </div>
   );
@@ -257,7 +275,7 @@ function AggregateCard({
   aggregate: ResourceTelemetryAggregate;
 }) {
   return (
-    <div className="relative overflow-hidden border-t border-border/60 px-4 py-4 first:border-t-0 md:border-t-0 md:border-l md:first:border-l-0 sm:px-5">
+    <div className="relative overflow-hidden border-t border-border/60 px-4 py-4 first:border-t-0 @2xl:border-t-0 @2xl:border-l @2xl:first:border-l-0 sm:px-5">
       <span className={cn("absolute inset-x-5 top-0 h-0.5 rounded-full opacity-75", accentClass)} />
       <div className="flex items-center justify-between gap-3">
         <div className="text-3xs font-semibold uppercase tracking-widest text-muted-foreground/75">
@@ -283,7 +301,7 @@ function MetricPair({ label, value }: { label: string; value: string }) {
       <div className="text-3xs font-semibold uppercase tracking-widest text-muted-foreground/45">
         {label}
       </div>
-      <div className="truncate font-mono text-xs font-medium tabular-nums text-foreground/90">
+      <div className="wrap-anywhere font-mono text-xs font-medium tabular-nums text-foreground/90">
         {value}
       </div>
     </div>
@@ -337,7 +355,7 @@ function DetailRow({
       <span className="text-2xs text-muted-foreground/75">{label}</span>
       <span
         className={cn(
-          "min-w-0 truncate text-right font-mono text-2xs tabular-nums text-foreground/85",
+          "min-w-0 wrap-anywhere text-right font-mono text-2xs tabular-nums text-foreground/85",
           valueClassName,
         )}
       >
@@ -617,7 +635,7 @@ function ProcessTable({
                     onToggle={toggle}
                   />
                 </td>
-                <td className="truncate px-3 py-2 text-2xs text-muted-foreground">
+                <td className="wrap-anywhere px-3 py-2 text-2xs text-muted-foreground">
                   {categoryLabel(process.category)}
                 </td>
                 <td className="px-3 py-2 text-right font-mono tabular-nums">
@@ -724,7 +742,7 @@ function HistoryProcessTable({
                     variant="code"
                   />
                 </td>
-                <td className="truncate px-3 py-2 text-2xs text-muted-foreground">
+                <td className="wrap-anywhere px-3 py-2 text-2xs text-muted-foreground">
                   {categoryLabel(process.category)}
                 </td>
                 <td className="px-3 py-2 text-right font-mono tabular-nums">
@@ -789,10 +807,10 @@ function AttributionTable({ entries }: { entries: ReadonlyArray<ResourceAttribut
           ) : null}
           {entries.map((entry) => (
             <tr key={`${entry.component}:${entry.operation}`} className="hover:bg-muted/20">
-              <td className="truncate px-4 py-2 font-medium text-foreground sm:pl-5">
+              <td className="wrap-anywhere px-4 py-2 font-medium text-foreground sm:pl-5">
                 {entry.component}
               </td>
-              <td className="truncate px-3 py-2 text-muted-foreground">{entry.operation}</td>
+              <td className="wrap-anywhere px-3 py-2 text-muted-foreground">{entry.operation}</td>
               <td className="px-3 py-2 text-right font-mono tabular-nums text-info-foreground">
                 {formatBytes(entry.logicalReadBytes)}
               </td>
@@ -801,7 +819,9 @@ function AttributionTable({ entries }: { entries: ReadonlyArray<ResourceAttribut
               </td>
               <td className="px-3 py-2 text-right font-mono tabular-nums">{entry.count}</td>
               <td className="px-3 py-2 text-right font-mono tabular-nums text-muted-foreground sm:pr-5">
-                {(entry.durationMs / 1_000).toFixed(2).replace(/\.0+$/, "")}s
+                {t("{value}s", {
+                  value: (entry.durationMs / 1_000).toFixed(2).replace(/\.0+$/, ""),
+                })}
               </td>
             </tr>
           ))}
@@ -957,6 +977,7 @@ function ResourceTelemetryDiagnosticsBody({
 
   const retryCollector = () => {
     if (
+      isRetrying ||
       environmentId === null ||
       !readEnvironmentScope(environmentId, AuthEnvironmentMaintainScope)
     )
@@ -1014,24 +1035,15 @@ function ResourceTelemetryDiagnosticsBody({
               <SourceStatusBadge label={t("Native")} status={snapshot.health.native.status} />
             ) : null}
             <LastSampleLabel sampledAt={snapshot?.readAt ?? null} />
-            <SharedTooltipTrigger
-              render={
-                <Button
-                  size="icon-micro"
-                  variant="ghost"
-                  disabled={telemetry.isPending}
-                  onClick={telemetry.refresh}
-                  aria-label={t("Refresh resource telemetry")}
-                >
-                  <RefreshIcon size="xs" refreshing={telemetry.isPending} />
-                </Button>
-              }
-              label={<>{t("Refresh telemetry snapshot")}</>}
+            <DiagnosticsRefreshButton
+              isPending={telemetry.isPending}
+              label={t("Refresh resource telemetry")}
+              onClick={telemetry.refresh}
             />
           </div>
         }
       >
-        <div className="overflow-hidden rounded-[inherit]">
+        <div className="@container overflow-hidden rounded-[inherit]">
           <div className="flex flex-col gap-3 border-b border-border/60 bg-linear-to-r from-muted/45 via-muted/20 to-transparent px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-5">
             <div>
               <div className="text-3xs font-semibold uppercase tracking-widest text-muted-foreground/70">
@@ -1056,7 +1068,7 @@ function ResourceTelemetryDiagnosticsBody({
             ) : null}
           </div>
           {liveCounters ? (
-            <div className="grid grid-cols-2 divide-x divide-y divide-border/55 md:grid-cols-3">
+            <div className="grid divide-y divide-border/55 @sm:grid-cols-2 @sm:divide-x @2xl:grid-cols-3">
               <IconStat
                 icon={<CpuIcon className="size-3.5" />}
                 label={t("Current CPU")}
@@ -1129,7 +1141,9 @@ function ResourceTelemetryDiagnosticsBody({
                 }
                 detail={
                   snapshot
-                    ? t("{state} thermal state", { state: snapshot.power.thermalState })
+                    ? t("{state} thermal state", {
+                        state: t(THERMAL_STATE_LABELS[snapshot.power.thermalState]),
+                      })
                     : undefined
                 }
                 tone={speedLimit !== null && speedLimit < 80 ? "warning" : "default"}
@@ -1151,7 +1165,7 @@ function ResourceTelemetryDiagnosticsBody({
             </div>
           ) : null}
           {liveCounters && snapshot ? (
-            <div className="grid border-t border-border/60 bg-muted/10 md:grid-cols-3">
+            <div className="grid border-t border-border/60 bg-muted/10 @2xl:grid-cols-3">
               <AggregateCard
                 label={t("Backend + agents")}
                 accentClass="bg-success/80"
@@ -1177,7 +1191,7 @@ function ResourceTelemetryDiagnosticsBody({
         icon={<GaugeIcon className="size-4 text-muted-foreground" />}
         headerAction={
           collectorNeedsRetry ? (
-            <Button size="xs" variant="outline" disabled={isRetrying} onClick={retryCollector}>
+            <Button size="xs" variant="outline" aria-disabled={isRetrying} onClick={retryCollector}>
               <RefreshIcon size="xs" refreshing={isRetrying} />
               {t("Retry monitor")}
             </Button>
@@ -1232,7 +1246,7 @@ function ResourceTelemetryDiagnosticsBody({
                 />
                 <DetailRow
                   label={t("Thermal")}
-                  value={snapshot.power.thermalState}
+                  value={t(THERMAL_STATE_LABELS[snapshot.power.thermalState])}
                   valueClassName={
                     snapshot.power.thermalState === "serious" ||
                     snapshot.power.thermalState === "critical"
@@ -1318,15 +1332,11 @@ function ResourceTelemetryDiagnosticsBody({
           headerAction={
             <div className="flex items-center gap-2">
               <HistoryWindowSelector selectedWindowMs={windowMs} onSelect={setWindowMs} />
-              <Button
-                size="icon-micro"
-                variant="ghost"
-                disabled={history.isPending}
+              <DiagnosticsRefreshButton
+                isPending={history.isPending}
+                label={t("Refresh resource history")}
                 onClick={history.refresh}
-                aria-label={t("Refresh resource history")}
-              >
-                <RefreshIcon size="xs" refreshing={history.isPending} />
-              </Button>
+              />
             </div>
           }
         >
