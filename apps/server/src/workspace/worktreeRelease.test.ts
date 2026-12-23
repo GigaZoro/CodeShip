@@ -106,7 +106,14 @@ vi.mock("node:child_process", async (importOriginal) => {
       [promisify.custom]: (...args: Parameters<typeof run>) => {
         const [file, program, options] = args;
         const [isolated, noSite, command, source, spec, ...rest] = program ?? [];
-        if (file !== "/usr/bin/python3" || !isolated || !noSite || !command || !source || !spec)
+        if (
+          file !== "/usr/bin/python3" ||
+          noSite !== "-S" ||
+          !isolated ||
+          !command ||
+          !source ||
+          !spec
+        )
           return run(...args);
         const selection = JSON.parse(spec) as InspectorSpec;
         const failure = inspector.failure(selection);
@@ -1451,21 +1458,9 @@ it("the ship skill confirms a queued release through release-queue, not a reques
   expect({
     namesQueueCheck: releaseStep.includes("`t3 thread release-queue --json`"),
     namesRequestDirectory: releaseStep.includes(WORKTREE_RELEASE_DIRECTORY),
-    handlesInventoryRefusal:
-      releaseStep.includes("Could not safely inspect all ignored files") &&
-      releaseStep.includes("Could not preserve ignored files by hard link or independent copy") &&
-      releaseStep.includes("Independent backup no longer matches the original files") &&
-      releaseStep.includes("publishes no release request") &&
-      !releaseStep.includes("`Could not safely inspect all ignored files` wrote nothing") &&
-      releaseStep.includes("Retained unpublished worktree backup") &&
-      releaseStep.includes("t3 thread backups") &&
-      releaseStep.includes("--no-save-ignored") &&
-      releaseStep.includes("after earlier symlinks were already linked requires `--save-ignored`"),
-  }).toEqual({
-    namesQueueCheck: true,
-    namesRequestDirectory: false,
-    handlesInventoryRefusal: true,
-  });
+    // The server releases managed checkouts itself, so the skill queues none by hand.
+    queuesByHand: releaseStep.includes("release-worktree"),
+  }).toEqual({ namesQueueCheck: true, namesRequestDirectory: false, queuesByHand: false });
 });
 
 const withGitStderr = (stderr: string) =>
@@ -3660,15 +3655,24 @@ os.setxattr(sys.argv[1], "system.posix_acl_default", acl)`,
           ),
       };
     },
+    // On macOS every saved folder inherits the list before a file is copied, and any of them can be named.
     message: isDarwinHost
-      ? notBackedUp(
-          "saved copy: extended ACL",
-          `Clear the access control list on the T3 home release directory, ${retrySame}`,
+      ? expect.stringMatching(
+          new RegExp(
+            `^${couldNotInspect}directory ACL on saved backup of "[^"]+"\\. Remove the inherited ACL with chmod -N on the T3 home release directory, ${RegExp.escape(retrySame)}$`,
+          ),
         )
       : notBackedUp(
           "saved copy: extended attributes or ACL",
           `Clear the access control list and extended attributes on the T3 home release directory, ${retrySame}`,
         ),
+    ...(isDarwinHost && {
+      span: {
+        operation: "inventory",
+        check: "directory-acl",
+        path: expect.stringMatching(/^"[^"]+"$/),
+      },
+    }),
   },
   "a file changed after its copy": {
     runs: posix,
@@ -3739,7 +3743,7 @@ for (const [name, refusal] of Object.entries(savedFileRefusals)) {
       expect(refused).toEqual({
         tag: "WorktreeBackupError",
         message:
-          typeof message === "string" ? message : yield* Effect.promise(() => message(fixture)),
+          typeof message === "function" ? yield* Effect.promise(() => message(fixture)) : message,
         span: refusal.span ?? savedFileSpan,
         retained:
           refusal.retained === undefined
