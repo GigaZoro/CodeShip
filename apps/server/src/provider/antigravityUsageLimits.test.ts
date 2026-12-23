@@ -4,6 +4,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { usageLoginAccountKey } from "@t3tools/contracts/providerUsageLimits";
 import type { AntigravityAuthMethod } from "@t3tools/contracts/settings";
+import { AutoStartAccountUnanswered } from "@t3tools/provider-core/server/failure";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -226,6 +227,7 @@ const fixture = Effect.fn("AntigravityUsageTest.fixture")(function* (
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
   return {
     ...usage,
+    tokenPath: path.join(acpDirectory, "acp_token.json"),
     respond,
     writeToken,
     writeTokenRecord,
@@ -305,6 +307,98 @@ it.effect("publishes only the resolved Google subject as Antigravity's login key
     expect(usageLoginAccountKey(driver, resolved)).toBe(resolved.accountKey);
     expect(unresolved.credentialFingerprint).toMatch(/^[0-9a-f]{64}$/);
     expect(unresolved.accountKey).toBeUndefined();
+  }).pipe(Effect.scoped, Effect.provide(probeServices)),
+);
+
+// regression: AB#15580 an owner lookup Google did not serve refused the account like another login
+it.effect.each([
+  { lookup: "a token refresh Google cannot serve", options: { tokenStatus: 503 } },
+  { lookup: "a token refresh Google rate-limits", options: { tokenStatus: 429 } },
+  { lookup: "an account lookup Google cannot serve", options: { userInfoStatus: 503 } },
+  {
+    lookup: "an account lookup with the runtime's token that Google cannot serve",
+    options: { userInfoStatus: 503, refreshToken: "" },
+  },
+  { lookup: "a refused token refresh", options: { tokenStatus: 400 }, refused: true },
+  { lookup: "another Google account", options: { userId: "someone-else" }, refused: true },
+  {
+    lookup: "a runtime token Google rejects",
+    options: { userInfoStatus: 401, refreshToken: "" },
+    refused: true,
+  },
+])("answers an owner check only when Google did: $lookup", (row) =>
+  Effect.gen(function* () {
+    const known = yield* fixture({ version: "1.5.21", userId: "google-user" });
+    const owner = (yield* known.probe).credentialFingerprint!;
+    const options: NonNullable<Parameters<typeof fixture>[0]> = {
+      version: "1.5.21",
+      ...row.options,
+    };
+    const usage = yield* fixture(options);
+    if (options.refreshToken === "")
+      yield* usage.writeTokenRecord(
+        {
+          token: {
+            access_token: "access-token",
+            token_type: "Bearer",
+            refresh_token: "runtime-login",
+            expiry: "2999-01-01T00:00:00Z",
+          },
+          auth_method: "consumer",
+        },
+        "antigravity-oauth-token",
+      );
+
+    if (row.refused) {
+      expect(yield* usage.confirmCredentialOwner(owner)).toBe(false);
+      return;
+    }
+    expect(yield* Effect.flip(usage.confirmCredentialOwner(owner))).toBeInstanceOf(
+      AutoStartAccountUnanswered,
+    );
+    // The retry of the turn asks Google again at once.
+    Object.assign(options, { userId: "google-user", tokenStatus: 200, userInfoStatus: 200 });
+    expect(yield* usage.confirmCredentialOwner(owner)).toBe(true);
+  }).pipe(Effect.scoped, Effect.provide(probeServices)),
+);
+
+// regression: AB#15580 a sign-in the probe could not read was taken for a signed-out account
+it.effect("tells a missing sign-in from one it could not read", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const usage = yield* fixture({ version: "1.5.21", userId: "google-user" });
+    const owner = (yield* usage.probe).credentialFingerprint!;
+
+    yield* fs.remove(usage.tokenPath);
+    // A folder in the file's place fails the read without saying the sign-in is missing.
+    yield* fs.makeDirectory(usage.tokenPath);
+    expect(yield* Effect.flip(usage.confirmCredentialOwner(owner))).toBeInstanceOf(
+      AutoStartAccountUnanswered,
+    );
+    expect((yield* usage.probe).unavailable).toEqual({ reason: "probeFailed", message: FAILED });
+
+    yield* fs.remove(usage.tokenPath, { recursive: true });
+    expect(yield* usage.confirmCredentialOwner(owner)).toBe(false);
+    expect((yield* usage.probe).unavailable?.reason).toBe("unsupported");
+  }).pipe(Effect.scoped, Effect.provide(probeServices)),
+);
+
+// regression: AB#15580 an account read before Google named its owner failed its own check after
+it.effect("confirms a credential by its own hash once Google names its owner", () =>
+  Effect.gen(function* () {
+    const options: NonNullable<Parameters<typeof fixture>[0]> = {
+      version: "1.5.21",
+      userInfoStatus: 503,
+    };
+    const usage = yield* fixture(options);
+    const unnamed = yield* usage.probe;
+    expect(unnamed.accountKey).toBeUndefined();
+
+    options.userId = "google-user";
+    expect(yield* usage.confirmCredentialOwner(unnamed.credentialFingerprint!)).toBe(true);
+    expect(yield* usage.confirmCredentialOwner("0".repeat(64))).toBe(false);
+    yield* usage.writeToken("another-login");
+    expect(yield* usage.confirmCredentialOwner(unnamed.credentialFingerprint!)).toBe(false);
   }).pipe(Effect.scoped, Effect.provide(probeServices)),
 );
 
@@ -696,7 +790,9 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
       const reading = yield* usage.probe;
 
       expect(reading.windows).toHaveLength(4);
-      expect(yield* usage.confirmCredentialOwner(reading.credentialFingerprint!)).toBe(false);
+      expect(
+        yield* Effect.flip(usage.confirmCredentialOwner(reading.credentialFingerprint!)),
+      ).toBeInstanceOf(AutoStartAccountUnanswered);
       expect(usage.ownerRequests()).toBe(0);
     }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );
@@ -753,7 +849,9 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
         const unrefreshed = yield* fixture({ refreshToken: "", userId: "google-user" });
         yield* unrefreshed.writeTokenRecord(stale, "antigravity-oauth-token");
         expect((yield* unrefreshed.probe).credentialFingerprint).not.toBe(owner);
-        expect(yield* unrefreshed.confirmCredentialOwner(owner)).toBe(false);
+        expect(yield* Effect.flip(unrefreshed.confirmCredentialOwner(owner))).toBeInstanceOf(
+          AutoStartAccountUnanswered,
+        );
 
         // Google rejecting the runtime's access token is the only sign of a revoked sign-in.
         const revoked = yield* fixture({
@@ -786,7 +884,9 @@ describe.skipIf(isWindowsHost)("Antigravity usage limits", () => {
 
       // Within the five-minute reading, but past the refreshed token's expiry and its margin.
       yield* TestClock.adjust("150 seconds");
-      expect(yield* usage.confirmCredentialOwner(owner)).toBe(false);
+      expect(yield* Effect.flip(usage.confirmCredentialOwner(owner))).toBeInstanceOf(
+        AutoStartAccountUnanswered,
+      );
       expect(yield* usage.spawns).toBe(1);
     }).pipe(Effect.scoped, Effect.provide(probeServices)),
   );

@@ -6,6 +6,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { ProviderInstanceRegistry } from "../provider/ProviderInstanceRegistry.ts";
 import {
+  AutoStartAccountUnanswered,
   OPTION_NOT_SUPPORTED_FAILURE_CODE,
   ProviderOptionSelectionError,
 } from "@t3tools/provider-core/server/failure";
@@ -6818,7 +6819,7 @@ const routeThroughAuto = (
 effectIt.effect.each([
   {
     case: "did not finish",
-    check: () => Effect.fail(new ProviderRegistry.AutoStartAccountUnanswered()),
+    check: () => Effect.fail(new AutoStartAccountUnanswered()),
     class: "transport_error",
     code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   },
@@ -7417,7 +7418,7 @@ effectIt.effect.each([
         phase: "account-worker",
         kind: "nonzero-exit",
       }),
-      "account check did not finish": new ProviderRegistry.AutoStartAccountUnanswered(),
+      "account check did not finish": new AutoStartAccountUnanswered(),
       "session released before the turn":
         new ProviderSessionManager.ProviderSessionReleasedBeforeTurnError({
           providerSessionId: ProviderSessionId.make("provider-session:start-failure"),

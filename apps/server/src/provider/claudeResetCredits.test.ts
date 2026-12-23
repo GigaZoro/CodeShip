@@ -97,6 +97,26 @@ const makeResets = Effect.fnUntraced(function* (
 const GRANTED_ON = { tengu_cedar_ember: { enabled: true } };
 const WEEKLY_SESSION_ON = { tengu_nifty_lemur: { enabled: true } };
 
+it.layer(NodeServices.layer)("confirmClaudeAccountIdentity", (it) => {
+  it.effect("names no account when the config is missing, and fails when it is garbled", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { accountConfigPath } = yield* writeConfig(undefined, "member");
+      const confirm = ClaudeResetCredits.confirmClaudeAccountIdentity(accountConfigPath, {});
+      expect(yield* confirm).toEqual({ accountKey: usageAccountKey("member") });
+
+      yield* fs.writeFileString(accountConfigPath, '{"oauthAccount":');
+      yield* Effect.flip(confirm);
+      expect(yield* ClaudeResetCredits.readClaudeAccountIdentity(accountConfigPath, {})).toEqual(
+        {},
+      );
+
+      yield* fs.remove(accountConfigPath);
+      expect(yield* confirm).toEqual({});
+    }).pipe(Effect.scoped),
+  );
+});
+
 it.layer(NodeServices.layer)("readClaudeLimitResetPrograms", (it) => {
   it.effect.each([
     {

@@ -224,6 +224,11 @@ export function hasUnsafeClaudeSettingsTier(
   return false;
 }
 
+/** Whether a read gave no plan usage; Claude also answers with limits it has but could not get. */
+export const isClaudeUsageUnread = (usage: unknown): boolean =>
+  usage === undefined ||
+  (isRecord(usage) && usage.rate_limits_available === true && usage.rate_limits == null);
+
 export function classifyClaudeUsageFunding(
   usage: unknown,
   streamedLimits?: ServerProviderUsageLimits,

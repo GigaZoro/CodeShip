@@ -138,9 +138,14 @@ Declare `included` only when the executable account or model can use its
 allowance without falling through to paid usage. Leave funding unknown when a login, model
 name or quota reading does not establish this. If the destination can select a different payer,
 set `auth.fundingScope` to `workspace` and implement `fundingForWorkspace` on the instance.
-Auto, and every automatic move at a usage limit, calls it with the actual launch directory and model
-before choosing the account. Claude and Codex accounts report their funding only this way, so a path
-that skips the call never finds one of them to move to.
+Auto and automatic switches at a usage limit call it with the actual launch directory and model
+before choosing an account. Claude and Codex report funding only this way, so skipping the call
+excludes both from selection.
+
+Auto checks funding and credential ownership again before the first prompt. A negative answer
+or `unknown` rules out the account. If a check times out or cannot read its input, fail with
+`AutoStartAccountUnanswered` so the turn can retry without sending a prompt.
+
 ACP agents can declare funding for each model
 through `_meta["t3.codes/funding"]` on its model entry or model-select choice. That declaration
 must hold across the workspaces where the instance advertises it.

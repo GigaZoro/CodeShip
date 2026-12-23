@@ -9,8 +9,10 @@ import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { AutoAccountCheckOfflineError } from "@t3tools/provider-core/server/failure";
-import { AutoStartAccountUnanswered } from "../provider/ProviderRegistry.ts";
+import {
+  AutoAccountCheckOfflineError,
+  AutoStartAccountUnanswered,
+} from "@t3tools/provider-core/server/failure";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
 import { describe, expect, it } from "vite-plus/test";
@@ -25,6 +27,7 @@ const nowMs = Date.parse("2026-11-03T12:00:00Z");
 const minutes = (count: number) => count * 60_000;
 const at = (offset: number) => DateTime.formatIso(DateTime.makeUnsafe(nowMs + minutes(offset)));
 const projectId = ProjectId.make("project:auto-capacity");
+const neverAnswered = () => Effect.fail(new AutoStartAccountUnanswered());
 
 function pool(
   id: string,
@@ -215,69 +218,71 @@ describe("autoQuotaCapacities", () => {
     );
     expect(failed?.routes[0]?.inventory).toBe("partial");
   });
+  /** An account Auto chose for a workspace that funds it, and the check of it before the turn. */
+  const workspaceFundedStart = () => {
+    const original = provider("fourth-driver", "adapter-login");
+    const account: ServerProvider = {
+      ...original,
+      auth: { ...original.auth, fundingScope: "workspace", profileId: "alice" },
+    };
+    const included = new Map([[account.instanceId, new Map([["beta", "included" as const]])]]);
+    const candidates = {
+      ...context([account], "beta"),
+      mcpSignInsNeeded: new Map(),
+      workspaceFundingByModel: included,
+    };
+    const decision: AutoRouteDecision = {
+      version: 1,
+      driver: account.driver,
+      selection: { instanceId: account.instanceId, model: "beta" },
+      entitlement: autoQuotaCapacities(candidates)[0]!.key,
+      accountBinding: autoQuotaAccountBinding(account, candidates.settings),
+      decidedAt: at(0),
+      workClass: "interactive",
+      reason: "only_available",
+      alternative: null,
+      resetsAt: null,
+      observedAt: null,
+      inventory: "unknown",
+    };
+    const verify = (
+      registry: Parameters<typeof verifyInitializedAutoRoute>[0]["registry"],
+      online = true,
+    ) =>
+      verifyInitializedAutoRoute({
+        projectId,
+        threadId: ThreadId.make("thread:funding"),
+        decision,
+        cwd: "/selected/worktree",
+        registered: new Set([account.instanceId]),
+        registry: { observeAutoStartAccount: () => Effect.succeed(account), ...registry },
+        accounts: {
+          quotaCandidateContext: (request) => {
+            expect(request.cwd).toBe("/selected/worktree");
+            return Effect.succeed(candidates);
+          },
+        },
+      }).pipe(Effect.provideService(NetworkProbe, Effect.succeed(online)));
+    return { account, verify };
+  };
+
   effectIt.effect(
     "rechecks the chosen model funding in the initialized workspace and rejects a replaced login or failed live observation",
     () =>
       Effect.gen(function* () {
-        const original = provider("fourth-driver", "adapter-login");
-        const account: ServerProvider = {
-          ...original,
-          auth: { ...original.auth, fundingScope: "workspace", profileId: "alice" },
-        };
-        const threadId = ThreadId.make("thread:funding");
-        const selection = { instanceId: account.instanceId, model: "beta" };
-        const included = new Map([[account.instanceId, new Map([["beta", "included" as const]])]]);
-        const candidates = {
-          ...context([account], "beta"),
-          mcpSignInsNeeded: new Map(),
-          workspaceFundingByModel: included,
-        };
-        const entitlement = autoQuotaCapacities(candidates)[0]!;
-        const decision: AutoRouteDecision = {
-          version: 1,
-          driver: account.driver,
-          selection,
-          entitlement: entitlement.key,
-          accountBinding: autoQuotaAccountBinding(account, candidates.settings),
-          decidedAt: at(0),
-          workClass: "interactive",
-          reason: "only_available",
-          alternative: null,
-          resetsAt: null,
-          observedAt: null,
-          inventory: "unknown",
-        };
-        const verify = (
-          fresh: ServerProvider | null,
-          funding: Effect.Effect<ServerProviderFunding, AutoStartAccountUnanswered>,
-          online = true,
-        ) =>
-          verifyInitializedAutoRoute({
-            projectId,
-            threadId,
-            decision,
-            cwd: "/selected/worktree",
-            registered: new Set([account.instanceId]),
-            registry: {
-              observeAutoStartAccount: () => Effect.succeed(fresh),
-              observeAutoStartFunding: (input) => {
-                expect([input.provider.instanceId, input.model, input.cwd]).toEqual([
-                  account.instanceId,
-                  "beta",
-                  "/selected/worktree",
-                ]);
-                return funding;
-              },
-            },
-            accounts: {
-              quotaCandidateContext: (request) => {
-                expect(request.cwd).toBe("/selected/worktree");
-                return Effect.succeed(candidates);
-              },
-            },
-          }).pipe(Effect.provideService(NetworkProbe, Effect.succeed(online)));
+        const { account, verify } = workspaceFundedStart();
         const evaluate = (fresh: ServerProvider | null, funding: ServerProviderFunding) =>
-          verify(fresh, Effect.succeed(funding)).pipe(Effect.option, Effect.map(Option.isSome));
+          verify({
+            observeAutoStartAccount: () => Effect.succeed(fresh),
+            observeAutoStartFunding: (input) => {
+              expect([input.provider.instanceId, input.model, input.cwd]).toEqual([
+                account.instanceId,
+                "beta",
+                "/selected/worktree",
+              ]);
+              return Effect.succeed(funding);
+            },
+          }).pipe(Effect.option, Effect.map(Option.isSome));
         expect(yield* evaluate(account, "included")).toBe(true);
         expect(yield* evaluate(account, "metered")).toBe(false);
         expect(
@@ -286,15 +291,21 @@ describe("autoQuotaCapacities", () => {
         const { usageLimits: _unidentified, ...withoutLoginEvidence } = account;
         expect(yield* evaluate(withoutLoginEvidence, "included")).toBe(false);
         expect(yield* evaluate(null, "included")).toBe(false);
-        // An unanswered check retries instead of refusing the account.
-        const unanswered = Effect.fail(new AutoStartAccountUnanswered());
-        expect(yield* Effect.flip(verify(account, unanswered))).toBeInstanceOf(
-          AutoStartAccountUnanswered,
-        );
-        expect(yield* Effect.flip(verify(account, unanswered, false))).toBeInstanceOf(
-          AutoAccountCheckOfflineError,
-        );
       }),
+  );
+
+  // regression: AB#15580 an owner or funding check that never answered was settled as a refusal
+  effectIt.effect.each([
+    { check: "owner", registry: { confirmAutoCredentialOwner: neverAnswered } },
+    { check: "funding", registry: { observeAutoStartFunding: neverAnswered } },
+  ])("leaves a start whose $check check never answered to a retry", ({ registry }) =>
+    Effect.gen(function* () {
+      const { verify } = workspaceFundedStart();
+      expect(yield* verify(registry).pipe(Effect.flip)).toBeInstanceOf(AutoStartAccountUnanswered);
+      expect(yield* verify(registry, false).pipe(Effect.flip)).toBeInstanceOf(
+        AutoAccountCheckOfflineError,
+      );
+    }),
   );
 
   // regression: AB#12873 a wake turn on a limited account failed as a setup error, never recovered
@@ -365,7 +376,7 @@ describe("autoQuotaCapacities", () => {
     // regression: AB#12873 a check that never answered was settled as a refusal
     {
       check: "never answered",
-      answer: () => Effect.fail(new AutoStartAccountUnanswered()),
+      answer: neverAnswered,
       online: "AutoStartAccountUnanswered",
     },
   ] as const)(
@@ -405,68 +416,135 @@ describe("autoQuotaCapacities", () => {
       }),
   );
 
+  const a = "a".repeat(64);
+  const b = "b".repeat(64);
+  /** A row of a Google login, unnamed while Google has not said whose credential it is. */
+  const owner = (fingerprint: string, accountKey?: string): ServerProvider => {
+    const original = provider("antigravity", "google");
+    return {
+      ...original,
+      auth: { ...original.auth, type: "oauth-personal" },
+      usageLimits: {
+        checkedAt: at(0),
+        windows: [],
+        credentialFingerprint: fingerprint,
+        ...(accountKey ? { accountKey } : {}),
+      },
+    };
+  };
+  /** Checks a decision made for `saved` against the account a turn observes as `observed`. */
+  const verifySavedLogin = (
+    saved: ServerProvider,
+    observed: ServerProvider,
+    confirmAutoCredentialOwner?: Parameters<
+      typeof verifyInitializedAutoRoute
+    >[0]["registry"]["confirmAutoCredentialOwner"],
+    bound = false,
+  ) => {
+    const candidates = { ...context([observed]), mcpSignInsNeeded: new Map() };
+    const decision: AutoRouteDecision = {
+      version: 1,
+      driver: saved.driver,
+      selection: candidates.selections[0]!,
+      entitlement: autoQuotaCapacities(context([saved]))[0]!.key,
+      ...(bound ? { accountBinding: autoQuotaAccountBinding(saved, candidates.settings) } : {}),
+      decidedAt: at(-60),
+      workClass: "interactive",
+      reason: "only_available",
+      alternative: null,
+      resetsAt: null,
+      observedAt: null,
+      inventory: "unknown",
+    };
+    return verifyInitializedAutoRoute({
+      projectId,
+      threadId: ThreadId.make("saved-thread"),
+      cwd: "/work",
+      decision,
+      registered: candidates.executableInstanceIds,
+      registry: {
+        observeAutoStartAccount: () => Effect.succeed(observed),
+        ...(confirmAutoCredentialOwner === undefined ? {} : { confirmAutoCredentialOwner }),
+      },
+      accounts: { quotaCandidateContext: () => Effect.succeed(candidates) },
+    });
+  };
+
+  // regression: AB#15580 a lookup that timed out left the account unnamed, and the turn ended as if
+  // another login had replaced it
+  effectIt.effect.each([
+    { check: "confirmed the credential", confirm: () => Effect.succeed(true) },
+    { check: "is not offered", confirm: undefined },
+    { check: "never answered", confirm: neverAnswered },
+  ])("leaves a start whose account has no name yet to a retry: owner check $check", (row) =>
+    Effect.gen(function* () {
+      const check = verifySavedLogin(owner(a, "google-account"), owner(b), row.confirm, true).pipe(
+        Effect.flip,
+      );
+      expect(yield* check).toBeInstanceOf(AutoStartAccountUnanswered);
+      expect(
+        yield* check.pipe(Effect.provideService(NetworkProbe, Effect.succeed(false))),
+      ).toBeInstanceOf(AutoAccountCheckOfflineError);
+    }),
+  );
+
+  effectIt.effect("refuses an account that differs from the chosen one and will not be named", () =>
+    Effect.gen(function* () {
+      const chosen = owner(a, "google-account");
+      const setupToken = {
+        ...owner(b),
+        driver: ProviderDriverKind.make("claudeAgent"),
+        auth: { ...owner(b).auth, profileId: "oauth-token:0123456789abcdef" },
+      };
+      const custom = { ...owner(b), driver: ProviderDriverKind.make("custom") };
+      const signedOut = owner(b);
+      for (const [saved, observed, isOwner] of [
+        [chosen, owner(b, "another-account"), true],
+        [chosen, owner(b), false],
+        [{ ...chosen, driver: setupToken.driver }, setupToken, true],
+        [{ ...chosen, driver: custom.driver }, custom, true],
+        [
+          chosen,
+          {
+            ...signedOut,
+            usageLimits: { ...signedOut.usageLimits!, unavailable: { reason: "unsupported" } },
+          },
+          true,
+        ],
+      ] as const) {
+        const refusal = yield* verifySavedLogin(
+          saved,
+          observed,
+          () => Effect.succeed(isOwner),
+          true,
+        ).pipe(Effect.flip);
+        expect(refusal._tag).toBe("AutoQuotaFundingUnverified");
+        expect(refusal.message).toContain("Start a new run with Auto");
+      }
+    }),
+  );
+
   effectIt.effect(
     "recovers a legacy allowance receipt only from its confirmed active credential",
     () =>
       Effect.gen(function* () {
-        const original = provider("antigravity", "google");
-        const owner = (fingerprint: string, accountKey?: string): ServerProvider => ({
-          ...original,
-          auth: { ...original.auth, type: "oauth-personal" },
-          usageLimits: {
-            checkedAt: at(0),
-            windows: [],
-            credentialFingerprint: fingerprint,
-            ...(accountKey ? { accountKey } : {}),
-          },
-        });
-        const a = "a".repeat(64);
-        const b = "b".repeat(64);
         const verify = (
           saved: ServerProvider,
           observed: ServerProvider,
           active?: string | null,
           bound = false,
-        ) => {
-          const candidates = { ...context([observed]), mcpSignInsNeeded: new Map() };
-          const decision: AutoRouteDecision = {
-            version: 1,
-            driver: saved.driver,
-            selection: candidates.selections[0]!,
-            entitlement: autoQuotaCapacities(context([saved]))[0]!.key,
-            ...(bound
-              ? { accountBinding: autoQuotaAccountBinding(saved, candidates.settings) }
-              : {}),
-            decidedAt: at(-60),
-            workClass: "interactive",
-            reason: "only_available",
-            alternative: null,
-            resetsAt: null,
-            observedAt: null,
-            inventory: "unknown",
-          };
-          return verifyInitializedAutoRoute({
-            projectId,
-            threadId: ThreadId.make("saved-thread"),
-            cwd: "/work",
-            decision,
-            registered: candidates.executableInstanceIds,
-            registry: {
-              observeAutoStartAccount: () => Effect.succeed(observed),
-              ...(active === undefined
-                ? {}
-                : {
-                    confirmAutoCredentialOwner: (p: ServerProvider) =>
-                      Effect.succeed(
-                        active === null
-                          ? undefined
-                          : p.usageLimits?.credentialFingerprint === active,
-                      ),
-                  }),
-            },
-            accounts: { quotaCandidateContext: () => Effect.succeed(candidates) },
-          }).pipe(Effect.result);
-        };
+        ) =>
+          verifySavedLogin(
+            saved,
+            observed,
+            active === undefined
+              ? undefined
+              : (p) =>
+                  Effect.succeed(
+                    active === null ? undefined : p.usageLimits?.credentialFingerprint === active,
+                  ),
+            bound,
+          ).pipe(Effect.result);
         expect((yield* verify(owner(a), owner(a), a))._tag).toBe("Success");
         expect((yield* verify(owner(a), owner(a), a, true))._tag).toBe("Success");
         const other = { ...owner(a), driver: ProviderDriverKind.make("custom") };
@@ -478,10 +556,10 @@ describe("autoQuotaCapacities", () => {
         };
         for (const refused of [
           verify(owner(a), owner(a), b, true),
-          verify(owner(a), owner(b), b, true),
+          verify(owner(a), owner(b), a, true),
           verify(profileOnly, profileOnly, b, true),
           verify(owner(a), owner(a), b),
-          verify(owner(a), owner(b), b),
+          verify(owner(a), owner(b), a),
           verify(owner(a), owner(a)),
           verify(owner(a, "shared-workspace"), owner(b, "shared-workspace"), b),
         ]) {

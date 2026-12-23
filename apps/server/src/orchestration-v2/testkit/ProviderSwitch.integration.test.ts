@@ -1,5 +1,10 @@
 import { vi } from "vite-plus/test";
 import { historyResponseItems } from "@t3tools/provider-core/server/handoffBudget";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
+import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
+import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
@@ -17,6 +22,7 @@ import {
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
+  AutoRouteDecision,
   OrchestrationV2Command,
   OrchestrationV2DomainEvent,
   OrchestrationV2ProviderCapabilities,
@@ -34,14 +40,23 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
+import { HttpClient, HttpClientResponse } from "effect/http";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
-import { AutoStartAccountUnanswered } from "../../provider/ProviderRegistry.ts";
+import * as ModelManifest from "../../provider/ModelManifest.ts";
+import * as ProviderInstanceRegistry from "../../provider/ProviderInstanceRegistry.ts";
+import * as ProviderInstanceRegistryMutator from "../../provider/ProviderInstanceRegistryMutator.ts";
+import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
+import * as ServerSettings from "../../serverSettings.ts";
+import * as AccountRouting from "../AccountRouting.ts";
+import { autoQuotaAccountBinding, autoQuotaCapacities } from "../autoQuotaCapacity.ts";
 import { CommandPolicyCapabilityUnsupportedError } from "../CommandPolicy.ts";
 import { runLiftsScope } from "../AccountRouting.ts";
 import { networkRecoveryPlans } from "../NetworkRecoveryPlan.ts";
@@ -67,7 +82,10 @@ import * as ProjectionReplay from "./ProjectionReplay.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../ProviderSessionManager.ts";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  AutoStartAccountUnanswered,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
 import {
   CLAUDE_MODEL_SELECTION,
   CODEX_MODEL_SELECTION,
@@ -107,6 +125,123 @@ interface CapturedTurn {
   readonly nativeThreadHasTurns?: boolean;
 }
 
+/** An account Auto chose, checked through the real registry. `ownerCheck` answers for its driver. */
+const makeAutoAccount = Effect.fn("makeAutoAccount")(function* (
+  driver: ProviderDriverKind,
+  selection: ModelSelection,
+  ownerCheck: Effect.Effect<boolean>,
+) {
+  const { instanceId, model } = selection;
+  const now = yield* DateTime.now;
+  const checkedAt = DateTime.formatIso(now);
+  const account: ServerProvider = {
+    driver,
+    instanceId,
+    enabled: true,
+    installed: true,
+    status: "ready",
+    version: null,
+    checkedAt,
+    auth: { status: "authenticated", funding: "included" },
+    models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+    slashCommands: [],
+    skills: [],
+    usageLimits: {
+      checkedAt,
+      source: "antigravity-acp",
+      accountKey: "b".repeat(64),
+      credentialFingerprint: "a".repeat(64),
+      windows: [],
+    },
+  };
+  const candidates: AccountRouting.AutoQuotaCandidateContext = {
+    projectId,
+    providers: [account],
+    settings: {
+      ...DEFAULT_SERVER_SETTINGS,
+      providerInstances: { [instanceId]: { driver, enabled: true } },
+    },
+    nowMs: DateTime.toEpochMillis(now),
+    selections: [selection],
+    executableInstanceIds: new Set([instanceId]),
+    recordedLimits: new Map(),
+    mcpSignInsNeeded: new Map(),
+  };
+  const decision: AutoRouteDecision = {
+    version: 1,
+    driver,
+    selection,
+    entitlement: autoQuotaCapacities(candidates)[0]!.key,
+    accountBinding: autoQuotaAccountBinding(account, candidates.settings),
+    decidedAt: checkedAt,
+    workClass: "interactive",
+    reason: "only_available",
+    alternative: null,
+    resetsAt: null,
+    observedAt: null,
+    inventory: "unknown",
+  };
+  const instance: ProviderInstance = {
+    instanceId,
+    driverKind: driver,
+    continuationIdentity: { driverKind: driver, continuationKey: `${driver}:auto` },
+    displayName: undefined,
+    enabled: true,
+    confirmCredentialOwner: () => ownerCheck,
+    snapshot: {
+      resolveMaintenance: () =>
+        Effect.succeed(
+          makeManualOnlyProviderMaintenanceCapabilities({ provider: driver, packageName: null }),
+        ),
+      getSnapshot: Effect.succeed(account),
+      refresh: Effect.succeed(account),
+      streamChanges: Stream.empty,
+      bindUsageLimits: Effect.succeed(() => Effect.void),
+      refreshAfterRedemption: Effect.die("unused"),
+    },
+    orchestrationAdapter: {} as ProviderInstance["orchestrationAdapter"],
+    textGeneration: {} as ProviderInstance["textGeneration"],
+  };
+  const layerRegistry = ProviderRegistry.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator)({}),
+        Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+          getInstance: (id) => Effect.succeed(id === instanceId ? instance : undefined),
+          listInstances: Effect.succeed([instance]),
+          listUnavailable: Effect.succeed([]),
+          streamChanges: Stream.empty,
+          subscribeChanges: Effect.flatMap(PubSub.unbounded<void>(), PubSub.subscribe),
+        }),
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-auto-account-" }),
+        ServerSettings.layerTest(),
+        ModelManifest.layerTest,
+        ProviderLatestVersions.layer,
+      ),
+    ),
+    Layer.provide(
+      Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, Response.json({ version: "0.0.0" }))),
+        ),
+      ),
+    ),
+    Layer.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+    Layer.orDie,
+  );
+  return {
+    decision,
+    layer: Layer.merge(
+      layerRegistry,
+      Layer.mock(AccountRouting.AccountRouting)({
+        creditRefusal: () => Effect.succeed(null),
+        quotaCandidateContext: () => Effect.succeed(candidates),
+      }),
+    ),
+  };
+});
+
 function unimplemented(driver: ProviderDriverKind, detail: string) {
   return Effect.fail(new ProviderAdapter.ProviderAdapterProtocolError({ driver, detail }));
 }
@@ -124,6 +259,7 @@ function makeTestAdapter(input: {
   readonly refuseStarts?: Ref.Ref<number>;
   readonly refusalCause?: unknown;
   readonly beforePrompt?: true;
+  readonly confirmsExecutionProfile?: true;
   readonly failInjectionOnce?: Ref.Ref<boolean>;
   readonly nativeThreadGeneration?: Ref.Ref<number>;
   readonly failResume?: boolean;
@@ -203,6 +339,9 @@ function makeTestAdapter(input: {
           providerSessionId: sessionInput.providerSessionId,
           providerSession,
           events: Stream.fromQueue(events),
+          ...(input.confirmsExecutionProfile === undefined
+            ? {}
+            : { confirmsExecutionProfile: input.confirmsExecutionProfile }),
           ...(input.backgroundTasksEndWithProcess === undefined
             ? {}
             : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
@@ -4951,22 +5090,36 @@ describe("orchestration v2 provider switching", () => {
   );
 
   // regression: AB#12873 a failed pre-prompt check lost the command result that woke a scheduled chat
+  // regression: AB#15580 an account check that did not answer refused the wake for good
   it.effect.each([
     {
+      check: "session",
       driver: CLAUDE_DRIVER,
       capabilities: ClaudeProviderCapabilitiesV2,
       modelSelection: CLAUDE_MODEL_SELECTION,
     },
-    {
+    ...(["session", "account"] as const).map((check) => ({
+      check,
       driver: ProviderDriverKind.make("antigravity"),
       capabilities: AcpProviderCapabilitiesV2,
       modelSelection: {
         instanceId: ProviderInstanceId.make("antigravity"),
         model: "gemini-4-neon",
       },
-    },
-  ])("delivers a scheduled $driver wake once after its first start fails", (provider) =>
+    })),
+  ])("delivers a scheduled $driver wake once after its first $check check fails", (provider) =>
     Effect.gen(function* () {
+      const ownerAnswers = yield* Ref.make(true);
+      const auto =
+        provider.check === "account"
+          ? yield* makeAutoAccount(
+              provider.driver,
+              provider.modelSelection,
+              Effect.flatMap(Ref.get(ownerAnswers), (answers) =>
+                answers ? Effect.succeed(true) : Effect.die(new Error("simulated check failure")),
+              ),
+            )
+          : undefined;
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const refuseStarts = yield* Ref.make(0);
       const runtimeStarts = yield* Ref.make<ReadonlyArray<string>>([]);
@@ -4980,6 +5133,7 @@ describe("orchestration v2 provider switching", () => {
           refuseStarts,
           beforePrompt: true,
           refusalCause: new AutoStartAccountUnanswered(),
+          ...(auto && { confirmsExecutionProfile: true }),
         }),
       ]);
       yield* Effect.gen(function* () {
@@ -5028,10 +5182,11 @@ describe("orchestration v2 provider switching", () => {
           dispatchMode: { type: "queue_after_active" },
           createdBy: "user",
           creationSource: "web",
+          ...(auto && { modelSelection: auto.decision.selection, autoRoute: auto.decision }),
         });
         const first = yield* waitForIdle(threadId);
         assert.equal(first.runs[0]?.status, "completed");
-        yield* Ref.set(refuseStarts, 1);
+        yield* auto ? Ref.set(ownerAnswers, false) : Ref.set(refuseStarts, 1);
         const text = "Command finished with exit code 0";
         yield* orchestrator.dispatch({
           type: "message.dispatch",
@@ -5047,10 +5202,12 @@ describe("orchestration v2 provider switching", () => {
         });
         const wake = (yield* waitForIdle(threadId)).runs[1]!;
         assert.equal(wake.status, "failed");
+        assert.lengthOf(yield* Ref.get(capturedTurns), 1);
         const plans = yield* networkRecoveryPlans(projections, yield* DateTime.now, true, threadId);
         assert.lengthOf(plans, 1);
         const retry = plans[0]!.command;
         assert.deepInclude(retry, { type: "prepared-run.retry", runId: wake.id, automatic: true });
+        yield* Ref.set(ownerAnswers, true);
 
         // The idle session can disappear while recovery waits for admission.
         yield* sessions.close(first.providerSessions[0]!.id);
@@ -5073,6 +5230,7 @@ describe("orchestration v2 provider switching", () => {
             SqlitePersistence.layerMemory,
             layerSwitchHarness({ name: "scheduled-wake-retry" }, registry, {
               retryThreadsAfterNetworkErrors: true,
+              ...(auto && { autoAccounts: auto.layer }),
             }),
           ),
         ),

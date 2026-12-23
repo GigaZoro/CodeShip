@@ -89,6 +89,19 @@ export class AutoAccountCheckOfflineError extends Schema.TaggedError<AutoAccount
   }
 }
 
+/**
+ * Raised before any prompt is sent when one of Auto's checks of the account it chose did not finish.
+ * That says nothing about the account, so a retry can pass; a check that answered "no" is a refusal.
+ */
+export class AutoStartAccountUnanswered extends Schema.TaggedError<AutoStartAccountUnanswered>()(
+  "AutoStartAccountUnanswered",
+  { detail: Schema.optional(Schema.String) },
+) {
+  override get message(): string {
+    return `Auto could not verify the active provider account: ${this.detail ?? "its account check did not finish."}`;
+  }
+}
+
 /** Whether the failure an error becomes is Auto's account check failing offline. */
 export function isAutoAccountCheckOffline(cause: unknown): boolean {
   return curatedCauseMessages(cause).failure?.detail === AUTO_ACCOUNT_CHECK_OFFLINE_FAILURE_DETAIL;

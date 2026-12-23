@@ -577,48 +577,53 @@ export const readClaudeSettingsCascade = Effect.fn("ClaudeSettingsCascade.read")
 );
 
 /**
- * The cascade's tiers for a Claude provider outside a turn, whose launch arguments may limit them,
- * move them or add --settings, or None when they are not all Claude Code applies (see
- * `unreadablePolicy`) or cannot be read. Without a folder, --settings is left out, since a relative
- * one names a file in a folder.
+ * The cascade's tiers under a provider's launch arguments, or None when they are not all Claude Code
+ * applies (see `unreadablePolicy`) or an argument is unusable. Fails when they could not be resolved.
+ * Without a folder, --settings is left out, since a relative one names a file in a folder.
  */
-export const readConfirmedClaudeSettings = Effect.fn("ClaudeSettingsCascade.readConfirmed")(
-  function* (input: {
-    readonly settings: ClaudeLaunchArgs;
-    readonly homePath: string;
-    readonly environment: NodeJS.ProcessEnv;
-    readonly cwd: string | null;
-    readonly fileSystem: FileSystem.FileSystem;
-    readonly path: Path.Path;
-  }) {
-    const { settings, ...location } = input;
-    const launchArgSettings =
-      location.cwd === null
-        ? Effect.undefined
-        : readClaudeLaunchArgSettings({ ...location, settings });
-    return yield* launchArgSettings.pipe(
-      Effect.flatMap((launchArgSettings) =>
-        readClaudeSettingsCascade({
-          ...location,
-          settingSources: claudeSettingSources(settings),
-          projectConfigRoot: claudeProjectConfigRoot(settings),
-          flagSettings:
-            launchArgSettings === undefined
-              ? undefined
-              : claudeSdkShapedSettings(launchArgSettings),
-        }),
-      ),
-      Effect.map((cascade) =>
-        cascade.unreadablePolicy === undefined ? Option.some(cascade.tiers) : Option.none(),
-      ),
-      Effect.catch((error) =>
-        Effect.logWarning("Claude's settings could not be read.", { reason: error.message }).pipe(
-          Effect.as(Option.none<ReadonlyArray<ClaudeSettingsTier>>()),
+export const confirmClaudeSettings = Effect.fn("ClaudeSettingsCascade.confirm")(function* (input: {
+  readonly settings: ClaudeLaunchArgs;
+  readonly homePath: string;
+  readonly environment: NodeJS.ProcessEnv;
+  readonly cwd: string | null;
+  readonly fileSystem: FileSystem.FileSystem;
+  readonly path: Path.Path;
+}) {
+  const { settings, ...location } = input;
+  const launchArgSettings =
+    location.cwd === null
+      ? Effect.undefined
+      : readClaudeLaunchArgSettings({ ...location, settings });
+  return yield* launchArgSettings.pipe(
+    Effect.flatMap((launchArgSettings) =>
+      readClaudeSettingsCascade({
+        ...location,
+        settingSources: claudeSettingSources(settings),
+        projectConfigRoot: claudeProjectConfigRoot(settings),
+        flagSettings:
+          launchArgSettings === undefined ? undefined : claudeSdkShapedSettings(launchArgSettings),
+      }),
+    ),
+    Effect.map((cascade) =>
+      cascade.unreadablePolicy === undefined ? Option.some(cascade.tiers) : Option.none(),
+    ),
+    Effect.catch((error) =>
+      Effect.logWarning("Claude's settings could not be read.", { reason: error.message }).pipe(
+        Effect.andThen(
+          error._tag === "ClaudeSettingsResolveError"
+            ? Effect.fail(error)
+            : Effect.succeed(Option.none<ReadonlyArray<ClaudeSettingsTier>>()),
         ),
       ),
-    );
-  },
-);
+    ),
+  );
+});
+
+/** `confirmClaudeSettings` for callers that treat a failed read as unconfirmed settings. */
+export const readConfirmedClaudeSettings = (input: Parameters<typeof confirmClaudeSettings>[0]) =>
+  confirmClaudeSettings(input).pipe(
+    Effect.orElseSucceed(() => Option.none<ReadonlyArray<ClaudeSettingsTier>>()),
+  );
 
 /**
  * The `env` the tiers give Claude Code, later tiers winning. Claude Code coerces each value as

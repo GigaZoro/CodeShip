@@ -21,7 +21,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
-import { autoProbeFailureReason, recoverAutoProbe } from "./autoProbe.ts";
+import { AUTO_START_CHECK_TIMEOUT, autoProbeFailureReason, failAutoProbe } from "./autoProbe.ts";
 import * as Equal from "effect/Equal";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -68,23 +68,12 @@ import {
   type ProviderMaintenanceCapabilities,
   latestProviderVersionCacheKeys,
 } from "@t3tools/provider-core/server/maintenanceResolver";
+import { AutoStartAccountUnanswered } from "@t3tools/provider-core/server/failure";
 import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 
 export type ProviderMaintenanceActionKind = "update";
-
-type WorkspaceFundingCheck = NonNullable<ProviderInstance["fundingForWorkspace"]>;
-type WorkspaceFundingInput = Parameters<WorkspaceFundingCheck>[0];
-type WorkspaceFunding = Effect.Success<ReturnType<WorkspaceFundingCheck>>;
-
-/** A fresh account check that did not finish says nothing about the account, so a retry can pass. */
-export class AutoStartAccountUnanswered extends Schema.TaggedError<AutoStartAccountUnanswered>()(
-  "AutoStartAccountUnanswered",
-  { detail: Schema.optional(Schema.String) },
-) {
-  override get message(): string {
-    return `Auto could not verify the active provider account: ${this.detail ?? "its account check did not finish."}`;
-  }
-}
+type WorkspaceFunding = NonNullable<ServerProvider["auth"]["funding"]>;
+type WorkspaceFundingInput = Parameters<NonNullable<ProviderInstance["fundingForWorkspace"]>>[0];
 
 export class ProviderRegistry extends Context.Service<
   ProviderRegistry,
@@ -103,12 +92,12 @@ export class ProviderRegistry extends Context.Service<
     /** Undefined means this driver has no native credential-owner check. */
     readonly confirmAutoCredentialOwner?: (
       provider: ServerProvider,
-    ) => Effect.Effect<boolean | undefined>;
-    /** Ranks accounts, where a check that gave no answer counts as "unknown". */
+    ) => Effect.Effect<boolean | undefined, AutoStartAccountUnanswered>;
+    /** Compares accounts, so it answers soon: "unknown" also covers a check that did not finish. */
     readonly fundingForWorkspace?: (
       input: WorkspaceFundingInput,
     ) => Effect.Effect<WorkspaceFunding>;
-    /** The chosen account's last check before its turn: one that gave no answer is not "unknown". */
+    /** The same check for the account a turn is about to start on, whose silence is not a refusal. */
     readonly observeAutoStartFunding?: (
       input: WorkspaceFundingInput,
     ) => Effect.Effect<WorkspaceFunding, AutoStartAccountUnanswered>;
@@ -234,9 +223,15 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
   (model.capabilities?.optionDescriptors?.length ?? 0) > 0;
 
 const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
-// The selected account's checks start the provider's CLI and can queue behind another refresh, so
-// they run well past 10 seconds on a loaded machine; a timeout fails the turn instead of waiting.
-const AUTO_START_ACCOUNT_TIMEOUT = "60 seconds";
+
+/** A probe that timed out or failed says nothing about the account, even with a kept login. */
+const accountCheckUnanswered = (row: ServerProvider) =>
+  row.enabled &&
+  row.installed &&
+  row.status !== "ready" &&
+  row.status !== "disabled" &&
+  (row.auth.status === "unknown" ||
+    (row.status === "error" && row.auth.status !== "unauthenticated"));
 
 function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): ServerProvider {
   return provider.workspaceSnapshots?.some((snapshot) => snapshot.cwd === cwd)
@@ -860,15 +855,19 @@ export const layer = Layer.effect(
     const confirmCredential = Effect.fn("ProviderRegistry.confirmCredential")(function* (
       instance: ProviderInstance,
       fingerprint: string,
+      limit: Duration.Input,
     ) {
       if (!instance.enabled || !instance.confirmCredentialOwner) return false;
       const confirmed = yield* instance
         .confirmCredentialOwner(fingerprint)
         .pipe(
-          Effect.timeout("8 seconds"),
-          Effect.catchCause(recoverAutoProbe("credential_owner", false)),
+          Effect.timeout(limit),
+          Effect.catchCause(failAutoProbe("credential_owner")),
+          Effect.annotateLogs("instanceId", instance.instanceId),
         );
-      return confirmed && (yield* isCurrentInstance(instance));
+      return (yield* isCurrentInstance(instance))
+        ? confirmed
+        : yield* new AutoStartAccountUnanswered({});
     });
 
     const bootInstances = yield* instanceRegistry.listInstances;
@@ -955,7 +954,8 @@ export const layer = Layer.effect(
                 // may contact a remote service to confirm the owner, so wait for their probe.
                 const fingerprint = saved.credentialFingerprint;
                 if (fingerprint && saved.streamOnly && placeholder?.expectedRateWindows?.length) {
-                  return confirmCredential(bootInstances[index]!, fingerprint).pipe(
+                  return confirmCredential(bootInstances[index]!, fingerprint, "8 seconds").pipe(
+                    Effect.orElseSucceed(() => false),
                     Effect.map((confirmed) => {
                       if (!confirmed) pendingBootUsage.delete(instanceId);
                       return hydrateCachedProvider({
@@ -2034,18 +2034,29 @@ export const layer = Layer.effect(
       readonly observedAt: number;
     };
     const workspaceReadings = new WeakMap<ServerProvider, FundingObservation[]>();
-    const readWorkspaceFunding = Effect.fn("ProviderRegistry.readWorkspaceFunding")(function* <E>(
-      input: WorkspaceFundingInput,
-      bounded: (check: ReturnType<WorkspaceFundingCheck>) => Effect.Effect<WorkspaceFunding, E>,
+    /** The account's latest row, unless its own check failed while another check of it ran. */
+    const answeredRow = Effect.fn("ProviderRegistry.answeredRow")(function* (
+      instanceId: ProviderInstanceId,
     ) {
+      const row = (yield* Ref.get(providersRef)).find((row) => row.instanceId === instanceId);
+      return row && accountCheckUnanswered(row) ? yield* new AutoStartAccountUnanswered({}) : row;
+    });
+    const readWorkspaceFunding = Effect.fn("ProviderRegistry.readWorkspaceFunding")(function* (
+      input: WorkspaceFundingInput,
+      limit: Duration.Input,
+    ): Effect.fn.Return<WorkspaceFunding, AutoStartAccountUnanswered> {
       const instance = yield* instanceRegistry.getInstance(input.provider.instanceId);
       if (!instance?.enabled || !instance.fundingForWorkspace) return "unknown";
-      const funding = yield* bounded(instance.fundingForWorkspace(input));
-      const current = (yield* Ref.get(providersRef)).find(
-        (row) => row.instanceId === input.provider.instanceId,
-      );
+      const funding = yield* instance
+        .fundingForWorkspace(input)
+        .pipe(
+          Effect.timeout(limit),
+          Effect.catchCause(failAutoProbe("workspace_funding")),
+          Effect.annotateLogs("instanceId", instance.instanceId),
+        );
+      if (!(yield* isCurrentInstance(instance))) return yield* new AutoStartAccountUnanswered({});
+      const current = yield* answeredRow(input.provider.instanceId);
       const matches =
-        instance === (yield* instanceRegistry.getInstance(input.provider.instanceId)) &&
         current?.enabled &&
         current.status === "ready" &&
         Equal.equals(current.auth, input.provider.auth) &&
@@ -2055,7 +2066,7 @@ export const layer = Layer.effect(
           current.models.find((model) => model.slug === input.model),
           input.provider.models.find((model) => model.slug === input.model),
         );
-      if (!matches || !current) return "unknown";
+      if (!matches) return "unknown";
       const prior = workspaceReadings.get(current) ?? [];
       const observedAt = DateTime.toEpochMillis(yield* DateTime.now);
       workspaceReadings.set(current, [
@@ -2122,12 +2133,11 @@ export const layer = Layer.effect(
           autoCatalogs.set(instance, readings);
           // A caller can leave while another admission still depends on the native result.
           yield* Effect.gen(function* () {
-            const scoped = yield* readCatalog
-              .call(instance, cwd)
-              .pipe(
-                Effect.timeout("8 seconds"),
-                Effect.catchCause(recoverAutoProbe("auto_catalog", null)),
-              );
+            const scoped = yield* readCatalog.call(instance, cwd).pipe(
+              Effect.timeout("8 seconds"),
+              Effect.catchCause(failAutoProbe("auto_catalog")),
+              Effect.orElseSucceed(() => null),
+            );
             const active = yield* instanceRegistry.getInstance(provider.instanceId);
             const at = DateTime.toEpochMillis(yield* DateTime.now);
             const owner = yield* live();
@@ -2226,7 +2236,7 @@ export const layer = Layer.effect(
           const source = buildSnapshotSource(instance);
           const fresh = yield* source.refresh.pipe(
             Effect.flatMap((row) => correlateSnapshotWithSource(source, row)),
-            Effect.timeout(AUTO_START_ACCOUNT_TIMEOUT),
+            Effect.timeout(AUTO_START_CHECK_TIMEOUT),
             Effect.catchCause((cause) => {
               if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
               const reason = autoProbeFailureReason(cause);
@@ -2239,14 +2249,7 @@ export const layer = Layer.effect(
             return yield* unanswered("instance replaced during refresh");
           if (!fresh.enabled || fresh.status !== "ready") {
             const details = { enabled: fresh.enabled, status: fresh.status };
-            // A probe that timed out or failed says nothing about the account, even with a kept login.
-            const probeFailed =
-              fresh.enabled &&
-              fresh.installed &&
-              fresh.status !== "disabled" &&
-              (fresh.auth.status === "unknown" ||
-                (fresh.status === "error" && fresh.auth.status !== "unauthenticated"));
-            return yield* probeFailed
+            return yield* accountCheckUnanswered(fresh)
               ? unanswered("account check unanswered", details, fresh.message)
               : unobserved("account not ready", details);
           }
@@ -2261,10 +2264,13 @@ export const layer = Layer.effect(
           if (!instance?.enabled) return false;
           if (!instance.confirmCredentialOwner) return undefined;
           const fingerprint = provider.usageLimits?.credentialFingerprint;
-          if (!fingerprint || !(yield* confirmCredential(instance, fingerprint))) return false;
-          const current = (yield* Ref.get(providersRef)).find(
-            (p) => p.instanceId === provider.instanceId,
-          );
+          if (!fingerprint)
+            return provider.usageLimits?.unavailable?.reason === "probeFailed"
+              ? yield* new AutoStartAccountUnanswered({})
+              : false;
+          if (!(yield* confirmCredential(instance, fingerprint, AUTO_START_CHECK_TIMEOUT)))
+            return false;
+          const current = yield* answeredRow(provider.instanceId);
           return (
             current?.enabled === true &&
             current.status === "ready" &&
@@ -2272,40 +2278,11 @@ export const layer = Layer.effect(
           );
         },
       ),
-      fundingForWorkspace: Effect.fn("ProviderRegistry.fundingForWorkspace")((input) =>
-        readWorkspaceFunding(input, (check) =>
-          check.pipe(
-            // Its driver has logged this one.
-            Effect.catchTags({
-              WorkspaceFundingUnanswered: () => Effect.succeed("unknown" as const),
-            }),
-            Effect.timeout("8 seconds"),
-            Effect.catchCause(recoverAutoProbe("workspace_funding", "unknown")),
-          ),
+      fundingForWorkspace: (input) =>
+        readWorkspaceFunding(input, "8 seconds").pipe(
+          Effect.orElseSucceed((): WorkspaceFunding => "unknown"),
         ),
-      ),
-      observeAutoStartFunding: Effect.fn("ProviderRegistry.observeAutoStartFunding")((input) =>
-        readWorkspaceFunding(input, (check) =>
-          check.pipe(
-            Effect.timeout(AUTO_START_ACCOUNT_TIMEOUT),
-            Effect.catchCause((cause) => {
-              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
-              return Effect.logWarning("provider auto-start funding check unanswered", {
-                instanceId: input.provider.instanceId,
-                reason: autoProbeFailureReason(cause),
-              }).pipe(
-                Effect.andThen(
-                  Effect.fail(
-                    new AutoStartAccountUnanswered({
-                      detail: "its funding check did not finish.",
-                    }),
-                  ),
-                ),
-              );
-            }),
-          ),
-        ),
-      ),
+      observeAutoStartFunding: (input) => readWorkspaceFunding(input, AUTO_START_CHECK_TIMEOUT),
       refresh: (provider?: ProviderDriverKind) =>
         refresh(provider).pipe(
           Effect.catchCause(recoverRefreshFailure),
