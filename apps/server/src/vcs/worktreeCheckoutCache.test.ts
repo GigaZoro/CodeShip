@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Fixtures drive git and cp directly and read raw stat data.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodePath from "node:path";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -47,6 +48,37 @@ const sh = (cwd: string, args: ReadonlyArray<string>) =>
     env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" },
   }).trim();
 
+// Holds every deletion under `prefix` until `release`, as a slow disk with a large folder does.
+const holdDeletions = (prefix: string) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const fsp = (NodeModule.createRequire(import.meta.url)("node:fs") as typeof import("node:fs"))
+        .promises;
+      const { rm } = fsp;
+      const gate = Promise.withResolvers<void>();
+      const deleted = Promise.withResolvers<void>();
+      fsp.rm = async (target, options) => {
+        if (!String(target).startsWith(prefix)) return rm(target, options);
+        await gate.promise;
+        await rm(target, options);
+        deleted.resolve();
+      };
+      NodeModule.syncBuiltinESMExports();
+      return { fsp, rm, gate, deleted };
+    }),
+    ({ fsp, rm, gate }) =>
+      Effect.sync(() => {
+        gate.resolve();
+        fsp.rm = rm;
+        NodeModule.syncBuiltinESMExports();
+      }),
+  ).pipe(
+    Effect.map(({ gate, deleted }) => ({
+      release: Effect.sync(() => gate.resolve()),
+      deleted: Effect.promise(() => deleted.promise),
+    })),
+  );
+
 const setup = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "worktree-checkout-cache-" });
@@ -91,6 +123,9 @@ const setup = Effect.gen(function* () {
   const cache = (yield* provide(
     makeWorktreeCheckoutCache({ cacheDir: worktreeCheckoutCacheDir, execute: driver.execute }),
   ))!;
+  // Both caches look for dead sessions as they start, which must not meet the ones a test plants.
+  yield* driver.clearWorktreeCheckoutCache;
+  yield* provide(cache.clear);
   const create = (name: string, refName = "main", fastCheckout = true) =>
     provide(
       driver.createWorktree(
@@ -112,12 +147,9 @@ const setup = Effect.gen(function* () {
     create,
     checkedOutWithGit,
     cacheDir: worktreeCheckoutCacheDir,
-    build: (worktreePath: string) => provide(cache.build(worktreePath, 0)),
+    build: (worktreePath: string) => provide(cache.build(worktreePath)),
     clear: provide(cache.clear),
-    makeFreshCache: () =>
-      provide(
-        makeWorktreeCheckoutCache({ cacheDir: worktreeCheckoutCacheDir, execute: driver.execute }),
-      ),
+    makeDriver: () => provide(makeGitVcsDriverCore()),
   };
 });
 
@@ -393,8 +425,8 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
             }),
         );
 
-        // Fresh cache creation sweeps legacy layouts while preserving the live sibling session.
-        yield* fixture.makeFreshCache();
+        // Clearing sweeps legacy layouts while preserving the live sibling session.
+        yield* fixture.clear;
         assert.isFalse(NodeFS.existsSync(legacyBucket));
         assert.isFalse(NodeFS.existsSync(legacyStaging));
         assert.isFalse(NodeFS.existsSync(legacyTrash));
@@ -405,7 +437,7 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
         const holderExited = new Promise<void>((resolve) => holder.once("exit", () => resolve()));
         holder.kill("SIGKILL");
         yield* Effect.promise(() => holderExited);
-        yield* fixture.makeFreshCache();
+        yield* fixture.clear;
         assert.isFalse(NodeFS.existsSync(liveDir));
         assert.isFalse(NodeFS.existsSync(liveLock));
 
@@ -429,7 +461,7 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
       const calls = yield* Effect.scoped(
         Effect.gen(function* () {
           const recorded = yield* recordSyncDiskCalls(fixture.cacheDir);
-          yield* fixture.makeFreshCache();
+          yield* fixture.clear;
           yield* fixture.build(stock);
           return [...recorded];
         }),
@@ -439,6 +471,22 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
       assert.isFalse(NodeFS.existsSync(dead));
       assert.isFalse(NodeFS.existsSync(`${dead}.lock`));
       assert.isTrue(NodeFS.existsSync(cacheEntry(fixture)));
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("starts Git without waiting for the sweep of dead sessions", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const dead = NodePath.join(fixture.cacheDir, "session-33333333-3333-4333-8333-333333333333");
+      NodeFS.mkdirSync(dead, { recursive: true });
+      const deletions = yield* holdDeletions(dead);
+
+      yield* fixture.makeDriver();
+      assert.isTrue(NodeFS.existsSync(dead));
+
+      yield* deletions.release;
+      yield* deletions.deleted;
+      assert.isFalse(NodeFS.existsSync(dead));
     }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
@@ -459,7 +507,7 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
         );
       }
 
-      yield* fixture.makeFreshCache();
+      yield* fixture.clear;
 
       assert.isFalse(NodeFS.existsSync(sessionDir("5")));
       assert.isFalse(NodeFS.existsSync(`${sessionDir("5")}.lock`));
