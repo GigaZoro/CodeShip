@@ -15303,7 +15303,7 @@ const catalog: MessageCatalog = {
   "Setting Visual Studio auto-continue": "Налаштування автоматичного продовження у Visual Studio",
   Settings: "Налаштування",
   "Settings · {section}": "Налаштування · {section}",
-  "Settings → Labs": "Налаштування → Лабораторія",
+  "Settings → Maintenance & about": "Налаштування → Обслуговування й інформація",
   "Settings are compared across the machines that are connected now.":
     "Налаштування порівнюються між комп’ютерами, підключеними зараз.",
   "Settings breadcrumb": "Навігація налаштувань",
@@ -15469,6 +15469,14 @@ const catalog: MessageCatalog = {
     other: "Показати ще {count} завершеного чату",
   },
   "Show {count} skipped": "Показати пропущені ({count})",
+  "Hide {count} tasks from the sidebar?\nEach task you can see on this page moves. You can change any task again from its menu.":
+    {
+      one: "Приховати {count} завдання з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
+      few: "Приховати {count} завдання з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
+      many: "Приховати {count} завдань з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
+      other:
+        "Приховати {count} завдання з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
+    },
   "Show {count} tasks in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.":
     {
       one: "Показувати {count} завдання у: {label}?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
