@@ -3,7 +3,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { render } from "../../../test/render";
 import { ApiCreditRows } from "./ApiCredits";
 import { BillingReview } from "./ApiCreditBilling";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 
 const fixture = {
@@ -161,6 +161,26 @@ it("distinguishes unlinked plans from spent credits and exposes loading, retry, 
   await expect
     .element(screen.getByText("Link an Anthropic Console organization", { exact: false }))
     .toBeVisible();
+});
+
+it("keeps keyboard focus on Refresh credits and ignores presses while credits load", async () => {
+  const onRefresh = vi.fn();
+  const props = { label: "Desk", rows: [], error: false, now, onRefresh };
+  await using screen = await render(<ApiCreditRows {...props} loading={false} />);
+  const refresh = screen.getByRole("button", { name: "Refresh credits" });
+  (refresh.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  expect(onRefresh).toHaveBeenCalledOnce();
+
+  await screen.rerender(<ApiCreditRows {...props} loading />);
+  await userEvent.keyboard("{Enter}");
+  expect(onRefresh).toHaveBeenCalledOnce();
+  await expect.element(refresh, { timeout: 2_000 }).toHaveFocus();
+  await expect.element(refresh, { timeout: 2_000 }).toHaveAttribute("aria-busy", "true");
+
+  await screen.rerender(<ApiCreditRows {...props} loading={false} />);
+  await userEvent.keyboard("{Enter}");
+  expect(onRefresh).toHaveBeenCalledTimes(2);
 });
 
 it("renders consolidated accounts without duplicating the plan name and shows paused credits", async () => {
