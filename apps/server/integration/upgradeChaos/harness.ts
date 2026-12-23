@@ -16,6 +16,7 @@ import {
   DESKTOP_UPDATE_RESUME_THREADS_MARKER_FILE,
 } from "@t3tools/contracts/desktopBootstrap";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 
 import { CHAOS_INSTANCE_ID, CHAOS_MODEL_ID } from "./protocol.ts";
 
@@ -95,10 +96,7 @@ export interface ChaosEnvironment extends AsyncDisposable {
 
 function readNdjson<A>(file: string): ReadonlyArray<A> {
   if (!NodeFS.existsSync(file)) return [];
-  return NodeFS.readFileSync(file, "utf8")
-    .split("\n")
-    .filter((line) => line.trim().length > 0)
-    .map((line) => JSON.parse(line) as A);
+  return readFinishedLines(file).map((line) => JSON.parse(line) as A);
 }
 
 function freePort(): Promise<number> {

@@ -524,9 +524,9 @@ describe("AntigravityAdapterV2 client file system", () => {
       const initialize = requests.find((request) => request.method === "initialize");
       // agy runs shell commands from its lexicographically first root, so attachments
       // must reach it through client reads, never as an extra workspace root.
-      assert.isUndefined(
-        requests.find((request) => request.method === "session/new")?.params?.additionalDirectories,
-      );
+      const sessionNew = requests.find((request) => request.method === "session/new");
+      assert.isDefined(sessionNew);
+      assert.isUndefined(sessionNew?.params?.additionalDirectories);
       assert.deepEqual(initialize?.params?.clientCapabilities?.fs, {
         readTextFile: true,
         writeTextFile: false,
@@ -3387,6 +3387,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
         const sessionNew = readFinishedLines(requestLog)
           .map((line) => JSON.parse(line) as { method?: string; params?: { _meta?: unknown } })
           .find((request) => request.method === "session/new");
+        assert.isDefined(sessionNew);
         const append = JSON.stringify(sessionNew?.params?._meta ?? null);
         // Identity stays per turn either way.
         assert.include(sent, "through the Antigravity harness, as gemini-test-low");
