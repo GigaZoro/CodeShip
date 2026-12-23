@@ -131,7 +131,8 @@ const CLAUDE_PRESENTATION = {
   displayName: "Claude",
   showInteractionModeToggle: true,
   reportsContextWindow: true,
-  expectedRateWindows: ["five_hour", "seven_day"],
+  // The one meter every plan reports. A plan with a session limit streams that meter as well.
+  expectedRateWindows: ["seven_day"],
 } as const;
 function toTitleCaseWords(value: string): string {
   const parts: Array<string> = [];

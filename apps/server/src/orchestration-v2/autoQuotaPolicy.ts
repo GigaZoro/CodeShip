@@ -168,11 +168,14 @@ export function quotaRanking(
   requestId?: string,
 ): QuotaRanking {
   const pools = new Map<string, number>();
+  const providers = new Map<string, number>();
   const rows = candidates.map((candidate, index) => {
     const { entitlement, route, facts, budgets } = candidate;
     const signature = quotaPoolSignature(candidate);
     const pool = pools.get(signature) ?? pools.size;
     pools.set(signature, pool);
+    const provider = providers.get(entitlement.driver) ?? providers.size;
+    providers.set(entitlement.driver, provider);
     // Aliases share one score so adding another login for the same allowance
     // cannot change its odds. Equivalent profiles keep catalog order.
     const tie = requestId
@@ -183,7 +186,7 @@ export function quotaRanking(
       signIn: facts.needsSignIn,
       sameDriver: entitlement.driver === reviewOfDriver,
       tierDistance: tierDistance?.(candidate) ?? 0,
-      expiringPlanResetMs: route.expiringPlanResetMs ?? null,
+      planResetMs: route.planResetMs ?? null,
       settled:
         facts.knownChargePath &&
         facts.acceptedContributionsLost === 0 &&
@@ -195,6 +198,7 @@ export function quotaRanking(
       prospective: facts.prospectiveContributionsLost,
       ...headroom(candidate),
       pool,
+      provider,
       starts: facts.flexibleStartsInEpoch,
       last: entitlement.key === null ? null : (facts.lastEntitlementStart ?? 0),
       tie,

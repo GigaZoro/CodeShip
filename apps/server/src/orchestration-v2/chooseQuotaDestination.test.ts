@@ -10,8 +10,9 @@ import { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderWorkflowParticipant } from "@t3tools/contracts/providerWorkflow";
 import type { ServerProvider } from "@t3tools/contracts/server";
-import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import { ClaudeSettings, DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import * as ModelCatalog from "@t3tools/provider-core/server/ModelCatalog";
+import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -23,6 +24,9 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as AccountRouting from "./AccountRouting.ts";
 import { buildAntigravityModelsFromSession } from "../provider/AntigravityProvider.ts";
+import { makePendingClaudeProvider } from "../provider/ClaudeProvider.ts";
+import { claudeRateLimitEventToUpdate } from "../provider/claudeUsageLimits.ts";
+import { CLAUDE_RATE_LIMIT_FRAMES } from "../provider/testFixtures/claudeRateLimitFrames.ts";
 import { BUNDLED_MODEL_MANIFEST, resolveProviderCatalog } from "../provider/ModelManifest.ts";
 import { resolveQuotaAwareAutoProfiles } from "@t3tools/shared/serverSettings";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1472,6 +1476,198 @@ it.effect(
       yield* sql`UPDATE orchestration_v2_projection_provider_turns SET completed_at = NULL WHERE provider_turn_id = 'turn'`;
       expect(yield* pick(720, 95, time(-2))).toMatchObject({ decision: { driver: a } });
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+type ClaudeFrame = (typeof CLAUDE_RATE_LIMIT_FRAMES)[keyof typeof CLAUDE_RATE_LIMIT_FRAMES];
+interface ClaudeReading {
+  readonly frame?: ClaudeFrame;
+  /** Percent, where the recorded one does not suit the test. */
+  readonly used?: number;
+  readonly resetHours: number;
+  readonly readAt?: number;
+  readonly sessionEndsAt?: number;
+}
+const decodeClaudeSettings = Schema.decodeSync(ClaudeSettings);
+
+/** Setup-token logins as they stand after one of the CLI's own events, moved to the test's clock. */
+const streamedClaudeAccounts = Effect.fn("test.streamedClaudeAccounts")(function* (
+  readings: Record<string, ClaudeReading>,
+) {
+  const { expectedRateWindows } = yield* makePendingClaudeProvider(
+    decodeClaudeSettings({ enabled: true }),
+  );
+  const accounts = Object.entries(readings).map(([id, reading]): ServerProvider => {
+    const seconds = (minutes: number) => (now + minutes * 60_000) / 1_000;
+    const frame = reading.frame ?? CLAUDE_RATE_LIMIT_FRAMES.weekly;
+    const resetsAt = seconds(reading.resetHours * 60);
+    const weekly = {
+      ...frame.unifiedWindows.seven_day,
+      resetsAt,
+      ...(reading.used === undefined ? {} : { utilization: reading.used / 100 }),
+    };
+    const sessionEndsAt =
+      reading.sessionEndsAt ?? ("five_hour" in frame.unifiedWindows ? 120 : undefined);
+    const event = {
+      ...frame,
+      ...("resetsAt" in frame ? { resetsAt } : {}),
+      unifiedWindows: {
+        ...frame.unifiedWindows,
+        seven_day: weekly,
+        ...(sessionEndsAt === undefined
+          ? {}
+          : { five_hour: { utilization: 0.2, resetsAt: seconds(sessionEndsAt) } }),
+      },
+    };
+    const usageLimits = applyUsageLimitsUpdate({
+      previous: undefined,
+      update: claudeRateLimitEventToUpdate(event, { overageIncluded: undefined })!,
+      checkedAt: time(reading.readAt ?? -5),
+    })!;
+    return {
+      ...provider(id),
+      driver: ProviderDriverKind.make("claudeAgent"),
+      models: [
+        {
+          slug: "claude-opus-5-5",
+          name: "Opus",
+          isCustom: false,
+          capabilities: {
+            optionDescriptors: [
+              {
+                id: "effort",
+                label: "Effort",
+                type: "select",
+                options: [{ id: "xhigh", label: "Extra high" }],
+              },
+            ],
+          },
+        },
+      ],
+      ...(expectedRateWindows ? { expectedRateWindows } : {}),
+      usageLimits: { ...usageLimits, credentialFingerprint: `provisional:${id}` },
+    };
+  });
+  return accounts;
+});
+const contextOf = (accounts: readonly ServerProvider[]) => ({
+  ...context,
+  providers: accounts,
+  executableInstanceIds: new Set(accounts.map((p) => p.instanceId)),
+  selections: accounts.map((p) => ({ instanceId: p.instanceId, model: p.models[0]!.slug })),
+  settings: {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: Object.fromEntries(
+      accounts.map((p) => [p.instanceId, { driver: p.driver, enabled: true }]),
+    ),
+  },
+});
+
+it.effect(
+  "spends the Claude account whose week ends first when plans stream only a weekly meter",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      // Readings of four real logins. Auto rotated through them while the first had 36 hours left.
+      const accounts = yield* streamedClaudeAccounts({
+        far: { used: 10, resetHours: 113 },
+        last: { used: 11, resetHours: 166 },
+        soon: { used: 1, resetHours: 36, readAt: -40 },
+        next: { used: 8, resetHours: 61 },
+      });
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
+      for (let job = 0; job < 4; job++) {
+        const chosen = yield* chooseQuotaDestination(contextOf(accounts), "interactive");
+        expect(chosen).toMatchObject({
+          kind: "selected",
+          decision: {
+            selection: { instanceId: "soon" },
+            reason: "upcoming_reset",
+            resetsAt: time(36 * 60),
+            inventory: "measured",
+          },
+        });
+        if (chosen.kind !== "selected") return;
+        expect(chosen.decision.comparisonUnavailable).toBeUndefined();
+        const { driver, entitlement, selection } = chosen.decision;
+        const payload = JSON.stringify({
+          modelSelection: selection,
+          autoRoute: { driver, entitlement, decidedAt: time(job - 4), workClass: "interactive" },
+        });
+        yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json)
+        VALUES (${`job-${job}`},'thread',${job + 1},${driver},${selection.instanceId},'pending',${time(job - 4)},${payload})`;
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect.each(Object.entries(CLAUDE_RATE_LIMIT_FRAMES))(
+  "compares Claude accounts and spends the one that resets first after a recorded event: %s",
+  ([, frame]) =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const accounts = yield* streamedClaudeAccounts({
+        later: { frame, resetHours: 113 },
+        soon: { frame, resetHours: 36 },
+      });
+      const chosen = yield* chooseQuotaDestination(contextOf(accounts), "interactive");
+      expect(chosen).toMatchObject({
+        kind: "selected",
+        decision: { selection: { instanceId: "soon" }, inventory: "measured" },
+      });
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "returns to an idle Claude account whose reading has aged or whose session has ended",
+  () =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const pick = (soon: ClaudeReading) =>
+        streamedClaudeAccounts({ soon, busy: { used: 20, resetHours: 120 } }).pipe(
+          Effect.flatMap((accounts) => chooseQuotaDestination(contextOf(accounts), "interactive")),
+        );
+      const first = { selection: { instanceId: "soon" }, reason: "upcoming_reset" };
+      // Only a turn renews these readings, so passing the account over would keep it idle.
+      for (const soon of [
+        { used: 60, resetHours: 36, readAt: -4 * 24 * 60 },
+        { used: 20, resetHours: 36, readAt: -6 * 60, sessionEndsAt: -60 },
+      ]) {
+        expect(yield* pick(soon)).toMatchObject({ kind: "selected", decision: first });
+      }
+      for (const spent of [92, 100]) {
+        expect(yield* pick({ used: spent, resetHours: 36 })).toMatchObject({
+          kind: "selected",
+          decision: { selection: { instanceId: "busy" } },
+        });
+      }
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("returns to an idle Claude account whose turn costs are already known", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const days = 4 * 24;
+    // The last seeded turn read the meter before it ended. Nothing has run on the account since.
+    const accounts = yield* streamedClaudeAccounts({
+      soon: { used: 60, resetHours: days + 36, readAt: -47.5 },
+      busy: { used: 20, resetHours: days + 60, readAt: days * 60 - 5 },
+    });
+    const idle = contextOf(accounts);
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
+    yield* seedRouteCosts({
+      ...idle,
+      selections: [{ ...idle.selections[0]!, options: [{ id: "effort", value: "xhigh" }] }],
+    });
+    expect(
+      yield* chooseQuotaDestination({ ...idle, nowMs: now + days * 3_600_000 }, "interactive"),
+    ).toMatchObject({
+      kind: "selected",
+      decision: { selection: { instanceId: "soon" }, reason: "upcoming_reset" },
+    });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
 it.effect("keeps the same Auto choice after 250 manual native starts on the winning account", () =>

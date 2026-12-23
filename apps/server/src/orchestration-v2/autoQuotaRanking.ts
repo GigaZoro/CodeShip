@@ -17,8 +17,8 @@ export interface QuotaRow {
   readonly sameDriver: boolean;
   /** Distance from the requested capability tier. Lower is closer. */
   readonly tierDistance: number;
-  /** A usable plan allowance that is lost at this final-day weekly reset. */
-  readonly expiringPlanResetMs: number | null;
+  /** When a usable plan allowance is lost at its weekly reset, however far away. */
+  readonly planResetMs: number | null;
   /** Nothing is pending or reserved on its pools, so a reading is current. */
   readonly settled: boolean;
   readonly accepted: number | null;
@@ -27,6 +27,8 @@ export interface QuotaRow {
   readonly room: number | null;
   /** Request-local ordinal for aliases drawing on the same set of meters. */
   readonly pool: number;
+  /** Request-local ordinal for accounts of the same provider. */
+  readonly provider: number;
   readonly starts: number;
   readonly last: number | null;
   readonly tie: number;
@@ -61,7 +63,7 @@ const HOUR = 3_600_000;
 /** Room after the forecast charge and the pending workflow must survive in every intersecting pool. */
 function usefulAutoQuotaReset(candidate: QuotaRow, time: AutoQuotaPolicyTime): number | null {
   const windows = candidate.budgets;
-  const reset = candidate.expiringPlanResetMs;
+  const reset = candidate.planResetMs;
   const weekly =
     reset !== null && reset > time.nowMs && reset - time.nowMs <= time.expiryHorizonMs
       ? reset
@@ -145,22 +147,34 @@ function byRoom(rows: QuotaRow[]) {
 
 // Equalize time to the first binding meter only when every remaining route has
 // comparable turn costs. Otherwise compare percentage points after commitments.
-function balanced(routes: QuotaRow[], time: AutoQuotaPolicyTime) {
+// Pools of one group share a score, and used-up pools still count toward it.
+function balanced(
+  routes: QuotaRow[],
+  pools: QuotaRow[],
+  groupOf: (row: QuotaRow) => number,
+  time: AutoQuotaPolicyTime,
+) {
+  const roomiest = (rows: QuotaRow[]) =>
+    minimum(rows, (row) => {
+      const known = pools.flatMap((p) =>
+        groupOf(p) === groupOf(row) && p.room !== null ? [p.room] : [],
+      );
+      return known.length ? -known.reduce((sum, room) => sum + room, 0) / known.length : 0;
+    });
   const arrivals = time.flexibleArrivalsPerHour;
+  const priced = pools.filter(
+    (r) => r.budgets?.length && r.budgets.every((w) => w.fixedPerHour !== null),
+  );
   if (
     arrivals === null ||
     !(arrivals > 0) ||
     time.epochStartMs > time.nowMs ||
-    routes.some(
-      (r) =>
-        !r.budgets?.length ||
-        r.budgets.some((w) => w.fixedPerHour === null || w.remaining <= w.reserved),
-    )
+    routes.some((r) => !priced.includes(r) || r.budgets!.some((w) => w.remaining <= w.reserved))
   ) {
-    return byRoom(routes);
+    return roomiest(routes);
   }
   const elapsedHours = (time.nowMs - time.epochStartMs) / HOUR;
-  const constraints = routes.map((r) =>
+  const constraints = priced.map((r) =>
     r.budgets!.map((w) => ({
       jobs: Math.max(0, w.remaining - w.reserved) + r.starts + w.fixedPerHour! * elapsedHours,
       fixed: w.fixedPerHour!,
@@ -170,25 +184,46 @@ function balanced(routes: QuotaRow[], time: AutoQuotaPolicyTime) {
     Math.max(0, Math.min(...constraints[index]!.map((p) => p.jobs * pace - p.fixed)));
   let low = 0;
   let high = Math.max(
-    ...constraints.flatMap((pools) => pools.map((p) => (arrivals + p.fixed) / p.jobs)),
+    ...constraints.flatMap((meters, i) =>
+      routes.includes(priced[i]!) ? meters.map((p) => (arrivals + p.fixed) / p.jobs) : [],
+    ),
   );
   for (let n = 0; n < 48; n++) {
     const mid = (low + high) / 2;
-    if (routes.reduce((sum, _, i) => sum + rate(i, mid), 0) >= arrivals) high = mid;
+    if (priced.reduce((sum, _, i) => sum + rate(i, mid), 0) >= arrivals) high = mid;
     else low = mid;
   }
-  const scores = routes.map((r, i) => {
-    const target = rate(i, high);
-    return target > 0 ? (r.starts + 1) / target : Infinity;
+  const scores = routes.map((route) => {
+    let starts = 1;
+    let target = 0;
+    for (const [i, pool] of priced.entries()) {
+      if (groupOf(pool) !== groupOf(route)) continue;
+      starts += pool.starts;
+      target += rate(i, high);
+    }
+    return target > 0 ? starts / target : Infinity;
   });
   const best = Math.min(...scores);
-  return byRoom(routes.filter((_, i) => scores[i]! <= best + Math.max(1, best) * 1e-9));
+  return roomiest(routes.filter((_, i) => scores[i]! <= best + Math.max(1, best) * 1e-9));
 }
 
-function tieBreak(rows: QuotaRow[]) {
+/** Rows of one group take a single turn between them. */
+function leastRecent(rows: QuotaRow[], pools: QuotaRow[], groupOf: (row: QuotaRow) => number) {
   // A route with no verifiable payer cannot claim to be the least recently used.
-  const recent = minimum(rows, (r) => r.last ?? Infinity);
+  const recent = minimum(rows, (row) => {
+    const known = pools.flatMap((p) =>
+      groupOf(p) === groupOf(row) && p.last !== null ? [p.last] : [],
+    );
+    return known.length ? Math.max(...known) : Infinity;
+  });
   return minimum(recent, (r) => r.tie)[0]!;
+}
+
+/** One route for each allowance, so its aliases answer once. */
+function onePerPool(rows: QuotaRow[]) {
+  return [...Map.groupBy(rows, (r) => r.pool).values()].map(
+    (group) => minimum(byRoom(group), (r) => r.tie)[0]!,
+  );
 }
 
 export function rankQuota(input: QuotaRanking) {
@@ -225,10 +260,10 @@ export function rankQuota(input: QuotaRanking) {
   routes = minimum(routes, (r) => r.tierDistance);
   const eligible = routes;
   const expiry = new Map<QuotaRow, number | null>();
+  const leastProspective = Math.min(...routes.map((r) => r.prospective ?? Infinity));
   if (!uncertain) {
     // Final-day plan allowance that would otherwise expire unused comes first,
     // but never for a draining route or one that costs a future workflow more.
-    const leastProspective = Math.min(...routes.map((r) => r.prospective ?? Infinity));
     for (const route of routes)
       expiry.set(
         route,
@@ -248,23 +283,53 @@ export function rankQuota(input: QuotaRanking) {
       "workflow_headroom",
     );
   }
-  const groups = Map.groupBy(routes, (r) => r.pool);
-  const representatives = [...groups.values()].map((group) => tieBreak(byRoom(group)));
-  routes = representatives;
-  const comparisonFailure =
-    routes.length > 1
-      ? uncertain
-        ? ("accepted_workflow" as const)
-        : routes.every((r) => r.room === null)
-          ? ("missing_budget" as const)
-          : undefined
-      : undefined;
-  if (routes.length > 1 && !comparisonFailure) narrow(balanced(routes, input), "depletion_balance");
-  const winner = tieBreak(routes);
-  if (routes.length > 1) {
+  routes = onePerPool(routes);
+  let comparisonFailure: "accepted_workflow" | "missing_budget" | undefined;
+  /** Keep the routes of the best group. `pools` is everything that counts toward a group. */
+  const choose = (groupOf: (row: QuotaRow) => number, pools: QuotaRow[]) => {
+    if (new Set(routes.map(groupOf)).size === 1) return;
+    if (uncertain) comparisonFailure = "accepted_workflow";
+    else if (routes.every((r) => r.room === null)) comparisonFailure = "missing_budget";
+    const best = comparisonFailure ? routes : balanced(routes, pools, groupOf, input);
+    const group = groupOf(leastRecent(best, pools, groupOf));
     decision.reason = comparisonFailure ? "provider_rotation" : "depletion_balance";
-    decision.alternative = routes.find((r) => r !== winner)!;
+    decision.alternative = routes.find((r) => groupOf(r) !== group)!;
+    routes = routes.filter((r) => groupOf(r) === group);
+  };
+  // Compare providers by all their accounts together, used-up ones included. The
+  // order in which one spends its accounts must not change its share of the work.
+  const siblings = eligible.filter(
+    (r) => r.room !== null && !routes.some((route) => route.pool === r.pool),
+  );
+  choose((r) => r.provider, [...routes, ...onePerPool(siblings)]);
+  if (!uncertain && routes.every((r) => (expiry.get(r) ?? null) === null)) {
+    // Another account of this provider can do the same work later, so spend first
+    // the one whose unused allowance is lost first.
+    const provider = routes[0]!.provider;
+    const due = onePerPool(
+      eligible.filter(
+        (r) =>
+          r.provider === provider &&
+          !r.draining &&
+          r.prospective === leastProspective &&
+          r.planResetMs !== null &&
+          r.planResetMs > input.nowMs &&
+          (r.room === null ? r.settled : r.room > 0),
+      ),
+    );
+    const accounts = [...due, ...routes.filter((r) => !due.some((d) => d.pool === r.pool))];
+    const first = minimum(accounts, (r) => (due.includes(r) ? r.planResetMs! : Infinity));
+    if (first.length < accounts.length) {
+      routes = first;
+      if (!comparisonFailure) {
+        decision.reason = "upcoming_reset";
+        decision.alternative = accounts.find((r) => !first.includes(r))!;
+        for (const r of due) expiry.set(r, r.planResetMs);
+      }
+    }
   }
+  choose((r) => r.pool, routes);
+  const winner = routes[0]!;
   const { reason, alternative } = decision;
   return {
     winner,

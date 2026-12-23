@@ -32,7 +32,8 @@ export type AutoQuotaRecovery =
 export interface AutoQuotaRoute {
   readonly selection: ModelSelection;
   readonly onCredits: boolean;
-  readonly expiringPlanResetMs?: number;
+  /** When this week's unused plan allowance is lost, however far away. */
+  readonly planResetMs?: number;
   readonly softDraining?: boolean;
   readonly recovery: AutoQuotaRecovery;
   readonly inventory: "measured" | "partial" | "unknown";
@@ -208,6 +209,14 @@ function hasCompleteInventory(provider: ServerProvider, model: string, nowMs: nu
           usageWindowScope(provider.driver, window) === "account" &&
           usageWindowAppliesToModel(provider, window, null),
       ),
+    ) &&
+    // Only a turn renews a stream. Age alone must not make unused allowance look
+    // spent, or no turn would ever return to the account.
+    limits.windows.every(
+      (window) =>
+        window.usedPercent > 99 ||
+        !usageWindowAppliesToModel(provider, window, model) ||
+        (remainingUsagePercent(limits, window, window.observedAt, nowMs) ?? 0) >= 1,
     )
   );
 }
@@ -366,14 +375,14 @@ export function autoQuotaCapacities(
               ? "measured"
               : "partial";
         }
-        const expiring =
+        const planReset =
           admission.onCredits || usingIncludedApiCredits
             ? null
-            : expiringPlanReset(observed, input.nowMs, admission.model);
+            : expiringPlanReset(observed, input.nowMs, admission.model, Infinity);
         routes.push({
           selection: { ...selection, model: admission.model },
           onCredits: admission.onCredits,
-          ...(expiring !== null ? { expiringPlanResetMs: expiring } : {}),
+          ...(planReset !== null ? { planResetMs: planReset } : {}),
           ...(!usingIncludedApiCredits &&
           softDrainingUsageWindow(observed, input.nowMs, admission.model)
             ? { softDraining: true }

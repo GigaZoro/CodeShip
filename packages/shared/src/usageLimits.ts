@@ -437,16 +437,26 @@ export const DEFAULT_SOFT_DRAIN_5H_PERCENT = 88;
 /** Default soft-drain threshold (%) for weekly quota windows. */
 export const DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT = 92;
 
-/** Only an explicit weekly reset can release the reserve. A fallback hold end is not a refill. */
+/** Only an explicit weekly reset within the horizon counts. A fallback hold end is not a refill. */
+function weeklyResetWithin(
+  provider: ServerProvider,
+  window: ServerProviderUsageWindow,
+  now: number,
+  horizonMs: number,
+): number | null {
+  if (window.kind !== "weekly" || window.usedPercent >= 100 || !isSubscriptionAccount(provider))
+    return null;
+  const reset = resetMillis(window);
+  return reset !== null && reset > now && reset - now <= horizonMs ? reset : null;
+}
+
+/** The weekly reset close enough to release the soft-drain reserve. */
 export function finalDayWeeklyReset(
   provider: ServerProvider,
   window: ServerProviderUsageWindow,
   now: number,
 ): number | null {
-  if (window.kind !== "weekly" || window.usedPercent >= 100 || !isSubscriptionAccount(provider))
-    return null;
-  const reset = resetMillis(window);
-  return reset !== null && reset > now && reset - now <= DAY ? reset : null;
+  return weeklyResetWithin(provider, window, now, DAY);
 }
 
 /** Headroom penalty applied per active concurrent run on an account to avoid dogpiling. */
@@ -535,7 +545,12 @@ export function softDrainingUsageWindow(
 }
 
 /** Rank only known, usable weekly allowance. Admission and funding checks still apply. */
-export function expiringPlanReset(provider: ServerProvider, now: number, model: string | null) {
+export function expiringPlanReset(
+  provider: ServerProvider,
+  now: number,
+  model: string | null,
+  horizonMs = DAY,
+) {
   const rated = liveRateWindows(provider, now);
   if (!rated || rated.limits.usageAllowed === false || rated.limits.unavailable) return null;
   let earliest: number | null = null;
@@ -543,9 +558,9 @@ export function expiringPlanReset(provider: ServerProvider, now: number, model: 
     if (!usageWindowAppliesToModel(provider, window, model)) continue;
     const remaining = rated.room(window);
     if (remaining === null) continue;
-    const reset = finalDayWeeklyReset(provider, window, now);
+    const reset = weeklyResetWithin(provider, window, now, horizonMs);
     // A turn is the only way to refresh a stream. Its age discount alone can reach
-    // zero before the final day, even with unused allowance in this same week.
+    // zero, even with unused allowance in this same week.
     if (remaining === 0 && !(rated.limits.streamOnly && reset !== null)) return null;
     if (reset !== null) earliest = Math.min(earliest ?? reset, reset);
   }

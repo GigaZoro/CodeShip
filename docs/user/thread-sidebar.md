@@ -977,12 +977,13 @@ model each provider offers at extra-high effort: Gemini Neon on Antigravity, Cla
 on Claude and GPT Astra on Codex. Other providers can participate with an eligible model
 from their own catalog. Naming a model or effort keeps that requirement.
 
-Auto reads the usage left and reset times of each account. It spends allowance that
-resets soonest first, so usage does not expire unused, and balances new work so providers
-run out together. In the last 24 hours before a weekly reset, even a partial reading
-can give that subscription priority. It keeps room for required workflow participants. With too little usage
-data to compare providers, it rotates through the eligible ones. The composer shows
-**Auto**, and **Auto · model** once Auto has chosen. The conversation shows the reason
+Auto reads the usage left and reset times of each account. If you have several accounts with
+one provider, it spends the one whose weekly allowance resets soonest first, so usage does
+not expire unused. Between providers, it balances new work by the usage left across all
+their accounts, so they run out together. In the last 24 hours before a weekly reset, that
+subscription comes before other providers too, even with a partial reading. Auto keeps room
+for required workflow participants. With too little usage data to compare providers, it
+rotates through the eligible ones. The composer shows **Auto**, and **Auto · model** once Auto has chosen. The conversation shows the reason
 for the choice and, when a reset affected it, the reset time. The thread keeps its
 provider for follow-ups; once it has run, it moves only for a usage limit, a hard
 failure or an MCP sign-in. A Claude thread with [saved

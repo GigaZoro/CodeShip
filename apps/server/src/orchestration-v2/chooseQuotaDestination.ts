@@ -812,7 +812,8 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       const measuredAt = Date.parse(window.observedAt ?? "");
       // Streams update inside turns. Neither an expired meter nor a completed
       // turn that saw a reading keeps an unpriced weekly balance pending.
-      const streamed = provider.usageLimits?.streamOnly && route.expiringPlanResetMs !== undefined;
+      const streamed = provider.usageLimits?.streamOnly && route.planResetMs !== undefined;
+      const priced = calibration !== null && route.inventory === "measured";
       const outstanding = new Set<string>();
       const active = new Set<string>();
       const started = new Set<string>();
@@ -828,7 +829,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
           streamed &&
           run.native_end &&
           (window.timeToResetMs === 0 ||
-            (!calibration && run.native_start && Date.parse(run.native_start) < measuredAt))
+            (!priced && run.native_start && Date.parse(run.native_start) < measuredAt))
         ) {
           started.add(run.run_id);
           continue;
