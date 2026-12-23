@@ -421,7 +421,8 @@ not download.
   Setup needs the main checkout path before it can write its markers.
   A managed checkout can also have `.t3/setup-done` and no installed packages after its last tools session.
   Open a new terminal in CodeShip or run the same setup command to recover its verified offline copy.
-  If recovery stops, preserve the files named `t3-idle-install-v1*` under `git rev-parse --absolute-git-dir` along with the checkout while investigating.
+  If the message names a folder that is in the way, move that folder out of the checkout and try again.
+  If recovery stops for another reason, preserve the files named `t3-idle-install-v1*` under `git rev-parse --absolute-git-dir` along with the checkout while investigating.
 - **Interrupted worktree setup.**
   On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.
   A retry also cleans up a recognized `.t3/setup-stage` from a completed or failed run.
