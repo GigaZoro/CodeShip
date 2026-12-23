@@ -13,7 +13,8 @@ export function MonitoringFixChatButton({ fixChat }: { readonly fixChat: Monitor
       type="button"
       size="xs"
       variant="outline"
-      disabled={fixChat.pending}
+      // A disabled button drops keyboard focus; `start` already ignores a press while pending.
+      aria-disabled={fixChat.pending}
       // Every weak point has this button, so its name says which one it fixes.
       aria-label={
         fixChat.pending
