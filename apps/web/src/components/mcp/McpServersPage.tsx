@@ -46,6 +46,7 @@ import {
 import type { McpFocus } from "../extensions/extensionsSearch";
 import { peerTargets, type PeerTarget } from "../extensions/peerTargets";
 import { usePeerReads } from "../extensions/usePeerReads";
+import { useRowChanges } from "../extensions/useRowChanges";
 import {
   MachinePicker,
   ProviderListSkeleton,
@@ -405,12 +406,19 @@ function ServerForm(props: {
     setSaving(busy);
     props.onBusyChange(busy);
   };
-  const submit = async (event: FormEvent) => {
+  const showErrors = (formElement: HTMLFormElement, next: typeof errors) => {
+    setErrors(next);
+    const invalid = new Set(Object.keys(next).map((name) => `${id}-${name}`));
+    const first = [...formElement.elements].find((element) => invalid.has(element.id));
+    if (first instanceof HTMLElement) first.focus();
+  };
+  const submit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (saving) return;
     if (stored === null) {
       const read = readMcpServerForm(form);
       if (!read.ok) {
-        setErrors(read.errors);
+        showErrors(event.currentTarget, read.errors);
         return;
       }
       setBusy(true);
@@ -435,7 +443,7 @@ function ServerForm(props: {
     } else {
       const read = readMcpServerEditForm(form, stored.settings);
       if (!read.ok) {
-        setErrors(read.errors);
+        showErrors(event.currentTarget, read.errors);
         return;
       }
       setBusy(true);
@@ -461,7 +469,7 @@ function ServerForm(props: {
 
   const field = (name: McpServerFormField) => ({
     id: `${id}-${name}`,
-    disabled: saving,
+    readOnly: saving,
     "aria-invalid": errors[name] !== undefined,
     "aria-describedby": `${id}-${name}-hint ${id}-${name}-error`,
   });
@@ -646,10 +654,17 @@ function ServerForm(props: {
         </div>
       </DialogPanel>
       <DialogFooter>
-        <Button type="button" variant="outline" disabled={saving} onClick={props.onClose}>
+        <Button
+          type="button"
+          variant="outline"
+          aria-disabled={saving}
+          onClick={() => {
+            if (!saving) props.onClose();
+          }}
+        >
           {t("Cancel")}
         </Button>
-        <Button type="submit" disabled={saving}>
+        <Button type="submit" aria-disabled={saving}>
           {saving ? <Spinner /> : null}
           {stored === null ? t("Add server") : t("Save")}
         </Button>
@@ -802,7 +817,7 @@ function ProviderMcpSection(props: {
       failed: read?._tag === "Failure",
     };
   });
-  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
+  const rows = useRowChanges(servers);
   const [wanted, setWanted] = useState<ReadonlyMap<string, WantedSwitch>>(new Map());
   const [refreshing, setRefreshing] = useState(false);
   const [dialog, setDialog] = useState<ServerDialogRequest | null>(null);
@@ -826,17 +841,6 @@ function ProviderMcpSection(props: {
     reportFailure: false,
   });
 
-  // Commands settle with a result instead of rejecting, so the row always clears.
-  const track = async <A,>(name: string, run: () => Promise<A>) => {
-    setPending((current) => new Set(current).add(name));
-    const outcome = await run();
-    setPending((current) => {
-      const next = new Set(current);
-      next.delete(name);
-      return next;
-    });
-    return outcome;
-  };
   const setWantedSwitch = (name: string, next: WantedSwitch | null) =>
     setWanted((current) => {
       const updated = new Map(current);
@@ -855,9 +859,10 @@ function ProviderMcpSection(props: {
   const handleSetEnabled = async (server: ProviderMcpServer, enabled: boolean) => {
     const listAt = servers.dataUpdatedAt;
     setWantedSwitch(server.name, { enabled, listAt: null });
-    const outcome = await track(server.name, () =>
-      setServerEnabled({ environmentId, input: { instanceId, name: server.name, enabled } }),
-    );
+    const outcome = await setServerEnabled({
+      environmentId,
+      input: { instanceId, name: server.name, enabled },
+    });
     if (outcome._tag !== "Success") {
       setWantedSwitch(server.name, null);
       reportFailure(
@@ -873,8 +878,10 @@ function ProviderMcpSection(props: {
     servers.refresh();
   };
   const handleRemove = async (server: ProviderMcpServer) => {
-    const outcome = await track(server.name, () =>
-      remove({ environmentId, input: { instanceId, name: server.name } }),
+    const outcome = await rows.change(
+      server.name,
+      () => remove({ environmentId, input: { instanceId, name: server.name } }),
+      servers.refresh,
     );
     if (outcome._tag !== "Success") {
       reportFailure(
@@ -884,7 +891,6 @@ function ProviderMcpSection(props: {
       );
       return;
     }
-    servers.refresh();
     toastManager.add({
       type: "success",
       title: t("Removed {server}", { server: serverLabel(server) }),
@@ -902,8 +908,10 @@ function ProviderMcpSection(props: {
     );
   };
   const handleSignOut = async (server: ProviderMcpServer) => {
-    const outcome = await track(server.name, () =>
-      signOut({ environmentId, input: { instanceId, name: server.name } }),
+    const outcome = await rows.change(
+      server.name,
+      () => signOut({ environmentId, input: { instanceId, name: server.name } }),
+      servers.refresh,
     );
     if (outcome._tag !== "Success") {
       reportFailure(
@@ -913,7 +921,6 @@ function ProviderMcpSection(props: {
       );
       return;
     }
-    servers.refresh();
     toastManager.add({
       type: "success",
       title: t("Signed out of {server}", { server: serverLabel(server) }),
@@ -933,7 +940,7 @@ function ProviderMcpSection(props: {
   };
 
   const actions = (server: ProviderMcpServer) => {
-    const busy = pending.has(server.name);
+    const busy = rows.isBusy(server.name) || wanted.get(server.name)?.listAt === null;
     const on = isOn(server);
     return (
       <>
@@ -973,9 +980,12 @@ function ProviderMcpSection(props: {
           <Button
             size="compact"
             variant="outline"
-            disabled={!canManage || busy}
+            disabled={!canManage}
+            aria-disabled={busy}
             aria-label={t("Sign in to {server}", { server: serverLabel(server) })}
-            onClick={() => setSigningIn(server)}
+            onClick={() => {
+              if (!busy) setSigningIn(server);
+            }}
           >
             {t("Sign in")}
           </Button>
@@ -984,9 +994,12 @@ function ProviderMcpSection(props: {
           <Button
             size="compact"
             variant="ghost"
-            disabled={!canManage || busy}
+            disabled={!canManage}
+            aria-disabled={busy}
             aria-label={t("Sign out of {server}", { server: serverLabel(server) })}
-            onClick={() => void handleSignOut(server)}
+            onClick={() => {
+              if (!busy) void handleSignOut(server);
+            }}
           >
             {t("Sign out")}
           </Button>
@@ -999,8 +1012,11 @@ function ProviderMcpSection(props: {
                   size="icon-xs"
                   variant="ghost"
                   aria-label={t("Edit {server}", { server: serverLabel(server) })}
-                  disabled={!canManage || busy}
-                  onClick={() => void handleEdit(server)}
+                  disabled={!canManage}
+                  aria-disabled={busy}
+                  onClick={() => {
+                    if (!busy) void handleEdit(server);
+                  }}
                 >
                   <PencilIcon />
                 </Button>
@@ -1017,8 +1033,11 @@ function ProviderMcpSection(props: {
                   size="icon-xs"
                   variant="ghost-destructive"
                   aria-label={t("Remove {server}", { server: serverLabel(server) })}
-                  disabled={!canManage || busy}
-                  onClick={() => setRemoving(server)}
+                  disabled={!canManage}
+                  aria-disabled={busy}
+                  onClick={() => {
+                    if (!busy) setRemoving(server);
+                  }}
                 >
                   <Trash2Icon />
                 </Button>
@@ -1118,8 +1137,10 @@ function ProviderMcpSection(props: {
                   size="icon-sm"
                   variant="ghost"
                   aria-label={t("Check {provider}'s MCP servers again", { provider: providerName })}
-                  disabled={refreshing}
-                  onClick={() => void handleRefresh()}
+                  aria-disabled={refreshing}
+                  onClick={() => {
+                    if (!refreshing) void handleRefresh();
+                  }}
                 >
                   {refreshing ? <Spinner /> : <RefreshCwIcon />}
                 </Button>
