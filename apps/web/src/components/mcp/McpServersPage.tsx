@@ -25,6 +25,7 @@ import {
 import { useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
+import { clearSearchOnEscape } from "~/lib/clearSearchOnEscape";
 import { readLocalApi } from "../../localApi";
 import { useEnvironmentQuery } from "../../state/query";
 import { serverEnvironment } from "../../state/server";
@@ -1344,11 +1345,11 @@ export function McpServersPanel(props: {
           size="sm"
           value={filter}
           onChange={(event) => setFilter(event.currentTarget.value)}
-          onKeyDown={(event) => {
-            if (event.key !== "Escape" || filter.length === 0) return;
-            event.preventDefault();
-            setFilter("");
-          }}
+          onKeyDown={(event) =>
+            clearSearchOnEscape(event, filter, () => {
+              setFilter("");
+            })
+          }
         />
       </InputGroup>
     </>

@@ -338,6 +338,23 @@ function restorable(
   };
 }
 
+/** For a setting that decides what is deleted: a reset never makes it delete sooner. */
+function restorableTo<K extends RestorableKey>(
+  page: RestorePage,
+  label: Message,
+  key: K,
+  reset: (current: UnifiedSettings[K]) => UnifiedSettings[K],
+): RestorableSettings {
+  return {
+    page,
+    keys: [key],
+    label,
+    changedLabels: (settings) =>
+      Equal.equals(settings[key], reset(settings[key])) ? [] : [t(label)],
+    patch: (settings) => ({ [key]: reset(settings[key]) }) as ScopedSettingsPatch,
+  };
+}
+
 const BACKGROUND_ACTIVITY_KEYS = [
   "backgroundActivity",
   "backgroundActivityProfile",
@@ -366,6 +383,11 @@ const BROWSER_DEFAULT_KEYS = [
   "browserCustomSearchUrl",
   "browserAutoShowFloatingPreview",
 ] as const satisfies ReadonlyArray<RestorableKey>;
+
+/** Null keeps forever. */
+function longerRetention(days: number | null, defaultDays: number | null): number | null {
+  return days === null || defaultDays === null ? null : Math.max(days, defaultDays);
+}
 
 const DEFAULT_IDLE_COMPACTION = globalIdleCompaction(DEFAULT_UNIFIED_SETTINGS);
 
@@ -415,7 +437,12 @@ export const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
     "confirmTerminalClose",
   ]),
   restorable("/settings/maintenance", msg("Workflows"), ["workflowsEnabled"]),
-  restorable("/settings/maintenance", msg("Skipped runs kept"), ["workflowSkippedRunsKept"]),
+  restorableTo(
+    "/settings/maintenance",
+    msg("Skipped runs kept"),
+    "workflowSkippedRunsKept",
+    (kept) => Math.max(kept, DEFAULT_UNIFIED_SETTINGS.workflowSkippedRunsKept),
+  ),
   restorable("/settings/maintenance", msg("Agent feedback"), ["agentFeedback"]),
   restorable("/settings/keybindings", msg("Quit shortcut"), ["confirmQuit"]),
   restorable("/settings/keybindings", msg("Keep running in the tray"), ["closeWindowToTray"]),
@@ -567,8 +594,13 @@ export const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/maintenance", msg("Memory limits for automated starts"), [
     "automatedStartMemoryGuard",
   ]),
-  restorable("/settings/maintenance", msg("Worktree cleanup"), ["worktreeCleanup"]),
-  restorable("/settings/maintenance", msg("Artifacts and logs"), ["storageCleanup"]),
+  restorableTo("/settings/maintenance", msg("Artifacts and logs"), "storageCleanup", (current) => ({
+    ...DEFAULT_UNIFIED_SETTINGS.storageCleanup,
+    toolOutputAfterDays: longerRetention(
+      current.toolOutputAfterDays,
+      DEFAULT_UNIFIED_SETTINGS.storageCleanup.toolOutputAfterDays,
+    ),
+  })),
   restorable("/settings/source-control", msg("Worktree location"), ["worktreesDirectory"]),
   restorable("/settings/source-control", msg("Fast worktree checkout"), ["fastWorktreeCheckout"]),
   restorable("/settings/source-control", msg("Submodules"), ["worktreeSubmodules"]),

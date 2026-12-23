@@ -207,6 +207,36 @@ describe("i18n-diff-gate", () => {
     });
   });
 
+  it.each([
+    ["t() first", "A", "B"],
+    ["tn() first", "B", "A"],
+  ])(
+    "needs plural forms for a counted message both t() and tn() use, %s",
+    (_order, plain, plural) => {
+      withTempWorkspace((dir) => {
+        writeFile(dir, `apps/web/src/${plain}.tsx`, 't("{count} days", { count: 2 });');
+        writeFile(dir, `apps/web/src/${plural}.tsx`, 'tn(age, "{count} day", "{count} days");');
+        const check = (entry) => {
+          writeFile(
+            dir,
+            "packages/client-runtime/src/i18n/locales/uk.ts",
+            `const catalog = {\n  "{count} days": ${entry},\n};\n\nexport default catalog;`,
+          );
+          return NodeChildProcess.spawnSync(
+            process.execPath,
+            [CATALOG_SCRIPT_PATH, "check", "--cwd", dir, "--source-dir", "apps/web/src"],
+            { encoding: "utf8" },
+          );
+        };
+        const forms = check(
+          '{ "one": "{count} день", "few": "{count} дні", "many": "{count} днів", "other": "{count} дня" }',
+        );
+        expect(forms.status, forms.stderr).toBe(0);
+        expect(check('"{count} дні"').stderr).toContain("plural message needs forms");
+      });
+    },
+  );
+
   it("compares an explicit source locale file against multiple target locales", () => {
     withTempWorkspace((dir) => {
       writeFile(dir, "locales/en.json", JSON.stringify({ greeting: "Hello", save: "Save" }));

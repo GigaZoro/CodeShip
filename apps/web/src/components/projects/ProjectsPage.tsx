@@ -8,6 +8,7 @@ import {
   type ProjectThreadState,
 } from "@t3tools/client-runtime/state/thread-status";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import { clearSearchOnEscape } from "~/lib/clearSearchOnEscape";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import {
   scopedProjectKey,
@@ -522,12 +523,12 @@ export function ProjectsPage() {
                   setTypedQuery(event.currentTarget.value);
                   updateSearch({ q: event.currentTarget.value });
                 }}
-                onKeyDown={(event) => {
-                  if (event.key !== "Escape" || query.length === 0) return;
-                  event.preventDefault();
-                  setTypedQuery("");
-                  updateSearch({ q: undefined });
-                }}
+                onKeyDown={(event) =>
+                  clearSearchOnEscape(event, query, () => {
+                    setTypedQuery("");
+                    updateSearch({ q: undefined });
+                  })
+                }
               />
             </InputGroup>
             <Button size="sm" variant="outline" onClick={() => updateSearch({ defaults: true })}>
