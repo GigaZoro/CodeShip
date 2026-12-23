@@ -107,10 +107,14 @@ const FUNCTION_HEADER_AT = new RegExp(
   "uy",
 );
 // These read what a substitution captured and print none of it. `((` stands for arithmetic.
-const SILENT_TEST = /^(?:(?:\[\[?|test|case)(?=\s|$)|\(\()/u;
+const SILENT_TEST = /^(?:\[\[(?=[\s(]|$)|(?:\[|test|case)(?=\s|$)|\(\()/u;
+// `[[ text =~ pattern ]]` keeps the parts it matched in these, the last two in zsh.
+const MATCHED_TEXT_VARIABLES = ["BASH_REMATCH", "MATCH", "match"];
 // These print variables their text does not name.
 const PRINTS_ANY_VARIABLE =
-  /^(?:printenv\b|env$|(?:export|declare|typeset|readonly|local)(?:\s+-\w*[pn]\w*(?:\s.*)?)?$|set$)/u;
+  /^(?:printenv\b|env$|(?:export|declare|typeset|readonly|local)(?:\s+-(?=\w*[pn])\w+(?:\s.*)?)?$|set$)/u;
+// Any program run later can read what these export, by a name such as `process.env.URL`.
+const EXPORTS_VARIABLES = /^(?:export|(?:declare|typeset|readonly|local)\s(?:.*\s)?-\w*x)/u;
 const EXPANDED_VARIABLE = /\$(?:\{#?)?([A-Za-z_]\w*)/gu;
 const IDENTIFIER = /[A-Za-z_]\w*/gu;
 // A variable a command is run with, as in `TITLE=x bash -c '...'`.
@@ -143,14 +147,14 @@ function splitTopLevelShellCommands(
 ): ReadonlyArray<TopLevelShellSegment> {
   const segments: Array<TopLevelShellSegment> = [];
   const scanState = createShellScanState(script, work);
-  const lastConditionalEnd = script.lastIndexOf("]]");
   let current = "";
   let rawCurrent = "";
   let quote: "'" | '"' | null = null;
   let atWordBoundary = true;
   // Whether `current` holds only whitespace, so the next word is a command's first.
   let atCommandStart = true;
-  let inConditional = false;
+  // The last character of the `[[ ... ]]` being read. Nothing up to it separates commands.
+  let conditionalEnd = -1;
   const pendingHeredocs: Array<{
     readonly delimiter: string;
     readonly stripTabs: boolean;
@@ -298,15 +302,9 @@ function splitTopLevelShellCommands(
         continue;
       }
     }
-    if (inConditional) {
-      const closes = atWordBoundary && /^\]\](?=[\s;&|)]|$)/u.test(script.slice(index, index + 3));
-      if (closes) {
-        inConditional = false;
-        index = appendRange(index, index + 1);
-      } else {
-        appendRange(index, index);
-        atWordBoundary = /[\s(]/u.test(char);
-      }
+    if (index <= conditionalEnd) {
+      appendRange(index, index);
+      atWordBoundary = /[\s;&|<>()]/u.test(char);
       continue;
     }
     if (atCommandStart && !/\s/u.test(char)) {
@@ -318,10 +316,13 @@ function splitTopLevelShellCommands(
         atWordBoundary = true;
         continue;
       }
-      if (/^\[\[\s/u.test(script.slice(index, index + 3)) && index < lastConditionalEnd) {
-        inConditional = true;
-        index = appendRange(index, index + 1);
-        continue;
+      if (/^\[\[[\s(]/u.test(script.slice(index, index + 3))) {
+        const end = scanBalancedShellGroup(script, index + 2, "[[", "]]", 0, scanState);
+        if (end !== undefined) {
+          conditionalEnd = end;
+          index = appendRange(index, index + 1);
+          continue;
+        }
       }
     }
     if (char === "(") {
@@ -526,7 +527,12 @@ function wordsSinkOf(
   output: OutputSink,
   work: ShellScanWork,
 ): OutputSink {
-  if (isCreateCommandCode(code) || SILENT_TEST.test(code)) return SILENT;
+  if (isCreateCommandCode(code)) return SILENT;
+  if (SILENT_TEST.test(code)) {
+    return code.startsWith("[[") && code.includes("=~")
+      ? { printed: false, variables: MATCHED_TEXT_VARIABLES }
+      : SILENT;
+  }
   const variables = shellAssignmentNames(outer, work);
   return variables === undefined ? output : { printed: false, variables };
 }
@@ -605,6 +611,11 @@ function markPrintedVariables(commands: ReadonlyArray<AtomicShellCommand>): void
     writersOf.get(command.words)?.push(command);
   }
   if (writersOf.size === 0) return;
+  const exported = new Set(
+    commands.flatMap(({ code }) =>
+      EXPORTS_VARIABLES.test(code) ? Array.from(code.matchAll(IDENTIFIER), ([name]) => name) : [],
+    ),
+  );
   const seen = new Set<string>();
   const printing = commands.filter(({ words }) => words.printed);
   for (let command = printing.pop(); command !== undefined; command = printing.pop()) {
@@ -617,9 +628,13 @@ function markPrintedVariables(commands: ReadonlyArray<AtomicShellCommand>): void
       for (const sink of writersOf.keys()) sink.printed = true;
       return;
     }
+    const mentioned = Array.from(raw.matchAll(IDENTIFIER), ([name]) => name);
     const names = raw.includes("((")
-      ? Array.from(raw.matchAll(IDENTIFIER), ([name]) => name)
-      : Array.from(raw.matchAll(EXPANDED_VARIABLE), ([, name = ""]) => name);
+      ? mentioned
+      : [
+          ...Array.from(raw.matchAll(EXPANDED_VARIABLE), ([, name = ""]) => name),
+          ...mentioned.filter((name) => exported.has(name)),
+        ];
     for (const name of names) {
       if (seen.has(name)) continue;
       seen.add(name);

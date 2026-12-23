@@ -283,6 +283,31 @@ describe("commandLine", () => {
     expect(shellAssignmentNames(command)).toEqual(names);
   });
 
+  it("reads a heredoc opener after an escaped <", () => {
+    expect(parseShellHeredocOpener("echo \\<<<EOF", 7)).toMatchObject({ delimiter: "EOF" });
+  });
+
+  it.each([
+    ["a spaced closer", "[[ -n a ]]; b", "]; b"],
+    ["a closer right after a group", "[[ (-n a)]]; b", "]; b"],
+    ["a closer right before a redirect", "[[ -n a ]]>log; b", "]>log"],
+    ["a word that ends in the closer", "[[ a]] == a ]]; b", "]; b"],
+    ["a quoted closer", "[[ -n ' ]] ' ]]; b", "]; b"],
+    ["a closer in a comment", "[[ -n a && # ]] it's\n -n b ]]; b", "]; b"],
+    ["a closer in a substitution", "[[ -n $(c ]] ) ]]; b", "]; b"],
+    ["a pattern that holds a list", "[[ a =~ (a|b) && b ]]; b", "]; b"],
+  ])("closes a conditional at its own closing word: %s", (_name, script, rest) => {
+    expect(scanBalancedShellGroup(script, 2, "[[", "]]")).toBe(script.indexOf(rest));
+  });
+
+  it.each([
+    ["a list", "[[ -n a; git push; [[ -n b ]]"],
+    ["a background job", "[[ -n a & git push ]]"],
+    ["no closing word", "[[ -n a]]"],
+  ])("finds no end for a conditional a shell would reject: %s", (_name, script) => {
+    expect(scanBalancedShellGroup(script, 2, "[[", "]]")).toBeUndefined();
+  });
+
   it("strips an array assignment as one word when expansions are allowed", () => {
     expect(
       stripLeadingShellCommandPrefixes("names=(a b) git push", { allowUnquotedExpansions: true }),
@@ -294,12 +319,7 @@ describe("commandLine", () => {
     expect(normalizeCommandCwd("   \t\n  ")).toBeUndefined();
     expect(normalizeCommandCwd(42)).toBeUndefined();
     expect(extractCommandCwd({ cwd: "  ", workdir: " /repo/work " })).toBe("/repo/work");
-    expect(
-      extractCommandCwd({ workingDirectory: "  ", cwd: "/repo/fallback" }, [
-        "workingDirectory",
-        "cwd",
-      ]),
-    ).toBe("/repo/fallback");
+    expect(extractCommandCwd({ workingDirectory: "/repo/camel" })).toBe("/repo/camel");
     expect(extractCommandCwd({ cwd: "\t\n", workdir: "" })).toBeUndefined();
     expect(extractCommandCwd(undefined)).toBeUndefined();
   });

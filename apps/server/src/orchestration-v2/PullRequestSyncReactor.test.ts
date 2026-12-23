@@ -64,6 +64,7 @@ const PROJECT_ID = ProjectId.make("sync-project");
 const HOSTILE_REPEATS = 40_000;
 const HOSTILE_CPU_BUDGET_MS = 2_000;
 const BASH_SHARDS = 4;
+const GENERATED_SCRIPTS = 400;
 
 type SyncCommand = Extract<
   OrchestrationCommand,
@@ -2893,6 +2894,11 @@ describe("PullRequestSyncReactor", () => {
       ["unterminated quote after pairs", (n) => `${'"" '.repeat(n)}"`],
       ["unclosed arrays", (n) => "a=(".repeat(n)],
       ["unclosed conditionals", (n) => `${"[[ ".repeat(n)} ]]`],
+      ["conditionals cut off by a list", (n) => `${"[[ a\n".repeat(n)}; ]]`],
+      ["groups in a conditional", (n) => `[[ ${"(a) ".repeat(n)}]]; git push`],
+      ["closed conditionals", (n) => `${"[[ (a)]]\n".repeat(n)}git push`],
+      ["a long declaration flag", (n) => `export -${"n".repeat(n)}!; git push`],
+      ["declaration flags", (n) => `declare ${"-a ".repeat(n)}; git push`],
       ["here-strings", (n) => `${"cat <<< a\n".repeat(n)}git push`],
       ["heredocs", (n) => `${"cat <<A\nx\nA\n".repeat(n)}git push`],
       ["nested substitutions", (n) => `${"echo $(".repeat(n)}git push${")".repeat(n)}`],
@@ -2946,6 +2952,13 @@ describe("PullRequestSyncReactor", () => {
       ["a multi-line array", "a=(\n git push\n)"],
       ["a conditional", "[[ a < b && ( a == a ) ]]"],
       ["a regular expression", '[[ "a b" =~ (a|x) ]]'],
+      ["a regular expression with a separator", "[[ 'a;b' =~ (a;b) ]]"],
+      ["a conditional closed right after its group", "[[ (-n a)]]"],
+      ["a conditional opened right before its group", "[[(-n a) ]]"],
+      ["a conditional redirected right after it closes", "[[ -n a ]]>/dev/null"],
+      ["a conditional with a word ending in ]]", "[[ a]] == a* ]]"],
+      ["a conditional with a comment", "[[ -n a && # ]] it's\n -n b ]]"],
+      ["a heredoc after an escaped <", "echo \\<<<EOF\nit's (( git push\nEOF"],
       ["a comment", "# it's <<EOF git push"],
       ["an ANSI-C string", "x=$'it\\'s'"],
       ["a default value", "x=${y:-a b}"],
@@ -3062,6 +3075,16 @@ describe("PullRequestSyncReactor", () => {
         .map(({ output }) => ({ output, rejected: !output.endsWith("\u0001") }));
     }, Effect.scoped);
 
+    /** Runs each script as `runInBash` does and tells which of them ran `git push origin main`. */
+    const runPushes = Effect.fnUntraced(function* (scripts: ReadonlyArray<string>) {
+      // The stub writes past any capture around it, straight to the shard's output.
+      const runs = yield* runInBash(
+        scripts.map((script) => `exec 9>&1\n${script}\nwait`),
+        { git: "printf '<%s>' \"$*\" >&9" },
+      );
+      return runs.map((run) => ({ ...run, pushed: run.output.includes("<push origin main>") }));
+    });
+
     it.effect(
       "finds a push exactly where bash runs one, after every prelude and in every host",
       () =>
@@ -3075,16 +3098,12 @@ describe("PullRequestSyncReactor", () => {
             })),
           );
 
-          // The stub writes past any capture around it, straight to the shard's output.
-          const runs = yield* runInBash(
-            cases.map(({ pushes }) => `exec 9>&1\n${pushes}`),
-            { git: "printf '<%s>' \"$*\" >&9" },
-          );
+          const runs = yield* runPushes(cases.map(({ pushes }) => pushes));
 
           const mismatches = cases.flatMap(({ name, runs: expected, pushes, echoes }, index) => {
             const run = runs[index]!;
             if (run.rejected) return [];
-            const ran = run.output.includes("<push origin main>");
+            const ran = run.pushed;
             return [
               ...(ran === expected ? [] : [`bash disagrees with the matrix: ${name}`]),
               ...(run.output.includes("<push>") ? [`the prelude pushed: ${name}`] : []),
@@ -3097,6 +3116,83 @@ describe("PullRequestSyncReactor", () => {
           const rejected = runs.filter((run) => run.rejected).length;
           assert.isBelow(rejected, cases.length / 5);
         }).pipe(Effect.provide(NodeServices.layer)),
+    );
+
+    // Constructs that succeed, with `gap` between their last word and what closes them.
+    const closers: ReadonlyArray<readonly [string, (gap: string) => string]> = [
+      ["a conditional", (gap) => `[[ (-n a)${gap}]]`],
+      ["an arithmetic command", (gap) => `(( 1${gap}))`],
+      ["a subshell", (gap) => `(true${gap})`],
+      ["a nested subshell", (gap) => `((true); (true)${gap})`],
+      ["a group", (gap) => `{ true;${gap}}`],
+      ["an if", (gap) => `if true; then true;${gap}fi`],
+      ["a loop", (gap) => `for i in a; do true;${gap}done`],
+      ["a case", (gap) => `case a in a) true;;${gap}esac`],
+      ["a function", (gap) => `f() { true;${gap}}`],
+      ["an array", (gap) => `a=(b${gap})`],
+      ["a captured command", (gap) => `x=$(true${gap})`],
+      ["a quoted captured command", (gap) => `x="$(true${gap})"`],
+      ["a process substitution", (gap) => `cat <(true${gap})`],
+    ];
+
+    it.effect("finds the push after every construct, however tightly that construct closes", () =>
+      Effect.gen(function* () {
+        const scripts = closers.flatMap(([, build]) =>
+          ["", " "].flatMap((gap) =>
+            ["", " ", ">/dev/null", " </dev/null"].flatMap((redirect) =>
+              [";", "\n", "&&", "|", "&"].map(
+                (joiner) => `${build(gap)}${redirect}${joiner}git push origin main`,
+              ),
+            ),
+          ),
+        );
+
+        const runs = yield* runPushes(scripts);
+
+        assert.deepStrictEqual(
+          scripts.filter(
+            (script, index) =>
+              !runs[index]!.pushed || !PullRequestSyncReactor.isPushCommand(script),
+          ),
+          [],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    );
+
+    it.effect("finds every push bash runs in generated scripts", () =>
+      Effect.gen(function* () {
+        // The same scripts on every run, so a failure names one that can be run again.
+        let state = 14_818;
+        const pick = <A>(options: ReadonlyArray<A>): A => {
+          state = (Math.imul(state, 1_664_525) + 1_013_904_223) >>> 0;
+          return options[Math.floor((state / 2 ** 32) * options.length)]!;
+        };
+        const nested = hosts.filter(
+          // An unbalanced `)` still ends a substitution early.
+          ([name]) => name !== ARITHMETIC_HOST && name !== "a case branch",
+        );
+        const leaf = () => {
+          const [, build] = pick(closers.filter(([name]) => name !== "a case"));
+          return pick([build(pick(["", " "])), pick(preludes)[1], "git push origin main"]);
+        };
+        const list = (depth: number): string => {
+          const command = () =>
+            depth === 0 || pick([true, false])
+              ? leaf()
+              : inHost(pick(nested)[1], "", list(depth - 1));
+          return `${command()}\n${command()}`;
+        };
+        const scripts = Array.from({ length: GENERATED_SCRIPTS }, () => list(3));
+
+        const runs = yield* runPushes(scripts);
+
+        const ran = scripts.filter((_, index) => runs[index]!.pushed);
+        assert.isAbove(ran.length, GENERATED_SCRIPTS / 4);
+        assert.deepStrictEqual(
+          ran.filter((script) => !PullRequestSyncReactor.isPushCommand(script)),
+          [],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
     );
 
     const LIST = "gh pr list --head feat --json url --jq '.[].url'";
@@ -3113,6 +3209,13 @@ describe("PullRequestSyncReactor", () => {
         `if [[ -z "$(${LIST})" || -n "$FORCE" ]]; then gh pr create --fill; fi`,
         "silent",
       ],
+      [
+        "a [[ guard closed right after its group",
+        `[[ (-n "$(${LIST})")]] || gh pr create --fill`,
+        "silent",
+      ],
+      ["a redirected [[ guard", `[[ -n "$(${LIST})" ]]>/dev/null || gh pr create --fill`, "silent"],
+      ["a matching guard", `[[ "$(${LIST})" =~ .+ ]] || gh pr create --fill`, "silent"],
       ["a test guard", `test -n "$(${LIST})" || gh pr create --fill`, "silent"],
       ["an arithmetic guard", `(( $(${COUNT}) == 0 )) && gh pr create --fill`, "silent"],
       [
@@ -3168,6 +3271,21 @@ describe("PullRequestSyncReactor", () => {
       [
         "an exported variable printed by printenv",
         `export A="$(${LIST})"; printenv A; [ -n "$A" ] || gh pr create --fill`,
+        "prints",
+      ],
+      [
+        "an exported variable printed by another program",
+        `export A="$(${LIST})"; awk 'BEGIN { print ENVIRON["A"] }'; [ -n "$A" ] || gh pr create --fill`,
+        "prints",
+      ],
+      [
+        "text matched by a guard",
+        `[[ "$(${LIST})" =~ .+ ]] || gh pr create --fill; echo "\${BASH_REMATCH[0]}"`,
+        "prints",
+      ],
+      [
+        "a listing after a conditional closed right after its group",
+        `gh pr create --fill; [[ (-n a)]]; echo "$(${LIST})"`,
         "prints",
       ],
       [

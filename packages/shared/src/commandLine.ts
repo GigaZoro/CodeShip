@@ -59,12 +59,7 @@ export function joinCommandLine(words: ReadonlyArray<string>): string {
     .join(" ");
 }
 
-const DEFAULT_COMMAND_CWD_KEYS = [
-  "cwd",
-  "workdir",
-  "working_directory",
-  "workingDirectory",
-] as const;
+const COMMAND_CWD_KEYS = ["cwd", "workdir", "working_directory", "workingDirectory"] as const;
 
 /** Normalizes a provider-supplied command working directory, dropping blank values. */
 export function normalizeCommandCwd(value: unknown): string | undefined {
@@ -74,13 +69,10 @@ export function normalizeCommandCwd(value: unknown): string | undefined {
 }
 
 /** Extracts the first non-blank working directory string from a tool input record. */
-export function extractCommandCwd(
-  record: unknown,
-  keys: ReadonlyArray<string> = DEFAULT_COMMAND_CWD_KEYS,
-): string | undefined {
+export function extractCommandCwd(record: unknown): string | undefined {
   if (typeof record !== "object" || record === null || Array.isArray(record)) return undefined;
   const obj = record as Readonly<Record<string, unknown>>;
-  for (const key of keys) {
+  for (const key of COMMAND_CWD_KEYS) {
     const cwd = normalizeCommandCwd(obj[key]);
     if (cwd !== undefined) return cwd;
   }
@@ -113,12 +105,13 @@ export interface ShellHeredocOpener {
 
 /** Parses a POSIX heredoc opener (`<<EOF`, `<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`). */
 export function parseShellHeredocOpener(script: string, index: number): ShellHeredocOpener | null {
-  // `<<<` is a here-string at each of its characters, so its last two are no heredoc opener.
+  // `<<<` is a here-string at each of its characters, so its last two are no heredoc opener. In
+  // `\<<<EOF` the first `<` is plain text and a heredoc follows it.
   if (
     script[index] !== "<" ||
     script[index + 1] !== "<" ||
     script[index + 2] === "<" ||
-    script[index - 1] === "<"
+    (script[index - 1] === "<" && script[index - 2] !== "\\")
   ) {
     return null;
   }
@@ -206,6 +199,7 @@ export interface ShellScanState {
   /** Counted from the script's end, so one state also serves every suffix of the script. */
   readonly closeParenFromEnd: number;
   readonly closeBraceFromEnd: number;
+  readonly closeConditionalFromEnd: number;
   readonly backtickFromEnd: number;
   readonly singleQuoteFromEnd: number;
   /** Remaining loop steps allowed across unsuccessful scans, guaranteeing strict O(N) runtime. */
@@ -221,6 +215,7 @@ export function createShellScanState(
   return {
     closeParenFromEnd: script.length - script.lastIndexOf(")"),
     closeBraceFromEnd: script.length - script.lastIndexOf("}"),
+    closeConditionalFromEnd: script.length - script.lastIndexOf("]]"),
     backtickFromEnd: script.length - script.lastIndexOf("`"),
     singleQuoteFromEnd: script.length - script.lastIndexOf("'"),
     failedStepsRemaining: Math.max(script.length * 2, 16_384),
@@ -350,20 +345,25 @@ export function scanArithmeticGroupEnd(
 }
 
 /**
- * Scans a balanced POSIX shell group (`$(...)`, `${...}`, `<(...)`, `>(...)`, `((...))`) starting
- * after its opening delimiter; returns its closing index or `undefined` when unclosed or capped.
+ * Scans a shell group (`$(...)`, `${...}`, `<(...)`, `>(...)`, `((...))`, `[[ ... ]]`) starting
+ * after its opening delimiter; returns the index of its last character or `undefined` when unclosed
+ * or capped. `]]` closes only as a word of its own, so `)]]` and `]]>log` close and `a]]` does not.
  */
 export function scanBalancedShellGroup(
   input: string,
   bodyStart: number,
-  open: "(" | "{",
-  close: ")" | "}",
+  open: "(" | "{" | "[[",
+  close: ")" | "}" | "]]",
   depth = 0,
   state: ShellScanState = createShellScanState(input),
   arithmetic = false,
 ): number | undefined {
   if (depth > MAX_SUBST_SCAN_DEPTH) return undefined;
-  const lastCloseFromEnd = close === ")" ? state.closeParenFromEnd : state.closeBraceFromEnd;
+  const lastCloseFromEnd = {
+    ")": state.closeParenFromEnd,
+    "}": state.closeBraceFromEnd,
+    "]]": state.closeConditionalFromEnd,
+  }[close];
   if (input.length - bodyStart < lastCloseFromEnd) return undefined;
   if (open === "(" && !arithmetic) {
     const arithmeticEnd = scanArithmeticGroupEnd(input, bodyStart - 1, depth, state);
@@ -441,7 +441,7 @@ export function scanBalancedShellGroup(
       }
       continue;
     }
-    if (open === "(" && !arithmetic && ch === "#" && atWordBoundary) {
+    if (open !== "{" && !arithmetic && ch === "#" && atWordBoundary) {
       const lineEnd = input.indexOf("\n", index);
       if (lineEnd === -1) {
         spend(input.length - index);
@@ -483,7 +483,7 @@ export function scanBalancedShellGroup(
         continue;
       }
     }
-    if (open === "(" && !arithmetic && (ch === "<" || ch === ">") && input[index + 1] === "(") {
+    if (open !== "{" && !arithmetic && (ch === "<" || ch === ">") && input[index + 1] === "(") {
       const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1, state);
       if (end === undefined) return fail();
       index = end;
@@ -518,6 +518,15 @@ export function scanBalancedShellGroup(
       index = end;
       atWordBoundary = false;
       continue;
+    }
+    if (open === "[[") {
+      // A shell accepts neither here, so the text is no conditional: its commands stay commands.
+      if (ch === ";" || (ch === "&" && input[index - 1] !== "&" && input[index + 1] !== "&")) {
+        return fail();
+      }
+      if (atWordBoundary && /^\]\](?=[\s;&|()<>]|$)/u.test(input.slice(index, index + 3))) {
+        return index + 1;
+      }
     }
     if (ch === open) {
       nesting += 1;

@@ -795,12 +795,7 @@ export function nestedToolCallFromEnvelope(
           : typeof permissionDenied?.command === "string"
             ? permissionDenied.command
             : "<unknown command>";
-      const workingDirectory = extractCommandCwd(args, [
-        "workingDirectory",
-        "cwd",
-        "workdir",
-        "working_directory",
-      ]);
+      const workingDirectory = extractCommandCwd(args);
       return {
         callId: nestedCallId,
         toolCall: {
@@ -1615,12 +1610,7 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
           let turnItem: OrchestrationV2TurnItem;
           switch (toolCall.type) {
             case "shell": {
-              const shellCwd = extractCommandCwd(unknownRecord(toolCall.args), [
-                "workingDirectory",
-                "cwd",
-                "workdir",
-                "working_directory",
-              ]);
+              const shellCwd = extractCommandCwd(toolCall.args);
               turnItem = {
                 ...base,
                 type: "command_execution",

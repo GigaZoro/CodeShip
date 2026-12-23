@@ -281,12 +281,7 @@ export function openCodeToolTurnItem(
   switch (openCodeToolProjectionKind(tool.name)) {
     case "command_execution": {
       const exitCode = recordNumber(tool.completedMetadata, "exit", "exitCode");
-      const cwd = extractCommandCwd(input, [
-        "workdir",
-        "cwd",
-        "working_directory",
-        "workingDirectory",
-      ]);
+      const cwd = extractCommandCwd(input);
       return {
         ...base,
         type: "command_execution",
