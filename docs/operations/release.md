@@ -50,8 +50,10 @@ jobs gets no runner. When every pool stays empty, the release run fails and name
 attempts cannot make GitHub provide a Mac.
 
 GitHub allows `GITHUB_TOKEN` 1,000 requests an hour for all workflows of the repository together, so a
-step that waits must ask rarely. The release run and its three builds take under half of them, and
-they wait out a refusal for the quota.
+step that waits must ask rarely. The release run and its three builds take at most about half of them
+while they wait for a Mac, and the steps that wait for a Mac or for `Sign` ask again when GitHub
+refuses a request for the quota. Any other step of these runs fails at such a refusal, and the
+half-hourly schedule continues the release.
 
 A build run takes its input from the published release, never from whoever starts it, and checks that
 it runs on that release's tag. `Sign` runs no packaged code and uses a hosted Intel image, so the
