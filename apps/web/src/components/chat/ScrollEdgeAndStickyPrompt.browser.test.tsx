@@ -26,6 +26,7 @@ import { emulateMediaFeatures } from "../../../test/emulatedMedia";
 import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
 import { makeThreadFixture } from "~/test-fixtures";
 import { MessagesTimeline } from "./MessagesTimeline";
+import type { TimelineNavigation, TimelineViewport } from "./timelineViewport";
 import { Sidebar, SidebarContent, SidebarGroup, SidebarProvider } from "../ui/sidebar";
 import { ScrollArea } from "../ui/scroll-area";
 
@@ -159,6 +160,40 @@ function makeMessageEntry(id: string, role: "user" | "assistant", text: string):
       streaming: false,
     },
   };
+}
+
+function makeLongTurnEntries(promptText: string): Entry[] {
+  return [
+    makeMessageEntry("user-1", "user", promptText),
+    ...Array.from({ length: 18 }, (_, index) =>
+      makeMessageEntry(
+        `assistant-${index}`,
+        "assistant",
+        `Step ${index + 1}: inspecting layout metrics and verifying scroll range behavior across surfaces.\n\nAdditional details for block ${index + 1} so the timeline overflows comfortably.`,
+      ),
+    ),
+  ];
+}
+
+/** The mounted timeline's scroller, once its initial end scroll has landed. */
+async function overflowingScroller(listRef: TimelineProps["listRef"]): Promise<HTMLElement> {
+  return await vi.waitFor(() => {
+    const node = listRef.current?.getScrollableNode() as HTMLElement | undefined;
+    expect(node).toBeDefined();
+    expect(node!.scrollHeight).toBeGreaterThan(node!.clientHeight + 200);
+    expect(node!.scrollTop).toBeGreaterThan(100);
+    return node!;
+  });
+}
+
+async function stickyPromptButton(container: Element): Promise<HTMLButtonElement> {
+  return await vi.waitFor(() => {
+    const button = container.querySelector<HTMLButtonElement>(
+      "[data-sticky-current-prompt] button",
+    );
+    expect(button).not.toBeNull();
+    return button!;
+  });
 }
 
 function buildUnifiedPatch(lineCount: number): string {
@@ -592,16 +627,7 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     await page.viewport(1280, 800);
     const props = makeTimelineProps();
     const promptText = "Refactor timeline scroll shadows and add a one-line sticky prompt header";
-    const entries: Entry[] = [
-      makeMessageEntry("user-1", "user", promptText),
-      ...Array.from({ length: 18 }, (_, index) =>
-        makeMessageEntry(
-          `assistant-${index}`,
-          "assistant",
-          `Step ${index + 1}: inspecting layout metrics and verifying scroll range behavior across surfaces.\n\nAdditional details for block ${index + 1} so the timeline overflows comfortably.`,
-        ),
-      ),
-    ];
+    const entries = makeLongTurnEntries(promptText);
 
     let idleScrollListeners = 0;
     {
@@ -633,21 +659,14 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     // Working mode + scroll-edge shadow + sticky prompt add zero extra JS scroll listeners.
     expect(workingScrollListeners).toBe(idleScrollListeners);
 
-    const scroller = await vi.waitFor(() => {
-      const node = workingProps.listRef.current?.getScrollableNode() as HTMLElement | undefined;
-      expect(node).toBeDefined();
-      expect(node!.scrollHeight).toBeGreaterThan(node!.clientHeight + 200);
-      expect(node!.scrollTop).toBeGreaterThan(100);
-      return node!;
-    });
+    const scroller = await overflowingScroller(workingProps.listRef);
     const shadow = screen.container.querySelector<HTMLElement>('[data-scroll-edge-shadow="top"]');
     expect(shadow).not.toBeNull();
 
     // Pre-visit 0, 260, and 520 so LegendList mounts and measures row heights across the full 0..520 span before measuring CLS.
     await act(() => {
-      scroller.dispatchEvent(
-        new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }),
-      );
+      // Follow lets go of the initial end scroll in the app; this mount has no follow hook.
+      workingProps.listRef.current!.cancelScroll();
       scroller.scrollTop = 0;
       scroller.dispatchEvent(new Event("scroll"));
     });
@@ -818,18 +837,16 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
 
   it("keeps CLS 0 and preserves reading position when a turn finishes without input or after an interrupted sticky-prompt jump", async () => {
     await page.viewport(1280, 800);
-    const props = makeTimelineProps();
+    let viewport: TimelineViewport | null = null;
+    const props: Omit<TimelineProps, "timelineEntries"> = {
+      ...makeTimelineProps(),
+      onViewportAttach: (attached) => {
+        viewport = attached;
+        return () => {};
+      },
+    };
     const promptText = "Keep visible assistant rows anchored when the working row disappears";
-    const entries: Entry[] = [
-      makeMessageEntry("user-1", "user", promptText),
-      ...Array.from({ length: 18 }, (_, index) =>
-        makeMessageEntry(
-          `assistant-${index}`,
-          "assistant",
-          `Step ${index + 1}: inspecting layout metrics and verifying scroll range behavior across surfaces.\n\nAdditional details for block ${index + 1} so the timeline overflows comfortably.`,
-        ),
-      ),
-    ];
+    const entries = makeLongTurnEntries(promptText);
 
     const renderWorking = (isWorking: boolean) => (
       <MessagesTimeline
@@ -845,13 +862,7 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
       container: sizedContainer(300, 760),
     });
 
-    const scroller = await vi.waitFor(() => {
-      const node = props.listRef.current?.getScrollableNode() as HTMLElement | undefined;
-      expect(node).toBeDefined();
-      expect(node!.scrollHeight).toBeGreaterThan(node!.clientHeight + 200);
-      expect(node!.scrollTop).toBeGreaterThan(100);
-      return node!;
-    });
+    const scroller = await overflowingScroller(props.listRef);
 
     const scrollTo = async (offset: number, expectedText: string) => {
       await act(() => {
@@ -865,11 +876,9 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     };
 
     const shadow = screen.container.querySelector<HTMLElement>('[data-scroll-edge-shadow="top"]')!;
-    // Leave the initial end-anchored scroll via user input so LegendList clears its initialScroll target.
+    // Follow lets go of the initial end scroll in the app; this mount has no follow hook.
     await act(() => {
-      scroller.dispatchEvent(
-        new WheelEvent("wheel", { deltaY: -120, bubbles: true, cancelable: true }),
-      );
+      props.listRef.current!.cancelScroll();
     });
     await scrollTo(0, "Step 1:");
     await scrollTo(260, "Step 4:");
@@ -933,48 +942,36 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     // Baseline: turn completion at scrollTop 520 without prior pointer input (hadRecentInput=false).
     await assertZeroShiftTurnCompletion();
 
-    // Case 1: animated sticky-prompt jump interrupted by body-focused PageDown before scrollend.
-    await screen.rerender(renderWorking(true));
-    await scrollTo(520, "Step 7:");
-    const bodyInterruptButton = await vi.waitFor(() => {
-      const button = screen.container.querySelector<HTMLButtonElement>(
-        "[data-sticky-current-prompt] button",
-      );
-      expect(button).not.toBeNull();
-      return button!;
-    });
-    // Programmatic click starts the animated jump without setting Chrome's 500ms hadRecentInput mask.
-    await act(() => {
-      bodyInterruptButton.click();
-    });
-    await act(() => {
+    const assertInterruptedJumpKeepsPosition = async (interrupt: () => void) => {
+      await screen.rerender(renderWorking(true));
+      await scrollTo(520, "Step 7:");
+      const button = await stickyPromptButton(screen.container);
+      // Programmatic click starts the animated jump without setting Chrome's 500ms hadRecentInput mask.
+      await act(() => {
+        button.click();
+      });
+      await act(() => {
+        interrupt();
+        scroller.scrollTop = 520;
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      await vi.waitFor(() => {
+        expect(props.listRef.current!.getState().scroll).toBe(520);
+        expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
+      });
+      await assertZeroShiftTurnCompletion();
+    };
+
+    // Case 1: a scroll key heard on the body, where the sticky header's click can leave focus.
+    await assertInterruptedJumpKeepsPosition(() => {
       document.body.dispatchEvent(
         new KeyboardEvent("keydown", { key: "PageDown", bubbles: true, cancelable: true }),
       );
-      scroller.scrollTop = 520;
-      scroller.dispatchEvent(new Event("scroll"));
     });
-    await vi.waitFor(() => {
-      expect(props.listRef.current!.getState().scroll).toBe(520);
-      expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
-    });
-    await assertZeroShiftTurnCompletion();
 
-    // Case 2: animated sticky-prompt jump interrupted by trailing overlay-scrollbar press before scrollend.
-    await screen.rerender(renderWorking(true));
-    await scrollTo(520, "Step 7:");
-    const scrollbarInterruptButton = await vi.waitFor(() => {
-      const button = screen.container.querySelector<HTMLButtonElement>(
-        "[data-sticky-current-prompt] button",
-      );
-      expect(button).not.toBeNull();
-      return button!;
-    });
-    await act(() => {
-      scrollbarInterruptButton.click();
-    });
-    const scrollerRect = scroller.getBoundingClientRect();
-    await act(() => {
+    // Case 2: a press on the trailing overlay scrollbar.
+    await assertInterruptedJumpKeepsPosition(() => {
+      const scrollerRect = scroller.getBoundingClientRect();
       scroller.dispatchEvent(
         new PointerEvent("pointerdown", {
           bubbles: true,
@@ -984,13 +981,64 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
           pointerType: "mouse",
         }),
       );
-      scroller.scrollTop = 520;
-      scroller.dispatchEvent(new Event("scroll"));
     });
-    await vi.waitFor(() => {
-      expect(props.listRef.current!.getState().scroll).toBe(520);
-      expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
+
+    // Case 3: a timeline command, as the composer's PageUp and PageDown send.
+    await assertInterruptedJumpKeepsPosition(() => {
+      viewport!.navigate({ releasesFollow: true });
     });
-    await assertZeroShiftTurnCompletion();
+  });
+
+  it("finishes an upward jump while an embedded frame has focus, then hears that frame's scrolls again", async () => {
+    await page.viewport(1280, 800);
+    const navigations: TimelineNavigation[] = [];
+    const props: Omit<TimelineProps, "timelineEntries"> = {
+      ...makeTimelineProps(),
+      onViewportAttach: (viewport) =>
+        viewport.subscribe((navigation) => navigations.push(navigation)),
+    };
+    await using screen = await render(
+      <MessagesTimeline
+        {...props}
+        isWorking
+        topFadeEnabled
+        timelineEntries={makeLongTurnEntries("Jump past an embedded frame")}
+      />,
+      { container: sizedContainer(300, 760) },
+    );
+    const scroller = await overflowingScroller(props.listRef);
+    const scrollTo = async (offset: number) => {
+      await act(() => {
+        scroller.scrollTop = offset;
+      });
+      await vi.waitFor(() => expect(props.listRef.current!.getState().scroll).toBe(offset));
+    };
+    await act(() => {
+      props.listRef.current!.cancelScroll();
+    });
+    await scrollTo(520);
+
+    // Focus stands in for the pointer resting on the frame: either one marks its input as unseen.
+    const frame = document.createElement("iframe");
+    frame.style.cssText = "position: absolute; top: 0; width: 10px; height: 10px";
+    scroller.append(frame);
+    frame.focus({ preventScroll: true });
+    expect(document.activeElement).toBe(frame);
+
+    const button = await stickyPromptButton(screen.container);
+    navigations.length = 0;
+    {
+      using jumpEnd = trackScrollEndAt(scroller, 0);
+      await act(() => {
+        button.click();
+      });
+      await vi.waitFor(() => expect(jumpEnd.settled()).toBe(true));
+    }
+    expect(navigations).toEqual([{ source: "command", releasesFollow: true }]);
+
+    await scrollTo(520);
+    navigations.length = 0;
+    await scrollTo(400);
+    expect(navigations).toEqual([{ source: "scroll" }]);
   });
 });
