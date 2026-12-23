@@ -2534,6 +2534,8 @@ export const OrchestrationV2ProviderFailure = Schema.Struct({
   /** The cause's error tags with their codes, statuses and exit status, when `message` is generic. No message text. */
   detail: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_024))),
   verificationUrl: Schema.optionalKey(GoogleAccountVerificationUrl),
+  /** A person cancelled this worktree setup, so only a person starts it again. */
+  cancelledByPerson: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2ProviderFailure = typeof OrchestrationV2ProviderFailure.Type;
 

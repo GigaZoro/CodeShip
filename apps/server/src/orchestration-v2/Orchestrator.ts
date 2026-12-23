@@ -1708,22 +1708,27 @@ function delegatedTaskTerminalStatus(
   }
 }
 
-/**
- * Failed worktree setup keeps the queue held so queued messages cannot start in the project checkout.
- * A run that started had its worktree, so ending it later is not a failed setup.
- */
+/** A run that started had its worktree, so ending it later is not a failed setup. */
+const endedBeforeWorktree = (run: OrchestrationV2Run): boolean =>
+  (run.status === "failed" || run.status === "interrupted") &&
+  run.startedAt === null &&
+  run.workspacePreparation?.type === "worktree";
+
+/** Failed worktree setup keeps the queue held so queued messages cannot start in the project checkout. */
 function worktreeSetupPending(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
 ): boolean {
-  return (
-    projection.thread.worktreePath === null &&
-    projection.runs.some(
-      (run) =>
-        (run.status === "failed" || run.status === "interrupted") &&
-        run.startedAt === null &&
-        run.workspacePreparation?.type === "worktree",
-    )
-  );
+  return projection.thread.worktreePath === null && projection.runs.some(endedBeforeWorktree);
+}
+
+/** The latest run, when it failed or was stopped before its worktree existed. */
+function latestRunWithoutWorktree(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+): OrchestrationV2Run | undefined {
+  const latest = latestExecutedRun(projection.runs);
+  return projection.thread.worktreePath === null && latest !== null && endedBeforeWorktree(latest)
+    ? latest
+    : undefined;
 }
 
 const skippedRecoveryItemId = (runId: RunId) => TurnItemId.make(`scheduled-recovery-skip:${runId}`);
@@ -1827,7 +1832,7 @@ const sameKnownDemand = (left: string | null | undefined, right: string | null |
 
 type RunUpdatedEvent = Extract<OrchestrationV2DomainEvent, { readonly type: "run.updated" }>;
 
-/** Commands that can start work after a run a restart cut before its agent got the message. */
+/** Commands that can start again a run whose agent never got its message. */
 type RevivingCommand = Extract<
   OrchestrationV2ServerCommand,
   {
@@ -5585,9 +5590,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       failure === null ||
       failure.class === "validation_error" ||
       failedRun.providerInstanceId !== provider ||
-      (failedRun.startedAt === null &&
-        failedRun.workspacePreparation?.type === "worktree" &&
-        projection.thread.worktreePath === null)
+      (endedBeforeWorktree(failedRun) && projection.thread.worktreePath === null)
     )
       return undefined;
     const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
@@ -11254,7 +11257,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause: RUN_NOT_RESUMABLE,
+          cause:
+            source !== undefined && latestRunWithoutWorktree(projection)?.id === source.id
+              ? `${RUN_NOT_RESUMABLE} Its worktree was never set up. Send the message without continuationOfRunId to set the worktree up again.`
+              : RUN_NOT_RESUMABLE,
         });
       }
     }
@@ -12281,8 +12287,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode.type === "start_immediately" ||
       dispatchMode.type === "queue_after_active";
     // When an agent MCP send will wait held for the repo-cap queue on an idle thread, defer
-    // reviving any restart-cut run until admission grants a repository slot so full capacity
-    // cannot be bypassed by revival.
+    // reviving any restart-cut run, or setting a failed worktree up again, until admission grants
+    // a repository slot so full capacity cannot be bypassed.
     const holdsForRepoCapWithoutActiveRun =
       command.createdBy === "agent" &&
       command.creationSource === "mcp" &&
@@ -12311,6 +12317,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       projection = yield* getProjectionWithPendingEvents(command.threadId, events);
     }
+    if (
+      sentBySomeone &&
+      !sentByUserFromClient &&
+      !holdsForRepoCapWithoutActiveRun &&
+      (dispatchMode.type === "queue_after_active" || dispatchMode.type === "start_immediately") &&
+      (yield* retryFailedSetupForAgent(command, projection, events))
+    ) {
+      projection = yield* getProjectionWithPendingEvents(command.threadId, events);
+    }
     // A person is at the thread now, so its automatic start stops waiting for memory and goes
     // first (unless the server is draining for an update). An agent's message, or a steer the
     // server sends again, waits behind it.
@@ -12333,12 +12348,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const latestRun = latestExecutedRun(projection.runs);
     const worktreeMissingRun =
       activeRun === undefined &&
-      (dispatchMode.type === "queue_after_active" || dispatchMode.type === "start_immediately") &&
-      (latestRun?.status === "failed" || latestRun?.status === "interrupted") &&
-      latestRun.startedAt === null &&
-      latestRun.workspacePreparation?.type === "worktree" &&
-      projection.thread.worktreePath === null
-        ? latestRun
+      (dispatchMode.type === "queue_after_active" || dispatchMode.type === "start_immediately")
+        ? latestRunWithoutWorktree(projection)
         : undefined;
     const steerRunId = redispatchedMessage?.runId ?? null;
     const stoppedSteerRun =
@@ -12360,15 +12371,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const queueForUpdateDrain = updateDraining && queueBehindRun === undefined && startsOrQueuesRun;
     // An agent woke an idle implementation thread at its repository's cap: the message waits, held,
     // for the repo-cap queue. Behind a run it already waits on that run's slot, so only an idle
-    // thread holds it. Once one message waits so, later agent messages join its line, in order,
-    // instead of starting first.
+    // thread holds it: a failed worktree setup has no slot, and its retry needs one. Once one
+    // message waits so, later agent messages join its line, in order, instead of starting first.
     const joinsRepoCapQueue =
       command.createdBy === "agent" &&
       command.creationSource === "mcp" &&
       startsOrQueuesRun &&
       !sentByUserFromClient &&
       (projection.runs.some((run) => run.status === "queued" && run.queueHeldByRepoCap === true) ||
-        (command.holdForRepoCap === true && queueBehindRun === undefined));
+        (command.holdForRepoCap === true &&
+          (queueBehindRun === undefined ||
+            (queueBehindRun === worktreeMissingRun && queueBehindRun.status === "failed"))));
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
     const heldRunsToRelease =
       sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
@@ -18268,22 +18281,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const preparedRunState = (
-    command: Extract<
-      OrchestrationV2Command,
-      {
-        readonly type:
-          | "prepared-run.release"
-          | "prepared-run.progress"
-          | "prepared-run.fail"
-          | "prepared-run.retry";
-      }
-    >,
+    runId: RunId,
+    status: "preparing" | "failed",
     projection: Pick<
       OrchestrationV2ThreadProjection,
       "runs" | "attempts" | "nodes" | "providerThreads" | "turnItems"
     >,
   ) => {
-    const run = projection.runs.find((candidate) => candidate.id === command.runId);
+    const run = projection.runs.find((candidate) => candidate.id === runId);
     const attempt = projection.attempts.find((candidate) => candidate.id === run?.activeAttemptId);
     const rootNode = projection.nodes.find((candidate) => candidate.id === run?.rootNodeId);
     const providerThread = projection.providerThreads.find(
@@ -18293,12 +18298,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (
         candidate,
       ): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }> =>
-        candidate.runId === command.runId &&
+        candidate.runId === runId &&
         candidate.type === "command_execution" &&
         candidate.input === WORKSPACE_PREPARATION_INPUT,
     );
     if (
-      run?.status !== (command.type === "prepared-run.retry" ? "failed" : "preparing") ||
+      run?.status !== status ||
       attempt === undefined ||
       rootNode === undefined ||
       providerThread === undefined ||
@@ -18319,7 +18324,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ["runs", "attempts", "nodes", "providerThreads", "turnItems"],
         { turnItemTypes: ["command_execution"], turnItemRunId: command.runId },
       );
-      const state = preparedRunState(command, projection);
+      const state = preparedRunState(command.runId, "preparing", projection);
       if (state === null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -18358,7 +18363,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ["runs", "attempts", "nodes", "providerThreads", "turnItems"],
         { turnItemTypes: ["command_execution"], turnItemRunId: command.runId },
       );
-      const state = preparedRunState(command, projection);
+      const state = preparedRunState(command.runId, "preparing", projection);
       if (state === null) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -18441,7 +18446,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ["runs", "attempts", "nodes", "providerThreads", "turnItems"],
       { turnItemTypes: ["command_execution"], turnItemRunId: command.runId },
     );
-    const state = preparedRunState(command, projection);
+    const state = preparedRunState(command.runId, "preparing", projection);
     if (state === null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -18617,10 +18622,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   /**
-   * Lets the repo-cap queue wake one held send. Failure or missing-worktree holds take over here;
-   * if a restart-cut run is still waiting to revive, it revives first under the admitted slot and
-   * lifts queueHeldByRepoCap on the held sends so they follow in order; otherwise
-   * startNextQueuedRun lifts queueHeldByRepoCap atomically under tryAdmitStartRef.
+   * Lets the repo-cap queue wake one held send. A failed worktree setup or a restart-cut run that
+   * can start again goes first under the admitted slot, and lifts queueHeldByRepoCap on the held
+   * sends so they follow in order. Any other failure or missing-worktree hold takes over here;
+   * otherwise startNextQueuedRun lifts queueHeldByRepoCap atomically under tryAdmitStartRef.
    */
   const dispatchRunRepoCapAdmit = Effect.fn("Orchestrator.dispatchRunRepoCapAdmit")(function* (
     command: Extract<OrchestrationV2ServerCommand, { readonly type: "run.repo-cap-admit" }>,
@@ -18644,6 +18649,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const repoCapHeld = projection.runs.filter(
       (candidate) => candidate.status === "queued" && candidate.queueHeldByRepoCap === true,
     );
+    const followRestartedRun = Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      for (const heldRun of repoCapHeld) {
+        yield* emit(
+          events,
+          command,
+        )<RunUpdatedEvent>({
+          type: "run.updated",
+          threadId: command.threadId,
+          runId: heldRun.id,
+          providerInstanceId: heldRun.providerInstanceId,
+          occurredAt: now,
+          payload: withQueueHold(heldRun, false),
+        });
+      }
+    });
+    const aboveCeiling = isRuntimeModeAbove(
+      projection.thread.runtimeMode,
+      runtimeModeCeiling?.maxRuntimeMode,
+    );
+    if (!aboveCeiling && (yield* retryFailedSetupForAgent(command, projection, events))) {
+      yield* followRestartedRun;
+      return "skip";
+    }
     const latest = latestExecutedRun(projection.runs);
     const unsettledFailure =
       latest !== null &&
@@ -18674,9 +18703,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       return "skip";
     }
-    if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
-      return "skip";
-    }
+    if (aboveCeiling) return "skip";
     if (
       yield* reviveLatestRestartCutRun(
         command,
@@ -18685,20 +18712,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         effects,
       )
     ) {
-      const now = yield* DateTime.now;
-      for (const heldRun of repoCapHeld) {
-        yield* emit(
-          events,
-          command,
-        )<RunUpdatedEvent>({
-          type: "run.updated",
-          threadId: command.threadId,
-          runId: heldRun.id,
-          providerInstanceId: heldRun.providerInstanceId,
-          occurredAt: now,
-          payload: withQueueHold(heldRun, false),
-        });
-      }
+      yield* followRestartedRun;
       return "skip";
     }
     return "admit";
@@ -19030,16 +19044,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // Messages held when this run failed follow it again. A hold from a later run (a stop, say) is
   // not this failure's to release.
   const releaseFailureHolds = Effect.fn("Orchestrator.releaseFailureHolds")(function* (
-    command: Extract<OrchestrationV2Command, { readonly type: "prepared-run.retry" }>,
+    command: RevivingCommand,
+    /** Someone's own retry also releases messages held without naming this failure. */
+    retry: { readonly runId: RunId; readonly automatic: boolean },
     runs: ReadonlyArray<OrchestrationV2Run>,
     now: DateTime.Utc,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
-    if (latestExecutedRun(runs)?.id !== command.runId) return;
+    if (latestExecutedRun(runs)?.id !== retry.runId) return;
     const draining = yield* isUpdateDraining;
     const emitEvent = emit(events, command);
     for (const run of runs) {
-      if (run.status === "queued" && run.queueReleasedForFailure?.runId === command.runId) {
+      if (run.status === "queued" && run.queueReleasedForFailure?.runId === retry.runId) {
         const { queueReleasedForFailure: _release, queueReleasedBy: _actor, ...rest } = run;
         yield* emitEvent({
           type: "run.updated",
@@ -19056,7 +19072,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         run.status !== "queued" ||
         run.queueHeld !== true ||
         run.queueHeldByRepoCap === true ||
-        (command.automatic === true && run.queueHeldByFailure !== command.runId)
+        (retry.automatic && run.queueHeldByFailure !== retry.runId)
       )
         continue;
       yield* emitEvent({
@@ -19130,9 +19146,152 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         events,
         effects,
       );
-      yield* releaseFailureHolds(command, projection.runs, now, events);
+      yield* releaseFailureHolds(
+        command,
+        { runId: run.id, automatic: command.automatic === true },
+        projection.runs,
+        now,
+        events,
+      );
     },
   );
+
+  /** The failed workspace preparation of `runId`, when it can start again. */
+  const failedPreparation = (
+    runId: RunId,
+    projection: Pick<
+      OrchestrationV2ThreadProjection,
+      "thread" | "runs" | "attempts" | "nodes" | "providerThreads" | "turnItems"
+    >,
+  ) => {
+    const state = preparedRunState(runId, "failed", projection);
+    const failureItem = projection.turnItems.find(
+      (candidate): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
+        candidate.runId === runId &&
+        candidate.type === "error" &&
+        candidate.status === "failed" &&
+        candidate.failure.code === ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+    );
+    return state === null ||
+      state.run.workspacePreparation === undefined ||
+      failureItem === undefined ||
+      projection.thread.archivedAt !== null ||
+      projection.thread.deletedAt !== null
+      ? null
+      : { ...state, failureItem };
+  };
+
+  /** Puts a failed workspace preparation back to work. The caller releases the queue behind it. */
+  const restartPreparation = Effect.fn("Orchestrator.restartPreparation")(function* (
+    command: RevivingCommand,
+    failed: NonNullable<ReturnType<typeof failedPreparation>>,
+    restart: {
+      readonly at: DateTime.Utc;
+      readonly waitsForMemory: boolean;
+      readonly askedByPerson: boolean;
+    },
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const now = restart.at;
+    const emitEvent = emit(events, command);
+    const scope = {
+      threadId: command.threadId,
+      runId: failed.run.id,
+      nodeId: failed.rootNode.id,
+      providerInstanceId: failed.run.providerInstanceId,
+      occurredAt: now,
+    };
+    yield* emitEvent({
+      ...scope,
+      type: "turn-item.updated",
+      payload: { ...failed.failureItem, status: "cancelled", updatedAt: now },
+    });
+    yield* emitEvent({
+      ...scope,
+      type: "turn-item.updated",
+      payload: {
+        ...withoutPreparationResult(failed.preparationItem),
+        status: "running",
+        title: WORKSPACE_PREPARATION_INPUT,
+        completedAt: null,
+        updatedAt: now,
+      },
+    });
+    yield* emitEvent({
+      ...scope,
+      type: "run-attempt.updated",
+      payload: {
+        ...failed.attempt,
+        status: "pending",
+        completedAt: null,
+        explicitWorktreeRetry: restart.askedByPerson,
+      },
+    });
+    yield* emitEvent({
+      ...scope,
+      type: "node.updated",
+      payload: { ...failed.rootNode, status: "pending", completedAt: null },
+    });
+    yield* emitEvent<RunUpdatedEvent>({
+      ...scope,
+      type: "run.updated",
+      payload: {
+        ...reopenedRun(failed.run, restart.waitsForMemory, now),
+        status: "preparing",
+        completedAt: null,
+      },
+      reopensTerminalRun: true,
+    });
+  });
+
+  /**
+   * An agent has no Retry button, so work it sends or resumes behind a failed worktree setup sets
+   * the worktree up again and follows it. A setup that was stopped or cancelled waits for a person.
+   */
+  const retryFailedSetupForAgent = Effect.fn("Orchestrator.retryFailedSetupForAgent")(function* (
+    command: RevivingCommand,
+    current: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const source = latestRunWithoutWorktree(current);
+    if (source?.status !== "failed" || current.runs.some(isActiveRun)) return false;
+    const projection = {
+      ...(yield* loadProjectionForCommand(
+        command,
+        ["runs", "attempts", "nodes", "providerThreads", "turnItems"],
+        {
+          turnItemTypes: ["command_execution", "error", "system_notice", "run_interrupt_request"],
+          turnItemRunId: source.id,
+        },
+      )),
+      // This command may have unsettled the thread already.
+      thread: current.thread,
+    };
+    const failed = failedPreparation(source.id, projection);
+    if (failed === null || failed.failureItem.failure.cancelledByPerson === true) return false;
+    const origin = "external_agent";
+    const verdict = yield* resumeVerdictFor({ command, origin, source, projection });
+    // As for a restart-cut run, the later work starts now, so a snooze holds nothing back.
+    if (verdict.kind === "refuse") {
+      yield* recordResumeHeld({ threadId: command.threadId, origin, source, verdict });
+      return false;
+    }
+    const now = yield* DateTime.now;
+    yield* restartPreparation(
+      command,
+      failed,
+      { at: now, waitsForMemory: true, askedByPerson: false },
+      events,
+    );
+    yield* releaseFailureHolds(
+      command,
+      { runId: source.id, automatic: false },
+      current.runs,
+      now,
+      events,
+    );
+    return true;
+  });
 
   const dispatchPreparedRunRetry = Effect.fn("Orchestrator.dispatchPreparedRunRetry")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "prepared-run.retry" }>,
@@ -19175,27 +19334,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         effects,
       );
     }
-    const state = preparedRunState(command, projection);
-    const failureItem = projection.turnItems.find(
-      (candidate): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
-        candidate.type === "error" &&
-        candidate.status === "failed" &&
-        candidate.failure.code === ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
-    );
-    if (
-      state === null ||
-      state.run.workspacePreparation === undefined ||
-      failureItem === undefined ||
-      projection.thread.archivedAt !== null ||
-      projection.thread.deletedAt !== null
-    ) {
+    const failed = failedPreparation(command.runId, projection);
+    if (failed === null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
         cause: `Run ${command.runId} has no failed workspace preparation to retry.`,
       });
     }
-    if (projection.runs.some((run) => run.id !== state.run.id && isActiveRun(run))) {
+    if (projection.runs.some((run) => run.id !== failed.run.id && isActiveRun(run))) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
@@ -19203,57 +19350,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const now = yield* DateTime.now;
-    const emitEvent = emit(events, command);
-    const scope = {
-      threadId: command.threadId,
-      runId: state.run.id,
-      nodeId: state.rootNode.id,
-      providerInstanceId: state.run.providerInstanceId,
-      occurredAt: now,
-    };
-    yield* emitEvent({
-      ...scope,
-      type: "turn-item.updated",
-      payload: { ...failureItem, status: "cancelled", updatedAt: now },
-    });
-    yield* emitEvent({
-      ...scope,
-      type: "turn-item.updated",
-      payload: {
-        ...withoutPreparationResult(state.preparationItem),
-        status: "running",
-        title: WORKSPACE_PREPARATION_INPUT,
-        completedAt: null,
-        updatedAt: now,
-      },
-    });
-    yield* emitEvent({
-      ...scope,
-      type: "run-attempt.updated",
-      payload: {
-        ...state.attempt,
-        status: "pending",
-        completedAt: null,
-        explicitWorktreeRetry: command.automatic !== true,
-      },
-    });
-    yield* emitEvent({
-      ...scope,
-      type: "node.updated",
-      payload: { ...state.rootNode, status: "pending", completedAt: null },
-    });
-    const waitsForMemory = command.automatic === true || (yield* isUpdateDraining);
-    yield* emitEvent<RunUpdatedEvent>({
-      ...scope,
-      type: "run.updated",
-      payload: {
-        ...reopenedRun(state.run, waitsForMemory, now),
-        status: "preparing",
-        completedAt: null,
-      },
-      reopensTerminalRun: true,
-    });
-    yield* releaseFailureHolds(command, projection.runs, now, events);
+    const automatic = command.automatic === true;
+    const waitsForMemory = automatic || (yield* isUpdateDraining);
+    yield* restartPreparation(
+      command,
+      failed,
+      { at: now, waitsForMemory, askedByPerson: !automatic },
+      events,
+    );
+    yield* releaseFailureHolds(
+      command,
+      { runId: command.runId, automatic },
+      projection.runs,
+      now,
+      events,
+    );
   });
 
   // Ends each native subagent's record, its own thread's runless root turns, and the
@@ -22651,7 +22762,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               events,
               effects,
             );
-            yield* releaseFailureHolds(command, projection.runs, yield* DateTime.now, events);
+            yield* releaseFailureHolds(
+              command,
+              { runId: command.runId, automatic: true },
+              projection.runs,
+              yield* DateTime.now,
+              events,
+            );
             break;
           }
         }
@@ -22829,23 +22946,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: "Continue the limited thread before resuming its queue.",
           });
         }
-        if (worktreeSetupPending(projection)) {
+        // Only the MCP paths for Resume and Send now must respect an existing repo-cap hold.
+        const releasedBy = command.respectRepoCapHold === true ? "mcp" : "client";
+        const setupRetried =
+          releasedBy === "mcp" && (yield* retryFailedSetupForAgent(command, projection, events));
+        if (!setupRetried && worktreeSetupPending(projection)) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
             commandType: command.type,
-            cause: "Retry worktree setup or choose a workspace before resuming the queue.",
+            cause:
+              releasedBy === "client"
+                ? "Retry worktree setup or choose a workspace before resuming the queue."
+                : "This thread has no worktree, and its setup was stopped or cannot start again by itself. A person has to retry it in the app, or the work goes to a new thread.",
           });
         }
         const now = yield* DateTime.now;
         const queued = projection.runs.filter((run) => run.status === "queued");
         const drainState = yield* getDrainStateRef(updateDrain);
         const draining = drainHoldsStart(drainState, "automatic");
-        // Only the MCP paths for Resume and Send now must respect an existing repo-cap hold.
-        const releasedBy = command.respectRepoCapHold === true ? "mcp" : "client";
         // A drain blocks reviving cut runs, but each queued message keeps its own author's drain policy.
-        const revived = draining
-          ? false
-          : yield* reviveLatestRestartCutRun(
+        const revived =
+          setupRetried ||
+          (!draining &&
+            (yield* reviveLatestRestartCutRun(
               command,
               {
                 runs: projection.runs,
@@ -22854,7 +22977,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               },
               events,
               effects,
-            );
+            )));
         // The revived message goes first; the one Send now picked still goes right after it.
         const sendNowOrder =
           revived && selectedRun !== undefined

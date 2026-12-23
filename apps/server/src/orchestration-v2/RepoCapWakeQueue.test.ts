@@ -1650,7 +1650,7 @@ it.effect.each([false, true])(
 );
 
 it.effect(
-  "a failed worktree setup takes over a waiting repo-cap send even on a validation error",
+  "a free slot sets a failed worktree up again, and the send that waited for it follows",
   () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1695,11 +1695,12 @@ it.effect(
       const queue = yield* RepoCapWakeQueue.make;
       yield* queue.queueChanged;
 
-      const after = (yield* runsOf(threadId)).find((run) => run.id === held?.id);
-      assert.equal(after?.status, "queued");
-      assert.equal(after?.queueHeld, true);
-      assert.equal(after?.queueHeldByRepoCap, undefined);
-      assert.isUndefined(after?.queueHeldByFailure);
+      const after = yield* runsOf(threadId);
+      const send = after.find((run) => run.id === held?.id);
+      assert.equal(after.find((run) => run.id === r1.id)?.status, "preparing");
+      assert.equal(send?.status, "queued");
+      assert.notEqual(send?.queueHeld, true);
+      assert.equal(send?.queueHeldByRepoCap, undefined);
       assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
     }).pipe(Effect.provide(layerTest)),
 );

@@ -117,12 +117,14 @@ describe("WorktreeSetupTracker", () => {
       );
       yield* Deferred.await(started);
       yield* tracker.begin({ threadId, branch: null, baseRef: null, stages: ["agent"], fiber });
+      expect(yield* tracker.wasCancelled(threadId)).toBe(false);
 
       expect(yield* tracker.cancel(threadId)).toBe(true);
       const exit = yield* Fiber.await(fiber);
       expect(Exit.hasInterrupts(exit)).toBe(true);
 
       yield* tracker.finish(threadId, "cancelled");
+      expect(yield* tracker.wasCancelled(threadId)).toBe(true);
       expect(yield* tracker.cancel(threadId)).toBe(false);
       expect(yield* tracker.cancel(ThreadId.make("unknown"))).toBe(false);
     }),

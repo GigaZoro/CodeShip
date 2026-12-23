@@ -2848,6 +2848,7 @@ it.effect.each([
       assert.include(failure?.message ?? "", detail);
       assert.include(failure?.message ?? "", diagnostics);
       assert.equal(failure?.class, failureClass);
+      assert.isUndefined(failure?.cancelledByPerson);
       assert.equal(harness.createWorktree.mock.calls.length, 0);
       assert.equal(harness.runSetup.mock.calls.length, 0);
     }).pipe(Effect.provide(harness.layer));
@@ -4373,6 +4374,12 @@ it.effect("cancels tracked setup before provider work is released", () =>
       assert.equal((yield* tracker.get(launched.threadId))?.phase, "cancelled");
       const projection = yield* threads.getThreadProjection(launched.threadId);
       assert.equal(projection.runs[0]?.status, "failed");
+      assert.deepEqual(
+        projection.turnItems.flatMap((item) =>
+          item.type === "error" ? [item.failure.cancelledByPerson] : [],
+        ),
+        [true],
+      );
       assert.isNull(projection.thread.worktreePath);
       assert.deepEqual(harness.deleteLocalBranch.mock.calls[0]?.[0], {
         cwd: "/repo",
