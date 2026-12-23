@@ -13,6 +13,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2Command,
+  OrchestrationV2ConversationMessage,
   OrchestrationV2Run,
   OrchestrationV2ServerCommand,
   OrchestrationV2StoredEvent,
@@ -164,6 +165,7 @@ const layerDispatchChokepointTest =
       readonly runs?: (threadId: ThreadId) => ReadonlyArray<Partial<OrchestrationV2Run>>;
       /** Messages still waiting in the thread's queue. */
       readonly queuedRuns?: ReadonlyArray<Partial<OrchestrationV2Run>>;
+      readonly queuedMessages?: ReadonlyArray<Partial<OrchestrationV2ConversationMessage>>;
       readonly providerThreads?: ReadonlyArray<unknown>;
       /** The thread's own pick, when it is not `codex_work`'s "test" model. */
       readonly modelSelection?: ModelSelection;
@@ -210,7 +212,7 @@ const layerDispatchChokepointTest =
               runs: options.runs?.(threadId) ?? options.queuedRuns ?? [],
               providerThreads: options.providerThreads ?? [],
               providerTurns: [],
-              messages: [],
+              messages: options.queuedMessages ?? [],
               turnItems: [],
             } as unknown as OrchestrationV2ThreadProjection),
           getThreadShell: () => Effect.succeed(thread as unknown as OrchestrationV2ThreadShell),
@@ -522,6 +524,7 @@ function claudeAccounts() {
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
             getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
             getAutoRoutingConstraints: () => Effect.undefined,
+            getRun: () => Effect.undefined,
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed(providers),
@@ -1840,7 +1843,8 @@ describe("a person's message in an Auto chat", () => {
     readonly current: ModelSelection;
     /** What the last queued message runs on, when that is not `current`. */
     readonly latest?: ModelSelection;
-    readonly queuedRuns?: ReadonlyArray<Partial<OrchestrationV2Run>>;
+    readonly queuedRun?: Partial<OrchestrationV2Run> & Pick<OrchestrationV2Run, "id">;
+    readonly queuedMessage?: Partial<OrchestrationV2ConversationMessage>;
     readonly runnable: ReadonlyArray<ModelSelection>;
     readonly command: OrchestrationV2ServerCommand;
     readonly activeRunId?: RunId;
@@ -1853,7 +1857,8 @@ describe("a person's message in an Auto chat", () => {
       autoRouteOwnerRunId: ownerRunId,
       modelSelection: { ...input.current, quotaAwareAuto: true },
       latestRunModelSelection: input.latest ?? input.current,
-      ...(input.queuedRuns && { queuedRuns: input.queuedRuns }),
+      ...(input.queuedRun && { queuedRuns: [input.queuedRun], tailRunId: input.queuedRun.id }),
+      ...(input.queuedMessage && { queuedMessages: [input.queuedMessage] }),
       ...(input.activeRunId && { activeRunId: input.activeRunId }),
       quotaRouting: layer,
       accountRouting: Layer.mock(AccountRouting.AccountRouting)({
@@ -1917,9 +1922,9 @@ describe("a person's message in an Auto chat", () => {
     },
     {
       name: "while a stronger message waits in the queue",
-      current: sonnet,
+      current: { ...sonnet, options: [highEffort] },
       latest: { ...opus, options: [highEffort] },
-      sent: sonnet,
+      sent: { ...sonnet, options: [highEffort] },
     },
   ])("raises a chat when the app sends back the selection it shows, $name", (test) =>
     Effect.gen(function* () {
@@ -1954,30 +1959,64 @@ describe("a person's message in an Auto chat", () => {
   );
 
   const queuedRunId = RunId.make("run:thread-management:queued");
+  const byPerson = { createdBy: "user", creationSource: "web" } as const;
   it.effect.each<{
     readonly name: string;
-    readonly queued: Partial<OrchestrationV2Run>;
+    readonly queued?: Partial<OrchestrationV2Run>;
+    readonly sender: Partial<OrchestrationV2ConversationMessage>;
     readonly turn: unknown;
   }>([
     {
       name: "against the raise that waits before it",
       queued: { autoRoute: { selection: opus } as OrchestrationV2Run["autoRoute"] },
+      sender: byPerson,
       turn: { ownerRunId, queuedRunId, tier: "frontier" },
     },
-    { name: "never past a model picked before it", queued: {}, turn: undefined },
-  ])("raises a message that waits in a queue: $name", ({ queued, turn }) =>
+    { name: "never past a model picked before it", sender: byPerson, turn: undefined },
+    {
+      name: "past a message that follows the chat",
+      sender: { createdBy: "agent", creationSource: "server", followsThreadSelection: true },
+      turn: { ownerRunId, tier: "frontier" },
+    },
+    {
+      name: "past a background wake, which nobody routed",
+      sender: {
+        createdBy: "agent",
+        creationSource: "provider",
+        notification: {
+          source: { kind: "background_task" },
+          outcome: "completed",
+          summary: "Build finished",
+        },
+      },
+      turn: { ownerRunId, tier: "frontier" },
+    },
+  ])("raises a message that waits in a queue: $name", ({ queued, sender, turn }) =>
     Effect.gen(function* () {
+      const waiting = MessageId.make("message:waiting");
       const result = yield* followUp({
         current: opus,
-        queuedRuns: [
-          { id: queuedRunId, status: "queued", ordinal: 2, modelSelection: opus, ...queued },
-        ],
+        queuedRun: {
+          id: queuedRunId,
+          userMessageId: waiting,
+          status: "queued",
+          ordinal: 2,
+          modelSelection: opus,
+          ...queued,
+        },
+        queuedMessage: { id: waiting, ...sender },
         runnable: [opus],
         command: { ...message("behind-queue", hard), dispatchMode: { type: "queue_after_active" } },
         activeRunId: RunId.make("run:thread-management:active"),
       });
       expect(result.turns).toEqual([turn]);
       expect(result.asked).toEqual(turn === undefined ? [] : [raisedConstraints]);
+      // The orchestrator drops a decision that names any other run than the chat's last one.
+      expect(
+        result.dispatched.map((sent) =>
+          sent.type === "message.dispatch" ? sent.autoRoutePreviousRunId : null,
+        ),
+      ).toEqual([turn === undefined ? undefined : queuedRunId]);
     }),
   );
 

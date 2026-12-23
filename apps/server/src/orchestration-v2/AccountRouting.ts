@@ -2373,7 +2373,7 @@ export function threadLimitStand(
     readonly projectId: ProjectId;
     readonly autoRouted?: boolean | undefined;
     readonly runtimeMode?: RuntimeMode | undefined;
-    readonly routingConstraints?: AutoRoutingConstraints | undefined;
+    readonly routingConstraints?: AutoRouteConstraints | undefined;
   },
 ): ThreadLimitStand | null {
   const isAuto = input.selection.quotaAwareAuto === true || input.autoRouted === true;
@@ -2463,6 +2463,7 @@ export function threadLimitStand(
               driver: current.driver,
               model: candidate.model,
               automatic: true,
+              profiles: candidate.profiles,
               funding: "recovery",
             },
             observeEligibility,
@@ -2835,7 +2836,7 @@ export class AccountRouting extends Context.Service<
         readonly modelSelection: ModelSelection;
         readonly auto?: boolean | undefined;
         readonly fallbackModelSelections?: ReadonlyArray<ModelSelection> | undefined;
-        readonly routingConstraints?: AutoRoutingConstraints | undefined;
+        readonly routingConstraints?: AutoRouteConstraints | undefined;
       }>;
       readonly providers: ReadonlyArray<ServerProvider>;
       readonly settings: AccountRoutingContext["settings"];
@@ -3080,7 +3081,7 @@ export const layer = Layer.effect(
       readonly includeCrossProvider: boolean;
       readonly includeSameDriverAutoModels?: boolean | undefined;
       readonly fallbackModelSelections?: ReadonlyArray<ModelSelection> | undefined;
-      readonly routingConstraints?: AutoRoutingConstraints | undefined;
+      readonly routingConstraints?: AutoRouteConstraints | undefined;
       readonly background?: boolean | undefined;
       readonly scheduled?: boolean | undefined;
     }): Array<{ readonly provider: ServerProvider; readonly model: string }> => {
