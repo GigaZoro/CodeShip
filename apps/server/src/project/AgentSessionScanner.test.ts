@@ -55,6 +55,7 @@ const layerProjectStore = (importedWorkspaceRoots: ReadonlyArray<string>) =>
   });
 
 interface ScannerTestInput {
+  readonly maxTranscriptsPerSource?: number;
   readonly claudeHomePath: string;
   readonly codexHomePath: string;
   readonly piAgentDir?: string;
@@ -124,6 +125,12 @@ const layerScannerTest = (input: ScannerTestInput) =>
             ...input.providerInstances,
           },
         }),
+        input.maxTranscriptsPerSource === undefined
+          ? Layer.empty
+          : Layer.succeed(
+              AgentSessionScanner.MaxTranscriptsPerSource,
+              input.maxTranscriptsPerSource,
+            ),
         ServerConfig.layerTest(
           input.claudeHomePath,
           input.configBaseDir ?? { prefix: "t3code-scanner-config-" },
@@ -178,9 +185,6 @@ const writeTranscript = Effect.fn("AgentSessionScanner.test.writeTranscript")(fu
   const seconds = input.mtimeMs / 1000;
   yield* fileSystem.utimes(input.filePath, seconds, seconds);
 });
-
-// Written one at a time, a home of this size outlasts the test timeout on a slow disk.
-const LARGE_HOME_WRITES = { concurrency: 64, discard: true } as const;
 
 const writeCompressedTranscript = Effect.fn("AgentSessionScanner.test.writeCompressedTranscript")(
   function* (input: {
@@ -776,30 +780,30 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
     it.effect("finds the newest Claude sessions in a large home beside empty ones", () =>
       Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const claudeHomePath = yield* makeTempDir("t3code-claude-large-home-");
         const codexHomePath = yield* makeTempDir("t3code-codex-home-");
         const recentWorkspace = yield* makeTempDir("t3code-workspace-recent-");
         const olderWorkspace = yield* makeTempDir("t3code-workspace-older-");
         // More project folders than the discovery budget reads, in an order unrelated to age.
-        const folderCount = 12_000;
+        const folderCount = 600;
         const recentCount = 40;
         const newestMs = Date.parse("2026-03-01T00:00:00.000Z");
-        yield* Effect.forEach(
-          Array.from({ length: folderCount }, (_, index) => index),
-          (index) => {
+        yield* Effect.sync(() => {
+          for (let index = 0; index < folderCount; index++) {
             const age = (index * 7_919) % folderCount;
             const directory = path.join(claudeHomePath, "projects", `-slug-${index}`);
-            const mtimeMs = newestMs - age * 60_000;
-            return writeTranscript({
-              filePath: path.join(directory, `session-${index}.jsonl`),
-              contents: claudeSessionLine(age < recentCount ? recentWorkspace : olderWorkspace),
-              mtimeMs,
-            }).pipe(Effect.andThen(fileSystem.utimes(directory, mtimeMs / 1000, mtimeMs / 1000)));
-          },
-          LARGE_HOME_WRITES,
-        );
+            const filePath = path.join(directory, `session-${index}.jsonl`);
+            const seconds = (newestMs - age * 60_000) / 1000;
+            NodeFS.mkdirSync(directory, { recursive: true });
+            NodeFS.writeFileSync(
+              filePath,
+              claudeSessionLine(age < recentCount ? recentWorkspace : olderWorkspace),
+            );
+            NodeFS.utimesSync(filePath, seconds, seconds);
+            NodeFS.utimesSync(directory, seconds, seconds);
+          }
+        });
         const emptyHomes = [];
         for (let index = 0; index < 40; index++) {
           emptyHomes.push([
@@ -812,6 +816,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         }
 
         const result = yield* runScan({
+          maxTranscriptsPerSource: 250,
           claudeHomePath,
           codexHomePath,
           providerInstances: Object.fromEntries(emptyHomes),
@@ -825,7 +830,6 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
 
     it.effect("passes budget a home frees while rescanning to the homes still short", () =>
       Effect.gen(function* () {
-        const fileSystem = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const claudeHomePath = yield* makeTempDir("t3code-claude-empty-home-");
         const codexHomePath = yield* makeTempDir("t3code-codex-home-");
@@ -837,36 +841,32 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         // Both homes outgrow their first share; together they fit the source's budget, but only
         // when what the medium home leaves over on its rescan reaches the large one, which is
         // listed first and so needs a second pass.
-        const writeSessions = (directory: string, count: number, cwd: string, ageMs: number) =>
-          Effect.forEach(
-            Array.from({ length: count }, (_, index) => index),
-            (index) =>
-              writeTranscript({
-                filePath: path.join(directory, `session-${index}.jsonl`),
-                contents: claudeSessionLine(cwd),
-                mtimeMs: newestMs - ageMs,
-              }),
-            LARGE_HOME_WRITES,
+        yield* Effect.sync(() => {
+          const writeSessions = (directory: string, count: number, cwd: string, ageMs: number) => {
+            NodeFS.mkdirSync(directory, { recursive: true });
+            const seconds = (newestMs - ageMs) / 1000;
+            for (let index = 0; index < count; index++) {
+              const filePath = path.join(directory, `session-${index}.jsonl`);
+              NodeFS.writeFileSync(filePath, claudeSessionLine(cwd));
+              NodeFS.utimesSync(filePath, seconds, seconds);
+            }
+          };
+          writeSessions(
+            path.join(mediumHomePath, "projects", "-medium"),
+            400,
+            olderWorkspace,
+            60_000,
           );
-        yield* writeSessions(
-          path.join(mediumHomePath, "projects", "-medium"),
-          8_000,
-          olderWorkspace,
-          60_000,
-        );
-        yield* writeSessions(
-          path.join(largeHomePath, "projects", "-bulk"),
-          11_000,
-          olderWorkspace,
-          60_000,
-        );
-        // Read last because its folder is oldest, yet it holds the newest session.
-        const lastDirectory = path.join(largeHomePath, "projects", "-last");
-        yield* writeSessions(lastDirectory, 1, lastWorkspace, 0);
-        const oldSeconds = (newestMs - 3_600_000) / 1000;
-        yield* fileSystem.utimes(lastDirectory, oldSeconds, oldSeconds);
+          writeSessions(path.join(largeHomePath, "projects", "-bulk"), 550, olderWorkspace, 60_000);
+          // Read last because its folder is oldest, yet it holds the newest session.
+          const lastDirectory = path.join(largeHomePath, "projects", "-last");
+          writeSessions(lastDirectory, 1, lastWorkspace, 0);
+          const oldSeconds = (newestMs - 3_600_000) / 1000;
+          NodeFS.utimesSync(lastDirectory, oldSeconds, oldSeconds);
+        });
 
         const result = yield* runScan({
+          maxTranscriptsPerSource: 250,
           claudeHomePath,
           codexHomePath,
           providerInstances: {

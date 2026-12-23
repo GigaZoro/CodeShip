@@ -72,11 +72,13 @@ const MAX_TRANSCRIPT_SCAN_BYTES = 1024 * 1024;
 const MAX_CODEX_SESSION_INDEX_BYTES = 1024 * 1024;
 const MAX_CODEX_PROJECT_ROOT_ROWS = 100_000;
 
-const MAX_TRANSCRIPTS_PER_SOURCE = 5000;
-
-const MAX_DISCOVERY_OPERATIONS_PER_SOURCE = MAX_TRANSCRIPTS_PER_SOURCE * 4;
+/** Tests set a small one, so that outgrowing it does not take thousands of files. */
+export const MaxTranscriptsPerSource = Context.Reference<number>(
+  "t3/project/AgentSessionScanner/MaxTranscriptsPerSource",
+  { defaultValue: () => 5000 },
+);
+const OPERATIONS_PER_TRANSCRIPT = 4;
 const MAX_METADATA_BYTES_PER_SOURCE = 64 * 1024 * 1024;
-const MAX_METADATA_OPERATIONS_PER_SOURCE = MAX_TRANSCRIPTS_PER_SOURCE * 4;
 const MAX_METADATA_RECORDS_PER_SOURCE = 100_000;
 const MAX_METADATA_RECORDS_PER_TRANSCRIPT = 1_000;
 const RECENT_THREAD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
@@ -311,16 +313,19 @@ function splitOperationBudget(budget: number, count: number): Array<number> {
   );
 }
 
-function selectMetadataTranscripts(transcripts: ReadonlyArray<TranscriptCandidate>) {
+function selectMetadataTranscripts(
+  transcripts: ReadonlyArray<TranscriptCandidate>,
+  maxTranscripts: number,
+) {
   const selected: Array<TranscriptCandidate> = [];
   let pending = Array.from(
     Map.groupBy(transcripts, (transcript) => transcript.providerInstanceId).values(),
     (entries) => entries.values(),
   );
-  while (pending.length > 0 && selected.length < MAX_TRANSCRIPTS_PER_SOURCE) {
+  while (pending.length > 0 && selected.length < maxTranscripts) {
     const nextRound: typeof pending = [];
     for (const iterator of pending) {
-      if (selected.length === MAX_TRANSCRIPTS_PER_SOURCE) break;
+      if (selected.length === maxTranscripts) break;
       const next = iterator.next();
       if (next.done) continue;
       selected.push(next.value);
@@ -988,6 +993,8 @@ function sameTranscriptFile(left: TranscriptIdentity, right: TranscriptIdentity)
 
 /** @public */
 export const make = Effect.gen(function* () {
+  const maxTranscripts = yield* MaxTranscriptsPerSource;
+  const maxOperations = maxTranscripts * OPERATIONS_PER_TRANSCRIPT;
   const fileSystem = yield* FileSystem.FileSystem;
   const processRunner = yield* ProcessRunner.ProcessRunner;
   // Concurrent client imports must not hold multiple selected-history budgets.
@@ -2053,7 +2060,7 @@ export const make = Effect.gen(function* () {
           : source === "codex"
             ? discoverCodexTranscripts
             : discoverPiTranscripts;
-      const shares = splitOperationBudget(MAX_DISCOVERY_OPERATIONS_PER_SOURCE, homes.length);
+      const shares = splitOperationBudget(maxOperations, homes.length);
       const discovered: Array<{
         readonly transcripts: ReadonlyArray<TranscriptCandidate>;
         readonly truncated: boolean;
@@ -2071,8 +2078,7 @@ export const make = Effect.gen(function* () {
       // Each takes an even split of what is still unused; a pass in which no home finishes spends
       // it all, so every repeat has fewer starved homes.
       let unused =
-        MAX_DISCOVERY_OPERATIONS_PER_SOURCE -
-        discovered.reduce((total, result) => total + result.operationsUsed, 0);
+        maxOperations - discovered.reduce((total, result) => total + result.operationsUsed, 0);
       let starved = discovered.flatMap((result, index) => (result.truncated ? [index] : []));
       while (unused > 0 && starved.length > 0) {
         for (const [position, index] of starved.entries()) {
@@ -2095,13 +2101,13 @@ export const make = Effect.gen(function* () {
         (left, right) =>
           right.mtimeMs - left.mtimeMs || left.filePath.localeCompare(right.filePath),
       );
-      if (transcriptCandidates.length > MAX_TRANSCRIPTS_PER_SOURCE) {
+      if (transcriptCandidates.length > maxTranscripts) {
         truncated = true;
       }
-      const selectedTranscripts = selectMetadataTranscripts(transcriptCandidates);
+      const selectedTranscripts = selectMetadataTranscripts(transcriptCandidates, maxTranscripts);
       const metadataBudget: MetadataReadBudget = {
         bytesRemaining: MAX_METADATA_BYTES_PER_SOURCE,
-        operationsRemaining: MAX_METADATA_OPERATIONS_PER_SOURCE,
+        operationsRemaining: maxOperations,
         recordsRemaining: MAX_METADATA_RECORDS_PER_SOURCE,
         truncated: false,
       };
