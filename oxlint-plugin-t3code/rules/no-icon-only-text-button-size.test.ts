@@ -16,6 +16,14 @@ describe("t3code/no-icon-only-text-button-size", () => {
     'const el = <TooltipTrigger render={<Button size="xs" />}><PencilIcon /></TooltipTrigger>;',
   );
   rule.invalid(
+    "checks an icon the rendered button supplies itself",
+    'const el = <DialogClose render={<Button size="xs"><XIcon /></Button>} />;',
+  );
+  rule.valid(
+    "lets the trigger's text replace the rendered button's icon",
+    'const el = <DialogClose render={<Button size="xs"><XIcon /></Button>}>Close</DialogClose>;',
+  );
+  rule.invalid(
     "recognizes a single icon",
     'const el = <Button size="xs" aria-label="Pin"> <PinIcon /> </Button>;',
   );
