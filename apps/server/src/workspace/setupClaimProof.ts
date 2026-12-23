@@ -1,6 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- probes OS process identity, sessions, lockfile holders, and Windows process trees across restarts.
 import * as NodeChildProcess from "node:child_process";
-import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -199,6 +199,41 @@ const checkWindowsProcessTree = (
     });
   });
 
+const PROC_SCAN_TIMEOUT = "10 seconds";
+
+// Null where the entry is gone or closed to this user, as many processes are.
+const orNull = <A>(read: Promise<A>) => read.catch(() => null);
+
+/** Whether `matches` finds a process, or "unknown" when the processes cannot be listed in time. */
+const findLinuxProcess = (matches: (pid: string) => Promise<boolean>) =>
+  Effect.promise(async (signal) => {
+    const entries = await orNull(NodeFSP.readdir("/proc"));
+    if (entries === null) return "unknown" as const;
+    for (const pid of entries) {
+      if (signal.aborted) return "unknown" as const;
+      if (/^\d+$/.test(pid) && (await matches(pid))) return "alive" as const;
+    }
+    return "dead" as const;
+  }).pipe(
+    Effect.timeoutOrElse({
+      duration: PROC_SCAN_TIMEOUT,
+      orElse: () => Effect.succeed("unknown" as const),
+    }),
+  );
+
+const checkLinuxLockFileHolders = Effect.fnUntraced(function* (lockFile: string) {
+  const target = yield* Effect.promise(() => orNull(NodeFSP.realpath(lockFile)));
+  // If the lockfile vanished before termination was confirmed, fail closed.
+  if (target === null) return "unknown";
+  return yield* findLinuxProcess(async (pid) => {
+    const fds = (await orNull(NodeFSP.readdir(`/proc/${pid}/fd`))) ?? [];
+    const links = await Promise.all(
+      fds.map((fd) => orNull(NodeFSP.readlink(`/proc/${pid}/fd/${fd}`))),
+    );
+    return links.includes(target) || links.includes(`${target} (deleted)`);
+  });
+});
+
 const checkLockFileHolders = (
   lockFile: string,
   platform: NodeJS.Platform,
@@ -206,39 +241,7 @@ const checkLockFileHolders = (
 ): Effect.Effect<"alive" | "dead" | "unknown"> => {
   if (platform === "win32") return Effect.succeed("dead");
   if (platform === "linux") {
-    return Effect.sync(() => {
-      let target: string;
-      try {
-        target = NodeFS.realpathSync.native(lockFile);
-      } catch {
-        // If the lockfile vanished before termination was confirmed, fail closed.
-        return "unknown" as const;
-      }
-      let entries: Array<string>;
-      try {
-        entries = NodeFS.readdirSync("/proc");
-      } catch {
-        return "unknown" as const;
-      }
-      for (const entry of entries) {
-        if (!/^\d+$/.test(entry)) continue;
-        let fds: Array<string>;
-        try {
-          fds = NodeFS.readdirSync(`/proc/${entry}/fd`);
-        } catch {
-          continue;
-        }
-        for (const fd of fds) {
-          try {
-            const link = NodeFS.readlinkSync(`/proc/${entry}/fd/${fd}`);
-            if (link === target || link === `${target} (deleted)`) return "alive" as const;
-          } catch {
-            continue;
-          }
-        }
-      }
-      return "dead" as const;
-    });
+    return checkLinuxLockFileHolders(lockFile);
   }
   return Effect.callback<"alive" | "dead" | "unknown">((resume) => {
     const lsofCommand = platform === "darwin" ? "/usr/sbin/lsof" : "lsof";
@@ -281,26 +284,11 @@ const checkLockFileHolders = (
   });
 };
 
-const checkLinuxProcEnvMarker = (marker: string): Effect.Effect<"alive" | "dead" | "unknown"> =>
-  Effect.sync(() => {
-    let entries: Array<string>;
-    try {
-      entries = NodeFS.readdirSync("/proc");
-    } catch {
-      return "unknown" as const;
-    }
-    const selfPid = String(process.pid);
-    for (const entry of entries) {
-      if (!/^\d+$/.test(entry) || entry === selfPid) continue;
-      let raw: string;
-      try {
-        raw = NodeFS.readFileSync(`/proc/${entry}/environ`, "utf8");
-      } catch {
-        continue;
-      }
-      if (raw.split("\0").includes(marker)) return "alive" as const;
-    }
-    return "dead" as const;
+const checkLinuxProcEnvMarker = (marker: string) =>
+  findLinuxProcess(async (pid) => {
+    if (pid === String(process.pid)) return false;
+    const environment = await orNull(NodeFSP.readFile(`/proc/${pid}/environ`, "utf8"));
+    return environment !== null && environment.split("\0").includes(marker);
   });
 
 const escapeRegExp = (value: string) => value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -395,34 +383,29 @@ type WorktreeHoldersResult =
 const stripTrailingSeparator = (value: string) =>
   value.length > 1 ? value.replace(/\/+$/, "") : value;
 
-const checkMacosWorktreeHolders = (
+/** The names lsof can report `worktreePath` under. */
+const worktreeRoots = async (worktreePath: string) => {
+  const resolved = stripTrailingSeparator(NodePath.resolve(worktreePath));
+  const real = await orNull(NodeFSP.realpath(worktreePath));
+  // Worktree may already have been moved or removed; still resolve symlinked parent (e.g. /var -> /private/var).
+  const parent = real === null ? await orNull(NodeFSP.realpath(NodePath.dirname(resolved))) : null;
+  const joined = parent === null ? null : NodePath.join(parent, NodePath.basename(resolved));
+  const roots = [resolved, real, joined].flatMap((root) =>
+    root === null ? [] : [stripTrailingSeparator(root)],
+  );
+  return [...new Set(roots)].filter((root) => root.length > 1);
+};
+
+const checkMacosWorktreeHolders = Effect.fnUntraced(function* (
   worktreePath: string,
   platform: NodeJS.Platform,
   hostEnv: NodeJS.ProcessEnv,
-): Effect.Effect<WorktreeHoldersResult> => {
+): Effect.fn.Return<WorktreeHoldersResult> {
   if (platform === "win32" || platform === "linux") {
-    return Effect.succeed({ status: "ok", pids: new Set() });
+    return { status: "ok", pids: new Set() };
   }
-  const roots = new Set<string>();
-  const resolved = stripTrailingSeparator(NodePath.resolve(worktreePath));
-  if (resolved.length > 1) roots.add(resolved);
-  try {
-    const real = stripTrailingSeparator(NodeFS.realpathSync.native(worktreePath));
-    if (real.length > 1) roots.add(real);
-  } catch {
-    // Worktree may already have been moved or removed; still resolve symlinked parent (e.g. /var -> /private/var).
-    try {
-      const parentReal = stripTrailingSeparator(
-        NodeFS.realpathSync.native(NodePath.dirname(resolved)),
-      );
-      const joined = stripTrailingSeparator(NodePath.join(parentReal, NodePath.basename(resolved)));
-      if (joined.length > 1) roots.add(joined);
-    } catch {
-      // Parent also gone; match resolved path only.
-    }
-  }
-  if (roots.size === 0) return Effect.succeed({ status: "unknown" });
-  const rootList = [...roots];
+  const rootList = yield* Effect.promise(() => worktreeRoots(worktreePath));
+  if (rootList.length === 0) return { status: "unknown" };
   const uid = typeof process.getuid === "function" ? process.getuid() : null;
   const lsofCommand = platform === "darwin" ? "/usr/sbin/lsof" : "lsof";
   const args = [
@@ -434,7 +417,7 @@ const checkMacosWorktreeHolders = (
     "-F",
     "pn",
   ];
-  return Effect.callback<WorktreeHoldersResult>((resume) => {
+  return yield* Effect.callback<WorktreeHoldersResult>((resume) => {
     const child = NodeChildProcess.execFile(
       lsofCommand,
       args,
@@ -489,7 +472,7 @@ const checkMacosWorktreeHolders = (
       }
     });
   });
-};
+});
 
 export interface SetupProcessProbeShape {
   readonly hostname: () => string;

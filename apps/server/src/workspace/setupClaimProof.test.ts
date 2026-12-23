@@ -5,11 +5,12 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { assert, describe, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import {
   SETUP_ATTEMPT_ENV_VAR,
   SetupProcessProbe,
@@ -584,6 +585,63 @@ describe("setupClaimProof", () => {
           );
         }
       }).pipe(Effect.scoped),
+  );
+
+  it.live.runIf(isLinuxHost)("reads /proc without holding the server's thread", () =>
+    Effect.gen(function* () {
+      const probe = yield* SetupProcessProbe;
+      const tempDir = yield* Effect.acquireRelease(
+        Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-setup-proc-"))),
+        (dir) => Effect.sync(() => NodeFS.rmSync(dir, { recursive: true, force: true })),
+      );
+      const lockFile = NodePath.join(tempDir, "attempt.lock");
+      const spawnHolder = (stdio: "ignore" | number, env: NodeJS.ProcessEnv) =>
+        Effect.acquireRelease(
+          Effect.sync(() => {
+            const holder = NodeChildProcess.spawn("sleep", ["600"], {
+              detached: true,
+              stdio: ["ignore", "ignore", "ignore", stdio],
+              env: { ...process.env, ...env },
+            });
+            return {
+              stop: new Promise<void>((resolve) => holder.once("exit", () => resolve())),
+              kill: () => holder.kill("SIGKILL"),
+            };
+          }),
+          ({ kill }) => Effect.sync(kill),
+        );
+      const proof = {
+        v: 1 as const,
+        token: "proc-token",
+        host: probe.hostname(),
+        // Gone, so only the lock file and the marker can still show a survivor.
+        pid: NodeChildProcess.spawnSync("true").pid,
+        recordedAt: yield* Clock.currentTimeMillis,
+        startTime: "Thu Jan 01 00:00:00 1970",
+        terminalId: "setup-install",
+        lockFile,
+        worktreePath: tempDir,
+        jobControlSafe: true,
+        envMarker: true,
+      };
+      const calls = yield* recordSyncDiskCalls("/proc");
+      assert.strictEqual(yield* probe.checkStopped(proof), "unknown", "missing lock file");
+
+      const lock = NodeFS.openSync(lockFile, "w");
+      const locked = yield* spawnHolder(lock, {});
+      NodeFS.closeSync(lock);
+      assert.strictEqual(yield* probe.checkStopped(proof), "running", "open lock file");
+      locked.kill();
+      yield* Effect.promise(() => locked.stop);
+      assert.strictEqual(yield* probe.checkStopped(proof), "stopped", "closed lock file");
+
+      const marked = yield* spawnHolder("ignore", { [SETUP_ATTEMPT_ENV_VAR]: proof.token });
+      assert.strictEqual(yield* probe.checkStopped(proof), "running", "inherited marker");
+      marked.kill();
+      yield* Effect.promise(() => marked.stop);
+      assert.strictEqual(yield* probe.checkStopped(proof), "stopped", "marker gone");
+      assert.deepEqual(calls, []);
+    }).pipe(Effect.scoped),
   );
 
   it.live.skipIf(isWindowsHost)("parses lsof stdout even when lsof exits 1 with empty stderr", () =>
