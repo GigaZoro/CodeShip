@@ -11,7 +11,7 @@ import {
   isProviderInstanceBackgroundAllowed,
   type ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts/settings";
-import { limitRecoveryDeclined, snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
+import { snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 import { canAccountRun } from "@t3tools/shared/serverSettings";
 import { AUTH_REFRESH_FAILURE_COOLDOWN_MS, usageHoldMs } from "@t3tools/shared/usageLimits";
@@ -50,6 +50,7 @@ import {
   routeAccount,
   scheduledFallbackFailoverTarget,
 } from "./AccountRouting.ts";
+import { recoveryMovesLimitedRun } from "./ResumeEligibility.ts";
 import {
   boundedCandidates,
   type DispatchRecorder,
@@ -242,15 +243,13 @@ function waitingRunId(
     (thread.status !== "failed" &&
       (thread.status !== "running" || thread.heldAttemptId === undefined)) ||
     thread.lastErrorClass !== "usage_limit" ||
-    thread.archivedAt !== null ||
-    thread.settledOverride === "settled" ||
     thread.pendingRuntimeRequest !== null ||
-    // A Stop or turning auto-resume off keeps the thread until the person continues it.
     thread.latestRunId === null ||
-    thread.latestRunStopRequested === true ||
-    limitRecoveryDeclined(thread.limitRecovery, thread.latestRunId) ||
-    thread.latestRunProviderInstanceId !== thread.providerInstanceId ||
-    snoozeHoldsStop(thread, thread.latestRunId, nowMs)
+    !recoveryMovesLimitedRun(
+      thread,
+      { id: thread.latestRunId, providerInstanceId: thread.latestRunProviderInstanceId },
+      nowMs,
+    )
   )
     return null;
   return thread.latestRunId;

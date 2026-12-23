@@ -2585,8 +2585,18 @@ const queueReachInstances = {
   [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
 };
 const spentGemini = { instanceId: antigravityInstanceId, model: "gemini-4-neon" };
-for (const { name, delegated, savedFallback, startsOn } of [
+for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } of [
   { name: "a chat takes another provider's plan usage", startsOn: "claude-opus-5-5" },
+  {
+    name: "an Auto chat takes another provider's plan usage",
+    auto: true,
+    startsOn: "claude-opus-5-5",
+  },
+  {
+    name: "an Auto chat's restricted review keeps its provider",
+    auto: true,
+    restrictedReview: true,
+  },
   { name: "a delegated chat keeps its provider", delegated: true },
   {
     name: "a scheduled run takes its saved fallback",
@@ -2596,7 +2606,9 @@ for (const { name, delegated, savedFallback, startsOn } of [
   { name: "a scheduled run waits for its saved fallback", savedFallback: spentGemini },
 ] as ReadonlyArray<{
   readonly name: string;
+  readonly auto?: true;
   readonly delegated?: true;
+  readonly restrictedReview?: true;
   readonly savedFallback?: ModelSelection;
   readonly startsOn?: string;
 }>) {
@@ -2646,6 +2658,7 @@ for (const { name, delegated, savedFallback, startsOn } of [
           }),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getAutoRoutingConstraints: () => Effect.undefined,
           getUsageLimitedProviderInstances: () =>
             Effect.map(DateTime.now, (now) => {
               const spent = [
@@ -2713,7 +2726,7 @@ for (const { name, delegated, savedFallback, startsOn } of [
           threadId,
           projectId,
           title: "Limited queue",
-          modelSelection,
+          modelSelection: auto ? { ...modelSelection, quotaAwareAuto: true } : modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
@@ -2731,6 +2744,20 @@ for (const { name, delegated, savedFallback, startsOn } of [
               }
             : {}),
         });
+        if (restrictedReview) {
+          const { thread } = yield* orchestrator.getThreadProjection(threadId);
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:review`),
+                type: "thread.metadata-updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...thread, reviewAssignment: { handle: "review_limited" } },
+              },
+            ],
+          });
+        }
         for (const [index, type] of (
           ["start_immediately", "queue_after_active"] as const
         ).entries())
@@ -2743,6 +2770,12 @@ for (const { name, delegated, savedFallback, startsOn } of [
             text: `Prompt ${index}`,
             attachments: [],
             modelSelection,
+            ...(auto
+              ? {
+                  requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+                  autoRoute: autoDecision,
+                }
+              : {}),
             dispatchMode: { type },
             createdBy: "agent",
             creationSource: "mcp",

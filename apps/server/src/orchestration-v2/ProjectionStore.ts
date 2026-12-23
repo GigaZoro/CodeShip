@@ -6231,10 +6231,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     });
 
     /**
-     * The scheduled task a run's continuation chain started from, its fallbacks, and whether an earlier
-     * run of the chain did work: a continuation's own message names no task. Also counts the chain's
-     * refresh-failure failovers, which bound the next one: over the whole chain, since a depth-limited
-     * walk would lose spent failovers behind later continuations and restart the budget.
+     * The scheduled task a run's continuation chain started from (a continuation's own message names
+     * none), and the chain's work and refresh-failure failovers. It reads the whole chain: past a depth
+     * limit the run would leave its saved fallbacks and the failover budget would restart.
      */
     const loadOriginScheduledTask = Effect.fn("ProjectionStore.loadOriginScheduledTask")(function* (
       threadId: ThreadId,
@@ -6247,52 +6246,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readonly prior_work_done: number;
         readonly fallback_model_selections_json: string | null;
       }>`
-        WITH RECURSIVE origin_chain(run_id, parent_run_id, user_message_id, depth) AS (
+        WITH RECURSIVE chain(run_id, parent_run_id, user_message_id) AS (
           SELECT r.run_id,
             COALESCE(
               json_extract(r.payload_json, '$.automaticContinuationOfRunId'),
               json_extract(r.payload_json, '$.usageLimitContinuationOfRunId'),
               json_extract(r.payload_json, '$.restartContinuationOfRunId')
             ),
-            json_extract(r.payload_json, '$.userMessageId'),
-            0
+            json_extract(r.payload_json, '$.userMessageId')
           FROM orchestration_v2_projection_runs r
           WHERE r.thread_id = ${threadId} AND r.run_id = ${runId}
-          UNION ALL
-          SELECT cur.run_id,
-            COALESCE(
-              json_extract(cur.payload_json, '$.automaticContinuationOfRunId'),
-              json_extract(cur.payload_json, '$.usageLimitContinuationOfRunId'),
-              json_extract(cur.payload_json, '$.restartContinuationOfRunId')
-            ),
-            json_extract(cur.payload_json, '$.userMessageId'),
-            origin_chain.depth + 1
-          FROM origin_chain
-          INNER JOIN orchestration_v2_projection_runs cur
-            ON cur.thread_id = ${threadId} AND cur.run_id = origin_chain.parent_run_id
-          WHERE origin_chain.parent_run_id IS NOT NULL
-            AND origin_chain.depth < ${RESUME_DEPTH_LIMIT}
-        ),
-        failover_chain(run_id, parent_run_id) AS (
-          SELECT run_id, parent_run_id
-          FROM origin_chain
-          WHERE depth = 0
           UNION
           SELECT cur.run_id,
             COALESCE(
               json_extract(cur.payload_json, '$.automaticContinuationOfRunId'),
               json_extract(cur.payload_json, '$.usageLimitContinuationOfRunId'),
               json_extract(cur.payload_json, '$.restartContinuationOfRunId')
-            )
-          FROM failover_chain
+            ),
+            json_extract(cur.payload_json, '$.userMessageId')
+          FROM chain
           INNER JOIN orchestration_v2_projection_runs cur
-            ON cur.thread_id = ${threadId} AND cur.run_id = failover_chain.parent_run_id
+            ON cur.thread_id = ${threadId} AND cur.run_id = chain.parent_run_id
         ),
         origin AS (
           SELECT run_id, user_message_id
-          FROM origin_chain
-          ORDER BY depth DESC
-          LIMIT 1
+          FROM chain
+          WHERE NOT EXISTS (
+            SELECT 1 FROM chain earlier WHERE earlier.run_id = chain.parent_run_id
+          )
         ),
         origin_task AS (
           SELECT COALESCE(
@@ -6320,19 +6301,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         (
           -- An in-place restart replaces a run's userMessageId; the failover message keeps its run.
           SELECT COUNT(*)
-          FROM failover_chain
+          FROM chain
           WHERE EXISTS (
             SELECT 1 FROM orchestration_v2_projection_messages failover
-            WHERE failover.run_id = failover_chain.run_id
+            WHERE failover.run_id = chain.run_id
               AND substr(failover.message_id, 1, ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX.length}) = ${AUTH_REFRESH_FAILOVER_MESSAGE_PREFIX}
           )
         ) AS auth_refresh_failovers,
         EXISTS (
           SELECT 1
-          FROM origin_chain prior
-          INNER JOIN orchestration_v2_projection_turn_items work
+          -- Keep the chain outermost: the planner would read all the thread's work instead.
+          FROM chain prior
+          CROSS JOIN orchestration_v2_projection_turn_items work
             ON work.thread_id = ${threadId} AND work.run_id = prior.run_id
-          WHERE prior.depth > 0
+          WHERE prior.run_id <> ${runId}
             AND work.type IN ${sql.in(RECOVERY_WORK_ITEM_TYPES)}
             AND NOT (
               work.type = 'command_execution'
