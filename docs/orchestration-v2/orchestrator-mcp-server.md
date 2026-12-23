@@ -167,8 +167,9 @@ It takes `command`, a `clientRequestId`, an optional `cwd` (the thread's checkou
 `timeoutMinutes` (default 60, at most 720), and `shell`, whose one value `bash` runs the command
 unchanged in bash on every OS: the user's shell when it is bash, else `bash` from `PATH`, and Git
 Bash on Windows. A retry of a call reuses its `clientRequestId` and gets the command that call
-started. Changing the command, folder, timeout or requested shell needs a new key. A retry after
-completion returns the task's saved `result` in place of the instruction to wait.
+started. Changing the command, folder, timeout or requested shell needs a new key, and the refusal
+names what differs. A retry after completion returns the task's saved `result` in place of the
+instruction to wait, and says so when retention has since removed the log.
 
 The reply includes `taskId`, the log path, the timeout, `shell` and `pipefail`. A queued command
 can report null for the last two until it can read the provider's environment. Bash (including Git
@@ -248,8 +249,8 @@ Claude settings an organization's policy helper computes (a `policyHelper` or a 
 runs. The command's end completes the task through the same durable delivery as a delegated
 task's result, which wakes the thread once with the exit code and up to 1536 characters of output
 on success or 4096 on failure. Read `logPath` for the full log unless the result says it was
-trimmed. Each trim keeps the last 4 MiB once the file exceeds 8 MiB. An unreadable log reports
-the reason.
+trimmed. Each trim keeps the last 4 MiB once the file exceeds 8 MiB. The file exists, empty, from
+the moment the command is recorded. An unreadable log reports the reason.
 `task_status` reads the task, and `task_cancel` kills the command's process tree and says what it stopped (see `task_cancel`). Native
 background shells stay for work left running, such as dev servers and watchers; the update hold
 lists neither. [Server updates](../internals/server-updates.md) describes how the command

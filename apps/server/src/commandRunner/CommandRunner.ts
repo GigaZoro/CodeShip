@@ -809,8 +809,9 @@ const make = Effect.gen(function* () {
       (entry): entry is [string, string] => entry[1] !== undefined && !isServerOnlyEnvKey(entry[0]),
     ),
   );
-  // The fallback is always /bin/sh. Some hosts provide dash without pipefail.
-  const shPipefail = yield* Effect.cached(
+  // The fallback is always /bin/sh. Some hosts provide dash without pipefail. A probe that failed
+  // says nothing about sh, so the next command asks again.
+  const shPipefail = (yield* Effect.cachedWithTTL(
     processRunner
       .run({
         command: "/bin/sh",
@@ -820,11 +821,17 @@ const make = Effect.gen(function* () {
         detached: false,
       })
       .pipe(
-        Effect.map((probe) => probe.code === 0),
-        Effect.catch((cause) =>
-          Effect.logWarning("command-runner.sh-probe-failed", { cause }).pipe(Effect.as(false)),
+        Effect.flatMap(({ code }) =>
+          code === null
+            ? Effect.fail(new CommandLaunchError({ detail: "A signal ended the sh probe." }))
+            : Effect.succeed(code === 0),
         ),
       ),
+    (probe) => (Exit.isSuccess(probe) ? Duration.infinity : Duration.zero),
+  )).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("command-runner.sh-probe-failed", { cause }).pipe(Effect.as(false)),
+    ),
   );
   const queuedShell = (requested: OrchestratorMcpRunCommandInput["shell"]): ShellRecord =>
     requested === "bash"
@@ -979,6 +986,7 @@ const make = Effect.gen(function* () {
       ),
     );
   const logPathOf = (row: Pick<CommandRunRow, "directory">) => path.join(row.directory, LOG_FILE);
+  const noLogAt = (logPath: string) => `No log exists at ${logPath}.`;
   const statusPathOf = (row: Pick<CommandRunRow, "directory">) =>
     path.join(row.directory, STATUS_FILE);
   const holderPathOf = (row: Pick<CommandRunRow, "directory">) =>
@@ -1818,11 +1826,15 @@ const make = Effect.gen(function* () {
     const maxChars = isCleanExit(row) ? RESULT_SUCCESS_TAIL_CHARS : RESULT_FAILURE_TAIL_CHARS;
     const tail = yield* readTail(row, maxChars);
     const output = tail._tag === "Success" ? tail.success.output : null;
+    const unread = tail._tag === "Failure" ? tail.failure.reason._tag : undefined;
     const logReport =
       tail._tag === "Failure"
-        ? [
-            `Output unavailable: ${tail.failure.reason._tag === "PermissionDenied" ? "permission denied" : tail.failure.reason._tag}.\nLog: ${logPath}`,
-          ]
+        ? unread === "NotFound"
+          ? [noLogAt(logPath)]
+          : [
+              `Output unavailable: ${unread === "PermissionDenied" ? "permission denied" : `could not read the log (${unread})`}.`,
+              `Log: ${logPath}`,
+            ]
         : [
             output === "" ? "No output." : `Last output:\n${output}`,
             tail.success.trimmed
@@ -1996,11 +2008,10 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const file = yield* fs.open(logPath, { flag: "r+" });
             const size = Number((yield* file.stat).size);
-            const marker = TRIMMED_BYTES;
             yield* file.seek(0n, "start");
-            yield* file.writeAll(marker);
+            yield* file.writeAll(TRIMMED_BYTES);
             let readAt = size - LOG_KEEP_BYTES;
-            let writeAt = marker.length;
+            let writeAt = TRIMMED_BYTES.length;
             let end = size;
             while (readAt < end) {
               yield* file.seek(BigInt(readAt), "start");
@@ -2080,6 +2091,12 @@ const make = Effect.gen(function* () {
     loss: Loss,
   ) {
     const tail = yield* readTail(row);
+    if (tail._tag === "Failure") {
+      yield* Effect.logWarning("command-runner.lost-output-unread", {
+        taskId: row.task_id,
+        cause: tail.failure,
+      });
+    }
     const endedAt = yield* nowIso;
     const lost: CommandRunRow = {
       ...row,
@@ -2934,7 +2951,6 @@ const make = Effect.gen(function* () {
         "",
       ].join("\r\n"),
     );
-    yield* fs.writeFileString(logPath, "");
     const hostCommand = `${windowsPathArgument(host)} ${hostArguments(directory)} ${windowsPathArgument(cwd)}`;
     const created = yield* processRunner.run({
       command: "powershell.exe",
@@ -3162,12 +3178,20 @@ const make = Effect.gen(function* () {
     return { end: chatClosed(closed) };
   });
 
+  /** With its log, which the command's caller is told of before it starts, or if it never does. */
+  const makeCommandFolder = (directory: string) =>
+    fs
+      .makeDirectory(directory, { recursive: true })
+      .pipe(Effect.andThen(fs.writeFileString(path.join(directory, LOG_FILE), "", { flag: "a" })));
+
   /**
    * Opens the launch gate of a command about to start. Recursive, so a folder that exists already
    * (a retried start, or a command an older server queued) takes it too.
    */
   const openLaunchGate = (directory: string) =>
-    fs.makeDirectory(path.join(directory, LAUNCH_PENDING), { recursive: true });
+    makeCommandFolder(directory).pipe(
+      Effect.andThen(fs.makeDirectory(path.join(directory, LAUNCH_PENDING), { recursive: true })),
+    );
 
   const gitIn =
     (worktree: string): SupersededHeadGit =>
@@ -3622,34 +3646,48 @@ const make = Effect.gen(function* () {
             failure("orchestration_error", "Unable to read the recorded command."),
           ),
         );
-        // The task outlives log retention. Older tasks kept the requested shell only on the row.
-        const requested = saved?.shell ?? earlier.shell;
-        if (
-          earlier.command !== input.command ||
-          earlier.cwd !== cwd ||
-          earlier.timeoutMinutes !== timeoutMinutes ||
-          requested !== input.shell
-        ) {
+        // The task outlives its row. One recorded before tasks kept their shell leaves it unknown.
+        const requested = saved === undefined ? earlier.shell : saved.shell;
+        const wanted = input.shell ?? null;
+        // The long ones come last: the refusal cuts its preview.
+        const differences = [
+          ...(requested === undefined || requested === wanted
+            ? []
+            : [`shell ${requested ?? "default"}, not ${wanted ?? "default"}`]),
+          ...(earlier.timeoutMinutes === timeoutMinutes
+            ? []
+            : [`timeout ${earlier.timeoutMinutes} min, not ${timeoutMinutes}`]),
+          ...(saved === undefined || saved.expected_assertion === declaredAssertion(task.id)
+            ? []
+            : [
+                saved.expected_assertion === null
+                  ? "no expected assertion"
+                  : "its own expected assertion",
+              ]),
+          ...(earlier.cwd === cwd ? [] : [`folder ${earlier.cwd}`]),
+          ...(earlier.command === input.command ? [] : [earlier.command]),
+        ];
+        if (differences.length > 0) {
           return yield* failure(
             "invalid_request",
             clientRequestIdReusedMessage(input.clientRequestId, {
               what: "command",
-              text: `${earlier.command} in ${earlier.cwd} (shell: ${requested ?? "default"})`,
-            }),
-          );
-        }
-        if (saved !== undefined && saved.expected_assertion !== declaredAssertion(task.id)) {
-          return yield* failure(
-            "invalid_request",
-            clientRequestIdReusedMessage(input.clientRequestId, {
-              what: "command",
-              text: "a different assertion declaration",
+              text: differences.join("; "),
             }),
           );
         }
         // An interrupted first request can leave a pending task without its row. Finish recording it.
         if (saved === undefined && task.result == null) return undefined;
-        return result(task.id, saved ?? { effective_shell: null, pipefail: null }, task.result);
+        const shell = saved ?? { effective_shell: null, pipefail: null };
+        if (task.result == null) return result(task.id, shell);
+        // Retention may have removed the log its report names.
+        const missing = noLogAt(logPath);
+        const kept = yield* fs.exists(logPath).pipe(Effect.orElseSucceed(() => true));
+        return result(
+          task.id,
+          shell,
+          kept || task.result.includes(missing) ? task.result : `${task.result}\n${missing}`,
+        );
       });
       const releaseRequest = yield* holdRequestLock(scope.thread.threadId);
       const recordedTask = yield* findRequest;
@@ -3717,7 +3755,7 @@ const make = Effect.gen(function* () {
                     cwd,
                     logPath,
                     timeoutMinutes,
-                    ...(input.shell === undefined ? {} : { shell: input.shell }),
+                    shell: input.shell ?? null,
                   },
                   ...(waiting === undefined ? {} : { waiting }),
                 })
@@ -3827,10 +3865,11 @@ const make = Effect.gen(function* () {
                   // Recorded before it starts, so a server that stops in between leaves the next
                   // one a record to adopt it by, never a command nothing watches. A queued command
                   // opens its launch gate only as it starts.
-                  const recordedRow = yield* fs.makeDirectory(directory, { recursive: true }).pipe(
-                    Effect.andThen(
-                      startEnv === undefined ? Effect.void : openLaunchGate(directory),
-                    ),
+                  const recordedRow = yield* (
+                    startEnv === undefined
+                      ? makeCommandFolder(directory)
+                      : openLaunchGate(directory)
+                  ).pipe(
                     Effect.andThen(
                       sql`
                         INSERT INTO command_runs (

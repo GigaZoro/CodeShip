@@ -1559,7 +1559,8 @@ export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChi
  */
 export const OrchestrationV2TaskCommand = Schema.Struct({
   command: TrimmedNonEmptyString,
-  shell: Schema.optional(Schema.Literal("bash")),
+  /** The shell asked for, null for the default. Absent on tasks recorded before it was kept. */
+  shell: Schema.optional(Schema.NullOr(Schema.Literal("bash"))),
   cwd: TrimmedNonEmptyString,
   logPath: TrimmedNonEmptyString,
   timeoutMinutes: PositiveInt,

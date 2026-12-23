@@ -1189,14 +1189,53 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       ).pipe(
         Effect.provideService(HostProcess.Environment, { ...process.env, SHELL: "/bin/sh" }),
         Effect.provideService(ProcessRunner.ProcessRunner, {
-          run: (input) => {
-            if (input.command !== "/bin/sh") return processes.run(input);
-            probes++;
-            assert.deepEqual(input.args, ["-o", "pipefail", "-c", ":"]);
-            return processes.run({ ...input, args: ["-c", "exit 2"] });
-          },
+          run: (input) =>
+            Effect.suspend(() => {
+              if (input.command !== "/bin/sh") return processes.run(input);
+              probes++;
+              assert.deepEqual(input.args, ["-o", "pipefail", "-c", ":"]);
+              return processes.run({ ...input, args: ["-c", "exit 2"] });
+            }),
         }),
       );
+    }),
+  );
+
+  it.effect.skipIf(isWindowsHost)("probes sh again after a probe that gave no answer", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("command-sh-probe-failed");
+      const processes = yield* ProcessRunner.ProcessRunner;
+      const supported =
+        NodeChildProcess.spawnSync("/bin/sh", ["-o", "pipefail", "-c", ":"]).status === 0;
+      let probes = 0;
+      const reported = yield* withServer((runner) =>
+        Effect.forEach(["one", "two", "three", "four"], (word) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: `echo ${word}` })).pipe(
+            Effect.tap(() => nextWake(chat.threadId)),
+            Effect.map((started) => [started.pipefail, probes]),
+          ),
+        ),
+      ).pipe(
+        Effect.provideService(HostProcess.Environment, { ...process.env, SHELL: "/bin/sh" }),
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: (input) =>
+            Effect.suspend(() => {
+              if (input.command !== "/bin/sh") return processes.run(input);
+              probes++;
+              if (probes === 1) return processes.run({ ...input, command: "/nonexistent/sh" });
+              // A signal ended this one, so it has no exit code.
+              if (probes === 2)
+                return processes.run(input).pipe(Effect.map((ran) => ({ ...ran, code: null })));
+              return processes.run(input);
+            }),
+        }),
+      );
+      assert.deepEqual(reported, [
+        [false, 1],
+        [false, 2],
+        [supported, 3],
+        [supported, 3],
+      ]);
     }),
   );
 
@@ -1224,6 +1263,75 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         assert.isUndefined(replay.next);
         assert.equal(replay.shell, "bash");
         assert.isTrue(replay.pipefail);
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "replays a finished command once its record and its log were pruned",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-replay-pruned");
+        const request = keyed({ command: "echo done", shell: "bash" });
+        const first = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), request)
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        );
+        const said = (yield* taskOf(chat.threadId, first.taskId))?.result ?? "";
+        assert.include(said, `Full output: ${first.logPath}`);
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM command_runs WHERE task_id = ${first.taskId}`;
+        const again = withServer((runner) => runner.run(callerOf(chat.threadId), request));
+        const replayed = {
+          taskId: first.taskId,
+          shell: null,
+          pipefail: null,
+          logPath: first.logPath,
+          timeoutMinutes: first.timeoutMinutes,
+        };
+        assert.deepEqual(yield* again, { ...replayed, result: said });
+        NodeFS.rmSync(NodePath.dirname(first.logPath), { recursive: true });
+        assert.deepEqual(yield* again, {
+          ...replayed,
+          result: `${said}\nNo log exists at ${first.logPath}.`,
+        });
+        // The task keeps the shell it was asked for, so another one is still another request.
+        const refused = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), {
+            command: request.command,
+            clientRequestId: request.clientRequestId,
+          }),
+        ).pipe(Effect.flip);
+        assert.include(refused.message, "(shell bash, not default)");
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "compares the shell of a retry only when the earlier one is known",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-replay-shell");
+        const request = keyed({ command: "echo done" });
+        const first = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), request)
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        );
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM command_runs WHERE task_id = ${first.taskId}`;
+        const inBash = withServer((runner) =>
+          runner.run(callerOf(chat.threadId), { ...request, shell: "bash" }),
+        );
+        assert.include((yield* inBash.pipe(Effect.flip)).message, "(shell default, not bash)");
+        // A task recorded before tasks kept their shell.
+        yield* sql`
+          UPDATE orchestration_v2_projection_subagents
+          SET payload_json = json_remove(payload_json, '$.command.shell')
+          WHERE subagent_id = ${first.taskId}
+        `;
+        const replay = yield* inBash;
+        assert.equal(replay.taskId, first.taskId);
+        assert.include(replay.result ?? "", "Exited with code 0");
       }),
   );
 
@@ -1268,38 +1376,48 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
     }),
   );
 
-  it.effect.skipIf(isWindowsHost)("reports an unreadable log separately from empty output", () =>
-    Effect.gen(function* () {
-      const chat = yield* liveChat("command-unreadable-log");
-      const fs = yield* FileSystem.FileSystem;
-      const started = yield* withServer((runner) =>
-        runner
-          .run(callerOf(chat.threadId), keyed({ command: "echo checked" }))
-          .pipe(Effect.tap(() => nextWake(chat.threadId))),
-      ).pipe(
-        Effect.provideService(FileSystem.FileSystem, {
-          ...fs,
-          open: (path, options) =>
-            NodePath.basename(path) === "output.log" && options?.flag === "r"
-              ? Effect.fail(
-                  PlatformError.systemError({
-                    _tag: "PermissionDenied",
-                    module: "FileSystem",
-                    method: "open",
-                    pathOrDescriptor: path,
-                  }),
-                )
-              : fs.open(path, options),
-        }),
-      );
-      const result = (yield* taskOf(chat.threadId, started.taskId))?.result ?? "";
-      assert.include(result, "Output unavailable: permission denied");
-      assert.notInclude(result, "No output.");
-      assert.notInclude(result, "Full output:");
-      const [receipt] = yield* withServer((runner) => runner.receipts(chat.threadId, 1));
-      assert.isNull(receipt?.outputTailSha256);
-    }),
-  );
+  describe.skipIf(isWindowsHost)("reports a log it cannot read", () => {
+    it.effect.each([
+      [
+        "PermissionDenied",
+        (log: string) => ["Output unavailable: permission denied.", `Log: ${log}`],
+      ],
+      [
+        "Busy",
+        (log: string) => ["Output unavailable: could not read the log (Busy).", `Log: ${log}`],
+      ],
+      ["NotFound", (log: string) => [`No log exists at ${log}.`]],
+    ] as const)("%s apart from empty output", ([tag, report]) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(`command-unreadable-log-${tag}`);
+        const fs = yield* FileSystem.FileSystem;
+        const started = yield* withServer((runner) =>
+          runner
+            .run(callerOf(chat.threadId), keyed({ command: "echo checked" }))
+            .pipe(Effect.tap(() => nextWake(chat.threadId))),
+        ).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            open: (path, options) =>
+              NodePath.basename(path) === "output.log" && options?.flag === "r"
+                ? Effect.fail(
+                    PlatformError.systemError({
+                      _tag: tag,
+                      module: "FileSystem",
+                      method: "open",
+                      pathOrDescriptor: path,
+                    }),
+                  )
+                : fs.open(path, options),
+          }),
+        );
+        const result = (yield* taskOf(chat.threadId, started.taskId))?.result ?? "";
+        assert.deepEqual(result.split("\n").slice(1, -1), report(started.logPath));
+        const [receipt] = yield* withServer((runner) => runner.receipts(chat.threadId, 1));
+        assert.isNull(receipt?.outputTailSha256);
+      }),
+    );
+  });
 
   it.effect.skipIf(isWindowsHost)(
     "keeps running through a restart and wakes its chat once with its end",
@@ -1428,6 +1546,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
               })
               .pipe(Effect.flip);
             assert.equal(changed.code, "invalid_request");
+            assert.include(changed.message, "(its own expected assertion)");
           }),
         );
         for (let i = 0; i < 2; i++)
@@ -3547,6 +3666,15 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           [task?.status, task?.result, task?.completionDelivery?.state],
           ["failed", first.message, "disposed"],
         );
+        const ended = yield* withServer((runner) => runner.run(callerOf(chat.threadId), request));
+        assert.deepEqual(ended, {
+          taskId: task!.id,
+          shell: null,
+          pipefail: null,
+          logPath: ended.logPath,
+          timeoutMinutes: ended.timeoutMinutes,
+          result: `${first.message}\nNo log exists at ${ended.logPath}.`,
+        });
       }),
   );
 
@@ -3768,12 +3896,25 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
               .run(callerOf(chat.threadId), { ...request, command: "echo second" })
               .pipe(Effect.flip);
             assert.equal(refused.code, "invalid_request");
-            assert.include(refused.message, "clientRequestId-reused");
-            assert.include(refused.message, "echo first");
-            const changedShell = yield* runner
-              .run(callerOf(chat.threadId), { ...request, shell: "bash" })
-              .pipe(Effect.flip);
-            assert.equal(changedShell.code, "invalid_request");
+            assert.equal(
+              refused.message,
+              "clientRequestId-reused: reused-request-id already names a different command (echo first); use a new clientRequestId. Nothing was started.",
+            );
+            for (const [change, difference] of [
+              [{ shell: "bash" }, "shell default, not bash"],
+              [{ timeoutMinutes: 7 }, `timeout ${first.timeoutMinutes} min, not 7`],
+              [{ cwd: NodePath.dirname(chat.workspace) }, `folder ${chat.workspace}`],
+              [
+                { command: "echo second", shell: "bash", timeoutMinutes: 7 },
+                `shell default, not bash; timeout ${first.timeoutMinutes} min, not 7; echo first`,
+              ],
+            ] as const) {
+              const changed = yield* runner
+                .run(callerOf(chat.threadId), { ...request, ...change })
+                .pipe(Effect.flip);
+              assert.equal(changed.code, "invalid_request");
+              assert.include(changed.message, `(${difference})`);
+            }
             const resent = yield* runner.run(callerOf(chat.threadId), request);
             assert.equal(resent.taskId, first.taskId);
           }).pipe(Effect.tap(() => nextWake(chat.threadId))),
@@ -3798,10 +3939,14 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             wrap: ({ args }) => Effect.succeed({ command: "/nonexistent/t3-shell", args }),
           }),
         );
-        assert.match(
-          (yield* taskOf(chat.threadId, first.taskId))?.result ?? "",
-          /^Could not start the command: /,
-        );
+        const said = (yield* taskOf(chat.threadId, first.taskId))?.result ?? "";
+        assert.match(said, /^Could not start the command: /);
+        assert.deepEqual(said.split("\n").slice(1), [
+          "No output.",
+          `Full output: ${first.logPath}`,
+          `Shell: ${first.shell} (pipefail ${first.pipefail ? "on" : "off"})`,
+        ]);
+        assert.equal(NodeFS.readFileSync(first.logPath, "utf8"), "");
         const retried = yield* withServer((runner) => runner.run(callerOf(chat.threadId), request));
         assert.equal(retried.taskId, first.taskId);
         const projection = yield* Orchestrator.OrchestratorV2.pipe(
@@ -3813,6 +3958,54 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           ["failed"],
         );
         assert.equal((yield* commandRow(tasks[0]!.id))?.status, "unstarted");
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
+    "says a command cancelled before it started left an empty log",
+    () =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat("command-cancelled-unlaunched");
+        const agentScope = yield* AgentScope;
+        const launching = yield* Deferred.make<void>();
+        const proceed = yield* Deferred.make<void>();
+        const request = keyed({ command: "echo started > started" });
+        const started = yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const scope = orchestratorOf(chat.threadId);
+            const launch = yield* runner.run(scope, request).pipe(Effect.forkChild);
+            yield* Deferred.await(launching);
+            const started = yield* runner.run(scope, request);
+            const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+            const cancelled = yield* mcp.cancelTask(scope, {
+              taskId: NodeId.make(started.taskId),
+            });
+            assert.equal(cancelled.cleanup, "never-started");
+            yield* Deferred.succeed(proceed, undefined);
+            yield* Fiber.join(launch);
+            return started;
+          }).pipe(Effect.provide(mcpOver(runner))),
+        ).pipe(
+          Effect.provideService(AgentScope, {
+            ...agentScope,
+            wrap: (input) =>
+              Deferred.succeed(launching, undefined).pipe(
+                Effect.andThen(Deferred.await(proceed)),
+                Effect.andThen(agentScope.wrap(input)),
+              ),
+          }),
+          Effect.ensuring(Deferred.succeed(proceed, undefined)),
+        );
+        assert.equal(
+          (yield* taskOf(chat.threadId, started.taskId))?.result,
+          [
+            "Cancelled before the command started.",
+            "No output.",
+            `Full output: ${started.logPath}`,
+            `Shell: ${started.shell} (pipefail ${started.pipefail ? "on" : "off"})`,
+          ].join("\n"),
+        );
+        assert.isFalse(NodeFS.existsSync(NodePath.join(chat.workspace, "started")));
       }),
   );
 
@@ -4503,6 +4696,11 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           yield* recordOtherStart(started.taskId);
           let startReads = 0;
           const { pid } = (yield* commandRow(started.taskId))!;
+          const fs = yield* FileSystem.FileSystem;
+          const unread: unknown[] = [];
+          const logger = Logger.make(({ message }) => {
+            if (String(message).includes("command-runner.lost-output-unread")) unread.push(message);
+          });
           yield* withServer(() => nextWake(chat.threadId)).pipe(
             aroundStartReads(
               Effect.sync(() => {
@@ -4512,10 +4710,30 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
               }),
               pid!,
             ),
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              open: (path, options) =>
+                path === started.logPath && options?.flag === "r"
+                  ? Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "PermissionDenied",
+                        module: "FileSystem",
+                        method: "open",
+                        pathOrDescriptor: path,
+                      }),
+                    )
+                  : fs.open(path, options),
+            }),
+            Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
           );
           const row = yield* commandRow(started.taskId);
           assert.equal(row?.status, "lost");
           assert.equal(row?.lost_reason, "pid-reused");
+          // The record cannot say what it printed, so the server's log says why.
+          assert.isNull(row?.lost_output);
+          assert.lengthOf(unread, 1);
+          assert.include(JSON.stringify(unread), started.taskId);
+          assert.include(JSON.stringify(unread), "PermissionDenied");
           assert.isAbove(startReads, 1);
         }),
     );
@@ -9281,6 +9499,8 @@ it.layer(layerTest, { excludeTestServices: true })("a command waiting for memory
               keyed({ command: "echo second" }),
             );
             assert.equal((yield* commandRow(one.taskId))?.status, "queued");
+            // The caller already has its path.
+            assert.equal(NodeFS.readFileSync(one.logPath, "utf8"), "");
             yield* memory.clear;
             yield* wakesOf([first.threadId, second.threadId]);
             return two;
