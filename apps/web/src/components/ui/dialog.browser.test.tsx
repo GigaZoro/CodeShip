@@ -6,7 +6,7 @@ import { requestConfirmDialog, resetConfirmDialogForTests } from "~/confirmDialo
 import { act, render } from "../../../test/render";
 // The exit transitions keep a closing popup mounted while the next one takes focus.
 import "~/index.css";
-import { createWorkspaceFocusController } from "../../lib/workspaceFocus";
+import { createWorkspaceFocusController, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
 import { AlertDialog, AlertDialogPopup, AlertDialogTitle } from "./alert-dialog";
 import { Button } from "./button";
@@ -349,3 +349,42 @@ it("moves to the nearest control when a focused row is removed from a dialog", a
   await userEvent.keyboard("{Enter}");
   await expect.element(button("two")).toHaveFocus();
 });
+
+it.each(["turns off", "disappears"])(
+  "moves near the button that asked for confirmation when it %s",
+  async (outcome) => {
+    using cleanup = new DisposableStack();
+    const controller = createWorkspaceFocusController(document);
+    cleanup.defer(() => controller.dispose());
+    resetConfirmDialogForTests();
+    function Settings() {
+      const [cleared, setCleared] = useState(false);
+      return (
+        <div {...workspaceAreaProps("settings", 1)}>
+          <Button>First</Button>
+          <Button>Export</Button>
+          {cleared && outcome === "disappears" ? null : (
+            <Button
+              disabled={cleared}
+              onClick={async () => setCleared((await requestConfirmDialog("Clear?")) === true)}
+            >
+              Clear
+            </Button>
+          )}
+        </div>
+      );
+    }
+    await using screen = await render(
+      <>
+        <Settings />
+        <ConfirmDialogHost />
+      </>,
+    );
+    await act(() => screen.getByRole("button", { name: "Clear" }).element().focus());
+    await userEvent.keyboard("{Enter}");
+    await act(() => screen.getByRole("button", { name: "Confirm" }).element().focus());
+    await userEvent.keyboard("{Enter}");
+    await expect.element(screen.getByRole("alertdialog")).not.toBeInTheDocument();
+    await expect.element(screen.getByRole("button", { name: "Export" })).toHaveFocus();
+  },
+);

@@ -384,6 +384,20 @@ describe("workspace area focus", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(composer.button));
   });
 
+  it("goes to the page when a dialog's opener in the page header turned off", async () => {
+    using fixture = setup();
+    fixture.area("sidebar", 0);
+    const settings = fixture.area("settings", 1);
+    const opener = fixture.append("<header><button>Reset page</button></header>")
+      .firstElementChild as HTMLButtonElement;
+    opener.focus();
+    const dialog = fixture.append('<div role="alertdialog"><button>Confirm</button></div>');
+    (dialog.firstElementChild as HTMLButtonElement).focus();
+    opener.disabled = true;
+    dialog.remove();
+    await vi.waitFor(() => expect(document.activeElement).toBe(settings.button));
+  });
+
   it("keeps focus on the control a panel tab switch came from", () => {
     using fixture = setup();
     const panel = fixture.area("panel", 3);

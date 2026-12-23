@@ -307,7 +307,7 @@ export function UiFeedbackSettingsSection() {
         {...searchableSetting("ui-feedback-reminder")}
         description={t("An evening note that asks what annoyed you today.")}
         control={
-          <div className="w-full sm:w-56">
+          <div className="w-full sm:w-72">
             <Select
               value={reminder.mode}
               onValueChange={(value) => {

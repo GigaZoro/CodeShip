@@ -6615,6 +6615,7 @@ const catalog: MessageCatalog = {
   Creation: "Створення",
   "Credential rejected": "Облікові дані відхилено",
   Credentials: "Облікові дані",
+  critical: "критичний",
   Critical: "Критичний рівень",
   "critical level": "критичний рівень",
   cron: "cron",
@@ -6921,6 +6922,7 @@ const catalog: MessageCatalog = {
   "Defaults to the hub's host name": "За замовчуванням ім’я хоста хаба",
   "Defines no workflows": "Не визначає жодного робочого процесу",
   Definitions: "Визначення",
+  degraded: "працює з перебоями",
   Delegate: "Делегат",
   "Delegate a child task": "Делегувати дочірнє завдання",
   Delegated: "Делеговано",
@@ -8335,6 +8337,7 @@ const catalog: MessageCatalog = {
   "Failure rate": "Частка збоїв",
   failures: "збої",
   Failures: "Збої",
+  fair: "підвищений",
   "Fallback {account} ({model}) could not be used ({reason}).":
     "Запасний варіант {account} ({model}) не вдалося використати ({reason}).",
   "Fallback {account} ({model}) could not be used: {provider} does not report usage limits for automatic failover.":
@@ -8886,6 +8889,7 @@ const catalog: MessageCatalog = {
   "Headsets and USB microphones not listed here":
     "Гарнітури й USB-мікрофони, яких тут немає в списку",
   "Health check interval": "Інтервал перевірки стану",
+  healthy: "працює",
   heart: "серце",
   "Held for up to 24 hours while this environment is offline.":
     "Зберігається до 24 годин, поки це середовище офлайн.",
@@ -10714,7 +10718,12 @@ const catalog: MessageCatalog = {
   "Mini PC": "Міні-ПК",
   Minimize: "Згорнути",
   "Minimize the theme editor": "Згорнути редактор тем",
-  minutes: "хвилин",
+  minutes: {
+    one: "хвилина",
+    few: "хвилини",
+    many: "хвилин",
+    other: "хвилини",
+  },
   Minutes: "Хвилини",
   "Minutes between runs": "Хвилин між запусками",
   "Minutes without events before Stalled": "Хвилин без подій до стану «Завис»",
@@ -11517,6 +11526,7 @@ const catalog: MessageCatalog = {
   "Nobody else has access to this repository.": "Більше ніхто не має доступу до цього репозиторію.",
   "Nobody matches that.": "Нікого не знайдено за цим запитом.",
   "Nobody with access matches that.": "Жодна людина з доступом не підходить.",
+  nominal: "нормальний",
   "Non-text file": "Нетекстовий файл",
   none: "немає",
   None: "Жодного",
@@ -13521,7 +13531,6 @@ const catalog: MessageCatalog = {
   "Refresh repository status": "Оновити стан репозиторію",
   "Refresh resource history": "Оновити історію ресурсів",
   "Refresh resource telemetry": "Оновити телеметрію ресурсів",
-  "Refresh telemetry snapshot": "Оновити знімок телеметрії",
   "Refresh the provider and start the authentication flow again.":
     "Оновіть провайдера й запустіть автентифікацію знову.",
   "Refresh the stack before merging.": "Оновіть стек перед злиттям.",
@@ -14222,13 +14231,13 @@ const catalog: MessageCatalog = {
   "Restore 3D view": "Відновити 3D-вигляд",
   "Restore branch": "Відновити гілку",
   "Restore defaults": "Відновити типові налаштування",
-  "Restore every setting on these pages to its default. Each page also has its own reset.":
-    "Відновіть значення за замовчуванням для кожного параметра на цих сторінках. Кожна сторінка також має власне скидання.",
   "Restore every setting to its default?":
     "Відновити для кожного параметра значення за замовчуванням?",
   "Restore panel size": "Відновити розмір панелі",
   "Restore prompt": "Відновити запит",
   "Restore stashed prompt: {prompt}": "Відновити відкладений запит: {prompt}",
+  "Restore the settings on these pages to their defaults. Connections, accounts and your own lists stay as they are.":
+    "Поверніть параметрам на цих сторінках значення за замовчуванням. Підключення, облікові записи та ваші власні списки не зміняться.",
   "Restore this prompt after the agent's question is answered.":
     "Відновіть цей запит після відповіді на запитання агента.",
   "Restore this prompt in the environment that received its files.":
@@ -15215,6 +15224,7 @@ const catalog: MessageCatalog = {
   },
   "Sent to a T3.CodeShip thread": "Надіслано повідомлення в чат T3.CodeShip",
   "Separate fonts": "Окремі шрифти",
+  serious: "високий",
   server: "сервер",
   Server: "Сервер",
   "Server and provider updates": "Оновлення сервера й провайдерів",
@@ -19819,6 +19829,7 @@ const catalog: MessageCatalog = {
   Unassigned: "Не призначено",
   "unassigned {person}": "скасовано призначення: {person}",
   "unassigned someone": "скасовано призначення виконавця",
+  unavailable: "недоступний",
   Unavailable: "Недоступно",
   "Unavailable · {grant} grant": "Недоступно · грант {grant}",
   "Unavailable · tap play to retry": "Недоступно · торкніться відтворення, щоб повторити",
@@ -19885,6 +19896,7 @@ const catalog: MessageCatalog = {
   "Uninstall {plugin}": "Видалити {plugin}",
   "Uninstalled {plugin}": "{plugin} видалено",
   Unit: "Одиниця",
+  unknown: "невідомо",
   Unknown: "Невідомо",
   "unknown author": "невідомий автор",
   "Unknown author": "Невідомий автор",

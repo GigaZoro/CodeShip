@@ -1,3 +1,4 @@
+import { RegistryProvider } from "@effect/atom-react";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -6,6 +7,19 @@ import { SettingsTestWorkspace } from "./settingsTestWorkspace";
 import { OpenSourceLicensesPanel } from "./OpenSourceLicenses";
 
 vi.mock("../chat/GlobalVoiceInputIndicator", () => ({ GlobalVoiceInputIndicator: () => null }));
+
+// Effect's fetch client keeps the first `fetch` it reads, so one stub serves every test here.
+const manifest = vi.hoisted(() => {
+  const state = { answer: (): Promise<Response> => Promise.reject(new Error("unset")) };
+  const realFetch = globalThis.fetch.bind(globalThis);
+  return {
+    state,
+    fetch: (input: RequestInfo | URL, init?: RequestInit) =>
+      (input instanceof Request ? input.url : String(input)).endsWith("/third-party-licenses.json")
+        ? state.answer()
+        : realFetch(input, init),
+  };
+});
 
 it("Esc in the license search closes it without passing Escape to the workspace", async () => {
   const entry = {
@@ -17,12 +31,9 @@ it("Esc in the license search closes it without passing Escape to the workspace"
     sourceUrl: null,
     version: "19.0.0",
   };
-  const realFetch = globalThis.fetch.bind(globalThis);
-  using _fetch = stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) =>
-    (input instanceof Request ? input.url : String(input)).endsWith("/third-party-licenses.json")
-      ? Promise.resolve(Response.json({ schemaVersion: 1, entries: [entry] }))
-      : realFetch(input, init),
-  );
+  manifest.state.answer = () =>
+    Promise.resolve(Response.json({ schemaVersion: 1, entries: [entry] }));
+  using _fetch = stubGlobal("fetch", manifest.fetch);
   await using _screen = await render(
     <SettingsTestWorkspace>
       <OpenSourceLicensesPanel />
@@ -58,4 +69,39 @@ it("Esc in the license search closes it without passing Escape to the workspace"
   await userEvent.keyboard("{Escape}");
 
   await expect.element(settings).toHaveAttribute("data-unhandled-escape", "true");
+});
+
+it("keeps Try again and its focus while the licences load again", async () => {
+  const answers: Array<PromiseWithResolvers<Response>> = [];
+  manifest.state.answer = () => {
+    const answer = Promise.withResolvers<Response>();
+    answers.push(answer);
+    return answer.promise;
+  };
+  using _fetch = stubGlobal("fetch", manifest.fetch);
+  await using _screen = await render(
+    // Its own registry, so the notices another test loaded are not reused.
+    <RegistryProvider>
+      <SettingsTestWorkspace>
+        <OpenSourceLicensesPanel />
+      </SettingsTestWorkspace>
+    </RegistryProvider>,
+    { router: "/settings/open-source-licenses" },
+  );
+  await vi.waitFor(() => expect(answers).toHaveLength(1));
+  answers[0]!.resolve(new Response("", { status: 500 }));
+  const retry = page.getByRole("button", { name: "Try again" });
+  await expect.element(retry).toBeVisible();
+  (retry.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(answers).toHaveLength(2));
+
+  await expect.element(retry).toHaveAttribute("aria-disabled", "true");
+  await expect.element(retry).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  answers[1]!.resolve(new Response("", { status: 500 }));
+
+  await expect.element(retry).toHaveAttribute("aria-disabled", "false");
+  await expect.element(retry).toHaveFocus();
+  expect(answers).toHaveLength(2);
 });
