@@ -2165,380 +2165,384 @@ effectIt.effect("preserves a replacement committed before exhausted start settle
   }),
 );
 
-effectIt.live(
-  "recovers the local or pushed thread tip, else the current branch, remote default, or detached HEAD",
-  () =>
-    Effect.gen(function* () {
-      const fileSystem = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
-      const driver = yield* GitVcsDriver.GitVcsDriver;
-      const root = yield* fileSystem.realPath(
-        yield* makeFixtureDirectory({ prefix: "t3-recreate-repo-" }),
+// One real-Git test per group: all of them in one test ran past its time limit on a busy machine.
+effectIt.live.each([
+  { source: "the local thread branch", scenarios: ["retained", "leftover"] },
+  {
+    source: "the current branch after a release",
+    scenarios: ["released", "released-diverged-and-deleted", "released-async"],
+  },
+  {
+    source: "the pushed thread tip, else the current branch, remote default, or detached HEAD",
+    scenarios: [
+      "deleted",
+      "pushed",
+      "pushed-detached",
+      "pushed-sole-remote",
+      "detached",
+      "detached-no-remote",
+    ],
+  },
+] as const)("recovers a missing worktree from $source", ({ scenarios }) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const gitWorkflow = yield* GitWorkflow.GitWorkflowService;
+    const driver = yield* GitVcsDriver.GitVcsDriver;
+    const root = yield* fileSystem.realPath(
+      yield* makeFixtureDirectory({ prefix: "t3-recreate-repo-" }),
+    );
+    const workspaceRoot = path.join(root, "project");
+    const originRoot = path.join(root, "origin.git");
+    const worktreesDir = path.join(root, "worktrees");
+    const worktreePath = path.join(worktreesDir, "project", "restore");
+    yield* fileSystem.makeDirectory(workspaceRoot);
+    const git = (cwd: string, args: ReadonlyArray<string>) =>
+      // A recreated checkout's background index refresh briefly holds index.lock, which fails
+      // a Git command here that writes the index.
+      (cwd === worktreePath
+        ? driver.awaitWorktreeIndexRefresh(path.join(workspaceRoot, ".git"))
+        : Effect.void
+      ).pipe(
+        Effect.andThen(driver.execute({ operation: "test.worktreeRecovery", cwd, args })),
+        Effect.map((result) => result.stdout.trim()),
       );
-      const workspaceRoot = path.join(root, "project");
-      const originRoot = path.join(root, "origin.git");
-      const worktreesDir = path.join(root, "worktrees");
-      const worktreePath = path.join(worktreesDir, "project", "restore");
-      yield* fileSystem.makeDirectory(workspaceRoot);
-      const git = (cwd: string, args: ReadonlyArray<string>) =>
-        // A recreated checkout's background index refresh briefly holds index.lock, which fails
-        // a Git command here that writes the index.
-        (cwd === worktreePath
-          ? driver.awaitWorktreeIndexRefresh(path.join(workspaceRoot, ".git"))
-          : Effect.void
-        ).pipe(
-          Effect.andThen(driver.execute({ operation: "test.worktreeRecovery", cwd, args })),
-          Effect.map((result) => result.stdout.trim()),
-        );
-      const branchConfig = (key: string) =>
-        git(workspaceRoot, ["config", "--get", `branch.feature/restore.${key}`]).pipe(
-          Effect.orElseSucceed(() => ""),
-        );
-      yield* git(root, ["init", "--bare", "-b", "main", originRoot]);
-      yield* git(workspaceRoot, ["init", "-b", "main"]);
-      yield* git(workspaceRoot, ["config", "user.name", "Test"]);
-      yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
-      yield* git(workspaceRoot, ["commit", "--allow-empty", "-m", "base"]);
-      const baseTip = yield* git(workspaceRoot, ["rev-parse", "HEAD"]);
-      yield* git(workspaceRoot, ["remote", "add", "origin", originRoot]);
-      yield* git(workspaceRoot, ["push", "origin", "main"]);
-      yield* git(workspaceRoot, ["remote", "set-head", "origin", "main"]);
-      yield* git(workspaceRoot, ["worktree", "add", "-b", "feature/restore", worktreePath]);
-      yield* fileSystem.writeFileString(path.join(worktreePath, "thread.txt"), "thread work");
-      yield* git(worktreePath, ["add", "."]);
-      yield* git(worktreePath, ["commit", "-m", "thread tip"]);
-      const threadTip = yield* git(worktreePath, ["rev-parse", "HEAD"]);
-      yield* git(workspaceRoot, ["switch", "-c", "project-current"]);
-      yield* fileSystem.writeFileString(
-        path.join(workspaceRoot, "project.txt"),
-        "new project code",
+    const branchConfig = (key: string) =>
+      git(workspaceRoot, ["config", "--get", `branch.feature/restore.${key}`]).pipe(
+        Effect.orElseSucceed(() => ""),
       );
-      yield* git(workspaceRoot, ["add", "."]);
-      yield* git(workspaceRoot, ["commit", "-m", "project tip"]);
-      const projectTip = yield* git(workspaceRoot, ["rev-parse", "HEAD"]);
-      expect(projectTip).not.toBe(threadTip);
-      // Tags must neither hide the thread branch nor select a different recovery tip.
-      yield* git(workspaceRoot, ["tag", "feature/restore", projectTip]);
-      yield* git(workspaceRoot, ["tag", "project-current", threadTip]);
-      yield* git(workspaceRoot, ["tag", "origin/feature/restore", threadTip]);
+    yield* git(root, ["init", "--bare", "-b", "main", originRoot]);
+    yield* git(workspaceRoot, ["init", "-b", "main"]);
+    yield* git(workspaceRoot, ["config", "user.name", "Test"]);
+    yield* git(workspaceRoot, ["config", "user.email", "test@example.com"]);
+    yield* git(workspaceRoot, ["commit", "--allow-empty", "-m", "base"]);
+    const baseTip = yield* git(workspaceRoot, ["rev-parse", "HEAD"]);
+    yield* git(workspaceRoot, ["remote", "add", "origin", originRoot]);
+    yield* git(workspaceRoot, ["push", "origin", "main"]);
+    yield* git(workspaceRoot, ["remote", "set-head", "origin", "main"]);
+    yield* git(workspaceRoot, ["worktree", "add", "-b", "feature/restore", worktreePath]);
+    yield* fileSystem.writeFileString(path.join(worktreePath, "thread.txt"), "thread work");
+    yield* git(worktreePath, ["add", "."]);
+    yield* git(worktreePath, ["commit", "-m", "thread tip"]);
+    const threadTip = yield* git(worktreePath, ["rev-parse", "HEAD"]);
+    yield* git(workspaceRoot, ["switch", "-c", "project-current"]);
+    yield* fileSystem.writeFileString(path.join(workspaceRoot, "project.txt"), "new project code");
+    yield* git(workspaceRoot, ["add", "."]);
+    yield* git(workspaceRoot, ["commit", "-m", "project tip"]);
+    const projectTip = yield* git(workspaceRoot, ["rev-parse", "HEAD"]);
+    expect(projectTip).not.toBe(threadTip);
+    // Tags must neither hide the thread branch nor select a different recovery tip.
+    yield* git(workspaceRoot, ["tag", "feature/restore", projectTip]);
+    yield* git(workspaceRoot, ["tag", "project-current", threadTip]);
+    yield* git(workspaceRoot, ["tag", "origin/feature/restore", threadTip]);
 
-      const expectedTips = {
-        retained: { tip: threadTip, file: "thread.txt", upstream: null, base: "" },
-        // A failed removal can leave the folder behind with only dependencies inside.
-        leftover: { tip: threadTip, file: "thread.txt", upstream: null, base: "" },
-        released: { tip: projectTip, file: "project.txt", upstream: null, base: "" },
-        "released-diverged-and-deleted": {
-          tip: projectTip,
-          file: "project.txt",
-          upstream: null,
-          base: "",
-        },
-        "released-async": { tip: projectTip, file: "project.txt", upstream: null, base: "" },
-        deleted: { tip: projectTip, file: "project.txt", upstream: null, base: "project-current" },
-        pushed: {
-          tip: threadTip,
-          file: "thread.txt",
-          upstream: "refs/remotes/origin/feature/restore",
-          base: "",
-        },
-        "pushed-detached": {
-          tip: threadTip,
-          file: "thread.txt",
-          upstream: "refs/remotes/origin/feature/restore",
-          base: "",
-        },
-        "pushed-sole-remote": {
-          tip: threadTip,
-          file: "thread.txt",
-          upstream: "refs/remotes/upstream/feature/restore",
-          base: "",
-        },
-        detached: { tip: baseTip, file: null, upstream: null, base: "main" },
-        "detached-no-remote": { tip: projectTip, file: "project.txt", upstream: null, base: "" },
-      } as const;
-      // Reuse the workflow across turns so recovery cannot select a cached project branch.
-      for (const scenario of Object.keys(expectedTips) as Array<keyof typeof expectedTips>) {
-        const expected = expectedTips[scenario];
-        if (scenario === "pushed") {
-          yield* git(workspaceRoot, ["push", "origin", `${threadTip}:refs/heads/feature/restore`]);
-          yield* git(workspaceRoot, ["fetch", "origin"]);
-        }
-        if (scenario === "pushed-detached") {
-          yield* git(workspaceRoot, ["switch", "--detach"]);
-          expect(yield* git(workspaceRoot, ["branch", "--show-current"])).toBe("");
-        }
-        if (scenario === "pushed-sole-remote") {
-          yield* git(workspaceRoot, ["remote", "rename", "origin", "upstream"]);
-        }
-        if (scenario === "detached") {
-          yield* git(workspaceRoot, ["remote", "rename", "upstream", "origin"]);
-          yield* git(workspaceRoot, ["push", "origin", "--delete", "feature/restore"]);
-        }
-        if (scenario === "detached-no-remote") {
-          yield* git(workspaceRoot, ["remote", "remove", "origin"]);
-        }
-        const asyncSetup = scenario === "released-async";
-        const archived = scenario === "released-diverged-and-deleted";
-        const released = scenario === "released" || asyncSetup || archived;
-        const setupResult =
-          yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
-        const stateDir = path.join(root, "state");
-        let dbPath: string | undefined;
-        if (released) {
-          yield* git(worktreePath, ["reset", "--hard", archived ? threadTip : baseTip]);
-          if (archived)
-            yield* git(workspaceRoot, ["update-ref", "refs/archive/previous-task", threadTip]);
-          dbPath = yield* initOwnershipDb(stateDir);
-          yield* queueWorktreeRelease({
-            threadId: "thread-native-account-command",
-            runId: "finished",
-            worktreePath,
-            durableRef: archived ? "refs/archive/previous-task" : "refs/heads/project-current",
-            stateDir,
-          });
-          if (scenario === "released") {
-            const currentRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
-            const current = yield* decodeReleaseRequest(currentRow!.requestJson!);
-            const savedFiles = path.join(
-              stateDir,
-              ServerConfig.WORKTREE_RELEASE_DIRECTORY,
-              "saved-legacy",
-            );
-            yield* fileSystem.makeDirectory(savedFiles, { recursive: true });
-            yield* fileSystem.writeFileString(path.join(savedFiles, "private.txt"), "old backup");
-            yield* rememberBackupInDatabase(dbPath, {
-              ...current,
-              runId: RunId.make("obsolete-release"),
-              head: threadTip,
-              savedFiles,
-              savedAllocatedBytes: 4096,
-            });
-          }
-          yield* setReleaseStageInDatabase(dbPath, {
-            worktreePath,
-            state: "released",
-            releaseStage: "released",
-          });
-        }
-        yield* removeFixtureDirectory(worktreePath);
-        if (scenario === "leftover") {
-          yield* fileSystem.makeDirectory(path.join(worktreePath, "node_modules"), {
-            recursive: true,
-          });
-        }
-        if (scenario !== "retained" && scenario !== "leftover" && (!released || archived)) {
-          yield* git(workspaceRoot, ["worktree", "prune"]);
-          yield* git(workspaceRoot, ["branch", "-D", "feature/restore"]);
-        }
-        let setupCalls = 0;
-        let interruptRecreation = scenario === "released";
-        const harness = makeLocalCommandHarness({
-          text: "Continue",
-          workspaceRoot,
+    const expectedTips = {
+      retained: { tip: threadTip, file: "thread.txt", upstream: null, base: "" },
+      // A failed removal can leave the folder behind with only dependencies inside.
+      leftover: { tip: threadTip, file: "thread.txt", upstream: null, base: "" },
+      released: { tip: projectTip, file: "project.txt", upstream: null, base: "" },
+      "released-diverged-and-deleted": {
+        tip: projectTip,
+        file: "project.txt",
+        upstream: null,
+        base: "",
+      },
+      "released-async": { tip: projectTip, file: "project.txt", upstream: null, base: "" },
+      deleted: { tip: projectTip, file: "project.txt", upstream: null, base: "project-current" },
+      pushed: {
+        tip: threadTip,
+        file: "thread.txt",
+        upstream: "refs/remotes/origin/feature/restore",
+        base: "",
+      },
+      "pushed-detached": {
+        tip: threadTip,
+        file: "thread.txt",
+        upstream: "refs/remotes/origin/feature/restore",
+        base: "",
+      },
+      "pushed-sole-remote": {
+        tip: threadTip,
+        file: "thread.txt",
+        upstream: "refs/remotes/upstream/feature/restore",
+        base: "",
+      },
+      detached: { tip: baseTip, file: null, upstream: null, base: "main" },
+      "detached-no-remote": { tip: projectTip, file: "project.txt", upstream: null, base: "" },
+    } as const;
+    // Reuse the workflow across turns so recovery cannot select a cached project branch.
+    for (const scenario of scenarios) {
+      const expected = expectedTips[scenario];
+      if (scenario === "pushed") {
+        yield* git(workspaceRoot, ["push", "origin", `${threadTip}:refs/heads/feature/restore`]);
+        yield* git(workspaceRoot, ["fetch", "origin"]);
+      }
+      if (scenario === "pushed-detached") {
+        yield* git(workspaceRoot, ["switch", "--detach"]);
+        expect(yield* git(workspaceRoot, ["branch", "--show-current"])).toBe("");
+      }
+      if (scenario === "pushed-sole-remote") {
+        yield* git(workspaceRoot, ["remote", "rename", "origin", "upstream"]);
+      }
+      if (scenario === "detached") {
+        yield* git(workspaceRoot, ["remote", "rename", "upstream", "origin"]);
+        yield* git(workspaceRoot, ["push", "origin", "--delete", "feature/restore"]);
+      }
+      if (scenario === "detached-no-remote") {
+        yield* git(workspaceRoot, ["remote", "remove", "origin"]);
+      }
+      const asyncSetup = scenario === "released-async";
+      const archived = scenario === "released-diverged-and-deleted";
+      const released = scenario === "released" || asyncSetup || archived;
+      const setupResult =
+        yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
+      const stateDir = path.join(root, "state");
+      let dbPath: string | undefined;
+      if (released) {
+        yield* git(worktreePath, ["reset", "--hard", archived ? threadTip : baseTip]);
+        if (archived)
+          yield* git(workspaceRoot, ["update-ref", "refs/archive/previous-task", threadTip]);
+        dbPath = yield* initOwnershipDb(stateDir);
+        yield* queueWorktreeRelease({
+          threadId: "thread-native-account-command",
+          runId: "finished",
           worktreePath,
-          worktreesDir,
-          fileSystem,
-          gitWorkflow: {
-            ...gitWorkflow,
-            createWorktree: (...args) =>
-              gitWorkflow.createWorktree(...args).pipe(
-                Effect.flatMap((result) => {
-                  if (!interruptRecreation) return Effect.succeed(result);
-                  interruptRecreation = false;
-                  return Effect.interrupt;
-                }),
-              ),
-          },
-          failReadsAfterRunning: true,
-          runSetup: (input) =>
-            !released
-              ? Effect.succeed({ status: "no-script" as const })
-              : withWorkspaceLease(
-                  worktreePath,
-                  Effect.gen(function* () {
-                    expect(input.worktreePath).toBe(worktreePath);
-                    expect(input.projectCwd).toBe(workspaceRoot);
-                    expect(yield* fileSystem.exists(path.join(worktreePath, expected.file!))).toBe(
-                      true,
-                    );
-                    setupCalls++;
-                    if (asyncSetup || archived || setupCalls > 2) {
-                      yield* fileSystem.writeFileString(
-                        path.join(worktreePath, "setup-ran"),
-                        "ready",
-                      );
-                    }
-                    return {
-                      status: "started",
-                      scriptId: "install",
-                      scriptName: "Install",
-                      scriptCommand: "install",
-                      terminalId: "setup-install",
-                      cwd: worktreePath,
-                      async: asyncSetup,
-                      completion: asyncSetup
-                        ? Deferred.await(setupResult)
-                        : Effect.succeed({
-                            exitCode: !archived && setupCalls <= 2 ? 2 : 0,
-                            durationMs: 0,
-                          }),
-                    } as const;
-                  }),
-                ).pipe(Effect.orDie),
+          durableRef: archived ? "refs/archive/previous-task" : "refs/heads/project-current",
+          stateDir,
         });
-        const open = harness.open.getMockImplementation()!;
-        harness.open.mockImplementation(() =>
-          Effect.gen(function* () {
-            expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe("feature/restore");
-            expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(expected.tip);
-            expect(yield* fileSystem.exists(path.join(worktreePath, "setup-ran"))).toBe(released);
-            for (const file of ["thread.txt", "project.txt"]) {
-              expect(yield* fileSystem.exists(path.join(worktreePath, file))).toBe(
-                file === expected.file,
-              );
-            }
-            expect(yield* branchConfig("merge")).toBe(
-              expected.upstream === null ? "" : "refs/heads/feature/restore",
+        if (scenario === "released") {
+          const currentRow = yield* getWorkspaceInDatabase(dbPath, worktreePath);
+          const current = yield* decodeReleaseRequest(currentRow!.requestJson!);
+          const savedFiles = path.join(
+            stateDir,
+            ServerConfig.WORKTREE_RELEASE_DIRECTORY,
+            "saved-legacy",
+          );
+          yield* fileSystem.makeDirectory(savedFiles, { recursive: true });
+          yield* fileSystem.writeFileString(path.join(savedFiles, "private.txt"), "old backup");
+          yield* rememberBackupInDatabase(dbPath, {
+            ...current,
+            runId: RunId.make("obsolete-release"),
+            head: threadTip,
+            savedFiles,
+            savedAllocatedBytes: 4096,
+          });
+        }
+        yield* setReleaseStageInDatabase(dbPath, {
+          worktreePath,
+          state: "released",
+          releaseStage: "released",
+        });
+      }
+      yield* removeFixtureDirectory(worktreePath);
+      if (scenario === "leftover") {
+        yield* fileSystem.makeDirectory(path.join(worktreePath, "node_modules"), {
+          recursive: true,
+        });
+      }
+      if (scenario !== "retained" && scenario !== "leftover" && (!released || archived)) {
+        yield* git(workspaceRoot, ["worktree", "prune"]);
+        yield* git(workspaceRoot, ["branch", "-D", "feature/restore"]);
+      }
+      let setupCalls = 0;
+      let interruptRecreation = scenario === "released";
+      const harness = makeLocalCommandHarness({
+        text: "Continue",
+        workspaceRoot,
+        worktreePath,
+        worktreesDir,
+        fileSystem,
+        gitWorkflow: {
+          ...gitWorkflow,
+          createWorktree: (...args) =>
+            gitWorkflow.createWorktree(...args).pipe(
+              Effect.flatMap((result) => {
+                if (!interruptRecreation) return Effect.succeed(result);
+                interruptRecreation = false;
+                return Effect.interrupt;
+              }),
+            ),
+        },
+        failReadsAfterRunning: true,
+        runSetup: (input) =>
+          !released
+            ? Effect.succeed({ status: "no-script" as const })
+            : withWorkspaceLease(
+                worktreePath,
+                Effect.gen(function* () {
+                  expect(input.worktreePath).toBe(worktreePath);
+                  expect(input.projectCwd).toBe(workspaceRoot);
+                  expect(yield* fileSystem.exists(path.join(worktreePath, expected.file!))).toBe(
+                    true,
+                  );
+                  setupCalls++;
+                  if (asyncSetup || archived || setupCalls > 2) {
+                    yield* fileSystem.writeFileString(
+                      path.join(worktreePath, "setup-ran"),
+                      "ready",
+                    );
+                  }
+                  return {
+                    status: "started",
+                    scriptId: "install",
+                    scriptName: "Install",
+                    scriptCommand: "install",
+                    terminalId: "setup-install",
+                    cwd: worktreePath,
+                    async: asyncSetup,
+                    completion: asyncSetup
+                      ? Deferred.await(setupResult)
+                      : Effect.succeed({
+                          exitCode: !archived && setupCalls <= 2 ? 2 : 0,
+                          durationMs: 0,
+                        }),
+                  } as const;
+                }),
+              ).pipe(Effect.orDie),
+      });
+      const open = harness.open.getMockImplementation()!;
+      harness.open.mockImplementation(() =>
+        Effect.gen(function* () {
+          expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe("feature/restore");
+          expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(expected.tip);
+          expect(yield* fileSystem.exists(path.join(worktreePath, "setup-ran"))).toBe(released);
+          for (const file of ["thread.txt", "project.txt"]) {
+            expect(yield* fileSystem.exists(path.join(worktreePath, file))).toBe(
+              file === expected.file,
             );
-            if (expected.upstream !== null) {
-              expect(
-                yield* git(worktreePath, ["rev-parse", "--symbolic-full-name", "@{upstream}"]),
-              ).toBe(expected.upstream);
-            }
-            expect(yield* branchConfig("t3-merge-base")).toBe(expected.base);
-            if (archived) expect(yield* branchConfig("t3-merge-base-ref")).toBe("");
-            return yield* open();
-          }).pipe(Effect.orDie),
-        );
+          }
+          expect(yield* branchConfig("merge")).toBe(
+            expected.upstream === null ? "" : "refs/heads/feature/restore",
+          );
+          if (expected.upstream !== null) {
+            expect(
+              yield* git(worktreePath, ["rev-parse", "--symbolic-full-name", "@{upstream}"]),
+            ).toBe(expected.upstream);
+          }
+          expect(yield* branchConfig("t3-merge-base")).toBe(expected.base);
+          if (archived) expect(yield* branchConfig("t3-merge-base-ref")).toBe("");
+          return yield* open();
+        }).pipe(Effect.orDie),
+      );
 
-        if (asyncSetup) {
-          yield* harness.withRuntime(
-            Effect.gen(function* () {
-              const starter = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
-              const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
-              const { thread, runs } = harness.projection();
-              const start = starter.start({ threadId: thread.id, runId: runs[0]!.id });
-              const original = harness.projection();
-              yield* start;
-              expect(harness.open).toHaveBeenCalledOnce();
-              expect((yield* tracker.get(thread.id))?.phase).toBe("running");
+      if (asyncSetup) {
+        yield* harness.withRuntime(
+          Effect.gen(function* () {
+            const starter = yield* ProviderTurnStart.ProviderTurnStartServiceV2;
+            const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+            const { thread, runs } = harness.projection();
+            const start = starter.start({ threadId: thread.id, runId: runs[0]!.id });
+            const original = harness.projection();
+            yield* start;
+            expect(harness.open).toHaveBeenCalledOnce();
+            expect((yield* tracker.get(thread.id))?.phase).toBe("running");
+            harness.setProjection(original);
+            yield* start;
+            expect(setupCalls).toBe(1);
+            expect(harness.startRootRun).toHaveBeenCalledTimes(2);
+            yield* Deferred.succeed(setupResult, { exitCode: 2, durationMs: 0 });
+            const snapshot = yield* tracker.stream(thread.id).pipe(
+              Stream.filter((snapshot) => snapshot?.phase === "failed"),
+              Stream.runHead,
+            );
+            expect(Option.getOrUndefined(snapshot)).toMatchObject({
+              phase: "failed",
+              error: expect.stringContaining("Install exited with 2"),
+              setupScript: expect.objectContaining({ name: "Install", command: "install" }),
+              stages: [
+                { id: "setup-script", status: "failed" },
+                { id: "agent", status: "done" },
+              ],
+            });
+            const diagnostic = Option.getOrUndefined(snapshot)?.error;
+            for (const detail of [worktreePath, "feature/restore", "Actions", "follow-up"])
+              expect(diagnostic).toContain(detail);
+            expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
+              "setup",
+            );
+            yield* git(worktreePath, ["switch", "-c", "user-branch"]);
+            for (const branch of ["user-branch", ""]) {
+              if (branch === "") yield* git(worktreePath, ["switch", "--detach"]);
               harness.setProjection(original);
               yield* start;
-              expect(setupCalls).toBe(1);
-              expect(harness.startRootRun).toHaveBeenCalledTimes(2);
-              yield* Deferred.succeed(setupResult, { exitCode: 2, durationMs: 0 });
-              const snapshot = yield* tracker.stream(thread.id).pipe(
-                Stream.filter((snapshot) => snapshot?.phase === "failed"),
-                Stream.runHead,
-              );
-              expect(Option.getOrUndefined(snapshot)).toMatchObject({
-                phase: "failed",
-                error: expect.stringContaining("Install exited with 2"),
-                setupScript: expect.objectContaining({ name: "Install", command: "install" }),
-                stages: [
-                  { id: "setup-script", status: "failed" },
-                  { id: "agent", status: "done" },
-                ],
-              });
-              const diagnostic = Option.getOrUndefined(snapshot)?.error;
-              for (const detail of [worktreePath, "feature/restore", "Actions", "follow-up"])
-                expect(diagnostic).toContain(detail);
+              expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+              const item = harness.projection().turnItems.findLast((item) => item.type === "error");
+              for (const detail of [branch || "detached HEAD", "feature/restore", worktreePath])
+                expect(item?.failure?.message).toContain(detail);
+              expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe(branch);
+              expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(projectTip);
               expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
                 "setup",
               );
-              yield* git(worktreePath, ["switch", "-c", "user-branch"]);
-              for (const branch of ["user-branch", ""]) {
-                if (branch === "") yield* git(worktreePath, ["switch", "--detach"]);
-                harness.setProjection(original);
-                yield* start;
-                expect(harness.projection().runs.at(-1)?.status).toBe("failed");
-                const item = harness
-                  .projection()
-                  .turnItems.findLast((item) => item.type === "error");
-                for (const detail of [branch || "detached HEAD", "feature/restore", worktreePath])
-                  expect(item?.failure?.message).toContain(detail);
-                expect(yield* git(worktreePath, ["branch", "--show-current"])).toBe(branch);
-                expect(yield* git(worktreePath, ["rev-parse", "HEAD"])).toBe(projectTip);
-                expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
-                  "setup",
-                );
-              }
-              expect(setupCalls).toBe(1);
-              yield* git(worktreePath, ["switch", "feature/restore"]);
-              yield* setReleaseStageInDatabase(dbPath!, {
-                worktreePath,
-                state: "active",
-                releaseStage: null,
-                requestJson: null,
-              });
-            }),
-          );
-          continue;
-        }
-        if (scenario === "released") {
-          const original = harness.projection();
-          const interrupted = yield* Effect.exit(harness.startWithRetry);
-          expect(interrupted._tag).toBe("Failure");
-          if (interrupted._tag === "Failure")
-            expect(Cause.hasInterruptsOnly(interrupted.cause)).toBe(true);
-          expect(setupCalls).toBe(0);
-          const setupRow = yield* getWorkspaceInDatabase(dbPath!, worktreePath);
-          expect(setupRow?.releaseStage).toBe("setup");
-          expect(JSON.parse(setupRow!.requestJson!).runId).toBe("finished");
-          yield* harness.startWithRetry;
-          expect(harness.projection().runs.at(-1)?.status).toBe("failed");
-          yield* harness.startWithRetry;
-          expect(setupCalls).toBe(1);
-          expect(harness.open).not.toHaveBeenCalled();
-          expect(yield* fileSystem.exists(worktreePath)).toBe(true);
-          expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
-            "setup",
-          );
-          yield* fileSystem.writeFileString(
-            path.join(worktreePath, "local.txt"),
-            "retain on retry",
-          );
-          harness.setProjection(original);
-          yield* harness.startWithRetry;
-          expect(setupCalls).toBe(2);
-          expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe(
-            "setup",
-          );
-          const item = harness.projection().turnItems.findLast((item) => item.type === "error");
-          expect(item?.failure?.message).toContain(worktreePath);
-          expect(harness.open).not.toHaveBeenCalled();
-          harness.setProjection(original);
-        }
-        yield* harness.start;
-        if (scenario === "released") {
-          expect(yield* fileSystem.readFileString(path.join(worktreePath, "local.txt"))).toBe(
-            "retain on retry",
-          );
-          expect(setupCalls).toBe(3);
-          expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBeNull();
-          const backups = yield* listWorktreeBackups(path.join(root, "state"));
-          expect(backups).toEqual([
-            expect.objectContaining({
-              runId: "obsolete-release",
+            }
+            expect(setupCalls).toBe(1);
+            yield* git(worktreePath, ["switch", "feature/restore"]);
+            yield* setReleaseStageInDatabase(dbPath!, {
               worktreePath,
-              savedAllocatedBytes: 4096,
-            }),
-          ]);
-          expect(
-            yield* fileSystem.readFileString(path.join(backups[0]!.savedFiles, "private.txt")),
-          ).toBe("old backup");
-        }
-
-        expect(harness.open).toHaveBeenCalledOnce();
-        expect(harness.startRootRun).toHaveBeenCalledWith(
-          expect.objectContaining({
-            runtimePolicy: expect.objectContaining({ cwd: worktreePath }),
+              state: "active",
+              releaseStage: null,
+              requestJson: null,
+            });
           }),
         );
-        expect(harness.projection().runs.at(-1)?.status).toBe("running");
+        continue;
       }
-    }).pipe(Effect.provide(layerRealGit), Effect.scoped),
+      if (scenario === "released") {
+        const original = harness.projection();
+        const interrupted = yield* Effect.exit(harness.startWithRetry);
+        expect(interrupted._tag).toBe("Failure");
+        if (interrupted._tag === "Failure")
+          expect(Cause.hasInterruptsOnly(interrupted.cause)).toBe(true);
+        expect(setupCalls).toBe(0);
+        const setupRow = yield* getWorkspaceInDatabase(dbPath!, worktreePath);
+        expect(setupRow?.releaseStage).toBe("setup");
+        expect(JSON.parse(setupRow!.requestJson!).runId).toBe("finished");
+        yield* harness.startWithRetry;
+        expect(harness.projection().runs.at(-1)?.status).toBe("failed");
+        yield* harness.startWithRetry;
+        expect(setupCalls).toBe(1);
+        expect(harness.open).not.toHaveBeenCalled();
+        expect(yield* fileSystem.exists(worktreePath)).toBe(true);
+        expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe("setup");
+        yield* fileSystem.writeFileString(path.join(worktreePath, "local.txt"), "retain on retry");
+        harness.setProjection(original);
+        yield* harness.startWithRetry;
+        expect(setupCalls).toBe(2);
+        expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBe("setup");
+        const item = harness.projection().turnItems.findLast((item) => item.type === "error");
+        expect(item?.failure?.message).toContain(worktreePath);
+        expect(harness.open).not.toHaveBeenCalled();
+        harness.setProjection(original);
+      }
+      yield* harness.start;
+      if (scenario === "released") {
+        expect(yield* fileSystem.readFileString(path.join(worktreePath, "local.txt"))).toBe(
+          "retain on retry",
+        );
+        expect(setupCalls).toBe(3);
+        expect((yield* getWorkspaceInDatabase(dbPath!, worktreePath))?.releaseStage).toBeNull();
+        const backups = yield* listWorktreeBackups(path.join(root, "state"));
+        expect(backups).toEqual([
+          expect.objectContaining({
+            runId: "obsolete-release",
+            worktreePath,
+            savedAllocatedBytes: 4096,
+          }),
+        ]);
+        expect(
+          yield* fileSystem.readFileString(path.join(backups[0]!.savedFiles, "private.txt")),
+        ).toBe("old backup");
+      }
+
+      expect(harness.open).toHaveBeenCalledOnce();
+      expect(harness.startRootRun).toHaveBeenCalledWith(
+        expect.objectContaining({
+          runtimePolicy: expect.objectContaining({ cwd: worktreePath }),
+        }),
+      );
+      expect(harness.projection().runs.at(-1)?.status).toBe("running");
+    }
+  }).pipe(Effect.provide(layerRealGit), Effect.scoped),
 );
 
 effectIt.effect("leaves a managed worktree folder without .git that holds user files", () =>
