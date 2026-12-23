@@ -65,6 +65,7 @@ const {
   worktreeLockPath,
 } = require("./worktree-lock.cjs");
 const {
+  PACKED_REFS_WAIT_MS,
   REMOTE_RUN_DIR_ENV,
   REMOTE_RUN_NAME_RE,
   REMOTE_RUN_PREFIX,
@@ -104,6 +105,7 @@ const TURN_ENV = "T3_LANDING_TURN";
 const RECORD_ENV = "T3_LANDING_RECORD";
 const REMOTE_HOST_ENV = "T3_LANDING_REMOTE_HOST";
 const REMOTE_DIR_ENV = "T3_LANDING_REMOTE_DIR";
+const REMOTE_WORKER_ENV = "T3_LANDING_REMOTE_WORKER";
 const REMOTE_HOST_GIT_CONFIG = "t3.landingRemoteHost";
 const REMOTE_DIR_GIT_CONFIG = "t3.landingRemoteDir";
 const REMOTE_HOST_RE = /^[A-Za-z0-9._@%+\-[\]:]+$/;
@@ -162,9 +164,6 @@ const BOUNDED_GIT = path.join(__dirname, "bounded-git.cjs");
 const STOP_GRACE_MS = STOP_TREE_MS + 5 * 1000;
 // A fetch of named objects that leaves tags and FETCH_HEAD, which the checkout's other fetches use, alone.
 const FETCH_OBJECTS = ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head"];
-// Deleting any ref, a worktree's own included, locks the packed-refs file all worktrees share. Git waits one second
-// for it by default, and a fetch, gc or branch deletion in another worktree can hold it longer.
-const PACKED_REFS_WAIT_MS = 30 * 1000;
 
 // Active worktree landing tokens owned by this process, keyed by normalized worktree path.
 const activeWorktreeTokens = new Map();
@@ -3800,7 +3799,7 @@ function acquireWorktreeLock({
 // A remote run's cleanup discards only commits its run recorded; without the record it keeps the branch for a person.
 function recordRemoteRebase(head) {
   const runDir = process.env[REMOTE_RUN_DIR_ENV];
-  if (process.env.T3_LANDING_REMOTE_WORKER !== "1" || !runDir) return;
+  if (process.env[REMOTE_WORKER_ENV] !== "1" || !runDir) return;
   try {
     recordRebasedHead(runDir, head);
   } catch (error) {
@@ -5154,7 +5153,7 @@ function withoutManagedCheckEnv(source = process.env) {
     TURN_ENV,
     ACTIVE_TOKEN_ENV,
     // A check or finalize command that lands a fixture must not write this landing's cleanup record.
-    "T3_LANDING_REMOTE_WORKER",
+    REMOTE_WORKER_ENV,
     REMOTE_RUN_DIR_ENV,
   ]);
 }
@@ -5822,7 +5821,7 @@ const REMOTE_RUN_SHELL = [
   'if [ "$FETCHED" != "$TIP" ]; then printf "%s\\n" "landing turn: remote fetched commit $FETCHED does not match expected $TIP" >&2; exit 1; fi',
   'git -C "$REMOTE_DIR" worktree add --quiet -b "$TMP_BRANCH" "$TMP_WT" "$TIP" || exit 1',
   'if [ -n "$FINALIZE_CMD" ]; then set -- land --local --finalize "$FINALIZE_CMD"; else set -- land --local; fi',
-  `( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export T3_LANDING_REMOTE_WORKER=1 ${REMOTE_RUN_DIR_ENV}="$RUN_DIR"; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!`,
+  `( unset T3_LANDING_REMOTE_HOST T3_LANDING_REMOTE_DIR; cd "$TMP_WT" || exit 1; export ${REMOTE_WORKER_ENV}=1 ${REMOTE_RUN_DIR_ENV}="$RUN_DIR"; exec node .github/scripts/landing-turn.cjs "$@" ) & CHILD_PID=$!`,
   "RC=0",
   'wait "$CHILD_PID" || RC=$?',
   'CHILD_PID=""',
@@ -7464,7 +7463,7 @@ if (require.main === module) {
     // The initiating host owns the command receipt even when the worker dies before printing a result.
     if (
       code !== 0 &&
-      process.env.T3_LANDING_REMOTE_WORKER !== "1" &&
+      process.env[REMOTE_WORKER_ENV] !== "1" &&
       ["land", "land-rebased"].includes(process.argv[2])
     ) {
       require("./required-operation.cjs").reportRequiredOutcome("landing", code, undefined, {

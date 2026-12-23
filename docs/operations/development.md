@@ -371,7 +371,8 @@ The remote landing runs detached under `nohup`, with its output and exit code in
 the lander reconnects with backoff and resumes the output from the bytes it already has, and a stopped lander stops the remote run.
 A finished or failed run removes its own worktree, branch and temporary refs, including a commit its own rebase made, which the worker records in the run folder.
 Later landings on the host clean up abandoned remote worktrees and their temporary refs, preserving active, locked or unrecognized checkouts and any branch holding a commit the run did not make.
-The sweep warns about a run it has kept for over two days.
+A run whose own cleanup failed keeps its run folder, and a later landing on the host finishes the cleanup.
+The sweep names each of this clone's runs it has kept for over two days and says why it kept it.
 Logs left behind after a disconnect remain available for two days.
 Once remote execution has started, a remote check failure, conflict, or lost connection never falls back to local landing so two landers cannot race on the same change.
 The worktree's Git folder remembers the run until the lander knows how it ended,
