@@ -2,6 +2,7 @@ import {
   EnvironmentId,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderMcpError,
   ProviderPluginError,
   type ProviderMcpServer,
   type ProviderPlugin,
@@ -13,7 +14,7 @@ import { Atom } from "effect/reactivity";
 import { useState, useSyncExternalStore } from "react";
 import { revalidateOnMount } from "@t3tools/client-runtime/state/runtime";
 import { expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { axeViolations } from "../../../test/axe";
@@ -56,6 +57,8 @@ const state = vi.hoisted(() => ({
   peerReadsMax: 0,
   /** What this machine's own whole-inventory read does: answer, wait forever, or fail. */
   localInventory: "answers" as "answers" | "waits" | "fails",
+  /** While set, this machine's own listed read waits for it. */
+  localList: null as Promise<void> | null,
   listeners: new Set<() => void>(),
 }));
 
@@ -97,7 +100,6 @@ vi.mock(import("../../state/server"), async (original) => {
     const atomKey = `${key}:${limit}`;
     const known = state.atoms.get(atomKey);
     if (known) return known as never;
-    const inventory = state[kind].get(environmentId);
     const isPeer = environmentId !== LOCAL;
     // The page reads its own whole inventory with `limit: 1`, apart from the list it shows.
     const isLocalInventory = !isPeer && kind === "plugins" && limit === 1;
@@ -108,6 +110,12 @@ vi.mock(import("../../state/server"), async (original) => {
         if (isLocalInventory && state.localInventory === "fails") {
           return yield* new MachineUnreachable();
         }
+        const localList = state.localList;
+        if (!isPeer && !isLocalInventory && localList !== null) {
+          yield* Effect.promise(() => localList);
+        }
+        // Read after the wait, as a server answers with what it holds then.
+        const inventory = state[kind].get(environmentId);
         if (isPeer) {
           state.peerReadsInFlight += 1;
           state.peerReadsMax = Math.max(state.peerReadsMax, state.peerReadsInFlight);
@@ -216,6 +224,7 @@ async function freshProfile(input: {
   state.atoms = new Map();
   state.gated = input.gated ?? false;
   state.localInventory = input.localInventory ?? "answers";
+  state.localList = null;
   state.pending = [];
   state.peerReadsInFlight = 0;
   state.peerReadsMax = 0;
@@ -633,4 +642,208 @@ it("MCP finds a server only a peer has by its target, as it does for this machin
 
   await page.getByRole("searchbox").fill("search.internal");
   await expect.element(page.getByText("Missing here: beta-search (on PC)")).toBeVisible();
+});
+
+const allow = (command: { readonly permissionAtom: (id: EnvironmentId) => Atom.Atom<boolean> }) =>
+  vi.spyOn(command, "permissionAtom").mockReturnValue(Atom.make(true));
+
+const available = (name: string): ProviderPlugin => ({
+  ...plugin(name),
+  installed: false,
+  enabled: false,
+});
+
+it("a second press while a plugin installs or uninstalls never reaches another plugin", async () => {
+  await freshProfile({ kind: "plugins", machines: { Mac: [plugin("kept"), plugin("other")] } });
+  state.available = [available("first"), available("second")];
+  using _permission = allow(serverEnvironment.installProviderPlugin);
+  using install = vi
+    .spyOn(serverEnvironment.installProviderPlugin, "run")
+    .mockImplementation(() => Effect.never);
+  using uninstall = vi
+    .spyOn(serverEnvironment.uninstallProviderPlugin, "run")
+    .mockImplementation(() => Effect.never);
+  using setEnabled = vi
+    .spyOn(serverEnvironment.setProviderPluginEnabled, "run")
+    .mockImplementation(() => Effect.never);
+  await using screen = await render(<Harness tab="plugins" />);
+
+  for (const [name, run, pluginId] of [
+    ["Install first", install, "first@market"],
+    ["Uninstall kept", uninstall, "kept@market"],
+  ] as const) {
+    const button = screen.getByRole("button", { name });
+    await expect.element(button).toBeVisible();
+    (button.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(button).toHaveAttribute("aria-disabled", "true");
+    await expect.element(button).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(run.mock.calls.map(([, call]) => call.input.pluginId)).toEqual([pluginId]);
+  }
+  expect(setEnabled).not.toHaveBeenCalled();
+});
+
+it("an installed plugin's old row offers nothing until the list that has it arrives", async () => {
+  const installed: ProviderPlugin[] = [];
+  await freshProfile({ kind: "plugins", machines: { Mac: installed } });
+  state.available = [available("first"), available("second")];
+  const list = Promise.withResolvers<void>();
+  using _permission = allow(serverEnvironment.installProviderPlugin);
+  using install = vi
+    .spyOn(serverEnvironment.installProviderPlugin, "run")
+    .mockImplementation(() => {
+      installed.push(plugin("first"));
+      state.available = [available("second")];
+      state.localList = list.promise;
+      return Effect.succeed({ appsNeedingAuth: [] });
+    });
+  await using screen = await render(<Harness tab="plugins" />);
+  const button = screen.getByRole("button", { name: "Install first" });
+  await expect.element(button).toBeVisible();
+  state.requested = [];
+  await button.click();
+  await expect.poll(() => state.requested).toContain(`plugins:${LOCAL}:`);
+  await expect.element(button).toHaveAttribute("aria-disabled", "true");
+  await userEvent.keyboard("{Enter}");
+  expect(install).toHaveBeenCalledTimes(1);
+
+  list.resolve();
+  const uninstall = screen.getByRole("button", { name: "Uninstall first" });
+  await expect.element(uninstall).toBeVisible();
+  await expect.element(uninstall).not.toHaveAttribute("aria-disabled", "true");
+});
+
+it("Escape clears the plugin search instead of leaving the page", async () => {
+  await freshProfile({ kind: "plugins", machines: { Mac: [plugin("kept")] } });
+  await using _screen = await render(<Harness tab="plugins" />);
+  const pageEscape = vi.fn<(consumed: boolean) => void>();
+  const listener = (event: KeyboardEvent) => {
+    if (event.key === "Escape") pageEscape(event.defaultPrevented);
+  };
+  window.addEventListener("keydown", listener);
+  using _listener = { [Symbol.dispose]: () => window.removeEventListener("keydown", listener) };
+  const search = page.getByRole("searchbox");
+  await search.fill("kept");
+  await userEvent.keyboard("{Escape}");
+  await expect.element(search).toHaveValue("");
+  await userEvent.keyboard("{Escape}");
+  expect(pageEscape.mock.calls).toEqual([[true], [false]]);
+});
+
+it("a failed marketplace keeps the field, its focus, and says why there", async () => {
+  await freshProfile({ kind: "plugins", machines: { Mac: [] } });
+  const answer = Promise.withResolvers<void>();
+  using _permission = allow(serverEnvironment.installProviderPlugin);
+  using _add = vi
+    .spyOn(serverEnvironment.addProviderPluginMarketplace, "run")
+    .mockImplementation(() =>
+      Effect.promise(() => answer.promise).pipe(
+        Effect.andThen(
+          Effect.fail(
+            new ProviderPluginError({
+              operation: "addMarketplace",
+              instanceId: claude,
+              reason: "providerFailed",
+            }),
+          ),
+        ),
+      ),
+    );
+  await using _screen = await render(<Harness tab="plugins" />);
+  await page.getByRole("button", { name: "Add marketplace" }).click();
+  const source = page.getByRole("textbox", { name: "Source" });
+  await source.fill("owner/repo");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(source).toHaveAttribute("readonly");
+  await expect.element(source).toHaveFocus();
+
+  answer.resolve();
+  const alert = page.getByRole("alert");
+  await expect.element(alert).toBeVisible();
+  await expect.element(source).toHaveFocus();
+  await expect.element(source).toHaveValue("owner/repo");
+  await expect
+    .element(source)
+    .toHaveAccessibleDescription(expect.stringContaining(alert.element().textContent ?? "-"));
+});
+
+it("a second press while a server signs out never reaches another server", async () => {
+  const signedIn = { ...server("docs"), canSignOut: true, canEdit: true, canToggle: true };
+  await freshProfile({ kind: "mcp", machines: { Mac: [signedIn, server("other")] } });
+  using _permission = allow(serverEnvironment.addProviderMcpServer);
+  using signOut = vi
+    .spyOn(serverEnvironment.signOutProviderMcpServer, "run")
+    .mockImplementation(() => Effect.never);
+  await using screen = await render(<Harness tab="mcp" />);
+  const button = screen.getByRole("button", { name: "Sign out of docs" });
+  await expect.element(button).toBeVisible();
+  (button.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(button).toHaveAttribute("aria-disabled", "true");
+  await expect.element(button).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(signOut).toHaveBeenCalledTimes(1);
+  await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+});
+
+it("a removed server's row offers nothing until the list without it arrives", async () => {
+  await freshProfile({ kind: "mcp", machines: { Mac: [server("docs"), server("other")] } });
+  const list = Promise.withResolvers<void>();
+  using _permission = allow(serverEnvironment.addProviderMcpServer);
+  using _remove = vi
+    .spyOn(serverEnvironment.removeProviderMcpServer, "run")
+    .mockImplementation(() => {
+      state.mcp.set(LOCAL, [server("other")]);
+      state.localList = list.promise;
+      return Effect.void;
+    });
+  await using screen = await render(<Harness tab="mcp" />);
+  const row = screen.getByRole("button", { name: "Remove docs" });
+  await row.click();
+  state.requested = [];
+  await page.getByRole("alertdialog").getByRole("button", { name: "Remove" }).click();
+  await expect.poll(() => state.requested).toContain(`mcp:${LOCAL}:`);
+  await expect.element(row).toHaveAttribute("aria-disabled", "true");
+  list.resolve();
+  await expect.element(row).not.toBeInTheDocument();
+});
+
+it("the server form sends the keyboard to the first field to correct and keeps it while saving", async () => {
+  await freshProfile({ kind: "mcp", machines: { Mac: [] } });
+  const answer = Promise.withResolvers<void>();
+  using _permission = allow(serverEnvironment.addProviderMcpServer);
+  using add = vi.spyOn(serverEnvironment.addProviderMcpServer, "run").mockImplementation(() =>
+    Effect.promise(() => answer.promise).pipe(
+      Effect.andThen(
+        Effect.fail(
+          new ProviderMcpError({
+            operation: "add",
+            instanceId: claude,
+            reason: "providerFailed",
+          }),
+        ),
+      ),
+    ),
+  );
+  await using _screen = await render(<Harness tab="mcp" />);
+  await page.getByRole("button", { name: "Add server to Claude" }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox", { name: "Name" }).fill("docs");
+  const submit = dialog.getByRole("button", { name: "Add server" });
+  await submit.click();
+  const url = dialog.getByRole("textbox", { name: "URL" });
+  await expect.element(url).toHaveFocus();
+  expect(add).not.toHaveBeenCalled();
+
+  await url.fill("https://docs.example/mcp");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(url).toHaveAttribute("readonly");
+  await expect.element(url).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(add).toHaveBeenCalledTimes(1);
+  answer.resolve();
+  await expect.element(dialog.getByRole("alert")).toBeVisible();
+  await expect.element(url).toHaveFocus();
+  await expect.element(url).not.toHaveAttribute("readonly");
 });
