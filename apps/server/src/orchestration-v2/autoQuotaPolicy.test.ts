@@ -526,6 +526,53 @@ describe("Auto quota routing", () => {
     expect(pick(far, idle)).toEqual(["far", "upcoming_reset", now + hour]);
   });
 
+  it("lets a refill bring its provider work only while the refilling account would do that work", () => {
+    const account = (driver: string, id: string, weekHours: number, meters: Meter[]) => {
+      const c = candidate(driver, meters, { account: id });
+      return { ...c, route: { ...c.route, planResetMs: now + weekHours * hour } };
+    };
+    const session = { jobs: 8, full: 10, resetMinutes: 60 };
+    const far = account("many", "far", 120, [session, { jobs: 60, resetMinutes: 120 * 60 }]);
+    const near = account("many", "near", 36, [{ jobs: 40, resetMinutes: 36 * 60 }]);
+    const other = account("one", "other", 100, [{ jobs: 100, resetMinutes: 100 * 60 }]);
+    const share = (routes: AutoQuotaCandidate[], count: number) =>
+      Object.fromEntries(
+        Map.groupBy(
+          replayStarts(routes, count, (r) => r.entitlement.key!),
+          (key) => key,
+        )
+          .entries()
+          .map(([key, starts]) => [key, starts.length]),
+      );
+    // The week of "near" ends first, so nothing spends the refill of "far".
+    expect(share([far, near, other], 30)).toEqual({ near: 10, other: 20 });
+    // Alone, or with its own week ending first, "far" spends the refill it brings.
+    expect(share([far, other], 8)).toEqual({ far: 8 });
+    const last = account("many", "last", 150, [{ jobs: 40, resetMinutes: 150 * 60 }]);
+    expect(share([far, last, other], 8)).toEqual({ far: 8 });
+    // Its week ends together with that of "near", so it still spends that refill itself.
+    const tied = account("many", "tied", 36, [session, { jobs: 40, resetMinutes: 36 * 60 }]);
+    expect(share([tied, near, last, other], 30)).toEqual({ tied: 8, near: 6, other: 16 });
+  });
+
+  it("gives a week in its last day priority only for what its fixed work leaves over", () => {
+    const day = { ...time, expiryHorizonMs: 24 * hour };
+    const idle = candidate("one", [], { account: "idle" });
+    const unread = { ...idle, route: { ...idle.route, unreadWeek: true as const } };
+    const pick = (jobs: number, refill: "renew" | null) => {
+      const c = candidate("many", [
+        { jobs: 10, full: 10, resetMinutes: 60, fixed: 0.6, refill },
+        { jobs, resetMinutes: 20 * 60, fixed: 0.6 },
+      ]);
+      const today = { ...c, route: { ...c.route, planResetMs: now + 20 * hour } };
+      return chooseAutoQuotaRoute([today, unread], day)!.winner.entitlement.key;
+    };
+    expect(pick(12, "renew")).toBe("idle");
+    // The session refills in an hour, so it need not hold twenty hours of fixed work.
+    expect(pick(30, "renew")).toBe("many");
+    expect(pick(30, null)).toBe("idle");
+  });
+
   it("ignores a provider's reset order when it cannot tell what is left or what a turn costs others", () => {
     const account = (
       id: string,

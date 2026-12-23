@@ -172,10 +172,17 @@ reset since the last reading, Auto also no longer knows the next deadline, and o
 known room would keep the work until that week was lost. So the account gets the next job, ahead of
 other accounts and providers except one in the last day of its week, but only while nothing else runs
 on it and at most once an hour: a login whose turns fail never gets a reading and would otherwise
-take all new work. Such an account has no turn cost yet. A missing cost means unknown, so it must
-never rank an account below one whose cost is known. Save the
-provider's original measurement in quota history. Repeated events for a different meter must never
-extend a reset or hold.
+take all new work. Such an account has no turn cost yet. A missing turn cost means unknown, so it
+must never rank an account below one whose turn cost is known. Accepted workflows still come first:
+an account whose effect on them is unknown gives way to one known to cost them nothing.
+
+Auto compares providers before it picks an account, so both steps must agree on which account would
+get the job. A session refill counts for a provider only on the account that provider would spend
+next. A refill on any other account is never spent, and would keep taking work from the other
+providers. One decision cannot show this: test such a rule with a sequence of jobs.
+
+Save the provider's original measurement in quota history. Repeated events for a different meter
+must never extend a reset or hold.
 
 MCP usage meters report the provider's original `usedPercent` alongside Auto's estimate of
 `remainingPercent`. The two can add up to less than 100 as the reading ages. Use fresh
