@@ -289,8 +289,8 @@ import { rebaseReviewProblem } from "./reviewRebaseCheck.ts";
 import {
   captureCheckoutPushWatch,
   isStrictAncestor,
-  PUSH_POLL_INTERVAL,
   pushedPast,
+  PushPollInterval,
   type PushWatch,
   type SupersededHeadGit,
   supersededHeadReason,
@@ -7450,10 +7450,11 @@ const make = Effect.gen(function* () {
       { concurrency: 4, discard: true },
     );
   });
+  const pushPollInterval = yield* PushPollInterval;
   yield* Effect.forkScoped(
     cancelPushedPastReviews.pipe(
       Effect.ignoreCause({ log: true }),
-      Effect.delay(PUSH_POLL_INTERVAL),
+      Effect.delay(pushPollInterval),
       Effect.forever,
     ),
   );
