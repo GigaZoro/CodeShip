@@ -29,7 +29,6 @@ import type {
 } from "@t3tools/contracts/threadPullRequest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeV8 from "node:v8";
-import { createShellScanState, scanBalancedShellGroup } from "@t3tools/shared/commandLine";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Stream from "effect/Stream";
 import { assert, describe, it } from "@effect/vitest";
@@ -61,6 +60,10 @@ import { type PullRequestTestThread, v2PullRequestThread } from "./testkit/pullR
 
 const NOW = "2026-08-28T12:00:00.000Z";
 const PROJECT_ID = ProjectId.make("sync-project");
+// At this size a linear scan of any hostile shape uses about 0.5 s, and a quadratic one 8 s.
+const HOSTILE_REPEATS = 40_000;
+const HOSTILE_CPU_BUDGET_MS = 2_000;
+const BASH_SHARDS = 4;
 
 type SyncCommand = Extract<
   OrchestrationCommand,
@@ -2838,6 +2841,18 @@ describe("PullRequestSyncReactor", () => {
         numbers: [45],
       },
       {
+        label: "create command on the line after a here-string",
+        input: 'read -r title <<< "$TITLE"\ngh pr create --title "$title" --fill',
+        output: "https://github.com/acme/widgets/pull/140\n",
+        numbers: [140],
+      },
+      {
+        label: "listing on the line after a here-string body suppresses existing PR 12",
+        input: 'gh pr create --fill --body-file - <<< "$BODY"\ngh pr list',
+        output: "https://github.com/acme/widgets/pull/12\n",
+        numbers: [],
+      },
+      {
         label:
           "wrapper-attached heredoc feeding gh pr create --body-file - mentioning 45 still links",
         input:
@@ -2855,7 +2870,7 @@ describe("PullRequestSyncReactor", () => {
     }
   });
 
-  it("bounds work linearly on repeated unclosed openers across unquoted and double-quoted contexts", () => {
+  describe("shell scan cost", () => {
     const shapes: ReadonlyArray<readonly [string, (n: number) => string]> = [
       ["double-quoted unclosed $(<<X", (n) => `"${"$(<<X\n".repeat(n)}" && git push`],
       ["double-quoted unclosed $(\\n#", (n) => `"${"$(\n#".repeat(n)}" && git push`],
@@ -2866,86 +2881,366 @@ describe("PullRequestSyncReactor", () => {
       ["unquoted escaped backticks", (n) => `${"`\\`".repeat(n)} && git push`],
       ["unquoted escaped ANSI-C", (n) => `${"$'\\'".repeat(n)} && git push`],
       ["wrapper double-quoted unclosed $(<<X", (n) => `bash -lc "${"$(<<X\n".repeat(n)}"`],
+      ["long word before repeated braces", (n) => "x".repeat(n) + " { ".repeat(n)],
+      ["unclosed substitutions in an assignment", (n) => `X="${"$( ".repeat(n)}`],
+      ["assignments with unclosed substitutions", (n) => `${'X="$( " '.repeat(n)}git push`],
+      ["assignment prefixes", (n) => `${"A=$(b) ".repeat(n)}git push`],
+      ["nested open parens", (n) => `${"(".repeat(n)} git push`],
+      ["nested closed parens", (n) => `${"(".repeat(n)} git push ${")".repeat(n)}`],
+      ["nested arithmetic", (n) => `${"$((".repeat(n)}1${"))".repeat(n)}`],
+      ["unclosed arithmetic", (n) => `${"$(( (".repeat(n)}git push`],
+      ["unterminated quote after escaped ones", (n) => `echo ${'\\"'.repeat(n)}"`],
+      ["unterminated quote after pairs", (n) => `${'"" '.repeat(n)}"`],
+      ["unclosed arrays", (n) => "a=(".repeat(n)],
+      ["unclosed conditionals", (n) => `${"[[ ".repeat(n)} ]]`],
+      ["here-strings", (n) => `${"cat <<< a\n".repeat(n)}git push`],
+      ["heredocs", (n) => `${"cat <<A\nx\nA\n".repeat(n)}git push`],
+      ["nested substitutions", (n) => `${"echo $(".repeat(n)}git push${")".repeat(n)}`],
+      ["prefix commands", (n) => `${"sudo -u root ".repeat(n)}git push`],
+      ["mixed unclosed openers", (n) => '"$(`"${('.repeat(n)],
     ];
-    for (const [label, build] of shapes) {
-      const large = build(6_000);
-      const state = createShellScanState(large);
-      const initialBudget = state.failedStepsRemaining;
-      for (let i = 0; i < large.length - 1; i += 1) {
-        if (large[i] === "$" && large[i + 1] === "(") {
-          scanBalancedShellGroup(large, i + 2, "(", ")", 0, state);
-        } else if (large[i] === "$" && large[i + 1] === "{") {
-          scanBalancedShellGroup(large, i + 2, "{", "}", 0, state);
-        } else if (large[i] === "<" && large[i + 1] === "(") {
-          scanBalancedShellGroup(large, i + 2, "(", ")", 0, state);
-        }
-      }
-      assert.isAtLeast(state.failedStepsRemaining, 0, label);
-      assert.isAtMost(initialBudget - state.failedStepsRemaining, initialBudget, label);
-      assert.isBoolean(PullRequestSyncReactor.isPushCommand(large), label);
-    }
+
+    it.each(shapes)("doubling the input at most doubles the scan steps: %s", (_label, build) => {
+      const half = { steps: 0 };
+      const full = { steps: 0 };
+
+      PullRequestSyncReactor.isPushCommand(build(2_000), half);
+      PullRequestSyncReactor.isPushCommand(build(4_000), full);
+
+      assert.isAtLeast(half.steps, 2_000);
+      assert.isAtMost(full.steps, half.steps * 2.25);
+    });
+
+    // Steps count only the scanners; this also covers the regular expressions around them.
+    it.each(shapes)("a long input stays within a linear CPU budget: %s", (_label, build) => {
+      const input = build(HOSTILE_REPEATS);
+
+      const before = process.cpuUsage();
+      PullRequestSyncReactor.isPushCommand(input);
+      PullRequestSyncReactor.changeRequestsCreatedBy(
+        `gh pr create --fill; x=$(gh pr list)\n${input}`,
+        "https://github.com/owner/repository/pull/140\n",
+      );
+      const used = process.cpuUsage(before);
+
+      assert.isBelow((used.user + used.system) / 1_000, HOSTILE_CPU_BUDGET_MS);
+    });
   });
 
   describe.skipIf(isWindowsHost)("real bash parity", () => {
-    it.effect("matches real bash execution for push detection across shell grammar forms", () =>
+    // Text before the command under test. None of it pushes, though some of it says so.
+    const preludes: ReadonlyArray<readonly [string, string]> = [
+      ["nothing", ""],
+      ["a here-string", 'cat <<< "a"'],
+      ["an adjacent quoted here-string", "cat <<<'EOF'"],
+      ["an adjacent bare here-string", "cat <<<a"],
+      ["a quoted heredoc", "cat <<'EOF'\nit's (( git push\nEOF"],
+      ["a tab-stripped heredoc", "cat <<-EOF\n\tit's git push\n\tEOF"],
+      ["an arithmetic shift", "(( 1 << 2 ))"],
+      ["an arithmetic shift expansion", "x=$(( 1 << 2 ))"],
+      ["a captured here-string", "x=$(cat <<< a)"],
+      ["a captured heredoc", "x=\"$(cat <<'EOF'\n) it's\nEOF\n)\""],
+      ["a double-quoted apostrophe", `: "it's"`],
+      ["a single-quoted push", ": 'git push'"],
+      ["an array", "a=(git push)"],
+      ["a multi-line array", "a=(\n git push\n)"],
+      ["a conditional", "[[ a < b && ( a == a ) ]]"],
+      ["a regular expression", '[[ "a b" =~ (a|x) ]]'],
+      ["a comment", "# it's <<EOF git push"],
+      ["an ANSI-C string", "x=$'it\\'s'"],
+      ["a default value", "x=${y:-a b}"],
+      ["a backtick substitution", "x=`echo a`"],
+      ["a background job", "true & wait"],
+      ["a redirect", "echo a > /dev/null 2>&1"],
+    ];
+    // Bash reads the inner pair of `(((` as arithmetic, so nothing in it runs.
+    const ARITHMETIC_HOST = "an arithmetic command that opens a subshell";
+    const hosts: ReadonlyArray<readonly [string, (body: string) => string]> = [
+      ["the top level", (body) => body],
+      ["a subshell", (body) => `(${body}\n)`],
+      ["a spaced nested subshell", (body) => `( (${body}\n) )`],
+      ["a subshell opening a subshell", (body) => `((${body}\n); true)`],
+      ["the second nested subshell", (body) => `((true); (${body}\n))`],
+      ["a spaced triple subshell", (body) => `(( (${body}\n)); true)`],
+      [ARITHMETIC_HOST, (body) => `(((${body}\n)); true)`],
+      ["a group", (body) => `{ ${body}\n}`],
+      ["a subshell inside a group", (body) => `{(${body}\n); }`],
+      ["a then after a subshell condition", (body) => `if (true) then ${body}\nfi`],
+      ["an if condition", (body) => `if (${body}\n) then true; fi`],
+      ["a negated if condition", (body) => `if ! (${body}\n) then true; fi`],
+      ["an elif condition", (body) => `if false; then true; elif (${body}\n) then true; fi`],
+      ["an else branch", (body) => `if false; then true; else ${body}\nfi`],
+      ["a subshell in a then branch", (body) => `if [ -n a ]; then (${body}\n) fi`],
+      ["a while condition", (body) => `while (${body}\n) do break; done`],
+      ["an until condition", (body) => `until ! (${body}\n) do break; done`],
+      ["an arithmetic for", (body) => `for ((i=0;i<1;i++)) do ${body}\ndone`],
+      ["an arithmetic for with braces", (body) => `for ((i=0;i<1;i++)) { ${body}\n}`],
+      ["a for loop", (body) => `for f in a; do ${body}\ndone`],
+      ["a loop reading a here-string", (body) => `while read -r l; do ${body}\ndone <<< "a"`],
+      ["a case branch", (body) => `case a in a) ${body}\n;; esac`],
+      ["a parenthesized case branch", (body) => `case a in (a) ${body}\n;; esac`],
+      ["a function", (body) => `f() { ${body}\n}; f`],
+      ["a function with a subshell body", (body) => `f () (${body}\n); f`],
+      ["a function with a slash", (body) => `deploy/it() { ${body}\n}; deploy/it`],
+      ["a function keyword with a slash", (body) => `function deploy/it { ${body}\n}; deploy/it`],
+      ["a function with an if body", (body) => `f() if true; then ${body}\nfi; f`],
+      ["a function with its brace on a new line", (body) => `f()\n{ ${body}\n}\nf`],
+      ["a captured assignment", (body) => `x=$(${body}\n)`],
+      ["a quoted captured assignment", (body) => `x="$(${body}\n)"`],
+      ["a captured array", (body) => `a=($(${body}\n))`],
+      ["a captured default value", (body) => `echo "\${x:-$(${body}\n)}"`],
+      ["a process substitution", (body) => `cat < <(${body}\n)`],
+      ["a test", (body) => `[ -z "$(${body}\n)" ]`],
+      ["a conditional", (body) => `[[ -n a && -z $(${body}\n) ]]`],
+      ["an arithmetic expansion", (body) => `echo $(( $(${body}\necho 1) + 1 ))`],
+      ["an arithmetic command", (body) => `(( $(${body}\necho 1) + 1 ))`],
+      ["a shell wrapper", (body) => `bash -c '${body.replaceAll("'", `'\\''`)}'`],
+      ["a shell wrapper's variable", (body) => `x=$(${body}\n) bash -c true`],
+      ["a timed subshell", (body) => `time (${body}\n)`],
+      ["an and list", (body) => `true && { ${body}\n}`],
+      ["an or list", (body) => `false || (${body}\n)`],
+    ];
+    const inHost = (host: (body: string) => string, prelude: string, command: string) => {
+      const body = prelude === "" ? command : `${prelude}\n${command}`;
+      // A paren right before `((` would open other grammar than the host names.
+      return host(body.startsWith("(") ? ` ${body}` : body);
+    };
+
+    /**
+     * Runs each script in its own bash with `stubs` first on PATH, and returns its exit code and
+     * output. A script counts as rejected by the shell when it does not reach its last line.
+     */
+    const runInBash = Effect.fn(function* (
+      scripts: ReadonlyArray<string>,
+      stubs: Readonly<Record<string, string>>,
+      env: Readonly<Record<string, string>> = {},
+    ) {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bash-parity-" });
+      const binDir = path.join(tempDir, "bin");
+      yield* fs.makeDirectory(binDir);
+      for (const [name, body] of Object.entries(stubs)) {
+        yield* fs.writeFileString(path.join(binDir, name), `#!/bin/sh\n${body}\n`);
+        yield* fs.chmod(path.join(binDir, name), 0o755);
+      }
+      const shards = Array.from({ length: BASH_SHARDS }, (_, shard) =>
+        scripts.flatMap((script, index) =>
+          index % BASH_SHARDS === shard ? [{ script, index }] : [],
+        ),
+      );
+      const outputs = yield* Effect.forEach(
+        shards,
+        Effect.fnUntraced(function* (shard, number) {
+          const list = path.join(tempDir, `scripts-${number}`);
+          yield* fs.writeFileString(
+            list,
+            shard.map(({ script }) => `${script}\nprintf '\\1'\0`).join(""),
+          );
+          // NUL-separated reads and `printf` work in the bash 3.2 that macOS ships.
+          const output = yield* spawner.string(
+            ChildProcess.make(
+              "/bin/bash",
+              [
+                "-c",
+                `while IFS= read -r -d '' script; do /bin/bash -c "$script" </dev/null 2>/dev/null; printf '\\0'; done < "$1"`,
+                "bash",
+                list,
+              ],
+              { cwd: tempDir, env: { ...env, PATH: `${binDir}:/usr/local/bin:/usr/bin:/bin` } },
+            ),
+          );
+          const results = output.split("\0");
+          return shard.map(({ index }, position) => ({ index, output: results[position] ?? "" }));
+        }),
+        { concurrency: "unbounded" },
+      );
+      return outputs
+        .flat()
+        .toSorted((left, right) => left.index - right.index)
+        .map(({ output }) => ({ output, rejected: !output.endsWith("\u0001") }));
+    }, Effect.scoped);
+
+    it.effect(
+      "finds a push exactly where bash runs one, after every prelude and in every host",
+      () =>
+        Effect.gen(function* () {
+          const cases = preludes.flatMap(([preludeName, prelude]) =>
+            hosts.map(([hostName, host]) => ({
+              name: `${preludeName}, then a push in ${hostName}`,
+              runs: hostName !== ARITHMETIC_HOST,
+              pushes: inHost(host, prelude, "git push origin main"),
+              echoes: inHost(host, prelude, 'echo "git push"'),
+            })),
+          );
+
+          // The stub writes past any capture around it, straight to the shard's output.
+          const runs = yield* runInBash(
+            cases.map(({ pushes }) => `exec 9>&1\n${pushes}`),
+            { git: "printf '<%s>' \"$*\" >&9" },
+          );
+
+          const mismatches = cases.flatMap(({ name, runs: expected, pushes, echoes }, index) => {
+            const run = runs[index]!;
+            if (run.rejected) return [];
+            const ran = run.output.includes("<push origin main>");
+            return [
+              ...(ran === expected ? [] : [`bash disagrees with the matrix: ${name}`]),
+              ...(run.output.includes("<push>") ? [`the prelude pushed: ${name}`] : []),
+              ...(PullRequestSyncReactor.isPushCommand(pushes) === ran ? [] : [`missed: ${name}`]),
+              ...(PullRequestSyncReactor.isPushCommand(echoes) ? [`invented: ${name}`] : []),
+            ];
+          });
+          assert.deepStrictEqual(mismatches, []);
+          // Some shells refuse a few combinations, as bash 3.2 does a heredoc inside `$()`.
+          const rejected = runs.filter((run) => run.rejected).length;
+          assert.isBelow(rejected, cases.length / 5);
+        }).pipe(Effect.provide(NodeServices.layer)),
+    );
+
+    const LIST = "gh pr list --head feat --json url --jq '.[].url'";
+    const COUNT = "gh pr list --head feat --json number --jq length";
+    /** `prints`: the script may print what it captured, so a URL in its output proves nothing. */
+    const createScripts: ReadonlyArray<
+      readonly [name: string, script: string, captured: "silent" | "prints"]
+    > = [
+      ["a [ guard", `if [ -z "$(${LIST})" ]; then gh pr create --fill; fi`, "silent"],
+      ["a [ guard in a list", `[ "$(${COUNT})" = 0 ] && gh pr create --fill`, "silent"],
+      ["a [[ guard", `if [[ -z "$(${LIST})" ]]; then gh pr create --fill; fi`, "silent"],
+      [
+        "a [[ guard with a list inside",
+        `if [[ -z "$(${LIST})" || -n "$FORCE" ]]; then gh pr create --fill; fi`,
+        "silent",
+      ],
+      ["a test guard", `test -n "$(${LIST})" || gh pr create --fill`, "silent"],
+      ["an arithmetic guard", `(( $(${COUNT}) == 0 )) && gh pr create --fill`, "silent"],
+      [
+        "a case guard",
+        `case "$(${LIST})" in "") gh pr create --fill;; *) echo exists;; esac`,
+        "silent",
+      ],
+      [
+        "a variable read only by a guard",
+        `n=$(${COUNT})\nif [ "$n" = 0 ]; then gh pr create --fill; fi`,
+        "silent",
+      ],
+      [
+        "a variable passed only to the create command",
+        'BASE="$(gh api repos/o/r --jq .default_branch)"\ngh pr create --base "$BASE" --fill',
+        "silent",
+      ],
+      [
+        "a variable declared and never printed",
+        `f() { local url="$(${LIST})"; [ -n "$url" ] || gh pr create --fill; }; f`,
+        "silent",
+      ],
+      [
+        "a variable copied and never printed",
+        `a=$(${LIST}); b=$a; [ -n "$b" ] || gh pr create --fill`,
+        "silent",
+      ],
+      [
+        "a guard in a shell wrapper",
+        `bash -c 'if [ -z "$(${LIST.replaceAll("'", '"')})" ]; then gh pr create --fill; fi'`,
+        "silent",
+      ],
+      [
+        "an echoed variable",
+        `url=$(${LIST}); if [ -n "$url" ]; then echo "$url"; else gh pr create --fill; fi`,
+        "prints",
+      ],
+      [
+        "a variable echoed through another",
+        `a=$(${LIST}); b="$a"; echo "$b"; [ -n "$b" ] || gh pr create --fill`,
+        "prints",
+      ],
+      [
+        "a variable printed by eval",
+        `a=$(${LIST}); eval "echo \\$a"; [ -n "$a" ] || gh pr create --fill`,
+        "prints",
+      ],
+      [
+        "a variable printed by name",
+        `a=$(${LIST}); n=a; echo "\${!n}"; [ -n "$a" ] || gh pr create --fill`,
+        "prints",
+      ],
+      [
+        "an exported variable printed by printenv",
+        `export A="$(${LIST})"; printenv A; [ -n "$A" ] || gh pr create --fill`,
+        "prints",
+      ],
+      [
+        "a variable printed by its declaration",
+        `a=$(${LIST}); [ -n "$a" ] || gh pr create --fill; declare -p a`,
+        "prints",
+      ],
+      [
+        "a wrapper's variable",
+        `A="$(${LIST})" bash -c 'echo "$A"; [ -n "$A" ] || gh pr create --fill'`,
+        "prints",
+      ],
+      [
+        "a wrapper's argument",
+        `bash -c 'echo "$1"; true' _ "$(${LIST})"; [ -n "$(${LIST})" ] || gh pr create --fill`,
+        "prints",
+      ],
+      ["a listing after a failed create", `gh pr create --fill || ${LIST}`, "prints"],
+      ["a here-string", `cat <<< "$(${LIST})"; gh pr create --fill`, "prints"],
+    ];
+    const OPEN_PR = "https://github.com/owner/repository/pull/12";
+    const ghStub = [
+      'case "$*" in',
+      '  "pr create"*) [ -z "$OPEN_PR" ] || exit 1; echo https://github.com/owner/repository/pull/140;;',
+      '  *"--jq length") if [ -n "$OPEN_PR" ]; then echo 1; else echo 0; fi;;',
+      '  "pr list"*) [ -z "$OPEN_PR" ] || echo "$OPEN_PR";;',
+      "  *) echo main;;",
+      "esac",
+    ].join("\n");
+    const linkedNumbers = (script: string, output: string) =>
+      PullRequestSyncReactor.changeRequestsCreatedBy(script, output.replace("\u0001", "")).map(
+        ({ number }) => number,
+      );
+
+    it.effect("links the pull request a guarded create command opened", () =>
       Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-        const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-bash-parity-" });
-        const binDir = path.join(tempDir, "bin");
-        yield* fs.makeDirectory(binDir);
-        const markerPath = path.join(tempDir, "git-log.txt");
-        const gitStub = path.join(binDir, "git");
-        yield* fs.writeFileString(
-          gitStub,
-          `#!/bin/sh\nprintf '%s\\n' "$*" >> "${markerPath}"\nexit 0\n`,
+        const runs = yield* runInBash(
+          createScripts.map(([, script]) => script),
+          { gh: ghStub },
         );
-        yield* fs.chmod(gitStub, 0o755);
-        const cases = [
-          "git push origin main",
-          "git status && echo 'git push'",
-          "echo { git push }",
-          "git commit -m \"$(cat <<'EOF'\nfix: don't crash\nEOF\n)\" && git push",
-          "git commit -m $'don\\'t crash' && git push",
-          'echo "$( # don\'t break\necho hi )" && git push',
-          "deploy() { git push; }; deploy",
-          "deploy () { git push; }; deploy",
-          "function deploy { git push; }; deploy",
-          "function deploy() { git push; }; deploy",
-          "function deploy () { git push; }; deploy",
-          "function deploy () (git push); deploy",
-          "cat < <(git push 2>&1)",
-          "until git push; do break; done",
-          "while ! git push; do break; done",
-          "echo $((\n 1 << 2 \n)) && git push",
-          "((\n 1 << 2 \n)) && git push",
-          "bash -c $'git commit -m x\\ngit push'",
-          'bash -c "git commit -m \\"$(date "+%Y %m")\\" && git push"',
-          "cat <<'EOF'\ngit push\nEOF",
-        ];
-        for (const script of cases) {
-          yield* fs.remove(markerPath, { force: true });
-          const exitCode = yield* spawner.exitCode(
-            ChildProcess.make("/bin/bash", ["-c", script], {
-              cwd: tempDir,
-              env: {
-                PATH: `${binDir}:/usr/local/bin:/usr/bin:/bin`,
-              },
-              stdin: "ignore",
-              stdout: "ignore",
-              stderr: "ignore",
-            }),
-          );
-          assert.strictEqual(exitCode, 0, `bash failed for: ${script}`);
-          const log = (yield* fs.exists(markerPath)) ? yield* fs.readFileString(markerPath) : "";
-          const actuallyPushed = /(?:^|\n)(?:-[cC]\s+\S+\s+)*push(?:\s|$)/u.test(log);
-          assert.strictEqual(
-            PullRequestSyncReactor.isPushCommand(script),
-            actuallyPushed,
-            `bash parity mismatch for: ${script}`,
-          );
-        }
+
+        assert.deepStrictEqual(
+          createScripts.map(([name, script], index) => [
+            name,
+            runs[index]!.output.includes("/pull/140\n"),
+            linkedNumbers(script, runs[index]!.output),
+          ]),
+          createScripts.map(([name, , captured]) => [
+            name,
+            true,
+            captured === "silent" ? [140] : [],
+          ]),
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+    );
+
+    it.effect("never links a pull request that was already open", () =>
+      Effect.gen(function* () {
+        const runs = yield* runInBash(
+          createScripts.map(([, script]) => script),
+          { gh: ghStub },
+          { OPEN_PR },
+        );
+
+        assert.deepStrictEqual(
+          createScripts.map(([name, script, captured], index) => [
+            name,
+            // The scripts that print show the open pull request reached the output.
+            captured === "silent" || runs[index]!.output.includes("/pull/12"),
+            linkedNumbers(script, runs[index]!.output),
+          ]),
+          createScripts.map(([name]) => [name, true, []]),
+        );
       }).pipe(Effect.provide(NodeServices.layer)),
     );
   });

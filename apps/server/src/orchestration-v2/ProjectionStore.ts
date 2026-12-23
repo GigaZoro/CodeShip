@@ -12782,85 +12782,71 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    // Empty input is valid here: ACP, Pi and Muse store it when a command sends none.
+    // getThreadScratchActivity still treats blank input as unknown.
+    const malformedCommandRow = sql`CASE
+      WHEN NOT json_valid(payload_json) THEN 1
+      WHEN COALESCE(json_type(payload_json, '$.input'), '') != 'text' THEN 1
+      WHEN COALESCE(json_type(payload_json, '$.output'), 'null') NOT IN ('text', 'null') THEN 1
+      ELSE 0
+    END`;
+
     // Every command a long chat ran can hold megabytes of output; git prints the branches it
-    // committed to or pushed near an output's start or end, after any hook output. Malformed
-    // rows or results past GIT_WRITE_COMMANDS_LIMIT set `capped: true` so callers can fail closed.
+    // committed to or pushed near an output's start or end, after any hook output. The inner query
+    // walks the thread's ordinal index newest first, so it stops at the limit without sorting.
+    const readNewestGitWrites = (threadId: ThreadId) =>
+      sql<{ readonly input: string; readonly output: string }>`
+        SELECT
+          input,
+          CASE
+            WHEN length(output) <= ${GIT_WRITE_OUTPUT_EDGE_CHARS * 2} THEN output
+            ELSE substr(output, 1, ${GIT_WRITE_OUTPUT_EDGE_CHARS}) || char(10)
+              || substr(output, ${-GIT_WRITE_OUTPUT_EDGE_CHARS})
+          END AS output
+        FROM (
+          SELECT
+            json_extract(payload_json, '$.input') AS input,
+            COALESCE(json_extract(payload_json, '$.output'), '') AS output
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND type = 'command_execution'
+            AND CASE
+              WHEN ${malformedCommandRow} THEN 0
+              ELSE json_extract(payload_json, '$.input') LIKE '%git%'
+                AND (
+                  json_extract(payload_json, '$.input') LIKE '%commit%'
+                  OR json_extract(payload_json, '$.input') LIKE '%push%'
+                  OR json_extract(payload_json, '$.input') LIKE '%cherry-pick%'
+                  OR json_extract(payload_json, '$.input') LIKE '%revert%'
+                )
+            END
+          ORDER BY ordinal DESC, turn_item_id DESC
+          LIMIT ${GIT_WRITE_COMMANDS_LIMIT + 1}
+        )
+      `;
+
+    const hasMalformedCommand = (threadId: ThreadId) =>
+      sql<{ readonly found: number }>`
+        SELECT 1 AS found
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
+          AND type = 'command_execution'
+          AND ${malformedCommandRow}
+        LIMIT 1
+      `.pipe(Effect.map((rows) => rows.length > 0));
+
+    // Malformed rows or results past GIT_WRITE_COMMANDS_LIMIT set `capped: true` so callers can
+    // fail closed.
     const getThreadGitWrites: ProjectionStoreV2Shape["getThreadGitWrites"] = (threadId) =>
       Effect.all({
-        commands: sql<{
-          readonly isInvalid: number;
-          readonly input: string;
-          readonly output: string;
-        }>`
-          SELECT
-            is_invalid AS isInvalid,
-            input,
-            CASE
-              WHEN is_invalid = 1 THEN ''
-              WHEN length(output) <= ${GIT_WRITE_OUTPUT_EDGE_CHARS * 2} THEN output
-              ELSE substr(output, 1, ${GIT_WRITE_OUTPUT_EDGE_CHARS}) || char(10)
-                || substr(output, ${-GIT_WRITE_OUTPUT_EDGE_CHARS})
-            END AS output
-          FROM (
-            SELECT
-              is_invalid,
-              input,
-              output,
-              ROW_NUMBER() OVER (
-                PARTITION BY is_invalid
-                ORDER BY ordinal DESC, turn_item_id DESC
-              ) AS rn
-            FROM (
-              SELECT
-                ordinal,
-                turn_item_id,
-                is_invalid,
-                CASE WHEN is_invalid = 0 THEN input ELSE '' END AS input,
-                CASE
-                  WHEN is_invalid = 0 THEN COALESCE(json_extract(payload_json, '$.output'), '')
-                  ELSE ''
-                END AS output
-              FROM (
-                SELECT
-                  ordinal,
-                  turn_item_id,
-                  payload_json,
-                  CASE
-                    WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.input')
-                  END AS input,
-                  CASE
-                    -- Schema-valid empty input (emitted by ACP/Pi/Muse when no command is sent)
-                    -- is not malformed for git-write settlement checks; getThreadScratchActivity
-                    -- still treats blank inputs as unknown/capped for no-receipt scratch settle.
-                    WHEN NOT json_valid(payload_json)
-                      OR COALESCE(json_type(payload_json, '$.input'), '') != 'text'
-                      OR (
-                        json_type(payload_json, '$.output') IS NOT NULL
-                        AND json_type(payload_json, '$.output') NOT IN ('text', 'null')
-                      )
-                    THEN 1
-                    ELSE 0
-                  END AS is_invalid
-                FROM orchestration_v2_projection_turn_items
-                WHERE thread_id = ${threadId}
-                  AND type = 'command_execution'
-              )
-              WHERE is_invalid = 1
-                OR (
-                  input LIKE '%git%'
-                  AND (
-                    input LIKE '%commit%'
-                    OR input LIKE '%push%'
-                    OR input LIKE '%cherry-pick%'
-                    OR input LIKE '%revert%'
-                  )
-                )
-            )
-          )
-          WHERE (is_invalid = 1 AND rn = 1)
-            OR (is_invalid = 0 AND rn <= ${GIT_WRITE_COMMANDS_LIMIT + 1})
-          ORDER BY is_invalid DESC, rn ASC
-        `,
+        writes: Effect.gen(function* () {
+          const newest = yield* readNewestGitWrites(threadId);
+          const exceeded = newest.length > GIT_WRITE_COMMANDS_LIMIT;
+          return {
+            commands: exceeded ? newest.slice(0, GIT_WRITE_COMMANDS_LIMIT) : newest,
+            capped: exceeded || (yield* hasMalformedCommand(threadId)),
+          };
+        }),
         commandTasks: sql<{ readonly isInvalid: number; readonly cwd: string | null }>`
           SELECT DISTINCT is_invalid AS isInvalid, cwd
           FROM (
@@ -12902,31 +12888,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           WHERE is_invalid = 1 OR cwd IS NOT NULL
         `,
       }).pipe(
-        Effect.map(({ commands, commandTasks }) => {
-          let hasInvalid = false;
-          const validCommands: Array<{ readonly input: string; readonly output: string }> = [];
-          for (const row of commands) {
-            if (row.isInvalid === 1) {
-              hasInvalid = true;
-            } else {
-              validCommands.push({ input: row.input, output: row.output });
-            }
-          }
-          const commandTaskFolders: Array<string> = [];
-          for (const row of commandTasks) {
-            if (row.isInvalid === 1) {
-              hasInvalid = true;
-            } else if (row.cwd !== null) {
-              commandTaskFolders.push(row.cwd);
-            }
-          }
-          const exceeded = validCommands.length > GIT_WRITE_COMMANDS_LIMIT;
-          return {
-            commands: exceeded ? validCommands.slice(0, GIT_WRITE_COMMANDS_LIMIT) : validCommands,
-            commandTaskFolders,
-            capped: exceeded || hasInvalid,
-          };
-        }),
+        Effect.map(({ writes, commandTasks }) => ({
+          commands: writes.commands,
+          commandTaskFolders: commandTasks.flatMap((row) => (row.cwd === null ? [] : [row.cwd])),
+          capped: writes.capped || commandTasks.some((row) => row.isInvalid === 1),
+        })),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 

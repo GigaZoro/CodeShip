@@ -4,8 +4,11 @@ import {
   extractCommandCwd,
   joinCommandLine,
   normalizeCommandCwd,
+  parseShellHeredocOpener,
   parseShellWrapperScript,
+  scanArithmeticGroupEnd,
   scanBalancedShellGroup,
+  shellAssignmentNames,
   splitCommandLine,
   splitQuotedCommandLine,
   stripLeadingShellCommandPrefixes,
@@ -101,25 +104,21 @@ describe("commandLine", () => {
       trailing: "",
     });
     expect(
-      parseShellWrapperScript('CI=1 timeout 60 bash -euo pipefail -lc "git push"', {
-        allowLeadingCommandPrefixes: true,
-      }),
+      parseShellWrapperScript(
+        stripLeadingShellCommandPrefixes('CI=1 timeout 60 bash -euo pipefail -lc "git push"'),
+      ),
     ).toEqual({
       script: "git push",
       trailing: "",
     });
     expect(
-      parseShellWrapperScript('(bash -lc "git push")', {
-        allowLeadingCommandPrefixes: true,
-      }),
+      parseShellWrapperScript(stripLeadingShellCommandPrefixes('(bash -lc "git push")')),
     ).toEqual({
       script: "git push",
       trailing: ")",
     });
     expect(
-      parseShellWrapperScript('then bash -lc "git push"', {
-        allowLeadingCommandPrefixes: true,
-      }),
+      parseShellWrapperScript(stripLeadingShellCommandPrefixes('then bash -lc "git push"')),
     ).toEqual({
       script: "git push",
       trailing: "",
@@ -143,18 +142,15 @@ describe("commandLine", () => {
       'bash -c -o pipefail "git push"',
       'bash -c -- "git push"',
     ]) {
-      expect(
-        parseShellWrapperScript(prefixed, { allowLeadingCommandPrefixes: true }),
-        prefixed,
-      ).toEqual({
-        script: "git push",
-        trailing: "",
-      });
+      expect(parseShellWrapperScript(stripLeadingShellCommandPrefixes(prefixed)), prefixed).toEqual(
+        {
+          script: "git push",
+          trailing: "",
+        },
+      );
     }
     expect(
-      parseShellWrapperScript('command -v bash -c "git push"', {
-        allowLeadingCommandPrefixes: true,
-      }),
+      parseShellWrapperScript(stripLeadingShellCommandPrefixes('command -v bash -c "git push"')),
     ).toBeUndefined();
     expect(
       stripLeadingShellCommandPrefixes("timeout -k5 60 /usr/bin/env FOO=1 git -C . push"),
@@ -240,6 +236,57 @@ describe("commandLine", () => {
     expect(parseShellWrapperScript("/bin/zsh -lc ; echo hi")).toBeUndefined();
     expect(parseShellWrapperScript("bash -c -e")).toBeUndefined();
     expect(parseShellWrapperScript("bash -lc # comment")).toBeUndefined();
+  });
+
+  it("opens no heredoc at any character of a here-string", () => {
+    const script = "cat <<<EOF";
+
+    const openers = [4, 5, 6].map((index) => parseShellHeredocOpener(script, index));
+
+    expect(openers).toEqual([null, null, null]);
+  });
+
+  it.each([
+    ["a here-string", "$(cat <<< a) && b"],
+    ["an adjacent quoted here-string", "$(cat <<<'EOF'\n) && b"],
+    ["a subshell that opens a subshell", "$((a); (b)) && b"],
+    ["two subshells inside a subshell", "$( ((a); (b)) ) && b"],
+    ["arithmetic with a shift", "$( (( 1 << 2 )) ) && b"],
+    ["an apostrophe in a comment after arithmetic", "$( ((1)) # it's )\n) && b"],
+  ])("finds the end of a substitution around %s", (_name, script) => {
+    expect(scanBalancedShellGroup(script, 2, "(", ")")).toBe(script.indexOf(") && b"));
+  });
+
+  it.each([
+    ["arithmetic", "((1 + (2 * 3)))", 14],
+    ["a shift across lines", "((\n 1 << 2 \n))", 13],
+    ["a subshell inside a subshell", "((a); (b))", undefined],
+    ["an unclosed group", "((1 + 2)", undefined],
+    ["a single paren", "(1)", undefined],
+  ])("reads `((` as arithmetic only when both parens close together: %s", (_name, script, end) => {
+    expect(scanArithmeticGroupEnd(script, 0)).toBe(end);
+  });
+
+  it.each([
+    ["one assignment", 'BASE="$(gh api x)"', ["BASE"]],
+    ["several assignments", "A=1 B=$x C+='d e'", ["A", "B", "C"]],
+    ["an array and an element", "names=(a b) names[1]=c", ["names", "names"]],
+    ["a declaration", 'export A="b c" D', ["A", "D"]],
+    ["a declaration with flags", "declare -r -i N=1", ["N"]],
+    ["a command with an assignment before it", "A=1 make", undefined],
+    ["a printing declaration", "declare -p A", undefined],
+    ["a reference declaration", "local -n ref=A", undefined],
+    ["a bare declaration", "export", undefined],
+    ["a command", "echo A=1", undefined],
+    ["an unclosed substitution", "A=$(b", undefined],
+  ])("names the variables a command only assigns: %s", (_name, command, names) => {
+    expect(shellAssignmentNames(command)).toEqual(names);
+  });
+
+  it("strips an array assignment as one word when expansions are allowed", () => {
+    expect(
+      stripLeadingShellCommandPrefixes("names=(a b) git push", { allowUnquotedExpansions: true }),
+    ).toBe("git push");
   });
 
   it("normalizes and extracts non-blank command working directories across aliases", () => {

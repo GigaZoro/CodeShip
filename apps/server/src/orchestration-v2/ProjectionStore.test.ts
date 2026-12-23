@@ -5295,6 +5295,36 @@ const queryPlan = Effect.fn("queryPlan")(function* (statement: string | undefine
   return rows.map((row) => row.detail);
 });
 
+// Reads a thread holding four times the git writes a result keeps, with a malformed oldest row that
+// only a read of the whole thread can meet.
+const readGitWritesPastLimit = Effect.fn("readGitWritesPastLimit")(function* (threadId: ThreadId) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const sql = yield* SqlClient.SqlClient;
+  const stored = ProjectionStore.GIT_WRITE_COMMANDS_LIMIT * 4;
+  const insertCommands = `
+    WITH RECURSIVE item(ordinal) AS (
+      SELECT 1 UNION ALL SELECT ordinal + 1 FROM item WHERE ordinal < ${stored}
+    )
+    INSERT INTO orchestration_v2_projection_turn_items
+      (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+    SELECT 'item:${threadId}:' || ordinal, '${threadId}', 'run:1', ordinal, 'command_execution',
+      'completed', '2026-12-09T08:00:00.000Z',
+      CASE ordinal WHEN 1 THEN '{broken'
+        ELSE json_object('input', 'git push origin b' || ordinal, 'output', '') END
+    FROM item`;
+  yield* sql.unsafe(insertCommands);
+  const { statements, tracer } = traceSqlStatements();
+  const writes = yield* store.getThreadGitWrites(threadId).pipe(Effect.withTracer(tracer));
+  return {
+    writes,
+    newestInput: `git push origin b${stored}`,
+    insertCommands,
+    commandReads: statements.filter((statement) =>
+      statement.includes("FROM orchestration_v2_projection_turn_items"),
+    ),
+  };
+});
+
 // SQLite's plan wording changes between versions, so only the index search, the keys it seeks
 // and the absence of a temporary B-tree are pinned.
 const assertReadsThroughMessageOrdinalIndex = Effect.fn("assertReadsThroughMessageOrdinalIndex")(
@@ -6723,6 +6753,67 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.isTrue(cappedWrites.capped);
       assert.equal(cappedWrites.commands.length, ProjectionStore.GIT_WRITE_COMMANDS_LIMIT);
       yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id LIKE 'item:git-writes:%'`;
+    }),
+  );
+
+  it.effect("keeps a thread's newest git writes without searching for malformed rows", () =>
+    Effect.gen(function* () {
+      const { writes, newestInput, commandReads } = yield* readGitWritesPastLimit(
+        ThreadId.make("thread:git-writes-newest"),
+      );
+
+      assert.isTrue(writes.capped);
+      assert.lengthOf(writes.commands, ProjectionStore.GIT_WRITE_COMMANDS_LIMIT);
+      assert.equal(writes.commands[0]?.input, newestInput);
+      assert.lengthOf(commandReads, 1);
+    }),
+  );
+
+  it.effect("walks a thread's git writes through its ordinal index without sorting", () =>
+    Effect.gen(function* () {
+      const { commandReads } = yield* readGitWritesPastLimit(
+        ThreadId.make("thread:git-writes-plan"),
+      );
+
+      const plan = (yield* queryPlan(commandReads[0])).join("\n");
+
+      assert.include(
+        plan,
+        "orchestration_v2_projection_turn_items_thread_ordinal_idx (thread_id=?)",
+      );
+      assert.notInclude(plan, "TEMP B-TREE");
+    }),
+  );
+
+  it.effect("stops reading a thread's git writes one row past the limit", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:git-writes-rows-read");
+      const { insertCommands, commandReads } = yield* readGitWritesPastLimit(threadId);
+      const schema = yield* sql<{ readonly sql: string }>`
+        SELECT sql FROM sqlite_master
+        WHERE name IN (
+          'orchestration_v2_projection_turn_items',
+          'orchestration_v2_projection_turn_items_thread_ordinal_idx',
+          'orchestration_v2_projection_turn_items_thread_type_idx'
+        )
+        ORDER BY type DESC
+      `;
+      using copy = new NodeSqlite.DatabaseSync(":memory:");
+      for (const { sql: statement } of schema) copy.exec(statement);
+      copy.exec(insertCommands);
+      // SQLite reports no visited rows, so the copy counts the payloads the statement checks.
+      const visited = new Set<unknown>();
+      copy.function("json_valid", { deterministic: true }, (payload) => {
+        visited.add(payload);
+        return payload === "{broken" ? 0 : 1;
+      });
+      const rowsRead = ProjectionStore.GIT_WRITE_COMMANDS_LIMIT + 1;
+      const edgeChars = 16 * 1024;
+
+      copy.prepare(commandReads[0]!).all(edgeChars * 2, edgeChars, -edgeChars, threadId, rowsRead);
+
+      assert.equal(visited.size, rowsRead);
     }),
   );
 

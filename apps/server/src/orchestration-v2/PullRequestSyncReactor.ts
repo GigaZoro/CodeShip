@@ -18,10 +18,13 @@ import {
   parseShellHeredocOpener,
   parseShellWrapperScript,
   scanAnsiCQuotedEnd,
+  scanArithmeticGroupEnd,
   scanBalancedShellGroup,
   scanShellBacktickEnd,
+  shellAssignmentNames,
   stripLeadingShellCommandPrefixes,
   type ShellHeredocOpener,
+  type ShellScanWork,
 } from "@t3tools/shared/commandLine";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -86,14 +89,32 @@ const CREATE_COMMANDS = sourceControlDefinitions.definitions.flatMap(
 const PUSH_COMMAND =
   /^(?:git(?:\s+-[cC]\s+\S+)*\s+push|gh\s+stack\s+(?:push|submit)|cafe\s+stack\s+submit|jj\s+git\s+push)(?=$|[\s;&|)])/u;
 
-const QUOTED_STRING = /\$'(?:\\[\s\S]|[^'\\])*'|'[^']*'|"(?:\\[\s\S]|[^"\\])*"/gu;
+// An open quote runs to the end, so an unterminated one is scanned once, not from each quote in it.
+const QUOTED_STRING =
+  /\$'(?:\\[\s\S]|[^'\\])*(?:'|\\?$)|'[^']*(?:'|$)|"(?:\\[\s\S]|[^"\\])*(?:"|\\?$)/gu;
 // Commands that print other change requests' URLs, so output beside them proves nothing.
 const LISTS_CHANGE_REQUESTS =
   /\b(?:gh\s+(?:pr\s+(?:list|status)|search\s+prs|api)|glab\s+(?:mr\s+list|api))\b/u;
 const URL_LINE = /^[ \t]*(https?:\/\/\S+)[ \t]*$/gmu;
 const MAX_SHELL_UNWRAP_DEPTH = 8;
-const FUNCTION_HEADER_RE =
-  /^(?:function[ \t]+[A-Za-z_][\w.:-]*(?:[ \t]*\(\))?|[A-Za-z_][\w.:-]*[ \t]*\(\))$/u;
+// Reserved words that another command follows, read where a command starts.
+const COMMAND_KEYWORD_AT = /(?:if|elif|while|until|then|else|do|!|\{)(?=[\s(]|$)/uy;
+// A shell takes nearly any word as a function name, `deploy/it` included.
+const FUNCTION_NAME = "[^\\s;&|<>()$`'\"\\\\#=][^\\s;&|<>()$`'\"\\\\=]*";
+const HEADER_GAP = "(?:[ \\t]|\\\\\\r?\\n)";
+const FUNCTION_HEADER_AT = new RegExp(
+  `function${HEADER_GAP}+${FUNCTION_NAME}(?:${HEADER_GAP}*\\([ \\t]*\\)|(?=[\\s(]|$))|${FUNCTION_NAME}${HEADER_GAP}*\\([ \\t]*\\)`,
+  "uy",
+);
+// These read what a substitution captured and print none of it. `((` stands for arithmetic.
+const SILENT_TEST = /^(?:(?:\[\[?|test|case)(?=\s|$)|\(\()/u;
+// These print variables their text does not name.
+const PRINTS_ANY_VARIABLE =
+  /^(?:printenv\b|env$|(?:export|declare|typeset|readonly|local)(?:\s+-\w*[pn]\w*(?:\s.*)?)?$|set$)/u;
+const EXPANDED_VARIABLE = /\$(?:\{#?)?([A-Za-z_]\w*)/gu;
+const IDENTIFIER = /[A-Za-z_]\w*/gu;
+// A variable a command is run with, as in `TITLE=x bash -c '...'`.
+const PREFIX_VARIABLE = /(?<=^|\s)([A-Za-z_]\w*)=/gu;
 
 interface TopLevelShellSegment {
   /** Command text without heredoc bodies (heredoc openers replaced by `<<`). */
@@ -104,19 +125,32 @@ interface TopLevelShellSegment {
   heredocRaw: string;
 }
 
+/** The text a sticky pattern matches at `index`. */
+function matchAt(pattern: RegExp, text: string, index: number): string | undefined {
+  pattern.lastIndex = index;
+  return pattern.exec(text)?.[0];
+}
+
 /**
  * Single-pass linear POSIX command splitter: joins backslash-newline line continuations, strips
  * comments and heredoc bodies from `text` while preserving heredoc bodies in `raw`/`heredocRaw`,
- * recognizes function bodies (including spaced `function name ()`), ANSI-C `$'...'`, arithmetic
- * `((...))`, and process substitutions, and splits at unquoted separators.
+ * keeps `((...))`, `[[ ... ]]`, array values and substitutions whole, and starts a new command after
+ * each unquoted separator, subshell boundary, function header and keyword such as `then`.
  */
-function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShellSegment> {
+function splitTopLevelShellCommands(
+  script: string,
+  work: ShellScanWork,
+): ReadonlyArray<TopLevelShellSegment> {
   const segments: Array<TopLevelShellSegment> = [];
-  const scanState = createShellScanState(script);
+  const scanState = createShellScanState(script, work);
+  const lastConditionalEnd = script.lastIndexOf("]]");
   let current = "";
   let rawCurrent = "";
   let quote: "'" | '"' | null = null;
   let atWordBoundary = true;
+  // Whether `current` holds only whitespace, so the next word is a command's first.
+  let atCommandStart = true;
+  let inConditional = false;
   const pendingHeredocs: Array<{
     readonly delimiter: string;
     readonly stripTabs: boolean;
@@ -124,8 +158,7 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
   }> = [];
 
   const flush = () => {
-    const trimmed = current.trim();
-    if (trimmed.length > 0) {
+    if (!atCommandStart) {
       const segmentIndex = segments.length;
       segments.push({ text: current, raw: rawCurrent, heredocRaw: "" });
       for (const heredoc of pendingHeredocs) {
@@ -135,17 +168,20 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
     current = "";
     rawCurrent = "";
     atWordBoundary = true;
+    atCommandStart = true;
   };
 
-  const appendRange = (start: number, endInclusive: number, boundary = false) => {
+  const appendRange = (start: number, endInclusive: number) => {
     const slice = script.slice(start, endInclusive + 1);
     current += slice;
     rawCurrent += slice;
-    atWordBoundary = boundary;
+    atWordBoundary = false;
+    atCommandStart = false;
     return endInclusive;
   };
 
   for (let index = 0; index < script.length; index += 1) {
+    work.steps += 1;
     const char = script[index]!;
     if (quote !== "'" && char === "\\") {
       if (script[index + 1] === "\n") {
@@ -227,9 +263,7 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
     }
     if (char === "'" || char === '"') {
       quote = char;
-      current += char;
-      rawCurrent += char;
-      atWordBoundary = false;
+      appendRange(index, index);
       continue;
     }
     if (char === "\\") {
@@ -264,14 +298,59 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
         continue;
       }
     }
-    if (char === "(" && script[index + 1] === "(" && atWordBoundary) {
-      const end = scanBalancedShellGroup(script, index + 1, "(", ")", 0, scanState, true);
-      if (end !== undefined) {
-        index = appendRange(index, end);
+    if (inConditional) {
+      const closes = atWordBoundary && /^\]\](?=[\s;&|)]|$)/u.test(script.slice(index, index + 3));
+      if (closes) {
+        inConditional = false;
+        index = appendRange(index, index + 1);
+      } else {
+        appendRange(index, index);
+        atWordBoundary = /[\s(]/u.test(char);
+      }
+      continue;
+    }
+    if (atCommandStart && !/\s/u.test(char)) {
+      const opener =
+        matchAt(COMMAND_KEYWORD_AT, script, index) ?? matchAt(FUNCTION_HEADER_AT, script, index);
+      if (opener !== undefined) {
+        work.steps += opener.length;
+        index += opener.length - 1;
+        atWordBoundary = true;
+        continue;
+      }
+      if (/^\[\[\s/u.test(script.slice(index, index + 3)) && index < lastConditionalEnd) {
+        inConditional = true;
+        index = appendRange(index, index + 1);
         continue;
       }
     }
-    if (char === "<" && script[index + 1] === "<" && script[index + 2] !== "<") {
+    if (char === "(") {
+      const arithmeticEnd = atWordBoundary
+        ? scanArithmeticGroupEnd(script, index, 0, scanState)
+        : undefined;
+      if (arithmeticEnd !== undefined) {
+        index = appendRange(index, arithmeticEnd);
+        flush();
+        continue;
+      }
+      if (script[index - 1] === "=") {
+        const arrayEnd = scanBalancedShellGroup(script, index + 1, "(", ")", 0, scanState);
+        if (arrayEnd !== undefined) {
+          index = appendRange(index, arrayEnd);
+          continue;
+        }
+      }
+      if (atCommandStart) continue;
+    }
+    if (char === ")") {
+      flush();
+      continue;
+    }
+    if (script.startsWith("<<<", index)) {
+      index = appendRange(index, index + 2);
+      continue;
+    }
+    if (char === "<" && script[index + 1] === "<") {
       const opener: ShellHeredocOpener | null = parseShellHeredocOpener(script, index);
       if (opener !== null) {
         pendingHeredocs.push({
@@ -283,19 +362,7 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
         rawCurrent += script.slice(index, index + opener.length);
         index += opener.length - 1;
         atWordBoundary = false;
-        continue;
-      }
-    }
-    // Keep `()` inside a function definition header (`function deploy () {` or `deploy () {`)
-    // intact so the body opener (`{` or `(`) splits cleanly right after the header.
-    if (char === "(" && script[index + 1] === ")") {
-      index = appendRange(index, index + 1);
-      continue;
-    }
-    if ((char === "{" && /\s/u.test(script[index + 1] ?? "")) || (char === "(" && atWordBoundary)) {
-      const trimmedCurrent = current.trim();
-      if (trimmedCurrent.length === 0 || FUNCTION_HEADER_RE.test(trimmedCurrent)) {
-        flush();
+        atCommandStart = false;
         continue;
       }
     }
@@ -321,6 +388,7 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
     current += char;
     rawCurrent += char;
     atWordBoundary = /[\s(]/u.test(char);
+    if (atCommandStart && !/\s/u.test(char)) atCommandStart = false;
   }
   flush();
   return segments;
@@ -331,15 +399,19 @@ function splitTopLevelShellCommands(script: string): ReadonlyArray<TopLevelShell
  * quotes, returning both those scripts and the outer segment with substitution bodies replaced by
  * `''`.
  */
-function splitCommandSubstitutions(segment: string): {
+function splitCommandSubstitutions(
+  segment: string,
+  work: ShellScanWork,
+): {
   readonly outer: string;
   readonly substitutions: ReadonlyArray<string>;
 } {
-  const scanState = createShellScanState(segment);
+  const scanState = createShellScanState(segment, work);
   let outer = "";
   const substitutions: Array<string> = [];
   let quote: "'" | '"' | null = null;
   for (let index = 0; index < segment.length; index += 1) {
+    work.steps += 1;
     const ch = segment[index]!;
     if (quote === "'") {
       outer += ch;
@@ -387,12 +459,15 @@ function splitCommandSubstitutions(segment: string): {
       }
     }
     if (ch === "$" && segment[index + 1] === "(") {
+      // Arithmetic runs only the substitutions inside it, which the next characters reach.
+      if (scanArithmeticGroupEnd(segment, index + 1, 0, scanState) !== undefined) {
+        outer += "$((";
+        index += 2;
+        continue;
+      }
       const end = scanBalancedShellGroup(segment, index + 2, "(", ")", 0, scanState);
       if (end !== undefined) {
-        // `$((...))` is arithmetic expansion, not a command substitution.
-        if (!(segment[index + 2] === "(" && segment[end - 1] === ")")) {
-          substitutions.push(segment.slice(index + 2, end));
-        }
+        substitutions.push(segment.slice(index + 2, end));
         outer += quote === '"' ? "" : "''";
         index = end;
         continue;
@@ -413,73 +488,153 @@ function splitCommandSubstitutions(segment: string): {
   return { outer, substitutions };
 }
 
+/** Where output or text ends up: printed, dropped, or in variables a later command may print. */
+interface OutputSink {
+  printed: boolean;
+  readonly variables: ReadonlyArray<string>;
+}
+const PRINTED: OutputSink = { printed: true, variables: [] };
+const SILENT: OutputSink = { printed: false, variables: [] };
+
 interface AtomicShellCommand {
   /** Outer text (substitutions stripped) plus attached heredoc bodies for existing-PR URL checks. */
   readonly raw: string;
   /** Prefix-stripped, quote-masked command code for anchored command detection. */
   readonly code: string;
-  /** True only when stdout is captured into a create command's own arguments. */
-  readonly consumedByCreate: boolean;
+  /** Where the command's own output goes. */
+  readonly output: OutputSink;
+  /** Where the command puts the text of its own words, and so of the variables they expand. */
+  readonly words: OutputSink;
 }
 
-function commandCodeOf(segment: string): string {
-  const stripped = stripLeadingShellCommandPrefixes(segment, { allowUnquotedExpansions: true });
+function commandCodeOf(segment: string, work: ShellScanWork): string {
+  // Stripping the opening parens as subshells would leave `((push))` looking like a command.
+  if (segment.trimStart().startsWith("((")) return "((";
+  const stripped = stripLeadingShellCommandPrefixes(segment.trim(), {
+    allowUnquotedExpansions: true,
+    work,
+  });
   return stripped.replace(QUOTED_STRING, "''").trim();
 }
 
 const isCreateCommandCode = (code: string) => CREATE_COMMANDS.some(({ run }) => run.test(code));
 
+/** Where a command puts its words. The commands captured into those words print there too. */
+function wordsSinkOf(
+  outer: string,
+  code: string,
+  output: OutputSink,
+  work: ShellScanWork,
+): OutputSink {
+  if (isCreateCommandCode(code) || SILENT_TEST.test(code)) return SILENT;
+  const variables = shellAssignmentNames(outer, work);
+  return variables === undefined ? output : { printed: false, variables };
+}
+
 function collectAtomicShellCommands(
   input: string,
+  work: ShellScanWork,
   depth = 0,
-  consumedByCreate = false,
+  output: OutputSink = PRINTED,
 ): ReadonlyArray<AtomicShellCommand> {
   const commands: Array<AtomicShellCommand> = [];
-  for (const segment of splitTopLevelShellCommands(input)) {
-    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
-      const parsed = parseShellWrapperScript(segment.text, {
-        allowOuterCommandSubstitution: true,
-        allowLeadingCommandPrefixes: true,
-        allowUnquotedExpansions: true,
-      });
-      if (parsed !== undefined) {
-        const innerCommands = collectAtomicShellCommands(
-          parsed.script,
-          depth + 1,
-          consumedByCreate,
-        );
-        const innerHasCreate = innerCommands.some(({ code }) => isCreateCommandCode(code));
-        commands.push(...innerCommands);
-        if (segment.heredocRaw.length > 0 && !innerHasCreate && !consumedByCreate) {
-          commands.push({ raw: segment.heredocRaw, code: "", consumedByCreate: false });
-        }
-        if (parsed.trailing !== "") {
-          const { substitutions } = splitCommandSubstitutions(parsed.trailing);
-          for (const sub of substitutions) {
-            commands.push(
-              ...collectAtomicShellCommands(sub, depth + 1, consumedByCreate || innerHasCreate),
-            );
-          }
-        }
-        continue;
-      }
+  const collectAll = (scripts: ReadonlyArray<string>, sink: OutputSink) => {
+    if (depth >= MAX_SHELL_UNWRAP_DEPTH) return;
+    for (const script of scripts) {
+      commands.push(...collectAtomicShellCommands(script, work, depth + 1, sink));
     }
-    const { outer, substitutions } = splitCommandSubstitutions(segment.text);
-    const code = commandCodeOf(outer);
-    const isCreate = isCreateCommandCode(code);
-    const outerRaw = segment.heredocRaw.length > 0 ? `${outer}\n${segment.heredocRaw}` : outer;
-    commands.push({ raw: outerRaw, code, consumedByCreate });
-    if (depth < MAX_SHELL_UNWRAP_DEPTH) {
-      for (const sub of substitutions) {
-        commands.push(...collectAtomicShellCommands(sub, depth + 1, consumedByCreate || isCreate));
+  };
+  for (const segment of splitTopLevelShellCommands(input, work)) {
+    const unprefixed = stripLeadingShellCommandPrefixes(segment.text, {
+      allowUnquotedExpansions: true,
+      work,
+    });
+    const parsed =
+      depth < MAX_SHELL_UNWRAP_DEPTH
+        ? parseShellWrapperScript(unprefixed, {
+            allowOuterCommandSubstitution: true,
+            allowUnquotedExpansions: true,
+            work,
+          })
+        : undefined;
+    if (parsed !== undefined) {
+      const prefix = splitCommandSubstitutions(
+        segment.text.slice(0, segment.text.length - unprefixed.length),
+        work,
+      );
+      const variables = Array.from(prefix.outer.matchAll(PREFIX_VARIABLE), ([, name = ""]) => name);
+      const passed = variables.length > 0 ? { printed: false, variables } : output;
+      if (variables.length > 0) {
+        commands.push({ raw: prefix.outer, code: "", output: passed, words: passed });
       }
+      collectAll(prefix.substitutions, passed);
+      const innerCommands = collectAtomicShellCommands(parsed.script, work, depth + 1, output);
+      const words = innerCommands.some(({ code }) => isCreateCommandCode(code)) ? SILENT : output;
+      commands.push(...innerCommands);
+      // The script may print its own input and arguments.
+      const trailing = splitCommandSubstitutions(parsed.trailing, work);
+      const raw = [trailing.outer, segment.heredocRaw].filter((text) => text !== "").join("\n");
+      if (raw !== "") commands.push({ raw, code: "", output: words, words });
+      collectAll(trailing.substitutions, words);
+      continue;
     }
+    const { outer, substitutions } = splitCommandSubstitutions(segment.text, work);
+    const code = commandCodeOf(outer, work);
+    const words = wordsSinkOf(outer, code, output, work);
+    const raw = segment.heredocRaw.length > 0 ? `${outer}\n${segment.heredocRaw}` : outer;
+    commands.push({ raw, code, output, words });
+    collectAll(substitutions, words);
   }
   return commands;
 }
 
-export const isPushCommand = (input: string) =>
-  collectAtomicShellCommands(input).some(({ code }) => PUSH_COMMAND.test(code));
+/** Marks every sink whose variables a printing command expands, directly or through others. */
+function markPrintedVariables(commands: ReadonlyArray<AtomicShellCommand>): void {
+  const sinksOf = new Map<string, Array<OutputSink>>();
+  const writersOf = new Map<OutputSink, Array<AtomicShellCommand>>();
+  for (const command of commands) {
+    for (const sink of new Set([command.output, command.words])) {
+      if (sink.variables.length === 0 || writersOf.has(sink)) continue;
+      writersOf.set(sink, []);
+      for (const name of sink.variables) {
+        const sinks = sinksOf.get(name);
+        if (sinks === undefined) sinksOf.set(name, [sink]);
+        else sinks.push(sink);
+      }
+    }
+    writersOf.get(command.words)?.push(command);
+  }
+  if (writersOf.size === 0) return;
+  const seen = new Set<string>();
+  const printing = commands.filter(({ words }) => words.printed);
+  for (let command = printing.pop(); command !== undefined; command = printing.pop()) {
+    const { raw, code } = command;
+    if (
+      PRINTS_ANY_VARIABLE.test(code) ||
+      raw.includes("${!") ||
+      (/^eval\s/u.test(code) && raw.includes("$"))
+    ) {
+      for (const sink of writersOf.keys()) sink.printed = true;
+      return;
+    }
+    const names = raw.includes("((")
+      ? Array.from(raw.matchAll(IDENTIFIER), ([name]) => name)
+      : Array.from(raw.matchAll(EXPANDED_VARIABLE), ([, name = ""]) => name);
+    for (const name of names) {
+      if (seen.has(name)) continue;
+      seen.add(name);
+      for (const sink of sinksOf.get(name) ?? []) {
+        if (sink.printed) continue;
+        sink.printed = true;
+        printing.push(...(writersOf.get(sink) ?? []));
+      }
+    }
+  }
+}
+
+/** Whether a shell input pushes. `work` counts the characters scanned to find out. */
+export const isPushCommand = (input: string, work: ShellScanWork = { steps: 0 }) =>
+  collectAtomicShellCommands(input, work).some(({ code }) => PUSH_COMMAND.test(code));
 
 type CommandExecution = Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>;
 
@@ -491,17 +646,18 @@ type CommandExecution = Extract<OrchestrationV2TurnItem, { readonly type: "comma
  */
 export function changeRequestsCreatedBy(input: string, output: string) {
   if (!CREATE_COMMANDS.some(({ command }) => command.test(input))) return [];
-  const commands = collectAtomicShellCommands(input);
+  const commands = collectAtomicShellCommands(input, { steps: 0 });
+  markPrintedVariables(commands);
   let creates = 0;
   const creators = new Set<(typeof CREATE_COMMANDS)[number]["kind"]>();
   const otherRawSegments: Array<string> = [];
   const otherCodes: Array<string> = [];
-  for (const { raw, code, consumedByCreate } of commands) {
+  for (const { raw, code, output: sink } of commands) {
     const matched = CREATE_COMMANDS.filter(({ run }) => run.test(code));
     if (matched.length > 0) {
       creates += matched.length;
       for (const { kind } of matched) creators.add(kind);
-    } else if (!consumedByCreate) {
+    } else if (sink.printed) {
       otherRawSegments.push(raw);
       otherCodes.push(code);
     }

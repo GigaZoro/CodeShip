@@ -149,6 +149,7 @@ import * as NodeModule from "node:module";
 import * as NodeUtil from "node:util";
 import type * as Zod from "zod";
 import { parseCliArgs } from "@t3tools/shared/cliArgs";
+import { extractCommandCwd } from "@t3tools/shared/commandLine";
 import { SKILL_MENTION_PATTERN } from "@t3tools/shared/composerInlineTokens";
 import { AgentScope, agentScopeCommand } from "@t3tools/shared/AgentScope";
 import { sleepAwake, timeoutAwakeOrElse } from "@t3tools/shared/AwakeTime";
@@ -9669,12 +9670,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                 : claudeNativeToolOutputText(input.output);
           const commandCwd =
             itemType === "command_execution"
-              ? firstStringInputField(input.toolInput, [
-                  "cwd",
-                  "workdir",
-                  "working_directory",
-                  "workingDirectory",
-                ])
+              ? extractCommandCwd(claudeNativeToolInputValue(input.toolInput))
               : undefined;
           const turnItem: OrchestrationV2TurnItem =
             itemType === "command_execution"

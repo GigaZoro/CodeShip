@@ -113,7 +113,13 @@ export interface ShellHeredocOpener {
 
 /** Parses a POSIX heredoc opener (`<<EOF`, `<<'EOF'`, `<<"EOF"`, `<<\EOF`, `<<-'EOF'`). */
 export function parseShellHeredocOpener(script: string, index: number): ShellHeredocOpener | null {
-  if (script[index] !== "<" || script[index + 1] !== "<" || script[index + 2] === "<") {
+  // `<<<` is a here-string at each of its characters, so its last two are no heredoc opener.
+  if (
+    script[index] !== "<" ||
+    script[index + 1] !== "<" ||
+    script[index + 2] === "<" ||
+    script[index - 1] === "<"
+  ) {
     return null;
   }
   let cursor = index + 2;
@@ -191,57 +197,71 @@ export function consumeShellHeredocBodies(
   return index;
 }
 
+/** Characters the shell scanners visited, so tests can hold them to linear work. */
+export interface ShellScanWork {
+  steps: number;
+}
+
 export interface ShellScanState {
-  readonly lastCloseParen: number;
-  readonly lastCloseBrace: number;
-  readonly lastBacktick: number;
-  readonly lastSingleQuote: number;
+  /** Counted from the script's end, so one state also serves every suffix of the script. */
+  readonly closeParenFromEnd: number;
+  readonly closeBraceFromEnd: number;
+  readonly backtickFromEnd: number;
+  readonly singleQuoteFromEnd: number;
   /** Remaining loop steps allowed across unsuccessful scans, guaranteeing strict O(N) runtime. */
   failedStepsRemaining: number;
+  readonly work: ShellScanWork;
 }
 
 /** Creates shared linear-time failure-bound state for scanning one shell string. */
-export function createShellScanState(script: string): ShellScanState {
+export function createShellScanState(
+  script: string,
+  work: ShellScanWork = { steps: 0 },
+): ShellScanState {
   return {
-    lastCloseParen: script.lastIndexOf(")"),
-    lastCloseBrace: script.lastIndexOf("}"),
-    lastBacktick: script.lastIndexOf("`"),
-    lastSingleQuote: script.lastIndexOf("'"),
+    closeParenFromEnd: script.length - script.lastIndexOf(")"),
+    closeBraceFromEnd: script.length - script.lastIndexOf("}"),
+    backtickFromEnd: script.length - script.lastIndexOf("`"),
+    singleQuoteFromEnd: script.length - script.lastIndexOf("'"),
     failedStepsRemaining: Math.max(script.length * 2, 16_384),
+    work,
   };
+}
+
+function chargeFailedScan(state: ShellScanState, steps: number): undefined {
+  state.failedStepsRemaining = Math.max(0, state.failedStepsRemaining - steps);
+  return undefined;
 }
 
 /** Scans an ANSI-C quoted word (`$'...'`) starting at `$`, returning its closing `'` index. */
 export function scanAnsiCQuotedEnd(
   script: string,
   start: number,
-  state?: ShellScanState,
+  state: ShellScanState = createShellScanState(script),
 ): number | undefined {
   if (script[start] !== "$" || script[start + 1] !== "'") return undefined;
-  if (
-    state !== undefined &&
-    (start + 2 > state.lastSingleQuote || state.failedStepsRemaining <= 0)
-  ) {
-    return undefined;
-  }
+  return scanEscapableEnd(script, start + 2, "'", state.singleQuoteFromEnd, state);
+}
+
+/** The first unescaped `close` from `bodyStart` on. */
+function scanEscapableEnd(
+  input: string,
+  bodyStart: number,
+  close: "'" | "`",
+  lastCloseFromEnd: number,
+  state: ShellScanState,
+): number | undefined {
+  if (input.length - bodyStart < lastCloseFromEnd) return undefined;
   let steps = 0;
-  for (let index = start + 2; index < script.length; index += 1) {
+  for (let index = bodyStart; index < input.length; index += 1) {
     steps += 1;
-    if (state !== undefined && steps > state.failedStepsRemaining) {
-      state.failedStepsRemaining = 0;
-      return undefined;
-    }
-    const ch = script[index]!;
-    if (ch === "\\") {
-      if (index + 1 >= script.length) break;
-      index += 1;
-      continue;
-    }
-    if (ch === "'") return index;
+    if (steps > state.failedStepsRemaining) return chargeFailedScan(state, steps);
+    state.work.steps += 1;
+    const ch = input[index]!;
+    if (ch === close) return index;
+    if (ch === "\\") index += 1;
   }
-  if (state !== undefined)
-    state.failedStepsRemaining = Math.max(0, state.failedStepsRemaining - steps);
-  return undefined;
+  return chargeFailedScan(state, steps);
 }
 
 function decodeAnsiCEscapes(raw: string): string {
@@ -307,29 +327,26 @@ function decodeAnsiCEscapes(raw: string): string {
 export function scanShellBacktickEnd(
   input: string,
   start: number,
-  state?: ShellScanState,
+  state: ShellScanState = createShellScanState(input),
 ): number | undefined {
-  if (state !== undefined && (start + 1 > state.lastBacktick || state.failedStepsRemaining <= 0)) {
-    return undefined;
-  }
-  let steps = 0;
-  for (let index = start + 1; index < input.length; index += 1) {
-    steps += 1;
-    if (state !== undefined && steps > state.failedStepsRemaining) {
-      state.failedStepsRemaining = 0;
-      return undefined;
-    }
-    const ch = input[index]!;
-    if (ch === "\\") {
-      if (index + 1 >= input.length) break;
-      index += 1;
-      continue;
-    }
-    if (ch === "`") return index;
-  }
-  if (state !== undefined)
-    state.failedStepsRemaining = Math.max(0, state.failedStepsRemaining - steps);
-  return undefined;
+  return scanEscapableEnd(input, start + 1, "`", state.backtickFromEnd, state);
+}
+
+/**
+ * The closing index of the arithmetic group whose `((` starts at `start`. As in bash, `((` opens
+ * arithmetic only when its inner `(` closes right before the outer `)`; `((a); (b))` is a subshell
+ * inside another one.
+ */
+export function scanArithmeticGroupEnd(
+  input: string,
+  start: number,
+  depth = 0,
+  state: ShellScanState = createShellScanState(input),
+): number | undefined {
+  if (input[start] !== "(" || input[start + 1] !== "(") return undefined;
+  const innerEnd = scanBalancedShellGroup(input, start + 2, "(", ")", depth, state, true);
+  if (innerEnd === undefined) return undefined;
+  return input[innerEnd + 1] === ")" ? innerEnd + 1 : chargeFailedScan(state, innerEnd - start);
 }
 
 /**
@@ -342,32 +359,29 @@ export function scanBalancedShellGroup(
   open: "(" | "{",
   close: ")" | "}",
   depth = 0,
-  state?: ShellScanState,
-  inArithmetic = false,
+  state: ShellScanState = createShellScanState(input),
+  arithmetic = false,
 ): number | undefined {
   if (depth > MAX_SUBST_SCAN_DEPTH) return undefined;
-  if (state !== undefined) {
-    const lastClose = close === ")" ? state.lastCloseParen : state.lastCloseBrace;
-    if (bodyStart > lastClose || state.failedStepsRemaining <= 0) return undefined;
+  const lastCloseFromEnd = close === ")" ? state.closeParenFromEnd : state.closeBraceFromEnd;
+  if (input.length - bodyStart < lastCloseFromEnd) return undefined;
+  if (open === "(" && !arithmetic) {
+    const arithmeticEnd = scanArithmeticGroupEnd(input, bodyStart - 1, depth, state);
+    if (arithmeticEnd !== undefined) return arithmeticEnd;
   }
-  const arithmetic = inArithmetic || (open === "(" && input[bodyStart] === "(");
   let nesting = 1;
   let quote: '"' | "'" | null = null;
   let atWordBoundary = true;
   let steps = 0;
   const pendingHeredocs: Array<Pick<ShellHeredocOpener, "delimiter" | "stripTabs">> = [];
-  const fail = (): undefined => {
-    if (state !== undefined) {
-      state.failedStepsRemaining = Math.max(0, state.failedStepsRemaining - steps);
-    }
-    return undefined;
+  const spend = (count: number) => {
+    steps += count;
+    state.work.steps += count;
   };
+  const fail = () => chargeFailedScan(state, steps);
   for (let index = bodyStart; index < input.length; index += 1) {
-    steps += 1;
-    if (state !== undefined && steps > state.failedStepsRemaining) {
-      state.failedStepsRemaining = 0;
-      return undefined;
-    }
+    if (steps >= state.failedStepsRemaining) return fail();
+    spend(1);
     const ch = input[index]!;
     if (quote !== "'" && ch === "\\") {
       if (input[index + 1] === "\n") {
@@ -387,7 +401,7 @@ export function scanBalancedShellGroup(
       pendingHeredocs.length > 0
     ) {
       const nextIndex = consumeShellHeredocBodies(input, index + 1, pendingHeredocs);
-      steps += Math.max(0, nextIndex - (index + 1));
+      spend(nextIndex - (index + 1));
       pendingHeredocs.length = 0;
       index = nextIndex - 1;
       atWordBoundary = true;
@@ -430,10 +444,10 @@ export function scanBalancedShellGroup(
     if (open === "(" && !arithmetic && ch === "#" && atWordBoundary) {
       const lineEnd = input.indexOf("\n", index);
       if (lineEnd === -1) {
-        steps += input.length - index;
+        spend(input.length - index);
         return fail();
       }
-      steps += lineEnd - index;
+      spend(lineEnd - index);
       index = lineEnd - 1;
       continue;
     }
@@ -455,13 +469,12 @@ export function scanBalancedShellGroup(
       atWordBoundary = false;
       continue;
     }
-    if (
-      open === "(" &&
-      !arithmetic &&
-      ch === "<" &&
-      input[index + 1] === "<" &&
-      input[index + 2] !== "<"
-    ) {
+    if (open === "(" && !arithmetic && input.startsWith("<<<", index)) {
+      index += 2;
+      atWordBoundary = false;
+      continue;
+    }
+    if (open === "(" && !arithmetic && ch === "<" && input[index + 1] === "<") {
       const opener = parseShellHeredocOpener(input, index);
       if (opener !== null) {
         pendingHeredocs.push({ delimiter: opener.delimiter, stripTabs: opener.stripTabs });
@@ -477,18 +490,13 @@ export function scanBalancedShellGroup(
       atWordBoundary = false;
       continue;
     }
-    if (
-      open === "(" &&
-      !arithmetic &&
-      ch === "(" &&
-      input[index + 1] === "(" &&
-      index > bodyStart
-    ) {
-      const end = scanBalancedShellGroup(input, index + 1, "(", ")", depth + 1, state, true);
-      if (end === undefined) return fail();
-      index = end;
-      atWordBoundary = false;
-      continue;
+    if (open === "(" && !arithmetic && ch === "(") {
+      const end = scanArithmeticGroupEnd(input, index, depth + 1, state);
+      if (end !== undefined) {
+        index = end;
+        atWordBoundary = false;
+        continue;
+      }
     }
     if (ch === "$" && input[index + 1] === "(") {
       const end = scanBalancedShellGroup(input, index + 2, "(", ")", depth + 1, state);
@@ -527,96 +535,117 @@ export function scanBalancedShellGroup(
   return fail();
 }
 
-function consumeShellWord(input: string, allowUnquotedExpansions: boolean): string | undefined {
+/** Where the shell word that starts `input` ends, or undefined when it is left open. */
+function shellWordEnd(
+  input: string,
+  allowUnquotedExpansions: boolean,
+  state: ShellScanState,
+): number | undefined {
   let index = 0;
   let quote: '"' | "'" | null = null;
   for (; index < input.length; index += 1) {
+    state.work.steps += 1;
     const ch = input[index]!;
     if (quote === "'") {
       if (ch === "'") quote = null;
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\") {
-        index += 1;
-        continue;
-      }
-      if (allowUnquotedExpansions) {
-        if (ch === "$" && input[index + 1] === "(") {
-          const end = scanBalancedShellGroup(input, index + 2, "(", ")", 0);
-          if (end !== undefined) {
-            index = end;
-            continue;
-          }
-        }
-        if (ch === "$" && input[index + 1] === "{") {
-          const end = scanBalancedShellGroup(input, index + 2, "{", "}", 0);
-          if (end !== undefined) {
-            index = end;
-            continue;
-          }
-        }
-        if (ch === "`") {
-          const end = scanShellBacktickEnd(input, index);
-          if (end !== undefined) {
-            index = end;
-            continue;
-          }
-        }
-      }
-      if (ch === '"') quote = null;
-      continue;
-    }
-    if (allowUnquotedExpansions && ch === "$" && input[index + 1] === "'") {
-      const end = scanAnsiCQuotedEnd(input, index);
-      if (end === undefined) return undefined;
-      index = end;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
       continue;
     }
     if (ch === "\\") {
       index += 1;
       continue;
     }
-    if (allowUnquotedExpansions) {
-      if (ch === "$" && input[index + 1] === "(") {
-        const end = scanBalancedShellGroup(input, index + 2, "(", ")", 0);
-        if (end === undefined) return undefined;
+    if (allowUnquotedExpansions && (ch === "$" || ch === "`" || ch === "(")) {
+      let end: number | undefined;
+      let opens = true;
+      if (ch === "`") end = scanShellBacktickEnd(input, index, state);
+      else if (ch === "$" && input[index + 1] === "(")
+        end = scanBalancedShellGroup(input, index + 2, "(", ")", 0, state);
+      else if (ch === "$" && input[index + 1] === "{")
+        end = scanBalancedShellGroup(input, index + 2, "{", "}", 0, state);
+      else if (quote === null && ch === "$" && input[index + 1] === "'")
+        end = scanAnsiCQuotedEnd(input, index, state);
+      // An array value, as in `names=(a b)`, is part of its assignment's word.
+      else if (quote === null && ch === "(" && input[index - 1] === "=")
+        end = scanBalancedShellGroup(input, index + 1, "(", ")", 0, state);
+      else opens = false;
+      if (end !== undefined) {
         index = end;
         continue;
       }
-      if (ch === "$" && input[index + 1] === "{") {
-        const end = scanBalancedShellGroup(input, index + 2, "{", "}", 0);
-        if (end === undefined) return undefined;
-        index = end;
-        continue;
-      }
-      if (ch === "`") {
-        const end = scanShellBacktickEnd(input, index);
-        if (end === undefined) return undefined;
-        index = end;
-        continue;
-      }
+      if (opens && quote === null) return undefined;
     }
-    if (/[ \t]/u.test(ch)) break;
-    if (/[\r\n]/u.test(ch)) return undefined;
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/[ \t\r\n]/u.test(ch)) break;
   }
-  if (quote !== null || index === 0 || index >= input.length) return undefined;
-  return trimLeadingHorizontalSpace(input.slice(index));
+  return quote === null ? Math.min(index, input.length) : undefined;
+}
+
+function consumeShellWord(
+  input: string,
+  allowUnquotedExpansions: boolean,
+  state: ShellScanState,
+): string | undefined {
+  const end = shellWordEnd(input, allowUnquotedExpansions, state);
+  if (end === undefined || end === 0 || end >= input.length) return undefined;
+  if (input[end] === "\r" || input[end] === "\n") return undefined;
+  return trimLeadingHorizontalSpace(input.slice(end));
+}
+
+const DECLARE_COMMAND_RE = /^(?:export|local|readonly|declare|typeset)(?=[ \t]|$)/u;
+const ASSIGNMENT_WORD_RE = /^([A-Za-z_]\w*)(?:\[[^\]\s]*\])?\+?=/u;
+
+/**
+ * The variables a command does nothing but assign, as `A=1 B=$x` or `export A=1` does. Undefined
+ * when it runs or prints something, as `A=1 make` and `declare -p A` do.
+ */
+export function shellAssignmentNames(
+  command: string,
+  work?: ShellScanWork,
+): ReadonlyArray<string> | undefined {
+  let rest = command.trim();
+  const state = createShellScanState(rest, work);
+  const declares = DECLARE_COMMAND_RE.exec(rest);
+  if (declares !== null) {
+    rest = rest.slice(declares[0].length).trimStart();
+    for (;;) {
+      const flags = /^[-+]([A-Za-z]+)(?=[ \t]|$)/u.exec(rest);
+      if (flags === null) break;
+      // `-p` prints, `-f`/`-F` name functions, and `-n` makes one name stand for another.
+      if (/[pfFn]/u.test(flags[1]!)) return undefined;
+      rest = rest.slice(flags[0].length).trimStart();
+    }
+  }
+  const names: Array<string> = [];
+  while (rest.length > 0) {
+    const assigned = ASSIGNMENT_WORD_RE.exec(rest);
+    const named = declares === null ? null : /^([A-Za-z_]\w*)(?=[ \t]|$)/u.exec(rest);
+    const name = assigned?.[1] ?? named?.[1];
+    if (name === undefined) return undefined;
+    const end = shellWordEnd(rest, true, state);
+    if (end === undefined) return undefined;
+    names.push(name);
+    rest = rest.slice(end).trimStart();
+  }
+  return names.length > 0 ? names : undefined;
 }
 
 function consumeLeadingPrefixCommand(
   cursor: string,
   allowUnquotedExpansions: boolean,
+  state: ShellScanState,
 ): string | undefined {
   const simple = GROUP_OR_KEYWORD_PREFIX_RE.exec(cursor);
   if (simple !== null) return trimLeadingHorizontalSpace(cursor.slice(simple[0].length));
 
   if (ENV_ASSIGNMENT_NAME_RE.test(cursor)) {
-    return consumeShellWord(cursor, allowUnquotedExpansions);
+    return consumeShellWord(cursor, allowUnquotedExpansions, state);
   }
 
   const head = (
@@ -654,13 +683,13 @@ function consumeLeadingPrefixCommand(
       }
       if (/^-a(?=[ \t])/u.test(rest)) {
         const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
-        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
+        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions, state);
         if (afterArg === undefined) return undefined;
         rest = afterArg;
         continue;
       }
       if (/^-a\S+(?=[ \t])/u.test(rest)) {
-        const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
+        const afterWord = consumeShellWord(rest, allowUnquotedExpansions, state);
         if (afterWord === undefined) return undefined;
         rest = afterWord;
         continue;
@@ -681,7 +710,7 @@ function consumeLeadingPrefixCommand(
       }
       if (/^(?:-u|--unset|-C|--chdir)(?=[ \t])/u.test(rest)) {
         const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
-        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
+        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions, state);
         if (afterArg === undefined) return undefined;
         rest = afterArg;
         continue;
@@ -690,7 +719,7 @@ function consumeLeadingPrefixCommand(
         /^(?:-u\S+|--unset=\S+|-C\S+|--chdir=\S+)(?=[ \t])/u.test(rest) ||
         ENV_ASSIGNMENT_NAME_RE.test(rest)
       ) {
-        const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
+        const afterWord = consumeShellWord(rest, allowUnquotedExpansions, state);
         if (afterWord === undefined) return undefined;
         rest = afterWord;
         continue;
@@ -711,13 +740,13 @@ function consumeLeadingPrefixCommand(
       }
       if (/^(?:-u|-g|--user|--group)(?=[ \t])/u.test(rest)) {
         const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
-        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
+        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions, state);
         if (afterArg === undefined) return undefined;
         rest = afterArg;
         continue;
       }
       if (/^(?:-(?:u|g)\S+|--(?:user|group)=\S+)(?=[ \t])/u.test(rest)) {
-        const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
+        const afterWord = consumeShellWord(rest, allowUnquotedExpansions, state);
         if (afterWord === undefined) return undefined;
         rest = afterWord;
         continue;
@@ -733,11 +762,11 @@ function consumeLeadingPrefixCommand(
   if (cmd === "nice") {
     if (/^(?:-n|--adjustment)(?=[ \t])/u.test(rest)) {
       const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
-      const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
+      const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions, state);
       if (afterArg === undefined) return undefined;
       rest = afterArg;
     } else if (/^(?:-n\S+|-\d+|--adjustment=\S+)(?=[ \t])/u.test(rest)) {
-      const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
+      const afterWord = consumeShellWord(rest, allowUnquotedExpansions, state);
       if (afterWord === undefined) return undefined;
       rest = afterWord;
     }
@@ -752,13 +781,13 @@ function consumeLeadingPrefixCommand(
       }
       if (/^(?:-s|--signal|-k|--kill-after)(?=[ \t])/u.test(rest)) {
         const afterFlag = rest.replace(/^\S+[ \t]+/u, "");
-        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions);
+        const afterArg = consumeShellWord(afterFlag, allowUnquotedExpansions, state);
         if (afterArg === undefined) return undefined;
         rest = afterArg;
         continue;
       }
       if (/^(?:-(?:s|k)\S+|--signal=\S+|--kill-after=\S+)(?=[ \t])/u.test(rest)) {
-        const afterWord = consumeShellWord(rest, allowUnquotedExpansions);
+        const afterWord = consumeShellWord(rest, allowUnquotedExpansions, state);
         if (afterWord === undefined) return undefined;
         rest = afterWord;
         continue;
@@ -770,7 +799,7 @@ function consumeLeadingPrefixCommand(
       break;
     }
     // Consume the required duration operand.
-    return consumeShellWord(rest, allowUnquotedExpansions);
+    return consumeShellWord(rest, allowUnquotedExpansions, state);
   }
   return undefined;
 }
@@ -781,12 +810,13 @@ function consumeLeadingPrefixCommand(
  */
 export function stripLeadingShellCommandPrefixes(
   input: string,
-  options?: { readonly allowUnquotedExpansions?: boolean },
+  options?: { readonly allowUnquotedExpansions?: boolean; readonly work?: ShellScanWork },
 ): string {
   const allowUnquotedExpansions = options?.allowUnquotedExpansions === true;
+  const state = createShellScanState(input, options?.work);
   let cursor = input.trimStart();
   while (cursor.length > 0) {
-    const next = consumeLeadingPrefixCommand(cursor, allowUnquotedExpansions);
+    const next = consumeLeadingPrefixCommand(cursor, allowUnquotedExpansions, state);
     if (next === undefined || next.length >= cursor.length) break;
     cursor = next;
   }
@@ -795,12 +825,9 @@ export function stripLeadingShellCommandPrefixes(
 
 function stripShellWrapperPrefix(
   input: string,
-  allowLeadingCommandPrefixes: boolean,
   allowUnquotedExpansions: boolean,
 ): string | undefined {
-  let cursor = allowLeadingCommandPrefixes
-    ? stripLeadingShellCommandPrefixes(input, { allowUnquotedExpansions })
-    : input.trimStart();
+  let cursor = input.trimStart();
   const binary = (
     allowUnquotedExpansions ? SHELL_BINARY_PREFIX_LOOSE_RE : SHELL_BINARY_PREFIX_STRICT_RE
   ).exec(cursor);
@@ -854,27 +881,24 @@ export function parseShellWrapperScript(
   input: string,
   options?: {
     readonly allowOuterCommandSubstitution?: boolean;
-    readonly allowLeadingCommandPrefixes?: boolean;
     readonly allowUnquotedExpansions?: boolean;
+    readonly work?: ShellScanWork;
   },
 ): UnwrappedShellWrapper | undefined {
   const allowUnquotedExpansions = options?.allowUnquotedExpansions === true;
-  const rawRest = stripShellWrapperPrefix(
-    input,
-    options?.allowLeadingCommandPrefixes === true,
-    allowUnquotedExpansions,
-  );
+  const rawRest = stripShellWrapperPrefix(input, allowUnquotedExpansions);
   if (rawRest === undefined) return undefined;
   const rest = trimLeadingHorizontalSpace(rawRest);
   if (rest.trim() === "") return undefined;
+  const scanState = createShellScanState(rest, options?.work);
   const allowOuterSubst =
     options?.allowOuterCommandSubstitution === true || allowUnquotedExpansions;
-  const scanState = createShellScanState(rest);
   let out = "";
   let quote: '"' | "'" | null = null;
   let consumedWord = false;
   let index = 0;
   for (; index < rest.length; index += 1) {
+    scanState.work.steps += 1;
     const char = rest[index]!;
     if (quote === "'") {
       if (char === "'") quote = null;
