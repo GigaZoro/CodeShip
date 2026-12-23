@@ -177,6 +177,7 @@ export const WorkspaceStatFs = Context.Reference<StatFs>("t3/resourceTelemetry/W
 
 const GIB = 1024 ** 3;
 const MAX_WORKSPACE_INSTALL_SAMPLE_BYTES = 4 * GIB;
+const WORKSPACE_CLAIM_TIMEOUT = "10 seconds";
 const ledgerFolders = new WeakMap<StatFs, string>();
 export const layerWorkspaceStatFs = Layer.effect(
   WorkspaceStatFs,
@@ -325,12 +326,14 @@ const currentReservation = Context.Reference<DiskReservation | undefined>(
   { defaultValue: () => undefined },
 );
 
-const releaseReservationClaims = (reservation: DiskReservation) => {
-  for (const lease of reservation.leases.values()) lease.release();
-  reservation.leases.clear();
-  for (const budget of reservation.claims.keys()) budget.active--;
-  reservation.claims.clear();
-};
+const releaseReservationClaims = (reservation: DiskReservation) =>
+  Effect.promise(() => {
+    const released = Array.from(reservation.leases.values(), (lease) => lease.release());
+    reservation.leases.clear();
+    for (const budget of reservation.claims.keys()) budget.active--;
+    reservation.claims.clear();
+    return Promise.all(released);
+  });
 
 // A launch hands off to background preparation and then to a terminal. Keep one charge
 // through those transitions, including when the launching fiber has already returned.
@@ -346,10 +349,9 @@ export function withWorkspaceDiskReservation<A, E, R>(effect: Effect.Effect<A, E
     }),
     (reservation) => Effect.provideService(effect, currentReservation, reservation),
     (reservation) =>
-      Effect.sync(() => {
-        if (--reservation.holders > 0) return;
-        releaseReservationClaims(reservation);
-      }),
+      Effect.suspend(() =>
+        --reservation.holders > 0 ? Effect.void : releaseReservationClaims(reservation),
+      ),
   );
 }
 
@@ -363,7 +365,7 @@ export function withNewWorkspaceDiskReservation<A, E, R>(effect: Effect.Effect<A
 export const releaseWorkspaceDiskReservation = Effect.gen(function* () {
   const reservation = yield* currentReservation;
   if (!reservation) return;
-  releaseReservationClaims(reservation);
+  yield* releaseReservationClaims(reservation);
 });
 
 export const recordWorkspaceInstall = Effect.gen(function* () {
@@ -414,8 +416,6 @@ export const makeWorkspaceDiskCheck = Effect.gen(function* () {
         : [{ volume: "worktree" as const, read: readDisk(worktree, path.dirname) }]),
     ];
     const spaces = yield* Effect.forEach(reads, ({ read }) => read, { concurrency: 2 });
-    const current = yield* currentReservation;
-    const reservation = current && current.holders > 0 ? current : undefined;
     const count = typeof request === "number" ? request : 1;
     const operation =
       typeof request === "object"
@@ -452,9 +452,9 @@ export const makeWorkspaceDiskCheck = Effect.gen(function* () {
       byVolume.set(id, { id, freeBytes, volume, read, space });
     }
     if (byVolume.size === 0) return null;
-    const result = yield* Effect.try({
-      try: () => {
-        const demands = Array.from(byVolume.values(), (input) => {
+    const readDemands = Effect.try({
+      try: () =>
+        Array.from(byVolume.values(), (input) => {
           const { id, space, volume } = input;
           const budget = book.volumes.get(id) ?? { active: 0, generation: 0, samples: [] };
           book.volumes.set(id, budget);
@@ -474,38 +474,60 @@ export const makeWorkspaceDiskCheck = Effect.gen(function* () {
                   overrides?.rollbackBytes ?? space.rollbackBytes,
                 );
           return { ...input, ...demand, budget, kind };
-        });
-        const refusal = claimWorkspaceCapacity(
-          demands,
-          reservation?.leases,
-          ledgerFolders.get(statfs),
-          book.local,
-        );
-        if (refusal) {
-          const { volume, freeBytes, rollbackBytes } = refusal.demand;
-          return { volume, freeBytes, rollbackBytes, reservedBytes: refusal.reservedBytes };
-        }
-        if (reservation) {
-          for (const { budget, kind, id, read, freeBytes } of demands) {
-            if (reservation.claims.has(budget)) {
-              if (count > 1) budget.generation++;
-              continue;
-            }
-            budget.generation++;
-            reservation.claims.set(budget, {
-              before: freeBytes,
-              read,
-              id,
-              generation:
-                budget.active > 0 || count > 1 || kind === "metadata" ? -1 : budget.generation,
-            });
-            budget.active++;
-          }
-        }
-        return null;
-      },
+        }),
       catch: (cause) => new WorkspaceCapacityCheckError({ cause }),
-    }).pipe(
+    });
+    const claim = Effect.fnUntraced(function* (reservation: DiskReservation | undefined) {
+      const demands = yield* readDemands;
+      const refusal = yield* Effect.tryPromise({
+        try: (signal) =>
+          claimWorkspaceCapacity(
+            demands,
+            reservation?.leases,
+            ledgerFolders.get(statfs),
+            book.local,
+            signal,
+          ),
+        catch: (cause) => new WorkspaceCapacityCheckError({ cause }),
+      }).pipe(
+        Effect.timeoutOrElse({
+          duration: WORKSPACE_CLAIM_TIMEOUT,
+          orElse: () =>
+            Effect.fail(
+              new WorkspaceCapacityCheckError({ cause: "The disk did not answer in time" }),
+            ),
+        }),
+      );
+      if (refusal) {
+        const { volume, freeBytes, rollbackBytes } = refusal.demand;
+        return { volume, freeBytes, rollbackBytes, reservedBytes: refusal.reservedBytes };
+      }
+      if (reservation) {
+        for (const { budget, kind, id, read, freeBytes } of demands) {
+          if (reservation.claims.has(budget)) {
+            if (count > 1) budget.generation++;
+            continue;
+          }
+          budget.generation++;
+          reservation.claims.set(budget, {
+            before: freeBytes,
+            read,
+            id,
+            generation:
+              budget.active > 0 || count > 1 || kind === "metadata" ? -1 : budget.generation,
+          });
+          budget.active++;
+        }
+      }
+      return null;
+    });
+    const current = yield* currentReservation;
+    // Holding the reservation through its own claim keeps the last holder from releasing it halfway.
+    const result = yield* (
+      current && current.holders > 0
+        ? withWorkspaceDiskReservation(Effect.flatMap(currentReservation, claim))
+        : claim(undefined)
+    ).pipe(
       Effect.catch((error) =>
         Effect.logError("Could not verify workspace disk reservations", {
           cause: error.cause,

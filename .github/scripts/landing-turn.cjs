@@ -2609,7 +2609,7 @@ function checkoutsFolder(common) {
 }
 
 /** The claim lives through the last local check. The rebased process takes a fresh claim. */
-function reserveLanding(cwd, claims, statfs = fs.statfsSync) {
+async function reserveLanding(cwd, claims, statfs = fs.statfsSync) {
   const common = fs.realpathSync.native(commonGitDir(cwd));
   const cache = checkoutsFolder(common);
   const demands = new Map();
@@ -2643,7 +2643,7 @@ function reserveLanding(cwd, claims, statfs = fs.statfsSync) {
     : workspaceDemand("metadata");
   add(cache, { ...install, peakBytes: install.peakBytes + checkout });
   const folder = path.join(path.dirname(cache), "capacity");
-  const low = claimWorkspaceCapacity([...demands.values()], claims, folder, new Map());
+  const low = await claimWorkspaceCapacity([...demands.values()], claims, folder, new Map());
   if (!low) return null;
   const { freeBytes, folder: location, rollbackBytes } = low.demand;
   return {
@@ -3655,7 +3655,7 @@ async function land({
   try {
     let refusal;
     try {
-      refusal = reserveLanding(options.cwd, claims, options.statfs);
+      refusal = await reserveLanding(options.cwd, claims, options.statfs);
     } catch (error) {
       warnLanding("verify disk space for the landing", error);
       refusal = { status: "low-disk", unavailable: true };
@@ -3680,7 +3680,7 @@ async function land({
     if (status === "conflict") record.note({ conflictFiles: error.conflictFiles });
     throw error;
   } finally {
-    for (const claim of claims.values()) claim.release();
+    await Promise.all(Array.from(claims.values(), (claim) => claim.release()));
     if (status !== "rebased") record.write(() => commonGitDir(options.cwd), status);
   }
 }
