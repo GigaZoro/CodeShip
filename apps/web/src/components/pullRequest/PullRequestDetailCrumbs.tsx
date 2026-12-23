@@ -82,7 +82,7 @@ function NumberLink({
           }}
           onContextMenu={(event) => openNumberContextMenu(event, detail)}
           className={cn(
-            "inline-flex shrink-0 cursor-pointer items-center gap-0.5 font-medium underline-offset-2 hover:underline",
+            "inline-flex min-h-6 shrink-0 cursor-pointer items-center gap-0.5 font-medium underline-offset-2 hover:underline",
             toneClassName,
           )}
           aria-label={
@@ -154,7 +154,7 @@ export function PullRequestDetailCrumbs({
                       if (event.button === 1)
                         void openLink(repositoryUrl, { event }).catch(console.error);
                     }}
-                    className="min-w-0 cursor-pointer truncate text-left font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                    className="min-h-6 min-w-0 cursor-pointer truncate text-left font-medium text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
                   >
                     {detail.repository}
                   </button>

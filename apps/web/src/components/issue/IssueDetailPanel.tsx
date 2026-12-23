@@ -602,6 +602,7 @@ export function IssueDetailPanel({
               {detail.scope}
             </span>
             <InlineButton
+              touchTarget="minimum"
               className={cn("shrink-0 font-medium", currentState.toneClassName)}
               aria-label={t("Open {issue} on {provider}", {
                 issue: detail.displayKey,
@@ -629,16 +630,17 @@ export function IssueDetailPanel({
               size="icon-xs"
               variant="ghost"
               aria-label={t("Refresh issue")}
-              disabled={detailQuery.isPending}
-              onClick={() =>
+              aria-disabled={detailQuery.isPending}
+              onClick={() => {
+                if (detailQuery.isPending) return;
                 void pager.refresh(registry, () => {
                   issueEnvironment.oweDetailRefresh(registry, detailAtom);
                   return executeAtomQuery(registry, detailAtom, {
                     refresh: true,
                     reportFailure: false,
                   });
-                })
-              }
+                });
+              }}
             >
               <RefreshIcon size="sm" refreshing={detailQuery.isPending} />
             </Button>

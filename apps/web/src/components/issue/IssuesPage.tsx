@@ -79,14 +79,18 @@ import {
   EmptyTitle,
 } from "~/components/ui/empty";
 import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "~/components/ui/menu";
-import { SidebarInset } from "~/components/ui/sidebar";
+import { SidebarInset, useMobileSidebarSheetMounted } from "~/components/ui/sidebar";
 import { isCommandPaletteOpen } from "~/commandPaletteBus";
 import { isElectron } from "~/env";
 import { useLiveRefresh } from "~/hooks/useLiveRefresh";
+import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { resolveShortcutCommand, shortcutLabelForCommand } from "~/keybindings";
 import { reportShortcutRun } from "~/shortcuts/commandRuns";
 import { isTerminalFocused } from "~/lib/terminalFocus";
+import { cn } from "~/lib/utils";
+import { workspaceAreaProps } from "~/lib/workspaceFocus";
 import { usePanelAnimationSettings, usePanelPresence } from "~/panelAnimations";
+import { RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY } from "~/rightPanelLayout";
 import {
   ISSUES_PANEL_REF,
   selectActiveRightPanelSurface,
@@ -416,6 +420,10 @@ export function IssuesPage() {
       : null;
   const { active: panelAnimationsActive, durationMs } = usePanelAnimationSettings();
   const presenceValue = { activeSurface: panelSurface, surfaces: rightPanelState.surfaces };
+  // Too narrow for the list and an open issue side by side, so the issue takes the row.
+  const panelCrowded = useMediaQuery(RIGHT_PANEL_INLINE_LAYOUT_MEDIA_QUERY);
+  const panelInRow = rightPanelState.isOpen && panelSurface !== null && panelCrowded;
+  const mobileSidebarSheetMounted = useMobileSidebarSheetMounted();
   const presence = usePanelPresence(
     rightPanelState.isOpen && panelSurface !== null,
     presenceValue,
@@ -685,10 +693,48 @@ export function IssuesPage() {
     </div>
   );
 
+  const panelToggleControls = (
+    <PanelLayoutControls
+      showTerminalControl={false}
+      showThreadPanelControl={false}
+      terminalAvailable={false}
+      terminalOpen={false}
+      terminalShortcutLabel={null}
+      threadPanelOpen={false}
+      threadPanelPresentation="inline"
+      threadPanelShortcutLabel={null}
+      onToggleThreadPanel={() => undefined}
+      rightPanelAvailable={panelSurface !== null}
+      rightPanelOpen={rightPanelState.isOpen}
+      rightPanelShortcutLabel={shortcutLabelForCommand(keybindings, "rightPanel.toggle")}
+      rightPanelUnavailableLabel={t("Select an issue first")}
+      onToggleTerminal={() => undefined}
+      onToggleRightPanel={toggleRightPanel}
+    />
+  );
+
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden overscroll-y-none">
       <div className="relative flex min-h-0 flex-1">
-        <div className="@container/issue-list flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden bg-background">
+        {panelInRow ? (
+          <div
+            className={cn(
+              "absolute top-[var(--workspace-controls-top)] right-[var(--workspace-controls-right)] z-50 mr-px flex h-[var(--workspace-topbar-height)] items-center gap-1 [-webkit-app-region:no-drag]",
+              mobileSidebarSheetMounted && "hidden",
+            )}
+            data-workspace-titlebar-controls
+          >
+            {panelToggleControls}
+          </div>
+        ) : null}
+        <div
+          {...workspaceAreaProps("issues", 1, t("Issues"))}
+          inert={panelInRow}
+          className={cn(
+            "@container/issue-list flex min-h-0 min-w-0 flex-col overflow-x-hidden bg-background",
+            panelInRow ? "w-0 flex-none" : "flex-1",
+          )}
+        >
           <WorkspacePageHeader
             electron={isElectron}
             reserveNativeControls={!rightPanelState.isOpen}
@@ -704,23 +750,7 @@ export function IssuesPage() {
               className="flex items-center gap-1 [-webkit-app-region:no-drag]"
               data-workspace-titlebar-controls
             >
-              <PanelLayoutControls
-                showTerminalControl={false}
-                showThreadPanelControl={false}
-                terminalAvailable={false}
-                terminalOpen={false}
-                terminalShortcutLabel={null}
-                threadPanelOpen={false}
-                threadPanelPresentation="inline"
-                threadPanelShortcutLabel={null}
-                onToggleThreadPanel={() => undefined}
-                rightPanelAvailable={panelSurface !== null}
-                rightPanelOpen={rightPanelState.isOpen}
-                rightPanelShortcutLabel={shortcutLabelForCommand(keybindings, "rightPanel.toggle")}
-                rightPanelUnavailableLabel={t("Select an issue first")}
-                onToggleTerminal={() => undefined}
-                onToggleRightPanel={toggleRightPanel}
-              />
+              {panelInRow ? null : panelToggleControls}
             </div>
           </WorkspacePageHeader>
 
@@ -796,8 +826,10 @@ export function IssuesPage() {
                   size="icon"
                   variant="outline"
                   aria-label={t("Refresh issues")}
-                  onClick={list.refresh}
-                  disabled={list.isPending}
+                  onClick={() => {
+                    if (!list.isPending) list.refresh();
+                  }}
+                  aria-disabled={list.isPending}
                 >
                   <RefreshIcon size="md" refreshing={list.isPending} />
                 </Button>
@@ -818,6 +850,7 @@ export function IssuesPage() {
           <RightPanelTabs
             mode="inline"
             open={rightPanelState.isOpen}
+            maximized={panelInRow}
             keybindings={keybindings}
             getShortcutContext={getShortcutContext}
             widthStorageKey="t3code:issue-panel-width"

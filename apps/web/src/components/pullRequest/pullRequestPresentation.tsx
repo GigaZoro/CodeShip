@@ -512,6 +512,7 @@ export function PullRequestActorLabel({
       render={
         profileUrl ? (
           <InlineButton
+            touchTarget="minimum"
             className={placement}
             render={
               <a
