@@ -433,7 +433,7 @@ import { ChatTerminalDrawers } from "./chat/ChatTerminalDrawers";
 import { ChatRightPanel } from "./chat/ChatRightPanel";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
 import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
-import { ThreadNow } from "./chat/ThreadNow";
+import { ThreadNow, ThreadSyncLine } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { useDelayedStatus } from "../hooks/useDelayedStatus";
 import { useTimelineFollow } from "./chat/useTimelineFollow";
@@ -3797,7 +3797,8 @@ export default function ChatView(props: ChatViewProps) {
       .filter((part) => part !== null)
       .join(" · ") || null;
   // The end of the timeline holds the thread's present and next turns: what it is doing now,
-  // its lifecycle status, guest messages awaiting you, then your queued messages.
+  // its lifecycle status, guest messages awaiting you, then your queued messages. The sync status
+  // lies over the gap after them.
   const timelineFooter =
     pendingHandoff === null &&
     !hasThreadNow &&
@@ -3820,7 +3821,6 @@ export default function ChatView(props: ChatViewProps) {
           attention={attentionNow}
           work={workNow}
           undeliveredWork={undeliveredWorkNow}
-          syncPhase={shownThreadSyncPhase}
           goal={goalNow}
         />
         {threadStatusLine}
@@ -3832,6 +3832,7 @@ export default function ChatView(props: ChatViewProps) {
           />
         ) : null}
         {hasQueuedTurns ? queuedRunsControl : null}
+        {shownThreadSyncPhase ? <ThreadSyncLine phase={shownThreadSyncPhase} /> : null}
       </>
     );
 

@@ -86,28 +86,33 @@ function ThreadNowLine({
   );
 }
 
-function ThreadSyncLine({ phase }: { readonly phase: ThreadSyncPhase }) {
+/**
+ * The sync status while messages load. It comes and goes by itself, so it overlays the gap above
+ * the composer: taking space would move the rows and buttons under the pointer.
+ */
+export function ThreadSyncLine({ phase }: { readonly phase: ThreadSyncPhase }) {
   return (
-    <div
-      className={lineClassName}
-      role={phase === "failed" ? "alert" : "status"}
-      data-composer-sync-status={phase}
-    >
-      {phase === "failed" ? <CircleAlertIcon aria-hidden /> : <RefreshCwIcon aria-hidden />}
-      <span className="truncate">{threadSyncLabel(phase, t)}</span>
+    <div className="relative">
+      <div
+        className={cn(lineClassName, "absolute inset-x-0 -top-0.5 pb-0 [&_svg]:size-3")}
+        role={phase === "failed" ? "alert" : "status"}
+        data-composer-sync-status={phase}
+      >
+        {phase === "failed" ? <CircleAlertIcon aria-hidden /> : <RefreshCwIcon aria-hidden />}
+        <span className="truncate">{threadSyncLabel(phase, t)}</span>
+      </div>
     </div>
   );
 }
 
 /**
  * What the thread is doing now, at the end of the timeline: what needs you, background work,
- * the sync status while messages load, then the goal.
+ * then the goal.
  */
 export function ThreadNow({
   attention,
   work,
   undeliveredWork = null,
-  syncPhase,
   goal,
 }: {
   /** Something that needs you elsewhere, such as a subagent's question. */
@@ -115,7 +120,6 @@ export function ThreadNow({
   readonly work: ThreadNowItem | null;
   /** Finished delegated tasks or commands waiting for delivery back to this thread. */
   readonly undeliveredWork?: ThreadNowItem | null;
-  readonly syncPhase: ThreadSyncPhase | null;
   readonly goal: ThreadNowItem | null;
 }): ReactNode {
   return (
@@ -123,7 +127,6 @@ export function ThreadNow({
       {attention ? <ThreadNowLine item={attention} announce /> : null}
       {work ? <ThreadNowLine item={work} /> : null}
       {undeliveredWork ? <ThreadNowLine item={undeliveredWork} /> : null}
-      {syncPhase ? <ThreadSyncLine phase={syncPhase} /> : null}
       {goal ? <ThreadNowLine item={goal} /> : null}
     </>
   );

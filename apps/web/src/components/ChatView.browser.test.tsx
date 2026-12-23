@@ -50,12 +50,14 @@ import {
   assistantItem,
   dispatchedCommands,
   emitThreadEvent,
+  emitThreadSynchronized,
   hasPendingAssetUrl,
   installFakeEnvironment,
   rejectPendingCommand,
   runningRun,
   threadWithHistory,
   threadWithQuestion,
+  threadWorking,
   userItem,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
@@ -148,11 +150,16 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   trackRpcRequestSent: () => {},
 }));
 
-it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
+/** Lays the app out as a user sees it. */
+function applyStylesheet(): Disposable {
   const style = document.createElement("style");
   style.textContent = stylesheet;
   document.head.append(style);
-  using _style = { [Symbol.dispose]: () => style.remove() };
+  return { [Symbol.dispose]: () => style.remove() };
+}
+
+it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
+  using _style = applyStylesheet();
   const first = threadWithHistory("issue-first", 1);
   const linked = threadWithHistory("issue-linked", 1);
   const issueRef = {
@@ -836,6 +843,38 @@ it("shows an unconfirmed message after returning to its thread until dispatch se
   await expect.element(pending).not.toBeInTheDocument();
   await expect.element(busy).not.toBeInTheDocument();
   expect(editor.element().textContent).toContain("Next draft");
+});
+
+it.each([
+  { chat: "short", turns: 1 },
+  { chat: "scrolling", turns: 8 },
+])("keeps a $chat chat still while its sync line comes and goes", async ({ chat, turns }) => {
+  using _style = applyStylesheet();
+  const working = threadWorking(`sync-${chat}`, turns);
+  const queued = {
+    ...runningRun(working.id, "queued-run", turns + 2, "queued-message"),
+    status: "queued" as const,
+    startedAt: null,
+  };
+  using _environment = installFakeEnvironment([{ ...working, runs: [...working.runs, queued] }], {
+    holdThreadSync: true,
+  });
+  await using _app = await openSendTest(working.id);
+  const answer = page.getByText(`Working on ${working.id}…`);
+  const remove = page.getByRole("button", { name: "Remove queued message" });
+  const tops = () => [answer, remove].map((row) => row.element().getBoundingClientRect().top);
+  const syncing = page.getByText("Syncing messages...");
+
+  await expect.element(remove).toBeVisible();
+  const beforeLine = tops();
+  await expect.element(syncing).toBeVisible();
+  const whileSyncing = tops();
+  await emitThreadSynchronized(working.id);
+  await expect.element(syncing).not.toBeInTheDocument();
+  expect({ whileSyncing, synced: tops() }).toEqual({
+    whileSyncing: beforeLine,
+    synced: beforeLine,
+  });
 });
 
 it("offers the restored draft when a send fails while its chat is closed", async () => {
