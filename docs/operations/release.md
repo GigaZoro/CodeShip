@@ -231,7 +231,7 @@ Set `T3CODE_SUBMITTED_RELEASE_LIMIT` to a nonnegative integer to change that lim
 The rest keep their slots as idle chats. Each journal line records `submittedReleased`, the number of chats released in that repository.
 A submitted chat that wakes takes back its slot as an idle chat would, so its wake competes only with running work.
 
-A run condition that finds no work records `no_work` even on a full machine. Live-run and memory checks still protect the check itself.
+A run condition that finds no work records `no_work` even on a full machine. The live-run limit still holds the check back. A memory shortage holds back only the chat, unless pressure is critical.
 A scheduled drain that passes a preliminary capacity check has priority for one local seat until it reserves the seat or abandons the start.
 If the machine is full, the drain gets priority across repositories until it retries, including while it rechecks the queue.
 This stops another writer from taking the last seat between attempts. Other free seats remain available.

@@ -4335,6 +4335,22 @@ export const layer = Layer.effect(
       return true;
     });
 
+    /**
+     * `skippedForMemory` for an occurrence whose check has not run. A check is one short process
+     * and may be what frees the machine, so only critical pressure holds it back; the chat it
+     * calls for is judged after it.
+     */
+    const skippedForMemoryBeforeCheck = Effect.fn(
+      "ScheduledTaskService.skippedForMemoryBeforeCheck",
+    )(function* (task: ScheduledTask, fire: ScheduledFire) {
+      const shortage = yield* memoryAdmission.shortage;
+      if (shortage === null) return false;
+      const critical = shortage.kind !== "available" && shortage.pressure === "critical";
+      // Due rows come without the run condition, so read the task afresh.
+      if (!critical && (yield* findTask(task.id))?.runCondition != null) return false;
+      return yield* skippedForMemory(task, fire, undefined, shortage);
+    });
+
     const capExemptionOf = (taskId: ScheduledTaskId) =>
       sql<{ readonly exemption: string }>`
         SELECT exemption FROM scheduled_task_cap_exemption WHERE task_id = ${taskId}
@@ -5898,8 +5914,8 @@ export const layer = Layer.effect(
           // The limit counts the task's runs that still work on every machine.
           // With its sharing, so the skip lands on the slot every copy runs.
           if (yield* skippedAtLiveRunLimit(shared, fire, liveRunsElsewhere)) return;
-          // Only the holder runs the check. It needs memory but no model or implementation seat.
-          if (yield* skippedForMemory(shared, fire)) return;
+          // Only the holder runs the check, which needs no model or implementation seat.
+          if (yield* skippedForMemoryBeforeCheck(shared, fire)) return;
           if (yield* skippedForUsage(shared, fire)) return;
           if (shared.runCondition == null && (yield* skippedForRepoCapacity(shared, fire))) return;
           const claim = yield* claimOneMachineOccurrence(task.id, slot, plan, replaces);
@@ -6019,7 +6035,7 @@ export const layer = Layer.effect(
             : {}),
         };
         if (yield* skippedAtLiveRunLimit(task, fire, [])) return;
-        if (yield* skippedForMemory(task, fire)) return;
+        if (yield* skippedForMemoryBeforeCheck(task, fire)) return;
         if (yield* skippedForUsage(task, fire)) return;
         return yield* startScheduledRun(task, fire);
       },

@@ -1769,38 +1769,93 @@ it.effect.each([
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+const FOUND_NO_WORK = {
+  outcome: "skip",
+  failure: null,
+  exitCode: 10,
+  detail: "Nothing new",
+} as const;
+const FOUND_WORK = { outcome: "run", failure: null, exitCode: 0, detail: null } as const;
+
+/** Lets a daily task with a check come due once, on a machine short of accounts or memory. */
+const checkedTaskComesDue = (
+  check: typeof FOUND_NO_WORK | typeof FOUND_WORK,
+  short: {
+    readonly accounts?: Layer.Layer<never>;
+    readonly memory?: Layer.Layer<MemoryAdmission.MemoryAdmission>;
+  },
+) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(
+      DateTime.toEpochMillis(
+        DateTime.makeZonedUnsafe(
+          { year: 2026, month: 11, day: 10, hour: 6, minute: 59, second: 0, millisecond: 0 },
+          { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+        ),
+      ),
+    );
+    const launched = yield* Ref.make(0);
+    const checks = yield* Ref.make(0);
+    const layer = runHistoryLayer(
+      () =>
+        Ref.update(launched, (count) => count + 1).pipe(
+          Effect.as({ threadId: ThreadId.make("thread-checked"), resumed: false } as never),
+        ),
+      short.accounts,
+      short.memory,
+      layerSharedTaskDependencies(
+        [
+          {
+            id: "project-run-history",
+            title: "Run history",
+            workspaceRoot: "/work/run-history",
+            canonicalKey: null,
+          },
+        ],
+        undefined,
+        Layer.mock(RunConditionCheck.RunConditionCheck)({
+          run: () => Ref.update(checks, (count) => count + 1).pipe(Effect.as(check)),
+        }),
+      ),
+    );
+    return yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Checked", { runCondition: { command: "node ~/check.mjs" } }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const movedOn = yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) =>
+          tasks.some(
+            (entry) =>
+              entry.id === task.id &&
+              entry.nextRunAt !== task.nextRunAt &&
+              entry.runCheckStartedAt == null,
+          ),
+        ),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("90 seconds");
+      yield* Fiber.join(movedOn);
+      return {
+        runs: (yield* service.listRuns({ id: task.id })).runs,
+        checks: yield* Ref.get(checks),
+        launched: yield* Ref.get(launched),
+      };
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory));
+
 // The check needs no model, so a task out of usage still answers it and is judged by it.
 it.effect.each([
-  {
-    answer: "found no work",
-    check: { outcome: "skip", failure: null, exitCode: 10, detail: "Nothing new" },
-    skipReason: "no_work",
-  },
-  {
-    answer: "found work",
-    check: { outcome: "run", failure: null, exitCode: 0, detail: null },
-    skipReason: "usage_limited",
-  },
+  { answer: "found no work", check: FOUND_NO_WORK, skipReason: "no_work" },
+  { answer: "found work", check: FOUND_WORK, skipReason: "usage_limited" },
 ] as const)(
   "a task out of usage still runs its check and records the check that $answer",
   ({ check, skipReason }) =>
     Effect.gen(function* () {
-      yield* TestClock.setTime(
-        DateTime.toEpochMillis(
-          DateTime.makeZonedUnsafe(
-            { year: 2026, month: 11, day: 10, hour: 6, minute: 59, second: 0, millisecond: 0 },
-            { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
-          ),
-        ),
-      );
-      const launched = yield* Ref.make(0);
-      const checks = yield* Ref.make(0);
-      const layer = runHistoryLayer(
-        () =>
-          Ref.update(launched, (count) => count + 1).pipe(
-            Effect.as({ threadId: ThreadId.make("thread-checked"), resumed: false } as never),
-          ),
-        Layer.mock(AccountRouting.AccountRouting)({
+      const { runs, checks, launched } = yield* checkedTaskComesDue(check, {
+        accounts: Layer.mock(AccountRouting.AccountRouting)({
           scheduledRunBlock: () =>
             Effect.succeed({
               driver: ProviderDriverKind.make("claude"),
@@ -1809,48 +1864,62 @@ it.effect.each([
             }),
           failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
         }),
-        MemoryAdmission.layerTest(),
-        layerSharedTaskDependencies(
-          [
-            {
-              id: "project-run-history",
-              title: "Run history",
-              workspaceRoot: "/work/run-history",
-              canonicalKey: null,
-            },
-          ],
-          undefined,
-          Layer.mock(RunConditionCheck.RunConditionCheck)({
-            run: () => Ref.update(checks, (count) => count + 1).pipe(Effect.as(check)),
-          }),
-        ),
-      );
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const { task } = yield* service.upsert(
-          yield* historyTask("Checked", { runCondition: { command: "node ~/check.mjs" } }),
-          ScheduledTaskService.CHANGED_IN_APP,
-        );
-        const movedOn = yield* service.subscribeList().pipe(
-          Stream.filter(({ tasks }) =>
-            tasks.some(
-              (entry) =>
-                entry.id === task.id &&
-                entry.nextRunAt !== task.nextRunAt &&
-                entry.runCheckStartedAt == null,
-            ),
-          ),
-          Stream.runHead,
-          Effect.forkChild,
-        );
-        yield* TestClock.adjust("90 seconds");
-        yield* Fiber.join(movedOn);
-        expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
-          { outcome: "skipped", skipReason, check },
-        ]);
-        expect([yield* Ref.get(checks), yield* Ref.get(launched)]).toEqual([1, 0]);
-      }).pipe(Effect.provide(layer));
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+      });
+      expect(runs).toMatchObject([{ outcome: "skipped", skipReason, check }]);
+      expect([checks, launched]).toEqual([1, 0]);
+    }),
+);
+
+const macMemory = (pressure: "warn" | "critical") =>
+  ({ kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure }) as const;
+const fullCompressor = (pressure: "normal" | "critical") =>
+  ({
+    kind: "compressor",
+    totalBytes: 24 * 1024 ** 3,
+    compressorBytes: 10 * 1024 ** 3,
+    compressorShareLimit: 0.35,
+    pressure,
+  }) as const;
+const linuxMemory = {
+  kind: "available",
+  totalBytes: 8 * 1024 ** 3,
+  availableBytes: 1024 ** 3,
+  reserveBytes: 2 * 1024 ** 3,
+} as const;
+
+// The check may be what frees the machine, as Machine health's is, so only the chat waits.
+it.effect.each([
+  { reading: "a pressure warning", memory: macMemory("warn") },
+  { reading: "a full compressor", memory: fullCompressor("normal") },
+  { reading: "little available memory", memory: linuxMemory },
+])("a task still runs its check under $reading, and only its chat is refused", ({ memory }) =>
+  Effect.gen(function* () {
+    const short = { memory: MemoryAdmission.layerTest(memory) };
+    const idle = yield* checkedTaskComesDue(FOUND_NO_WORK, short);
+    expect(idle.runs).toMatchObject([
+      { outcome: "skipped", skipReason: "no_work", check: FOUND_NO_WORK },
+    ]);
+    expect([idle.checks, idle.launched]).toEqual([1, 0]);
+
+    const needed = yield* checkedTaskComesDue(FOUND_WORK, short);
+    expect(needed.runs).toMatchObject([
+      { outcome: "skipped", skipReason: "memory", check: FOUND_WORK, memory },
+    ]);
+    expect([needed.checks, needed.launched]).toEqual([1, 0]);
+  }),
+);
+
+it.effect.each([
+  { reading: "pressure alone", memory: macMemory("critical") },
+  { reading: "a full compressor", memory: fullCompressor("critical") },
+])("critical memory pressure, read as $reading, holds the check back too", ({ memory }) =>
+  Effect.gen(function* () {
+    const { runs, checks, launched } = yield* checkedTaskComesDue(FOUND_WORK, {
+      memory: MemoryAdmission.layerTest(memory),
+    });
+    expect(runs).toMatchObject([{ outcome: "skipped", skipReason: "memory", check: null, memory }]);
+    expect([checks, launched]).toEqual([0, 0]);
+  }),
 );
 
 it.effect.each([

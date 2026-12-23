@@ -439,8 +439,10 @@ regular timing.
 Automated work does not start while the machine that would run it is short of
 memory. A scheduled run is skipped, and **Run history** names the reading. The
 task tries again 5 minutes later, or at its next time if that is sooner, until
-memory frees up, so a daily task still runs that day. Memory is read again after
-a run condition answers and after a prompt file is read.
+memory frees up, so a daily task still runs that day. A task with
+[Check before running](#check-before-running) still runs its check, unless macOS
+reports critical memory pressure, and only the chat waits. Memory is read again
+after the check answers and after a prompt file is read.
 An emulator or simulator an agent asks to start stays off. A command an agent
 runs with `t3_command_run` is never refused: it waits its turn and starts once
 memory frees up, in the order the commands were asked for, and `task_status`
