@@ -1322,6 +1322,12 @@ export function PullRequestsPage() {
       {panelToggleControls}
     </div>
   );
+  // The only server is not a choice, so scoping to it is not a filter to show or clear.
+  const filterServerId =
+    capableEnvironments.length === 1 &&
+    capableEnvironments[0]?.environmentId === scopedEnvironmentId
+      ? null
+      : scopedEnvironmentId;
   const listError = listQuery.error
     ? `${environmentLabels.get(listQuery.error.environmentId) || t("Environment")}: ${listQuery.error.message}`
     : null;
@@ -1390,7 +1396,7 @@ export function PullRequestsPage() {
             search.involvement !== "all" ||
             view !== "all" ||
             scopedProjectId !== undefined ||
-            scopedEnvironmentId !== null ||
+            filterServerId !== null ||
             search.host !== undefined
           }
           searching={searching}
@@ -1532,7 +1538,7 @@ export function PullRequestsPage() {
       host={search.host}
       hostOptions={hostMenuOptions}
       onHost={(host) => updateListScope({ host })}
-      server={scopedEnvironmentId ?? undefined}
+      server={filterServerId ?? undefined}
       serverOptions={serverMenuOptions}
       onServer={(server) => updateListScope({ environmentId: server, projectId: undefined })}
       projects={scopedProjects}
@@ -1556,9 +1562,9 @@ export function PullRequestsPage() {
       <PullRequestFilterChips
         chips={pullRequestFilterChips(search, hostMenuOptions, {
           serverLabel:
-            scopedEnvironmentId === null
+            filterServerId === null
               ? undefined
-              : serverMenuOptions.find((option) => option.value === scopedEnvironmentId)?.label,
+              : serverMenuOptions.find((option) => option.value === filterServerId)?.label,
           projectLabel: scopedProject?.title,
         })}
         onRemove={(chip) => updateListScope(chip.remove)}

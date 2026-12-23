@@ -1072,7 +1072,7 @@ function RightPanelTab(
               onDoubleClick={() => {
                 if (surface.kind === "device" && props.canRename) onStartRename(surface.id);
               }}
-              className="cursor-pointer flex min-w-0 items-center"
+              className="cursor-pointer flex min-w-0 items-center self-stretch"
               aria-label={
                 sideChatState === null
                   ? undefined

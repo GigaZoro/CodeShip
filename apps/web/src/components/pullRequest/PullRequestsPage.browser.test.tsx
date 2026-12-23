@@ -19,6 +19,7 @@ const ENV_B = EnvironmentId.make("env-b");
 const fixture = vi.hoisted(() => ({
   search: {} as Record<string, unknown>,
   scoped: null as string | null,
+  servers: ["env-a", "env-b"],
   answers: new Map<string, unknown>(),
   requests: [] as Array<{ environmentId: string; cursors: unknown }>,
 }));
@@ -37,7 +38,10 @@ vi.mock(import("@tanstack/react-router"), async (original) => ({
 vi.mock(import("./usePullRequestListView"), async (original) => ({
   ...(await original()),
   usePullRequestScope: (() => {
-    const environments = [ENV_A, ENV_B].map((environmentId) => ({ environmentId }));
+    const environments = fixture.servers.map((environmentId) => ({
+      environmentId,
+      label: environmentId,
+    }));
     const environmentIds = fixture.scoped === null ? [ENV_A, ENV_B] : [ENV_A];
     const projects = environmentIds.map((environmentId) => ({
       id: `project-${environmentId}`,
@@ -186,6 +190,7 @@ function seedFixture(scoped: EnvironmentId | null) {
   fixture.answers.clear();
   fixture.requests.length = 0;
   fixture.scoped = scoped;
+  fixture.servers = [ENV_A, ENV_B];
   fixture.search = {
     state: "open",
     involvement: "all",
@@ -243,5 +248,22 @@ describe("PullRequestsPage empty state", () => {
 
     await expect.element(screen.getByText("Nothing under these filters")).toBeVisible();
     await expect.element(screen.getByRole("button", { name: "Clear filters" })).toBeVisible();
+  });
+
+  it("does not present the only server as a filter", async () => {
+    using _seed = seedFixture(ENV_A);
+    fixture.servers = [ENV_A];
+    fixture.answers.set(answerKey(ENV_A, undefined), answer([], null));
+
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <PullRequestsPage />
+      </AppAtomRegistryProvider>,
+    );
+    await page.getByRole("button", { name: /^All/ }).click();
+
+    await expect.element(screen.getByRole("searchbox")).toBeVisible();
+    expect(screen.getByRole("button", { name: /Server/ }).elements()).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Clear filters" }).elements()).toHaveLength(0);
   });
 });
