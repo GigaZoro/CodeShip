@@ -261,6 +261,7 @@ it("opens the remote child from either control and distinguishes waiting from ex
   expect(onOpenThread).toHaveBeenCalledWith(remoteChild.threadId, remoteChild.environmentId);
   await screen.getByRole("button", { name: "Details" }).click();
   const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByRole("status")).toHaveTextContent("Waiting");
   await expect
     .element(dialog.getByText("The chat is waiting for this work to finish."))
     .toBeVisible();
@@ -295,6 +296,25 @@ it("keeps the selected task when its banner disappears during a new turn and nev
   await expect.element(fallback).toHaveFocus();
   expect(getComputedStyle(fallback.element()).position).toBe("absolute");
   expect(onStop).not.toHaveBeenCalled();
+});
+
+it("shows a command as running once the call that started it has completed", async () => {
+  await using screen = await render(
+    <View
+      tasks={[
+        {
+          kind: "command",
+          taskId: "alias",
+          nativeItemId: "provider-native",
+          description: "Checks",
+        },
+      ]}
+      turnItems={[{ ...native, status: "completed" }]}
+    />,
+  );
+  await expect.element(page.getByText("Running · Checks")).toBeVisible();
+  await screen.getByRole("button", { name: "Details" }).click();
+  await expect.element(page.getByRole("dialog").getByRole("status")).toHaveTextContent("Running");
 });
 
 it("does not borrow a parent command when a child source is unavailable", async () => {

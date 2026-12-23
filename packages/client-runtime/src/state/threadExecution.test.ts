@@ -1117,6 +1117,21 @@ describe("presentPendingBackgroundWork", () => {
   } as const;
   const context = { environmentId, threadId, turnItems: [command], subagents: [] };
 
+  // The call that starts background work completes at once; the pending list says it still runs.
+  it.each([
+    ["command", { ...command, status: "completed" }, "Running · Build"],
+    ["monitor", { ...command, status: "completed" }, "Running · Build"],
+    ["command", undefined, "Running · Build"],
+    ["command", { ...command, status: "pending" }, "Background work"],
+    ["command", { ...command, status: "waiting" }, "Background work"],
+  ] as const)("titles a %s started by %o as %s", (kind, item, title) => {
+    const work = presentPendingBackgroundWork([{ ...task, kind, itemId: command.id }], undefined, {
+      ...context,
+      turnItems: item ? [item] : [],
+    });
+    expect(work?.title).toBe(title);
+  });
+
   it("suppresses only the slotted child approval in the footer view", () => {
     const first = {
       ...presentThreadShell(environmentId, v2ThreadShell),
