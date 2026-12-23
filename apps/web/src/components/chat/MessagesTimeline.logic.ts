@@ -3312,20 +3312,16 @@ export function sameRowsInput(
   return Object.keys(left).length === Object.keys(right).length;
 }
 
-// LegendList uses a per-type height average. Keep line-heavy replies separate
-// from equally long single-line or folded Markdown to avoid repeated relayout.
+// LegendList estimates an unmeasured row from the average height of its type. Long replies of
+// equal length can differ by thousands of pixels, so a shared average keeps moving the rows until
+// React stops the updates. Containers are still reused across types, so the pool does not grow.
 export function timelineItemType(item: MessagesTimelineRow) {
   if (item.kind !== "message") return item.kind;
   if (isAutomaticServerContinuationMessage(item.message)) return "message:continuation";
   const { role, text } = item.message;
   if (text.length < 2_000) return `message:${role}:short`;
   if (text.length < 4_000) return `message:${role}:medium`;
-  const prefix = text.slice(0, 4096);
-  let breaks = 0;
-  for (let index = prefix.indexOf("\n"); index !== -1; index = prefix.indexOf("\n", index + 1)) {
-    if (++breaks === 64) return `message:${role}:multiline`;
-  }
-  return `message:${role}:long`;
+  return `message:${item.message.id}`;
 }
 
 /** When a row's content arrived, for the "new since your last visit" divider; NaN for live indicators. */
