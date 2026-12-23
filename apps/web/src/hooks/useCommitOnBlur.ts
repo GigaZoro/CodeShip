@@ -6,7 +6,15 @@ export function useCommitOnBlur(
   normalizeDraft?: (previous: string, next: string) => string,
 ) {
   const [draft, setDraft] = useState<string | null>(null);
-  const valueOnFocus = useRef(value);
+  const valueOnFocus = useRef<string | null>(value);
+  const commit = () => {
+    const next = draft ?? value;
+    setDraft(null);
+    if (next === valueOnFocus.current || next === value) return;
+    // Enter keeps the field focused, and the same text must save again after a failed save.
+    valueOnFocus.current = null;
+    onCommit(next);
+  };
 
   return {
     value: draft ?? value,
@@ -18,18 +26,12 @@ export function useCommitOnBlur(
       valueOnFocus.current = value;
       setDraft(value);
     },
-    onBlur: () => {
-      const next = draft ?? value;
-      setDraft(null);
-      if (next !== valueOnFocus.current && next !== value) {
-        onCommit(next);
-      }
-    },
+    onBlur: commit,
     onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => {
       if (event.nativeEvent.isComposing || event.keyCode === 229) return;
       if (event.key === "Enter") {
         event.preventDefault();
-        (event.target as HTMLInputElement).blur();
+        commit();
       }
     },
   };

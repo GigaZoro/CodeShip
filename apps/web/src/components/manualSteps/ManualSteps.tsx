@@ -422,7 +422,14 @@ function ManualStepsPageBody(props: { readonly onStartSignInWalk: StartSignInWal
             "Sign in where needed, then choose how to handle each pending step. Reply in ThreadPage to have the machine check again.",
           )}
         </p>
-        <Button size="sm" variant="outline" disabled={state.refreshing} onClick={refresh}>
+        <Button
+          size="sm"
+          variant="outline"
+          aria-disabled={state.refreshing}
+          onClick={() => {
+            if (!state.refreshing) refresh();
+          }}
+        >
           <RefreshIcon size="sm" refreshing={state.refreshing} />
           {t("Refresh")}
         </Button>

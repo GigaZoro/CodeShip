@@ -47,6 +47,12 @@ const manualStepsStore = vi.hoisted(() => {
   return {
     detected: [] as Array<unknown>,
     listeners,
+    refreshing: false,
+    refresh: vi.fn(),
+    setRefreshing(next: boolean) {
+      this.refreshing = next;
+      for (const listener of listeners) listener();
+    },
     set(next: Array<unknown>) {
       this.detected = next;
       for (const listener of listeners) listener();
@@ -66,9 +72,16 @@ vi.mock("../../state/manualSteps", async (importOriginal) => {
         },
         () => manualStepsStore.detected,
       );
+      const refreshing = useSyncExternalStore(
+        (listener) => {
+          manualStepsStore.listeners.add(listener);
+          return () => manualStepsStore.listeners.delete(listener);
+        },
+        () => manualStepsStore.refreshing,
+      );
       return {
         state: {
-          refreshing: false,
+          refreshing,
           view: {
             status: "listed",
             count: entries.length + 1,
@@ -102,7 +115,7 @@ vi.mock("../../state/manualSteps", async (importOriginal) => {
             ],
           },
         },
-        refresh: () => {},
+        refresh: manualStepsStore.refresh,
       };
     },
   };
@@ -165,6 +178,22 @@ it("gives each sign-in one tab stop, the Sign in button, and Enter on it opens t
   await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(app.router.state.location.pathname).toBe("/settings/providers"));
   expect(app.router.history.length).toBe(before + 1);
+});
+
+it("keeps focus on Refresh while the steps refresh and ignores a second press", async () => {
+  manualStepsStore.refresh.mockClear();
+  await using _app = await openManualSteps();
+  const refresh = page.getByRole("main").getByRole("button", { name: "Refresh" });
+  await userEvent.click(refresh);
+  manualStepsStore.setRefreshing(true);
+  await expect.element(refresh).toHaveAttribute("aria-disabled", "true");
+  await expect.element(refresh).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(manualStepsStore.refresh).toHaveBeenCalledOnce();
+
+  manualStepsStore.setRefreshing(false);
+  await expect.element(refresh).toHaveFocus();
+  await expect.element(refresh).toHaveAttribute("aria-disabled", "false");
 });
 
 it("moves focus between sign-in buttons with the arrow, Home and End keys and recovers it when one goes", async () => {
