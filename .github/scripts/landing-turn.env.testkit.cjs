@@ -6,7 +6,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 // `land` runs git itself, so its rebase needs an identity on a runner without one. A hook exports GIT_DIR
-// and GIT_INDEX_FILE. Git for Windows opens /dev/null, not os.devNull (\\.\nul).
+// and GIT_INDEX_FILE.
 for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
 delete process.env.T3_LANDING_REMOTE_HOST;
 delete process.env.T3_LANDING_REMOTE_DIR;
@@ -27,10 +27,15 @@ process.on("exit", () => {
   }
 });
 
+// What git's automatic maintenance does depends on its version (2.56 also prunes worktree registrations), and it runs
+// detached, so with it on a fixture can lose what its test set up.
+const gitConfig = path.join(cache, "gitconfig");
+fs.writeFileSync(gitConfig, "[maintenance]\n\tauto = false\n");
+
 Object.assign(process.env, {
   XDG_CACHE_HOME: cache,
   T3CODE_HOME: path.join(cache, "test-t3-home"),
-  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_GLOBAL: gitConfig,
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_AUTHOR_NAME: "Fixture",
   GIT_AUTHOR_EMAIL: "fixture@example.invalid",
