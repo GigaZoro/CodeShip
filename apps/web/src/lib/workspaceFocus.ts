@@ -252,11 +252,8 @@ export function createWorkspaceFocusController(doc: Document) {
     const area =
       name === "content"
         ? (areas.find((element) => element.dataset.workspaceArea === "composer") ??
-          areas.find(
-            (element) =>
-              element.dataset.workspaceArea === "pull-requests" || element.matches("main"),
-          ) ??
-          areas.find((element) => element.dataset.workspaceArea === "conversation") ??
+          // Every page's own content is stop 1 of the F6 cycle.
+          areas.find((element) => element.dataset.workspaceOrder === "1") ??
           areas.find((element) => element.dataset.workspaceArea === "panel"))
         : areas.find((element) => element.dataset.workspaceArea === name);
     if (!area) return false;
@@ -320,10 +317,21 @@ export function createWorkspaceFocusController(doc: Document) {
   // Focus that drops to the body because its element was hidden, made inert, disabled, or removed
   // returns to a remounted control, else the nearest one, else its area. A finished timeline
   // prompt returns to the composer.
+  let nearestToOpener: (() => HTMLElement | undefined) | undefined;
   const recover = (event: FocusEvent) => {
     const lost = event.target;
-    if (!(lost instanceof HTMLElement) || event.relatedTarget) return;
+    if (!(lost instanceof HTMLElement)) return;
     const areaName = workspaceArea(lost)?.dataset.workspaceArea;
+    if (event.relatedTarget) {
+      // Confirming in a dialog can turn off or remove the control the dialog returns focus to.
+      if (
+        areaName &&
+        event.relatedTarget instanceof HTMLElement &&
+        event.relatedTarget.closest(FOCUS_BOUNDARY_SELECTOR)
+      )
+        nearestToOpener = rememberNeighbours(lost);
+      return;
+    }
     const recoveryArea = areaName === "conversation" ? "composer" : areaName;
     const label = lost.getAttribute("aria-label");
     const popup = lost.closest<HTMLElement>(FOCUS_BOUNDARY_SELECTOR);
@@ -353,7 +361,8 @@ export function createWorkspaceFocusController(doc: Document) {
                 (label && element.getAttribute("aria-label") === label)) &&
               comesBack(element),
           );
-      const target = remounted ?? nearest?.();
+      const target =
+        remounted ?? nearest?.() ?? (popup && !parked ? nearestToOpener?.() : undefined);
       if (target) {
         target.focus({ preventScroll: true });
         if (!remounted) revealInScrollers(target);

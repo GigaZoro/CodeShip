@@ -159,21 +159,68 @@ describe("TelemetryExportSettings", () => {
     const testTraces = screen.getByRole("button", { name: "Test traces" });
     await userEvent.fill(traces, "http://first/v1/traces");
     await userEvent.click(testTraces);
-    await expect.element(testTraces).toBeDisabled();
+    await expect.element(testTraces).toHaveAttribute("aria-disabled", "true");
 
     await userEvent.fill(traces, "http://corrected/v1/traces");
-    await expect.element(testTraces).toBeEnabled();
+    await expect.element(testTraces).toHaveAttribute("aria-disabled", "false");
     await userEvent.click(testTraces);
-    await expect.element(testTraces).toBeDisabled();
+    await expect.element(testTraces).toHaveAttribute("aria-disabled", "true");
 
     await userEvent.fill(traces, "http://first/v1/traces");
     await userEvent.click(testTraces);
-    await expect.element(testTraces).toBeDisabled();
+    await expect.element(testTraces).toHaveAttribute("aria-disabled", "true");
 
     corrected.resolve({ _tag: "Success", value: { _tag: "Accepted", latencyMs: 22 } });
     first.resolve({ _tag: "Success", value: { _tag: "Accepted", latencyMs: 11 } });
     latest.resolve({ _tag: "Success", value: { _tag: "Accepted", latencyMs: 33 } });
 
     await expect.element(screen.getByText("Connected · 33 ms")).toBeInTheDocument();
+  });
+
+  it("keeps focus on Test and sends one request while it runs", async () => {
+    setup();
+    state.observability = {
+      ...DEFAULT_SERVER_SETTINGS.observability,
+      otlpTracesUrl: "http://old/v1/traces",
+    };
+    state.serverConfig = { environment: { capabilities: { otlpEndpointCheck: true } } };
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof checkOtlpEndpoint>>>();
+    checkOtlpEndpoint.mockResolvedValueOnce({
+      _tag: "Success",
+      value: { _tag: "Accepted", latencyMs: 12 },
+    });
+    checkOtlpEndpoint.mockReturnValueOnce(pending.promise);
+    await using screen = await render(<TelemetryExportSettings />);
+    await expect.element(screen.getByText("Connected · 12 ms")).toBeVisible();
+
+    const test = screen.getByRole("button", { name: "Test traces" });
+    (test.element() as HTMLElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(screen.getByText("Checking…")).toBeVisible();
+    await expect.element(test).toHaveFocus();
+    await userEvent.keyboard("{Enter}");
+    expect(checkOtlpEndpoint).toHaveBeenCalledTimes(2);
+    pending.resolve({ _tag: "Success", value: { _tag: "Accepted", latencyMs: 13 } });
+    await expect.element(screen.getByText("Connected · 13 ms")).toBeVisible();
+    await expect.element(test).toHaveFocus();
+  });
+
+  it("keeps focus in the endpoint while Enter saves it, without taking edits", async () => {
+    setup();
+    state.observability = { ...DEFAULT_SERVER_SETTINGS.observability };
+    const pending = Promise.withResolvers<Awaited<ReturnType<typeof updateSettings>>>();
+    updateSettings.mockReturnValueOnce(pending.promise);
+    await using screen = await render(<TelemetryExportSettings />);
+    const traces = screen.getByLabelText("Traces endpoint");
+    await userEvent.fill(traces, "http://new/v1/traces");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(screen.getByRole("button", { name: "Saving…" })).toBeVisible();
+    await expect.element(traces).toHaveFocus();
+    await userEvent.keyboard("x");
+    await expect.element(traces).toHaveValue("http://new/v1/traces");
+    state.observability = { ...state.observability, otlpTracesUrl: "http://new/v1/traces" };
+    pending.resolve({ _tag: "Success", value: undefined });
+    await expect.element(screen.getByText("Saved. Restart the server to apply.")).toBeVisible();
+    await expect.element(traces).toHaveFocus();
   });
 });

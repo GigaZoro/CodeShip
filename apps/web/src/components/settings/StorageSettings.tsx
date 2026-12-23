@@ -23,7 +23,7 @@ import { AnimatedHeight } from "../AnimatedHeight";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
 
-import { Input } from "../ui/input";
+import { DraftInput } from "../ui/draft-input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import {
@@ -69,8 +69,6 @@ function WorktreesDirectoryUnit() {
   const settings = useScopedSettings();
   const updateSettings = useUpdateScopedSettings();
   const mixed = useScopedSettingsMixed(["worktreesDirectory"]);
-  const edited = useRef(false);
-  const draft = useRef("");
   if (
     connectedEnvironments.some(
       (environment) =>
@@ -97,26 +95,18 @@ function WorktreesDirectoryUnit() {
         ) : null
       }
       control={
-        <Input
-          key={`${scopeKey}:${mixed}:${settings.worktreesDirectory}`}
+        <DraftInput
+          key={`${scopeKey}:${mixed}`}
           aria-label={t("Worktree location")}
           autoCapitalize="none"
           spellCheck={false}
           placeholder={mixed ? t("Mixed") : t("Default")}
-          defaultValue={mixed ? "" : settings.worktreesDirectory}
-          onFocus={(event) => {
-            draft.current = event.target.value;
-          }}
-          onChange={(event) => {
-            edited.current = true;
-            draft.current = resolvePastedPath(draft.current, event.target.value);
-            event.target.value = draft.current;
-          }}
-          onBlur={(event) => {
-            const value = event.target.value.trim();
-            if (edited.current && (mixed || value !== settings.worktreesDirectory))
+          value={mixed ? "" : settings.worktreesDirectory}
+          normalizeDraft={resolvePastedPath}
+          onCommit={(next) => {
+            const value = next.trim();
+            if (mixed || value !== settings.worktreesDirectory)
               updateSettings({ worktreesDirectory: value });
-            edited.current = false;
           }}
         />
       }
@@ -252,7 +242,7 @@ function RetentionControl({
               }}
             />
             <span aria-hidden="true" className="self-center pr-2 text-xs">
-              {t("days")}
+              {tn(draft ?? 0, "day", "days")}
             </span>
             <NumberFieldIncrement aria-label={t("Increase {setting}", { setting: label })} />
           </NumberFieldGroup>

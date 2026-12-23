@@ -129,8 +129,11 @@ function TelemetryExportForm() {
     });
   };
 
+  const isChecking = (key: SignalKey, url: string) =>
+    checks[key]?.url === url && checks[key].result === null;
+
   const checkEndpoint = (key: SignalKey, signal: OtlpSignal, url: string) => {
-    if (!isHttpUrl(url)) return;
+    if (!isHttpUrl(url) || isChecking(key, url)) return;
     const attempt = { url, result: null };
     setChecks((previous) => ({ ...previous, [key]: attempt }));
     void sendCheck(key, signal, attempt);
@@ -224,7 +227,9 @@ function TelemetryExportForm() {
                   title={t("Enter an HTTP or HTTPS endpoint, or leave empty to disable export.")}
                   placeholder={"http://localhost:4318/v1/".concat(signal)}
                   value={values[key]}
-                  disabled={saving || !canEdit}
+                  // Read-only, not disabled, so a save started with Enter keeps focus here.
+                  readOnly={saving}
+                  disabled={!canEdit}
                   onChange={(event) => {
                     const value = event.target.value;
                     // Clear restored drafts so later saves cannot overwrite another client's changes.
@@ -241,11 +246,10 @@ function TelemetryExportForm() {
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={
-                      !isHttpUrl(url) || (checks[key]?.url === url && checks[key].result === null)
-                    }
+                    disabled={!isHttpUrl(url)}
+                    aria-disabled={isChecking(key, url)}
                     aria-label={t(descriptor.testLabel)}
-                    onClick={() => void checkEndpoint(key, signal, url)}
+                    onClick={() => checkEndpoint(key, signal, url)}
                   >
                     {t("Test")}
                   </Button>
