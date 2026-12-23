@@ -1,13 +1,20 @@
 import { CommandId, MessageId, type RunId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import type { OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2ServerCommand,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   isProviderInstanceBackgroundAllowed,
   type ServerSettings as ServerSettingsValue,
 } from "@t3tools/contracts/settings";
 import { resolveSelectableModel } from "@t3tools/shared/model";
-import { limitRecoveryDeclined, snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+  usageLimitBlockedRun,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import { usageHoldMs } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import {
@@ -15,15 +22,20 @@ import {
   type AccountRoutingContext,
   accountsWithRoom,
   autoLimitFailoverTarget,
+  failoverLimitedLaunch,
+  isAutoThread,
   type McpSignIns,
   MIN_FAILOVER_WAIT_MS,
   modelWithRoom,
+  recoveryReach,
   recoveryRoomAt,
   routeAccount,
   scheduledFallbackFailoverTarget,
 } from "./AccountRouting.ts";
+import type { DispatchCommand } from "./CommandPolicy.ts";
 import { hashUnit } from "./NetworkRecoveryPlan.ts";
 import type * as ProjectionStore from "./ProjectionStore.ts";
+import { waitingRunId } from "./ResumeEligibility.ts";
 import { boundedCandidates, evidenceKey } from "./StopDecisionEvidence.ts";
 
 // How a thread stopped by a usage limit continues. The recovery sweep acts on these decisions, and
@@ -67,10 +79,6 @@ export function limitResumeNotBeforeMs(
 type ArmCommand = Extract<
   OrchestrationV2ServerCommand,
   { readonly type: "thread.limit-recovery.arm" }
->;
-export type DispatchCommand = Extract<
-  OrchestrationV2ServerCommand,
-  { readonly type: "message.dispatch" }
 >;
 
 /** Where the thread's next turn runs, and when it has room there (see `recoveryRoomAt`). */
@@ -201,32 +209,6 @@ export function limitRecoveryTarget({
   return roomAtMs === null ? null : { selection, roomAtMs };
 }
 
-/**
- * The run of a thread a usage limit stopped, or its provider holds until the reset, while the
- * thread still waits on the account that ran it; null when nothing may continue it automatically.
- */
-export function waitingRunId(
-  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
-  nowMs: number,
-): RunId | null {
-  if (
-    (thread.status !== "failed" &&
-      (thread.status !== "running" || thread.heldAttemptId === undefined)) ||
-    thread.lastErrorClass !== "usage_limit" ||
-    thread.archivedAt !== null ||
-    thread.settledOverride === "settled" ||
-    thread.pendingRuntimeRequest !== null ||
-    // A Stop or turning auto-resume off keeps the thread until the person continues it.
-    thread.latestRunId === null ||
-    thread.latestRunStopRequested === true ||
-    limitRecoveryDeclined(thread.limitRecovery, thread.latestRunId) ||
-    thread.latestRunProviderInstanceId !== thread.providerInstanceId ||
-    snoozeHoldsStop(thread, thread.latestRunId, nowMs)
-  )
-    return null;
-  return thread.latestRunId;
-}
-
 const LIMIT_RESET_RESUME: ProjectionStore.LimitContinuationKind = "limit-reset-resume";
 
 /**
@@ -306,13 +288,10 @@ export function isNullResetZeroWorkFailoverCandidate(
 }
 
 export function scheduledFallbacksFor(
-  thread: Pick<
-    ProjectionStore.ProjectionLimitRecoveryCandidate,
-    "latestRunWorkDone" | "scheduledTaskFallbackModelSelections"
-  >,
+  thread: Pick<ProjectionStore.ProjectionLimitRecoveryCandidate, "scheduledFallbacks">,
 ): ReadonlyArray<ModelSelection> | undefined {
-  return thread.latestRunWorkDone === false && thread.scheduledTaskFallbackModelSelections?.length
-    ? thread.scheduledTaskFallbackModelSelections
+  return thread.scheduledFallbacks?.workDone === false
+    ? thread.scheduledFallbacks.selections
     : undefined;
 }
 
@@ -340,20 +319,10 @@ export function failoverSearch({ thread, ...input }: LimitRecoveryInput) {
   };
 }
 
-export function isAutoThread(
-  thread: Pick<
-    ProjectionStore.ProjectionLimitRecoveryCandidate,
-    "modelSelection" | "autoRouteOwnerRunId"
-  >,
-): boolean {
-  return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
-}
-
 /**
- * Moves a thread stopped by a usage limit, or held by its provider until the reset, to the first
- * account of its driver with plan usage left, else (for an Auto thread) another Auto-eligible
- * model or provider with plan usage, else (for a zero-work scheduled task run) its saved
- * `fallbackModelSelections`, else prepaid credits.
+ * Moves a thread stopped or held by a usage limit to an account of its driver with plan usage left,
+ * else to another provider's plan usage (a zero-work scheduled run: its saved fallbacks), else to
+ * prepaid credits. `limitReach` says which of these the thread may use.
  */
 export function limitFailoverCommand(input: LimitRecoveryInput): DispatchCommand | null {
   return limitFailoverDecision(input).command;
@@ -382,12 +351,40 @@ export function limitFailoverDecision(input: LimitRecoveryInput, switching = tru
     }
   };
   const autoThread = isAutoThread(input.thread);
+  const reach = recoveryReach(input.thread);
   const sameProvider =
     search === null || autoThread
       ? undefined
       : accountsWithRoom(search, observe).find(
           (account) => account.instanceId !== search.exceptInstanceId,
         );
+  const namedTarget = (): ModelSelection | undefined => {
+    const { thread } = input;
+    if (sameProvider?.onCredits !== false && reach.kind === "any_provider") {
+      const route = failoverLimitedLaunch(
+        {
+          ...input,
+          projectId: thread.projectId,
+          selection: thread.modelSelection,
+          recheck: {
+            threadLimited: false,
+            staysOnAccount: false,
+            runtimeMode: thread.runtimeMode,
+            reach,
+          },
+        },
+        observeFallback,
+      );
+      if (route.failover !== null) return route.selection;
+    }
+    return (
+      sameProvider && {
+        ...thread.modelSelection,
+        instanceId: sameProvider.instanceId,
+        model: sameProvider.model,
+      }
+    );
+  };
   const scheduledFallbacks = scheduledFallbacksFor(input.thread);
   const target: ModelSelection | undefined =
     search === null
@@ -405,6 +402,7 @@ export function limitFailoverDecision(input: LimitRecoveryInput, switching = tru
                 ? {}
                 : { fallbackModelSelections: scheduledFallbacks, scheduled: true }),
               routingConstraints: input.thread.routingConstraints,
+              ownProviderOnly: reach.kind === "own_provider",
             },
             (instanceId, reason) => {
               if (instanceId === input.thread.providerInstanceId) {
@@ -414,7 +412,7 @@ export function limitFailoverDecision(input: LimitRecoveryInput, switching = tru
               }
             },
           )
-        : scheduledFallbacks !== undefined
+        : reach.kind === "saved_fallbacks"
           ? scheduledFallbackFailoverTarget(
               {
                 ...input,
@@ -423,18 +421,12 @@ export function limitFailoverDecision(input: LimitRecoveryInput, switching = tru
                 ...(input.thread.runtimeMode === undefined
                   ? {}
                   : { runtimeMode: input.thread.runtimeMode }),
-                fallbackModelSelections: scheduledFallbacks,
+                fallbackModelSelections: reach.selections,
               },
               sameProvider,
               observeFallback,
             )
-          : sameProvider === undefined
-            ? undefined
-            : {
-                ...input.thread.modelSelection,
-                instanceId: sameProvider.instanceId,
-                model: sameProvider.model,
-              };
+          : namedTarget();
   const candidates = Array.from(candidateReasons, ([id, reason]) => ({ id, reason }));
   const command =
     search === null || target === undefined
@@ -541,4 +533,55 @@ export function limitedRunRecoveryCommands(
       ? limitRecoveryCommand(thread, true, nowMs, false, target)
       : null,
   ].filter((command) => command !== null);
+}
+
+/**
+ * The provider's latest run stopped on its usage limit and nothing ran after it.
+ * With `now` (automatic starts), a run on another provider since does not lift
+ * a reported reset still in the future; an unknown reset is lifted, as transient 429s are.
+ */
+export function usageLimitHoldsQueue(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems" | "providerSessions">,
+  providerInstanceId: ModelSelection["instanceId"],
+  now?: DateTime.Utc,
+): boolean {
+  let latestSession: OrchestrationV2ThreadProjection["providerSessions"][number] | undefined;
+  for (const session of projection.providerSessions) {
+    if (
+      session.providerInstanceId === providerInstanceId &&
+      (latestSession === undefined ||
+        DateTime.isGreaterThan(session.updatedAt, latestSession.updatedAt))
+    ) {
+      latestSession = session;
+    }
+  }
+  const limited = usageLimitBlockedRun(
+    projection.runs.filter((run) => run.providerInstanceId === providerInstanceId),
+    projection.turnItems,
+    latestSession?.lastError ?? null,
+  );
+  if (limited === null) return false;
+  if (latestExecutedRun(projection.runs)?.id === limited.id) return true;
+  if (now === undefined) return false;
+  const resetAt = latestRootProviderFailure(limited, projection.turnItems)?.resetAt;
+  return resetAt != null && Date.parse(resetAt) > DateTime.toEpochMillis(now);
+}
+
+/**
+ * Automatic work for this account waits for the turn a usage limit stopped, so recovery can still
+ * continue that turn. Account routing asks this too: a message moved to another account first
+ * would start there and drop the stopped turn. With automatic recovery off, nothing would start
+ * the waiting work again.
+ */
+export function limitedTurnGoesFirst(
+  projection: Parameters<typeof usageLimitHoldsQueue>[0],
+  providerInstanceId: ProviderInstanceId,
+  settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads">,
+  now: DateTime.Utc,
+): boolean {
+  return (
+    settings.autoResumeLimitedThreads &&
+    latestExecutedRun(projection.runs)?.status === "failed" &&
+    usageLimitHoldsQueue(projection, providerInstanceId, now)
+  );
 }

@@ -25,15 +25,21 @@ import {
   type AccountRoutingContext,
   accountsWithRoom,
   hasActiveAuthRefreshCooldown,
+  isAutoThread,
   type McpSignIns,
+  MIN_FAILOVER_WAIT_MS,
   nextAutoFailoverRoomAt,
+  nextCrossProviderRoomAt,
   nextScheduledFallbackFailoverRoomAt,
   readActiveRunCounts,
   readMcpSignIns,
+  recoveryReach,
   runLiftsScope,
   nextAccountRoomAt,
   scheduledFallbackFailoverTarget,
 } from "./AccountRouting.ts";
+import type { DispatchCommand } from "./CommandPolicy.ts";
+import { waitingRunId } from "./ResumeEligibility.ts";
 import {
   type DispatchRecorder,
   evidenceKey,
@@ -42,9 +48,7 @@ import {
   recordDispatchFailure,
 } from "./StopDecisionEvidence.ts";
 import {
-  type DispatchCommand,
   failoverSearch,
-  isAutoThread,
   isNullResetZeroWorkFailoverCandidate,
   limitFailoverDecision,
   limitRecoveryCommand,
@@ -54,7 +58,6 @@ import {
   otherAccountSearch,
   resetCreditResumeCommand,
   scheduledFallbacksFor,
-  waitingRunId,
 } from "./LimitRecoveryDecision.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -65,6 +68,10 @@ import { routineSpan } from "@t3tools/shared/observability";
 // No event announces a lift (Try again, or a run that got an answer), so a resume waiting on one
 // checks again this often.
 const LIFT_RECHECK_MS = 60_000;
+
+// Nothing announces that an account's funding check would pass now. Routing remembers a failed one
+// for MIN_FAILOVER_WAIT_MS from the moment it asked, a little after the sweep read its clock.
+const UNREAD_FUNDING_RECHECK_MS = MIN_FAILOVER_WAIT_MS + LIFT_RECHECK_MS;
 
 // A stop older than this is left to the person, as a lost connection's is.
 const MAX_SIGNED_OUT_FAILURE_AGE_MS = 24 * 60 * 60 * 1000;
@@ -399,6 +406,7 @@ const makeSweep = Effect.gen(function* () {
                   worktreePath: thread.worktreePath,
                   modelSelection: thread.modelSelection,
                   auto: isAutoThread(thread),
+                  crossProvider: recoveryReach(thread).kind !== "own_provider",
                   ...(scheduledFallbacks === undefined
                     ? {}
                     : { fallbackModelSelections: scheduledFallbacks }),
@@ -430,6 +438,12 @@ const makeSweep = Effect.gen(function* () {
           }),
     );
     const routingFor = (thread: { readonly id: ThreadId }) => routings.get(thread.id) ?? null;
+    const fundingRecheckAt = (threadId: ThreadId) =>
+      [...(routings.get(threadId)?.workspaceFundingByModel?.values() ?? [])].some((byModel) =>
+        [...byModel.values()].includes("unknown"),
+      )
+        ? nowMs + UNREAD_FUNDING_RECHECK_MS
+        : Infinity;
     const failoverFor = (thread: { readonly id: ThreadId }) =>
       switching ? routingFor(thread) : null;
     let acted = false;
@@ -476,6 +490,8 @@ const makeSweep = Effect.gen(function* () {
         (failover === null ? null : signedOutFailoverCommand({ ...failover, thread })) ??
         (routed === null ? null : signedInResumeCommand({ ...routed, thread }));
       if (command === null) {
+        if (waitsOnSignedOutAccount(thread, nowMs))
+          targetRoomAt = Math.min(targetRoomAt, fundingRecheckAt(thread.id));
         if (isAuthRefreshFailure(thread) && resuming && waitsOnSignedOutAccount(thread, nowMs)) {
           const cooldownEnd =
             DateTime.toEpochMillis(thread.latestRunCompletedAt) + AUTH_REFRESH_FAILURE_COOLDOWN_MS;
@@ -605,16 +621,24 @@ const makeSweep = Effect.gen(function* () {
             targetRoomAt,
             Number.isFinite(target.roomAtMs) ? target.roomAtMs : nowMs + LIFT_RECHECK_MS,
           );
-        if (switching && isAutoThread(thread) && waitingRunId(thread, nowMs) !== null) {
-          const nextAutoRoom = nextAutoFailoverRoomAt({
+        if (waitingRunId(thread, nowMs) !== null)
+          targetRoomAt = Math.min(targetRoomAt, fundingRecheckAt(thread.id));
+        const nextFailoverRoomAt = isAutoThread(thread)
+          ? nextAutoFailoverRoomAt
+          : recoveryReach(thread).kind === "any_provider"
+            ? nextCrossProviderRoomAt
+            : null;
+        if (switching && nextFailoverRoomAt !== null && waitingRunId(thread, nowMs) !== null) {
+          const nextRoom = nextFailoverRoomAt({
             ...routed,
             projectId: thread.projectId,
             selection: thread.modelSelection,
             ...(thread.runtimeMode === undefined ? {} : { runtimeMode: thread.runtimeMode }),
             routingConstraints: thread.routingConstraints,
+            ownProviderOnly: recoveryReach(thread).kind === "own_provider",
           });
-          if (nextAutoRoom !== null && nextAutoRoom > nowMs) {
-            targetRoomAt = Math.min(targetRoomAt, nextAutoRoom);
+          if (nextRoom !== null && nextRoom > nowMs) {
+            targetRoomAt = Math.min(targetRoomAt, nextRoom);
           }
         }
         const scheduledFallbacks = scheduledFallbacksFor(thread);

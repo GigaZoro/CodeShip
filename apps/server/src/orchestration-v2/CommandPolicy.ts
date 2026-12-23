@@ -7,6 +7,7 @@ import {
   OrchestrationV2ProviderCapabilities,
   type OrchestrationV2ProviderGoalStatus,
   type OrchestrationV2Run,
+  type OrchestrationV2ServerCommand,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -16,6 +17,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 
 export const SteeringExecutionPolicyV2 = Schema.Literals(["active_steering", "interrupt_restart"]);
 export type SteeringExecutionPolicyV2 = typeof SteeringExecutionPolicyV2.Type;
@@ -80,6 +82,32 @@ export const typedByPersonInClient = (
   message.createdBy === "user" &&
   (message.creationSource === "web" || message.creationSource === "mobile") &&
   message.scheduledTaskId === undefined;
+
+export type DispatchCommand = Extract<
+  OrchestrationV2ServerCommand,
+  { readonly type: "message.dispatch" }
+>;
+
+/** The earlier run this message continues without a person asking. */
+export const automaticContinuationSource = (
+  command: Pick<
+    DispatchCommand,
+    "automaticContinuationOfRunId" | "usageLimitContinuationOfRunId" | "restartContinuationOfRunId"
+  >,
+) =>
+  command.automaticContinuationOfRunId ??
+  command.usageLimitContinuationOfRunId ??
+  command.restartContinuationOfRunId;
+
+/** False for a message that continues an earlier run or drains output its provider already made. */
+export const startsWorkOfItsOwn = (
+  command: Pick<DispatchCommand, "manualContinuationOfRunId"> &
+    Parameters<typeof automaticContinuationSource>[0] &
+    Parameters<typeof isBufferedProviderNotification>[0],
+): boolean =>
+  command.manualContinuationOfRunId === undefined &&
+  automaticContinuationSource(command) === undefined &&
+  !isBufferedProviderNotification(command);
 
 export function isNativeMaintenanceCommand(message: {
   readonly text: string;

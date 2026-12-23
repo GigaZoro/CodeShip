@@ -25,12 +25,20 @@ import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { assert, describe, it } from "@effect/vitest";
-import { MessageId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { DEFAULT_MODEL } from "@t3tools/contracts/model";
+import {
+  MessageId,
+  NodeId,
+  ProjectId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_MODEL, type ServerProviderFunding } from "@t3tools/contracts/model";
 import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   type OrchestrationV2Run,
+  type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
@@ -53,6 +61,8 @@ import {
   autoLimitFailoverTarget,
   automaticAccountEligibility,
   failoverLimitedLaunch,
+  limitReach,
+  type LimitReach,
   nextAccountRoomAt,
   nextAutoFailoverRoomAt,
   routeAccount,
@@ -120,6 +130,13 @@ const settings = (order: ReadonlyArray<ProviderInstanceId>) => ({
 });
 
 const opus: ModelSelection = { instanceId: third, model: "claude-opus-5-5" };
+
+/** What Claude and Codex report: only a check in the chat's folder shows whether the plan pays. */
+const workspaceAuth = {
+  status: "authenticated",
+  funding: "unknown",
+  fundingScope: "workspace",
+} as const;
 
 const runUnderway = (
   threadId: ThreadId,
@@ -326,6 +343,8 @@ describe("pay-per-use account priority", () => {
     assert.deepEqual(
       threadLimitStand({
         ...input([exhaustedCodex, paid]),
+        reach: { kind: "any_provider" },
+        runtimeMode: "full-access",
         settings: {
           ...ctx.settings,
           providerInstances: {
@@ -3091,6 +3110,32 @@ describe("cross-provider launch routing", () => {
   });
 });
 
+describe("limitReach", () => {
+  const selections = [{ instanceId: second, model: "claude-opus-5-5" }];
+  it.each([
+    ["an Auto chat", { auto: true, restrictedReview: false }, "any_provider"],
+    ["an Auto chat's restricted review", { auto: true, restrictedReview: true }, "own_provider"],
+    [
+      "a person's named chat",
+      { auto: false, delegated: false, scheduled: undefined },
+      "any_provider",
+    ],
+    ["a delegated chat", { auto: false, delegated: true, scheduled: undefined }, "own_provider"],
+    [
+      "a scheduled run that did no work",
+      { auto: false, delegated: false, scheduled: { selections, workDone: false } },
+      "saved_fallbacks",
+    ],
+    [
+      "a scheduled run that did work",
+      { auto: false, delegated: false, scheduled: { selections, workDone: true } },
+      "own_provider",
+    ],
+  ] as const)("sets how far %s may move", (_, turn, kind) => {
+    assert.equal(limitReach(turn).kind, kind);
+  });
+});
+
 describe("a thread whose provider has no account with room", () => {
   const codex = ProviderDriverKind.make("codex");
   const codexMain = ProviderInstanceId.make("codex_main");
@@ -3107,17 +3152,27 @@ describe("a thread whose provider has no account with room", () => {
   const onCodex: ModelSelection = { instanceId: codexMain, model: codexModel };
   const input = (
     limited: ReadonlyArray<readonly [ProviderInstanceId, string]>,
-    overrides: { readonly switching?: boolean } = {},
+    overrides: { readonly switching?: boolean; readonly funding?: "included" } = {},
   ) => ({
     selection: onCodex,
     projectId,
     nowMs,
+    mcpSignInsNeeded: new Map(),
+    runtimeMode: "full-access" as const,
+    reach: { kind: "any_provider" } as LimitReach,
     providers: [
       codexAccount(codexMain),
       codexAccount(codexSpare),
-      provider(primary, { displayName: "akucheri" }),
+      provider(primary, { displayName: "akucheri", auth: workspaceAuth }),
       provider(second),
     ],
+    ...(overrides.funding === undefined
+      ? {}
+      : {
+          workspaceFundingByModel: new Map([
+            [primary, new Map([["claude-opus-5-5", overrides.funding]])],
+          ]),
+        }),
     settings: {
       ...settings([codexMain, codexSpare, primary, second]),
       failoverLimitedThreads: overrides.switching ?? true,
@@ -3167,15 +3222,202 @@ describe("a thread whose provider has no account with room", () => {
       overrides: Parameters<typeof input>[1] = {},
     ) => threadLimitStand(input(limited, overrides));
 
-    it("offers the other provider's account with room to a pinned chat", () => {
+    const limitedRun = RunId.make("run:limited");
+    type Candidate = ProjectionStore.ProjectionLimitRecoveryCandidate;
+    /**
+     * The stand of a stored chat on `codexMain` with a message for `codexSpare` queued last.
+     * `recovery` changes the limited run recovery lists for it, by default one a task started that
+     * may only move to `codexSpare`; null when recovery lists none.
+     */
+    const storedStand = Effect.fn(function* (
+      recovery: Partial<Candidate> | null,
+      overrides: Parameters<typeof input>[1] = {},
+      lineage: Partial<OrchestrationV2ThreadShell["lineage"]> = {},
+    ) {
+      yield* TestClock.setTime(nowMs);
+      const { providers, recordedLimits, runtimeMode, selection, settings } = input(
+        codexOut,
+        overrides,
+      );
+      const thread = {
+        id: ThreadId.make("thread:stored"),
+        projectId,
+        worktreePath: "/repo/wt",
+        runtimeMode,
+        modelSelection: selection,
+        providerInstanceId: selection.instanceId,
+        archivedAt: null,
+        settledOverride: null,
+        pendingRuntimeRequest: null,
+        limitRecovery: null,
+        snoozedUntil: null,
+        updatedAt: DateTime.makeUnsafe(nowMs),
+      };
+      const queued = { instanceId: codexSpare, model: codexModel };
+      const shell = {
+        ...thread,
+        activeRunId: null,
+        latestRunId: RunId.make("run:queued"),
+        latestRunModelSelection: queued,
+        lastErrorClass: null,
+        lineage: { parentThreadId: null, relationshipToParent: null, ...lineage },
+      };
+      const candidate: Candidate = {
+        ...thread,
+        status: "failed",
+        lastErrorClass: "usage_limit",
+        latestRunId: limitedRun,
+        latestRunProviderInstanceId: selection.instanceId,
+        usageLimitResetAt: mainReset,
+        latestRunCompletedAt: thread.updatedAt,
+        scheduledFallbacks: { selections: [queued], workDone: false },
+        ...recovery,
+      };
+      return yield* AccountRouting.AccountRouting.pipe(
+        Effect.flatMap((routing) => routing.threadLimitStand(thread.id)),
+        Effect.provide(
+          AccountRouting.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest({
+                  providerInstances: settings.providerInstances,
+                  failoverLimitedThreads: true,
+                }).pipe(Layer.orDie),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed(providers),
+                  fundingForWorkspace: () => Effect.succeed(overrides.funding ?? "unknown"),
+                }),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getThreadShell: () => Effect.succeed(shell as OrchestrationV2ThreadShell),
+                  getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
+                  // Recovery reads stops that still wait for a reset only when asked.
+                  getLimitRecoveryCandidates: ({ threadId, waiting }) =>
+                    Effect.succeed(
+                      recovery !== null && threadId === thread.id && waiting ? [candidate] : [],
+                    ),
+                }),
+                Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              ),
+            ),
+          ),
+        ),
+      );
+    });
+
+    it("shows no limit when another provider's plan usage takes the chat's next turn", () => {
+      assert.isNull(stand(codexOut, { funding: "included" }));
+    });
+
+    it.each([
+      ["account switching is off", { switching: false }, {}],
+      ["the chat keeps its provider", {}, { reach: { kind: "own_provider" } }],
+      [
+        "the scheduled run's saved fallbacks have no room",
+        {},
+        {
+          reach: {
+            kind: "saved_fallbacks",
+            selections: [{ instanceId: codexSpare, model: codexModel }],
+          },
+        },
+      ],
+      [
+        "the chat's own account resets within minutes",
+        {},
+        {
+          recordedLimits: new Map([
+            [
+              codexMain,
+              [{ resetAt: "2026-11-03T12:04:00.000Z", refusedAt: "2026-11-03T11:00:00Z" }],
+            ],
+            [codexSpare, [{ resetAt: spareReset, refusedAt: "2026-11-03T11:00:00Z" }]],
+          ]),
+        },
+      ],
+    ] as const)(
+      "offers another provider's plan usage as a choice while %s",
+      (_, overrides, request) => {
+        const shown = threadLimitStand({
+          ...input(codexOut, { funding: "included", ...overrides }),
+          ...request,
+        });
+        assert.isTrue(shown?.alternatives.some(({ instanceId }) => instanceId === primary));
+      },
+    );
+
+    it("shows no limit when a saved fallback takes the scheduled run", () => {
+      const selections = [{ instanceId: second, model: "claude-opus-5-5" }];
+      assert.isNull(
+        threadLimitStand({ ...input(codexOut), reach: { kind: "saved_fallbacks", selections } }),
+      );
+    });
+
+    it.effect.each([
+      ["stopped", {}],
+      ["held", { status: "running", heldAttemptId: RunAttemptId.make("attempt:held") }],
+    ] as const)("keeps a %s scheduled run to its saved fallbacks", ([, recovery]) =>
+      Effect.gen(function* () {
+        const shown = yield* storedStand(recovery, { funding: "included" });
+        assert.isTrue(shown?.alternatives.some(({ instanceId }) => instanceId === primary));
+      }),
+    );
+
+    it.effect.each([
+      ["hides the limit of a chat another provider takes", null, false],
+      ["shows the limit of a delegated chat, which keeps its provider", "subagent", true],
+    ] as const)("%s", ([, relationshipToParent, waits]) =>
+      Effect.gen(function* () {
+        const shown = yield* storedStand(
+          null,
+          { funding: "included" },
+          { parentThreadId: ThreadId.make("thread:parent"), relationshipToParent },
+        );
+        assert.equal(shown !== null, waits);
+      }),
+    );
+
+    it.effect.each([
+      ["recovery still continues", {}, false],
+      ["recovery does not list", null, true],
+      ["was stopped", { latestRunStopRequested: true }, true],
+      [
+        "keeps auto-resume off",
+        { limitRecovery: { runId: limitedRun, resetAt: mainReset, autoResume: false } },
+        true,
+      ],
+      ["was settled", { settledOverride: "settled" }, true],
+      ["was archived", { archivedAt: DateTime.makeUnsafe(nowMs) }, true],
+      ["the person snoozed", { snoozedUntil: DateTime.makeUnsafe(nowMs + 3_600_000) }, true],
+      ["ran on an account the chat has left", { latestRunProviderInstanceId: codexSpare }, true],
+    ] as const)("judges a scheduled run that %s by what continues it", ([, stop, offersChoice]) =>
+      Effect.gen(function* () {
+        // Recovery may use a saved fallback whose funding is unconfirmed; a person's message may not.
+        const selections = [{ instanceId: second, model: "claude-opus-5-5" }];
+        const shown = yield* storedStand(
+          stop && { scheduledFallbacks: { selections, workDone: false }, ...stop },
+        );
+        assert.equal(shown !== null, offersChoice);
+      }),
+    );
+
+    it("offers no account that cannot run in the chat's access mode", () => {
+      const limited = input(codexOut, { funding: "included" });
+      const shown = threadLimitStand({
+        ...limited,
+        providers: limited.providers.map((account) => ({
+          ...account,
+          supportedRuntimeModes: ["approval-required" as const],
+        })),
+      });
+      assert.deepEqual(shown?.alternatives, []);
+    });
+
+    it("offers an account that reports no funding, and says why it did not use it by itself", () => {
       assert.deepEqual(stand(codexOut), {
         driver: codex,
         until: spareReset,
-        alternatives: [
-          { instanceId: primary, driver: claude, model: "claude-opus-5-5" },
-          { instanceId: second, driver: claude, model: "claude-opus-5-5" },
-        ],
-        reason: "pinned_provider",
+        alternatives: [{ instanceId: second, driver: claude, model: "claude-opus-5-5" }],
+        reason: "funding_unverified",
       });
     });
 
@@ -3190,13 +3432,22 @@ describe("a thread whose provider has no account with room", () => {
       const limited = [...codexOut, [primary, earlierClaudeReset], [second, claudeReset]] as const;
       assert.deepEqual(stand(limited), {
         driver: codex,
-        until: spareReset,
+        until: earlierClaudeReset,
         alternatives: [],
         reason: "all_accounts_limited",
       });
       const off = stand(limited, { switching: false });
       assert.equal(off?.until, mainReset);
       assert.equal(off?.reason, "switching_off");
+    });
+
+    it("does not name the reset of an account that reports no funding, which it will not use", () => {
+      const limited = [
+        ...codexOut,
+        [primary, claudeReset],
+        [second, "2026-11-27T12:00:00.000Z"],
+      ] as const;
+      assert.equal(stand(limited)?.until, spareReset);
     });
 
     it("says the chat's own accounts are limited when no other provider is set up", () => {
@@ -6951,7 +7202,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         background: true,
         selection: { instanceId: current, model, quotaAwareAuto: true },
       };
-      const retry = autoLimitFailoverTarget(context);
+      const retry = autoLimitFailoverTarget({ ...context, ownProviderOnly: false });
       assert.equal(retry?.instanceId, allowed ? target : undefined);
       assert.equal(
         automaticAccountEligibility(candidate, context).kind,
@@ -7014,7 +7265,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       selection: { instanceId: primary, model: opus.model, quotaAwareAuto: true },
     };
     assert.deepEqual(startedAutoRoute(context), { kind: "reroute" });
-    assert.equal(autoLimitFailoverTarget(context), undefined);
+    assert.equal(autoLimitFailoverTarget({ ...context, ownProviderOnly: false }), undefined);
   });
 
   it("skips pay-per-use accounts and respects runtimeMode during cross-provider Auto limit failover", () => {
@@ -7061,6 +7312,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       mcpSignInsNeeded: new Map(),
       nowMs,
       projectId,
+      ownProviderOnly: false,
       selection: { instanceId: primary, model: "claude-opus-5-5", quotaAwareAuto: true },
     };
 
@@ -7115,7 +7367,10 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       input: ReturnType<typeof chat>,
       routingConstraints: AutoRoutingConstraints | undefined,
     ) => {
-      const target = autoLimitFailoverTarget({ ...input, routingConstraints }, undefined);
+      const target = autoLimitFailoverTarget(
+        { ...input, routingConstraints, ownProviderOnly: false },
+        undefined,
+      );
       return target && [target.instanceId, target.model];
     };
 
@@ -7371,16 +7626,15 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
             projectId,
             requesterThreadId: threadId,
           };
-          const queue = {
+          const recheck = {
             threadLimited: false,
             staysOnAccount: false,
             runtimeMode: "full-access",
-            sameDriverOnly: false,
-            runId,
+            reach: { kind: "any_provider" },
           } as const;
           const queued = yield* routing.failoverLaunch({
             ...launch,
-            queue: { ...queue, auto: true },
+            recheck: { ...recheck, autoRunId: runId },
           });
           assert.equal(queued.selection.model, "claude-sonnet-5-5");
           assert.deepEqual(yield* routing.routeStartedAuto!(launch), {
@@ -7390,7 +7644,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
           assert.deepEqual(reads, [[threadId, runId], [threadId]]);
 
           // A pinned chat's queued turn asked Auto for nothing.
-          yield* routing.failoverLaunch({ ...launch, queue: { ...queue, auto: false } });
+          yield* routing.failoverLaunch({ ...launch, recheck });
           assert.lengthOf(reads, 2);
           unreadable = true;
           assert.equal((yield* routing.routeStartedAuto!(launch)).kind, "unavailable");
@@ -7682,6 +7936,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       {
         ...context,
         selection: { instanceId: codexA, model: "gpt-6.3-astra", quotaAwareAuto: true },
+        ownProviderOnly: false,
       },
       (id, reason) => {
         if (observed.get(id) === undefined || observed.get(id) === "driver_pinned") {
@@ -7703,7 +7958,6 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         const codexA = ProviderInstanceId.make("codex_a");
         const codexB = ProviderInstanceId.make("codex_b");
         const threadId = ThreadId.make("thread:ws-funding");
-        const runId = RunId.make("run:ws-funding");
         const resetAt = "2026-11-08T12:00:00.000Z";
         const codexModels = [
           { slug: "gpt-6.3-astra", name: "GPT-6.3 Astra", isCustom: false, capabilities: null },
@@ -7785,6 +8039,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
                     worktreePath: "/repo/wt",
                     runtimeMode: "full-access",
                     modelSelection: { instanceId: codexA, model: "gpt-6.3-astra" },
+                    lineage: { parentThreadId: null, relationshipToParent: null },
                   } as never),
               }),
               Layer.mock(ProviderMcp.ProviderMcp)({
@@ -7802,13 +8057,11 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
             cwd: "/repo/wt",
             requesterThreadId: threadId,
             discoverMcpSignIns: false,
-            queue: {
+            recheck: {
               threadLimited: true,
               staysOnAccount: false,
-              auto: false,
               runtimeMode: "full-access",
-              sameDriverOnly: true,
-              runId,
+              reach: { kind: "own_provider" },
             },
           } as const;
           const launchQueued = routing.failoverLaunch(launch);
@@ -7923,6 +8176,169 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         assert.equal((yield* routing.routeStartedAuto!(launch)).kind, "stay");
         assert.deepEqual(probed, [own]);
       }).pipe(Effect.provide(layer));
+    }),
+  );
+});
+
+// regression: AB#14935 a limited chat never left its provider: no limit path asked for the check
+// that shows whether another Claude or Codex account's plan pays.
+describe("a named chat at a limit, when only a check shows what another account's plan pays", () => {
+  const codexDriver = ProviderDriverKind.make("codex");
+  const codexOwn = ProviderInstanceId.make("codex_own");
+  const threadId = ThreadId.make("thread:named-limit");
+  const own: ModelSelection = { instanceId: codexOwn, model: "gpt-6.3-astra" };
+  const usage = (usedPercent: number, resetsAt = "2026-11-08T12:00:00.000Z") => ({
+    checkedAt: "2026-11-03T11:59:00.000Z",
+    windows: [{ id: "weekly", kind: "weekly" as const, label: "Weekly", usedPercent, resetsAt }],
+  });
+  /** Asks routing about a Codex chat beside a Claude account with room, whose check gives `funding`. */
+  const chat = Effect.fn(function* (
+    funding: ServerProviderFunding,
+    ownUsage: ServerProvider["usageLimits"] = usage(100),
+  ) {
+    yield* TestClock.setTime(nowMs);
+    const checked: Array<string> = [];
+    let read: ServerProviderFunding = "unknown";
+    const routing = yield* AccountRouting.AccountRouting.pipe(
+      Effect.provide(
+        AccountRouting.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              ServerSettings.layerTest({
+                failoverLimitedThreads: true,
+                providerInstances: {
+                  [codexOwn]: { driver: codexDriver, enabled: true },
+                  [primary]: { driver: claude, enabled: true },
+                },
+              }).pipe(Layer.orDie),
+              Layer.mock(ProviderRegistry.ProviderRegistry)({
+                getProviders: Effect.succeed([
+                  provider(codexOwn, {
+                    driver: codexDriver,
+                    auth: workspaceAuth,
+                    models: [
+                      {
+                        slug: own.model,
+                        name: "GPT-6.3 Astra",
+                        isCustom: false,
+                        capabilities: null,
+                      },
+                    ],
+                    ...(ownUsage === undefined ? {} : { usageLimits: ownUsage }),
+                  }),
+                  provider(primary, {
+                    auth: workspaceAuth,
+                    models: autoOpusModels,
+                    usageLimits: usage(10),
+                  }),
+                ]),
+                observedWorkspaceFunding: () => Effect.sync(() => read),
+                fundingForWorkspace: ({ provider: account, cwd, model }) =>
+                  Effect.sync(() => {
+                    checked.push(`${account.instanceId}:${cwd}:${model}`);
+                    read = funding;
+                    return funding;
+                  }),
+              }),
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                getLimitRecoveryCandidates: () => Effect.succeed([]),
+                getAutoRoutingConstraints: () => Effect.undefined,
+                getThreadRecords: () =>
+                  Effect.succeed({
+                    thread: {},
+                    runs: [{ status: "queued", modelSelection: own }],
+                  } as never),
+                getThreadShell: () =>
+                  Effect.succeed({
+                    id: threadId,
+                    projectId,
+                    worktreePath: "/repo/wt",
+                    runtimeMode: "full-access",
+                    modelSelection: own,
+                    lineage: { parentThreadId: null, relationshipToParent: null },
+                  } as never),
+              }),
+              Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+            ),
+          ),
+        ),
+      ),
+    );
+    const start = (probeFunding?: true) =>
+      routing.failoverLaunch({
+        selection: own,
+        projectId,
+        cwd: "/repo/wt",
+        requesterThreadId: threadId,
+        discoverMcpSignIns: false,
+        ...(probeFunding ? { probeFunding } : {}),
+        recheck: {
+          threadLimited: false,
+          staysOnAccount: false,
+          runtimeMode: "full-access",
+          reach: { kind: "any_provider" },
+        },
+      });
+    return { routing, checked, startQueued: start(), startSent: start(true) };
+  });
+  const claudeCheck = `${primary}:/repo/wt:claude-opus-5-5`;
+
+  it.effect("holds a queued message until the check, which the queue never starts itself", () =>
+    Effect.gen(function* () {
+      const { checked, startQueued } = yield* chat("included");
+      assert.isTrue((yield* startQueued).queueBlocked);
+      assert.deepEqual(checked, []);
+    }),
+  );
+
+  it.effect("starts a queued message on the other provider once the check passed", () =>
+    Effect.gen(function* () {
+      const { routing, checked, startQueued } = yield* chat("included");
+      yield* routing.proveQueuedFunding!(threadId);
+      assert.deepEqual(checked, [claudeCheck]);
+      assert.equal((yield* startQueued).selection.instanceId, primary);
+    }),
+  );
+
+  it.effect("checks before it starts a sent message on the other provider", () =>
+    Effect.gen(function* () {
+      const { checked, startSent } = yield* chat("included");
+      assert.equal((yield* startSent).selection.instanceId, primary);
+      assert.deepEqual(checked, [claudeCheck]);
+    }),
+  );
+
+  it.effect("shows no limit once the check passed", () =>
+    Effect.gen(function* () {
+      const { routing } = yield* chat("included");
+      assert.isNull(yield* routing.threadLimitStand(threadId));
+    }),
+  );
+
+  it.effect.each([
+    ["gives no answer", "unknown", "funding_unverified"],
+    ["finds a pay-per-use account", "metered", "no_other_accounts"],
+  ] as const)("stays and says why when the check %s", ([, funding, reason]) =>
+    Effect.gen(function* () {
+      const { routing, startSent } = yield* chat(funding);
+      const { selection } = yield* startSent;
+      const shown = yield* routing.threadLimitStand(threadId);
+      assert.deepEqual(
+        { stays: selection.instanceId === codexOwn, reason: shown?.reason },
+        { stays: true, reason },
+      );
+    }),
+  );
+
+  it.effect.each([
+    ["has room", usage(40)],
+    ["resets within minutes", usage(100, "2026-11-03T12:04:00.000Z")],
+  ] as const)("checks nothing for a sent message while its own account %s", ([, ownUsage]) =>
+    Effect.gen(function* () {
+      const { checked, startSent } = yield* chat("included", ownUsage);
+      assert.equal((yield* startSent).selection.instanceId, codexOwn);
+      assert.deepEqual(checked, []);
     }),
   );
 });

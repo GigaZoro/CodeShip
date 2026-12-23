@@ -434,7 +434,8 @@ export type ProviderThreadLimitWaitReason = typeof ProviderThreadLimitWaitReason
 
 /**
  * Where a chat stands when its provider has no account left to run on. `limited` is absent when
- * some account of the chat's provider can run its next turn, or when nothing about usage stops it.
+ * some account of the chat's provider can run its next turn, when the chat moves to another
+ * provider by itself, or when nothing about usage stops it.
  */
 export const ProviderThreadLimitStandResult = Schema.Struct({
   limited: Schema.optional(

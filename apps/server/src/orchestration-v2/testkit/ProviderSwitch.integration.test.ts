@@ -26,6 +26,8 @@ import type {
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { derivePendingBackgroundWork } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -41,7 +43,9 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { AutoStartAccountUnanswered } from "../../provider/ProviderRegistry.ts";
 import { CommandPolicyCapabilityUnsupportedError } from "../CommandPolicy.ts";
+import { runLiftsScope } from "../AccountRouting.ts";
 import { networkRecoveryPlans } from "../NetworkRecoveryPlan.ts";
+import { limitFailoverCommand } from "../LimitRecoveryDecision.ts";
 import {
   ClaudeAgentSdkQueryRunnerError,
   ClaudeAppendSystemPromptFileError,
@@ -6132,6 +6136,169 @@ describe("orchestration v2 provider switching", () => {
           );
         }),
       ),
+  );
+
+  it.live("continues a thread limited on Codex on Claude by itself, with its conversation", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const name = "usage-limit-moves-itself";
+        const cwd = yield* scratchWorkspace(name);
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const now = yield* DateTime.now;
+        const nowMs = DateTime.toEpochMillis(now);
+        const resetAt = DateTime.formatIso(DateTime.add(now, { days: 5 }));
+        const opus = "claude-opus-5-5";
+        const providers = [
+          {
+            instanceId: CODEX_MODEL_SELECTION.instanceId,
+            driver: CODEX_DRIVER,
+            slug: "gpt-6-luna",
+          },
+          { instanceId: CLAUDE_MODEL_SELECTION.instanceId, driver: CLAUDE_DRIVER, slug: opus },
+        ].map(({ instanceId, driver, slug }): ServerProvider => ({
+          instanceId,
+          driver,
+          enabled: true,
+          installed: true,
+          version: null,
+          status: "ready",
+          auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+          checkedAt: DateTime.formatIso(now),
+          models: [
+            {
+              slug,
+              name: slug,
+              isCustom: false,
+              capabilities: {
+                optionDescriptors: [
+                  {
+                    id: "effort",
+                    label: "Effort",
+                    type: "select",
+                    options: [{ id: "xhigh", label: "Extra high" }],
+                  },
+                ],
+              },
+            },
+          ],
+          slashCommands: [],
+          skills: [],
+        }));
+        const registry = ProviderAdapterRegistry.layerFromAdapters([
+          makeTestAdapter({
+            instanceId: CODEX_MODEL_SELECTION.instanceId,
+            driver: CODEX_DRIVER,
+            capabilities: CodexProviderCapabilitiesV2,
+            modelSelection: CODEX_MODEL_SELECTION,
+            responseByRunOrdinal: {},
+            capturedTurns,
+            failedRunOrdinals: new Set([1]),
+            failure: makeProviderFailure({
+              message: "Usage limit reached",
+              class: "usage_limit",
+              code: "usage_limit",
+              resetAt,
+            }),
+          }),
+          makeTestAdapter({
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            driver: CLAUDE_DRIVER,
+            capabilities: ClaudeProviderCapabilitiesV2,
+            modelSelection: { instanceId: CLAUDE_MODEL_SELECTION.instanceId, model: opus },
+            responseByRunOrdinal: {},
+            capturedTurns,
+          }),
+        ]);
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          const runEnds = (messageId: string) =>
+            Effect.gen(function* () {
+              const { runs } = yield* orchestrator.getThreadProjection(threadId);
+              const { id } = runs.find((run) => run.userMessageId === MessageId.make(messageId))!;
+              yield* orchestrator.streamStoredEvents.pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.runId === id &&
+                    (event.payload.status === "completed" || event.payload.status === "failed"),
+                ),
+                Stream.runHead,
+              );
+              yield* worker.drain();
+            });
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create"),
+            threadId,
+            projectId,
+            createdBy: "user",
+            creationSource: "web",
+            title: "Usage limit",
+            modelSelection: CODEX_MODEL_SELECTION,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("original"),
+            messageId: MessageId.make("original"),
+            threadId,
+            text: "Original work",
+            modelSelection: CODEX_MODEL_SELECTION,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            dispatchMode: { type: "start_immediately" },
+          });
+          yield* runEnds("original");
+
+          const [candidate] = yield* projections.getLimitRecoveryCandidates({
+            now,
+            autoResume: false,
+            snooze: false,
+            waiting: true,
+          });
+          assert.isDefined(candidate);
+          const move = limitFailoverCommand({
+            thread: candidate,
+            settings: { ...DEFAULT_SERVER_SETTINGS, failoverLimitedThreads: true },
+            providers,
+            workspaceFundingByModel: new Map([
+              [CLAUDE_MODEL_SELECTION.instanceId, new Map([[opus, "included"]])],
+            ]),
+            recordedLimits: yield* projections.getUsageLimitedProviderInstances(
+              now,
+              runLiftsScope(providers),
+            ),
+            mcpSignInsNeeded: new Map(),
+            nowMs,
+          });
+          assert(move?.type === "message.dispatch");
+          yield* orchestrator.dispatch({ ...move, commandId: CommandId.make("move") });
+          yield* runEnds(move.messageId);
+
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const turns = yield* Ref.get(capturedTurns);
+          assert.deepEqual(
+            turns.map((turn) => turn.driver),
+            [CODEX_DRIVER, CLAUDE_DRIVER],
+          );
+          assert.include(turns[1]!.text, "Original work");
+          assert.deepEqual(after.thread.modelSelection, {
+            instanceId: CLAUDE_MODEL_SELECTION.instanceId,
+            model: opus,
+            options: [{ id: "effort", value: "xhigh" }],
+          });
+          assert.equal(after.runs.at(-1)?.status, "completed");
+        }).pipe(
+          Effect.provide(layerSwitchHarness({ name, runtimePolicyOverride: { cwd } }, registry)),
+        );
+      }),
+    ),
   );
 
   it.live("fails an unsupported queued handoff and advances to the next queued provider", () =>
