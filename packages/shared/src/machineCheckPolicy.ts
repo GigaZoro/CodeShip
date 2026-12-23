@@ -359,9 +359,12 @@ parentPort.postMessage(busy);
 
 /**
  * Read-only lock probes also see landers launched outside the server, including over SSH. SQLite opens files only
- * synchronously, so a worker does it: the server counts these on every capacity read.
+ * synchronously, so a worker does it: the server counts these on every capacity read. Aborting stops the worker.
  */
-export async function countBusyLandingCheckouts(root: string): Promise<number> {
+export async function countBusyLandingCheckouts(
+  root: string,
+  signal?: AbortSignal,
+): Promise<number> {
   const entries = async (folder: string) => {
     try {
       return await NodeFS.promises.readdir(folder, { withFileTypes: true });
@@ -383,9 +386,19 @@ export async function countBusyLandingCheckouts(root: string): Promise<number> {
   );
   const workerData = locks.flat();
   if (workerData.length === 0) return 0;
+  signal?.throwIfAborted();
   const worker = new NodeWorkerThreads.Worker(lockProbeSource, { eval: true, workerData });
-  return new Promise((resolve, reject) => {
-    worker.once("message", resolve);
-    worker.once("error", reject);
-  });
+  const stop = () => void worker.terminate();
+  signal?.addEventListener("abort", stop, { once: true });
+  try {
+    return await new Promise((resolve, reject) => {
+      worker.once("message", resolve);
+      worker.once("error", reject);
+      worker.once("exit", (code) =>
+        reject(new Error(`The landing lock probe ended without a count (exit code ${code}).`)),
+      );
+    });
+  } finally {
+    signal?.removeEventListener("abort", stop);
+  }
 }

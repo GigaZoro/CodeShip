@@ -6,6 +6,7 @@ import * as NodePerfHooks from "node:perf_hooks";
 
 import type { ServerCrashIncident, ServerCrashSummary } from "@t3tools/contracts/server";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { awaitLastWrites } from "@t3tools/shared/logging";
 import { sqliteInFlight } from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -650,22 +651,25 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     Effect.forkScoped,
   );
   yield* Effect.addFinalizer(() =>
-    guardAsync(async () => {
-      delay.disable();
-      await watcher?.stop();
-      // Sockets closing during server shutdown are expected teardown, not a mass disconnect.
-      pending = undefined;
-      flushSnapshots();
-      for (const scope of scopes.values()) scope.watcher?.close();
-      await store.flush();
-      await NodeFSP.rm(stallFile, { force: true });
-      const run = await readJson<RunState>(runFile);
-      if (run?.pid === pid) {
-        await NodeFSP.writeFile(runFile, JSON.stringify({ ...run, stoppedAt: iso(nowSync()) }), {
-          mode: 0o600,
-        });
-      }
-    }),
+    awaitLastWrites(
+      "crash recorder",
+      guardAsync(async () => {
+        delay.disable();
+        await watcher?.stop();
+        // Sockets closing during server shutdown are expected teardown, not a mass disconnect.
+        pending = undefined;
+        flushSnapshots();
+        for (const scope of scopes.values()) scope.watcher?.close();
+        await store.flush();
+        await NodeFSP.rm(stallFile, { force: true });
+        const run = await readJson<RunState>(runFile);
+        if (run?.pid === pid) {
+          await NodeFSP.writeFile(runFile, JSON.stringify({ ...run, stoppedAt: iso(nowSync()) }), {
+            mode: 0o600,
+          });
+        }
+      }),
+    ),
   );
 
   return CrashRecorder.of({

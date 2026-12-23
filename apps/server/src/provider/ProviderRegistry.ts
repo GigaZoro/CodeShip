@@ -74,6 +74,7 @@ export type ProviderMaintenanceActionKind = "update";
 
 type WorkspaceFundingCheck = NonNullable<ProviderInstance["fundingForWorkspace"]>;
 type WorkspaceFundingInput = Parameters<WorkspaceFundingCheck>[0];
+type WorkspaceFunding = Effect.Success<ReturnType<WorkspaceFundingCheck>>;
 
 /** A fresh account check that did not finish says nothing about the account, so a retry can pass. */
 export class AutoStartAccountUnanswered extends Schema.TaggedError<AutoStartAccountUnanswered>()(
@@ -103,13 +104,18 @@ export class ProviderRegistry extends Context.Service<
     readonly confirmAutoCredentialOwner?: (
       provider: ServerProvider,
     ) => Effect.Effect<boolean | undefined>;
-    readonly fundingForWorkspace?: NonNullable<ProviderInstance["fundingForWorkspace"]>;
+    /** Ranks accounts, where a check that gave no answer counts as "unknown". */
+    readonly fundingForWorkspace?: (
+      input: WorkspaceFundingInput,
+    ) => Effect.Effect<WorkspaceFunding>;
     /** The chosen account's last check before its turn: one that gave no answer is not "unknown". */
     readonly observeAutoStartFunding?: (
       input: WorkspaceFundingInput,
-    ) => Effect.Effect<NonNullable<ServerProvider["auth"]["funding"]>, AutoStartAccountUnanswered>;
+    ) => Effect.Effect<WorkspaceFunding, AutoStartAccountUnanswered>;
     /** Shadow comparisons can reuse a recent verdict on this exact snapshot without launching a probe. */
-    readonly observedWorkspaceFunding?: NonNullable<ProviderInstance["fundingForWorkspace"]>;
+    readonly observedWorkspaceFunding?: (
+      input: WorkspaceFundingInput,
+    ) => Effect.Effect<WorkspaceFunding>;
 
     readonly refresh: (
       provider?: ProviderDriverKind,
@@ -2024,15 +2030,13 @@ export const layer = Layer.effect(
     type FundingObservation = {
       readonly cwd: string;
       readonly model: string;
-      readonly funding: NonNullable<ServerProvider["auth"]["funding"]>;
+      readonly funding: WorkspaceFunding;
       readonly observedAt: number;
     };
     const workspaceReadings = new WeakMap<ServerProvider, FundingObservation[]>();
     const readWorkspaceFunding = Effect.fn("ProviderRegistry.readWorkspaceFunding")(function* <E>(
       input: WorkspaceFundingInput,
-      bounded: (
-        check: ReturnType<WorkspaceFundingCheck>,
-      ) => Effect.Effect<FundingObservation["funding"], E>,
+      bounded: (check: ReturnType<WorkspaceFundingCheck>) => Effect.Effect<WorkspaceFunding, E>,
     ) {
       const instance = yield* instanceRegistry.getInstance(input.provider.instanceId);
       if (!instance?.enabled || !instance.fundingForWorkspace) return "unknown";
@@ -2271,6 +2275,10 @@ export const layer = Layer.effect(
       fundingForWorkspace: Effect.fn("ProviderRegistry.fundingForWorkspace")((input) =>
         readWorkspaceFunding(input, (check) =>
           check.pipe(
+            // Its driver has logged this one.
+            Effect.catchTags({
+              WorkspaceFundingUnanswered: () => Effect.succeed("unknown" as const),
+            }),
             Effect.timeout("8 seconds"),
             Effect.catchCause(recoverAutoProbe("workspace_funding", "unknown")),
           ),
@@ -2279,21 +2287,21 @@ export const layer = Layer.effect(
       observeAutoStartFunding: Effect.fn("ProviderRegistry.observeAutoStartFunding")((input) =>
         readWorkspaceFunding(input, (check) =>
           check.pipe(
-            Effect.catchCause(recoverAutoProbe("workspace_funding", "unknown")),
-            Effect.timeoutOrElse({
-              duration: AUTO_START_ACCOUNT_TIMEOUT,
-              orElse: () =>
-                Effect.logWarning("provider auto-start funding check unanswered", {
-                  instanceId: input.provider.instanceId,
-                }).pipe(
-                  Effect.andThen(
-                    Effect.fail(
-                      new AutoStartAccountUnanswered({
-                        detail: "its funding check did not finish.",
-                      }),
-                    ),
+            Effect.timeout(AUTO_START_ACCOUNT_TIMEOUT),
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+              return Effect.logWarning("provider auto-start funding check unanswered", {
+                instanceId: input.provider.instanceId,
+                reason: autoProbeFailureReason(cause),
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new AutoStartAccountUnanswered({
+                      detail: "its funding check did not finish.",
+                    }),
                   ),
                 ),
+              );
             }),
           ),
         ),

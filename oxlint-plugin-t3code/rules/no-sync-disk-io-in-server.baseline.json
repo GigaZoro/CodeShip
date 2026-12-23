@@ -28,7 +28,6 @@
   "apps/server/src/workspace/worktreeRelease.ts": 1,
   "packages/provider-acp/src/server/AcpSessionRuntime.ts": 23,
   "packages/provider-acp/src/server/clientPolicy.ts": 1,
-  "packages/provider-opencode/src/server/usageLimits.ts": 1,
   "packages/shared/src/machineCheckPolicy.ts": 1,
   "packages/shared/src/nodeSqliteClient.ts": 2,
   "packages/shared/src/observability.ts": 1,

@@ -4,8 +4,13 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
@@ -70,6 +75,35 @@ describe("EventLoopMonitor", () => {
       const lines = NodeFS.readFileSync(logFile, "utf8").trim().split("\n");
       assert.lengthOf(lines, 1);
       assert.isAtLeast(JSON.parse(lines[0]!).delayMaxMs, 2_500);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("stops the server even when the disk never finishes a stall line", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* makeFixtureDirectory({ prefix: "t3-event-loop-" });
+      const writing = yield* Deferred.make<void>();
+      const scope = yield* Scope.make();
+      yield* Layer.build(
+        EventLoopMonitor.layerWith(Effect.succeed(Effect.succeed(stalled)), {
+          filePath: NodePath.join(directory, "event-loop-stalls.ndjson"),
+          maxBytes: 1024,
+        }),
+      ).pipe(
+        Scope.provide(scope),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          writeFile: () => Deferred.succeed(writing, undefined).pipe(Effect.andThen(Effect.never)),
+        }),
+      );
+      yield* TestClock.adjust("60 seconds");
+      yield* Deferred.await(writing);
+
+      const stopping = yield* Scope.close(scope, Exit.void).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(stopping);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
