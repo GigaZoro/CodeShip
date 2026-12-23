@@ -5971,16 +5971,17 @@ it("runs every test file a Windows job names, past a failure, and nothing else",
   project.write(project.source, "export const value = 2;\n");
   project.write(
     "packages/example/named.test.ts",
-    `import { expect, it } from "vite-plus/test";
-     it("never sees the list", () => {
-       expect(process.env.T3_WINDOWS_CHECK_TESTS).toBeUndefined();
-     });`,
+    `import { it } from "vite-plus/test";\nit("passes", () => {});\n`,
   );
   project.write("packages/example/unnamed.test.ts", failingTest);
+  // Vite+ withholds the list from its groups by itself, but a node --test step inherits this command's environment.
   project.write(
     ".github/scripts/named.test.cjs",
     `const { test } = require("node:test");
-     test("fails first", () => { throw new Error("boom"); });`,
+     test("fails first", () => { throw new Error("boom"); });
+     test("never sees the list", () => {
+       require("node:assert/strict").equal(process.env.T3_WINDOWS_CHECK_TESTS, undefined);
+     });`,
   );
   const result = project.run("", "", project.source, ["--concurrency", "1"], {
     ...windowsTests(".github/scripts/named.test.cjs", "packages/example/named.test.ts"),
@@ -5992,7 +5993,36 @@ it("runs every test file a Windows job names, past a failure, and nothing else",
     "  FAIL  node --test (1 files)",
     "  pass  test (1 files)",
   ]);
-  expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8")).checkMode).toBe("full");
+  expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8"))).toMatchObject({
+    checkMode: "full",
+    failedSteps: [
+      { failedTests: [{ file: ".github/scripts/named.test.cjs", name: "fails first" }] },
+    ],
+  });
+});
+
+it("fails a Windows job whose named test file its package leaves out, and runs the others", () => {
+  using project = launcherFixture();
+  project.write(
+    "packages/example/vite.config.mjs",
+    `export default { test: { include: ["**/*.test.ts"], exclude: ["left-out.test.ts"] } };\n`,
+  );
+  project.write("packages/example/left-out.test.ts", failingTest);
+  project.write(
+    "packages/example/kept.test.ts",
+    `import { it } from "vite-plus/test";\nit("kept ran", () => { console.log("kept test ran"); });\n`,
+  );
+  project.commit("tests");
+  const result = project.run("", "", project.source, [], {
+    ...windowsTests("packages/example/kept.test.ts", "packages/example/left-out.test.ts"),
+    GITHUB_ACTIONS: "true",
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stdout).toContain("kept test ran");
+  // The command that asked for the job reads its failures from GitHub's annotations.
+  expect(result.stdout).toMatch(
+    /^::error::Vitest did not discover: packages\/example\/left-out\.test\.ts\b/m,
+  );
 });
 
 it("runs an unchanged test file a Windows job names, and records no push pass for it", () => {

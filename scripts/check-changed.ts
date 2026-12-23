@@ -1033,6 +1033,7 @@ const TestRequest = Schema.Struct({
   completed: Schema.optional(Schema.Array(Schema.String)),
   serverChains: Schema.optional(Schema.Number),
   priority: Schema.optional(Schema.Array(Schema.String)),
+  requireAll: Schema.optional(Schema.Boolean),
 });
 const encodeTestRequest = Schema.encodeEffect(Schema.fromJsonString(TestRequest));
 const decodeTestSummary = Schema.decodeEffect(
@@ -3350,6 +3351,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
               groupSize: CHANGED_TEST_GROUP_SIZE,
               uncached: requestUncached,
               serverChains,
+              ...(namedTests !== undefined ? { requireAll: true } : {}),
               ...(priorityTests.length > 0 ? { priority: priorityTests } : {}),
             },
             concurrencyLimit,

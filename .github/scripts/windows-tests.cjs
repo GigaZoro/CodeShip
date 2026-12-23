@@ -2,8 +2,8 @@
 // Windows check (windows-check.cjs) runs everything the commit affects, but only once its review is over.
 const { parseArgs } = require("node:util");
 const { isTestFile } = require("../../scripts/lib/cached-tests.ts");
-const { runManagedWindowsCheck } = require("./landing-turn.cjs");
-const { NOT_PASSED_EXIT, WORKFLOW_PATH, git, windowsCheckPassed } = require("./windows-check.cjs");
+const { STOP_SIGNALS, runManagedWindowsCheck } = require("./landing-turn.cjs");
+const { NOT_PASSED_EXIT, WORKFLOW_PATH, WindowsRunUnwanted, git } = require("./windows-check.cjs");
 
 const USAGE = "usage: windows-tests.cjs <commit> [--file <test file>]...";
 const TESTS_ENV = "T3_WINDOWS_CHECK_TESTS";
@@ -85,14 +85,22 @@ async function main(argv, { cwd = process.cwd(), log = console.log, signal, wind
     result = { status: "unreadable", url: null, reason: error.message };
   }
   log(JSON.stringify({ commit, tests, ...result }));
-  return windowsCheckPassed(result) ? 0 : NOT_PASSED_EXIT;
+  // `none` passes a landing, which has other checks. Here it passes only when there was no file to run.
+  const nothingToRun = result.status === "none" && tests.length === 0;
+  return result.status === "passed" || nothingToRun ? 0 : NOT_PASSED_EXIT;
+}
+
+/** Aborts on a stop signal to `target`: the check then cancels its run and deletes its temporary ref on GitHub. */
+function stoppedBy(target) {
+  const stopped = new AbortController();
+  for (const name of STOP_SIGNALS) {
+    target.once(name, () => stopped.abort(new WindowsRunUnwanted("The command was stopped.")));
+  }
+  return stopped.signal;
 }
 
 if (require.main === module) {
-  // The check deletes its temporary ref on GitHub before it returns, so a stopped command ends through it.
-  const stopped = new AbortController();
-  for (const name of ["SIGINT", "SIGTERM"]) process.once(name, () => stopped.abort());
-  main(process.argv.slice(2), { signal: stopped.signal }).then(
+  main(process.argv.slice(2), { signal: stoppedBy(process) }).then(
     (code) => {
       process.exitCode = code;
     },
@@ -103,4 +111,4 @@ if (require.main === module) {
   );
 }
 
-module.exports = { main };
+module.exports = { main, stoppedBy };

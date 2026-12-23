@@ -1,9 +1,11 @@
 const assert = require("node:assert/strict");
+const { EventEmitter } = require("node:events");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test } = require("node:test");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
-const { main } = require("./windows-tests.cjs");
+const { WindowsRunUnwanted } = require("./windows-check.cjs");
+const { main, stoppedBy } = require("./windows-tests.cjs");
 
 /** A checkout whose main holds `before`, with a topic commit that writes `after` (null deletes a file). */
 function topic(t, { before = {}, after = {} }) {
@@ -28,13 +30,16 @@ function topic(t, { before = {}, after = {} }) {
   git(cwd, "fetch", "-q", "origin");
   const commit = save(after);
   const checks = [];
-  const run = async (args, result = { status: "passed", url: "https://example.invalid/run" }) => {
+  const passed = { status: "passed", url: "https://example.invalid/run" };
+  const run = async (args, result = passed, { signal, onCheck = () => {} } = {}) => {
     const lines = [];
     const code = await main(args, {
       cwd,
       log: (line) => lines.push(JSON.parse(line)),
-      windowsCheck: async ({ ref, signal: _signal, ...check }) => {
+      signal,
+      windowsCheck: async ({ ref, signal: given, ...check }) => {
         checks.push({ ...check, pushed: git(origin, "rev-parse", ref) });
+        onCheck(given);
         return result;
       },
     });
@@ -103,6 +108,34 @@ test("a run that did not pass exits 3 with its failures", async (t) => {
   };
   const { code, line } = await run([commit], failed);
   assert.deepEqual([code, line], [3, { commit, tests: ["src/a.test.ts"], ...failed }]);
+});
+
+test("a check that ran none of the commit's test files exits 3", async (t) => {
+  const { commit, run } = topic(t, { after: { "src/a.test.ts": "1" } });
+  const none = { status: "none", url: null, reason: "GitHub skips the Windows check." };
+  const { code, line } = await run([commit], none);
+  assert.deepEqual([code, line], [3, { commit, tests: ["src/a.test.ts"], ...none }]);
+});
+
+test("a stopped command asks for its run to be cancelled and drops its temporary ref", async (t) => {
+  const { commit, run } = topic(t, { after: { "src/a.test.ts": "1" } });
+  for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
+    const target = new EventEmitter();
+    const reasons = [];
+    const { code, refs } = await run(
+      [commit],
+      { status: "aborted", url: null, reason: "Windows check aborted." },
+      {
+        signal: stoppedBy(target),
+        onCheck: (signal) => {
+          target.emit(name);
+          reasons.push(signal.reason);
+        },
+      },
+    );
+    assert.ok(reasons[0] instanceof WindowsRunUnwanted, name);
+    assert.deepEqual([code, refs], [3, ""], name);
+  }
 });
 
 test("refuses a --file that is no test file of the commit before it asks GitHub", async (t) => {

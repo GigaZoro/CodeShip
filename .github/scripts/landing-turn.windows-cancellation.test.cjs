@@ -7,7 +7,7 @@ const {
 } = require("./landing-turn.cjs");
 const { land } = require("./landing-turn.api.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
-const { LocalCheckFailed } = require("./windows-check.cjs");
+const { WindowsRunUnwanted } = require("./windows-check.cjs");
 
 test("a failed or rejected pre-turn Windows check stops the local check before releasing its checkout", async () => {
   const { root, origin, git, clone, commit } = setup();
@@ -184,7 +184,7 @@ test("a failed local check before or under the turn asks its Windows check to ca
       });
       assert.equal(result.status, "check-failed", stage);
       assert.equal(reasons.length, 1, stage);
-      assert.ok(reasons[0] instanceof LocalCheckFailed, `${stage}: ${reasons[0]}`);
+      assert.ok(reasons[0] instanceof WindowsRunUnwanted, `${stage}: ${reasons[0]}`);
       assert.equal(git(origin, "for-each-ref", "refs/heads/landing-win-check"), "");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
@@ -210,7 +210,7 @@ test("a Windows check stopped for any reason other than a failed local check is 
       },
     });
     assert.equal(result.status, "landed");
-    assert.ok(!(reason instanceof LocalCheckFailed), String(reason));
+    assert.ok(!(reason instanceof WindowsRunUnwanted), String(reason));
     assert.equal(git(origin, "rev-parse", "main"), git(lander, "rev-parse", "HEAD"));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -255,7 +255,7 @@ test("a Windows check stopped mid-run because finalize refused the commit is not
     });
     assert.equal(result.status, "finalize-failed");
     assert.equal(reasons.length, 1);
-    assert.ok(!(reasons[0] instanceof LocalCheckFailed), String(reasons[0]));
+    assert.ok(!(reasons[0] instanceof WindowsRunUnwanted), String(reasons[0]));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

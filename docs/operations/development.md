@@ -199,14 +199,15 @@ After landing, the ship skill and the upstream sync run
 run and exits 3 with its failures when it does not pass. Without a token GitHub shows no runs of a private fork, so
 there it exits 3 as `unreadable`.
 Before a review, `node .github/scripts/windows-tests.cjs <commit>` runs only the test files the commit edits
-since it left `main`, in one job of the same workflow, and answers the same way. Add `--file <test file>` for each
-other test to run, such as the one that reads a helper the commit changes.
+since it left `main`, in one job of the same workflow, and answers the same way, except that `none` exits 3 when the
+commit has test files to run. Add `--file <test file>` for each other test to run, such as the one that reads a helper
+the commit changes. A file its package's test config leaves out fails the run.
 
 ### Windows shadow sample
 
 With a current `origin/main` and GitHub CLI access to Actions logs, run
 `node .github/scripts/windows-shadow.cjs collect <file>` with a new JSON path outside the checkout.
-It reads the last 100 workflow dispatches oldest first, excluding reruns. It keeps the first
+It reads the last 100 landing dispatches oldest first, excluding reruns. It keeps the first
 conclusive landing dispatch per distinct tree that reached public main. Candidates that never landed are
 absent, so this sample cannot estimate rejection rates. Expired logs require a fresh window.
 No branch is published and no job starts.
