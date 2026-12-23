@@ -1891,9 +1891,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
           shellEnvironment: Effect.exit(
             instance.shellEnvironment!(root, {}, { instanceId, model: "m" }),
           ),
-          signOut: Effect.exit(instance.auth!.logout(Effect.void)),
           plugins: Effect.exit(instance.plugins!.catalog),
           mcp: Effect.exit(instance.mcp!.list),
+          // Last: a sign-out leaves a status check running, which would count as the next launch.
+          signOut: Effect.exit(instance.auth!.logout(Effect.void)),
         };
         const syncs: Record<string, boolean | string> = {};
         for (const [name, action] of Object.entries(actions)) {
@@ -1911,9 +1912,9 @@ it.layer(layerTest)("CodexDriver", (it) => {
           consumeResetCredit: false,
           fundingForWorkspace: false,
           shellEnvironment: false,
-          signOut: false,
           plugins: true,
           mcp: true,
+          signOut: false,
         });
       }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     },
