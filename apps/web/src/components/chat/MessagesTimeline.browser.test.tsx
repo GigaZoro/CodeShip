@@ -1150,8 +1150,13 @@ describe("MessagesTimeline messages", () => {
       message(`Answer ${index}`, { role: "assistant" }, `assistant-${index}`),
     ]).flat();
 
-  /** On a slow machine the list can still owe a follow; held here, it cannot take the step back. */
-  const stepUpTurnsOn = async (viewport: HTMLElement, next: HTMLElement) => {
+  /**
+   * The list opens at its end a moment before it follows that end, and takes back a step made in
+   * between. On a slow machine it can also still owe a follow; held here, it cannot do so either.
+   */
+  const stepUpTurnsOn = async (list: LegendListRef, next: HTMLElement) => {
+    await vi.waitFor(() => expect(list.getState().isFollowingEnd).toBe(true));
+    const viewport = list.getScrollableNode()!;
     using _follow = vi.spyOn(viewport, "scrollTo").mockImplementation(() => {});
     viewport.scrollTop -= 30;
     await vi.waitFor(() => expect(next).not.toBeDisabled());
@@ -1206,7 +1211,7 @@ describe("MessagesTimeline messages", () => {
 
     expect(screen.button("Next turn")).toBeDisabled();
 
-    await stepUpTurnsOn(viewport, screen.button("Next turn"));
+    await stepUpTurnsOn(props.listRef.current!, screen.button("Next turn"));
     // Legend keeps its initial end anchor until a scroll leaves the end, and re-pins on resize.
     viewport.scrollTop = 0;
     await vi.waitFor(() => expect(strips()[0]?.dataset.inView).toBe("true"));
@@ -1295,7 +1300,7 @@ describe("MessagesTimeline messages", () => {
     expect(enabled).toBe(0);
     expect(screen.button("Next turn")).toBe(next);
 
-    await stepUpTurnsOn(viewport, next);
+    await stepUpTurnsOn(props.listRef.current!, next);
   });
 
   // Find and a click in the timeline cancel the scroll.
