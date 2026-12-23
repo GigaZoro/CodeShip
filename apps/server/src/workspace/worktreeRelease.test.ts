@@ -1061,7 +1061,8 @@ it.live("retains unknown ignored build files without relinking installed depende
 it.live("holds ignored files that changed after the release was queued", () =>
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;
-    const { fs, path, project, modules, cache, request, saved } = yield* checkoutWithBuildFiles();
+    const { fs, path, project, checkout, modules, cache, request, saved } =
+      yield* checkoutWithBuildFiles();
     const lateCache = path.join(modules, ".vite");
     yield* fs.makeDirectory(lateCache);
     const missingCopy = yield* releaseHold(request, project);
