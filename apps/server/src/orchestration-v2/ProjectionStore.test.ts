@@ -5311,6 +5311,61 @@ const queryPlan = Effect.fn("queryPlan")(function* (statement: string | undefine
   return rows.map((row) => row.detail);
 });
 
+const threadWorkRunId = RunId.make("run:thread-work");
+const threadWorkNodeId = NodeId.make("node:thread-work");
+
+// Stores finished turn items the way a provider's events do, so their rows hold what the app writes.
+const applyThreadWork = Effect.fn("applyThreadWork")(function* (
+  threadId: ThreadId,
+  items: ReadonlyArray<{ readonly type: string; readonly [field: string]: unknown }>,
+) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  for (const [index, item] of items.entries()) {
+    yield* store.apply({
+      id: EventId.make(`event:${threadId}:${index}`),
+      type: "turn-item.updated",
+      threadId,
+      runId: threadWorkRunId,
+      nodeId: threadWorkNodeId,
+      providerInstanceId,
+      occurredAt: recordsAt(1),
+      payload: {
+        id: TurnItemId.make(`item:${threadId}:${index}`),
+        threadId,
+        runId: threadWorkRunId,
+        nodeId: threadWorkNodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: index + 1,
+        status: "completed",
+        title: null,
+        startedAt: recordsAt(1),
+        completedAt: recordsAt(1),
+        updatedAt: recordsAt(1),
+        ...item,
+      },
+    } as never);
+  }
+});
+
+// Writes rows the app's own schema refuses, as an older or damaged database can hold them.
+const insertTurnItemRows = Effect.fn("insertTurnItemRows")(function* (
+  threadId: ThreadId,
+  type: "command_execution" | "file_change",
+  payloads: ReadonlyArray<string>,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    INSERT INTO orchestration_v2_projection_turn_items
+      (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json)
+    SELECT 'item:' || ${threadId} || ':' || key, ${threadId}, 'run:1', 'node:1', key + 1, ${type},
+      'completed', '2026-12-09T08:00:00.000Z', value
+    FROM json_each(${JSON.stringify(payloads)})
+  `;
+});
+
 // Reads a thread holding four times the git writes a result keeps, with a malformed oldest row that
 // only a read of the whole thread can meet.
 const readGitWritesPastLimit = Effect.fn("readGitWritesPastLimit")(function* (threadId: ThreadId) {
@@ -18361,400 +18416,256 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           waiting: true,
         })).find((row) => row.id === threadId);
         assert.isUndefined(afterPriorWork?.scheduledTaskFallbackModelSelections);
+      }),
+  );
 
-        yield* store.apply({
-          id: EventId.make("event:null-reset:work2"),
-          type: "turn-item.updated",
-          threadId,
-          runId: run1Id,
-          nodeId: node1Id,
-          driver,
-          providerInstanceId: codexMain,
-          occurredAt: later,
-          payload: {
-            id: TurnItemId.make("item:null-reset:work2"),
-            type: "file_change",
-            threadId,
-            runId: run1Id,
-            nodeId: node1Id,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 5,
-            status: "completed",
-            title: "Renamed file",
-            startedAt: later,
-            completedAt: later,
-            updatedAt: later,
-            fileName: "src/new.ts",
-            changes: [
-              { path: "src/new.ts", operation: "rename", oldPath: "src/old.ts" },
-              { path: "README.md", operation: "update" },
-            ],
-          },
-        });
-        const editedFiles = yield* store.getThreadEditedFiles(threadId);
-        assert.isFalse(editedFiles.capped);
-        assert.sameMembers([...editedFiles.paths], ["README.md", "src/new.ts", "src/old.ts"]);
+  it.effect("lists every file a thread edited, a renamed one under both names", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:edited-files");
+      yield* applyThreadWork(threadId, [
+        { type: "file_change", fileName: "README.md" },
+        {
+          type: "file_change",
+          fileName: "src/new.ts",
+          changes: [
+            { path: "src/new.ts", operation: "rename", oldPath: "src/old.ts" },
+            { path: "README.md", operation: "update" },
+          ],
+        },
+      ]);
 
-        yield* store.apply({
-          id: EventId.make("event:null-reset:cmd"),
-          type: "turn-item.updated",
+      const { paths, capped } = yield* store.getThreadEditedFiles(threadId);
+
+      assert.isFalse(capped);
+      assert.sameMembers([...paths], ["README.md", "src/new.ts", "src/old.ts"]);
+    }),
+  );
+
+  it.effect("caps a thread's edited files past the limit", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const changes = (count: number) =>
+        Array.from({ length: count }, (_, index) => ({ path: `src/file-${index}.ts` }));
+      for (const [count, capped] of [
+        [ProjectionStore.EDITED_FILES_LIMIT, false],
+        [ProjectionStore.EDITED_FILES_LIMIT + 1, true],
+      ] as const) {
+        const threadId = ThreadId.make(`thread:edited-files:${count}`);
+        yield* insertTurnItemRows(threadId, "file_change", [
+          JSON.stringify({ fileName: "src/file-0.ts", changes: changes(count) }),
+        ]);
+
+        const edited = yield* store.getThreadEditedFiles(threadId);
+
+        assert.equal(edited.capped, capped, `${count} files`);
+        assert.lengthOf(edited.paths, ProjectionStore.EDITED_FILES_LIMIT);
+      }
+    }),
+  );
+
+  it.effect.each([
+    ["broken JSON", "{invalid"],
+    ["no file name", "{}"],
+    ["a null file name", JSON.stringify({ fileName: null })],
+    ["a file name of spaces", JSON.stringify({ fileName: "   " })],
+    ["a file name of tabs and line breaks", JSON.stringify({ fileName: "\t\r\n" })],
+    ["a change without a path", JSON.stringify({ fileName: "a.ts", changes: [{}] })],
+    [
+      "a change with a blank path",
+      JSON.stringify({ fileName: "a.ts", changes: [{ path: "\t\n" }] }),
+    ],
+    ["a null change", JSON.stringify({ fileName: "a.ts", changes: [null] })],
+  ] as const)("caps a thread's edited files for a row with %s", ([label, payloadJson]) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make(`thread:unreadable-file-change:${label}`);
+      yield* insertTurnItemRows(threadId, "file_change", [payloadJson]);
+
+      assert.isTrue((yield* store.getThreadEditedFiles(threadId)).capped);
+    }),
+  );
+
+  it.effect("reads a thread's commands, command tasks and tool calls with their folders", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:scratch-activity");
+      yield* applyThreadWork(threadId, [
+        { type: "command_execution", input: "sed -i 's/1/2/' /home/u/repo/src/index.ts" },
+        {
+          type: "command_execution",
+          input: "/bin/zsh -lc \"sed -i 's/1/2/' index.ts\"",
+          cwd: "/home/u/codex-workdir-repo",
+        },
+        {
+          type: "dynamic_tool",
+          toolName: "filesystem_write_file",
+          input: { path: "/home/u/repo/src/mcp.ts" },
+        },
+      ]);
+      const taskId = NodeId.make("node:scratch-activity:command-task");
+      yield* store.apply({
+        id: EventId.make("event:scratch-activity:command-task"),
+        type: "subagent.updated",
+        threadId,
+        runId: threadWorkRunId,
+        nodeId: taskId,
+        providerInstanceId,
+        occurredAt: recordsAt(1),
+        payload: {
+          id: taskId,
           threadId,
-          runId: run1Id,
-          nodeId: node1Id,
-          driver,
-          providerInstanceId: codexMain,
-          occurredAt: later,
-          payload: {
-            id: TurnItemId.make("item:null-reset:cmd"),
-            type: "command_execution",
-            threadId,
-            runId: run1Id,
-            nodeId: node1Id,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 6,
-            status: "completed",
-            title: "Shell edit",
-            startedAt: later,
-            completedAt: later,
-            updatedAt: later,
-            input: "sed -i 's/1/2/' /home/u/repo/src/index.ts",
+          runId: threadWorkRunId,
+          parentNodeId: threadWorkNodeId,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          command: {
+            command: "git -C /home/u/cmd-repo status",
+            cwd: "/home/u/cmd-repo",
+            logPath: "/logs/cmd-task.log",
+            timeoutMinutes: 10,
           },
-        });
-        yield* store.apply({
-          id: EventId.make("event:null-reset:mcp"),
-          type: "turn-item.updated",
-          threadId,
-          runId: run1Id,
-          nodeId: node1Id,
-          driver,
-          providerInstanceId: codexMain,
-          occurredAt: later,
-          payload: {
-            id: TurnItemId.make("item:null-reset:mcp"),
-            type: "dynamic_tool",
-            threadId,
-            runId: run1Id,
-            nodeId: node1Id,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 7,
-            status: "completed",
-            title: "MCP write",
-            startedAt: later,
-            completedAt: later,
-            updatedAt: later,
-            toolName: "filesystem_write_file",
-            input: { path: "/home/u/repo/src/mcp.ts" },
-          },
-        });
-        yield* store.apply({
-          id: EventId.make("event:null-reset:cmd-task"),
-          type: "subagent.updated",
-          threadId,
-          runId: run1Id,
-          nodeId: NodeId.make("node:null-reset:cmd-task"),
-          driver,
-          providerInstanceId: codexMain,
-          occurredAt: later,
-          payload: {
-            id: NodeId.make("node:null-reset:cmd-task"),
-            threadId,
-            runId: run1Id,
-            parentNodeId: node1Id,
-            origin: "app_owned",
-            createdBy: "agent",
-            driver,
-            providerInstanceId: codexMain,
-            providerThreadId: null,
-            childThreadId: null,
-            command: {
-              command: "git -C /home/u/cmd-repo status",
-              cwd: "/home/u/cmd-repo",
-              logPath: "/logs/cmd-task.log",
-              timeoutMinutes: 10,
-            },
-            nativeTaskRef: null,
-            prompt: "git -C /home/u/cmd-repo status",
-            title: "Check status",
-            model: null,
-            status: "completed",
-            result: "Exited with code 0.",
-            startedAt: later,
-            completedAt: later,
-            updatedAt: later,
-          },
-        });
-        yield* store.apply({
-          id: EventId.make("event:null-reset:codex-cwd"),
-          type: "turn-item.updated",
-          threadId,
-          runId: run1Id,
-          nodeId: node1Id,
-          driver,
-          providerInstanceId: codexMain,
-          occurredAt: later,
-          payload: {
-            id: TurnItemId.make("item:null-reset:codex-cwd"),
-            type: "command_execution",
-            threadId,
-            runId: run1Id,
-            nodeId: node1Id,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 9,
-            status: "completed",
-            title: "Codex workdir write",
-            startedAt: later,
-            completedAt: later,
-            updatedAt: later,
-            input: "/bin/zsh -lc \"sed -i 's/1/2/' index.ts\"",
+          nativeTaskRef: null,
+          prompt: "git -C /home/u/cmd-repo status",
+          title: "Check status",
+          model: null,
+          status: "completed",
+          result: "Exited with code 0.",
+          startedAt: recordsAt(1),
+          completedAt: recordsAt(1),
+          updatedAt: recordsAt(1),
+        },
+      });
+
+      const activity = yield* store.getThreadScratchActivity(threadId);
+
+      assert.isFalse(activity.capped);
+      assert.sameDeepMembers(
+        [...activity.commandExecutions],
+        [
+          { command: "sed -i 's/1/2/' /home/u/repo/src/index.ts", cwd: null },
+          {
+            command: "/bin/zsh -lc \"sed -i 's/1/2/' index.ts\"",
             cwd: "/home/u/codex-workdir-repo",
           },
-        });
-        const activity = yield* store.getThreadScratchActivity(threadId);
-        assert.isFalse(activity.capped);
-        assert.deepInclude(activity.commandExecutions, {
-          command: "sed -i 's/1/2/' /home/u/repo/src/index.ts",
-          cwd: null,
-        });
-        assert.deepInclude(activity.commandExecutions, {
-          command: "git -C /home/u/cmd-repo status",
-          cwd: "/home/u/cmd-repo",
-        });
-        assert.deepInclude(activity.commandExecutions, {
-          command: "/bin/zsh -lc \"sed -i 's/1/2/' index.ts\"",
-          cwd: "/home/u/codex-workdir-repo",
-        });
-        assert.deepEqual(activity.commandTaskFolders, [
-          "/home/u/codex-workdir-repo",
-          "/home/u/cmd-repo",
-        ]);
-        assert.deepInclude(activity.dynamicTools, {
+          { command: "git -C /home/u/cmd-repo status", cwd: "/home/u/cmd-repo" },
+        ],
+      );
+      assert.deepEqual(activity.commandTaskFolders, [
+        "/home/u/codex-workdir-repo",
+        "/home/u/cmd-repo",
+      ]);
+      assert.deepEqual(activity.dynamicTools, [
+        {
           toolName: "filesystem_write_file",
           inputJson: JSON.stringify({ path: "/home/u/repo/src/mcp.ts" }),
+        },
+      ]);
+    }),
+  );
+
+  it.effect("caps a thread's scratch activity one row past the limit", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      for (const [count, capped] of [
+        [ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT, false],
+        [ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT + 1, true],
+      ] as const) {
+        const threadId = ThreadId.make(`thread:scratch-activity:${count}`);
+        yield* insertTurnItemRows(
+          threadId,
+          "command_execution",
+          Array.from({ length: count }, () => JSON.stringify({ input: "echo ok" })),
+        );
+
+        const activity = yield* store.getThreadScratchActivity(threadId);
+
+        assert.equal(activity.capped, capped, `${count} rows`);
+        assert.lengthOf(activity.commandExecutions, ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT);
+      }
+    }),
+  );
+
+  // ACP, Pi and Muse store "" when the provider names no command. That must not stop an ordinary
+  // chat from settling, while scratch activity cannot say what such a command did.
+  it.effect.each([
+    ["a missing input", "{}", true],
+    ["a numeric input", JSON.stringify({ input: 42 }), true],
+    ["an empty input", JSON.stringify({ input: "" }), false],
+    ["an input of spaces", JSON.stringify({ input: "   " }), false],
+    ["an input of tabs and line breaks", JSON.stringify({ input: "\t\n" }), false],
+  ] as const)(
+    "caps scratch activity for a command with %s, and git writes only when it is not text",
+    ([label, payloadJson, gitWritesCapped]) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make(`thread:unreadable-command:${label}`);
+        yield* insertTurnItemRows(threadId, "command_execution", [payloadJson]);
+
+        assert.isTrue((yield* store.getThreadScratchActivity(threadId)).capped);
+        assert.equal((yield* store.getThreadGitWrites(threadId)).capped, gitWritesCapped);
+      }),
+  );
+
+  it.effect("keeps a real git write when more unreadable rows than the limit surround it", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:git-writes-among-unreadable");
+      const unreadable = Array.from(
+        { length: ProjectionStore.GIT_WRITE_COMMANDS_LIMIT + 5 },
+        (_, index) => (index % 2 === 0 ? "{not-json git push" : "{}"),
+      );
+      const push = {
+        input: "git push -u origin feat/kept",
+        output: " * [new branch] HEAD -> feat/kept",
+      };
+      yield* insertTurnItemRows(threadId, "command_execution", [
+        JSON.stringify(push),
+        ...unreadable,
+      ]);
+
+      const writes = yield* store.getThreadGitWrites(threadId);
+
+      assert.isTrue(writes.capped);
+      assert.deepEqual(writes.commands, [push]);
+    }),
+  );
+
+  it.effect.each([
+    ["a command that is not text", { command: 42, cwd: "/repo" }, ["/repo"], false],
+    ["a blank command", { command: "  \t\n", cwd: "/repo" }, ["/repo"], false],
+    ["a blank folder", { command: "git status", cwd: " \t " }, [], true],
+  ] as const)(
+    "caps scratch activity for a command task with %s, and git writes only without its folder",
+    ([label, command, folders, gitWritesCapped]) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const threadId = ThreadId.make(`thread:unreadable-command-task:${label}`);
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_subagents (
+            subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at,
+            payload_json
+          ) VALUES (
+            ${`subagent:${threadId}`}, ${threadId}, 'run:1', 'node:1', 'codex', 'app_owned',
+            'completed', '2026-12-09T08:00:00.000Z', ${JSON.stringify({ command })}
+          )
+        `;
+
+        const activity = yield* store.getThreadScratchActivity(threadId);
+        const writes = yield* store.getThreadGitWrites(threadId);
+
+        assert.isTrue(activity.capped);
+        assert.deepEqual(activity.commandExecutions, []);
+        assert.deepEqual(writes, {
+          commands: [],
+          commandTaskFolders: folders,
+          capped: gitWritesCapped,
         });
-
-        for (let idx = 0; idx < 500; idx += 1) {
-          yield* store.apply({
-            id: EventId.make(`event:null-reset:cap:${idx}`),
-            type: "turn-item.updated",
-            threadId,
-            runId: run1Id,
-            nodeId: node1Id,
-            driver,
-            providerInstanceId: codexMain,
-            occurredAt: later,
-            payload: {
-              id: TurnItemId.make(`item:null-reset:cap:${idx}`),
-              type: "command_execution",
-              threadId,
-              runId: run1Id,
-              nodeId: node1Id,
-              providerThreadId: null,
-              providerTurnId: null,
-              nativeItemRef: null,
-              parentItemId: null,
-              ordinal: 10 + idx,
-              status: "completed",
-              title: "No-op",
-              startedAt: later,
-              completedAt: later,
-              updatedAt: later,
-              input: "echo ok",
-            },
-          });
-        }
-        const cappedActivity = yield* store.getThreadScratchActivity(threadId);
-        assert.isTrue(cappedActivity.capped);
-
-        // Malformed file_change JSON, > EDITED_FILES_LIMIT paths, and non-text command-task commands all set capped: true.
-        const stamp = DateTime.formatIso(later);
-        const invalidFilesThread = ThreadId.make("thread:invalid-edited-files");
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            'item:invalid-file-change', ${invalidFilesThread}, 'run:1', 'node:1', 1, 'file_change', 'completed', ${stamp}, '{invalid'
-          )
-        `;
-        const invalidEditedFiles = yield* store.getThreadEditedFiles(invalidFilesThread);
-        assert.isTrue(invalidEditedFiles.capped);
-        assert.deepEqual(invalidEditedFiles.paths, []);
-
-        for (const [label, payloadJson] of [
-          ["empty-object", "{}"],
-          ["null-fileName", JSON.stringify({ fileName: null })],
-          ["blank-fileName", JSON.stringify({ fileName: "   " })],
-          ["newline-fileName", JSON.stringify({ fileName: "\n" })],
-          ["tab-fileName", JSON.stringify({ fileName: "\t\r\n" })],
-          ["change-missing-path", JSON.stringify({ fileName: "a.ts", changes: [{}] })],
-          ["change-tab-path", JSON.stringify({ fileName: "a.ts", changes: [{ path: "\t\n" }] })],
-          ["change-null-entry", JSON.stringify({ fileName: "a.ts", changes: [null] })],
-        ] as const) {
-          const malformedThread = ThreadId.make(`thread:malformed-file-change:${label}`);
-          yield* sql`
-            INSERT INTO orchestration_v2_projection_turn_items (
-              turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
-            ) VALUES (
-              ${`item:malformed:${label}`}, ${malformedThread}, 'run:1', 'node:1', 1, 'file_change', 'completed', ${stamp}, ${payloadJson}
-            )
-          `;
-          const malformedFiles = yield* store.getThreadEditedFiles(malformedThread);
-          assert.isTrue(malformedFiles.capped, label);
-        }
-
-        for (const [label, payloadJson, expectGitWritesCapped] of [
-          ["missing-input", "{}", true],
-          ["numeric-input", JSON.stringify({ input: 42 }), true],
-          // Valid empty/blank string input (as ACP/Pi/Muse emit when no command is sent)
-          // must not block normal git-write settlement, while still failing closed on scratch.
-          ["empty-input", JSON.stringify({ input: "" }), false],
-          ["spaces-input", JSON.stringify({ input: "   " }), false],
-          ["tab-newline-input", JSON.stringify({ input: "\t\n" }), false],
-        ] as const) {
-          const badCmdThread = ThreadId.make(`thread:bad-cmd-input:${label}`);
-          yield* sql`
-            INSERT INTO orchestration_v2_projection_turn_items (
-              turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
-            ) VALUES (
-              ${`item:bad-cmd:${label}`}, ${badCmdThread}, 'run:1', 'node:1', 1, 'command_execution', 'completed', ${stamp}, ${payloadJson}
-            )
-          `;
-          assert.equal(
-            (yield* store.getThreadGitWrites(badCmdThread)).capped,
-            expectGitWritesCapped,
-            `gitWrites:${label}`,
-          );
-          assert.isTrue(
-            (yield* store.getThreadScratchActivity(badCmdThread)).capped,
-            `scratchActivity:${label}`,
-          );
-        }
-
-        // Invalid rows in getThreadGitWrites set capped: true without evicting real git writes,
-        // even when invalid rows outnumber GIT_WRITE_COMMANDS_LIMIT + 2.
-        const mixedWritesThread = ThreadId.make("thread:mixed-invalid-git-writes");
-        for (let idx = 0; idx < ProjectionStore.GIT_WRITE_COMMANDS_LIMIT + 5; idx += 1) {
-          yield* sql`
-            INSERT INTO orchestration_v2_projection_turn_items (
-              turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
-            ) VALUES (
-              ${`item:mixed:bad-${idx}`}, ${mixedWritesThread}, 'run:1', 'node:1', ${idx + 1}, 'command_execution', 'completed', ${stamp}, ${idx % 2 === 0 ? "{not-json" : "{}"}
-            )
-          `;
-        }
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            'item:mixed:good', ${mixedWritesThread}, 'run:1', 'node:1', ${ProjectionStore.GIT_WRITE_COMMANDS_LIMIT + 6}, 'command_execution', 'completed', ${stamp}, ${JSON.stringify({ input: "git push -u origin feat/kept", output: " * [new branch] HEAD -> feat/kept" })}
-          )
-        `;
-        const mixedWrites = yield* store.getThreadGitWrites(mixedWritesThread);
-        assert.isTrue(mixedWrites.capped);
-        assert.deepEqual(mixedWrites.commands, [
-          {
-            input: "git push -u origin feat/kept",
-            output: " * [new branch] HEAD -> feat/kept",
-          },
-        ]);
-
-        // Exact boundary for getThreadScratchActivity: 500 rows is uncapped, 501 sets capped.
-        const boundaryScratchThread = ThreadId.make("thread:scratch-boundary");
-        for (let idx = 0; idx < ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT; idx += 1) {
-          yield* sql`
-            INSERT INTO orchestration_v2_projection_turn_items (
-              turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
-            ) VALUES (
-              ${`item:scratch-boundary:${idx}`}, ${boundaryScratchThread}, 'run:1', 'node:1', ${idx + 1}, 'command_execution', 'completed', ${stamp}, ${JSON.stringify({ input: "echo ok" })}
-            )
-          `;
-        }
-        const atLimitScratch = yield* store.getThreadScratchActivity(boundaryScratchThread);
-        assert.isFalse(atLimitScratch.capped);
-        assert.equal(
-          atLimitScratch.commandExecutions.length,
-          ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT,
-        );
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            'item:scratch-boundary:overflow', ${boundaryScratchThread}, 'run:1', 'node:1', ${ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}, 'command_execution', 'completed', ${stamp}, ${JSON.stringify({ input: "echo overflow" })}
-          )
-        `;
-        const overLimitScratch = yield* store.getThreadScratchActivity(boundaryScratchThread);
-        assert.isTrue(overLimitScratch.capped);
-        assert.equal(
-          overLimitScratch.commandExecutions.length,
-          ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT,
-        );
-
-        const manyFilesThread = ThreadId.make("thread:many-edited-files");
-        const manyChanges = Array.from(
-          { length: ProjectionStore.EDITED_FILES_LIMIT + 1 },
-          (_, index) => ({ path: `src/file-${index}.ts`, operation: "update" }),
-        );
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_turn_items (
-            turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
-          ) VALUES (
-            'item:many-file-changes',
-            ${manyFilesThread},
-            'run:1',
-            'node:1',
-            1,
-            'file_change',
-            'completed',
-            ${stamp},
-            ${JSON.stringify({ fileName: "src/file-0.ts", changes: manyChanges })}
-          )
-        `;
-        const manyEditedFiles = yield* store.getThreadEditedFiles(manyFilesThread);
-        assert.isTrue(manyEditedFiles.capped);
-        assert.equal(manyEditedFiles.paths.length, ProjectionStore.EDITED_FILES_LIMIT);
-
-        for (const [label, payloadJson] of [
-          ["non-text-command", JSON.stringify({ command: { command: 42, cwd: "/repo" } })],
-          ["blank-command", JSON.stringify({ command: { command: "  \t\n", cwd: "/repo" } })],
-          ["blank-cwd", JSON.stringify({ command: { command: "git status", cwd: " \t " } })],
-        ] as const) {
-          const badCommandTaskThread = ThreadId.make(`thread:bad-command-task:${label}`);
-          yield* sql`
-            INSERT INTO orchestration_v2_projection_subagents (
-              subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json
-            ) VALUES (
-              ${`subagent:bad-cmd-task:${label}`},
-              ${badCommandTaskThread},
-              'run:1',
-              'node:1',
-              'codex',
-              NULL,
-              'app_owned',
-              'completed',
-              ${stamp},
-              ${payloadJson}
-            )
-          `;
-          const badTaskActivity = yield* store.getThreadScratchActivity(badCommandTaskThread);
-          assert.isTrue(badTaskActivity.capped, label);
-          assert.deepEqual(badTaskActivity.commandExecutions, []);
-          if (label === "blank-cwd") {
-            const badTaskWrites = yield* store.getThreadGitWrites(badCommandTaskThread);
-            assert.isTrue(badTaskWrites.capped, "gitWrites:blank-cwd");
-            assert.deepEqual(badTaskWrites.commandTaskFolders, []);
-          }
-        }
       }),
   );
 
