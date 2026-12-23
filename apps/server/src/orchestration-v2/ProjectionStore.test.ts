@@ -5353,7 +5353,7 @@ const applyThreadWork = Effect.fn("applyThreadWork")(function* (
 // Writes rows the app's own schema refuses, as an older or damaged database can hold them.
 const insertTurnItemRows = Effect.fn("insertTurnItemRows")(function* (
   threadId: ThreadId,
-  type: "command_execution" | "file_change",
+  type: "command_execution" | "dynamic_tool" | "file_change",
   payloads: ReadonlyArray<string>,
 ) {
   const sql = yield* SqlClient.SqlClient;
@@ -5365,6 +5365,33 @@ const insertTurnItemRows = Effect.fn("insertTurnItemRows")(function* (
     FROM json_each(${JSON.stringify(payloads)})
   `;
 });
+
+// The tests share one database, and a broken task of any thread fails the shell reads of all of them.
+const insertAppOwnedTaskRows = Effect.fn("insertAppOwnedTaskRows")(function* (
+  threadId: ThreadId,
+  payloads: ReadonlyArray<string>,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* Effect.addFinalizer(() =>
+    Effect.orDie(
+      sql`DELETE FROM orchestration_v2_projection_subagents WHERE thread_id = ${threadId}`,
+    ),
+  );
+  yield* sql`
+    INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at,
+        payload_json)
+    SELECT 'subagent:' || ${threadId} || ':' || key, ${threadId}, 'run:1', 'node:1', 'codex',
+      'app_owned', 'completed', '2026-12-09T08:00:00.000Z', value
+    FROM json_each(${JSON.stringify(payloads)})
+  `;
+});
+
+const longestText = "x".repeat(ProjectionStore.ACTIVITY_TEXT_CHARS_MAX);
+const tooLongText = `${longestText}x`;
+const everySpace = Array.from({ length: 0x10000 }, (_, code) => String.fromCharCode(code))
+  .filter((character) => character.trim() === "")
+  .join("");
 
 // Reads a thread holding four times the git writes a result keeps, with a malformed oldest row that
 // only a read of the whole thread can meet.
@@ -18468,14 +18495,25 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     ["broken JSON", "{invalid"],
     ["no file name", "{}"],
     ["a null file name", JSON.stringify({ fileName: null })],
-    ["a file name of spaces", JSON.stringify({ fileName: "   " })],
-    ["a file name of tabs and line breaks", JSON.stringify({ fileName: "\t\r\n" })],
+    ["a file name of every kind of space", JSON.stringify({ fileName: everySpace })],
+    ["a file name over the limit", JSON.stringify({ fileName: tooLongText })],
+    ["text for its changes", JSON.stringify({ fileName: "a.ts", changes: "b.ts" })],
+    ["a map for its changes", JSON.stringify({ fileName: "a.ts", changes: {} })],
+    ["a change that is plain text", JSON.stringify({ fileName: "a.ts", changes: ["b.ts"] })],
     ["a change without a path", JSON.stringify({ fileName: "a.ts", changes: [{}] })],
     [
       "a change with a blank path",
       JSON.stringify({ fileName: "a.ts", changes: [{ path: "\t\n" }] }),
     ],
     ["a null change", JSON.stringify({ fileName: "a.ts", changes: [null] })],
+    [
+      "an old path that is not text",
+      JSON.stringify({ fileName: "a.ts", changes: [{ path: "a.ts", oldPath: 7 }] }),
+    ],
+    [
+      "a blank old path",
+      JSON.stringify({ fileName: "a.ts", changes: [{ path: "a.ts", oldPath: " " }] }),
+    ],
   ] as const)("caps a thread's edited files for a row with %s", ([label, payloadJson]) =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -18483,6 +18521,22 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       yield* insertTurnItemRows(threadId, "file_change", [payloadJson]);
 
       assert.isTrue((yield* store.getThreadEditedFiles(threadId)).capped);
+    }),
+  );
+
+  it.effect("reads a thread's edited files when a row names no changes or no old path", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:edited-files:null-fields");
+      yield* insertTurnItemRows(threadId, "file_change", [
+        JSON.stringify({ fileName: "a.ts", changes: null }),
+        JSON.stringify({ fileName: "b.ts", changes: [{ path: "c.ts", oldPath: null }] }),
+      ]);
+
+      const { paths, capped } = yield* store.getThreadEditedFiles(threadId);
+
+      assert.isFalse(capped);
+      assert.sameMembers([...paths], ["a.ts", "b.ts", "c.ts"]);
     }),
   );
 
@@ -18555,10 +18609,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           { command: "git -C /home/u/cmd-repo status", cwd: "/home/u/cmd-repo" },
         ],
       );
-      assert.deepEqual(activity.commandTaskFolders, [
-        "/home/u/codex-workdir-repo",
-        "/home/u/cmd-repo",
-      ]);
       assert.deepEqual(activity.dynamicTools, [
         {
           toolName: "filesystem_write_file",
@@ -18590,16 +18640,77 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("caps a thread's scratch activity one command task past the limit", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      for (const [count, capped] of [
+        [ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT, false],
+        [ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT + 1, true],
+      ] as const) {
+        const threadId = ThreadId.make(`thread:scratch-command-tasks:${count}`);
+        yield* insertAppOwnedTaskRows(
+          threadId,
+          Array.from({ length: count }, () =>
+            JSON.stringify({ command: { command: "echo ok", cwd: "/repo" } }),
+          ),
+        );
+
+        const activity = yield* store.getThreadScratchActivity(threadId);
+
+        assert.equal(activity.capped, capped, `${count} command tasks`);
+        assert.lengthOf(activity.commandExecutions, ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT);
+      }
+    }),
+  );
+
+  it.effect("reads scratch activity with text at the limit and optional fields left null", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:scratch-activity:readable-edges");
+      const toolInput = longestText.slice(2);
+      yield* insertTurnItemRows(threadId, "command_execution", [
+        JSON.stringify({ input: longestText, cwd: null }),
+      ]);
+      const toolThreadId = ThreadId.make("thread:scratch-activity:readable-tool-edges");
+      yield* insertTurnItemRows(toolThreadId, "dynamic_tool", [
+        JSON.stringify({ toolName: null, input: toolInput }),
+        JSON.stringify({ toolName: "list_files" }),
+      ]);
+      yield* insertAppOwnedTaskRows(threadId, ["{}", JSON.stringify({ command: null })]);
+
+      const activity = yield* store.getThreadScratchActivity(threadId);
+      const toolActivity = yield* store.getThreadScratchActivity(toolThreadId);
+
+      assert.deepEqual(activity, {
+        capped: false,
+        commandExecutions: [{ command: longestText, cwd: null }],
+        dynamicTools: [],
+      });
+      assert.isFalse(toolActivity.capped);
+      assert.sameDeepMembers(
+        [...toolActivity.dynamicTools],
+        [
+          { toolName: null, inputJson: JSON.stringify(toolInput) },
+          { toolName: "list_files", inputJson: "null" },
+        ],
+      );
+      assert.isFalse((yield* store.getThreadGitWrites(threadId)).capped);
+    }),
+  );
+
   // ACP, Pi and Muse store "" when the provider names no command. That must not stop an ordinary
   // chat from settling, while scratch activity cannot say what such a command did.
   it.effect.each([
+    ["broken JSON", "{broken", true],
     ["a missing input", "{}", true],
     ["a numeric input", JSON.stringify({ input: 42 }), true],
     ["an empty input", JSON.stringify({ input: "" }), false],
-    ["an input of spaces", JSON.stringify({ input: "   " }), false],
-    ["an input of tabs and line breaks", JSON.stringify({ input: "\t\n" }), false],
+    ["an input of every kind of space", JSON.stringify({ input: everySpace }), false],
+    ["an input over the limit", JSON.stringify({ input: tooLongText }), false],
+    ["a folder that is not text", JSON.stringify({ input: "ls", cwd: 42 }), false],
+    ["a blank folder", JSON.stringify({ input: "ls", cwd: " " }), false],
   ] as const)(
-    "caps scratch activity for a command with %s, and git writes only when it is not text",
+    "caps scratch activity for a command with %s, and git writes only when its input is not text",
     ([label, payloadJson, gitWritesCapped]) =>
       Effect.gen(function* () {
         const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -18609,6 +18720,37 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.isTrue((yield* store.getThreadScratchActivity(threadId)).capped);
         assert.equal((yield* store.getThreadGitWrites(threadId)).capped, gitWritesCapped);
       }),
+  );
+
+  it.effect("caps git writes for a command whose output is not text", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:unreadable-command-output");
+      yield* insertTurnItemRows(threadId, "command_execution", [
+        JSON.stringify({ input: "git push", output: {} }),
+      ]);
+
+      const writes = yield* store.getThreadGitWrites(threadId);
+
+      assert.deepEqual(writes, { commands: [], commandTaskFolders: [], capped: true });
+    }),
+  );
+
+  it.effect.each([
+    ["broken JSON", "{broken"],
+    ["an input over the limit", JSON.stringify({ toolName: "write", input: tooLongText })],
+    ["a name that is not text", JSON.stringify({ toolName: 42, input: {} })],
+    ["a blank name", JSON.stringify({ toolName: " ", input: {} })],
+  ] as const)("caps scratch activity for a tool call with %s", ([label, payloadJson]) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make(`thread:unreadable-tool-call:${label}`);
+      yield* insertTurnItemRows(threadId, "dynamic_tool", [payloadJson]);
+
+      const activity = yield* store.getThreadScratchActivity(threadId);
+
+      assert.deepEqual(activity, { capped: true, commandExecutions: [], dynamicTools: [] });
+    }),
   );
 
   it.effect("keeps a real git write when more unreadable rows than the limit surround it", () =>
@@ -18636,25 +18778,24 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
   );
 
   it.effect.each([
-    ["a command that is not text", { command: 42, cwd: "/repo" }, ["/repo"], false],
-    ["a blank command", { command: "  \t\n", cwd: "/repo" }, ["/repo"], false],
-    ["a blank folder", { command: "git status", cwd: " \t " }, [], true],
+    ["a command that is not text", { command: { command: 42, cwd: "/repo" } }, ["/repo"]],
+    ["a blank command", { command: { command: "  \t\n", cwd: "/repo" } }, ["/repo"]],
+    ["a command over the limit", { command: { command: tooLongText, cwd: "/repo" } }, ["/repo"]],
+    ["no folder", { command: { command: "git status" } }, []],
+    ["a folder that is not text", { command: { command: "git status", cwd: 42 } }, []],
+    ["a blank folder", { command: { command: "git status", cwd: " \t " } }, []],
+    ["a folder over the limit", { command: { command: "git status", cwd: tooLongText } }, []],
+    ["a number for its details", { command: 42 }, []],
+    ["broken JSON", "{broken", []],
   ] as const)(
     "caps scratch activity for a command task with %s, and git writes only without its folder",
-    ([label, command, folders, gitWritesCapped]) =>
+    ([label, payload, folders]) =>
       Effect.gen(function* () {
         const store = yield* ProjectionStore.ProjectionStoreV2;
-        const sql = yield* SqlClient.SqlClient;
         const threadId = ThreadId.make(`thread:unreadable-command-task:${label}`);
-        yield* sql`
-          INSERT INTO orchestration_v2_projection_subagents (
-            subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at,
-            payload_json
-          ) VALUES (
-            ${`subagent:${threadId}`}, ${threadId}, 'run:1', 'node:1', 'codex', 'app_owned',
-            'completed', '2026-12-09T08:00:00.000Z', ${JSON.stringify({ command })}
-          )
-        `;
+        yield* insertAppOwnedTaskRows(threadId, [
+          typeof payload === "string" ? payload : JSON.stringify(payload),
+        ]);
 
         const activity = yield* store.getThreadScratchActivity(threadId);
         const writes = yield* store.getThreadGitWrites(threadId);
@@ -18664,7 +18805,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.deepEqual(writes, {
           commands: [],
           commandTaskFolders: folders,
-          capped: gitWritesCapped,
+          capped: folders.length === 0,
         });
       }),
   );

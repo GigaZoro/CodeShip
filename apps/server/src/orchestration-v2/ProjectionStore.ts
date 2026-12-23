@@ -1240,7 +1240,7 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadEditedFiles: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionThreadEditedFiles, ProjectionStoreV2Error>;
-  /** Bounded shell commands, command-task cwds, and dynamic/MCP tool inputs recorded for scratch settle checks. */
+  /** The commands, command tasks and tool calls a thread recorded; sets `capped` on truncation or a row it cannot read. */
   readonly getThreadScratchActivity: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionScratchActivity, ProjectionStoreV2Error>;
@@ -2404,7 +2404,7 @@ function booleanInt(value: boolean): 0 | 1 {
 const MEMORY_ADMISSION_QUEUE_LIMIT = 200;
 export const EDITED_FILES_LIMIT = 500;
 export const SCRATCH_ACTIVITY_ITEMS_LIMIT = 500;
-const SCRATCH_ACTIVITY_INPUT_CHARS_MAX = 65_536;
+export const ACTIVITY_TEXT_CHARS_MAX = 65_536;
 
 export interface ProjectionThreadEditedFiles {
   readonly paths: ReadonlyArray<string>;
@@ -2417,7 +2417,6 @@ export interface ProjectionScratchActivity {
     readonly command: string;
     readonly cwd: string | null;
   }>;
-  readonly commandTaskFolders: ReadonlyArray<string>;
   readonly dynamicTools: ReadonlyArray<{
     readonly toolName: string | null;
     readonly inputJson: string;
@@ -2429,7 +2428,8 @@ const RUNS_UNDERWAY_LIMIT = 200;
 /** Deep enough that the recovery backoff has reached its cap. */
 const RESUME_DEPTH_LIMIT = 12;
 
-// Busy chats record a few hundred git commits and pushes; older ones are rarely still unlanded.
+// Busy chats record a few hundred git commits and pushes. A chat with more is no longer settled or
+// parked by itself, because an older one that was cut may still be unlanded.
 export const GIT_WRITE_COMMANDS_LIMIT = 500;
 const GIT_WRITE_OUTPUT_EDGE_CHARS = 16 * 1024;
 
@@ -12821,8 +12821,33 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
-    const isBlankText = (value: Statement.Fragment) =>
-      sql`length(trim(${value}, ' ' || char(9) || char(10) || char(13))) = 0`;
+    const payloadJson = sql`payload_json`;
+
+    // The text these reads can rely on. A missing, blank, over-long or non-text value is NULL, and
+    // so is every value of a row that is not JSON.
+    const readableText = (path: string, json: Statement.Fragment = payloadJson) => {
+      const value = sql`json_extract(${json}, ${path})`;
+      return sql`CASE
+        WHEN NOT json_valid(${json}) THEN NULL
+        WHEN json_type(${json}, ${path}) = 'text'
+          AND length(${value}) <= ${ACTIVITY_TEXT_CHARS_MAX}
+          AND length(trim(${value}, ${JAVASCRIPT_TRIM_WHITESPACE})) > 0
+        THEN ${value}
+      END`;
+    };
+
+    // Optional text may be missing. Text that is there and cannot be read must not pass for missing.
+    const hasUnreadableText = (path: string, json: Statement.Fragment = payloadJson) => sql`CASE
+      WHEN NOT json_valid(${json}) THEN 1
+      WHEN COALESCE(json_type(${json}, ${path}), 'null') = 'null' THEN 0
+      ELSE ${readableText(path, json)} IS NULL
+    END`;
+
+    // Delegated chats are app-owned tasks too, without a command. A row that is not JSON may be either.
+    const mayBeCommandTask = sql`CASE
+      WHEN json_valid(payload_json) THEN COALESCE(json_type(payload_json, '$.command'), 'null') != 'null'
+      ELSE 1
+    END`;
 
     // Empty input is valid here: ACP, Pi and Muse store it when a command sends none.
     // getThreadScratchActivity still treats blank input as unknown.
@@ -12889,32 +12914,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             capped: exceeded || (yield* hasMalformedCommand(threadId)),
           };
         }),
-        commandTasks: sql<{ readonly isInvalid: number; readonly cwd: string | null }>`
-          SELECT DISTINCT is_invalid AS isInvalid, cwd
-          FROM (
-            SELECT
-              CASE
-                WHEN NOT json_valid(payload_json) THEN 1
-                WHEN COALESCE(json_type(payload_json, '$.command.cwd'), 'null') NOT IN ('text', 'null') THEN 1
-                WHEN ${isBlankText(sql`json_extract(payload_json, '$.command.cwd')`)} THEN 1
-                ELSE 0
-              END AS is_invalid,
-              CASE
-                WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.command.cwd')
-              END AS cwd
-            FROM orchestration_v2_projection_subagents
-            WHERE thread_id = ${threadId}
-              AND origin = 'app_owned'
-          )
-          WHERE is_invalid = 1 OR cwd IS NOT NULL
+        commandTasks: sql<{ readonly cwd: string | null }>`
+          SELECT DISTINCT ${readableText("$.command.cwd")} AS cwd
+          FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${threadId}
+            AND origin = 'app_owned'
+            AND ${mayBeCommandTask}
         `,
       }).pipe(
         Effect.map(({ writes, commandTasks }) => ({
           commands: writes.commands,
-          commandTaskFolders: commandTasks.flatMap((row) =>
-            row.isInvalid === 1 || row.cwd === null ? [] : [row.cwd],
-          ),
-          capped: writes.capped || commandTasks.some((row) => row.isInvalid === 1),
+          commandTaskFolders: commandTasks.flatMap(({ cwd }) => (cwd === null ? [] : [cwd])),
+          capped: writes.capped || commandTasks.some(({ cwd }) => cwd === null),
         })),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
@@ -12929,66 +12940,43 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             WHERE thread_id = ${threadId} AND type = 'file_change' AND json_valid(payload_json)
           ),
           changes AS (
-            SELECT change.value, change.type FROM change_items,
+            SELECT change.value FROM change_items,
               json_each(change_items.payload_json, '$.changes') AS change
-            WHERE json_type(change_items.payload_json, '$.changes') = 'array'
           )
           SELECT path FROM (
-            SELECT json_extract(payload_json, '$.fileName') AS path FROM change_items
+            SELECT ${readableText("$.fileName")} AS path FROM change_items
             UNION
-            SELECT CASE WHEN type = 'object' THEN json_extract(value, '$.path') ELSE value END
-            FROM changes
+            SELECT ${readableText("$.path", sql`value`)} FROM changes
             UNION
-            SELECT CASE WHEN type = 'object' THEN json_extract(value, '$.oldPath') END FROM changes
+            SELECT ${readableText("$.oldPath", sql`value`)} FROM changes
           )
-          WHERE typeof(path) = 'text'
+          WHERE path IS NOT NULL
           LIMIT ${EDITED_FILES_LIMIT + 1}
         `,
-        invalidRows: sql<{ readonly count: number }>`
-          SELECT COUNT(*) AS count
+        invalidRows: sql<{ readonly found: number }>`
+          SELECT 1 AS found
           FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${threadId}
             AND type = 'file_change'
-            AND (
-              NOT json_valid(payload_json)
-              OR COALESCE(json_type(payload_json, '$.fileName'), '') != 'text'
-              OR ${isBlankText(sql`json_extract(payload_json, '$.fileName')`)}
-              OR (
-                json_type(payload_json, '$.changes') IS NOT NULL
-                AND json_type(payload_json, '$.changes') NOT IN ('array', 'null')
+            AND CASE
+              WHEN ${readableText("$.fileName")} IS NULL THEN 1
+              WHEN COALESCE(json_type(payload_json, '$.changes'), 'null') = 'null' THEN 0
+              WHEN json_type(payload_json, '$.changes') != 'array' THEN 1
+              ELSE EXISTS (
+                SELECT 1
+                FROM json_each(payload_json, '$.changes') AS change
+                WHERE ${readableText("$.path", sql`change.value`)} IS NULL
+                  OR ${hasUnreadableText("$.oldPath", sql`change.value`)}
               )
-              OR (
-                json_type(payload_json, '$.changes') = 'array'
-                AND EXISTS (
-                  SELECT 1
-                  FROM json_each(payload_json, '$.changes') AS change
-                  WHERE (
-                    change.type = 'object'
-                    AND (
-                      COALESCE(json_type(change.value, '$.path'), '') != 'text'
-                      OR ${isBlankText(sql`json_extract(change.value, '$.path')`)}
-                      OR (
-                        json_type(change.value, '$.oldPath') IS NOT NULL
-                        AND json_type(change.value, '$.oldPath') NOT IN ('text', 'null')
-                      )
-                    )
-                  )
-                  OR (
-                    change.type = 'text'
-                    AND ${isBlankText(sql`change.value`)}
-                  )
-                  OR (change.type NOT IN ('object', 'text'))
-                )
-              )
-            )
+            END
+          LIMIT 1
         `,
       }).pipe(
         Effect.map(({ paths, invalidRows }): ProjectionThreadEditedFiles => {
           const exceeded = paths.length > EDITED_FILES_LIMIT;
-          const hasInvalid = (invalidRows[0]?.count ?? 0) > 0;
           return {
             paths: (exceeded ? paths.slice(0, EDITED_FILES_LIMIT) : paths).map((row) => row.path),
-            capped: exceeded || hasInvalid,
+            capped: exceeded || invalidRows.length > 0,
           };
         }),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
@@ -12999,191 +12987,72 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     ) =>
       Effect.all({
         turnItems: sql<{
-          readonly type: string;
-          readonly valid: number;
-          readonly inputType: string | null;
-          readonly commandInput: string | null;
-          readonly cwdType: string | null;
-          readonly commandCwd: string | null;
-          readonly toolName: unknown;
+          readonly unreadable: number;
+          readonly command: string | null;
+          readonly cwd: string | null;
+          readonly toolName: string | null;
           readonly toolInputJson: string | null;
-          readonly toolInputOversized: number;
         }>`
           SELECT
-            type,
-            json_valid(payload_json) AS valid,
+            CASE type
+              WHEN 'command_execution' THEN ${hasUnreadableText("$.cwd")}
+              ELSE ${hasUnreadableText("$.toolName")}
+            END AS unreadable,
+            CASE type WHEN 'command_execution' THEN ${readableText("$.input")} END AS command,
+            CASE type WHEN 'command_execution' THEN ${readableText("$.cwd")} END AS cwd,
+            CASE type WHEN 'dynamic_tool' THEN ${readableText("$.toolName")} END AS toolName,
             CASE
-              WHEN json_valid(payload_json) AND type = 'command_execution'
-                THEN typeof(json_extract(payload_json, '$.input'))
-              ELSE NULL
-            END AS inputType,
-            CASE
-              WHEN json_valid(payload_json)
-                AND type = 'command_execution'
-                AND length(json_extract(payload_json, '$.input')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
-                THEN json_extract(payload_json, '$.input')
-              ELSE NULL
-            END AS commandInput,
-            CASE
-              WHEN json_valid(payload_json) AND type = 'command_execution'
-                THEN json_type(payload_json, '$.cwd')
-              ELSE NULL
-            END AS cwdType,
-            CASE
-              WHEN json_valid(payload_json)
-                AND type = 'command_execution'
-                AND json_type(payload_json, '$.cwd') = 'text'
-                AND length(json_extract(payload_json, '$.cwd')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
-                THEN json_extract(payload_json, '$.cwd')
-              ELSE NULL
-            END AS commandCwd,
-            CASE
-              WHEN json_valid(payload_json) AND type = 'dynamic_tool'
-                THEN json_extract(payload_json, '$.toolName')
-              ELSE NULL
-            END AS toolName,
-            CASE
-              WHEN json_valid(payload_json)
-                AND type = 'dynamic_tool'
-                AND length(COALESCE(payload_json -> '$.input', 'null')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
+              WHEN type != 'dynamic_tool' OR NOT json_valid(payload_json) THEN NULL
+              WHEN length(COALESCE(payload_json -> '$.input', 'null')) <= ${ACTIVITY_TEXT_CHARS_MAX}
                 THEN COALESCE(payload_json -> '$.input', 'null')
-              ELSE NULL
-            END AS toolInputJson,
-            CASE
-              WHEN json_valid(payload_json)
-                AND type = 'dynamic_tool'
-                AND length(COALESCE(payload_json -> '$.input', 'null')) > ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
-                THEN 1
-              ELSE 0
-            END AS toolInputOversized
+            END AS toolInputJson
           FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${threadId}
             AND type IN ('command_execution', 'dynamic_tool')
           LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}
         `,
-        commandTasks: sql<{
-          readonly valid: number;
-          readonly cwdType: string | null;
-          readonly cwd: string | null;
-          readonly commandType: string | null;
-          readonly command: string | null;
-          readonly oversized: number;
-        }>`
+        commandTasks: sql<{ readonly command: string | null; readonly cwd: string | null }>`
           SELECT
-            json_valid(payload_json) AS valid,
-            CASE
-              WHEN json_valid(payload_json)
-                THEN json_type(payload_json, '$.command.cwd')
-              ELSE NULL
-            END AS cwdType,
-            CASE
-              WHEN json_valid(payload_json)
-                AND json_type(payload_json, '$.command.cwd') = 'text'
-                AND length(json_extract(payload_json, '$.command.cwd')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
-                THEN json_extract(payload_json, '$.command.cwd')
-              ELSE NULL
-            END AS cwd,
-            CASE
-              WHEN json_valid(payload_json)
-                THEN json_type(payload_json, '$.command.command')
-              ELSE NULL
-            END AS commandType,
-            CASE
-              WHEN json_valid(payload_json)
-                AND json_type(payload_json, '$.command.command') = 'text'
-                AND length(json_extract(payload_json, '$.command.command')) <= ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
-                THEN json_extract(payload_json, '$.command.command')
-              ELSE NULL
-            END AS command,
-            CASE
-              WHEN json_valid(payload_json)
-                AND json_type(payload_json, '$.command.command') = 'text'
-                AND length(json_extract(payload_json, '$.command.command')) > ${SCRATCH_ACTIVITY_INPUT_CHARS_MAX}
-                THEN 1
-              ELSE 0
-            END AS oversized
+            ${readableText("$.command.command")} AS command,
+            ${readableText("$.command.cwd")} AS cwd
           FROM orchestration_v2_projection_subagents
           WHERE thread_id = ${threadId}
             AND origin = 'app_owned'
-            AND (NOT json_valid(payload_json) OR json_type(payload_json, '$.command') = 'object')
+            AND ${mayBeCommandTask}
           LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}
         `,
       }).pipe(
         Effect.map(({ turnItems, commandTasks }): ProjectionScratchActivity => {
-          const turnItemsExceeded = turnItems.length > SCRATCH_ACTIVITY_ITEMS_LIMIT;
-          const commandTasksExceeded = commandTasks.length > SCRATCH_ACTIVITY_ITEMS_LIMIT;
-          let capped = turnItemsExceeded || commandTasksExceeded;
-          const boundedTurnItems = turnItemsExceeded
-            ? turnItems.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)
-            : turnItems;
-          const boundedCommandTasks = commandTasksExceeded
-            ? commandTasks.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)
-            : commandTasks;
+          let capped =
+            turnItems.length > SCRATCH_ACTIVITY_ITEMS_LIMIT ||
+            commandTasks.length > SCRATCH_ACTIVITY_ITEMS_LIMIT;
           const commandExecutions: Array<{
             readonly command: string;
             readonly cwd: string | null;
           }> = [];
-          const commandTaskFolders = new Set<string>();
           const dynamicTools: Array<{
             readonly toolName: string | null;
             readonly inputJson: string;
           }> = [];
-          for (const item of boundedTurnItems) {
-            if (item.valid !== 1) {
+          for (const item of turnItems.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)) {
+            if (item.unreadable === 1) {
               capped = true;
-              continue;
-            }
-            if (item.type === "command_execution") {
-              const badCwd =
-                item.cwdType !== null &&
-                item.cwdType !== "null" &&
-                (item.cwdType !== "text" ||
-                  item.commandCwd === null ||
-                  item.commandCwd.trim().length === 0);
-              if (
-                item.inputType !== "text" ||
-                item.commandInput === null ||
-                item.commandInput.trim().length === 0 ||
-                badCwd
-              ) {
-                capped = true;
-              } else {
-                commandExecutions.push({ command: item.commandInput, cwd: item.commandCwd });
-                if (item.commandCwd !== null) commandTaskFolders.add(item.commandCwd);
-              }
-            } else if (item.type === "dynamic_tool") {
-              if (item.toolInputOversized === 1 || item.toolInputJson === null) {
-                capped = true;
-              } else {
-                dynamicTools.push({
-                  toolName: typeof item.toolName === "string" ? item.toolName : null,
-                  inputJson: item.toolInputJson,
-                });
-              }
+            } else if (item.command !== null) {
+              commandExecutions.push({ command: item.command, cwd: item.cwd });
+            } else if (item.toolInputJson !== null) {
+              dynamicTools.push({ toolName: item.toolName, inputJson: item.toolInputJson });
+            } else {
+              capped = true;
             }
           }
-          for (const task of boundedCommandTasks) {
-            const badTaskCwd =
-              task.cwdType !== null &&
-              task.cwdType !== "null" &&
-              (task.cwdType !== "text" || task.cwd === null || task.cwd.trim().length === 0);
-            const badTaskCommand =
-              task.commandType !== "text" ||
-              task.command === null ||
-              task.command.trim().length === 0;
-            if (task.valid !== 1 || task.oversized === 1 || badTaskCwd || badTaskCommand) {
+          for (const { command, cwd } of commandTasks.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)) {
+            if (command === null || cwd === null) {
               capped = true;
-              continue;
+            } else {
+              commandExecutions.push({ command, cwd });
             }
-            if (task.cwd !== null) commandTaskFolders.add(task.cwd);
-            commandExecutions.push({ command: task.command, cwd: task.cwd });
           }
-          return {
-            capped,
-            commandExecutions,
-            commandTaskFolders: [...commandTaskFolders],
-            dynamicTools,
-          };
+          return { capped, commandExecutions, dynamicTools };
         }),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
