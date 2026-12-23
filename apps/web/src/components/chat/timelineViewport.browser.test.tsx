@@ -80,6 +80,39 @@ describe("attachTimelineViewport", () => {
     expect(sources).toEqual(["command", "command"]);
   });
 
+  it("does not report our own scroll whose event arrives after the hold is released", async () => {
+    await using screen = await render(
+      <div data-testid="timeline" style={{ height: 300, overflowY: "auto" }}>
+        <iframe title="render" sandbox="" srcDoc="<p>frame</p>" style={{ display: "block" }} />
+        <div style={{ height: 1200 }} />
+      </div>,
+      { router: false },
+    );
+    const timeline = screen.getByTestId("timeline").element() as HTMLElement;
+    const scrollTo = (top: number) => {
+      const scrolled = new Promise<void>((resolve) =>
+        timeline.addEventListener("scroll", () => resolve(), { once: true }),
+      );
+      timeline.scrollTop = top;
+      return scrolled;
+    };
+    await scrollTo(600);
+    const viewport = attachTimelineViewport(timeline);
+    const sources: string[] = [];
+    viewport.subscribe((navigation) => sources.push(navigation.source));
+    (screen.getByTitle("render").element() as HTMLIFrameElement).focus({ preventScroll: true });
+
+    const release = viewport.holdProgrammaticScroll();
+    const scrolled = scrollTo(300);
+    release();
+    await scrolled;
+    expect(sources).toEqual([]);
+
+    await scrollTo(200);
+    expect(sources).toEqual(["scroll"]);
+    viewport.dispose();
+  });
+
   it("reports a scrollbar press but not a click on the scroller's empty padding", async () => {
     await using screen = await render(
       <div
