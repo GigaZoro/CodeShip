@@ -169,7 +169,7 @@ const childAgentKilled = once(async () => {
 const crashAfterInterrupt = once(async () => {
   await using chaos = await makeChaosEnvironment();
   const server = await chaos.startServer("previous");
-  const victimId = await chaos.startThread(`victim ${HOLD_DIRECTIVE}`);
+  const { threadId: victimId, runId } = await chaos.startThread(`victim ${HOLD_DIRECTIVE}`);
   const victim = await chaos.waitForEvent("the victim to hold", (e) => e.event === "holding");
   await chaos.startThread(`sentinel ${HOLD_DIRECTIVE}`);
   const sentinel = await chaos.waitForEvent(
@@ -188,6 +188,7 @@ const crashAfterInterrupt = once(async () => {
     "the sentinel to resume and finish",
     (e) => e.event === "done" && e.sessionId === sentinel.sessionId && !before.has(e.pid),
   );
+  await chaos.waitForRestartDecision(runId);
   // The server, not the timing of the agents' logs, says whether the victim has a turn again.
   const victimThread = await chaos.showThread(victimId);
   return { events: chaos.events(), victim, victimThread, interrupted, before };
