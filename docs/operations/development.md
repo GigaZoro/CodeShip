@@ -48,7 +48,7 @@ replay suites and the service built on a changed module run, but not every test 
 It runs exactly those files, and one that its package's config leaves out passes, as
 `vp test run --passWithNoTests` would. It also runs the checks that read other files: the agent context budget when the server is
 affected, and React Compiler coverage for only the changed web and mobile files.
-Except on Windows, it runs the web scenarios a change edits or can break by adding a label ([Scenarios](../internals/15_testing.md#scenarios)).
+Except on Windows, it runs the web scenarios a change edits, and some of those it can break by editing a step they share or by adding a label ([Scenarios](../internals/15_testing.md#scenarios)).
 It maps
 files to packages with [ci-changes.cjs](../../.github/scripts/ci-changes.cjs), as CI does. It
 compares against the closest merge base with any remote's `main`, so a fork whose `main` lags

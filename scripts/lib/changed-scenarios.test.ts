@@ -122,6 +122,25 @@ describe("changedWebScenarios", () => {
     });
   });
 
+  it("takes no step from a property or a local declaration that only has its name", () => {
+    const opensApp = "scripts/scenarios/opens-app.e2e.ts";
+    const files = (seed: string) => ({
+      [STEPS]: `
+const command = () => seedApp("${seed}");
+export const start = (input: { command: string }) => run(input.command, { command: "vp" });
+export const read = ({ command: name }: Input) => ({ name });
+export const boot = () => run({ command });
+`,
+      [ADDS_MACHINE]: web(
+        'import { read, start } from "./app-steps.ts";\nstart({ command: read(input) });',
+      ),
+      [opensApp]: web('import { boot } from "./app-steps.ts";\nawait boot();'),
+    });
+    expect(select(files("one"), files("two"), [STEPS]).run).toEqual([
+      { file: opensApp, reason: `uses command of ${STEPS}, which the change edits` },
+    ]);
+  });
+
   it("counts a label the scenario also gives its own data, since both are then on screen", () => {
     const seeded = "scripts/scenarios/seeded.e2e.ts";
     const text = web(

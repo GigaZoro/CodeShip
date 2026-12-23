@@ -4700,6 +4700,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     }
     console.log('fixture stdout: ' + args[0]);
     console.error('fixture stderr: ' + args[0]);
+    if (process.env.HANG_STEP && args.join(' ').startsWith(process.env.HANG_STEP)) {
+      await new Promise((resolve) => setTimeout(resolve, 600_000));
+    }
     const failing = process.env.FAIL_STEP !== '' && args.join(' ').startsWith(process.env.FAIL_STEP);
     process.exit(failing ? 23 : 0);
   `,
@@ -6547,6 +6550,17 @@ describe.skipIf(isWindowsHost)("web scenarios", () => {
       `exec node ${scriptsPlaywright} install --only-shell chromium`,
       "run --filter @t3tools/scripts scenarios --target=web --retries=1 --video=retain-on-failure --trace=retain-on-failure scenarios/rename.e2e.ts",
     ]);
+  });
+
+  it("ends a hung web scenario at the limit a landing gives its test steps", () => {
+    using project = launcherFixture();
+    project.write("scripts/scenarios/rename.e2e.ts", scenario("await screen.reload();"));
+    const result = project.run("", "", project.source, [], {
+      CHECK_CHANGED_TEST_STEP_MAX: "1",
+      HANG_STEP: "run --filter @t3tools/scripts scenarios",
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toContain("vp web scenarios (1 files)  TIMEOUT  killed after 1s");
   });
 
   it("runs the scenario that names a label the change adds, and none for another edit", () => {

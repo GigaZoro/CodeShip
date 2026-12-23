@@ -2154,8 +2154,8 @@ const LISTED_SCENARIOS = 10;
 
 /**
  * The step that runs a change's web scenarios. They run on macOS and Linux only, so on Windows there
- * is none and `skipped` says what the daily run is left with. `timeoutSeconds` only ends a run e2e
- * itself lost: scripts/e2e.config.ts limits the app's start and each attempt.
+ * is none and `skipped` says what the daily run is left with. scripts/e2e.config.ts limits the app's
+ * start and each attempt, and `timeoutSeconds` the whole step.
  */
 export const webScenarioSteps = (
   scenarios: ReturnType<typeof changedWebScenarios>,
@@ -2499,7 +2499,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     Option.none(),
     "CHECK_CHANGED_TEST_STEP_MAX",
   );
-  const testStepMaxSeconds = Option.getOrElse(testStepBudget, () => TEST_STEP_MAX_SECONDS);
+  // For a step whose length its number of files does not tell: a whole suite, or the web scenarios.
+  const testStepMaxSeconds = testStepTimeoutSeconds(
+    Number.POSITIVE_INFINITY,
+    timeoutSeconds,
+    explicitTimeout,
+    testStepBudget,
+  );
 
   if (input.suites.length > 0) {
     for (const directory of input.suites) {
@@ -2529,7 +2535,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       {
         concurrency,
         ...workerOptions,
-        timeoutSeconds: explicitTimeout ? timeoutSeconds : testStepMaxSeconds,
+        timeoutSeconds: testStepMaxSeconds,
         slotDirectory: yield* hostBudgetDirectory(),
         landing,
         failFast,
@@ -2960,7 +2966,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       after: contents,
     }),
     platform,
-    explicitTimeout ? timeoutSeconds : testStepMaxSeconds,
+    testStepMaxSeconds,
     (args, collect) => vp(args, root, collect),
   );
 

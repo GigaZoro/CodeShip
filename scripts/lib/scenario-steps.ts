@@ -60,6 +60,12 @@ function readModule(file: string, text: string): StepsModule {
   return { source, declared, imported };
 }
 
+/** `x.open`, `{ open: … }` and `const open = …` only name something; `{ open }` refers to a step. */
+const onlyNames = (parent: ts.Node, child: ts.Node) =>
+  !ts.isShorthandPropertyAssignment(parent) &&
+  (("name" in parent && parent.name === child) ||
+    ("propertyName" in parent && parent.propertyName === child));
+
 /** Reads the shared steps in `texts`, parsing each file once. */
 export function scenarioSteps(texts: ReadonlyMap<string, string>) {
   const modules = new Map<string, StepsModule>();
@@ -87,7 +93,9 @@ export function scenarioSteps(texts: ReadonlyMap<string, string>) {
             follow(owner, step.node);
           }
         }
-        ts.forEachChild(node, (child) => follow(module, child));
+        ts.forEachChild(node, (child) => {
+          if (!ts.isIdentifier(child) || !onlyNames(node, child)) follow(module, child);
+        });
       };
       const { source, imported } = read(scenario);
       follow({ source, imported, declared: new Map() }, source);

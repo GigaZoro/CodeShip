@@ -1,12 +1,12 @@
 name: Web scenarios (fork)
 
-# A landing runs only the web scenarios its change edits, or up to ten whose
-# steps it edits or labels it adds (scripts/lib/changed-scenarios.ts), so another
-# behaviour change can still leave a scenario red on main. This runs every web
-# scenario once a day. A run of them all per push would hold the hosted runners
-# that a landing's Windows check waits for: the account has 20, and each push
-# already asks for that many. iOS scenarios need a simulator pool and do not run
-# here.
+# A landing runs the web scenarios its change edits. If they are fewer than ten,
+# it also runs some whose shared steps the change edits or whose labels it adds,
+# up to ten in all (scripts/lib/changed-scenarios.ts). Another behaviour change
+# can still leave a scenario red on main, so this runs every web scenario once a
+# day. A run of them all per push would hold the hosted runners that a landing's
+# Windows check waits for: the account has 20, and each push already asks for
+# that many. iOS scenarios need a simulator pool and do not run here.
 #
 # A shard that finds failures still passes. Verdict runs those files again on a
 # fresh runner and fails only for the ones that fail twice, so a slow runner does
