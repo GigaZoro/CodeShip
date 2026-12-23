@@ -87,6 +87,8 @@ and permission claims match what the protocol can enforce.
   for good. Turning plugins off also hides their skills, and signing the process out hides the
   downloaded ones and makes Codex clone a public marketplace instead. So skill reads launch Codex in
   a folder whose own config turns plugins off, and ask it about the user's folder, which keeps them.
+  The skill list also shows a downloaded plugin that the account has turned off: Codex keeps that
+  switch only in the memory of a process that syncs. A chat still skips the plugin.
 - **Updates run only through a provably owning installer.** Prove ownership from the resolved
   executable path (or use a self-updater that checks its own install); leave ambiguous, pinned, or
   read-only installs (such as Nix) manual-only.

@@ -1,7 +1,9 @@
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
+import { parse } from "smol-toml";
 
 /** Every way a user's launch arguments can turn Codex plugins on. */
 export const PLUGIN_ENABLING_ARGS = [
@@ -13,10 +15,19 @@ export const PLUGIN_ENABLING_ARGS = [
   "--config features.plugins=true",
   "--config=features.plugins=true",
   "-c features={plugins=true}",
+  `-c 'features={"plugins"=true}'`,
+  `-c "features={'plugins'=true}"`,
+  "-c features={hooks=false,plugins=true}",
 ];
 
-const trustedFolder = (folder: string) =>
-  `projects={${JSON.stringify(folder)}={trust_level="trusted"}}`;
+const decodeLaunchConfig = Schema.decodeUnknownSync(
+  Schema.Struct({
+    features: Schema.optionalKey(Schema.Struct({ plugins: Schema.optionalKey(Schema.Boolean) })),
+    projects: Schema.optionalKey(
+      Schema.Record(Schema.String, Schema.Struct({ trust_level: Schema.String })),
+    ),
+  }),
+);
 
 /**
  * Whether a Codex launch starts the plugin sync: `--enable` beats `-c`, which beats a trusted
@@ -32,12 +43,14 @@ export const codexLaunchSyncsPlugins = Effect.fn("codexLaunchSyncsPlugins")(func
     )
   )
     return true;
-  const override = args.findLast((arg) =>
-    /^(?:-c=?|--config=)?features(?:\.plugins=|=\{plugins=)/u.test(arg),
+  const overrides = args.flatMap(
+    (arg) => /^(?:-c=?|--config=)?((?:features(?:\.plugins)?|projects)=.*)$/u.exec(arg)?.[1] ?? [],
   );
-  if (override !== undefined) return !/=false\}?$/u.test(override);
-  if (cwd === undefined) return true;
-  if (!args.includes(trustedFolder(cwd))) return true;
+  const { features, projects } = decodeLaunchConfig(
+    Object.assign({}, ...overrides.map((override) => parse(override))),
+  );
+  if (features?.plugins !== undefined) return features.plugins;
+  if (cwd === undefined || projects?.[cwd]?.trust_level !== "trusted") return true;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const config = yield* fileSystem

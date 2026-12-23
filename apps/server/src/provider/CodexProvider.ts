@@ -55,7 +55,7 @@ import {
   codexAppServerArgsWithoutPlugins,
   resolveCodexLaunchArgs,
 } from "./codexLaunchArgs.ts";
-import { downloadedPluginSkillRoots } from "./codexRemotePluginSkills.ts";
+import { downloadedPluginSkillRoots, isReplacedBundledSkill } from "./codexRemotePluginSkills.ts";
 import { isCodexLoginRejected } from "./CodexLoginRejected.ts";
 import type { CodexInstallation } from "./CodexInstallation.ts";
 import {
@@ -929,18 +929,22 @@ const readCodexSkills = Effect.fn("readCodexSkills")(function* (input: {
 }) {
   const { client, codexHome, cwd, forceReload } = input;
   // An older CLI without these methods still lists every other skill.
-  yield* readDownloadedPluginSkillRoots(client, codexHome, cwd).pipe(
-    Effect.flatMap((extraRoots) => client.request("skills/extraRoots/set", { extraRoots })),
+  const extraRoots = yield* readDownloadedPluginSkillRoots(client, codexHome, cwd).pipe(
+    Effect.tap((extraRoots) => client.request("skills/extraRoots/set", { extraRoots })),
     Effect.timeout(CODEX_CONFIG_PROBE_TIMEOUT_MS),
     Effect.catch((cause) =>
-      Effect.logDebug("Codex could not add downloaded plugins to its skills.", { cause }),
+      Effect.logDebug("Codex could not add downloaded plugins to its skills.", { cause }).pipe(
+        Effect.as<ReadonlyArray<string>>([]),
+      ),
     ),
   );
   const response = yield* client.request("skills/list", {
     cwds: [cwd],
     ...(forceReload ? { forceReload } : {}),
   });
-  return parseCodexSkillsListResponse(response, cwd);
+  return parseCodexSkillsListResponse(response, cwd).filter(
+    ({ path }) => !isReplacedBundledSkill(path, extraRoots),
+  );
 });
 
 // Codex runs git (ssh for ssh URLs) for plugin marketplaces at launch and exits without waiting

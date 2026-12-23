@@ -1,5 +1,12 @@
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 
+import {
+  basicTomlString,
+  inlineToml,
+  isTomlTable,
+  parseOverrideValue,
+} from "./codexOverrideToml.ts";
+
 const T3CODE_CODEX_LAUNCH_ARGS_ENV = "T3CODE_CODEX_LAUNCH_ARGS";
 
 export const resolveCodexLaunchArgs = (
@@ -84,22 +91,28 @@ const filterLaunchArgs = (launchArgs: string | undefined, allowed: LaunchArgFilt
 const MCP_LIST_DISABLED_FEATURES = new Set(["apps", "connectors", "plugins"]);
 const EXEC_DISABLED_FEATURES = new Set([...MCP_LIST_DISABLED_FEATURES, "hooks", "codex_hooks"]);
 
-/** Drops each of these flags whose value matches, in the `flag value` and the inline forms. */
-const omitFlagValues = (
+/**
+ * Rewrites the value of each of these flags, in the `flag value` and the inline forms. One rewritten
+ * to nothing goes together with its flag.
+ */
+const rewriteFlagValues = (
   args: ReadonlyArray<string>,
   flags: ReadonlyArray<string>,
-  omits: (value: string) => boolean,
+  rewrite: (value: string) => string | undefined,
 ) =>
-  args.filter((arg, index) => {
-    if (flags.includes(args[index - 1] ?? "")) return !omits(arg);
-    if (flags.includes(arg)) return !omits(args[index + 1] ?? "");
+  args.flatMap((arg, index) => {
+    if (flags.includes(args[index - 1] ?? "")) return rewrite(arg) ?? [];
+    if (flags.includes(arg)) return rewrite(args[index + 1] ?? "") === undefined ? [] : arg;
     const inlineFlag = flags.find((flag) => arg.startsWith(flag));
-    return inlineFlag === undefined || !omits(arg.slice(inlineFlag.length).replace(/^=/u, ""));
+    if (inlineFlag === undefined) return arg;
+    const valueStart = inlineFlag.length + (arg[inlineFlag.length] === "=" ? 1 : 0);
+    const value = rewrite(arg.slice(valueStart));
+    return value === undefined ? [] : arg.slice(0, valueStart) + value;
   });
 
 // Codex can apply explicit --enable flags after trailing -c overrides.
 const omitFeatureEnables = (args: ReadonlyArray<string>, features: ReadonlySet<string>) =>
-  omitFlagValues(args, ["--enable"], (feature) => features.has(feature));
+  rewriteFlagValues(args, ["--enable"], (feature) => (features.has(feature) ? undefined : feature));
 
 const PLUGINS_FEATURE = new Set(["plugins"]);
 
@@ -110,21 +123,38 @@ export const codexAppServerArgsWithoutPlugins = (launchArgs?: string) => [
   "features.plugins=false",
 ];
 
-const turnsPluginsOn = (override: string) =>
-  /^\s*features(?:\.plugins\s*=|\s*=.*\bplugins\s*=)\s*true\b/u.test(override);
+/** A config override without the part that turns plugins on, or nothing when that is all of it. */
+const withoutPluginsTurnedOn = (override: string) => {
+  const equals = override.indexOf("=");
+  const key = override.slice(0, equals).trim();
+  const value = parseOverrideValue(override.slice(equals + 1));
+  if (key === "features.plugins") return value === true ? undefined : override;
+  if (key !== "features" || !isTomlTable(value) || value.plugins !== true) return override;
+  const others = Object.entries(value).filter(([feature]) => feature !== "plugins");
+  return others.length === 0 ? undefined : `features=${inlineToml(Object.fromEntries(others))}`;
+};
+
+/**
+ * On Windows npm's `codex.cmd` parses its arguments twice, which breaks a folder like `Tom & Jerry`
+ * in a basic TOML string. A literal one survives, but holds no apostrophe or control character.
+ */
+const trustFolderOverride = (folder: string) =>
+  /['\p{Cc}]/u.test(folder)
+    ? `projects={${basicTomlString(folder)}={trust_level="trusted"}}`
+    : `projects={'${folder}'={trust_level='trusted'}}`;
 
 /**
  * Launch args for an app server that follows the config of `folder`, which decides about plugins.
  * An arg that turns them on would beat it. Codex reads a folder's config only once it is trusted.
  */
 export const codexAppServerArgsForFolder = (folder: string, launchArgs?: string) => [
-  ...omitFlagValues(
+  ...rewriteFlagValues(
     omitFeatureEnables(codexAppServerArgs(launchArgs), PLUGINS_FEATURE),
     ["--config", "-c"],
-    turnsPluginsOn,
+    withoutPluginsTurnedOn,
   ),
   "-c",
-  `projects={${JSON.stringify(folder)}={trust_level="trusted"}}`,
+  trustFolderOverride(folder),
 ];
 
 export const codexExecLaunchArgs = (launchArgs?: string) =>

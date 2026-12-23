@@ -279,7 +279,7 @@ it.effect.each(probes)("starts Codex for a $name without its plugin sync", ({ pr
       "-c",
       "model=gpt-test",
       "-c",
-      `projects={${JSON.stringify(cwd)}={trust_level="trusted"}}`,
+      `projects={'${cwd}'={trust_level='trusted'}}`,
     ]);
 
     const syncs: Record<string, boolean> = {};
@@ -342,10 +342,10 @@ it.effect.each([
     yield* addPlugin("openai-curated-remote/figma", "10.0.0", true);
     yield* addPlugin("openai-curated-remote/notion", "10.0.0", true);
     yield* addPlugin("openai-curated-remote/notion", "local", true);
-    // Codex lists these itself: one the user installed, one that a curated install replaces.
+    // Codex lists a plugin the user installed itself, and drops this curated one for the account's.
     yield* addPlugin("personal/notes", "1.0.0", false);
-    yield* addPlugin("openai-curated-remote/linear", "1.0.0", true);
     yield* addPlugin("openai-curated/linear", "1.0.0", false);
+    yield* addPlugin("openai-curated-remote/linear", "1.0.0", true);
     if (auth) yield* addFile(path.join(codexHome, "auth.json"), auth);
 
     const answers: Record<string, unknown> = {
@@ -363,9 +363,74 @@ it.effect.each([
       lists
         ? [
             path.join(cache, "openai-curated-remote", "figma", "10.0.0", "skills"),
+            path.join(cache, "openai-curated-remote", "linear", "1.0.0", "skills"),
             path.join(cache, "openai-curated-remote", "notion", "local", "skills"),
           ]
         : [],
+    );
+  }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerProbe)),
+);
+
+const bundled = (home: string, plugin: string) =>
+  `${home}/plugins/cache/openai-bundled/${plugin}/1.0.0/skills/build/SKILL.md`;
+
+it.effect.each([
+  {
+    name: "the account has its own",
+    home: "/h",
+    lists: ["visualize", "browser"],
+  },
+  {
+    name: "the account has its own, on Windows",
+    home: "C:/h",
+    windows: true,
+    lists: ["visualize", "browser"],
+  },
+  {
+    name: "Codex refuses the account's",
+    home: "/h",
+    setRoots: "error",
+    lists: ["sites", "visualize", "browser"],
+  },
+])("lists the bundled plugins $lists when $name", ({ home, windows, setRoots = {}, lists }) =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const codexHome = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-codex-home-" });
+    const remote = path.join(codexHome, "plugins", "cache", "openai-curated-remote", "sites");
+    yield* fileSystem.makeDirectory(path.join(remote, "2.0.0", "skills"), { recursive: true });
+    yield* fileSystem.writeFileString(path.join(remote, ".codex-remote-plugin-install.json"), "{}");
+
+    const answers: Record<string, unknown> = {
+      "account/read": { account: chatGptAccount, requiresOpenaiAuth: false },
+      "config/read": { config: {}, origins: {} },
+      "skills/extraRoots/set": setRoots,
+      "skills/list": {
+        data: [
+          {
+            cwd: "/alpha",
+            errors: [],
+            skills: ["sites", "visualize", "browser"].map((plugin) => ({
+              name: plugin,
+              path: windows ? bundled(home, plugin).replaceAll("/", "\\") : bundled(home, plugin),
+              enabled: true,
+              description: "",
+              scope: "user",
+            })),
+          },
+        ],
+      },
+    };
+    const { spawner } = makeFakeCodexAppServers((method) => answers[method], codexHome);
+    const skills = yield* probeCodexSkillsForCwd({
+      binaryPath: "codex",
+      cwd: "/alpha",
+      environment: {},
+    }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+    assert.deepStrictEqual(
+      skills.map(({ name }) => name),
+      lists,
     );
   }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.provide(layerProbe)),
 );

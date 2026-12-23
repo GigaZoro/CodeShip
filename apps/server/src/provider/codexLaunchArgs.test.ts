@@ -84,10 +84,49 @@ describe("codexAppServerArgsWithoutPlugins", () => {
 });
 
 describe("codexAppServerArgsForFolder", () => {
-  const folder = String.raw`C:\Users\a "b"\launch`;
-  const trust = ["-c", String.raw`projects={"C:\\Users\\a \"b\"\\launch"={trust_level="trusted"}}`];
+  const folder = String.raw`C:\Users\Tom & Jerry\a^b%PATH%!x`;
+  const trust = ["-c", `projects={'${folder}'={trust_level='trusted'}}`];
 
-  it.each(PLUGIN_ENABLING_ARGS)(
+  it.each([
+    {
+      name: "an apostrophe",
+      path: String.raw`C:\Users\O'Brien`,
+      key: String.raw`"C:\\Users\\O'Brien"`,
+    },
+    { name: "a control character", path: "/a\tb\x7f", key: String.raw`"/a\tb\u007f"` },
+  ])("trusts a folder with $name, which a literal TOML string cannot hold", ({ path, key }) => {
+    NodeAssert.deepStrictEqual(codexAppServerArgsForFolder(path).slice(-2), [
+      "-c",
+      `projects={${key}={trust_level="trusted"}}`,
+    ]);
+  });
+
+  it.each([
+    {
+      launchArgs: "-c features={hooks=false,plugins=true}",
+      kept: ["-c", 'features={"hooks"=false}'],
+    },
+    {
+      launchArgs: `--config "features = {plugins=true, 'hooks'=false}"`,
+      kept: ["--config", 'features={"hooks"=false}'],
+    },
+    { launchArgs: "-cfeatures={hooks=false,plugins=true}", kept: ['-cfeatures={"hooks"=false}'] },
+    { launchArgs: "-c=features={hooks=false,plugins=true}", kept: ['-c=features={"hooks"=false}'] },
+    {
+      launchArgs: "--config=features={plugins=true,a={b=1,c=[2.5]}}",
+      kept: [`--config=features={"a"={"b"=1,"c"=[2.5]}}`],
+    },
+  ])("takes only plugins out of '$launchArgs'", ({ launchArgs, kept }) => {
+    NodeAssert.deepStrictEqual(codexAppServerArgsForFolder(folder, launchArgs), [
+      "app-server",
+      "-c",
+      "thread_unload_delay_secs=0",
+      ...kept,
+      ...trust,
+    ]);
+  });
+
+  it.each(PLUGIN_ENABLING_ARGS.filter((launchArgs) => !launchArgs.includes("hooks")))(
     "drops '%s', which would beat the folder's config",
     (launchArgs) => {
       NodeAssert.deepStrictEqual(
@@ -115,6 +154,10 @@ describe("codexAppServerArgsForFolder", () => {
       "-c",
       "features.plugins_v2=true",
       "-cfeatures={plugins=false}",
+      "-c",
+      "features={plugins_v2=true}",
+      "-c",
+      "model=features.plugins=true",
     ];
     NodeAssert.deepStrictEqual(codexAppServerArgsForFolder(folder, kept.join(" ")), [
       "app-server",

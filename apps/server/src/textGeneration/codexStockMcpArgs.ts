@@ -1,37 +1,20 @@
-import { parse, stringify, type TomlTable, type TomlValue } from "smol-toml";
-
-const isTable = (value: TomlValue | undefined): value is TomlTable =>
-  value !== undefined &&
-  typeof value === "object" &&
-  !Array.isArray(value) &&
-  !(value instanceof Date);
-
-const quoteKey = (name: string) => JSON.stringify(name).replaceAll("\x7f", "\\u007f");
-
-function inlineToml(value: TomlValue): string {
-  if (Array.isArray(value)) return `[${value.map(inlineToml).join(",")}]`;
-  if (isTable(value)) {
-    return `{${Object.entries(value)
-      .map(([key, entry]) => `${quoteKey(key)}=${inlineToml(entry)}`)
-      .join(",")}}`;
-  }
-  return stringify({ v: value }, { numbersAsFloat: true }).slice("v = ".length).trimEnd();
-}
+import {
+  basicTomlString,
+  inlineToml,
+  isTomlTable,
+  parseOverrideValue,
+} from "../provider/codexOverrideToml.ts";
 
 function rootWithDisabledServers(names: ReadonlyArray<string>, rawRoot?: string): string {
   if (rawRoot === undefined)
-    return `mcp_servers={${names.map((name) => `${quoteKey(name)}={enabled=false}`).join(",")}}`;
-  let root: TomlTable = {};
-  try {
-    const value = parse(`v = ${rawRoot}`, { integersAsBigInt: true }).v;
-    if (isTable(value)) root = value;
-  } catch {
-    // Codex treats unparseable override values as scalars, which a subsequent nested override replaces.
-  }
+    return `mcp_servers={${names.map((name) => `${basicTomlString(name)}={enabled=false}`).join(",")}}`;
+  // A nested override replaces a root that Codex reads as plain text.
+  const value = parseOverrideValue(rawRoot);
+  const root = isTomlTable(value) ? value : {};
   const disabled = Object.fromEntries(
     names.map((name) => {
       const server = Object.hasOwn(root, name) ? root[name] : undefined;
-      return [name, { ...(isTable(server) ? server : {}), enabled: false }];
+      return [name, { ...(isTomlTable(server) ? server : {}), enabled: false }];
     }),
   );
   return `mcp_servers=${inlineToml({ ...root, ...disabled })}`;
