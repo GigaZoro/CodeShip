@@ -4993,8 +4993,6 @@ const catalog: MessageCatalog = {
   "Code with your ChatGPT subscription.": "Пишіть код за підпискою ChatGPT.",
   "CodeShip could not confirm that another account's plan covers this workspace.":
     "CodeShip не може підтвердити, що тарифний план іншого облікового запису покриває цей робочий простір.",
-  "CodeShip manages this checkout automatically and will keep it on disk because automatic deletion on thread delete is off. Delete the thread anyway?":
-    "CodeShip керує цією робочою копією автоматично та залишить її на диску, оскільки автоматичне видалення під час видалення чату вимкнено. Усе одно видалити чат?",
   "CodeShip signs this account in with ChatGPT.":
     "CodeShip входить у цей обліковий запис через ChatGPT.",
   codex: "codex",
@@ -9089,6 +9087,8 @@ const catalog: MessageCatalog = {
   "Idle minutes": "Хвилин бездіяльності",
   "Idle minutes must be smaller than session minutes.":
     "Хвилин бездіяльності має бути менше, ніж хвилин сеансу.",
+  "Idle worktrees unload automatically unless cleanup is off for their project.":
+    "Неактивні worktree вивантажуються автоматично, якщо очищення для їхнього проєкту не вимкнено.",
   "If access doesn't update after you allow it, quit and reopen T3.CodeShip, then retry the import.":
     "Якщо доступ не оновився після надання, закрийте й знову відкрийте T3.CodeShip, потім повторіть імпорт.",
   "If it asks you to sign in, choose Sign in on its row.":
@@ -17786,6 +17786,8 @@ const catalog: MessageCatalog = {
   "The workspace folder could not be accessed.":
     "Не вдалося отримати доступ до папки робочого простору.",
   "The workspace is empty.": "Робочий простір порожній.",
+  "The worktree is kept because deleting worktrees with their threads is off in Settings.":
+    "Worktree буде збережено, бо видалення worktree разом із чатами вимкнено в налаштуваннях.",
   "The WSL backend will stop. Threads and projects opened against WSL stay safe inside the distro, but they'll be unavailable in T3.CodeShip until you re-enable WSL.":
     "Бекенд WSL зупиниться. Чати та проєкти, відкриті в WSL, залишаються в безпеці всередині дистрибутива, але будуть недоступні в T3.CodeShip, доки ви знову не ввімкнете WSL.",
   "The ZIP wasn't downloaded. Try again to list its files.":
