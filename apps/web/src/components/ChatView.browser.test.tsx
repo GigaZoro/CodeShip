@@ -8,6 +8,7 @@ import {
   EnvironmentId,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderSessionId,
   RunId,
   ThreadId,
   WS_METHODS,
@@ -53,6 +54,7 @@ import {
   emitThreadSynchronized,
   hasPendingAssetUrl,
   installFakeEnvironment,
+  pendingRequest,
   rejectPendingCommand,
   runningRun,
   threadWithHistory,
@@ -875,6 +877,28 @@ it.each([
     whileSyncing: beforeLine,
     synced: beforeLine,
   });
+});
+
+it("draws the sync line below an approval that has no row of its own", async () => {
+  using _style = applyStylesheet();
+  const working = threadWorking("sync-approval");
+  const request = pendingRequest("sync-approval", "command", {
+    type: "live",
+    providerSessionId: ProviderSessionId.make("sync-approval-session"),
+  });
+  using _environment = installFakeEnvironment([{ ...working, runtimeRequests: [request] }], {
+    holdThreadSync: true,
+  });
+  await using _app = await openSendTest(working.id);
+  const approval = page.getByRole("group", { name: "Command approval" });
+  const syncing = page.getByText("Syncing messages...");
+
+  await expect.element(approval).toBeVisible();
+  await expect.element(syncing).toBeVisible();
+
+  expect(syncing.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(
+    approval.element().getBoundingClientRect().bottom,
+  );
 });
 
 it("offers the restored draft when a send fails while its chat is closed", async () => {

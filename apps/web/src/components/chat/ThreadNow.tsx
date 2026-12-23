@@ -94,7 +94,10 @@ export function ThreadSyncLine({ phase }: { readonly phase: ThreadSyncPhase }) {
   return (
     <div className="relative">
       <div
-        className={cn(lineClassName, "absolute inset-x-0 -top-0.5 pb-0 [&_svg]:size-3")}
+        className={cn(
+          lineClassName,
+          "pointer-events-none absolute inset-x-0 -top-0.5 pb-0 [&_svg]:size-3",
+        )}
         role={phase === "failed" ? "alert" : "status"}
         data-composer-sync-status={phase}
       >

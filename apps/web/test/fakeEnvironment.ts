@@ -35,6 +35,7 @@ import {
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
@@ -408,10 +409,29 @@ export function threadWithHistory(
   return { id, title: `Thread ${name}`, modelSelection, runs, items };
 }
 
+/** A request the agent waits on. Without a timeline item of its own, an approval has no row. */
+export function pendingRequest(
+  name: string,
+  kind: OrchestrationV2RuntimeRequest["kind"],
+  responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
+): OrchestrationV2RuntimeRequest {
+  return {
+    id: RuntimeRequestId.make(`${name}-request`),
+    nodeId: NodeId.make(`${name}-node`),
+    providerTurnId: null,
+    nativeRequestRef: null,
+    kind,
+    status: "pending",
+    responseCapability,
+    createdAt: AT,
+    resolvedAt: null,
+  };
+}
+
 /** A one-turn thread whose agent waits on an answer to one question. */
 export function threadWithQuestion(name: string, question: string): FakeThread {
   const thread = threadWithHistory(name, 1);
-  const requestId = RuntimeRequestId.make(`${name}-request`);
+  const request = pendingRequest(name, "user_input", { type: "message" });
   return {
     ...thread,
     items: [
@@ -419,7 +439,7 @@ export function threadWithQuestion(name: string, question: string): FakeThread {
       {
         ...base(thread.id, RunId.make(`${name}-run-0`), `${name}-question`, 2),
         type: "user_input_request",
-        requestId,
+        requestId: request.id,
         responseMode: "message",
         questions: [
           {
@@ -433,19 +453,7 @@ export function threadWithQuestion(name: string, question: string): FakeThread {
         ],
       },
     ],
-    runtimeRequests: [
-      {
-        id: requestId,
-        nodeId: NodeId.make(`${name}-node`),
-        providerTurnId: null,
-        nativeRequestRef: null,
-        kind: "user_input",
-        status: "pending",
-        responseCapability: { type: "message" },
-        createdAt: AT,
-        resolvedAt: null,
-      },
-    ],
+    runtimeRequests: [request],
   };
 }
 
