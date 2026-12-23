@@ -87,6 +87,7 @@ import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
 import { checkError, type CheckFix } from "../../../../scripts/lib/check-error.ts";
 import { matchesFilesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
 import {
+  canGiveGroup,
   inspectPosixMetadata,
   octalMode,
 } from "../../../../scripts/lib/posix-worktree-metadata.ts";
@@ -753,10 +754,12 @@ export const readReleasedBranchBase = Effect.fn("WorktreeRelease.readBranchBase"
       });
     return values[0]!;
   });
-  const [name, ref, legacyName] = yield* Effect.all(
-    [read("t3-merge-base"), read("t3-merge-base-ref"), read("gh-merge-base")],
-    { concurrency: "unbounded" },
-  );
+  // One at a time, so that a retry names the same key when several are wrong.
+  const [name, ref, legacyName] = yield* Effect.all([
+    read("t3-merge-base"),
+    read("t3-merge-base-ref"),
+    read("gh-merge-base"),
+  ]);
   return { name, ref, ...(legacyName ? { legacyName } : {}) };
 });
 
@@ -1440,13 +1443,22 @@ const outOfSpaceRemedy = (error: unknown, retrySame: string) => {
 };
 
 /**
- * Gives an entry the owner of its saved copy. An account can only use groups that it is in: a copy
- * in any other took that group from the T3 home, so the change belongs there.
+ * Makes an entry and its saved copy agree on their owner. A copy in a group that this account
+ * cannot give to the entry took it from the T3 home. The home can take the entry's group instead,
+ * unless the account is not in that one either or the user differs as well.
  */
-const ownerRemedy = (shown: string, owner: string, retryMoved: string) =>
-  process.geteuid?.() === 0 || process.getgroups?.().includes(Number(owner.split(":")[1]))
-    ? `Change the owner of ${shown} to ${owner} with chown -h, or move it outside the checkout, then ${retryMoved}.`
-    : `Change the group of the T3 home release directory to ${process.getegid?.()} with chgrp, or move ${shown} outside the checkout, then ${retryMoved}.`;
+const ownerRemedy = (
+  shown: string,
+  { owner, currentOwner }: { readonly owner: string; readonly currentOwner: string | undefined },
+  retryMoved: string,
+) => {
+  if (canGiveGroup(owner))
+    return `Change the owner of ${shown} to ${owner} with chown -h, or move it outside the checkout, then ${retryMoved}.`;
+  const [user, group] = currentOwner?.split(":") ?? [];
+  return currentOwner !== undefined && user === owner.split(":")[0] && canGiveGroup(currentOwner)
+    ? `Change the group of the T3 home release directory to ${group} with chgrp, or move ${shown} outside the checkout, then ${retryMoved}.`
+    : `Move ${shown} outside the checkout, then ${retryMoved}.`;
+};
 
 /**
  * The step that clears a failure on an entry or on its saved copy. Moving the entry outside the
@@ -1476,7 +1488,8 @@ const entryRemedy = (
   const clearing = fix("clearing");
   if (clearing !== undefined) return `Clear the ${clearing} on ${place}${orMove}`;
   const owner = fix("owner");
-  if (owner !== undefined) return ownerRemedy(shown, owner, retryMoved);
+  if (owner !== undefined)
+    return ownerRemedy(shown, { owner, currentOwner: fix("currentOwner") }, retryMoved);
   const outOfSpace = outOfSpaceRemedy(error, retrySame);
   if (outOfSpace !== undefined) return outOfSpace;
   const code = errorErrnoCode(error);
@@ -2036,7 +2049,7 @@ async function verifySavedDirectories(
           cwd: directory,
           encoding: "buffer",
         });
-      const [original, backup] = await Promise.all([
+      const [original, backup] = await allCompleted([
         readValues(cwd, stamped),
         readValues(saved, stamped),
       ]).catch((cause: unknown) => {
@@ -2614,7 +2627,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                       NodeFSP.chmod(target, mode),
                     );
                   }
-                  const [current, savedStat] = await Promise.all([
+                  const [current, savedStat] = await allCompleted([
                     checkoutStep("re-inspect directory", relative, () =>
                       NodeFSP.lstat(source, { bigint: true }),
                     ),
@@ -2650,11 +2663,12 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                   }
                   if (current.uid !== savedStat.uid || current.gid !== savedStat.gid) {
                     const owner = `${savedStat.uid}:${savedStat.gid}`;
+                    const currentOwner = `${current.uid}:${current.gid}`;
                     throw new InventoryIssue({
                       check: "directory-owner",
                       relativePath: relative,
-                      detail: `directory owner ${current.uid}:${current.gid} on ${shown} differs from backup owner ${owner}`,
-                      remedy: ownerRemedy(shown, owner, retryClear),
+                      detail: `directory owner ${currentOwner} on ${shown} differs from backup owner ${owner}`,
+                      remedy: ownerRemedy(shown, { owner, currentOwner }, retryClear),
                     });
                   }
                 }),
@@ -3006,7 +3020,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
           },
           catch: releaseIoError("read worktree paths", database),
         });
-        const matches = yield* Effect.forEach(
+        const checked = yield* Effect.forEach(
           paths,
           ({ storedPath }) =>
             Effect.gen(function* () {
@@ -3017,9 +3031,12 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
               if ((yield* releaseReceiptPath(storedPath)) !== cwd)
                 return yield* hold("A thread points to an alias of the checkout directory itself.");
               return storedPath;
-            }),
+            }).pipe(Effect.exit),
           { concurrency: 16 },
         );
+        // Every path is checked before the first refusal in the list is reported, so a retry
+        // gives the same one.
+        const matches = yield* Effect.all(checked);
         const matchingPaths = yield* encodeCheckoutPaths(
           matches.filter((spelling) => spelling !== null),
         );

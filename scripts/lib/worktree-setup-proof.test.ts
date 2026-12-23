@@ -5,7 +5,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { isDarwinHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
-import { expect, it, onTestFinished } from "vite-plus/test";
+import { expect, it, onTestFinished, vi } from "vite-plus/test";
 import * as setup from "./worktree-setup-proof.ts";
 import { inspectPosixMetadata, TrackedMetadataRefusal } from "./posix-worktree-metadata.ts";
 
@@ -113,6 +113,8 @@ it.skipIf(isWindowsHost)(
     }
   },
 );
+
+const run = NodeUtil.promisify(NodeChildProcess.execFile);
 
 // A checkout under umask 0022 whose tracked files are `names`, all regular and plain.
 async function trackedCheckout(names: readonly string[], folder = "checkout") {
@@ -340,6 +342,49 @@ it.skipIf(isWindowsHost)("names the modes Git creates under the server's umask",
     ),
   );
 });
+
+// On macOS a tracked file has the group of the folder that holds the checkout.
+it
+  .runIf(isDarwinHost && process.geteuid?.() !== 0 && new Set(process.getgroups?.()).size > 1)
+  .each([
+    {
+      group: "that its account is in",
+      isMember: true,
+      remedy: (owner: string) => `Change its owner and group to ${owner} with chown -h.`,
+      follow: (file: string, owner: string) => run("/usr/sbin/chown", ["-h", owner, file]),
+    },
+    {
+      group: "that its account is not in",
+      isMember: false,
+      remedy: (owner: string) =>
+        `Its owner and group must be ${owner}, and only root can give it that group. A new copy gets it from its folder: cp -R it to a new name beside it, delete the original, then rename the copy.`,
+      follow: async (file: string) => {
+        const copy = `${file}-copy`;
+        await run("/bin/cp", ["-R", file, copy]);
+        await NodeFSP.rm(file, { recursive: true });
+        await NodeFSP.rename(copy, file);
+      },
+    },
+  ])(
+  "accepts a tracked folder that needs a group $group once its advice is followed",
+  async ({ isMember, remedy, follow }) => {
+    const { temp, root, inspect } = await trackedCheckout(["folder/a.txt"]);
+    const { uid, gid } = await NodeFSP.stat(root);
+    const needed = process.getgroups!().find((group) => group !== gid)!;
+    for (const folder of [temp, root]) await NodeFSP.chown(folder, uid, needed);
+    const groups = vi.spyOn(process, "getgroups").mockReturnValue(isMember ? [gid, needed] : [gid]);
+    onTestFinished(() => groups.mockRestore());
+    const owner = `${uid}:${needed}`;
+
+    await expect(inspect()).rejects.toStrictEqual(
+      new TrackedMetadataRefusal(`unexpected owner or group at "folder". ${remedy(owner)}`),
+    );
+
+    await follow(NodePath.join(root, "folder"), owner);
+    if (isMember) await follow(NodePath.join(root, "folder/a.txt"), owner);
+    await expect(inspect()).resolves.toMatch(/^[a-f0-9]{64}$/);
+  },
+);
 
 it.skipIf(isWindowsHost)("keeps a refusal without a known fix a plain error", async () => {
   const checkout = await trackedCheckout(["a.txt"]);

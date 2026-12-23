@@ -5,8 +5,9 @@
 export interface CheckFix {
   /** What to clear from the entry. */
   readonly clearing?: string;
-  /** The `uid:gid` that the entry needs. */
+  /** The `uid:gid` that the entry needs, and the one it has. */
   readonly owner?: string;
+  readonly currentOwner?: string;
   /** The program that could not do the check. */
   readonly tool?: string;
   /** The system error whose step applies. For one without a step of its own, the entry has to go. */

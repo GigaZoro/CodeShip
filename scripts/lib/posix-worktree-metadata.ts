@@ -460,7 +460,7 @@ def copy_file(source, st, parent, name, provenance, mode=None):
         # The folder can pass its own group on to a copy.
         new = os.fstat(target)
         require((st.st_uid, st.st_gid) == (new.st_uid, new.st_gid), "owned by another account or group",
-                owner="%d:%d" % (new.st_uid, new.st_gid))
+                owner="%d:%d" % (new.st_uid, new.st_gid), currentOwner="%d:%d" % (st.st_uid, st.st_gid))
         remaining = st.st_size
         while remaining:
             data = os.read(source, min(remaining, 128 * 1024))
@@ -618,13 +618,21 @@ interface TrackedMetadataIssue {
 
 const ownCopy = "with its own copy (cp -p it to a new name, then move the copy over it)";
 
+/** Whether this account can give a file the group of `owner`, a `uid:gid`. Only root can use a group it is not in. */
+export const canGiveGroup = (owner: string) =>
+  process.geteuid?.() === 0 || process.getgroups?.().includes(Number(owner.split(":")[1])) === true;
+
 export const octalMode = (mode: number) => mode.toString(8).padStart(4, "0");
 
 // The release refusal and every report of it (CLI, cleanup report, doctor) print this text,
 // so each reason names the step that removes it.
 const trackedMetadataRemedy: Record<string, (issue: TrackedMetadataIssue) => string | undefined> = {
-  "unexpected owner or group": (issue) =>
-    issue.owner && `Change its owner and group to ${issue.owner} with chown -h.`,
+  // Folders are inspected before what they hold, so the folder of a refused entry has the group.
+  "unexpected owner or group": ({ owner }) =>
+    owner &&
+    (canGiveGroup(owner)
+      ? `Change its owner and group to ${owner} with chown -h.`
+      : `Its owner and group must be ${owner}, and only root can give it that group. A new copy gets it from its folder: cp -R it to a new name beside it, delete the original, then rename the copy.`),
   "nonstandard permissions": ({ umask }) =>
     umask === undefined
       ? undefined
@@ -676,6 +684,7 @@ interface FileIssue {
 const fixNames: readonly string[] = [
   "clearing",
   "owner",
+  "currentOwner",
   "tool",
   "code",
 ] satisfies (keyof CheckFix)[];

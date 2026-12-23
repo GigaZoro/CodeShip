@@ -1721,6 +1721,28 @@ it.live(
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
 );
 
+it.live("reports the first wrong checkout path of a thread, not the one refused soonest", () =>
+  Effect.gen(function* () {
+    const fixture = yield* sealedCheckout();
+    const family = yield* checkoutFamilyDatabase(fixture);
+    const alias = NodePath.join(fixture.root, "alias");
+    yield* linkDirectory(fixture.checkout, alias);
+    // The alias is only refused once it is read from disk, and the relative path at once.
+    for (const worktreePath of [alias, "relative/path"]) {
+      family.addThread(worktreePath, familyOwnerId);
+      family.db
+        .prepare(
+          `UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, '$.worktreePath', ?1) WHERE thread_id = ?1`,
+        )
+        .run(worktreePath);
+    }
+
+    expect(failureText(yield* Effect.flip(family.queue()))).toContain(
+      "A thread points to an alias of the checkout directory itself.",
+    );
+  }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
+
 it.live("holds a checkout whose runless provider-native subagents name each other as parents", () =>
   Effect.gen(function* () {
     const fixture = yield* sealedCheckout();
@@ -2563,7 +2585,8 @@ interface SavedFileRefusal {
 
 const posix = !isWindowsHost;
 const root = process.geteuid?.() === 0;
-const otherGroup = (gid: number) => process.getgroups!().find((group) => group !== gid)!;
+const otherGroup = (...gids: number[]) =>
+  process.getgroups!().find((group) => !gids.includes(group))!;
 const moveAway = (fixture: BundleFixture) => () =>
   NodeFSP.rename(fixture.bundle, NodePath.join(fixture.root, "moved.js"));
 /** The system refuses to link the bundle for as long as it is there and `refuses` says so. */
@@ -2646,6 +2669,29 @@ const inspectorDoesNotStart = (code: string) => {
       ? undefined
       : Object.assign(new Error(`spawn /usr/bin/python3 ${code}`), { code });
 };
+
+/** The T3 home has a group that the account is not in, and the checkout has one that it is in. */
+const homeOfAnotherGroup = (
+  changeCheckout: (fixture: BundleFixture) => Promise<unknown>,
+): SavedFileRefusal => ({
+  // Elsewhere a new folder takes the account's own group.
+  runs: isDarwinHost && !root && new Set(process.getgroups?.()).size > 2,
+  cause: async (fixture) => {
+    await changeCheckout(fixture);
+    const { uid, gid } = await NodeFSP.stat(fixture.root);
+    const own = process.getgid!();
+    const home = releaseHome(fixture);
+    await NodeFSP.mkdir(home, { recursive: true });
+    await NodeFSP.chown(home, uid, otherGroup(own, gid));
+    vi.spyOn(process, "getgroups").mockReturnValue([own, gid]);
+    return { follow: () => runFile("/usr/bin/chgrp", [String(gid), home]) };
+  },
+  message: async (fixture) => {
+    const { uid, gid } = await NodeFSP.stat(fixture.root);
+    return `${couldNotInspect}directory owner ${uid}:${gid} on ".t3" differs from backup owner ${uid}:${(await NodeFSP.stat(releaseHome(fixture))).gid}. Change the group of the T3 home release directory to ${gid} with chgrp, or move ".t3" outside the checkout, ${thenRetryMoved}`;
+  },
+  span: { operation: "inventory", check: "directory-owner", path: '".t3"' },
+});
 
 const savedFileRefusals: Record<string, SavedFileRefusal> = {
   "a file the operating system refuses to link": {
@@ -2762,22 +2808,25 @@ const savedFileRefusals: Record<string, SavedFileRefusal> = {
       );
     },
   },
-  "a T3 home whose group its account is not in": {
-    // Elsewhere a new folder takes the account's own group.
+  "a T3 home whose group its account is not in": homeOfAnotherGroup(async () => undefined),
+  "a T3 home whose group its account is not in, for a checkout of its second group":
+    homeOfAnotherGroup(async (fixture) => {
+      const { gid } = await NodeFSP.stat(fixture.root);
+      await runFile("/usr/bin/chgrp", ["-R", String(otherGroup(gid)), fixture.root]);
+    }),
+  "a file whose group and backup group its account is not in": {
+    // Neither group can be given to the other side, so only moving the file is enough.
     runs: isDarwinHost && !root && new Set(process.getgroups?.()).size > 1,
     cause: async (fixture) => {
       const { uid, gid } = await NodeFSP.stat(fixture.root);
-      const home = releaseHome(fixture);
-      await NodeFSP.mkdir(home, { recursive: true });
-      await NodeFSP.chown(home, uid, otherGroup(gid));
-      vi.spyOn(process, "getgroups").mockReturnValue([gid]);
-      return { follow: () => runFile("/usr/bin/chgrp", [String(gid), home]) };
+      await NodeFSP.chown(fixture.bundle, uid, otherGroup(gid));
+      vi.spyOn(process, "getgroups").mockReturnValue([]);
+      return { follow: moveAway(fixture) };
     },
-    message: async (fixture) => {
-      const { uid, gid } = await NodeFSP.stat(fixture.root);
-      return `${couldNotInspect}directory owner ${uid}:${gid} on ".t3" differs from backup owner ${uid}:${(await NodeFSP.stat(releaseHome(fixture))).gid}. Change the group of the T3 home release directory to ${gid} with chgrp, or move ".t3" outside the checkout, ${thenRetryMoved}`;
-    },
-    span: { operation: "inventory", check: "directory-owner", path: '".t3"' },
+    message: notBackedUp(
+      "owned by another account or group",
+      `Move "dist/bundle.js" outside the checkout, ${thenRetryMoved}`,
+    ),
   },
   // macOS stamps each new file. Giving every file a stamp of its own makes the inspector refuse
   // the copy here as it does there.
@@ -3041,7 +3090,8 @@ const systemRefusal = (code: string) => Object.assign(new Error(code), { code })
 const linksRefused = (fixture: BundleFixture, code: string): typeof BackupLinks.Service => ({
   limit: async () => 10n,
   link: async (source, target) => {
-    if (String(source).startsWith(NodePath.dirname(fixture.bundle))) throw systemRefusal(code);
+    if (source !== fixture.bundle && String(source).startsWith(NodePath.dirname(fixture.bundle)))
+      throw systemRefusal(code);
     return NodeFSP.link(source, target);
   },
 });
@@ -3142,7 +3192,8 @@ for (const [kind, { create, holds, lists, check }] of Object.entries(refusedTwin
             retained: retained.map((entry) => /"entry":"[^,]*"/.exec(entry)?.[0]),
           });
         }
-        expect(refusals[0]?.span).toMatchObject({ check });
+        // The entry itself, so a refusal of anything else in the checkout cannot pass for it.
+        expect(refusals[0]?.span).toMatchObject({ check, path: '"dist/one"' });
         expect(refusals[1]).toEqual(refusals[0]);
       }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
   );
