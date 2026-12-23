@@ -106,7 +106,9 @@ export function ThreadNow({
 }): ReactNode {
   return (
     <>
-      <span className="sr-only" role="status" aria-atomic="true">
+      {/* Attention can already be there when the thread opens. A status region that mounts with its
+          text stays silent; an alert is read out. */}
+      <span className="sr-only" role="alert" aria-atomic="true">
         {attention?.announce ?? (typeof attention?.title === "string" ? attention.title : null)}
       </span>
       <span className="sr-only" role="status" aria-atomic="true">
