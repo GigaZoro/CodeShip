@@ -34,6 +34,7 @@ import {
 } from "../extensions/DifferencesControls";
 import { peerTargets, type PeerTarget } from "../extensions/peerTargets";
 import { usePeerReads } from "../extensions/usePeerReads";
+import { useRowChanges } from "../extensions/useRowChanges";
 import {
   MachinePicker,
   ProviderListSkeleton,
@@ -190,6 +191,7 @@ function AddMarketplaceDialog(props: {
   };
   const submit = async (event: FormEvent) => {
     event.preventDefault();
+    if (adding) return;
     const trimmed = source.trim();
     if (!trimmed) {
       setError(t("Enter a GitHub repository, a git URL, or a folder path."));
@@ -237,9 +239,9 @@ function AddMarketplaceDialog(props: {
                 placeholder={"owner/repo"}
                 value={source}
                 maxLength={2048}
-                disabled={adding}
+                readOnly={adding}
                 aria-invalid={error !== null}
-                aria-describedby={`${sourceId}-hint`}
+                aria-describedby={error ? `${sourceId}-hint ${sourceId}-error` : `${sourceId}-hint`}
                 onChange={(event) => {
                   setSource(event.currentTarget.value);
                   setError(null);
@@ -252,17 +254,26 @@ function AddMarketplaceDialog(props: {
                 )}
               </p>
               {error ? (
-                <p role="alert" className="text-destructive-foreground text-xs">
+                <p
+                  id={`${sourceId}-error`}
+                  role="alert"
+                  className="text-destructive-foreground text-xs"
+                >
                   {error}
                 </p>
               ) : null}
             </div>
           </DialogPanel>
           <DialogFooter>
-            <Button type="button" variant="outline" disabled={adding} onClick={() => close(false)}>
+            <Button
+              type="button"
+              variant="outline"
+              aria-disabled={adding}
+              onClick={() => close(false)}
+            >
               {t("Cancel")}
             </Button>
-            <Button type="submit" disabled={adding}>
+            <Button type="submit" aria-disabled={adding}>
               {adding ? <Spinner /> : null}
               {t("Add marketplace")}
             </Button>
@@ -304,7 +315,7 @@ function ProviderPluginsPanel(props: {
   const [lastResult, setLastResult] = useState<ProviderPluginsListResult | null>(null);
   if (plugins.data !== null && plugins.data !== lastResult) setLastResult(plugins.data);
   const result = plugins.data ?? lastResult;
-  const [pending, setPending] = useState<ReadonlySet<string>>(new Set());
+  const rows = useRowChanges(plugins);
   const [refreshing, setRefreshing] = useState(false);
   const [addingMarketplace, setAddingMarketplace] = useState(false);
 
@@ -375,21 +386,11 @@ function ProviderPluginsPanel(props: {
   const marketplaceLabel = (plugin: ProviderPlugin) =>
     marketplaceLabels.get(plugin.marketplace) ?? plugin.marketplace;
 
-  // Commands settle with a result instead of rejecting, so the row always clears.
-  const track = async <A,>(pluginId: string, run: () => Promise<A>) => {
-    setPending((current) => new Set(current).add(pluginId));
-    const outcome = await run();
-    setPending((current) => {
-      const next = new Set(current);
-      next.delete(pluginId);
-      return next;
-    });
-    return outcome;
-  };
-
   const handleInstall = async (plugin: ProviderPlugin) => {
-    const outcome = await track(plugin.id, () =>
-      install({ environmentId, input: { instanceId, pluginId: plugin.id } }),
+    const outcome = await rows.change(
+      plugin.id,
+      () => install({ environmentId, input: { instanceId, pluginId: plugin.id } }),
+      refreshPlugins,
     );
     if (outcome._tag !== "Success") {
       reportFailure(
@@ -399,7 +400,6 @@ function ProviderPluginsPanel(props: {
       );
       return;
     }
-    refreshPlugins();
     const apps = outcome.value.appsNeedingAuth;
     const connectable = apps.find((app) => app.installUrl !== undefined);
     toastManager.add({
@@ -427,8 +427,10 @@ function ProviderPluginsPanel(props: {
     });
   };
   const handleUninstall = async (plugin: ProviderPlugin) => {
-    const outcome = await track(plugin.id, () =>
-      uninstall({ environmentId, input: { instanceId, pluginId: plugin.id } }),
+    const outcome = await rows.change(
+      plugin.id,
+      () => uninstall({ environmentId, input: { instanceId, pluginId: plugin.id } }),
+      refreshPlugins,
     );
     if (outcome._tag !== "Success") {
       reportFailure(
@@ -438,15 +440,16 @@ function ProviderPluginsPanel(props: {
       );
       return;
     }
-    refreshPlugins();
     toastManager.add({
       type: "success",
       title: t("Uninstalled {plugin}", { plugin: pluginLabel(plugin) }),
     });
   };
   const handleSetEnabled = async (plugin: ProviderPlugin, enabled: boolean) => {
-    const outcome = await track(plugin.id, () =>
-      setEnabled({ environmentId, input: { instanceId, pluginId: plugin.id, enabled } }),
+    const outcome = await rows.change(
+      plugin.id,
+      () => setEnabled({ environmentId, input: { instanceId, pluginId: plugin.id, enabled } }),
+      refreshPlugins,
     );
     if (outcome._tag !== "Success") {
       reportFailure(
@@ -454,11 +457,9 @@ function ProviderPluginsPanel(props: {
           ? t("Could not enable {plugin}", { plugin: pluginLabel(plugin) })
           : t("Could not disable {plugin}", { plugin: pluginLabel(plugin) }),
         outcome,
-        FAILURE_FALLBACK,
+        t(FAILURE_FALLBACK),
       );
-      return;
     }
-    refreshPlugins();
   };
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -472,7 +473,7 @@ function ProviderPluginsPanel(props: {
   };
 
   const installedActions = (plugin: ProviderPlugin) => {
-    const busy = pending.has(plugin.id);
+    const busy = rows.isBusy(plugin.id);
     return (
       <>
         {busy ? <Spinner size="sm" tone="muted" /> : null}
@@ -491,8 +492,11 @@ function ProviderPluginsPanel(props: {
                   size="icon-xs"
                   variant="ghost-destructive"
                   aria-label={t("Uninstall {plugin}", { plugin: pluginLabel(plugin) })}
-                  disabled={!canManage || busy}
-                  onClick={() => void handleUninstall(plugin)}
+                  disabled={!canManage}
+                  aria-disabled={busy}
+                  onClick={() => {
+                    if (!busy) void handleUninstall(plugin);
+                  }}
                 >
                   <Trash2Icon />
                 </Button>
@@ -514,15 +518,18 @@ function ProviderPluginsPanel(props: {
     );
   };
   const availableActions = (plugin: ProviderPlugin) => {
-    const busy = pending.has(plugin.id);
+    const busy = rows.isBusy(plugin.id);
     return (
       <Button
         size="compact"
         variant="outline"
-        disabled={!canManage || busy}
+        disabled={!canManage}
+        aria-disabled={busy}
         aria-label={t("Install {plugin}", { plugin: pluginLabel(plugin) })}
         aria-description={[marketplaceLabel(plugin), target.label].filter(Boolean).join(" · ")}
-        onClick={() => void handleInstall(plugin)}
+        onClick={() => {
+          if (!busy) void handleInstall(plugin);
+        }}
       >
         {busy ? <Spinner /> : null}
         {t("Install")}
@@ -551,6 +558,11 @@ function ProviderPluginsPanel(props: {
                   typedAt: Date.now(),
                 })
               }
+              onKeyDown={(event) => {
+                if (event.key !== "Escape" || search.text.length === 0) return;
+                event.preventDefault();
+                setSearch({ text: "", submitted: "", typedAt: null });
+              }}
             />
           </InputGroup>
           <Tooltip>
@@ -560,8 +572,10 @@ function ProviderPluginsPanel(props: {
                   size="icon"
                   variant="outline"
                   aria-label={t("Refresh plugins")}
-                  disabled={refreshing}
-                  onClick={() => void handleRefresh()}
+                  aria-disabled={refreshing}
+                  onClick={() => {
+                    if (!refreshing) void handleRefresh();
+                  }}
                 >
                   {refreshing ? <Spinner /> : <RefreshCwIcon />}
                 </Button>
@@ -736,8 +750,11 @@ function ProviderPluginsPanel(props: {
               <Button
                 variant="outline"
                 className="self-center"
-                disabled={plugins.isPending}
-                onClick={() => setPaging({ query, limit: limit + PROVIDER_PLUGINS_PAGE_SIZE })}
+                aria-disabled={plugins.isPending}
+                onClick={() => {
+                  if (!plugins.isPending)
+                    setPaging({ query, limit: limit + PROVIDER_PLUGINS_PAGE_SIZE });
+                }}
               >
                 {t("Show more")}
               </Button>
