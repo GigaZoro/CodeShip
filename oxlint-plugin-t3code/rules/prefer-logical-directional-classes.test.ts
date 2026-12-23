@@ -17,4 +17,9 @@ describe("t3code/prefer-logical-directional-classes", () => {
   rule.invalid("checks border placement", 'const a = "border-l";');
   rule.invalid("checks individual corners", 'const a = "hover:rounded-tr-md";');
   rule.invalid("checks alignment", 'const a = "text-right";');
+  rule.invalid("checks a leading important mark", 'const a = "sm:!ml-2";');
+  rule.invalid("checks scroll margins", 'const a = "scroll-ml-4";');
+  rule.invalid("checks scroll padding", 'const a = "scroll-pr-4";');
+  rule.invalid("checks floats", 'const a = "float-left";');
+  rule.invalid("checks clears", 'const a = "clear-right";');
 });

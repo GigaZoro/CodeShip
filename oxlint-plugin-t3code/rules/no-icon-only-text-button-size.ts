@@ -9,6 +9,14 @@ function isIcon(node: ESTree.Node): boolean {
   return name.type === "JSXIdentifier" && (name.name === "svg" || name.name.endsWith("Icon"));
 }
 
+function meaningfulChildren(node: ESTree.JSXElement) {
+  return node.children.filter(
+    (child) =>
+      !(child.type === "JSXText" && child.value.trim() === "") &&
+      !(child.type === "JSXExpressionContainer" && child.expression.type === "JSXEmptyExpression"),
+  );
+}
+
 export default defineRule({
   meta: { type: "problem", docs: { description: "Keep icon-only chat buttons square." } },
   create(context) {
@@ -23,7 +31,8 @@ export default defineRule({
         const value =
           size.value?.type === "JSXExpressionContainer" ? size.value.expression : size.value;
         if (value?.type !== "Literal" || value.value !== "xs") return;
-        // A trigger can supply the Button as its render prop and own the icon itself.
+        // A trigger that renders the Button puts its own children, when it has any, in place of
+        // the Button's.
         const attribute =
           node.parent?.type === "JSXExpressionContainer" ? node.parent.parent : null;
         const trigger =
@@ -32,15 +41,8 @@ export default defineRule({
           attribute.parent?.type === "JSXOpeningElement"
             ? attribute.parent.parent
             : null;
-        const content = trigger?.type === "JSXElement" ? trigger.children : node.children;
-        const children = content.filter(
-          (child) =>
-            !(child.type === "JSXText" && child.value.trim() === "") &&
-            !(
-              child.type === "JSXExpressionContainer" &&
-              child.expression.type === "JSXEmptyExpression"
-            ),
-        );
+        const triggerChildren = trigger?.type === "JSXElement" ? meaningfulChildren(trigger) : [];
+        const children = triggerChildren.length > 0 ? triggerChildren : meaningfulChildren(node);
         if (children.length === 1 && isIcon(children[0]!)) {
           context.report({
             node: size,
