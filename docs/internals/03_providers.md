@@ -230,6 +230,14 @@ retains cached models, learned thinking levels, and runtime modes under `status:
 local health checks until a non-empty catalog arrives (only sign-out, disable, or uninstall clears them).
 See [profile isolation](../../apps/server/src/provider/antigravityAuthSupport.ts).
 
+"Antigravity model request stalled with no stream progress" names a symptom: the prompt was silent for
+the stall limit. Look for the cause in the session's own log, the SQLite file
+`antigravity-acp/conversations/<session>.db` in the instance's account profile. Open it read-only and
+read the last rows of its `steps` table, whose payloads are protobuf with readable strings. A
+`step_type` 17 row holding `502 Bad Gateway` and `model is currently unreachable` means the agent could
+not reach Google (an outage there, or this machine's connection), not a fault in the adapter.
+See [the step types](../../apps/server/src/provider/acp/AntigravityTurnOutcome.ts).
+
 ## Provider updates run only through the owning installer
 
 A package manager runs only when the resolved executable's path proves it owns the install. Homebrew
