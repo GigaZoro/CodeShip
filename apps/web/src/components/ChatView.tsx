@@ -2217,7 +2217,8 @@ export default function ChatView(props: ChatViewProps) {
   const threadPanelInlineOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(state, activeThreadRef, "inline", draftId !== null),
   );
-  // Subscribe only to the layout values used outside the canvas.
+  // Selects only the values used outside the canvas, so canvas resizes rerender the chat view only
+  // when the card switches presentation or a preview over the chat's lower half moves its inset.
   const { detailsCardMode: threadPanelPresentation, previewInset } = useStore(
     chatCanvasStore,
     useShallow((state) => {
