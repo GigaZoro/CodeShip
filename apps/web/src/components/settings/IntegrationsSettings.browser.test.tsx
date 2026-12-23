@@ -85,6 +85,18 @@ const projects: Project[] = [
   },
 ];
 
+const deviceTools = vi.hoisted(() => ({ inspectable: false, list: vi.fn() }));
+vi.mock(import("../../state/use-atom-command"), async (original) => {
+  const actual = await original();
+  const { deviceEnvironment } = await import("../../state/device");
+  return {
+    ...actual,
+    useAtomCommand: ((command: never, options: never) => {
+      const run = actual.useAtomCommand(command, options);
+      return command === deviceEnvironment.list ? deviceTools.list : run;
+    }) as never,
+  };
+});
 // Profiles, link target and the advanced rows only work in the desktop app.
 vi.mock(import("../../env"), async (original) => ({ ...(await original()), isElectron: true }));
 vi.mock(import("../../state/environments"), async (original) => ({
@@ -121,6 +133,7 @@ vi.mock(import("../../state/device"), async (original) => ({
       sessions: [],
       onboardingCompleted: false,
       agentAccessEnabled: false,
+      supportsToolInspection: deviceTools.inspectable,
       hubBasePath: "/api/device-hub",
       revision: 0,
     },
@@ -198,6 +211,35 @@ it("guides setup without enabling devices or escalating read-only terminal acces
   expect(hub.element().closest('[data-slot="settings-row"]')).toBe(document.activeElement);
   await expect.element(hub).not.toBeChecked();
   await expect.element(access).not.toBeChecked();
+});
+
+it("keeps the keyboard on Check versions while the check runs", async () => {
+  using cleanup = new DisposableStack();
+  const checked = Promise.withResolvers<void>();
+  deviceTools.inspectable = true;
+  deviceTools.list.mockReturnValue(checked.promise);
+  cleanup.defer(() => {
+    deviceTools.inspectable = false;
+    deviceTools.list.mockReset();
+  });
+  await ensureClientSettingsHydrated();
+  await using screen = await render(
+    <SettingsScopeProvider search={{}} onChange={() => {}}>
+      <BrowserSettingsPanel />
+    </SettingsScopeProvider>,
+    { router: "/settings/browser" },
+  );
+  await screen.getByRole("button", { name: "Device hub: version unknown. Show details" }).click();
+  const check = page.getByRole("button", { name: "Check versions" });
+  (check.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  const checking = page.getByRole("button", { name: "Checking…" });
+  await expect.element(checking).toHaveAttribute("aria-disabled", "true");
+  await expect.element(checking).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(deviceTools.list).toHaveBeenCalledOnce();
+  checked.resolve();
+  await expect.element(check).toHaveFocus();
 });
 
 it("explains a revoked terminal setting while the other machine stays writable", async () => {
