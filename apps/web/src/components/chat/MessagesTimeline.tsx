@@ -918,7 +918,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
   if (nextOpening !== listOpening) setListOpening(nextOpening);
   const listOpenedOn = nextOpening.mounted ? nextOpening.identity : null;
   const viewportRef = useRef<TimelineViewport | null>(null);
-  const activeScrollRequestRef = useRef<Promise<void> | null>(null);
+  const releaseRowJumpRef = useRef<(() => void) | null>(null);
+  const releaseRowJump = () => {
+    releaseRowJumpRef.current?.();
+    releaseRowJumpRef.current = null;
+  };
   const navigateTimeline = () => viewportRef.current?.navigate({ releasesFollow: true });
   const restoreReady = restoringThreadPosition && rows.length > 0;
   // Z: syncs LegendList's scroll position with which thread it shows. The list
@@ -1468,11 +1472,6 @@ const ConversationTimeline = memo(function ConversationTimeline({
     </>
   );
 
-  const initialScrollAtEnd =
-    !findActive && citationRequest === null && rememberedPosition?.atEnd !== false;
-  const shouldCancelInitialScrollOnNavigation = useStableCallback(
-    () => !liveFollowEnabled && initialScrollAtEnd,
-  );
   const registerTimeline = canvas?.registerTimeline;
   const shouldPreserveReadingPosition = useStableCallback(
     () =>
@@ -1501,26 +1500,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
       ? preserveReadingPosition(scrollNode, shouldPreserveReadingPosition)
       : undefined;
     const detachViewport = viewport ? onViewportAttach?.(viewport) : undefined;
-    let hasInitialScroll = initialScrollAtEnd;
-    const stopRememberingRelease = viewport?.onFollowReleased(() => {
-      hasInitialScroll = false;
-      rememberReleasedPosition();
-    });
+    const stopRememberingRelease = viewport?.onFollowReleased(rememberReleasedPosition);
     const stopViewportNavigation = viewport?.subscribe((navigation) => {
       disclosureRevealRef.current = null;
-      // LegendList's own scroller listeners miss body-focused scroll keys, overlay scrollbars,
-      // command scrolls, and non-following initial end scrolls; clear them so MVCP stops anchoring on them.
+      // LegendList's own scroller listeners miss body-focused scroll keys, overlay scrollbars and
+      // command scrolls; a jump left running there keeps its target as the list's scroll anchor.
       if (
-        list &&
-        (navigation.source !== "pointer" || navigation.onScrollbar) &&
-        (activeScrollRequestRef.current !== null ||
-          (hasInitialScroll &&
-            shouldCancelInitialScrollOnNavigation() &&
-            (navigation.source !== "command" || navigation.releasesFollow)))
+        releaseRowJumpRef.current !== null &&
+        (navigation.source !== "pointer" || navigation.onScrollbar)
       ) {
-        activeScrollRequestRef.current = null;
-        hasInitialScroll = false;
-        list.cancelScroll();
+        releaseRowJump();
+        list?.cancelScroll();
       }
     });
     let contentSizeFrame: number | null = null;
@@ -1556,7 +1546,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
       stopPreservingReadingPosition?.();
       stopRememberingRelease?.();
       stopViewportNavigation?.();
-      activeScrollRequestRef.current = null;
+      releaseRowJump();
       if (contentSizeFrame !== null) cancelAnimationFrame(contentSizeFrame);
       if (disclosureRevealFrameRef.current !== null) {
         cancelAnimationFrame(disclosureRevealFrameRef.current);
@@ -1575,32 +1565,24 @@ const ConversationTimeline = memo(function ConversationTimeline({
   });
 
   const scrollToTimelineRow = (rowIndex: number) => {
-    activeScrollRequestRef.current = null;
+    releaseRowJump();
     navigateTimeline();
-    const result = listRef.current?.scrollToIndex({
-      index: rowIndex,
-      animated:
-        !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
-        document.documentElement.dataset.motion !== "off",
-      viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
-    });
-    if (result) {
-      activeScrollRequestRef.current = result;
-      void result.then(
-        () => {
-          if (activeScrollRequestRef.current === result) {
-            activeScrollRequestRef.current = null;
-          }
-          scheduleMinimapRefresh();
-        },
-        () => {
-          if (activeScrollRequestRef.current === result) {
-            activeScrollRequestRef.current = null;
-          }
-        },
-      );
-    }
-    return result;
+    // Unheld, an upward jump under a hovered or focused embedded frame reads as the reader's
+    // own scroll and cancels itself.
+    const releaseHold = viewportRef.current?.holdProgrammaticScroll() ?? null;
+    releaseRowJumpRef.current = releaseHold;
+    return listRef.current
+      ?.scrollToIndex({
+        index: rowIndex,
+        animated:
+          !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+          document.documentElement.dataset.motion !== "off",
+        viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
+      })
+      .finally(() => {
+        if (releaseRowJumpRef.current === releaseHold) releaseRowJump();
+        scheduleMinimapRefresh();
+      });
   };
   const handleJumpToCurrentPrompt = useStableCallback((rowIndex: number) => {
     void scrollToTimelineRow(rowIndex);
@@ -1987,7 +1969,9 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 getItemType={getItemType}
                 renderItem={renderItem}
                 estimatedItemSize={TIMELINE_ESTIMATED_ITEM_SIZE[interfaceDensity]}
-                initialScrollAtEnd={initialScrollAtEnd}
+                initialScrollAtEnd={
+                  !findActive && citationRequest === null && rememberedPosition?.atEnd !== false
+                }
                 // Legend needs a data refresh to mount new pins without a scroll event.
                 dataVersion={`${readyCitationRequest?.key ?? listIdentityKey}:${alwaysRenderKeys.join(",")}`}
                 {...(alwaysRender ? { alwaysRender } : {})}
