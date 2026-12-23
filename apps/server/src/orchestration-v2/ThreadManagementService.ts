@@ -104,7 +104,12 @@ import {
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
-import { typedByPersonInClient } from "./CommandPolicy.ts";
+import {
+  isNativeMaintenanceCommand,
+  startsWorkOfItsOwn,
+  typedByPersonInClient,
+} from "./CommandPolicy.ts";
+import { limitedTurnGoesFirst } from "./LimitRecoveryDecision.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { originalDemandId } from "./demandId.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -1440,6 +1445,29 @@ const make = Effect.gen(function* () {
     return routed === command.modelSelection ? command : { ...command, modelSelection: routed };
   });
 
+  /** Queue admission will hold this message on `instanceId`, so routing must not move it away. */
+  const waitsForLimitedTurn = Effect.fn("ThreadManagementService.waitsForLimitedTurn")(function* (
+    command: OrchestrationV2ServerCommand,
+    thread: OrchestrationV2ThreadShell,
+    instanceId: ProviderInstanceId,
+  ) {
+    if (
+      command.type !== "message.dispatch" ||
+      thread.latestRunId === null ||
+      thread.activeRunId !== null ||
+      typedByPersonInClient(command) ||
+      !startsWorkOfItsOwn(command)
+    )
+      return false;
+    const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
+    const records = yield* orchestrator.getThreadRecords(
+      command.threadId,
+      ["runs", "turnItems", "providerSessions"],
+      { turnItemTypes: ["error"] },
+    );
+    return limitedTurnGoesFirst(records, instanceId, settings, yield* DateTime.now);
+  });
+
   const recoveryAccountFilter = Effect.fn("ThreadManagementService.recoveryAccountFilter")(
     function* (command: Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>) {
       if (
@@ -1651,6 +1679,17 @@ const make = Effect.gen(function* () {
               : thread.modelSelection,
           );
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
+          const stayOn = (kept: ModelSelection) => ({
+            ...command,
+            modelSelection: pinnedModelSelection(kept),
+            requestedModelSelection: autoRequest,
+          });
+          // Admission refuses an Auto message with neither a route owner nor a new decision.
+          if (
+            thread.autoRouteOwnerRunId !== undefined &&
+            (yield* waitsForLimitedTurn(command, thread, owner.instanceId))
+          )
+            return stayOn(owner);
           const recoveryTarget =
             command.type === "message.dispatch" &&
             command.automaticContinuationOfRunId !== undefined &&
@@ -1676,13 +1715,8 @@ const make = Effect.gen(function* () {
                 })
               : ({ kind: "reroute" } as const);
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
-          if (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined) {
-            return {
-              ...command,
-              modelSelection: pinnedModelSelection(checked.selection),
-              requestedModelSelection: autoRequest,
-            };
-          }
+          if (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined)
+            return stayOn(checked.selection);
           if (quotaRouting) {
             // Re-routing a started Auto thread must not carry the previous provider's option IDs
             // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
@@ -1782,6 +1816,7 @@ const make = Effect.gen(function* () {
       const checkLaunch = fresh && command.launchAlreadyRouted !== true;
       // A retried command keeps the account its first attempt chose.
       if (yield* hasReceipt(command.commandId)) return command;
+      if (yield* waitsForLimitedTurn(command, thread, selection.instanceId)) return command;
       if (checkLaunch) {
         const launch = yield* routing.failoverLaunch({
           selection,
@@ -1807,6 +1842,35 @@ const make = Effect.gen(function* () {
                 }),
           };
         }
+      }
+      // A person's message belongs to no scheduled run, even in a chat one started.
+      const reach = AccountRouting.limitReach({
+        auto: false,
+        delegated: isDelegatedAppThread(thread),
+        scheduled: undefined,
+      });
+      // Recovery and scheduled runs choose their own account, and a busy chat's next turn is
+      // rechecked when it leaves the queue.
+      if (
+        started &&
+        command.type === "message.dispatch" &&
+        command.launchAlreadyRouted !== true &&
+        typedByPersonInClient(command) &&
+        thread.activeRunId === null &&
+        reach.kind !== "own_provider" &&
+        !isNativeMaintenanceCommand(command)
+      ) {
+        const launch = yield* routing.failoverLaunch({
+          selection,
+          projectId,
+          cwd: thread.worktreePath,
+          ...(background ? { background: true } : {}),
+          discoverMcpSignIns: false,
+          probeFunding: true,
+          requesterThreadId: input.threadId,
+          recheck: { threadLimited: false, staysOnAccount: false, runtimeMode, reach },
+        });
+        if (launch.failover !== null) return { ...command, modelSelection: launch.selection };
       }
       const activeProviderThread =
         !input.newThread && thread.activeProviderThreadId !== null

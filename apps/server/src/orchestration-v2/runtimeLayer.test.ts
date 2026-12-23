@@ -54,6 +54,8 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
+import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import type { DispatchCommand } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./AccountRouting.ts";
 import {
@@ -2580,6 +2582,402 @@ for (const scenario of [
     );
   });
 }
+
+const sonnet = { instanceId: claudeInstanceId, model: "claude-sonnet-5-5" };
+const queueReachInstances = {
+  [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+  [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+};
+const spentGemini = { instanceId: antigravityInstanceId, model: "gemini-4-neon" };
+const queueReachProviders = Effect.map(DateTime.now, (now): ReadonlyArray<ServerProvider> => {
+  // What Codex and Claude report: only a check in the chat's folder shows whether the plan pays.
+  const codex: ServerProvider = {
+    ...recoveryProviders(now)[0]!,
+    auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+  };
+  // Auto takes a model only where it offers this effort.
+  const model = (slug: string) => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "effort",
+          label: "Effort",
+          type: "select" as const,
+          options: [{ id: "xhigh", label: "Extra high" }],
+        },
+      ],
+    },
+  });
+  return [
+    codex,
+    {
+      ...codex,
+      instanceId: claudeInstanceId,
+      driver: claudeDriver,
+      models: [model("claude-opus-5-5"), model(sonnet.model)],
+    },
+    {
+      ...codex,
+      instanceId: spentGemini.instanceId,
+      driver: antigravityDriver,
+      auth: { status: "authenticated", funding: "included" },
+      models: [model(spentGemini.model)],
+    },
+  ];
+});
+/** Codex and Antigravity are out of usage; Claude has room. */
+const queueReachLimits = Effect.map(DateTime.now, (now) => {
+  const spent = [
+    {
+      refusedAt: DateTime.formatIso(now),
+      resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+    },
+  ];
+  return new Map([
+    [modelSelection.instanceId, spent],
+    [spentGemini.instanceId, spent],
+  ]);
+});
+const seedFallbackTask = Effect.fn(function* (
+  taskId: ScheduledTaskId,
+  projectId: ProjectId,
+  savedFallback: ModelSelection,
+) {
+  const now = yield* DateTime.now;
+  const sql = yield* SqlClient.SqlClient;
+  const columns = yield* sql<{
+    readonly name: string;
+  }>`PRAGMA table_info(scheduled_tasks)`;
+  if (!columns.some((column) => column.name === "fallback_model_selections_json"))
+    yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
+  yield* sql`
+            INSERT INTO scheduled_tasks (
+              task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
+              model_selection_json, fallback_model_selections_json, runtime_mode, interaction_mode,
+              created_by, creation_source, created_at, updated_at, last_run_status, run_count
+            ) VALUES (
+              ${taskId}, 'Inbox', 'Check inbox', 0, '{"type":"interval","everyMs":3600000}',
+              ${projectId}, '{"type":"project"}', ${JSON.stringify(modelSelection)},
+              ${JSON.stringify([savedFallback])}, 'full-access', 'default', 'user', 'web',
+              ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, 'idle', 1
+            )
+          `;
+});
+for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } of [
+  { name: "a chat takes another provider's plan usage", startsOn: "claude-opus-5-5" },
+  {
+    name: "an Auto chat takes another provider's plan usage",
+    auto: true,
+    startsOn: "claude-opus-5-5",
+  },
+  {
+    name: "an Auto chat's restricted review keeps its provider",
+    auto: true,
+    restrictedReview: true,
+  },
+  { name: "a delegated chat keeps its provider", delegated: true },
+  {
+    name: "a scheduled run takes its saved fallback",
+    savedFallback: sonnet,
+    startsOn: sonnet.model,
+  },
+  { name: "a scheduled run waits for its saved fallback", savedFallback: spentGemini },
+] as ReadonlyArray<{
+  readonly name: string;
+  readonly auto?: true;
+  readonly delegated?: true;
+  readonly restrictedReview?: true;
+  readonly savedFallback?: ModelSelection;
+  readonly startsOn?: string;
+}>) {
+  const threadId = ThreadId.make(`queue-reach-${name.replaceAll(/\W+/g, "-")}`);
+  const queueRouting = accountRoutingLayer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest({
+          failoverLimitedThreads: true,
+          autoResumeLimitedThreads: true,
+          providerInstances: queueReachInstances,
+        }).pipe(Layer.orDie),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: queueReachProviders,
+          observedWorkspaceFunding: () => Effect.succeed("included"),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getAutoRoutingConstraints: () => Effect.undefined,
+          getUsageLimitedProviderInstances: () => queueReachLimits,
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({
+          listLoaded: () => Effect.succeedNone,
+          discover: () => Effect.succeedNone,
+        }),
+      ),
+    ),
+  );
+  it.layer(layerTest.pipe(Layer.provide(queueRouting)))("a queued message at a limit", (it) => {
+    it.effect(name, () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          autoResumeLimitedThreads: true,
+          failoverLimitedThreads: true,
+        });
+        const projectId = ProjectId.make(`${threadId}:project`);
+        const now = yield* DateTime.now;
+        yield* seedProject({
+          projectId,
+          title: "Checkout",
+          workspaceRoot: `${process.cwd()}/src`,
+          defaultModelSelection: null,
+          createdAt: DateTime.formatIso(now),
+        });
+        const taskId = ScheduledTaskId.make(`${threadId}:task`);
+        if (savedFallback) {
+          yield* seedFallbackTask(taskId, projectId, savedFallback);
+        }
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId,
+          title: "Limited queue",
+          modelSelection: auto ? { ...modelSelection, quotaAwareAuto: true } : modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+          createdBy: "agent",
+          creationSource: "mcp",
+          ...(delegated
+            ? {
+                linkOrigin: { sessionId: "mcp-session:upstream", label: "Upstream" },
+                delegatedFrom: {
+                  environmentId: EnvironmentId.make("environment:upstream"),
+                  threadId: ThreadId.make("thread:upstream"),
+                  title: "upstream",
+                },
+              }
+            : {}),
+        });
+        if (restrictedReview) {
+          const { thread } = yield* orchestrator.getThreadProjection(threadId);
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:review`),
+                type: "thread.metadata-updated",
+                threadId,
+                occurredAt: now,
+                payload: { ...thread, reviewAssignment: { handle: "review_limited" } },
+              },
+            ],
+          });
+        }
+        for (const [index, type] of (
+          ["start_immediately", "queue_after_active"] as const
+        ).entries())
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:${index}`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:${index}`),
+            ...(savedFallback && type === "queue_after_active" ? { scheduledTaskId: taskId } : {}),
+            text: `Prompt ${index}`,
+            attachments: [],
+            modelSelection,
+            ...(auto
+              ? {
+                  requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+                  autoRoute: autoDecision,
+                }
+              : {}),
+            dispatchMode: { type },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+        const [active, queued] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:end`),
+              type: "run.updated",
+              threadId,
+              runId: active!.id,
+              occurredAt: now,
+              payload: { ...active!, status: "completed", completedAt: now },
+            },
+          ],
+        });
+        yield* orchestrator.resumeQueuedRuns;
+
+        const run = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          ({ id }) => id === queued!.id,
+        );
+        assert.deepEqual(
+          { model: run?.modelSelection.model, waits: run?.queueWaitingForQuota === true },
+          startsOn
+            ? { model: startsOn, waits: false }
+            : { model: modelSelection.model, waits: true },
+        );
+      }),
+    );
+  });
+}
+
+it.layer(layerTest)("a run its provider holds at a limit", (it) => {
+  it.effect.each([
+    ["takes its saved fallback, so the notice hides", sonnet, false],
+    ["waits for its saved fallback, so the notice offers a choice", spentGemini, true],
+  ] as const)("%s, whatever is queued behind it", ([name, savedFallback, waits]) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make(`held-reach-${savedFallback.model}`);
+      const projectId = ProjectId.make(`${threadId}:project`);
+      const taskId = ScheduledTaskId.make(`${threadId}:task`);
+      const now = yield* DateTime.now;
+      yield* seedProject({
+        projectId,
+        title: name,
+        workspaceRoot: process.cwd(),
+        defaultModelSelection: null,
+        createdAt: DateTime.formatIso(now),
+      });
+      yield* seedFallbackTask(taskId, projectId, savedFallback);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId,
+        title: "Held at a limit",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const send = (key: string, message: object) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:${key}`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:${key}`),
+          text: key,
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+          ...message,
+        });
+      yield* send("scheduled", { scheduledTaskId: taskId });
+      const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:running`),
+            type: "run.updated",
+            threadId,
+            occurredAt: now,
+            payload: { ...run!, status: "running", startedAt: now },
+          },
+          {
+            id: EventId.make(`${threadId}:held`),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`${threadId}:held`),
+              type: "error",
+              threadId,
+              runId: run!.id,
+              nodeId: run!.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "running",
+              title: "Usage limit reached",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              failure: {
+                class: "usage_limit",
+                message: "Plan limit reached.",
+                code: "usageLimitExceeded",
+                retryable: null,
+                resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+              },
+            },
+          },
+        ],
+      });
+      yield* send("typed", {
+        modelSelection: sonnet,
+        dispatchMode: { type: "queue_after_active" },
+      });
+
+      const switching = { failoverLimitedThreads: true, providerInstances: queueReachInstances };
+      const recordedLimits = yield* queueReachLimits;
+      const [candidate] = (yield* projections.getLimitRecoveryCandidates({
+        now,
+        autoResume: false,
+        snooze: false,
+        waiting: true,
+      })).filter((row) => row.id === threadId);
+      const move = limitFailoverCommand({
+        thread: candidate!,
+        settings: { ...DEFAULT_SERVER_SETTINGS, ...switching },
+        providers: yield* queueReachProviders,
+        workspaceFundingByModel: new Map([
+          [claudeInstanceId, new Map([["claude-opus-5-5", "included"]])],
+        ]),
+        recordedLimits,
+        mcpSignInsNeeded: new Map(),
+        nowMs: DateTime.toEpochMillis(now),
+      });
+      const shown = yield* AccountRouting.pipe(
+        Effect.flatMap((routing) => routing.threadLimitStand(threadId)),
+        Effect.provide(
+          accountRoutingLayer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest(switching).pipe(Layer.orDie),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: queueReachProviders,
+                  observedWorkspaceFunding: () => Effect.succeed("included"),
+                }),
+                Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+                  ...projections,
+                  getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
+                }),
+                Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.deepEqual(
+        {
+          moves: move?.type === "message.dispatch" ? move.modelSelection?.instanceId : undefined,
+          offered: shown?.alternatives.map(({ instanceId }) => instanceId),
+        },
+        waits
+          ? { moves: undefined, offered: [claudeInstanceId] }
+          : { moves: claudeInstanceId, offered: undefined },
+      );
+    }),
+  );
+});
 
 it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
   const seedFailingRollbackThread = (name: string) =>
@@ -22242,6 +22640,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
     codexFree: boolean,
     codexAlternateFree: boolean,
     claudeFree: boolean,
+    codexPaysPerUse: boolean,
   ): ServerProvider[] => {
     const farReset = DateTime.formatIso(DateTime.add(now, { days: 5 }));
     return [
@@ -22252,7 +22651,9 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         installed: true,
         version: null,
         status: "ready",
-        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+        ...(codexPaysPerUse
+          ? { billingKind: "payPerUse", auth: { status: "authenticated", type: "apiKey" } }
+          : { auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" } }),
         checkedAt: DateTime.formatIso(now),
         models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
         usageLimits: {
@@ -22332,6 +22733,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
   let codexHasRoom = false;
   let codexAlternateHasRoom = false;
   let claudeHasRoom = true;
+  let codexPaysPerUse = false;
   // Accounts whose workspace funding the registry has a recent reading for.
   let fundingRead = true;
   const fundingProbes: Array<ProviderInstanceId> = [];
@@ -22354,7 +22756,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         }).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: Effect.map(DateTime.now, (now) =>
-            makeProviders(now, codexHasRoom, codexAlternateHasRoom, claudeHasRoom),
+            makeProviders(now, codexHasRoom, codexAlternateHasRoom, claudeHasRoom, codexPaysPerUse),
           ),
           observedWorkspaceFunding: () => Effect.sync(() => (fundingRead ? "included" : "unknown")),
           fundingForWorkspace: ({ provider }) =>
@@ -22401,6 +22803,9 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           /** The provider named no reset, so nothing arms a resume. */
           readonly unknownReset?: boolean;
           readonly switching?: boolean;
+          readonly resuming?: boolean;
+          /** An Auto chat, whose stopped turn ran on the account Auto chose. */
+          readonly auto?: boolean;
         } = {},
       ) {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -22408,7 +22813,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         const settings = yield* ServerSettings.ServerSettingsService;
         yield* settings.updateSettings({
           failoverLimitedThreads: options.switching !== false,
-          autoResumeLimitedThreads: true,
+          autoResumeLimitedThreads: options.resuming !== false,
           providerInstanceFailoverOrder: [
             modelSelection.instanceId,
             alternateInstanceId,
@@ -22436,12 +22841,24 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           creationSource: "web",
           projectId,
           title: "Limited thread",
-          modelSelection,
+          modelSelection:
+            options.auto === true ? { ...modelSelection, quotaAwareAuto: true } : modelSelection,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
           worktreePath: process.cwd(),
         });
+        // A waiting chat rechecks its account every few minutes, and the tests share one server, so
+        // a later test's jump of days would replay every recheck of each chat left waiting.
+        yield* Effect.addFinalizer(() =>
+          orchestrator
+            .dispatch({
+              type: "thread.delete",
+              commandId: CommandId.make(`${threadId}:delete`),
+              threadId,
+            })
+            .pipe(Effect.orDie),
+        );
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make(`${threadId}:run1`),
@@ -22452,6 +22869,10 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           createdBy: "user",
           creationSource: "web",
           modelSelection,
+          ...(options.auto === true && {
+            requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+            autoRoute: autoDecision,
+          }),
           dispatchMode: { type: "start_immediately" },
         });
         if (options.queueUserMessage) {
@@ -22542,7 +22963,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             },
           ],
         });
-        if (options.unknownReset !== true)
+        if (options.unknownReset !== true && options.resuming !== false)
           yield* orchestrator.autoArmLimitRecovery({
             commandId: CommandId.make(`${threadId}:arm`),
             threadId,
@@ -22554,6 +22975,24 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             },
           });
         return { failedRun, queuedRun, resetAt };
+      });
+
+      /** The person cancels the stopped turn's resume, so nothing continues it by itself. */
+      const cancelResume = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        {
+          failedRun,
+          resetAt,
+        }: { readonly failedRun: { readonly id: RunId }; readonly resetAt: string },
+        snooze = false,
+      ) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`${threadId}:decline`),
+          threadId,
+          limitRecovery: { runId: failedRun.id, resetAt, autoResume: false, snooze },
+        });
       });
 
       const wakeUp = Effect.fnUntraced(function* (threadId: ThreadId) {
@@ -22576,6 +23015,45 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         });
         return yield* wakeRunOf(threadId);
       });
+      /** Sends the way clients and server senders do: the account is chosen before admission. */
+      const sendToChat = Effect.fnUntraced(
+        function* (
+          threadId: ThreadId,
+          sent: Pick<DispatchCommand, "createdBy" | "creationSource"> & Partial<DispatchCommand>,
+        ) {
+          const threads = yield* ThreadManagementService.ThreadManagementService;
+          yield* threads.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:sent`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:sent`),
+            text: "Go on.",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            ...sent,
+          });
+        },
+        Effect.provide(
+          ThreadManagementService.layer.pipe(
+            Layer.provide([
+              CommandReceiptStore.layer,
+              routingLayer,
+              Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+                withAdmission: (effect) => effect,
+                select: () =>
+                  Effect.sync(() =>
+                    claudeHasRoom
+                      ? { ...autoDecision, driver: claudeDriver, selection: claudeSelection }
+                      : {
+                          ...autoDecision,
+                          selection: { ...modelSelection, instanceId: alternateInstanceId },
+                        },
+                  ),
+              }),
+            ]),
+          ),
+        ),
+      );
       const wakeRunOf = Effect.fnUntraced(function* (threadId: ThreadId) {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         return (yield* orchestrator.getThreadProjection(threadId)).runs.find(
@@ -22718,7 +23196,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       );
 
       it.effect(
-        "routes queued user messages off an unrecoverable pinned Codex stop onto a free alternate provider and clears stale limitRecovery",
+        "moves a queued user message to another provider once the person cancelled the stopped turn's resume, and clears its recovery",
         () =>
           Effect.gen(function* () {
             codexAlternateHasRoom = false;
@@ -22726,11 +23204,13 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             recordedLimits.clear();
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const threadId = ThreadId.make("ab14880:queued-cross-provider");
-            const { queuedRun } = yield* setupLimitedThread(threadId, {
+            const stop = yield* setupLimitedThread(threadId, {
               queueUserMessage: true,
               snooze: true,
             });
+            const { queuedRun } = stop;
             assert.isDefined(queuedRun);
+            yield* cancelResume(threadId, stop, true);
             const whileWaiting = yield* orchestrator.getThreadProjection(threadId);
             assert.equal(
               whileWaiting.runs.find((run) => run.id === queuedRun.id)?.status,
@@ -22739,7 +23219,6 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             assert.isNotNull(whileWaiting.thread.limitRecovery);
             assert.isNotNull(whileWaiting.thread.snoozedUntil);
 
-            // Once Claude has room, queued work moves off the unrecoverable Codex stop and clears stale recovery.
             claudeHasRoom = true;
             yield* orchestrator.resumeQueuedRuns;
             const after = yield* orchestrator.getThreadProjection(threadId);
@@ -22752,38 +23231,165 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           }),
       );
 
-      it.effect(
-        "routes unattended command wake-ups on an idle usage-limited thread via queue admission: moves to a free provider when stopped run cannot recover now, holds behind an owed continuation when a same-driver sibling has room",
-        () =>
+      it.effect.each([
+        {
+          name: "starts on another provider once the person cancelled the stopped turn's resume",
+          id: "moves",
+          cancelled: true,
+          roomOn: claudeInstanceId,
+        },
+        {
+          name: "waits for the stopped turn, which another account of its provider continues",
+          id: "owed-sibling",
+          cancelled: false,
+          roomOn: alternateInstanceId,
+        },
+        {
+          name: "waits for the stopped turn, which another provider continues",
+          id: "owed-provider",
+          cancelled: false,
+          roomOn: claudeInstanceId,
+        },
+      ] as const)("a command's wake-up on a limited chat $name", ({ id, cancelled, roomOn }) =>
+        Effect.gen(function* () {
+          recordedLimits.clear();
+          codexAlternateHasRoom = roomOn === alternateInstanceId;
+          claudeHasRoom = roomOn === claudeInstanceId;
+          const threadId = ThreadId.make(`ab14880:wakeup-${id}`);
+          const stop = yield* setupLimitedThread(threadId);
+          if (cancelled) yield* cancelResume(threadId, stop);
+
+          const wakeRun = yield* wakeUp(threadId);
+
+          assert.deepEqual(
+            {
+              status: wakeRun?.status,
+              account: wakeRun?.providerInstanceId,
+              waits: wakeRun?.queueWaitingForQuota === true,
+            },
+            cancelled
+              ? { status: "starting", account: claudeInstanceId, waits: false }
+              : { status: "queued", account: modelSelection.instanceId, waits: true },
+          );
+        }),
+      );
+
+      it.effect.each(
+        (["server", "mcp"] as const).flatMap((sender) =>
+          [
+            { chat: "a chat on a plan account", roomOn: claudeInstanceId },
+            { chat: "a chat on a plan account", roomOn: alternateInstanceId },
+            {
+              chat: "a chat on a pay-per-use account",
+              roomOn: alternateInstanceId,
+              paysPerUse: true,
+            },
+            { chat: "an Auto chat", roomOn: claudeInstanceId, auto: true },
+            { chat: "an Auto chat", roomOn: alternateInstanceId, auto: true },
+          ].map((row, index) => ({ paysPerUse: false, auto: false, ...row, sender, index })),
+        ),
+      )(
+        "a message from $sender in $chat waits for the stopped turn, although $roomOn has room for it",
+        ({ sender, index, roomOn, paysPerUse, auto }) =>
           Effect.gen(function* () {
             recordedLimits.clear();
+            codexAlternateHasRoom = roomOn === alternateInstanceId;
+            claudeHasRoom = roomOn === claudeInstanceId;
+            codexPaysPerUse = paysPerUse;
             const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make(`ab14935:waits:${sender}:${index}`);
+            const { failedRun } = yield* setupLimitedThread(threadId, { auto });
 
-            // Case 1: both Codex accounts exhausted for 5 days, Claude free -> wake-up fails over to Claude.
+            yield* sendToChat(threadId, { createdBy: "agent", creationSource: sender });
+
+            const { runs, thread } = yield* orchestrator.getThreadProjection(threadId);
+            assert.deepEqual(
+              runs.map((run) => [run.id === failedRun.id, run.status, run.providerInstanceId]),
+              [
+                [true, "failed", modelSelection.instanceId],
+                [false, "queued", modelSelection.instanceId],
+              ],
+            );
+            assert.equal(thread.limitRecovery?.runId, failedRun.id);
+            assert.isTrue(thread.limitRecovery?.autoResume);
+          }).pipe(Effect.ensuring(Effect.sync(() => (codexPaysPerUse = false)))),
+      );
+
+      it.effect("a message starts at once while automatic resume is off", () =>
+        Effect.gen(function* () {
+          recordedLimits.clear();
+          codexAlternateHasRoom = true;
+          claudeHasRoom = false;
+          codexPaysPerUse = true;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("ab14935:resume-off");
+          yield* setupLimitedThread(threadId, { resuming: false });
+
+          yield* sendToChat(threadId, { createdBy: "agent", creationSource: "server" });
+
+          const { runs } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => [run.status, run.providerInstanceId]),
+            [
+              ["failed", modelSelection.instanceId],
+              ["starting", alternateInstanceId],
+            ],
+          );
+        }).pipe(Effect.ensuring(Effect.sync(() => (codexPaysPerUse = false)))),
+      );
+
+      it.effect("recovery still moves an Auto chat's stopped turn to another provider", () =>
+        Effect.gen(function* () {
+          recordedLimits.clear();
+          codexAlternateHasRoom = false;
+          claudeHasRoom = true;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("ab14935:auto-recovery");
+          const { failedRun } = yield* setupLimitedThread(threadId, { auto: true });
+
+          yield* sendToChat(threadId, {
+            createdBy: "user",
+            creationSource: "server",
+            automaticContinuationOfRunId: failedRun.id,
+            manualContinuationOfRunId: failedRun.id,
+            modelSelection: { ...claudeSelection, quotaAwareAuto: true },
+            dispatchMode: { type: "start_immediately" },
+          });
+
+          const { runs } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => [run.status, run.providerInstanceId]),
+            [
+              ["failed", modelSelection.instanceId],
+              ["starting", claudeInstanceId],
+            ],
+          );
+        }),
+      );
+
+      it.effect.each([
+        { name: "", id: "person", queueUserMessage: false },
+        { name: ", ahead of one waiting at the limit", id: "person-queue", queueUserMessage: true },
+      ] as const)(
+        "a person's message starts on another provider instead of waiting$name",
+        ({ id, queueUserMessage }) =>
+          Effect.gen(function* () {
+            recordedLimits.clear();
             codexAlternateHasRoom = false;
             claudeHasRoom = true;
-            const failoverThreadId = ThreadId.make("ab14880:wakeup-failover");
-            yield* setupLimitedThread(failoverThreadId);
-            yield* wakeUp(failoverThreadId);
-            const afterFailover = yield* orchestrator.getThreadProjection(failoverThreadId);
-            const wakeRun = afterFailover.runs.find(
-              (run) => run.userMessageId === MessageId.make(`${failoverThreadId}:wake`),
-            );
-            assert.equal(wakeRun?.status, "starting");
-            assert.equal(wakeRun?.providerInstanceId, claudeInstanceId);
-            assert.isNull(afterFailover.thread.limitRecovery);
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make(`ab14935:${id}`);
+            yield* setupLimitedThread(threadId, { queueUserMessage });
 
-            // Case 2: same-driver Codex sibling has room -> wake-up waits behind the owed continuation instead of slamming into Codex.
-            codexAlternateHasRoom = true;
-            const owedThreadId = ThreadId.make("ab14880:wakeup-owed");
-            yield* setupLimitedThread(owedThreadId);
-            yield* wakeUp(owedThreadId);
-            const afterOwed = yield* orchestrator.getThreadProjection(owedThreadId);
-            const heldWake = afterOwed.runs.find(
-              (run) => run.userMessageId === MessageId.make(`${owedThreadId}:wake`),
+            yield* sendToChat(threadId, { createdBy: "user", creationSource: "web" });
+
+            const { runs, thread } = yield* orchestrator.getThreadProjection(threadId);
+            assert.deepEqual(
+              runs.map((run) => run.status),
+              ["failed", ...(queueUserMessage ? ["queued"] : []), "starting"],
             );
-            assert.equal(heldWake?.status, "queued");
-            assert.isTrue(heldWake?.queueWaitingForQuota);
+            assert.equal(runs.at(-1)?.providerInstanceId, claudeInstanceId);
+            assert.isNull(thread.limitRecovery);
           }),
       );
 
@@ -22796,7 +23402,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             claudeHasRoom = true;
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const threadId = ThreadId.make("ab14880:unread-funding");
-            yield* setupLimitedThread(threadId);
+            yield* cancelResume(threadId, yield* setupLimitedThread(threadId));
             fundingRead = false;
             fundingProbes.length = 0;
             yield* wakeUp(threadId);
@@ -22921,19 +23527,10 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             claudeHasRoom = scenario.id === "provider-wake";
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const threadId = ThreadId.make(`ab14880:own-room-${scenario.id}`);
-            const { failedRun, queuedRun, resetAt } = yield* setupLimitedThread(
-              threadId,
-              scenario.setup,
-            );
-            if (scenario.decline)
-              yield* orchestrator.dispatch({
-                type: "thread.metadata.update",
-                commandId: CommandId.make(`${threadId}:decline`),
-                threadId,
-                limitRecovery: { runId: failedRun.id, resetAt, autoResume: false, snooze: false },
-              });
+            const stop = yield* setupLimitedThread(threadId, scenario.setup);
+            if (scenario.decline) yield* cancelResume(threadId, stop);
 
-            const waiting = queuedRun ?? (yield* wakeUp(threadId));
+            const waiting = stop.queuedRun ?? (yield* wakeUp(threadId));
             assert.isDefined(waiting);
             const current = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
               runs.find((run) => run.id === waiting.id),
@@ -22966,7 +23563,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             const waiting = yield* wakeUp(threadId);
             assert.equal(waiting?.status, "queued");
             const [candidate] = yield* store.getLimitRecoveryCandidates({
-              failedThreadId: threadId,
+              threadId,
               now: yield* DateTime.now,
               autoResume: true,
               snooze: false,
