@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 
 import { T3_HOME } from "../e2e.config.ts";
 import { runPromise, test, WEB } from "./t3.ts";
+import { printFileLink } from "./terminal-links.ts";
 
 const EDITOR_ARGS = `${T3_HOME}/editor-args.txt`;
 
@@ -24,12 +25,11 @@ const removeEditorArgs = () =>
     Effect.flatMap(FileSystem.FileSystem, (fs) => fs.remove(EDITOR_ARGS, { force: true })),
   );
 
-// GNU ls, made hostless, for filenames that end like a position.
+// As GNU ls lists a filename that ends like a position; it writes `:` as `%3a`.
 const listed = (name: string) =>
-  `command ls -d --hyperlink=always --color=never -1 --quoting-style=literal -- '${name}' | sed -E 's@file://[^/]+/@file:///@'`;
+  printFileLink({ uriPath: name.replaceAll(":", "%3a"), label: name });
 // An opaque label, so only the URI can name the file.
-const hashed = (uriPath: string) =>
-  `printf '\\033]8;;file://%s\\033\\\\CLICKME\\033]8;;\\033\\\\\\n' "$PWD/${uriPath}"`;
+const hashed = (uriPath: string) => printFileLink({ uriPath, label: "CLICKME" });
 
 const LINKS = [
   { print: listed("report.txt:12-64"), opens: ["report.txt:12-64"] },

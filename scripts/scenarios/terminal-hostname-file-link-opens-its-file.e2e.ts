@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 
 import { T3_HOME } from "../e2e.config.ts";
 import { runPromise, test, WEB } from "./t3.ts";
+import { printFileLink } from "./terminal-links.ts";
 
 const EDITOR_ARGS = `${T3_HOME}/editor-args.txt`;
 
@@ -26,7 +27,12 @@ test(
     await runPromise(
       Effect.flatMap(FileSystem.FileSystem, (fs) => fs.remove(EDITOR_ARGS, { force: true })),
     );
-    const project = await t3.project("demo", { "one.txt": "hello\n" });
+    // GNU ls writes `file://<hostname>/<path>`. Enough rows to scroll, so every row is the link.
+    const link = printFileLink({ host: "$(uname -n)", uriPath: "one.txt", label: "one.txt" });
+    const project = await t3.project("demo", {
+      "one.txt": "hello\n",
+      "list.sh": `for i in $(seq 1 100); do ${link}; done; touch ls.done\n`,
+    });
     const thread = await t3.thread({ project, title: "List", messages: ["List it"] });
     await t3.open(thread);
 
@@ -35,10 +41,7 @@ test(
     // The input mounts before fonts and WASM finish loading and its handlers are installed.
     await expect(input).toHaveAttribute("data-workspace-focus-default", "");
     await input.focus();
-    // GNU ls writes `file://<hostname>/<path>`. Enough rows to scroll, so every row is the link.
-    await browser.keyboard.type(
-      "for i in $(seq 1 100); do command ls --hyperlink=always --color=never -1 one.txt; done; touch ls.done\n",
-    );
+    await browser.keyboard.type("bash list.sh\n");
     await expect.poll(() => readLines(`${project}/ls.done`), { timeout: 30_000 }).toEqual([""]);
     await browser.setViewport({ width: 1000, height: 700 });
     await app.screenshot("listed-and-resized");
