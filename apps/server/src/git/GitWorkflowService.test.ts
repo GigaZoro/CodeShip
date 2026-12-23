@@ -19,6 +19,7 @@ import { observeWorkspaceStarts } from "../workspace/workspaceLease.ts";
 import * as GitManager from "./GitManager.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { executeTestGit } from "../vcs/GitVcsDriverCore.testkit.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 
 type ActiveTurnWorkspaces = ReadonlyArray<ProjectionStore.ActiveTurnWorkspace>;
@@ -74,7 +75,7 @@ const unmergedWorkRepo = Effect.gen(function* () {
   const cwd = `${root}/work`;
   yield* fileSystem.makeDirectory(cwd);
   const git = (dir: string, args: ReadonlyArray<string>) =>
-    driver.execute({ operation: "test.setupRepo", cwd: dir, args: [...args] });
+    executeTestGit(driver, { operation: "test.setupRepo", cwd: dir, args: [...args] });
   const commit = ["-c", "user.email=t@t", "-c", "user.name=t", "commit"];
   // Empty commits carry no change, so each commit edits a file of its own.
   const change = (name: string) =>
