@@ -1,3 +1,4 @@
+// @test-input ../.github/workflows/release-*.yml
 // @effect-diagnostics nodeBuiltinImport:off - Reads the workflow files as plain text, like GitHub does.
 import * as NodeFS from "node:fs";
 
@@ -14,6 +15,7 @@ import {
   MACOS_STAGE_ARTIFACTS,
   publicConfig,
 } from "../.github/scripts/fork-release.cjs";
+import { runForkRelease } from "./fork-release.testkit.ts";
 
 const Steps = Schema.Array(
   Schema.Struct({
@@ -102,6 +104,55 @@ const waitSeconds = (step: Step) => Number(/^sleep (\d+)$/.exec(step.run?.trim()
 
 type PublishTry = "succeeds" | "fails" | "publishes, then fails";
 
+const released = { version: "2026.1124.3", sha: "b".repeat(40), repository: "Example/Fork" };
+/** A value of the publish job as GitHub fills it in. */
+const filledIn = (value: unknown) =>
+  String(value)
+    .replaceAll("${{ needs.preflight.outputs.version }}", released.version)
+    .replaceAll("${{ github.sha }}", released.sha);
+
+/**
+ * Runs the command of a step that is one fork-release.cjs command, on a GitHub where the release is, or is not,
+ * published. The later steps read only what the step sends to GITHUB_OUTPUT.
+ */
+const runReleaseCommand = (step: Step, published: boolean) => {
+  const [, name, output] =
+    /^node \.github\/scripts\/fork-release\.cjs ([\w-]+) "\$VERSION"( >> "\$GITHUB_OUTPUT")?$/.exec(
+      step.run ?? "",
+    ) ?? [];
+  if (name === undefined) return undefined;
+  const release = publishJob().steps!.find(isPublishTry)!.with!;
+  const tag = filledIn(release.tag_name);
+  const api = `repos/${released.repository}`;
+  const macBuilds = `${api}/actions/workflows/release-fork-macos.yml`;
+  const startMacBuild = `--method POST ${macBuilds}/dispatches -f ref=${tag} -f inputs[version]=${released.version}`;
+  const { status, stdout, requests } = runForkRelease(
+    [name, filledIn(step.env?.VERSION)],
+    {
+      ...(published && {
+        [`${api}/releases/tags/${tag}`]: {
+          tag_name: tag,
+          target_commitish: filledIn(release.target_commitish),
+        },
+        [startMacBuild]: "",
+      }),
+      [`${macBuilds}/runs?event=workflow_dispatch&head_sha=${released.sha}&per_page=100&page=1`]: {
+        total_count: 0,
+        workflow_runs: [],
+      },
+    },
+    { GITHUB_REPOSITORY: released.repository, GITHUB_SHA: released.sha },
+  );
+  return {
+    failed: status !== 0,
+    outputs: (output === undefined ? "" : stdout)
+      .split("\n")
+      .filter((line) => line.includes("="))
+      .map((line) => line.split("=") as [string, string]),
+    startedMacBuild: requests.includes(startMacBuild),
+  };
+};
+
 /** Runs the publish job as GitHub would when its publish tries end like this. */
 const runPublishJob = (tries: ReadonlyArray<PublishTry>, { published = false } = {}) => {
   const pending = [...tries];
@@ -130,14 +181,16 @@ const runPublishJob = (tries: ReadonlyArray<PublishTry>, { published = false } =
       run.published ||= ending !== "fails";
       if (ending !== "succeeds") outcome = "failure";
     }
+    const command = runs ? runReleaseCommand(step, run.published) : undefined;
+    if (command?.failed) outcome = "failure";
+    if (command?.startedMacBuild) run.startedMacBuild = true;
     if (step.id !== undefined) {
       values.set(`${step.id}.outcome`, outcome);
-      if (runs && step.run?.includes("fork-release.cjs published "))
-        values.set(`${step.id}.outputs.published`, String(run.published));
+      for (const [name, value] of command?.outputs ?? [])
+        values.set(`${step.id}.outputs.${name}`, value);
     }
     if (!runs) continue;
     run.waited += waitSeconds(step);
-    if (step.run?.includes("fork-release.cjs start-macos ")) run.startedMacBuild = true;
     if (outcome === "failure" && step["continue-on-error"] !== true) run.result = "failure";
   }
   return run;
@@ -286,11 +339,24 @@ describe("fork release", () => {
   });
 
   it("sends every GitHub request of a release through the script that repeats it", () => {
-    const scripts = Object.values(readWorkflow("release-fork.yml").jobs)
-      .flatMap((job) => job.steps ?? [])
-      .flatMap((step) => step.run ?? []);
-    expect(scripts.filter((script) => script.includes("fork-release.cjs read "))).not.toEqual([]);
-    for (const script of scripts) expect(script).not.toMatch(/(?<![\w-])(?:gh|curl) /);
+    const steps = Object.values(readWorkflow("release-fork.yml").jobs).flatMap(
+      (job) => job.steps ?? [],
+    );
+    for (const { run = "" } of steps) expect(run).not.toMatch(/(?<![\w-])(?:gh|curl) /);
+    const asking = steps.filter((step) =>
+      /fork-release\.cjs (?!public-config)/.test(step.run ?? ""),
+    );
+    expect(asking.filter((step) => step.run!.includes("fork-release.cjs read "))).not.toEqual([]);
+    for (const step of asking) expect(step.env?.GH_TOKEN, step.name).toBe("${{ github.token }}");
+  });
+
+  it("publishes the macOS feed that it carries from the latest release", () => {
+    const carried = publishJob().steps!.flatMap(
+      (step) => /fork-release\.cjs carry-macos-feed (\S+)/.exec(step.run ?? "")?.[1] ?? [],
+    );
+    expect(carried).toEqual(["release-assets/latest-mac.yml"]);
+    const files = String(publishJob().steps!.find(isPublishTry)!.with!.files).split("\n");
+    expect(files).toContain("release-assets/*.yml");
   });
 
   it("pins the publishing action to one commit and names its version", () => {
