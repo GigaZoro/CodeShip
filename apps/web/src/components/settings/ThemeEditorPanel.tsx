@@ -10,6 +10,7 @@ import {
   ChevronUpIcon,
 } from "lucide-react";
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { flushSync } from "react-dom";
 import {
   applyThemeColorPreview,
   resolveDiffToolRoles,
@@ -51,6 +52,7 @@ import {
   getThemeRoleLabel,
   ThemeColorField,
   ThemeOptionalColorField,
+  themeRoleHexId,
 } from "./ThemeColorPicker";
 import { ThemeCssEditor } from "./ThemeCssEditor";
 import { ThemeContrastChecks } from "./ThemeContrastChecks";
@@ -296,6 +298,12 @@ function getThemeEditorColorsByAppearance(): ThemeEditorColorsByAppearance {
 
 function isThemeEditorColor(value: string): boolean {
   return isThemeColor(value.trim());
+}
+
+function getInvalidRoles(colors: ThemeEditorColors): ReadonlyArray<ThemeColorRole> {
+  return (Object.keys(colors) as ThemeColorRole[]).filter(
+    (role) => !isThemeEditorColor(colors[role]),
+  );
 }
 
 function getManagedEditorColors(
@@ -863,6 +871,22 @@ export function ThemeEditorPanel({
   const handleSubmit = () => {
     if (!name.trim()) {
       setError(t("Name your theme first."));
+      return;
+    }
+
+    const savedAppearances = editingTheme ? getThemeModes(editingTheme) : [activeAppearance];
+    const invalid = savedAppearances
+      .toSorted((left) => (left === activeAppearance ? -1 : 1))
+      .flatMap((appearance) =>
+        getInvalidRoles(colorsByAppearance[appearance]).map((role) => ({ appearance, role })),
+      )[0];
+    if (invalid) {
+      flushSync(() => {
+        setActiveAppearance(invalid.appearance);
+        setRoleQuery("");
+      });
+      const field = getThemeEditorColorFamily(invalid.role)?.role ?? invalid.role;
+      document.getElementById(themeRoleHexId(field))?.focus();
       return;
     }
 

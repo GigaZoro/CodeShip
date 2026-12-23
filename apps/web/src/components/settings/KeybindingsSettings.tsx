@@ -769,11 +769,12 @@ function useKeybindingRowEditor({
 
   const captureKeybinding = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Tab" && !isRecording) return;
+    // With nothing left to discard, Escape goes on to close the settings page.
+    if (isBareEscape(event) && !isRecording && keyDraft === row.key) return;
     event.preventDefault();
     // An unhandled Escape closes the settings page.
     if (event.key === "Escape") event.stopPropagation();
     if (isBareEscape(event)) {
-      const field = event.currentTarget;
       flushSync(() =>
         setDraft({
           keyDraft: row.key,
@@ -784,8 +785,7 @@ function useKeybindingRowEditor({
         }),
       );
       // The field may unmount for the pill; focus would otherwise drop to the page.
-      if (pillRef.current) pillRef.current.focus();
-      else field.blur();
+      pillRef.current?.focus();
       return;
     }
     const next = keybindingFromKeyboardEvent(event.nativeEvent, navigator.platform, {
@@ -1150,12 +1150,13 @@ function useNewKeybindingDraft({
 
   const captureKeybinding = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Tab" && !isRecording) return;
+    // With nothing left to discard, Escape goes on to close the settings page.
+    if (isBareEscape(event) && !isRecording && keyDraft === "") return;
     event.preventDefault();
     // An unhandled Escape closes the settings page.
     if (event.key === "Escape") event.stopPropagation();
     if (isBareEscape(event)) {
       setDraft({ keyDraft: "", isRecording: false });
-      event.currentTarget.blur();
       return;
     }
     const next = keybindingFromKeyboardEvent(event.nativeEvent, navigator.platform, {

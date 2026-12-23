@@ -359,6 +359,17 @@ function ThemeColorPicker({
   );
 }
 
+/** The hex input's id, so the editor can move focus to a color it cannot save. */
+export const themeRoleHexId = (role: ThemeColorRole) => `${role}-hex`;
+
+function InvalidColorMessage({ id }: { id: string }) {
+  return (
+    <p className="basis-full text-right text-xs text-destructive-foreground" id={id}>
+      {t("Enter a valid colour such as #1a2b3c.")}
+    </p>
+  );
+}
+
 export const ThemeColorField = memo(function ThemeColorField({
   role,
   value,
@@ -390,11 +401,14 @@ export const ThemeColorField = memo(function ThemeColorField({
   // rewrites the committed color, and echoing that mid-edit would replace the user's keystrokes.
   const [hexDraft, setHexDraft] = useState<string | null>(null);
   const hexText = hexDraft ?? editorValue;
+  const invalid = !isThemeColor(hexText);
+  const hexId = themeRoleHexId(role);
+  const errorId = `${hexId}-error`;
 
   return (
     <div
       className={cn(
-        "flex min-h-11 min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 transition-[background-color,box-shadow]",
+        "flex min-h-11 min-w-0 flex-wrap items-center gap-x-2 rounded-lg px-2 py-1.5 transition-[background-color,box-shadow]",
         selected && "bg-accent/60 inset-ring inset-ring-ring",
       )}
       data-theme-color-role={role}
@@ -406,7 +420,7 @@ export const ThemeColorField = memo(function ThemeColorField({
               selected ? t("Hide {label} usage", { label }) : t("Show {label} usage", { label })
             }
             aria-pressed={selected}
-            className="flex min-w-0 flex-1 cursor-pointer items-center rounded-md text-left text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className="flex min-h-6 min-w-0 flex-1 cursor-pointer items-center rounded-md text-left text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
             onClick={() => onToggleSelected?.(role)}
             type="button"
           >
@@ -429,11 +443,12 @@ export const ThemeColorField = memo(function ThemeColorField({
           value={swatchValue}
         />
         <Input
-          aria-invalid={!isThemeColor(hexText)}
+          aria-describedby={invalid ? errorId : undefined}
+          aria-invalid={invalid}
           aria-label={t("{color} hex value", { color: label })}
           className="w-28 shrink-0"
           font="mono"
-          id={`${role}-hex`}
+          id={hexId}
           nativeInput
           onBlur={() => {
             if (hexDraft !== null && isShortHexColor(hexDraft)) onChange(role, hexDraft);
@@ -454,6 +469,7 @@ export const ThemeColorField = memo(function ThemeColorField({
           value={hexText}
         />
       </div>
+      {invalid ? <InvalidColorMessage id={errorId} /> : null}
     </div>
   );
 });
@@ -526,11 +542,7 @@ export const ThemeOptionalColorField = memo(function ThemeOptionalColorField({
           }
         />
       </div>
-      {invalid ? (
-        <p className="basis-full text-right text-xs text-destructive-foreground" id={errorId}>
-          {t("Enter a valid colour such as #1a2b3c.")}
-        </p>
-      ) : null}
+      {invalid ? <InvalidColorMessage id={errorId} /> : null}
     </div>
   );
 });

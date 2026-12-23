@@ -76,6 +76,7 @@ import {
 } from "./useScopedSettings";
 import {
   getClientSettings,
+  updateClientSettings,
   mergeEnvironmentSettings,
   useClientSettings,
 } from "../../hooks/useSettings";
@@ -102,6 +103,7 @@ import { scheduledTaskPlacementOptions } from "@t3tools/client-runtime/scheduled
 import { ScopedSwitch } from "./ScopedSwitch";
 import { WholeNumberInput } from "./WholeNumberInput";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { offerLanguageReload } from "./languageReload";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
   isProjectGroupingEnabled,
@@ -677,6 +679,14 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
     );
     for (const plan of plans) runPlan(plan);
     onRestored?.();
+    const withdrawReload =
+      getClientSettings().language === previousClient.language
+        ? null
+        : offerLanguageReload({
+            title: t("Language reset"),
+            description: t("Reload to use the default language."),
+            saved: updateClientSettings({}),
+          });
     const toastId = toastManager.add({
       type: "success",
       title: page === null ? t("Settings restored to defaults") : t("Page reset to defaults"),
@@ -687,6 +697,7 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
         children: t("Undo"),
         onClick: () => {
           toastManager.close(toastId);
+          withdrawReload?.();
           undoTheme?.();
           for (const plan of undoPlans) runPlan(plan);
           onRestored?.();
