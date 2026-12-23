@@ -6,13 +6,13 @@ const path = require("node:path");
 const {
   REMOTE_HOST_ENV,
   STAGING_REF_PREFIX,
-  testing: { probeRemoteHost, selectRemoteHost },
+  testing: { probeRemoteHost, selectRemoteHost, sshProgram },
 } = require("./landing-turn.cjs");
 const { landRemote, main } = require("./landing-turn.api.testkit.cjs");
 const { REMOTE_FALLBACKS } = require("./landing-record.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 const { recordsOf } = require("./landing-turn.records.testkit.cjs");
-const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
+const { POSIX_ONLY, WINDOWS_ONLY } = require("./landing-turn.env.testkit.cjs");
 
 const sshFailure =
   (stderr, code = 255) =>
@@ -247,6 +247,24 @@ test(
       const result = await probeRemoteHost({ host: "box", remoteDir: "" });
       assert.equal(result.ok, false);
       assert.equal(result.fallback, "ssh-missing", result.reason);
+    } finally {
+      process.env.PATH = savedPath;
+      fs.rmSync(empty, { recursive: true, force: true });
+    }
+  },
+);
+
+test(
+  "on Windows the real spawn path starts Windows' own ssh, whatever PATH holds",
+  { skip: WINDOWS_ONLY.skip || sshProgram() === "ssh" },
+  async () => {
+    const empty = fs.mkdtempSync(path.join(os.tmpdir(), "no-ssh-"));
+    const savedPath = process.env.PATH;
+    process.env.PATH = empty;
+    try {
+      const result = await probeRemoteHost({ host: "box.invalid", remoteDir: "" });
+      assert.equal(result.ok, false);
+      assert.notEqual(result.fallback, "ssh-missing", result.reason);
     } finally {
       process.env.PATH = savedPath;
       fs.rmSync(empty, { recursive: true, force: true });

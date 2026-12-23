@@ -5556,6 +5556,21 @@ function shellQuote(value) {
   return `'${text.replaceAll("'", "'\\''")}'`;
 }
 
+/**
+ * The SSH client a landing starts. On Windows it is Windows' own: Git's, first on PATH in Git Bash, cuts a remote
+ * command off after about 8,180 characters, and the launch command is longer.
+ */
+function sshProgram({
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- Standalone Node tooling has no Effect runtime; tests pass platform.
+  platform = process.platform,
+  env = process.env,
+  exists = fs.existsSync,
+} = {}) {
+  if (platform !== "win32" || !env.SystemRoot) return "ssh";
+  const own = path.win32.join(env.SystemRoot, "System32", "OpenSSH", "ssh.exe");
+  return exists(own) ? own : "ssh";
+}
+
 function buildSshArgs(host, remoteCommand, { connectTimeoutSec = PROBE_CONNECT_TIMEOUT_SEC } = {}) {
   validateRemoteHost(host);
   return [
@@ -6077,7 +6092,7 @@ async function runSshCommand({
   trackChild,
 }) {
   const sshArgs = buildSshArgs(host, remoteCommand, { connectTimeoutSec });
-  const { child, stop, done, group } = spawnTree("ssh", sshArgs, {
+  const { child, stop, done, group } = spawnTree(sshProgram(), sshArgs, {
     stdio: ["ignore", "pipe", onStdout ? "inherit" : "pipe"],
     windowsHide: true,
   });
@@ -7568,6 +7583,7 @@ module.exports = {
     readGitConfigValue,
     resolveRemoteConfig,
     shellQuote,
+    sshProgram,
     buildSshArgs,
     normalizeOriginUrl,
     buildRemoteProbeCommand,

@@ -17,6 +17,7 @@ const {
     parseRemoteHosts,
     probeRemoteHost,
     shellQuote,
+    sshProgram,
     validateRemoteDir,
     validateRemoteHost,
   },
@@ -121,6 +122,15 @@ test("AB#7668: CLI flag parsing, input validation, SSH option safety, and quotin
   assert.equal(sshArgs[separatorIndex + 1], "zoro@linux-box");
   assert.equal(sshArgs[separatorIndex + 2], "echo hi");
   assert.ok(sshArgs.includes("BatchMode=yes"));
+
+  // Windows starts its own client by path, so Git's on PATH is never taken; other systems use PATH.
+  const windowsSsh = "C:\\Windows\\System32\\OpenSSH\\ssh.exe";
+  const env = { SystemRoot: "C:\\Windows" };
+  const only = (file) => (asked) => asked === file;
+  assert.equal(sshProgram({ platform: "win32", env, exists: only(windowsSsh) }), windowsSsh);
+  assert.equal(sshProgram({ platform: "win32", env, exists: () => false }), "ssh");
+  assert.equal(sshProgram({ platform: "win32", env: {}, exists: () => true }), "ssh");
+  assert.equal(sshProgram({ platform: "linux", env, exists: () => true }), "ssh");
 
   // Origin URL normalization treats HTTPS and SSH URLs for the same repo as equal.
   assert.equal(

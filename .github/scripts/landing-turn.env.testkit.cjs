@@ -57,6 +57,8 @@ const ZERO = "0".repeat(40);
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- a plain node test, with no Effect runtime
 const POSIX_ONLY = { skip: process.platform === "win32" };
+// oxlint-disable-next-line t3code/no-global-process-runtime -- a plain node test, with no Effect runtime
+const WINDOWS_ONLY = { skip: process.platform !== "win32" };
 
 module.exports = {
   QUEUE_PREFIX,
@@ -64,4 +66,5 @@ module.exports = {
   EMPTY_TREE,
   ZERO,
   POSIX_ONLY,
+  WINDOWS_ONLY,
 };
