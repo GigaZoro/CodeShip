@@ -57,12 +57,35 @@ function setup(child: Pick<ChildThreadApproval, "title" | "lineage">) {
 it("shows a failed decision and clears the error when the user retries", async () => {
   const { approvals } = setup({ title: "Compile task", lineage: SUBAGENT });
   await using screen = await render(<ChildThreadApprovals approvals={approvals} />);
+  const error = screen.getByRole("alert").filter({ hasText: "Child environment offline" });
   await screen.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect.element(screen.getByRole("alert")).toHaveTextContent("Child environment offline");
+  await expect.element(error).toBeVisible();
   await screen.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+  await expect.element(error).not.toBeInTheDocument();
   // The card stays until the thread drops the request, and it is already answered.
   await expect.element(screen.getByRole("button", { name: "Approve", exact: true })).toBeDisabled();
+});
+
+it("reads out an approval that is there when the chat opens, and every change after it", async () => {
+  const { thread, approvals } = setup({ title: "Compile task", lineage: SUBAGENT });
+  const joined = approvals.map((entry) => ({
+    ...entry,
+    title: "Lint task",
+    thread: { ...thread, threadId: ThreadId.make("second-child") },
+  }));
+  await using screen = await render(<ChildThreadApprovals approvals={approvals} />);
+  const announcement = screen.getByRole("alert");
+  await expect
+    .poll(() => announcement.element().textContent)
+    .toBe("Approval needed from Compile task");
+  await screen.rerender(<ChildThreadApprovals approvals={[...approvals, ...joined]} />);
+  await expect
+    .poll(() => announcement.element().textContent)
+    .toBe("Approval needed from Compile task · 1 of 2");
+  await screen.getByRole("button", { name: "Next approval" }).click();
+  await expect
+    .poll(() => announcement.element().textContent)
+    .toBe("Approval needed from Lint task · 2 of 2");
 });
 
 it("names a side chat that works for a parent in the UI language", async () => {
@@ -99,6 +122,7 @@ it("keeps each command, hook and decision together while paging across environme
     },
   }));
   await using screen = await render(<ChildThreadApprovals approvals={entries} />);
+  const error = screen.getByRole("alert").filter({ hasText: "Child environment offline" });
   expect(screen.getByRole("button", { name: "Approve", exact: true }).elements()).toHaveLength(1);
   expect(screen.container.textContent).toContain("1 of 3");
   expect(screen.container.querySelector('[data-approval-detail="end"]')?.textContent).toContain(
@@ -110,13 +134,13 @@ it("keeps each command, hook and decision together while paging across environme
   await expect.element(screen.getByRole("button", { name: "Next approval" })).toHaveFocus();
   await screen.getByRole("button", { name: "Approve", exact: true }).click();
   expect(state.respond).toHaveBeenCalledWith(expect.objectContaining({ environmentId: "env-2" }));
-  await expect.element(screen.getByRole("alert")).toHaveTextContent("Child environment offline");
+  await expect.element(error).toBeVisible();
   await screen.getByRole("button", { name: "Previous approval" }).click();
-  await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+  await expect.element(error).not.toBeInTheDocument();
   await screen.getByRole("button", { name: "Next approval" }).click();
-  await expect.element(screen.getByRole("alert")).toHaveTextContent("Child environment offline");
+  await expect.element(error).toBeVisible();
   await screen.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+  await expect.element(error).not.toBeInTheDocument();
   await screen.rerender(<ChildThreadApprovals approvals={entries.filter((_, i) => i !== 1)} />);
   expect(screen.container.textContent).toContain("Build 3");
   expect(screen.container.textContent).toContain("2 of 2");

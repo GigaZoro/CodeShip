@@ -134,6 +134,10 @@ export function ChildThreadApprovals({ approvals }: { approvals: readonly ChildT
   if (!key && selected) setSelected(null);
   if (!entry || !key) return null;
   const pending = pendingKey === key;
+  const count =
+    approvals.length > 1
+      ? t("{current} of {total}", { current: index + 1, total: approvals.length })
+      : null;
   const onPage = (next: number) => {
     const target = approvals[next];
     if (!pending && target) setSelected({ key: approvalKey(target), index: next });
@@ -143,10 +147,17 @@ export function ChildThreadApprovals({ approvals }: { approvals: readonly ChildT
       <ComposerBanner.Root density="spacious">
         <div className="min-w-0 text-xs wrap-anywhere">
           <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <p className="min-w-0 flex-1 max-h-20 overflow-y-auto font-medium" aria-live="polite">
+            {/* The card mounts with its text, which only an alert reads out. The count is part of
+                it, so a request that joins the shown one is read out too. */}
+            <p
+              role="alert"
+              aria-atomic="true"
+              className="relative min-w-0 flex-1 max-h-20 overflow-y-auto font-medium"
+            >
               {t("Approval needed from {title}", { title: threadDisplayTitle(entry) })}
+              {count === null ? null : <span className="sr-only"> · {count}</span>}
             </p>
-            {approvals.length > 1 ? (
+            {count !== null ? (
               <div className="flex items-center gap-2 tabular-nums pointer-coarse:gap-4">
                 <Button
                   size="icon-xs"
@@ -157,9 +168,7 @@ export function ChildThreadApprovals({ approvals }: { approvals: readonly ChildT
                 >
                   <ChevronLeftIcon className="rtl:rotate-180" />
                 </Button>
-                <span>
-                  {t("{current} of {total}", { current: index + 1, total: approvals.length })}
-                </span>
+                <span aria-hidden="true">{count}</span>
                 <Button
                   size="icon-xs"
                   variant="ghost"
