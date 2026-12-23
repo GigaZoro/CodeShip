@@ -56,7 +56,9 @@ export const watchFailedScripts: BrowserCommand<[]> = ({ page }) => {
   };
   page.on("response", (response) => {
     const request = response.request();
-    if (!isWatched(request) || response.status() === 304) return;
+    // A 304 loads the cached script, and a redirect's target answers as a request of its own.
+    const isRedirectOrCached = response.status() >= 300 && response.status() < 400;
+    if (!isWatched(request) || isRedirectOrCached) return;
     const type = response.headers()["content-type"] ?? "no content type";
     if (response.ok() && type.includes("javascript")) return;
     refused.add(request);

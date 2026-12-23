@@ -1,12 +1,11 @@
-// @effect-diagnostics nodeBuiltinImport:off -- runs a nested Vitest on fixture files outside any Effect runtime.
-import * as NodeChildProcess from "node:child_process";
-import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
+// @effect-diagnostics nodeBuiltinImport:off -- builds paths for a nested Vitest's config.
+// @test-input ../vite.config.ts
+// @test-input ../test/watchFailedScripts*.ts
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
-import * as NodeUtil from "node:util";
 
-import { afterAll, beforeAll, expect, it } from "vite-plus/test";
+import { nestedVitest } from "@t3tools/shared/testing/nestedVitest";
+import { afterAll, expect, it } from "vite-plus/test";
 
 const webDir = NodePath.join(import.meta.dirname, "..");
 const WEB_URL = JSON.stringify(NodeURL.pathToFileURL(`${webDir}${NodePath.sep}`).href);
@@ -32,6 +31,11 @@ const answers = {
   "/page.mjs": (request, response) => {
     response.setHeader("content-type", "text/html");
     response.end("<!doctype html><title>Not a script</title>");
+  },
+  "/moved.mjs": (request, response) => {
+    response.statusCode = 302;
+    response.setHeader("location", "/loaded.mjs");
+    response.end();
   },
   "/shown.html": (request, response) => {
     response.setHeader("content-type", "text/html");
@@ -94,66 +98,58 @@ it("ends before a script has loaded", async () => {
 });
 `;
 
-let root: string;
-let status: number | null;
-let terminal: string;
-
-beforeAll(() => {
-  root = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-scripts-")));
-  const write = (name: string, content: string) =>
-    NodeFS.writeFileSync(NodePath.join(root, name), content);
-  write("package.json", '{"name":"failed-scripts","type":"module"}');
-  write("vite.config.mjs", CONFIG);
-  for (const name of ["loaded", "refused", "dropped", "page"]) {
-    write(`${name}.mjs`, "export {};");
-    write(`${name}.test.mjs`, `import "./${name}.mjs";\nit("runs", () => {});\n`);
-  }
-  write("shown.test.mjs", SHOWN);
-  // Two: the run closes the page after its last file, which may be one of them.
-  write("unfinished.test.mjs", UNFINISHED);
-  write("unfinished-too.test.mjs", UNFINISHED);
-  NodeFS.symlinkSync(
-    NodePath.join(webDir, "node_modules"),
-    NodePath.join(root, "node_modules"),
-    "junction",
-  );
-  const run = NodeChildProcess.spawnSync(
-    process.execPath,
-    [NodePath.join(webDir, "node_modules/vite-plus/bin/vp"), "test", "run"],
-    { cwd: root, encoding: "utf8", timeout: 50_000, windowsHide: true },
-  );
-  status = run.status;
-  terminal = NodeUtil.stripVTControlCharacters(`${run.stdout}\n${run.stderr}`);
+const nested = nestedVitest({
+  packageDir: webDir,
+  files: {
+    "package.json": '{"name":"failed-scripts","type":"module"}',
+    "vite.config.mjs": CONFIG,
+    ...Object.fromEntries(
+      ["loaded", "refused", "dropped", "page", "moved"].flatMap((name) => [
+        [`${name}.mjs`, "export {};"],
+        [`${name}.test.mjs`, `import "./${name}.mjs";\nit("runs", () => {});\n`],
+      ]),
+    ),
+    "shown.test.mjs": SHOWN,
+    // Two: the run closes the page after its last file, which may be one of them.
+    "unfinished.test.mjs": UNFINISHED,
+    "unfinished-too.test.mjs": UNFINISHED,
+  },
 });
 
-afterAll(() => NodeFS.rmSync(root, { recursive: true, force: true }));
+afterAll(nested.end);
 
 /** What the run printed about one module, without the server's address. */
-const printed = (name: string) =>
+const printed = (terminal: string, name: string) =>
   terminal.split("\n").flatMap((line) => {
     const [, path, text] = /^\[script-failed\] http:\/\/localhost:\d+(\S+): (.*)$/.exec(line) ?? [];
     return path === `/${name}.mjs` ? [text] : [];
   });
 
-it("names the script a test file could not load, the reason and the start of the answer", () => {
-  expect(printed("refused"), terminal).toEqual([
+it("names the script a test file could not load, the reason and the start of the answer", async ({
+  signal,
+}) => {
+  const { terminal } = await nested.run(signal);
+  expect(printed(terminal, "refused"), terminal).toEqual([
     "HTTP 500, text/plain",
     'asked again: HTTP 500, text/plain, starting "The server could not transform this module."',
   ]);
-  expect(printed("page")).toEqual([
+  expect(printed(terminal, "page")).toEqual([
     "HTTP 200, text/html",
     'asked again: HTTP 200, text/html, starting "<!doctype html><title>Not a script</title>"',
   ]);
-  expect(printed("dropped")).toEqual([
+  expect(printed(terminal, "dropped")).toEqual([
     // Chromium names a connection the server closed differently on each system.
     expect.stringMatching(/^net::ERR_(EMPTY_RESPONSE|CONNECTION_(RESET|CLOSED))$/),
     expect.stringMatching(/^asked again: TypeError: fetch failed \(.+\)$/),
   ]);
 });
 
-it("still fails the files that did not load, and prints nothing for the ones that passed", () => {
+it("still fails the files that did not load, and prints nothing for the ones that passed", async ({
+  signal,
+}) => {
+  const { status, terminal } = await nested.run(signal);
   expect(status).toBe(1);
-  expect(terminal, terminal).toMatch(/Test Files {2}3 failed \| 4 passed \(7\)/);
+  expect(terminal, terminal).toMatch(/Test Files {2}3 failed \| 5 passed \(8\)/);
   const named = [...terminal.matchAll(/\[script-failed\] http:\/\/localhost:\d+(\S+): /g)];
   expect(named.map(([, path]) => path).sort()).toEqual([
     "/dropped.mjs",

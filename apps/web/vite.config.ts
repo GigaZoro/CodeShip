@@ -95,8 +95,7 @@ const unitTestProject = {
     name: "unit",
     include: ["src/**/*.test.{ts,tsx}"],
     exclude: ["src/**/*.browser.test.{ts,tsx}"],
-    // failedScripts.test.ts runs a whole browser test run in a hook, about 10 s on a busy Mac.
-    hookTimeout: 60_000,
+    hookTimeout: 15_000,
     testTimeout: 15_000,
     setupFiles: [
       "../../packages/shared/src/testing/longTempDir.ts",
