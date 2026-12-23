@@ -12,6 +12,7 @@ import {
   DialogAction,
   renderRetainedPopup,
   useDialogActionInitialFocus,
+  useDialogReturnFocus,
 } from "~/components/ui/dialog";
 
 function AlertDialog<Payload>(props: AlertDialogPrimitive.Root.Props<Payload>) {
@@ -58,6 +59,7 @@ function AlertDialogPopup({
   portalContainer?: AlertDialogPrimitive.Portal.Props["container"];
 }) {
   const { popupRef, initialFocus } = useDialogActionInitialFocus();
+  const finalFocus = useDialogReturnFocus();
   const popup = useRender({
     ref: popupRef,
     render: (
@@ -70,6 +72,7 @@ function AlertDialogPopup({
         )}
         data-slot="alert-dialog-popup"
         initialFocus={initialFocus}
+        finalFocus={finalFocus}
         render={renderRetainedPopup}
         {...props}
       />

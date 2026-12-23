@@ -38,7 +38,7 @@ export function UsageProviderSettings({
   if (entries.length === 0 && readOnly) return null;
 
   const addActions = (
-    <div className="flex gap-2">
+    <div className="flex flex-wrap gap-2">
       <Button size="xs" variant="outline" onClick={() => setAdding("cliproxy")}>
         <PlusIcon className="size-3" aria-hidden />
         {t("Add hub")}

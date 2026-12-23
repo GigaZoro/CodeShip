@@ -949,9 +949,12 @@ export function EnvironmentProviderSettings({
                   <Button
                     size="xs"
                     variant="ghost-muted"
-                    disabled={isRefreshingProviders || !canRefreshProviders}
+                    disabled={!canRefreshProviders}
+                    aria-disabled={isRefreshingProviders}
                     aria-busy={isRefreshingProviders}
-                    onClick={() => void refreshProviders()}
+                    onClick={() => {
+                      if (!isRefreshingProviders) void refreshProviders();
+                    }}
                   >
                     <RefreshIcon refreshing={isRefreshingProviders} />
                     <span className="sr-only">{t("Refresh provider status")}</span>

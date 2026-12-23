@@ -406,7 +406,7 @@ function EmptySourceControlDiscovery({
           </EmptyDescription>
         </EmptyHeader>
         <EmptyContent>
-          <Button size="sm" variant="outline" onClick={onScan} disabled={isPending}>
+          <Button size="sm" variant="outline" onClick={onScan} aria-disabled={isPending}>
             <RefreshIcon size="sm" refreshing={isPending} />
             {t("Scan")}
           </Button>
@@ -436,18 +436,16 @@ function SourceControlDiscoverySections() {
   const handleScan = () => {
     discovery.refresh();
   };
+  const scanUnlessPending = () => {
+    if (!discovery.isPending) handleScan();
+  };
   // A CLI login on the server host changes nothing the client reads, so returning to the window
   // asks again. Discovery runs every hosting CLI, too costly for a timer nobody asked for.
-  useLiveRefresh(
-    () => {
-      if (!discovery.isPending) discovery.refresh();
-    },
-    {
-      enabled: environmentId !== null,
-      key: `source-control-discovery:${environmentId}`,
-      intervalMs: null,
-    },
-  );
+  useLiveRefresh(scanUnlessPending, {
+    enabled: environmentId !== null,
+    key: `source-control-discovery:${environmentId}`,
+    intervalMs: null,
+  });
   const offeredProviders = environment?.serverConfig?.settings.offeredSourceControlProviders;
   const updateSettings = useAtomCommand(serverEnvironment.updateSettings, {
     label: "save source control providers",
@@ -518,8 +516,8 @@ function SourceControlDiscoverySections() {
         <Button
           size="icon-xs"
           variant="ghost-muted"
-          onClick={handleScan}
-          disabled={discovery.isPending}
+          onClick={scanUnlessPending}
+          aria-disabled={discovery.isPending}
           aria-label={t("Rescan server environment")}
         >
           <RefreshIcon refreshing={discovery.isPending} />
@@ -597,7 +595,7 @@ function SourceControlDiscoverySections() {
         <EmptySourceControlDiscovery
           error={discovery.error}
           isPending={discovery.isPending}
-          onScan={handleScan}
+          onScan={scanUnlessPending}
         />
       )}
     </>

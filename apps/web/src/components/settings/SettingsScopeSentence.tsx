@@ -76,15 +76,15 @@ export function SettingsScopeSentence({
     if (environments.length <= 1) return null;
     return (
       <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-sm text-muted-foreground sm:px-4">
-        <span className="shrink-0">{lead}</span>
+        <span>{lead}</span>
         <EnvironmentScopeMenu {...props} value={{ machine: scope.search.machine }} />
       </p>
     );
   }
   return (
     <p className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1 px-3 text-sm text-muted-foreground sm:px-4">
-      <span className="flex min-w-0 items-center gap-1.5">
-        <span className="shrink-0">{lead}</span>
+      <span className="flex min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
+        <span>{lead}</span>
         <ProjectScopeMenu
           {...props}
           allowAllProjects={scope.viewFilter !== "one-project-and-machine"}
@@ -151,7 +151,7 @@ function ScopeMenu({
     <Trigger
       aria-label={`${ariaLabel}: ${label}`}
       render={<Button variant="outline" size="sm" />}
-      className="min-w-0 max-w-72"
+      className="min-w-0 max-w-72 shrink"
     >
       {icon}
       <span className="min-w-0 truncate">{label}</span>

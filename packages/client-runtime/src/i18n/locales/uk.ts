@@ -1876,6 +1876,7 @@ const catalog: MessageCatalog = {
   "{minutes}m {seconds}s": "{minutes} хв {seconds} с",
   "{minutes}m ago": "{minutes} хв тому",
   "{minutes}m left": "залишилось {minutes} хв",
+  "{min} to {max}": "Від {min} до {max}",
   "{mode} appearance": "Вигляд: {mode}",
   "{mode}: {name}": "{mode}: {name}",
   "{model} · {provider}": "{model} · {provider}",
