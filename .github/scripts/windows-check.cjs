@@ -518,12 +518,15 @@ async function waitForWindowsCheck({
  * Asks GitHub once to start the Windows check. `taken` is null when only GitHub's run list can tell: it can take a
  * dispatch and still answer with a server error, and its answer can be lost.
  */
-async function sendDispatch(api, { repository, commit, branch, base }) {
+async function sendDispatch(api, { repository, commit, branch, base, tests }) {
   let answer;
   try {
     answer = await api(`/repos/${repository}/actions/workflows/${WORKFLOW}/dispatches`, {
       method: "POST",
-      body: { ref: branch, inputs: { ref: commit, base } },
+      body: {
+        ref: branch,
+        inputs: { ref: commit, base, ...(tests && { tests: tests.join("\n") }) },
+      },
     });
   } catch (error) {
     return {
@@ -561,12 +564,14 @@ async function listsDispatchedRun(api, { repository, commit, branch, signal, log
 
 /**
  * Dispatches `windows-check-fork.yml` for a temporary ref holding `commit` against `base` and waits for its result.
+ * With `tests` the run holds one job, which runs those test files and nothing else.
  */
 async function dispatchWindowsCheck({
   repository,
   ref,
   commit,
   base,
+  tests,
   token,
   signal,
   pollMs = token ? AUTH_POLL_MS : POLL_MS,
@@ -613,7 +618,7 @@ async function dispatchWindowsCheck({
     });
   const pause = serverErrorPauses(sleep, signal);
   for (;;) {
-    const sent = await sendDispatch(api, { repository, commit, branch, base });
+    const sent = await sendDispatch(api, { repository, commit, branch, base, tests });
     if (sent.taken) return waitForRun();
     if (sent.taken === false) {
       return signal?.aborted
@@ -810,7 +815,10 @@ if (require.main === module) {
 
 module.exports = {
   LocalCheckFailed,
+  NOT_PASSED_EXIT,
+  WORKFLOW_PATH,
   dispatchWindowsCheck,
+  git,
   githubRepository,
   main,
   prePushWindowsCheckPlan,

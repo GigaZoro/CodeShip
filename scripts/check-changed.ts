@@ -97,6 +97,7 @@ import {
   installFingerprint,
   isFileAt,
   isReferenceRepoPath,
+  isTestFile,
   MAX_SERVER_CHAINS,
   nameKey,
   serverTestChainCount,
@@ -213,6 +214,7 @@ const RUN_SCOPED_ENV: ReadonlyArray<string> = [
   CHECK_SLOT_BUDGET_ENV,
   CHECK_SLOT_PRIORITY_ENV,
   "T3_WINDOWS_CHECK_PART",
+  "T3_WINDOWS_CHECK_TESTS",
 ];
 const CHECK_METRICS_SCHEMA = 1;
 
@@ -2597,8 +2599,17 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   // The landing command (.github/scripts/landing-turn.cjs) gives its checks the turn it holds,
   // and sets CHECK_CHANGED_FAIL_FAST=1 for every landing check (including pre-wait and speculative).
   const shard = Option.getOrUndefined(yield* Config.option(Config.String("T3_WINDOWS_CHECK_PART")));
+  // No landing waits for the `tests` job (.github/scripts/windows-tests.cjs), whose caller wants every failure.
+  const namedTests =
+    shard === "tests"
+      ? (yield* Config.String("T3_WINDOWS_CHECK_TESTS").pipe(Config.withDefault("")))
+          .split("\n")
+          .map((file) => file.trim())
+          .filter((file) => file !== "")
+      : undefined;
   const landing =
-    shard !== undefined || Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
+    (shard !== undefined && namedTests === undefined) ||
+    Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
   const prioritySlots =
     Option.getOrElse(
       yield* Config.option(Config.String(CHECK_SLOT_PRIORITY_ENV)),
@@ -2753,7 +2764,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     paths("diff-tree", "-r", "--name-only", "--no-renames", against, current);
   const files = (yield* changedIn(tree, base)).sort();
 
-  if (files.length === 0) {
+  if (files.length === 0 && namedTests === undefined) {
     yield* Console.log(`check:changed: no changes since ${base.slice(0, 12)} (${ref}).`);
     return shard === undefined ? yield* recordPassForPush : true;
   }
@@ -2761,6 +2772,16 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const { files: workspaceFiles, regularFiles: regularWorkspaceFiles } = parseTreeEntries(
     yield* paths("ls-tree", "-r", tree),
   );
+  if (namedTests !== undefined) {
+    const unknown = namedTests.filter(
+      (file) => !regularWorkspaceFiles.has(file) || !isTestFile(file),
+    );
+    if (namedTests.length === 0 || unknown.length > 0) {
+      return yield* Effect.fail(
+        `T3_WINDOWS_CHECK_TESTS must name test files of this commit, one per line: ${unknown.join(", ") || "it names none"}.`,
+      );
+    }
+  }
   // Where core.ignoreCase is on for a disk that tells case apart, Git can record a name the disk
   // does not hold, whose checks would then find nothing.
   const requireOnDisk = Effect.fn("checkChanged.requireOnDisk")(function* (
@@ -3058,10 +3079,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   yield* requireOnDisk(tests);
   // A test the change deletes has nothing to run.
   const { vitestTests: selectedTests, nodeTests } = splitTests(
-    yield* Effect.filter([...tests], isFile),
+    yield* Effect.filter([...(namedTests ?? tests)], isFile),
   );
   const vitestTests =
-    shard === undefined
+    shard === undefined || namedTests !== undefined
       ? selectedTests
       : shard === "checks"
         ? []
@@ -3379,6 +3400,30 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     timeoutSeconds: testStepLimit(vitestTests.length),
   };
 
+  const nodeSteps = nodeTestSteps(
+    nodeTests,
+    testStepLimit,
+    (batch) => (slots, collect) =>
+      spawnVpIsolated(
+        fs,
+        spawner,
+        platform,
+        [
+          "exec",
+          "node",
+          "--test",
+          `--test-concurrency=${slots}`,
+          "--test-reporter=spec",
+          "--test-reporter-destination=stdout",
+          "--test-reporter=./.github/scripts/check-test-failures.cjs",
+          "--test-reporter-destination=stdout",
+          ...batch,
+        ],
+        root,
+        {},
+        collect,
+      ),
+  );
   const steps: Array<Step<never>> = [
     command("release notes", ["exec", "node", ".github/scripts/release-notes.cjs", "check", base]),
     ...(runPatchCheck ? [{ name: "unused patches", run: () => checkPatches }] : []),
@@ -3415,30 +3460,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...affected.map((name) =>
       command(`typecheck ${name}`, ["run", "--cache", "--filter", name, "typecheck"]),
     ),
-    ...nodeTestSteps(
-      nodeTests,
-      testStepLimit,
-      (batch) => (slots, collect) =>
-        spawnVpIsolated(
-          fs,
-          spawner,
-          platform,
-          [
-            "exec",
-            "node",
-            "--test",
-            `--test-concurrency=${slots}`,
-            "--test-reporter=spec",
-            "--test-reporter-destination=stdout",
-            "--test-reporter=./.github/scripts/check-test-failures.cjs",
-            "--test-reporter-destination=stdout",
-            ...batch,
-          ],
-          root,
-          {},
-          collect,
-        ),
-    ),
+    ...nodeSteps,
     ...(vitestTests.length > 0 ? [testStep] : []),
     // CI's Test Web job runs the same check; the fork's CI skips it, so the gate runs it here too.
     ...(files.some(movesRenderBudget)
@@ -3471,11 +3493,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   ];
 
   const stepsToRun =
-    shard !== undefined
-      ? steps.filter((step) => (shard === "checks" ? step !== testStep : step === testStep))
-      : Option.isSome(previousPass)
-        ? steps.filter((step) => step === testStep)
-        : steps;
+    namedTests !== undefined
+      ? steps.filter((step) => step === testStep || nodeSteps.includes(step))
+      : shard !== undefined
+        ? steps.filter((step) => (shard === "checks" ? step !== testStep : step === testStep))
+        : Option.isSome(previousPass)
+          ? steps.filter((step) => step === testStep)
+          : steps;
   const results = yield* runSteps(stepsToRun, {
     concurrency,
     slotBudget,

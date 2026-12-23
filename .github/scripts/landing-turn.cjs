@@ -3865,6 +3865,7 @@ async function runManagedWindowsCheck({
   remote,
   commit,
   base,
+  tests,
   signal,
   mainCallMs = MAIN_CALL_MS,
   after = runAfter,
@@ -3931,13 +3932,14 @@ async function runManagedWindowsCheck({
       };
     }
     if (custom) {
-      return await windowsCheck({ commit, base, ref, signal });
+      return await windowsCheck({ commit, base, ref, signal, ...(tests && { tests }) });
     }
     return await dispatchWindowsCheck({
       repository,
       ref,
       commit,
       base,
+      tests,
       token,
       signal,
       log: report,
@@ -7562,6 +7564,7 @@ module.exports = {
   land,
   landRemote,
   overlappingWorktrees,
+  runManagedWindowsCheck,
   main,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
@@ -7571,7 +7574,6 @@ module.exports = {
     rebaseOnto,
     refreshRebasedDependencies,
     tryAcquire,
-    runManagedWindowsCheck,
     acquire,
     acquireAsync,
     deleteLease,

@@ -35,6 +35,7 @@ On a resumed handoff with a confirmed landing SHA, start at step 6. Use the reco
 - Conventional title in plain language (`fix(web): new threads no longer spike CPU`). In the body, give the problem in a sentence or two, then the fix.
 - End with the attribution trailer the harness gives. Pass the message through a heredoc.
 - Before any review round, run `vp run check:changed` on the committed head, so the review starts on a commit that passes; `node .github/scripts/check-changed-receipt.cjs covers <sha>` tells a review's admission whether a pass covers it. A ship with no review skips this: `land` runs its own and does not reuse yours.
+- On macOS or Linux, when that head edits a test file, also run `node .github/scripts/windows-tests.cjs <sha>` beside the check, with `t3_command_run` (`timeoutMinutes: 420`). It runs those test files on Windows in one job; exit status 3 means they did not pass. Without it, a test that fails only on Windows stops the landing after its review, and the fix needs another round.
 
 ## 5. Land
 
