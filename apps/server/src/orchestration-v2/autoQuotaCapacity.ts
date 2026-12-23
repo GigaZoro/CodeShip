@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import {
   expiringPlanReset,
   apiCreditExpiresAt,
+  hasUnreadWeek,
   refusalScopeCoversModel,
   remainingUsagePercent,
   shouldUseClaudeApiCredits,
@@ -34,6 +35,8 @@ export interface AutoQuotaRoute {
   readonly onCredits: boolean;
   /** When this week's unused plan allowance is lost, however far away. */
   readonly planResetMs?: number;
+  /** The week reset after the last reading, and only a turn can read the new one. */
+  readonly unreadWeek?: true;
   readonly softDraining?: boolean;
   readonly recovery: AutoQuotaRecovery;
   readonly inventory: "measured" | "partial" | "unknown";
@@ -375,14 +378,17 @@ export function autoQuotaCapacities(
               ? "measured"
               : "partial";
         }
-        const planReset =
-          admission.onCredits || usingIncludedApiCredits
-            ? null
-            : expiringPlanReset(observed, input.nowMs, admission.model, Infinity);
+        const onPlan = !admission.onCredits && !usingIncludedApiCredits;
+        const planReset = onPlan
+          ? expiringPlanReset(observed, input.nowMs, admission.model, Infinity)
+          : null;
         routes.push({
           selection: { ...selection, model: admission.model },
           onCredits: admission.onCredits,
           ...(planReset !== null ? { planResetMs: planReset } : {}),
+          ...(onPlan && hasUnreadWeek(observed, input.nowMs, admission.model)
+            ? { unreadWeek: true as const }
+            : {}),
           ...(!usingIncludedApiCredits &&
           softDrainingUsageWindow(observed, input.nowMs, admission.model)
             ? { softDraining: true }

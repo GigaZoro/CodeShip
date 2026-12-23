@@ -55,6 +55,7 @@ import {
 } from "./autoQuotaCalibration.ts";
 import {
   chooseAutoQuotaRoute,
+  canStartNow,
   prepareAutoQuotaCandidates,
   quotaPoolSignature,
   type AutoQuotaCandidate,
@@ -812,7 +813,8 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       const measuredAt = Date.parse(window.observedAt ?? "");
       // Streams update inside turns. Neither an expired meter nor a completed
       // turn that saw a reading keeps an unpriced weekly balance pending.
-      const streamed = provider.usageLimits?.streamOnly && route.planResetMs !== undefined;
+      const streamed =
+        provider.usageLimits?.streamOnly && (route.planResetMs !== undefined || route.unreadWeek);
       const priced = calibration !== null && route.inventory === "measured";
       const outstanding = new Set<string>();
       const active = new Set<string>();
@@ -888,12 +890,13 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     const score = rank(c.entitlement, c.route);
     return score === null ? [] : [{ c, score }];
   });
-  const best = Math.min(...admitted.map((a) => a.score));
-  const ranked = admitted.filter((a) => a.score === best).map((a) => a.c);
+  const best = Math.min(...admitted.filter((a) => canStartNow(a.c)).map((a) => a.score));
+  const atBest = admitted.filter((a) => a.score === best).map((a) => a.c);
+  const ranked = atBest.filter(canStartNow);
   const eligibleFuture: WorkflowChargeRoute[] = [];
   for (const [futureRole, choices] of Map.groupBy(futureChoices, (choice) => choice.role)) {
     const profiles = choices.flatMap((choice) => choice.profiles);
-    const priced = prepare(profiles, workSeries("delegated", futureRole));
+    const priced = prepare(profiles, workSeries("delegated", futureRole)).filter(canStartNow);
     const preferred = new Set(
       choices.flatMap((choice) =>
         preferredInstanceRoutes(priced, choice.profiles, sameFuturePools),
@@ -910,7 +913,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   );
   // Keep catalog order for equivalent profiles. The ranker groups aliases
   // only after funding, workflow and tier constraints and pool scoring.
-  const candidates = protectedRoutes;
+  const candidates = [...protectedRoutes, ...atBest.filter((c) => !canStartNow(c))];
   const result = chooseAutoQuotaRoute(
     candidates,
     {

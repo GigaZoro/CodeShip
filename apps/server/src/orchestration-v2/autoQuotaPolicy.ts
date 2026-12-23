@@ -53,8 +53,7 @@ export function prepareAutoQuotaCandidates(
   factsFor: (account: AutoQuotaEntitlement, route: AutoQuotaRoute) => AutoQuotaRouteFacts,
 ): AutoQuotaCandidate[] {
   return accounts.flatMap((entitlement) =>
-    entitlement.routes.flatMap((route) => {
-      if (route.recovery.kind !== "ready") return [];
+    entitlement.routes.map((route) => {
       const facts = factsFor(entitlement, route);
       const budgets: PoolBudget[] = [];
       if (
@@ -100,17 +99,17 @@ export function prepareAutoQuotaCandidates(
           });
         }
       }
-      return [
-        {
-          entitlement,
-          route,
-          facts,
-          budgets: budgets.length && budgets.length === route.windows.length ? budgets : null,
-        },
-      ];
+      return {
+        entitlement,
+        route,
+        facts,
+        budgets: budgets.length && budgets.length === route.windows.length ? budgets : null,
+      };
     }),
   );
 }
+
+export const canStartNow = ({ route }: AutoQuotaCandidate) => route.recovery.kind === "ready";
 
 /** Sorting makes the signature independent of the provider's display order. */
 export function quotaPoolSignature(candidate: AutoQuotaCandidate) {
@@ -186,7 +185,9 @@ export function quotaRanking(
       signIn: facts.needsSignIn,
       sameDriver: entitlement.driver === reviewOfDriver,
       tierDistance: tierDistance?.(candidate) ?? 0,
+      usedUp: !canStartNow(candidate),
       planResetMs: route.planResetMs ?? null,
+      unreadWeek: route.unreadWeek === true,
       settled:
         facts.knownChargePath &&
         facts.acceptedContributionsLost === 0 &&
@@ -266,10 +267,11 @@ export function compareAutoQuotaChoices(
   legacySelection: AutoQuotaRoute["selection"] | null,
 ) {
   const decision = chooseAutoQuotaRoute(candidates, time);
+  const startable = candidates.filter(canStartNow);
   return {
     proposed: decision?.winner.route.selection ?? null,
     reason: decision?.reason ?? null,
-    rotation: candidates.length ? rotatedAutoQuotaRoute(candidates).route.selection : null,
+    rotation: startable.length ? rotatedAutoQuotaRoute(startable).route.selection : null,
     legacy: legacySelection,
   };
 }

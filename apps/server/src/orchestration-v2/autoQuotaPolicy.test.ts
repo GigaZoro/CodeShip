@@ -463,6 +463,18 @@ describe("Auto quota routing", () => {
     ).toBe("middle");
   });
 
+  it("counts nothing for an account at a limit, whatever its last reading said", () => {
+    const refused = candidate("many", [{ jobs: 20 }], { account: "refused" });
+    const routes = [
+      { ...refused, route: { ...refused.route, recovery: { kind: "unknown" as const } } },
+      candidate("many", [{ jobs: 20 }], { account: "open" }),
+      candidate("one", [{ jobs: 20 }]),
+    ];
+    const starts = replayStarts(routes, 8);
+    expect(starts.filter((driver) => driver === "many")).toHaveLength(4);
+    expect(chooseAutoQuotaRoute(routes.slice(0, 1), time)).toBeNull();
+  });
+
   it("ignores a provider's reset order when it cannot tell what is left or what a turn costs others", () => {
     const account = (
       id: string,

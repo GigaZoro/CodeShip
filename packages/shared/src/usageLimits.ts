@@ -334,6 +334,18 @@ export function usageWindowAppliesToModel(
   }
 }
 
+/** When each weekly window that limits `model` on this account resets, past resets included. */
+function weeklyResets(provider: ServerProvider, model: string | null): number[] {
+  return (provider.usageLimits?.windows ?? []).flatMap((window) => {
+    const reset = resetMillis(window);
+    return window.kind === "weekly" &&
+      reset !== null &&
+      usageWindowAppliesToModel(provider, window, model)
+      ? [reset]
+      : [];
+  });
+}
+
 /**
  * When the first weekly window that limits `model` on this account resets, after `now`; null
  * when no reading gives one. What is left of an allowance that resets sooner is lost sooner.
@@ -343,15 +355,7 @@ function nextWeeklyResetMs(
   now: number,
   model: string | null,
 ): number | null {
-  const resets = (provider.usageLimits?.windows ?? []).flatMap((window) => {
-    const reset = resetMillis(window);
-    return window.kind === "weekly" &&
-      reset !== null &&
-      reset > now &&
-      usageWindowAppliesToModel(provider, window, model)
-      ? [reset]
-      : [];
-  });
+  const resets = weeklyResets(provider, model).filter((reset) => reset > now);
   return resets.length === 0 ? null : Math.min(...resets);
 }
 
@@ -565,6 +569,16 @@ export function expiringPlanReset(
     if (reset !== null) earliest = Math.min(earliest ?? reset, reset);
   }
   return earliest !== null && !softDrainingUsageWindow(provider, now, model) ? earliest : null;
+}
+
+/**
+ * Whether a streamed account's week has reset since its last reading. Only a turn can tell what
+ * the new week holds and when it ends.
+ */
+export function hasUnreadWeek(provider: ServerProvider, now: number, model: string | null) {
+  if (!provider.usageLimits?.streamOnly || !isSubscriptionAccount(provider)) return false;
+  const resets = weeklyResets(provider, model);
+  return resets.length > 0 && resets.every((reset) => reset <= now);
 }
 
 /**

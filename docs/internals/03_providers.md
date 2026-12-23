@@ -158,17 +158,20 @@ if paid overage is reported mid-turn.
 
 Drivers that can report a complete allowance through events declare in `expectedRateWindows` the
 account-wide meters that every plan reports. When a login only streams readings, Auto can use the
-complete set without waiting for a full probe. An incomplete set stays partial, and Auto cannot
-compare a partial account's room or order it by reset. So never declare a meter that some plans
-lack: Claude declares only `seven_day`, because plans without a session limit never send
-`five_hour`. A meter the plan does send must still be fresh. A model-specific weekly limit or a
-spending cap cannot stand in for a declared meter.
+complete set without waiting for a full probe. An incomplete set stays partial. Auto cannot
+compare a partial account's room, and orders it by reset only while no work is running on it. So
+never declare a meter that some plans lack: Claude declares only `seven_day`, because plans without
+a session limit never send `five_hour`. A meter the plan does send must still be fresh. A
+model-specific weekly limit or a spending cap cannot stand in for a declared meter.
 
 Keep the observation time on each meter. After ten minutes a reading is due for refresh.
 Auto trusts it for a tenth of the window duration, bounded between ten minutes and one hour,
 then discounts the remaining room as the reading ages. When age alone uses up a streamed reading,
-the account becomes partial, not drained: only another turn can renew it. Save the provider's original measurement
-in quota history. Repeated events for a different meter must never extend a reset or hold.
+the account becomes partial, not drained: only another turn can renew it. When the week itself has
+reset since the last reading, Auto also no longer knows the next deadline, and other accounts with
+known room would keep the work until that week was lost. So the account gets the next job, ahead of
+other accounts and providers, but only while nothing else runs on it. Save the provider's original
+measurement in quota history. Repeated events for a different meter must never extend a reset or hold.
 
 MCP usage meters report the provider's original `usedPercent` alongside Auto's estimate of
 `remainingPercent`. The two can add up to less than 100 as the reading ages. Use fresh

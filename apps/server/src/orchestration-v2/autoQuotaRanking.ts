@@ -17,8 +17,12 @@ export interface QuotaRow {
   readonly sameDriver: boolean;
   /** Distance from the requested capability tier. Lower is closer. */
   readonly tierDistance: number;
+  /** At a usage limit now. It counts toward its provider's room but cannot be chosen. */
+  readonly usedUp: boolean;
   /** When a usable plan allowance is lost at its weekly reset, however far away. */
   readonly planResetMs: number | null;
+  /** Its week reset after the last reading, and only a turn can read the new one. */
+  readonly unreadWeek: boolean;
   /** Nothing is pending or reserved on its pools, so a reading is current. */
   readonly settled: boolean;
   readonly accepted: number | null;
@@ -227,8 +231,8 @@ function onePerPool(rows: QuotaRow[]) {
 }
 
 export function rankQuota(input: QuotaRanking) {
-  if (!input.rows.length) return null;
-  let routes = [...input.rows];
+  let routes = input.rows.filter((r) => !r.usedUp);
+  if (!routes.length) return null;
   const decision: { reason: AutoQuotaReason; alternative: QuotaRow | null } = {
     reason: "only_available",
     alternative: null,
@@ -261,6 +265,13 @@ export function rankQuota(input: QuotaRanking) {
   const eligible = routes;
   const expiry = new Map<QuotaRow, number | null>();
   const leastProspective = Math.min(...routes.map((r) => r.prospective ?? Infinity));
+  // One turn reads the new week, and other work goes on in the usual order meanwhile. Without
+  // it nothing would learn when that week ends, and all of it could be lost.
+  const unread = uncertain
+    ? []
+    : routes.filter(
+        (r) => r.unreadWeek && r.settled && !r.draining && r.prospective === leastProspective,
+      );
   if (!uncertain) {
     // Final-day plan allowance that would otherwise expire unused comes first,
     // but never for a draining route or one that costs a future workflow more.
@@ -271,6 +282,7 @@ export function rankQuota(input: QuotaRanking) {
           ? null
           : usefulAutoQuotaReset(route, input),
       );
+    if (unread.length) narrow(unread, "available_capacity");
     narrow(
       minimum(routes, (r) => expiry.get(r) ?? Infinity),
       "upcoming_reset",
@@ -298,11 +310,17 @@ export function rankQuota(input: QuotaRanking) {
   };
   // Compare providers by all their accounts together, used-up ones included. The
   // order in which one spends its accounts must not change its share of the work.
-  const siblings = eligible.filter(
+  const { paid, signIn, tierDistance } = eligible[0]!;
+  const usedUp = input.rows.flatMap((r) =>
+    r.usedUp && r.paid === paid && r.signIn === signIn && r.tierDistance === tierDistance
+      ? [{ ...r, room: 0, budgets: r.budgets?.map((b) => ({ ...b, remaining: 0 })) ?? null }]
+      : [],
+  );
+  const siblings = [...eligible, ...usedUp].filter(
     (r) => r.room !== null && !routes.some((route) => route.pool === r.pool),
   );
   choose((r) => r.provider, [...routes, ...onePerPool(siblings)]);
-  if (!uncertain && routes.every((r) => (expiry.get(r) ?? null) === null)) {
+  if (!uncertain && !unread.length && routes.every((r) => (expiry.get(r) ?? null) === null)) {
     // Another account of this provider can do the same work later, so spend first
     // the one whose unused allowance is lost first.
     const provider = routes[0]!.provider;

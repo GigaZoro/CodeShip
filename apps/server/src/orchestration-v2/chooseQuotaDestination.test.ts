@@ -1443,13 +1443,17 @@ it.effect(
       for (const [minutes, used] of [
         [1_441, 95],
         [1_440, 100],
-        [0, 95],
       ] as const) {
         expect(yield* pick(minutes, used)).toMatchObject({
           kind: "selected",
           decision: { driver: a },
         });
       }
+      // Once the week has reset nothing is about to expire, but only a turn can read the new one.
+      expect(yield* pick(0, 95)).toMatchObject({
+        kind: "selected",
+        decision: { driver: b, reason: "available_capacity", resetsAt: null },
+      });
       const first = yield* pick(720, 94, time(-10));
       if (first.kind !== "selected") return expect.fail("no first turn");
       expect(first.decision.driver).toBe(b);
@@ -1642,6 +1646,111 @@ it.effect(
         });
       }
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("gives a Claude account the next job once its week has reset unread", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
+    const busy = { used: 20, resetHours: 100 };
+    const rolledOver = { used: 60, resetHours: -1, readAt: -30 * 60 };
+    const pick = (rolled: ClaudeReading) =>
+      streamedClaudeAccounts({ busy, rolled }).pipe(
+        Effect.flatMap((accounts) => chooseQuotaDestination(contextOf(accounts), "interactive")),
+      );
+    const first = { selection: { instanceId: "rolled" }, reason: "available_capacity" };
+    const other = { selection: { instanceId: "busy" } };
+    // One hour into the new week, after a used-up week, and with the session meter still live.
+    for (const rolled of [
+      rolledOver,
+      { ...rolledOver, used: 100 },
+      { ...rolledOver, readAt: -90, sessionEndsAt: 90 },
+    ]) {
+      const chosen = yield* pick(rolled);
+      expect(chosen).toMatchObject({ kind: "selected", decision: { ...first, resetsAt: null } });
+    }
+    // Another provider's known allowance would otherwise keep the whole week unread.
+    const alone = [providers[0]!, ...(yield* streamedClaudeAccounts({ rolled: rolledOver }))];
+    expect(yield* chooseQuotaDestination(contextOf(alone), "interactive")).toMatchObject({
+      kind: "selected",
+      decision: first,
+    });
+    const [, account] = autoQuotaCapacities(
+      contextOf(yield* streamedClaudeAccounts({ busy, rolled: rolledOver })),
+    );
+    const saveRun = (id: string, status: string, startedAt: number, endedAt: number | null) => {
+      const payload = JSON.stringify({
+        modelSelection: account!.routes[0]!.selection,
+        autoRoute: {
+          driver: account!.driver,
+          entitlement: account!.key,
+          decidedAt: time(startedAt),
+          workClass: "interactive",
+        },
+      });
+      const ended = endedAt === null ? null : time(endedAt);
+      return Effect.gen(function* () {
+        yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
+          VALUES (${id},'thread',${-startedAt},'claudeAgent','rolled',${status},${time(startedAt)},${ended},${payload})`;
+        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+          VALUES (${id},'thread',${id},1,${id},'claudeAgent',${id},${status},'{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+          VALUES (${id},'thread',${id},${id},${id},1,${status},${time(startedAt)},${ended},'{}')`;
+      });
+    };
+    // A turn ends after its last reading. That one belongs to the week that is over.
+    yield* saveRun("last-week", "completed", -30 * 60 - 5, -30 * 60 + 5);
+    expect(yield* pick(rolledOver)).toMatchObject({ kind: "selected", decision: first });
+    // One job is enough to read the new week, so the others go on in reset order.
+    yield* saveRun("reads-it", "running", -2, null);
+    expect(yield* pick(rolledOver)).toMatchObject({ kind: "selected", decision: other });
+    // Its reading decides from here: six days left, so the sooner reset goes first.
+    expect(yield* pick({ used: 1, resetHours: 167, readAt: -1 })).toMatchObject({
+      kind: "selected",
+      decision: { ...other, reason: "upcoming_reset" },
+    });
+    // The new week can also be nearly over by the time anything reads it.
+    expect(yield* pick({ used: 1, resetHours: 30, readAt: -1 })).toMatchObject({
+      kind: "selected",
+      decision: { selection: { instanceId: "rolled" }, reason: "upcoming_reset" },
+    });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("counts a provider's used-up accounts when it compares providers", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const [codex] = providers as [ServerProvider];
+    const withUse = (p: ServerProvider, usedPercent: number): ServerProvider => ({
+      ...p,
+      usageLimits: {
+        ...p.usageLimits!,
+        windows: p.usageLimits!.windows.map((window) => ({ ...window, usedPercent })),
+      },
+    });
+    const pick = (spent: number) => {
+      const accounts = [
+        withUse(codex, 50),
+        withUse({ ...provider("spent"), driver: b }, spent),
+        withUse({ ...provider("fresh"), driver: b }, 40),
+      ];
+      return chooseQuotaDestination(
+        {
+          ...contextOf(accounts),
+          selections: accounts.map((p) => ({ instanceId: p.instanceId, model: "main" })),
+        },
+        "interactive",
+      );
+    };
+    // The last percent of one account must not make its provider look fuller.
+    for (const spent of [99, 100])
+      expect(yield* pick(spent)).toMatchObject({
+        kind: "selected",
+        decision: { driver: a, reason: "depletion_balance" },
+      });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
 it.effect("returns to an idle Claude account whose turn costs are already known", () =>
