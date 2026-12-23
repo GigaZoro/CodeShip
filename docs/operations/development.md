@@ -174,6 +174,7 @@ on Windows for every push to `main`, because the push gate runs it only on the m
 `check:changed` runs only the tests a change selects, so
 [windows-suite-fork.yml](../../.github/workflows/windows-suite-fork.yml) also runs every package's
 tests on Windows after each push to `main`, which catches a test that a landing left red there.
+Its Upgrade under load job is the only run of the test that updates and crashes a real server mid-turn.
 Its Other packages job also checks that related chats can release and resume a shared checkout.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls

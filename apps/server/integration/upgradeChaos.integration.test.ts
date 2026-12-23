@@ -278,15 +278,9 @@ describe("upgrade under load", () => {
   describe("a crash right after an interrupt", () => {
     it("does not resume the interrupted turn", async () => {
       const run = await crashAfterInterrupt();
+      // The tool answers once the stop is stored; the crash can beat the cancel to the agent, so
+      // the agent's own log says nothing here.
       expect(run.interrupted.event).toBe("tool-result");
-      expect(
-        run.events.some(
-          (e) =>
-            e.event === "done" &&
-            e.sessionId === run.victim.sessionId &&
-            e.stopReason === "cancelled",
-        ),
-      ).toBe(true);
       expect(["running", "queued", "starting"]).not.toContain(run.victimThread.status);
       expect(
         run.events.filter(
