@@ -307,7 +307,6 @@ import {
   applyToProjection,
   autoSettleParentHolds,
   emptyProjection,
-  latestShellRun,
   threadShellFromProjection,
   ProjectionStoreV2,
   ProjectionStoreV2Error,
@@ -11657,13 +11656,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const staleLaunchRoute =
       command.crossProviderFailoverFrom !== undefined && projection.runs.length > 0;
     // A concurrent first message (or concurrent turn during started-Auto re-route) may already have
-    // moved this thread since Auto read its shell, which leaves out held and silent runs.
+    // moved this thread since Auto read its shell.
     const previousRun = projection.runs.at(-1);
-    const routedAfter = command.autoRoutePreviousRunId;
     const boundRun =
       command.autoRoute === undefined ||
-      (routedAfter !== undefined &&
-        (previousRun?.id === routedAfter || latestShellRun(projection)?.id === routedAfter))
+      (command.autoRoutePreviousRunId !== undefined &&
+        previousRun?.id === command.autoRoutePreviousRunId)
         ? undefined
         : previousRun;
     const autoRoute = boundRun === undefined ? command.autoRoute : undefined;

@@ -3034,13 +3034,6 @@ function isSilentRunForShell(
   );
 }
 
-/** The run a thread's shell shows as latest, unless an earlier one stopped on its usage limit. */
-export function latestShellRun(
-  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs" | "turnItems">,
-): OrchestrationV2ThreadProjection["runs"][number] | null {
-  return latestUnheldRun(projection.runs.filter((run) => !isSilentRunForShell(run, projection)));
-}
-
 const BACKGROUND_WAKE_SOURCE_KINDS = new Set(["background_task", "command", "monitor"]);
 
 function isBackgroundWakeRunForShell(
