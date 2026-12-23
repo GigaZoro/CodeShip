@@ -61,6 +61,7 @@ export function SourceControlTokenSettings({
   const submission = typeof draft === "string" ? draft.trim() : draft;
 
   const save = async (target: string, token: SettingsSecretValue) => {
+    if (saving) return;
     setSaving(true);
     const result = await updateSettings({
       environmentId,
@@ -86,100 +87,101 @@ export function SourceControlTokenSettings({
         if (normalizedHost && submission !== "") void save(normalizedHost, submission);
       }}
     >
-      {/* Locked while saving: a successful save clears the draft, which would drop edits made mid-request. */}
-      <fieldset disabled={saving} className="contents">
-        <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
-          {tx(
-            "A token saved here is used before {envVar} and the {cli} login, so {host} works without the {cliLabel}. Give it {access}.",
-            {
-              envVar: (
-                <code className="rounded bg-muted px-1 py-px text-2xs">
-                  {credentials.tokenEnvVar}
-                </code>
-              ),
-              cli: (
-                <code className="rounded bg-muted px-1 py-px text-2xs">{credentials.cliName}</code>
-              ),
-              host: definition.label,
-              cliLabel: credentials.cliLabel,
-              access:
-                definition.kind === "github"
-                  ? t("read and write access to pull requests and contents")
-                  : credentials.tokenAccess,
-            },
-          )}{" "}
-          {normalizedHost || defaultHost ? (
-            <InlineButton
-              render={
-                <a
-                  href={credentials.newTokenUrl(normalizedHost || defaultHost)}
-                  target="_blank"
-                  rel="noreferrer noopener"
-                />
-              }
-            >
-              {t("Create a token")}
-              <ExternalLinkIcon aria-hidden className="size-3" />
-            </InlineButton>
-          ) : null}
+      <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+        {tx(
+          "A token saved here is used before {envVar} and the {cli} login, so {host} works without the {cliLabel}. Give it {access}.",
+          {
+            envVar: (
+              <code className="rounded bg-muted px-1 py-px text-2xs">
+                {credentials.tokenEnvVar}
+              </code>
+            ),
+            cli: (
+              <code className="rounded bg-muted px-1 py-px text-2xs">{credentials.cliName}</code>
+            ),
+            host: definition.label,
+            cliLabel: credentials.cliLabel,
+            access:
+              definition.kind === "github"
+                ? t("read and write access to pull requests and contents")
+                : credentials.tokenAccess,
+          },
+        )}{" "}
+        {normalizedHost || defaultHost ? (
+          <InlineButton
+            render={
+              <a
+                href={credentials.newTokenUrl(normalizedHost || defaultHost)}
+                target="_blank"
+                rel="noreferrer noopener"
+              />
+            }
+          >
+            {t("Create a token")}
+            <ExternalLinkIcon aria-hidden className="size-3" />
+          </InlineButton>
+        ) : null}
+      </p>
+      <div className="grid gap-3 sm:grid-cols-[12rem_1fr]">
+        <div className="grid gap-1.5">
+          <Label htmlFor={`${definition.kind}-token-host-${environmentId}`}>{t("Host")}</Label>
+          <Input
+            id={`${definition.kind}-token-host-${environmentId}`}
+            autoComplete="off"
+            size="sm"
+            placeholder={defaultHost}
+            value={host}
+            readOnly={saving}
+            onChange={(event) => setHost(event.target.value)}
+          />
+        </div>
+        <div className="grid gap-1.5">
+          <Label htmlFor={`${definition.kind}-token-${environmentId}`}>{t("Token")}</Label>
+          <SecretSourceInput
+            id={`${definition.kind}-token-${environmentId}`}
+            size="sm"
+            aria-label={t("{provider} token", { provider: definition.label })}
+            environmentId={environmentId}
+            configured={isSaved && !isSecretReference(savedToken)}
+            value={draft}
+            sources={secretSources}
+            // A successful save clears the draft, which would drop edits made mid-request.
+            // Turning the form off instead would lose the keyboard's place.
+            readOnly={saving}
+            onChange={(event) => setPending({ key: sourceKey, draft: event.target.value })}
+            onSecretChange={(secret) => setPending({ key: sourceKey, draft: secret ?? "" })}
+          />
+        </div>
+      </div>
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-xs text-muted-foreground">
+          {savedHosts.length === 0
+            ? t("No token saved; the server uses {envVar} or the {cli} login.", {
+                envVar: credentials.tokenEnvVar,
+                cli: credentials.cliName,
+              })
+            : t("Saved for {hosts}.", { hosts: savedHosts.join(", ") })}
         </p>
-        <div className="grid gap-3 sm:grid-cols-[12rem_1fr]">
-          <div className="grid gap-1.5">
-            <Label htmlFor={`${definition.kind}-token-host-${environmentId}`}>{t("Host")}</Label>
-            <Input
-              id={`${definition.kind}-token-host-${environmentId}`}
-              autoComplete="off"
-              size="sm"
-              placeholder={defaultHost}
-              value={host}
-              onChange={(event) => setHost(event.target.value)}
-            />
-          </div>
-          <div className="grid gap-1.5">
-            <Label htmlFor={`${definition.kind}-token-${environmentId}`}>{t("Token")}</Label>
-            <SecretSourceInput
-              id={`${definition.kind}-token-${environmentId}`}
-              size="sm"
-              aria-label={t("{provider} token", { provider: definition.label })}
-              environmentId={environmentId}
-              configured={isSaved && !isSecretReference(savedToken)}
-              value={draft}
-              sources={secretSources}
-              onChange={(event) => setPending({ key: sourceKey, draft: event.target.value })}
-              onSecretChange={(secret) => setPending({ key: sourceKey, draft: secret ?? "" })}
-            />
-          </div>
-        </div>
-        <div className="flex items-center justify-between gap-3">
-          <p className="text-xs text-muted-foreground">
-            {savedHosts.length === 0
-              ? t("No token saved; the server uses {envVar} or the {cli} login.", {
-                  envVar: credentials.tokenEnvVar,
-                  cli: credentials.cliName,
-                })
-              : t("Saved for {hosts}.", { hosts: savedHosts.join(", ") })}
-          </p>
-          <div className="flex shrink-0 gap-2">
-            {isSaved ? (
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={saving}
-                onClick={() => void save(normalizedHost, "")}
-              >
-                {t("Remove")}
-              </Button>
-            ) : null}
+        <div className="flex shrink-0 gap-2">
+          {isSaved ? (
             <Button
-              type="submit"
               size="xs"
-              disabled={!normalizedHost || submission === "" || saving}
+              variant="outline"
+              aria-disabled={saving}
+              onClick={() => void save(normalizedHost, "")}
             >
-              {t("Save")}
+              {t("Remove")}
             </Button>
-          </div>
+          ) : null}
+          <Button
+            type="submit"
+            size="xs"
+            aria-disabled={!normalizedHost || submission === "" || saving}
+          >
+            {t("Save")}
+          </Button>
         </div>
-      </fieldset>
+      </div>
     </form>
   );
 }

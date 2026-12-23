@@ -319,6 +319,21 @@ describe("workspace area focus", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(control(toRow, toName)));
   });
 
+  it("goes back to a control that turns off and on again before focus recovers", async () => {
+    using fixture = setup();
+    const { control } = settingsRows(fixture);
+    const rescan = control("B", "revoke");
+    rescan.focus();
+    // Added after the controller's own listener, so that one still sees the control turned off.
+    const turnBackOn = vi.fn(() => {
+      rescan.disabled = false;
+    });
+    document.addEventListener("focusout", turnBackOn, { once: true });
+    rescan.disabled = true;
+    await vi.waitFor(() => expect(turnBackOn).toHaveBeenCalled());
+    await vi.waitFor(() => expect(document.activeElement).toBe(rescan));
+  });
+
   it.each([
     ["previous row", "B", "A", "revoke"],
     ["next row when the first is gone", "A", "B", "up"],

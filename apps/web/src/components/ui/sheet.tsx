@@ -5,7 +5,11 @@ import { XIcon } from "lucide-react";
 import type { CSSProperties } from "react";
 import { cn } from "~/lib/utils";
 import { Button } from "~/components/ui/button";
-import { ControlledOpenContext, renderRetainedPopup } from "~/components/ui/dialog";
+import {
+  ControlledOpenContext,
+  renderRetainedPopup,
+  useDialogReturnFocus,
+} from "~/components/ui/dialog";
 import { ScrollArea } from "~/components/ui/scroll-area";
 
 function Sheet<Payload>(props: SheetPrimitive.Root.Props<Payload>) {
@@ -74,6 +78,7 @@ function SheetPopup({
   side?: "right" | "left" | "top" | "bottom";
   variant?: "default" | "inset";
 }) {
+  const finalFocus = useDialogReturnFocus();
   const transitionStyle =
     transitionDurationMs === undefined
       ? undefined
@@ -109,6 +114,7 @@ function SheetPopup({
             className,
           )}
           data-slot="sheet-popup"
+          finalFocus={finalFocus}
           render={keepMounted ? undefined : renderRetainedPopup}
           style={{ ...transitionStyle, ...style }}
           {...props}
