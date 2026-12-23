@@ -1484,21 +1484,9 @@ it("the ship skill confirms a queued release through release-queue, not a reques
   expect({
     namesQueueCheck: releaseStep.includes("`t3 thread release-queue --json`"),
     namesRequestDirectory: releaseStep.includes(WORKTREE_RELEASE_DIRECTORY),
-    handlesInventoryRefusal:
-      releaseStep.includes("Could not safely inspect all ignored files") &&
-      releaseStep.includes("Could not preserve ignored files by hard link or independent copy") &&
-      releaseStep.includes("Independent backup no longer matches the original files") &&
-      releaseStep.includes("publishes no release request") &&
-      !releaseStep.includes("`Could not safely inspect all ignored files` wrote nothing") &&
-      releaseStep.includes("Retained unpublished worktree backup") &&
-      releaseStep.includes("t3 thread backups") &&
-      releaseStep.includes("--no-save-ignored") &&
-      releaseStep.includes("after earlier symlinks were already linked requires `--save-ignored`"),
-  }).toEqual({
-    namesQueueCheck: true,
-    namesRequestDirectory: false,
-    handlesInventoryRefusal: true,
-  });
+    // The server releases managed checkouts itself, so the skill queues none by hand.
+    queuesByHand: releaseStep.includes("release-worktree"),
+  }).toEqual({ namesQueueCheck: true, namesRequestDirectory: false, queuesByHand: false });
 });
 
 const withGitStderr = (stderr: string) =>
@@ -3836,7 +3824,7 @@ for (const [name, refusal] of Object.entries(savedFileRefusals)) {
       expect(refused).toEqual({
         tag: "WorktreeBackupError",
         message:
-          typeof message === "string" ? message : yield* Effect.promise(() => message(fixture)),
+          typeof message === "function" ? yield* Effect.promise(() => message(fixture)) : message,
         span: refusal.span ?? savedFileSpan,
         retained:
           refusal.retained === undefined
