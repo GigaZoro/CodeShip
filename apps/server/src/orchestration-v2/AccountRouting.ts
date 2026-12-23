@@ -1601,13 +1601,8 @@ function routeQueuedLaunch(
 ): LaunchRoute {
   const { selection } = input;
   const current = input.providers.find((provider) => provider.instanceId === selection.instanceId);
-  if (!input.settings.failoverLimitedThreads) return { selection, failover: null };
-  if (!current)
-    return {
-      selection,
-      failover: null,
-      ...(queue.threadLimited ? { queueBlocked: true as const } : {}),
-    };
+  const canMove = input.settings.failoverLimitedThreads && !queue.staysOnAccount;
+  if (!current || (!canMove && !queue.threadLimited)) return { selection, failover: null };
   const end = accountLimitEnd(current, input, selection.model);
   // The account's own limits decide, not the thread's old failure: it can have room again.
   if (
@@ -1616,8 +1611,7 @@ function routeQueuedLaunch(
   )
     return { selection, failover: null };
   const blocked = { selection, failover: null, queueBlocked: true } as const;
-  if (queue.staysOnAccount || (end !== null && end <= input.nowMs + MIN_FAILOVER_WAIT_MS))
-    return blocked;
+  if (!canMove || (end !== null && end <= input.nowMs + MIN_FAILOVER_WAIT_MS)) return blocked;
   const target = autoLimitFailoverTarget({ ...input, queue, runtimeMode: queue.runtimeMode });
   if (!target || target.instanceId === current.instanceId) return blocked;
   const destination = input.providers.find((provider) => provider.instanceId === target.instanceId);
@@ -4191,13 +4185,20 @@ export const layer = Layer.effect(
           const namedAccount = providers.find(
             (provider) => provider.instanceId === named.instanceId,
           );
-          if (namedAccount === undefined) return stay;
+          // An account missing from the registry shows no room for its limited thread's queue.
+          if (namedAccount === undefined)
+            return input.queue?.threadLimited ? { ...stay, queueBlocked: true as const } : stay;
           const { driver } = namedAccount;
           const billingPriority = isPayPerUseAccount(namedAccount);
           const backgroundDisallowed =
             isBackgroundContext(input) &&
             !isProviderInstanceBackgroundAllowed(settings, named.instanceId);
-          if (!settings.failoverLimitedThreads && !backgroundDisallowed && !billingPriority) {
+          if (
+            !settings.failoverLimitedThreads &&
+            !backgroundDisallowed &&
+            !billingPriority &&
+            !input.queue?.threadLimited
+          ) {
             return stay;
           }
           const routingConstraints =

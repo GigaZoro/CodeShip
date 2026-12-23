@@ -56,7 +56,11 @@ import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./AccountRouting.ts";
-import { limitFailoverCommand, limitRecoveryCommand } from "./LimitRecoveryDecision.ts";
+import {
+  limitFailoverCommand,
+  limitRecoveryCommand,
+  resetResumeCommand,
+} from "./LimitRecoveryDecision.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -22391,6 +22395,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         threadId: ThreadId,
         options: {
           readonly queueUserMessage?: boolean;
+          /** A notification the provider buffered while the turn ran. */
+          readonly queueProviderWake?: boolean;
           readonly snooze?: boolean;
           /** The provider named no reset, so nothing arms a resume. */
           readonly unknownReset?: boolean;
@@ -22460,6 +22466,24 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             creationSource: "web",
             modelSelection,
             dispatchMode: { type: "queue_after_active" },
+          });
+        }
+        if (options.queueProviderWake) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:provider-wake`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:provider-wake`),
+            text: "Background command completed.",
+            notification: {
+              source: { kind: "background_task" },
+              outcome: "completed",
+              summary: "Command finished",
+            },
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "provider",
           });
         }
         const initial = yield* orchestrator.getThreadProjection(threadId);
@@ -22865,17 +22889,42 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           decline: false,
           wait: "6 hours",
         },
+        {
+          state: "account switching is off and the message was queued before the stop",
+          id: "resume-only-message",
+          setup: { unknownReset: true, switching: false, queueUserMessage: true },
+          decline: false,
+          wait: "6 hours",
+        },
+        {
+          state: "account switching is off and the person cancelled its resume",
+          id: "resume-only-declined",
+          setup: { switching: false },
+          decline: true,
+          wait: "5 days",
+        },
+        {
+          state:
+            "its provider buffered the notification, and only another provider has room before",
+          id: "provider-wake",
+          setup: { unknownReset: true, queueProviderWake: true },
+          decline: false,
+          wait: "6 hours",
+        },
       ] as const)(
-        "starts a wake-up on the chat's own account once it has room: $state",
+        "starts queued work on the chat's own account once it has room: $state",
         (scenario) =>
           Effect.gen(function* () {
             recordedLimits.clear();
             codexHasRoom = false;
             codexAlternateHasRoom = false;
-            claudeHasRoom = false;
+            claudeHasRoom = scenario.id === "provider-wake";
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const threadId = ThreadId.make(`ab14880:own-room-${scenario.id}`);
-            const { failedRun, resetAt } = yield* setupLimitedThread(threadId, scenario.setup);
+            const { failedRun, queuedRun, resetAt } = yield* setupLimitedThread(
+              threadId,
+              scenario.setup,
+            );
             if (scenario.decline)
               yield* orchestrator.dispatch({
                 type: "thread.metadata.update",
@@ -22884,15 +22933,66 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
                 limitRecovery: { runId: failedRun.id, resetAt, autoResume: false, snooze: false },
               });
 
-            // With switching off and no known reset, no resume is coming that a wake-up could wait for.
-            const waiting = scenario.id === "resume-only" ? undefined : yield* wakeUp(threadId);
-            if (waiting !== undefined) assert.equal(waiting.status, "queued");
+            const waiting = queuedRun ?? (yield* wakeUp(threadId));
+            assert.isDefined(waiting);
+            const current = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+              runs.find((run) => run.id === waiting.id),
+            );
 
             yield* TestClock.adjust(scenario.wait);
             yield* TestClock.adjust("1 minute");
+            yield* orchestrator.resumeQueuedRuns;
+            assert.equal((yield* current)?.status, "queued");
             codexHasRoom = true;
-            if (waiting === undefined) yield* wakeUp(threadId);
-            else yield* orchestrator.resumeQueuedRuns;
+            yield* orchestrator.resumeQueuedRuns;
+            const started = yield* current;
+            assert.equal(started?.status, "starting");
+            assert.equal(started?.providerInstanceId, modelSelection.instanceId);
+          }).pipe(Effect.ensuring(Effect.sync(() => void (codexHasRoom = false)))),
+      );
+
+      it.effect.each(["accepted", "rejected"] as const)(
+        "starts queued work after a reset whose resume was already answered: %s",
+        (status) =>
+          Effect.gen(function* () {
+            recordedLimits.clear();
+            codexHasRoom = false;
+            codexAlternateHasRoom = false;
+            claudeHasRoom = false;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const store = yield* ProjectionStore.ProjectionStoreV2;
+            const threadId = ThreadId.make(`ab14880:spent-resume-${status}`);
+            const { resetAt } = yield* setupLimitedThread(threadId);
+            const waiting = yield* wakeUp(threadId);
+            assert.equal(waiting?.status, "queued");
+            const [candidate] = yield* store.getLimitRecoveryCandidates({
+              failedThreadId: threadId,
+              now: yield* DateTime.now,
+              autoResume: true,
+              snooze: false,
+              waiting: true,
+            });
+            const resume = resetResumeCommand(candidate!, Date.parse(resetAt));
+            assert.equal(resume?.type, "message.dispatch");
+            if (resume?.type !== "message.dispatch") return;
+            // Before the reset a resume is stale: it is answered without starting anything.
+            const answer = yield* orchestrator
+              .dispatch(
+                status === "accepted"
+                  ? resume
+                  : {
+                      type: "queued-run.start",
+                      commandId: resume.commandId,
+                      threadId,
+                      runId: RunId.make("run:missing"),
+                    },
+              )
+              .pipe(Effect.exit);
+            assert.equal(Exit.isSuccess(answer), status === "accepted");
+
+            yield* TestClock.setTime(Date.parse(resetAt) + 60_000);
+            codexHasRoom = true;
+            yield* orchestrator.resumeQueuedRuns;
             const started = yield* wakeRunOf(threadId);
             assert.equal(started?.status, "starting");
             assert.equal(started?.providerInstanceId, modelSelection.instanceId);

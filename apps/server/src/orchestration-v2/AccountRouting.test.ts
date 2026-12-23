@@ -7796,7 +7796,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         );
         yield* Effect.gen(function* () {
           const routing = yield* AccountRouting.AccountRouting;
-          const launchQueued = routing.failoverLaunch({
+          const launch = {
             selection: limited,
             projectId,
             cwd: "/repo/wt",
@@ -7810,7 +7810,12 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
               sameDriverOnly: true,
               runId,
             },
-          });
+          } as const;
+          const launchQueued = routing.failoverLaunch(launch);
+          const missing = { ...limited, instanceId: ProviderInstanceId.make("codex_removed") };
+          assert.isTrue(
+            (yield* routing.failoverLaunch({ ...launch, selection: missing })).queueBlocked,
+          );
           const stopped = { id: threadId, projectId, modelSelection: limited } as never;
 
           // Queue admission holds the thread lock: it starts no check and waits for the first one.
