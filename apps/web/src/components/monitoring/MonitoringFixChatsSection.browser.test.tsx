@@ -10,6 +10,7 @@ import {
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import { expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { serverEnvironment } from "~/state/server";
@@ -83,6 +84,9 @@ it("loads fix chats only when opened, shows deleted status, and round-trips Not 
     },
   ];
 
+  const dismissCalls: MonitoringSetFixChatDismissedInput[] = [];
+  const dismissReply = Promise.withResolvers<void>();
+
   using _env = installFakeEnvironment([], { monitoring: true });
   using _list = answerRpc(WS_METHODS.monitoringListFixChats, () => {
     listCalls += 1;
@@ -90,11 +94,14 @@ it("loads fix chats only when opened, shows deleted status, and round-trips Not 
   });
   using _dismiss = answerRpc(WS_METHODS.monitoringSetFixChatDismissed, (payload) => {
     const input = payload as MonitoringSetFixChatDismissedInput;
+    dismissCalls.push(input);
     const dismissedAt = input.dismissed ? "2026-11-20T12:00:00.000Z" : null;
     records = records.map((record) =>
       record.threadId === input.threadId ? { ...record, dismissedAt } : record,
     );
-    return Effect.succeed({ threadId: input.threadId, dismissedAt });
+    return Effect.promise(() => dismissReply.promise).pipe(
+      Effect.as({ threadId: input.threadId, dismissedAt }),
+    );
   });
 
   await using screen = await render(
@@ -123,8 +130,14 @@ it("loads fix chats only when opened, shows deleted status, and round-trips Not 
   expect(screen.getByRole("link", { name: "Open chat" }).elements()).toHaveLength(1);
 
   // Dismiss ("Not a fix") updates the count and shows Undo; Undo restores it.
-  const notAFixButtons = screen.getByRole("button", { name: "Not a fix" });
-  await notAFixButtons.first().click();
+  const notAFix = screen.getByRole("button", { name: "Not a fix" }).first();
+  (notAFix.element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(notAFix, { timeout: 2_000 }).toHaveAttribute("aria-disabled", "true");
+  await expect.element(notAFix, { timeout: 2_000 }).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(dismissCalls).toHaveLength(1);
+  dismissReply.resolve();
   await expect.element(screen.getByRole("button", { name: "Fix chats (1)" })).toBeVisible();
   const undo = screen.getByRole("button", { name: "Undo" });
   await expect.element(undo).toBeVisible();
@@ -136,6 +149,7 @@ it("loads fix chats only when opened, shows deleted status, and round-trips Not 
 it("renders honest verdicts for settled fix chats and lets Fix again link the previous fix chat", async () => {
   const previousId = ThreadId.make("monitoring-fix:settled-back");
   const startedPayloads: MonitoringFixChatInput[] = [];
+  const startReply = Promise.withResolvers<{ readonly threadId: ThreadId }>();
   const records: MonitoringFixChatRecord[] = [
     {
       threadId: previousId,
@@ -205,7 +219,7 @@ it("renders honest verdicts for settled fix chats and lets Fix again link the pr
   );
   using _start = answerRpc(WS_METHODS.monitoringStartFixChat, (payload) => {
     startedPayloads.push(payload as MonitoringFixChatInput);
-    return Effect.succeed({ threadId: ThreadId.make("monitoring-fix:retry-2") });
+    return Effect.promise(() => startReply.promise);
   });
   appAtomRegistry.refresh(
     serverEnvironment.monitoringListFixChats({ environmentId: ENVIRONMENT_ID, input: {} }),
@@ -223,7 +237,13 @@ it("renders honest verdicts for settled fix chats and lets Fix again link the pr
     .element(screen.getByText("Monitoring counts differently since this fix."))
     .toBeVisible();
 
-  await screen.getByRole("button", { name: "Fix again" }).click();
+  (screen.getByRole("button", { name: "Fix again" }).element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  const starting = screen.getByRole("button", { name: "Starting chat…" });
+  await expect.element(starting, { timeout: 2_000 }).toBeVisible();
+  await expect.element(starting, { timeout: 2_000 }).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  startReply.resolve({ threadId: ThreadId.make("monitoring-fix:retry-2") });
   await expect.poll(() => startedPayloads.length).toBe(1);
   expect(startedPayloads[0]?.previousFixThreadId).toBe(previousId);
 });

@@ -28,6 +28,7 @@ import "../../index.css";
 import { useMonitoringFixChat, useMonitoringRefresh } from "../../state/monitoring";
 import { serverEnvironment } from "../../state/server";
 import { MissingEnvironmentNotes, MonitoringChatList, RetryButton } from "./MonitoringChatList";
+import { MonitoringFixChatButton } from "./MonitoringFixChat";
 import {
   MonitoringAnalysisNotes,
   MonitoringEnvironmentNotices,
@@ -148,6 +149,37 @@ it.each([
 
   await expect.element(screen.getByText(threadId)).toBeVisible();
   expect(navigate).toHaveBeenCalledOnce();
+});
+
+it("keeps keyboard focus on Fix root cause and starts one chat while it is starting", async () => {
+  const target = {
+    origin: "fix-chat-focus",
+    environmentId: EnvironmentId.make("env-fix-chat"),
+    projectId: ProjectId.make("project-fix-chat"),
+    source: { threadIds: [ThreadId.make("example")] },
+  } satisfies MonitoringFixChatTarget;
+  using _available = vi
+    .spyOn(serverEnvironment, "monitoringFixChatsAvailable")
+    .mockReturnValue(Atom.make(true));
+  const reply = pendingFixChatReply();
+  using run = vi
+    .spyOn(serverEnvironment.startMonitoringFixChat, "run")
+    .mockReturnValue(reply.effect);
+  function FixRootCause() {
+    return <MonitoringFixChatButton fixChat={useMonitoringFixChat(target, "reopened")} />;
+  }
+  await using screen = await render(<FixRootCause />);
+  using _navigate = vi.spyOn(screen.router!, "navigate").mockResolvedValue();
+  (screen.getByRole("button", { name: /^Fix root cause/ }).element() as HTMLElement).focus();
+  await userEvent.keyboard("{Enter}");
+  const starting = screen.getByRole("button", { name: "Starting chat…" });
+  await expect.element(starting, { timeout: 2_000 }).toBeVisible();
+  await expect.element(starting, { timeout: 2_000 }).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(run).toHaveBeenCalledOnce();
+
+  await act(() => reply.resolve({ threadId: ThreadId.make("started-chat") }));
+  await expect.element(screen.getByRole("button", { name: /^Fix root cause/ })).toHaveFocus();
 });
 
 it("starts a separate fix chat for a new destination while the original reply is pending", async () => {
