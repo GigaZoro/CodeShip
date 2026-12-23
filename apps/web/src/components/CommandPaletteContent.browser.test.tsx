@@ -44,4 +44,11 @@ describe("CommandPaletteContent", () => {
 
     await expect.element(page.getByPlaceholder("Search projects")).toHaveFocus();
   });
+
+  it("offers the Back button to assistive technology", async () => {
+    await using _screen = await render(<SubmenuPalette />);
+    await userEvent.click(page.getByRole("button", { name: "Open" }));
+
+    await expect.element(page.getByRole("button", { name: "Back" })).toBeVisible();
+  });
 });

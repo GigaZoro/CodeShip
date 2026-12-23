@@ -398,6 +398,9 @@ describe("project settings permissions", () => {
       remoteId,
     ]);
     expect(nameInput(screen).value).toBe("Renamed");
+    expect(document.activeElement).toBe(nameInput(screen));
+    await userEvent.tab();
+    expect(state.update).toHaveBeenCalledTimes(2);
   });
 
   it("stops before the next member if its grant is revoked during an earlier update", async () => {
