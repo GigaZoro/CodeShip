@@ -51,6 +51,8 @@ function MachineQueue({
   readonly canAct: boolean;
 }) {
   const { environmentId, label: machine } = environment;
+  const unloadsIdle =
+    environment.serverConfig?.environment.capabilities.automaticWorktrees === true;
   const read = useAtomCommand(serverEnvironment.worktreeQueue, { reportFailure: false });
   const change = useAtomCommand(serverEnvironment.worktreeQueueAction, { reportFailure: false });
   const navigation = useNavigation();
@@ -162,6 +164,14 @@ function MachineQueue({
               {t(
                 "Unload a worktree to free disk space. Its branch and saved commit stay on this machine. Resume opens the original chat. Setup runs on your next message.",
               )}
+              {unloadsIdle ? (
+                <>
+                  {" "}
+                  {t(
+                    "Idle worktrees unload automatically unless cleanup is off for their project.",
+                  )}
+                </>
+              ) : null}
             </Text>
             <View className="flex-row gap-2">
               <Button

@@ -60,6 +60,7 @@ export function WorktreeQueuePanel() {
           key={machine.environmentId}
           environmentId={machine.environmentId}
           machine={settingsScopeEnvironmentLabel(machine, connectedEnvironments)}
+          unloadsIdle={supportsCapabilities(machine, ["automaticWorktrees"])}
         />
       ))}
     </SettingsSection>
@@ -69,9 +70,11 @@ export function WorktreeQueuePanel() {
 function PermittedQueue({
   environmentId,
   machine,
+  unloadsIdle,
 }: {
   environmentId: EnvironmentId;
   machine: string;
+  unloadsIdle: boolean;
 }) {
   const canRead = useAtomValue(serverEnvironment.worktreeQueue.permissionAtom(environmentId));
   const canChange = useAtomValue(
@@ -83,6 +86,7 @@ function PermittedQueue({
       key={String(canChange)}
       environmentId={environmentId}
       machine={machine}
+      unloadsIdle={unloadsIdle}
       canChange={canChange}
     />
   );
@@ -91,10 +95,12 @@ function PermittedQueue({
 function MachineQueue({
   environmentId,
   machine,
+  unloadsIdle,
   canChange,
 }: {
   environmentId: EnvironmentId;
   machine: string;
+  unloadsIdle: boolean;
   canChange: boolean;
 }) {
   const navigate = useNavigate();
@@ -162,9 +168,19 @@ function MachineQueue({
     <>
       <SettingsRow
         title={machine}
-        description={t(
-          "Unload a worktree to free disk space. Its branch and saved commit stay on this machine. Resume opens the original chat. Setup runs on your next message.",
-        )}
+        description={
+          <>
+            {t(
+              "Unload a worktree to free disk space. Its branch and saved commit stay on this machine. Resume opens the original chat. Setup runs on your next message.",
+            )}
+            {unloadsIdle && (
+              <>
+                {" "}
+                {t("Idle worktrees unload automatically unless cleanup is off for their project.")}
+              </>
+            )}
+          </>
+        }
         control={
           <div className="flex flex-wrap items-center gap-2">
             {page && (

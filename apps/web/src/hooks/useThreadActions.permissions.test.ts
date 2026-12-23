@@ -537,8 +537,13 @@ describe("thread action permissions", () => {
     state.confirm.mockResolvedValueOnce(false);
     expect((await useThreadActions().deleteThread(target))._tag).toBe("Success");
     expect(state.confirm).toHaveBeenCalledOnce();
-    expect(state.confirm.mock.calls[0]?.[0]).toContain("manages this checkout automatically");
-    expect(state.confirm.mock.calls[0]?.[0]).not.toContain("Delete the worktree too?");
+    expect(state.confirm.mock.calls[0]?.[0].split("\n")).toEqual([
+      "This thread is the only one linked to this worktree:",
+      expect.any(String),
+      "",
+      "The worktree is kept because deleting worktrees with their threads is off in Settings.",
+      "Delete thread?",
+    ]);
     expect(state.requests).toEqual([]);
 
     // Confirming deletes the thread without calling the rejected direct removeWorktree RPC.
