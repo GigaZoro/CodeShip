@@ -389,61 +389,71 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
-  // Main edits the same lines last in every case, so only its history tells them apart.
+  // Main edits the same lines last in every case, so the tips always conflict.
   const land = run("cherry-pick", "feature");
   const landAll = run("cherry-pick", "main..feature");
   const revert = run("revert", "--no-edit", "HEAD");
   const edit = write({ "code.py": codeReturning("    return 3") });
   const editMoved = write({ "moved.py": codeReturning("    return 3") });
   const rename = [run("mv", "code.py", "moved.py"), run("commit", "-m", "rename")];
-  const sideLands = [run("switch", "-c", "side"), land, run("switch", "main")];
+  const landOn = (branch: string) => [
+    run("switch", "-c", branch),
+    write({ [`${branch}.txt`]: "own\n" }),
+    land,
+    run("switch", "main"),
+  ];
   it.effect.each<[state: string, expected: number, main: ReadonlyArray<HistoryStep>]>([
     ["reverted", 1, [land, revert, edit]],
     ["reverted, then landed again", 0, [land, revert, land, edit]],
     ["reverted, then that revert reverted", 0, [land, revert, revert, edit]],
+    ["reverted, with its revert undone and redone", 1, [land, revert, revert, revert, edit]],
     [
-      "deleted, then written again",
-      0,
-      [land, run("rm", "code.py"), run("commit", "-m", "delete"), edit],
-    ],
-    ["landed on a branch main merged", 0, [...sideLands, run("merge", "--no-ff", "side"), edit]],
-    [
-      "left out of the merge that brought it",
+      "reverted again after that revert was reverted",
       1,
-      [...sideLands, run("merge", "--no-ff", "-s", "ours", "side"), edit],
+      [land, revert, revert, run("revert", "--no-edit", "HEAD~2"), edit],
     ],
-    [
-      "landed, then main moved to a branch that had merged it",
-      0,
-      [
-        run("branch", "sync"),
-        land,
-        run("switch", "sync"),
-        write({ "upstream.txt": "upstream\n" }),
-        run("merge", "--no-ff", "main"),
-        run("switch", "main"),
-        run("merge", "--ff-only", "sync"),
-        edit,
-      ],
-    ],
-    ["landed onto a renamed file", 0, [...rename, land, editMoved]],
     [
       "reverted after its file was renamed",
       1,
       [land, ...rename, run("revert", "--no-edit", "HEAD~1"), editMoved],
     ],
     [
-      "merged from a branch into a renamed file, then reverted",
+      "reverted, then left out of the merge of a branch that also had it",
+      1,
+      [...landOn("stale"), land, revert, edit, run("merge", "--no-ff", "-s", "ours", "stale")],
+    ],
+    [
+      "reverted with the merge that brought it",
       1,
       [
-        ...sideLands,
-        ...rename,
+        ...landOn("side"),
         run("merge", "--no-ff", "side"),
-        write({ "moved.py": codeReturning("  return 1") }),
-        editMoved,
+        run("revert", "--no-edit", "-m", "1", "HEAD"),
+        edit,
       ],
     ],
-  ])("counts a landed commit by what main did before editing its lines: %s", ([, expected, main]) =>
+    [
+      "brought by a merge, then the merge's own side reverted",
+      0,
+      [
+        ...landOn("side"),
+        write({ "main.txt": "main\n" }),
+        run("merge", "--no-ff", "side"),
+        run("revert", "--no-edit", "-m", "2", "HEAD"),
+        edit,
+      ],
+    ],
+    // Its exact copy stays in main's history, so nothing is lost: what follows is main's own work.
+    ["taken back by hand", 0, [land, write({ "code.py": codeReturning("  return 1") }), edit]],
+    ["left with its file deleted", 0, [land, run("rm", "code.py"), run("commit", "-m", "delete")]],
+    ["landed on a branch main merged", 0, [...landOn("side"), run("merge", "side"), edit]],
+    [
+      "left out of the merge that brought it",
+      0,
+      [...landOn("side"), run("merge", "--no-ff", "-s", "ours", "side"), edit],
+    ],
+    ["landed onto a renamed file", 0, [...rename, land, editMoved]],
+  ])("counts a landed commit by what main's history says of it: %s", ([, expected, main]) =>
     Effect.gen(function* () {
       const { play, count } = yield* divergedLanding;
       yield* play(main);
@@ -452,33 +462,28 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
-  // The whole of notes.txt changes, so Git cannot pair it with its new name once main restores it.
-  it.effect.each<[state: string, main: ReadonlyArray<HistoryStep>]>([
-    [
-      "renamed, restored and edited",
-      [
-        run("mv", "notes.txt", "moved.txt"),
-        run("commit", "-m", "rename"),
-        write({ "moved.txt": "old\n" }),
-        write({ "moved.txt": "edited\n" }),
-      ],
-    ],
-    [
-      "replaced by another file, then restored there",
-      [run("rm", "notes.txt"), write({ "moved.txt": "x\n" }), write({ "moved.txt": "old\n" })],
-    ],
-  ])("counts a landed rewrite of a file main later %s", ([, main]) =>
+  it.effect("counts a landed commit a later message calls reverted by its short id", () =>
     Effect.gen(function* () {
-      const { play, count } = yield* divergedLanding;
+      const { cwd, play, count } = yield* divergedLanding;
+      yield* play([land]);
+      const landed = (yield* git(cwd, ["rev-parse", "--short", "HEAD"])).trim();
       yield* play([
-        run("switch", "feature"),
-        write({ "notes.txt": "new\n" }),
-        run("switch", "main"),
-        landAll,
-        ...main,
+        run("rm", "code.py"),
+        run("commit", "-m", `Take it out\n\nThis reverts commit ${landed}.`),
+        edit,
       ]);
 
-      assert.isAbove(yield* count(true), 0);
+      assert.equal(yield* count(true), 1);
+    }),
+  );
+
+  // Main has more of its own, but nothing in it overlaps: the merge itself shows what it lacks.
+  it.effect("counts a landed commit main took back by hand and left alone", () =>
+    Effect.gen(function* () {
+      const { play, count } = yield* divergedLanding;
+      yield* play([land, write({ "code.py": codeReturning("  return 1") })]);
+
+      assert.equal(yield* count(true), 1);
     }),
   );
 
@@ -536,43 +541,18 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
-  // A later commit by the branch's author is itself tried as a copy; anyone else's only as what
-  // became of the landing.
-  it.effect.each(["the branch's author", "someone else"])(
-    "never reads a landing as merged when Git cannot check a later commit by %s",
-    (author) =>
-      Effect.gen(function* () {
-        const { cwd, play, count } = yield* divergedLanding;
-        yield* play([land]);
-        if (author === "someone else")
-          yield* git(cwd, ["config", "user.email", "someone@example.com"]);
-        yield* play([edit]);
-        const blob = (yield* git(cwd, ["rev-parse", "HEAD:code.py"])).trim();
-        yield* play([write({ "code.py": codeReturning("    return 4") })]);
-        const fileSystem = yield* FileSystem.FileSystem;
-        yield* fileSystem.remove(`${cwd}/.git/objects/${blob.slice(0, 2)}/${blob.slice(2)}`);
+  it.effect("never reads a landing as merged when Git cannot check a possible copy", () =>
+    Effect.gen(function* () {
+      const { cwd, play, count } = yield* divergedLanding;
+      yield* play([land, edit]);
+      const blob = (yield* git(cwd, ["rev-parse", "HEAD:code.py"])).trim();
+      yield* play([write({ "code.py": codeReturning("    return 4") })]);
+      const fileSystem = yield* FileSystem.FileSystem;
+      yield* fileSystem.remove(`${cwd}/.git/objects/${blob.slice(0, 2)}/${blob.slice(2)}`);
 
-        const unmerged = yield* Effect.exit(count(true));
-        assert.isFalse(Exit.isSuccess(unmerged) && unmerged.value === 0);
-      }),
-  );
-
-  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
-    "counts a reverted commit whose file name holds a line break",
-    () =>
-      Effect.gen(function* () {
-        const { play, count } = yield* divergedLanding;
-        yield* play([
-          run("switch", "feature"),
-          write({ "a\nb.txt": "extra\n" }),
-          run("switch", "main"),
-          landAll,
-          revert,
-          write({ "a\nb.txt": "edited\n" }),
-        ]);
-
-        assert.isAbove(yield* count(true), 0);
-      }),
+      const unmerged = yield* Effect.exit(count(true));
+      assert.isFalse(Exit.isSuccess(unmerged) && unmerged.value === 0);
+    }),
   );
 
   it.effect("accepts a landing main later reworked in part, one place at a time", () =>

@@ -669,9 +669,9 @@ worktree's branch was cut from, usually the default branch. Commits count as
 merged once they or the same changes reach the base branch, for example by
 cherry-pick or a rebase shipped from another worktree, or the branch's pull
 request merges into it. Later changes to the same lines do not undo that, but a
-commit the base branch reverted counts as unmerged again. When Git cannot read the worktree, settling says its work
-could not be checked, and automatic settlement leaves the thread active until a
-later check succeeds.
+commit that `git revert` took back on the base branch counts as unmerged again.
+When Git cannot read the worktree, settling says its work could not be checked,
+and automatic settlement leaves the thread active until a later check succeeds.
 
 When a worktree folder disappears, CodeShip checks the thread's recorded commit,
 saved pointers, and local and remote branch tips. Deleting a branch does not prove

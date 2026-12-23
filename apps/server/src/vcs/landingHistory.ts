@@ -4,18 +4,16 @@ export interface ListedCommit {
   readonly parents: ReadonlyArray<string>;
   /** Author date and email, which a rebase and a cherry-pick keep. */
   readonly author: string;
+  readonly message: string;
 }
 
-export interface PathChange {
-  readonly path: string;
-  readonly renamedTo: string | null;
-}
-
-export const LISTED_COMMIT_FORMAT = "%H%x09%T%x09%P%x09%at %ae";
+export const LISTED_COMMIT_FORMAT = "%H%n%T%n%P%n%at %ae%n%B%x00";
 
 export const parseListedCommits = (stdout: string): ReadonlyArray<ListedCommit> =>
-  stdout.split("\n").flatMap((line) => {
-    const [sha = "", tree = "", parents = "", ...author] = line.split("\t");
+  stdout.split("\0").flatMap((record) => {
+    const [sha = "", tree = "", parents = "", author = "", ...message] = record
+      .replace(/^\n/, "")
+      .split("\n");
     return sha === ""
       ? []
       : [
@@ -23,77 +21,54 @@ export const parseListedCommits = (stdout: string): ReadonlyArray<ListedCommit> 
             sha,
             tree,
             parents: parents.split(" ").filter((parent) => parent !== ""),
-            author: author.join("\t"),
+            author,
+            message: message.join("\n"),
           },
         ];
   });
 
-/** Reads `diff-tree --stdin -z --name-status`: each commit's id, then its changes. */
-export const parsePathChanges = (
-  stdout: string,
-): ReadonlyMap<string, ReadonlyArray<PathChange>> => {
-  const fields = stdout.split("\0");
-  const changes = new Map<string, Array<PathChange>>();
-  let current: Array<PathChange> = [];
-  for (let at = 0; at < fields.length - 1; at += 1) {
-    const field = fields[at]!;
-    if (/^[0-9a-f]{40,}$/.test(field)) {
-      current = [];
-      changes.set(field, current);
-      continue;
-    }
-    at += 1;
-    const path = fields[at] ?? "";
-    if (field.startsWith("R")) at += 1;
-    current.push({ path, renamedTo: field.startsWith("R") ? (fields[at] ?? "") : null });
-  }
-  return changes;
-};
+// What `git revert` writes. Undoing a merge also names the side that stays.
+const REVERTED =
+  /\bThis reverts commit ([0-9a-f]{7,64})(?:, reversing\s+changes made to ([0-9a-f]{7,64}))?/g;
 
 /**
- * The commits the base itself pointed at, oldest first, and which of them brought each commit:
- * a merge brings everything on its other side at once.
+ * Finds which copies of one commit still stand in `history` (parents first): those no revert undid,
+ * and those that landed after every revert that undid one.
  */
-export const readFirstParents = (commits: ReadonlyArray<ListedCommit>, tip: string) => {
-  const bySha = new Map(commits.map((commit) => [commit.sha, commit]));
-  const entries: Array<ListedCommit> = [];
-  for (let entry = bySha.get(tip); entry; entry = bySha.get(entry.parents[0] ?? ""))
-    entries.push(entry);
-  entries.reverse();
-  const broughtBy = new Map<string, ListedCommit>();
-  for (const entry of entries) {
-    const pending = [entry];
-    for (let commit = pending.pop(); commit !== undefined; commit = pending.pop()) {
-      if (broughtBy.has(commit.sha)) continue;
-      broughtBy.set(commit.sha, entry);
-      for (const parent of commit.parents) {
-        const listed = bySha.get(parent);
-        if (listed !== undefined) pending.push(listed);
-      }
+export const makeStandingCopies = (history: ReadonlyArray<ListedCommit>) => {
+  const bySha = new Map(history.map((commit) => [commit.sha, commit]));
+  const upTo = (sha: string | undefined) => {
+    const reached = new Set<string>();
+    const pending = [sha];
+    while (pending.length > 0) {
+      const commit = bySha.get(pending.pop() ?? "");
+      if (commit === undefined || reached.has(commit.sha)) continue;
+      reached.add(commit.sha);
+      pending.push(...commit.parents);
     }
-  }
-  return { entries, broughtBy };
-};
+    return reached;
+  };
+  const named = (name: string) => history.find(({ sha }) => sha.startsWith(name));
+  const reverts = history.flatMap(({ sha, message }, at) =>
+    [...message.matchAll(REVERTED)].flatMap(([, name = "", kept]) => {
+      const undone = named(name);
+      if (undone === undefined) return [];
+      const stays = upTo(kept === undefined ? undone.parents[0] : named(kept)?.sha);
+      return [{ sha, at, removed: upTo(undone.sha).difference(stays) }];
+    }),
+  );
+  const isInForce = (revert: (typeof reverts)[number]): boolean =>
+    !reverts.some(
+      (later) => later.at > revert.at && later.removed.has(revert.sha) && isInForce(later),
+    );
+  const inForce = reverts.filter(isInForce);
 
-/**
- * The commits that change a file `changedBy` changes, under any name it was given, or that are in
- * `always`.
- */
-export const commitsTouching = (input: {
-  readonly commits: ReadonlyArray<ListedCommit>;
-  readonly changedBy: ListedCommit;
-  readonly changes: ReadonlyMap<string, ReadonlyArray<PathChange>>;
-  readonly always: ReadonlyArray<ListedCommit | undefined>;
-}): ReadonlyArray<ListedCommit> => {
-  const changesOf = ({ sha }: ListedCommit) => input.changes.get(sha) ?? [];
-  const names = ({ path, renamedTo }: PathChange) =>
-    renamedTo === null ? [path] : [path, renamedTo];
-  const followed = new Set(changesOf(input.changedBy).flatMap(names));
-  return input.commits.filter((commit) => {
-    const touched = changesOf(commit)
-      .map(names)
-      .filter((given) => given.some((name) => followed.has(name)));
-    for (const name of touched.flat()) followed.add(name);
-    return touched.length > 0 || input.always.includes(commit);
-  });
+  return (copies: ReadonlyArray<ListedCommit>) => {
+    const against = inForce.filter(({ removed }) => copies.some(({ sha }) => removed.has(sha)));
+    if (against.length === 0) return copies;
+    return copies.filter((copy) => {
+      const before = upTo(copy.sha);
+      return against.every(({ sha }) => before.has(sha));
+    });
+  };
 };

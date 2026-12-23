@@ -613,7 +613,8 @@ export class GitVcsDriver extends Context.Service<
     /**
      * Counts HEAD's commits whose changes the base (`baseRef`, else the branch's own, else the
      * default branch) does not hold now, under any SHA. `acceptOverlappedLanding` also clears commits
-     * that landed exactly and were overlapped later: never set it to decide what to delete.
+     * whose exact copy is in the base's history, whatever the base changed since, unless a commit names
+     * it as reverted: never set it to decide what to delete.
      */
     readonly countUnmergedCommits: (input: {
       readonly cwd: string;
