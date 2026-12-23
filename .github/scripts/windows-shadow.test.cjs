@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { test } = require("node:test");
-const { observation, report } = require("./windows-shadow.cjs");
+const { landingRuns, observation, report } = require("./windows-shadow.cjs");
 
 const head = "a".repeat(40);
 const base = "b".repeat(40);
@@ -17,6 +17,29 @@ function jobs() {
     steps: [{ name: "Check the pushed commits", conclusion: "success" }],
   }));
 }
+
+test("samples the newest 100 landing runs, past the pages other dispatches fill", () => {
+  // Every third run is a landing's, so 100 of them reach into the third page.
+  const listed = Array.from({ length: 450 }, (_, id) => ({
+    id,
+    display_title: id % 3 === 0 ? `Windows landing shards ${head}` : `Windows tests ${head}`,
+  }));
+  const read = [];
+  const pages = (runs) => (page) => {
+    read.push(page);
+    return runs.slice((page - 1) * 100, page * 100);
+  };
+  assert.deepEqual(
+    landingRuns(pages(listed)).map(({ id }) => id),
+    Array.from({ length: 100 }, (_, i) => i * 3),
+  );
+  assert.deepEqual(read.splice(0), [1, 2, 3]);
+  assert.equal(landingRuns(pages(listed.slice(0, 150))).length, 50);
+  assert.deepEqual(read.splice(0), [1, 2]);
+  const others = Array.from({ length: 5000 }, (_, id) => ({ id, display_title: null }));
+  assert.deepEqual(landingRuns(pages(others)), []);
+  assert.equal(read.length, 10);
+});
 
 test("binds the SHA and base from the job to all nine hosted parts including queue time", () => {
   assert.deepEqual(observation(run, jobs(), log), {

@@ -1465,6 +1465,19 @@ describe("cachedTestTasks", () => {
       }
       const failing = runGroup("pkg", "--allow-excluded", "./Excluded.test.ts", "--");
       expect(failing.status, failing.stdout + failing.stderr).toBe(1);
+
+      // The way a Windows job runs the files it names.
+      await write("pkg/Included.test.ts", recordExecution);
+      const named = runGroup(
+        "pkg",
+        "--require-all",
+        "./Included.test.ts",
+        "./Excluded.test.ts",
+        "--",
+      );
+      expect(named.status, named.stdout + named.stderr).toBe(1);
+      expect(named.stderr).toContain("Vitest did not discover: pkg/Excluded.test.ts");
+      expect(await executionReceipt(directory, "Included.test.ts")).toBe("ran");
     }));
 
   it("runs a cached group with Windows workflow diagnostics in a minimal checkout", () =>

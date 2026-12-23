@@ -42,7 +42,7 @@ const { checkReleaseNotes, readNotesAt } = require("./release-notes.cjs");
 const { QUEUE_STALE_MS, createQueueWaiter, machineTag } = require("./lease-queue.cjs");
 const { STOP_TREE_MS, endGroup, probeGroup, spawnChild, spawnTree } = require("./process-tree.cjs");
 const {
-  LocalCheckFailed,
+  WindowsRunUnwanted,
   dispatchWindowsCheck,
   prePushWindowsCheckPlan,
   resolveGitHubToken,
@@ -4649,7 +4649,7 @@ async function runLanding(
           preSlot.release();
         }
         if (!preWaitPassed && !localSignal.aborted) {
-          if (preWinController) preWinController.abort(new LocalCheckFailed());
+          if (preWinController) preWinController.abort(new WindowsRunUnwanted());
           return { status: "check-failed" };
         }
         if (preWinPromise) {
@@ -5257,7 +5257,7 @@ async function runLanding(
                 }
                 if (!turnLocalSignal.aborted) {
                   if (!passed) {
-                    turnWinController?.abort(new LocalCheckFailed());
+                    turnWinController?.abort(new WindowsRunUnwanted());
                     return { status: "check-failed" };
                   }
                   const drift = await verifyUnchanged(tip, base);
@@ -8021,6 +8021,7 @@ module.exports = {
   land,
   landRemote,
   overlappingWorktrees,
+  STOP_SIGNALS,
   runManagedWindowsCheck,
   main,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.

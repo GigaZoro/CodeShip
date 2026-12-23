@@ -492,9 +492,11 @@ export function unstartedWindowsFile(
 }
 
 async function runCachedTestGroup(args: string[]) {
-  // check:changed passes the files its package config leaves out, as `vp test run` would.
+  // check:changed passes the files its package config leaves out, as `vp test run` would, but a file a
+  // Windows job names has to run (`--require-all`).
   const allowExcluded = args[0] === "--allow-excluded";
-  const argv = allowExcluded ? args.slice(1) : args;
+  const checkChanged = allowExcluded || args[0] === "--require-all";
+  const argv = checkChanged ? args.slice(1) : args;
   const separator = argv.indexOf("--");
   const files = separator < 0 ? argv : argv.slice(0, separator);
   const packageArgs = separator < 0 ? [] : argv.slice(separator + 1);
@@ -526,7 +528,7 @@ async function runCachedTestGroup(args: string[]) {
   }
   if (filters.some((filter) => filter.includes(":"))) options.includeTaskLocation ??= true;
   if (typeof options.typecheck?.only === "boolean") options.typecheck.enabled ??= true;
-  const baseTmp = allowExcluded ? NodeOS.tmpdir() : undefined;
+  const baseTmp = checkChanged ? NodeOS.tmpdir() : undefined;
   // Only check:changed passes the commit; test:cached groups don't key on HEAD.
   // Keep Git trace2 files in baseTmp so tests inspecting os.tmpdir() never see or disturb them.
   const checkGitTrace = baseTmp !== undefined ? traceCheckoutGit(baseTmp) : undefined;
@@ -558,13 +560,14 @@ async function runCachedTestGroup(args: string[]) {
   const active = new Map<string, string>();
   const finished = new Set<string>();
   const slowTests = new Map<string, SlowPassingTest>();
-  const outliersPath = allowExcluded ? process.env.T3_CI_WINDOWS_OUTLIERS : undefined;
+  const outliersPath = checkChanged ? process.env.T3_CI_WINDOWS_OUTLIERS : undefined;
   const jobStarted = Number(process.env.T3_CI_WINDOWS_JOB_START);
   // Read once and dropped, so a runner that a retried test starts is not taken for a retry too.
   const isRetry = Boolean(process.env.T3_TEST_WORKER_RETRY);
   delete process.env.T3_TEST_WORKER_RETRY;
   let outlierWriteFailed = false;
   let ambiguousModule: string | undefined;
+  let undiscovered: Array<string> = [];
   let completed = false;
   const member = (file: string) => requested.has(NodePath.resolve(file));
   function observeModule(module: TestModule) {
@@ -631,9 +634,9 @@ async function runCachedTestGroup(args: string[]) {
     onTestRunStart(specs) {
       scheduled = specs;
       const found = new Set(specs.map((spec) => NodePath.resolve(spec.moduleId)));
-      const missing = [...requested].filter((file) => !found.has(file));
-      if (missing.length && (!allowExcluded || isRetry))
-        throw new Error("Vitest did not discover: " + missing.join(", "));
+      // Reported once the others have run, so one such file does not hide their results.
+      if (!allowExcluded || isRetry)
+        undiscovered = [...requested].filter((file) => !found.has(file));
       const extra = [...found].filter((file) => !requested.has(file));
       if (extra.length)
         throw new Error("Unexpected test files in cache group: " + extra.join(", "));
@@ -679,13 +682,13 @@ async function runCachedTestGroup(args: string[]) {
           reason,
         );
       }
-      if (allowExcluded && slowTests.size > 0) {
+      if (checkChanged && slowTests.size > 0) {
         process.stdout.write("\n");
         for (const slow of slowTests.values()) {
           process.stdout.write(`${formatSlowTestMarker(slow)}\n`);
         }
       }
-      if (allowExcluded && reason === "failed") {
+      if (checkChanged && reason === "failed") {
         for (const module of _modules) {
           if (!member(module.moduleId)) continue;
           const file = relativeTestPath(checkout, module.moduleId);
@@ -720,14 +723,14 @@ async function runCachedTestGroup(args: string[]) {
         ],
       },
     );
-    if (retryFile && process.exitCode === 1 && allowExcluded) {
+    if (retryFile && process.exitCode === 1 && checkChanged) {
       await context.close();
       process.stderr.write(
         `Windows worker startup timeout: retrying ${retryFile} once (AB#9533)\n`,
       );
       const retry = NodeChildProcess.spawnSync(
         process.execPath,
-        [import.meta.filename, "--allow-excluded", retryFile, "--", ...packageArgs],
+        [import.meta.filename, args[0]!, retryFile, "--", ...packageArgs],
         {
           stdio: "inherit",
           timeout: 15 * 60_000,
@@ -746,6 +749,15 @@ async function runCachedTestGroup(args: string[]) {
         completed = true;
         process.exitCode = 0;
       }
+    }
+    if (undiscovered.length > 0) {
+      const names = undiscovered.map((file) => relativeTestPath(checkout, file)).join(", ");
+      const message = `Vitest did not discover: ${names}. The package's test config leaves it out.`;
+      // The caller of a Windows job reads its failures from annotations, as Vitest reports a failed test there.
+      if (process.env.GITHUB_ACTIONS === "true") {
+        process.stdout.write(`\n::error::${message.replaceAll("%", "%25")}\n`);
+      }
+      throw new Error(message);
     }
     if (!process.exitCode && !completed) {
       if (ambiguousModule !== undefined) {

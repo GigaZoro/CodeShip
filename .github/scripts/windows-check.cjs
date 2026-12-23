@@ -270,28 +270,29 @@ async function failuresOf(get, { repository, run, observations, sleep, signal })
 }
 
 /**
- * The abort reason that asks a Windows check to cancel its dispatched run: the local check of the same commit failed,
- * so no attempt can land it or reuse the run's result.
+ * The abort reason that asks a Windows check to cancel its dispatched run, because nobody can use its result: the local
+ * check of the same commit failed, so no attempt can land it, or the command that asked for the run was stopped.
  */
-class LocalCheckFailed extends Error {
+class WindowsRunUnwanted extends Error {
   constructor(message = "The local check failed.") {
     super(message);
-    this.name = "LocalCheckFailed";
+    this.name = "WindowsRunUnwanted";
   }
 }
 
 const cancelRequested = (signal) =>
-  signal?.aborted === true && signal.reason instanceof LocalCheckFailed;
+  signal?.aborted === true && signal.reason instanceof WindowsRunUnwanted;
 
 /**
  * Cancels the still-running `workflow_dispatch` run on this landing's own `branch`, looking for it for a bounded time
- * when `run` is not known yet. Never throws: the outcome is logged and returned, and leaves the landing's result as it is.
+ * when `run` is not known yet, and logs `why`. Never throws: the outcome is logged and returned, and leaves the landing's result as it is.
  */
 async function cancelDispatchedRun({
   repository,
   commit,
   branch,
   run,
+  why,
   token,
   fetch,
   sleep,
@@ -323,7 +324,7 @@ async function cancelDispatchedRun({
       method: "POST",
     });
     if (answer && answer.status >= 200 && answer.status < 300) {
-      return finish("cancelled", `cancelled ${url} because the local check failed.`);
+      return finish("cancelled", `cancelled ${url}: ${why}`);
     }
     const detail = answer
       ? `HTTP ${answer.status}${answer.text ? ` (${answer.text.slice(0, 200).trim()})` : ""}`
@@ -413,6 +414,7 @@ async function waitForWindowsCheck({
       commit,
       branch,
       run,
+      why: signal.reason.message,
       token,
       fetch,
       sleep,
@@ -814,7 +816,7 @@ if (require.main === module) {
 }
 
 module.exports = {
-  LocalCheckFailed,
+  WindowsRunUnwanted,
   NOT_PASSED_EXIT,
   WORKFLOW_PATH,
   dispatchWindowsCheck,

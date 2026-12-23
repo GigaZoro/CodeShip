@@ -11,6 +11,9 @@ const target = 20;
 const sha = /^[a-f0-9]{40}$/;
 const parts = ["checks", ...Array.from({ length: 8 }, (_, i) => `${i + 1}/8`)];
 const limit = 20 * 60_000;
+const landingWindow = 100;
+// GitHub lists at most 1,000 runs for a filter.
+const maxPages = 10;
 
 function git(...args) {
   return execFileSync("git", args, {
@@ -81,13 +84,26 @@ function observation(run, jobs, log) {
   return { runId: run.id, head, base, verdict, durationMs };
 }
 
+/** The newest landing dispatches, newest first: a run of a commit's edited tests shares their workflow and event. */
+function landingRuns(readPage) {
+  const runs = [];
+  for (let page = 1; page <= maxPages && runs.length < landingWindow; page += 1) {
+    const listed = readPage(page);
+    runs.push(...listed.filter((run) => run.display_title?.startsWith("Windows landing shards ")));
+    if (listed.length < 100) break;
+  }
+  return runs.slice(0, landingWindow);
+}
+
 function collect() {
   const main = new Set(
     git("rev-list", "--first-parent", "--max-count=500", "origin/main").split("\n"),
   );
-  const runs = api(
-    "workflows/windows-check-fork.yml/runs?event=workflow_dispatch&per_page=100",
-  ).workflow_runs;
+  const runs = landingRuns(
+    (page) =>
+      api(`workflows/windows-check-fork.yml/runs?event=workflow_dispatch&per_page=100&page=${page}`)
+        .workflow_runs,
+  );
   const trees = new Map();
   for (const run of runs.reverse()) {
     if (
@@ -239,4 +255,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { observation, report, replay, pcVerdict };
+module.exports = { landingRuns, observation, report, replay, pcVerdict };

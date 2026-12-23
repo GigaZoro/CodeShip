@@ -844,6 +844,7 @@ export function cachedTestTasks(
   if (!Array.isArray(priority) || !priority.every((file) => typeof file === "string")) {
     throw new Error("Invalid priority test files");
   }
+  const requireAll = changed && "requireAll" in request && request.requireAll === true;
   const skip = new Set(completed);
   const files: Array<string> = [];
   for (const file of request.files) {
@@ -883,9 +884,12 @@ export function cachedTestTasks(
       NodePath.join(normalizedRoot, "scripts/lib/run-cached-test-group.ts"),
     );
     // check:changed runs the tests beside a change as `vp test run --passWithNoTests` would, so a
-    // test the package's config leaves out passes there, while test:cached refuses one.
-    const program = `${nodeCommand} ${quoteArgument(runner)}${changed ? " --allow-excluded" : ""}`;
-    const allowEmpty = changed && !command.split(/\s+/).includes("--passWithNoTests");
+    // test the package's config leaves out passes there, while test:cached and a job whose caller
+    // named its files refuse one.
+    const mode = changed ? (requireAll ? " --require-all" : " --allow-excluded") : "";
+    const program = `${nodeCommand} ${quoteArgument(runner)}${mode}`;
+    const allowEmpty =
+      changed && !requireAll && !command.split(/\s+/).includes("--passWithNoTests");
     // Each install has its own module cache, which separate Vitest runs would race to rebuild.
     const moduleCache = relativeTestPath(
       directory,
