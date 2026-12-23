@@ -2631,6 +2631,7 @@ export function threadLimitStand(
               driver: current.driver,
               model: candidate.model,
               automatic: true,
+              profiles: candidate.profiles,
               funding: "recovery",
             },
             observeEligibility,
