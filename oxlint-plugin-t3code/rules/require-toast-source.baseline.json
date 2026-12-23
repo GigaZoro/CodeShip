@@ -132,7 +132,7 @@
   "apps/web/src/components/settings/ConnectionDiagnosisDetails.tsx": 1,
   "apps/web/src/components/settings/ConnectionsSettings.tsx": 10,
   "apps/web/src/components/settings/DatabaseStorageNotice.tsx": 2,
-  "apps/web/src/components/settings/DeviceSettingsProfileCoordinator.tsx": 2,
+  "apps/web/src/components/settings/DeviceSettingsProfileCoordinator.tsx": 1,
   "apps/web/src/components/settings/DeviceSourcesSettings.tsx": 4,
   "apps/web/src/components/settings/DiagnosticsSettings.tsx": 4,
   "apps/web/src/components/settings/FontFamilyPicker.tsx": 1,

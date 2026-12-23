@@ -6,7 +6,7 @@ import type { ReactNode } from "react";
 import { act, render } from "../../../test/render";
 import { Dialog, DialogPopup, DialogTitle } from "../ui/dialog";
 import { themeContrastFailures } from "../../themeContrast";
-import type { ThemeDefinition } from "../../themePalette";
+import { getStandardThemeColors, type ThemeDefinition } from "../../themePalette";
 import { ThemeEditorPanel } from "./ThemeEditorPanel";
 
 function dragHeader(panel: HTMLElement, toX: number, toY: number) {
@@ -52,9 +52,11 @@ function pointerAt(target: HTMLElement, type: string, xFraction: number) {
 
 async function renderPanel({
   appContent,
+  editingTheme = null,
   onSaved = () => true,
 }: {
   readonly appContent?: ReactNode;
+  readonly editingTheme?: ThemeDefinition | null;
   readonly onSaved?: (theme: ThemeDefinition) => boolean;
 } = {}) {
   await page.viewport(1280, 900);
@@ -73,14 +75,16 @@ async function renderPanel({
           open
           onOpenChange={() => {}}
           onSaved={onSaved}
-          editingTheme={null}
+          editingTheme={editingTheme}
           initialAppearance="dark"
           restoreTheme={() => {}}
         />
       </>,
     ),
   );
-  const panel = screen.getByRole("dialog", { name: "Create theme" });
+  const panel = screen.getByRole("dialog", {
+    name: editingTheme ? "Edit theme" : "Create theme",
+  });
   await expect.element(panel).toBeVisible();
   const owned = stack.move();
   return {
@@ -181,6 +185,50 @@ describe("ThemeEditorPanel", () => {
     });
     expect(onSaved).toHaveBeenCalledOnce();
     expect(themeContrastFailures(onSaved.mock.calls[0]![0].colors)).toEqual([]);
+  });
+
+  it("does not save while a color is not valid, and says which one", async () => {
+    const onSaved = vi.fn((_theme: ThemeDefinition) => true);
+    await using _view = await renderPanel({ onSaved });
+    await userEvent.type(page.getByRole("textbox", { name: "Theme name" }), "Typo");
+    const accent = page.getByRole("textbox", { name: "Accent hex value" });
+    await userEvent.fill(accent, "nope");
+    await expect
+      .element(accent)
+      .toHaveAccessibleDescription("Enter a valid colour such as #1a2b3c.");
+    const save = () =>
+      act(async () => {
+        (page.getByRole("button", { name: "Create theme" }).element() as HTMLElement).click();
+      });
+    await save();
+    expect(onSaved).not.toHaveBeenCalled();
+    await expect.element(accent).toHaveFocus();
+    await userEvent.fill(accent, "#3366ff");
+    await expect.element(accent).toHaveAccessibleDescription("");
+    await save();
+    expect(onSaved).toHaveBeenCalledOnce();
+  });
+
+  it("goes to the other appearance when that one holds the color that is not valid", async () => {
+    const onSaved = vi.fn((_theme: ThemeDefinition) => true);
+    const editingTheme: ThemeDefinition = {
+      id: "pair",
+      label: "Pair",
+      appearance: "dark",
+      managed: true,
+      colors: getStandardThemeColors("dark"),
+      variants: { light: getStandardThemeColors("light") },
+    };
+    await using _view = await renderPanel({ onSaved, editingTheme });
+    const accent = page.getByRole("textbox", { name: "Accent hex value" });
+    await userEvent.fill(accent, "nope");
+    await userEvent.click(page.getByRole("button", { name: "Light", exact: true }));
+    await act(async () => {
+      (page.getByRole("button", { name: "Save changes" }).element() as HTMLElement).click();
+    });
+    expect(onSaved).not.toHaveBeenCalled();
+    await expect.element(accent).toHaveValue("nope");
+    await expect.element(accent).toHaveFocus();
   });
 
   it("keeps its left edge when resized after the window shrank", async () => {
