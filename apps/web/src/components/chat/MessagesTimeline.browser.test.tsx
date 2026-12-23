@@ -954,12 +954,15 @@ describe("MessagesTimeline messages", () => {
     const star = user.querySelector('[aria-label="Starred"]')!.getBoundingClientRect();
     expect(star.left).toBeGreaterThanOrEqual(bubble.right);
   });
-  it("settles when equally long messages have very different rendered heights", async () => {
+  it.each([
+    ["on one line", "compact ".repeat(2250)],
+    ["over many lines", "compact line\n".repeat(1400)],
+  ])("settles when a very tall reply follows folded replies written %s", async (_name, folded) => {
     const props = baseProps();
     const tall = message("a\n\n".repeat(6000), { role: "assistant" }, "tall");
     const earlier = Array.from({ length: 80 }, (_, index) =>
       message(
-        `<details><summary>Reply ${index}</summary>${"compact ".repeat(2250)}</details>`,
+        `<details><summary>Reply ${index}</summary>${folded}</details>`,
         { role: "assistant" },
         `earlier-${index}`,
       ),

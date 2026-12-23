@@ -164,7 +164,7 @@ describe("resolveAssistantMessageCopyState", () => {
   });
 });
 
-it("uses a bounded number of row types for long messages, even as ids change", () => {
+it("gives each long message its own row type, while short messages share one", () => {
   const fixture = makeStreamingTimelineFixture();
   const rows = deriveMessagesTimelineRows({
     timelineEntries: deriveTimelineEntriesFromVisibleTurnItems({
@@ -175,23 +175,19 @@ it("uses a bounded number of row types for long messages, even as ids change", (
     turnDiffSummaries: [],
     supportsConversationRollback: false,
   });
-  const types = new Set<string>();
-  for (const row of rows) {
-    if (row.kind !== "message") continue;
-    for (let i = 0; i < 100; i++) {
-      types.add(
+  const row = rows.find((candidate) => candidate.kind === "message")!;
+  const typesFor = (length: number) =>
+    new Set(
+      Array.from({ length: 100 }, (_, index) =>
         timelineItemType({
           ...row,
-          message: {
-            ...row.message,
-            id: MessageId.make(String(i)),
-            text: "very long ".repeat(500 + i),
-          },
+          message: { ...row.message, id: MessageId.make(String(index)), text: "a".repeat(length) },
         }),
-      );
-    }
-  }
-  expect(types.size).toBe(2);
+      ),
+    );
+  expect(typesFor(1_999).size).toBe(1);
+  expect(typesFor(3_999).size).toBe(1);
+  expect(typesFor(4_000).size).toBe(100);
 });
 
 describe("deriveMessagesTimelineRows", () => {
