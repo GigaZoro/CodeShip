@@ -5235,6 +5235,71 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
   });
 });
 
+const windowsTests = (...files: Array<string>) => ({
+  T3_WINDOWS_CHECK_PART: "tests",
+  T3_WINDOWS_CHECK_TESTS: files.join("\n"),
+  RUN_NODE_TESTS: "1",
+});
+const failingTest = `import { it } from "vite-plus/test";\nit("fails", () => {\n  throw new Error("ran");\n});\n`;
+
+it("runs every test file a Windows job names, past a failure, and nothing else", () => {
+  using project = launcherFixture();
+  const metricsFile = NodePath.join(project.root, ".git", "named-tests-metrics.json");
+  project.write(project.source, "export const value = 2;\n");
+  project.write(
+    "packages/example/named.test.ts",
+    `import { expect, it } from "vite-plus/test";
+     it("never sees the list", () => {
+       expect(process.env.T3_WINDOWS_CHECK_TESTS).toBeUndefined();
+     });`,
+  );
+  project.write("packages/example/unnamed.test.ts", failingTest);
+  project.write(
+    ".github/scripts/named.test.cjs",
+    `const { test } = require("node:test");
+     test("fails first", () => { throw new Error("boom"); });`,
+  );
+  const result = project.run("", "", project.source, ["--concurrency", "1"], {
+    ...windowsTests(".github/scripts/named.test.cjs", "packages/example/named.test.ts"),
+    CHECK_CHANGED_METRICS_FILE: metricsFile,
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  const summary = result.stdout.slice(result.stdout.indexOf("check:changed summary"));
+  expect(summary.match(/^ {2}(?:pass|FAIL|STOPPED|TIMEOUT) .*(?= {2})/gm)).toEqual([
+    "  FAIL  node --test (1 files)",
+    "  pass  test (1 files)",
+  ]);
+  expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8")).checkMode).toBe("full");
+});
+
+it("runs an unchanged test file a Windows job names, and records no push pass for it", () => {
+  using project = launcherFixture();
+  project.write(
+    "packages/example/named.test.ts",
+    `import { it } from "vite-plus/test";\nit("passes", () => {});\n`,
+  );
+  project.commit("a test");
+  const named = windowsTests("packages/example/named.test.ts");
+  const result = project.run("", "", project.source, [], named);
+  expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stdout).toContain("pass  test (1 files)");
+  expect(result.stdout).not.toContain("push gate");
+});
+
+it.each([
+  ["a file the commit does not hold", "packages/example/missing.test.ts"],
+  ["a file that is no test", "packages/example/package.json"],
+  ["no file", ""],
+])("fails a Windows job that names %s", (_case, name) => {
+  using project = launcherFixture();
+  project.write(project.source, "export const value = 2;\n");
+  const result = project.run("", "", project.source, [], windowsTests(name));
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stderr).toContain("T3_WINDOWS_CHECK_TESTS");
+  expect(result.stderr).toContain(name);
+  expect(result.stdout).not.toContain("check:changed summary");
+});
+
 it("fails a run whose files changed while its checks ran", () => {
   using project = launcherFixture();
   project.write(project.source, "export const value = 2;\n");

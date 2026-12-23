@@ -548,6 +548,9 @@ export const nameKey = (name: string) =>
  * builds or tests the files in them. */
 export const isReferenceRepoPath = (file: string) => nameKey(file).startsWith(".repos/");
 
+/** Whether `file` is a test this repository runs, by its name. */
+export const isTestFile = (file: string) => TEST_FILE.test(file) && !isReferenceRepoPath(file);
+
 function packageArgument(root: string, directory: string, file: string): string {
   return quoteArgument("./" + relativeTestPath(directory, NodePath.join(root, file)));
 }

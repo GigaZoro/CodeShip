@@ -14,12 +14,11 @@ import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
 import { localVitePlusCommand } from "./check-changed-command.ts";
 import {
   gitPaths,
-  isReferenceRepoPath,
+  isTestFile,
   matchesTestPath,
   missingVitePlusTestEnv,
   readRunSummary,
   relativeTestPath,
-  TEST_FILE,
   testPathResolver,
 } from "./lib/cached-tests.ts";
 import { shardedTestFiles, validateShard } from "./lib/sharded-tests.ts";
@@ -102,10 +101,7 @@ if (import.meta.main) {
   const filters = positionals.map(resolveEntered);
   const selected = new Set<string>();
   for (const candidate of candidates) {
-    const file =
-      TEST_FILE.test(candidate) && !isReferenceRepoPath(candidate)
-        ? canonicalPath(candidate)
-        : undefined;
+    const file = isTestFile(candidate) ? canonicalPath(candidate) : undefined;
     if (file !== undefined && matchesTestPath(file, filters)) {
       selected.add(file);
     } else if (values.shard) {

@@ -1,0 +1,128 @@
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const { test } = require("node:test");
+const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { main } = require("./windows-tests.cjs");
+
+/** A checkout whose main holds `before`, with a topic commit that writes `after` (null deletes a file). */
+function topic(t, { before = {}, after = {} }) {
+  const { root, origin, git, clone } = setup();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cwd = clone("lander");
+  const save = (files) => {
+    for (const [file, content] of Object.entries(files)) {
+      const target = path.join(cwd, file);
+      if (content === null) fs.rmSync(target);
+      else {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, content);
+      }
+    }
+    git(cwd, "add", "-A");
+    git(cwd, "commit", "-q", "--allow-empty", "-m", "change");
+    return git(cwd, "rev-parse", "HEAD");
+  };
+  const base = save(before);
+  git(cwd, "push", "-q", "origin", "HEAD:main");
+  git(cwd, "fetch", "-q", "origin");
+  const commit = save(after);
+  const checks = [];
+  const run = async (args, result = { status: "passed", url: "https://example.invalid/run" }) => {
+    const lines = [];
+    const code = await main(args, {
+      cwd,
+      log: (line) => lines.push(JSON.parse(line)),
+      windowsCheck: async ({ ref, signal: _signal, ...check }) => {
+        checks.push({ ...check, pushed: git(origin, "rev-parse", ref) });
+        return result;
+      },
+    });
+    return {
+      code,
+      line: lines[0],
+      refs: git(origin, "for-each-ref", "refs/heads/landing-win-check"),
+    };
+  };
+  return { base, commit, checks, run };
+}
+
+test("runs the test files a commit edits, on that commit, and drops its temporary ref", async (t) => {
+  const { base, commit, checks, run } = topic(t, {
+    before: {
+      "src/kept.test.ts": "1",
+      "src/edited.test.ts": "1",
+      "src/deleted.test.ts": "1",
+      "src/old-name.test.ts": "the same content under both names",
+      "src/code.ts": "1",
+    },
+    after: {
+      "src/edited.test.ts": "2",
+      "src/deleted.test.ts": null,
+      "src/old-name.test.ts": null,
+      "src/new-name.test.ts": "the same content under both names",
+      "src/code.ts": "2",
+      ".github/scripts/added.test.cjs": "1",
+      ".repos/vendor/added.test.ts": "1",
+    },
+  });
+  const tests = [".github/scripts/added.test.cjs", "src/edited.test.ts", "src/new-name.test.ts"];
+  assert.deepEqual(await run([commit.slice(0, 12)]), {
+    code: 0,
+    line: { commit, tests, status: "passed", url: "https://example.invalid/run" },
+    refs: "",
+  });
+  assert.deepEqual(checks, [{ commit, base, tests, pushed: commit }]);
+});
+
+test("adds each test file named with --file once, also when the commit edits none", async (t) => {
+  const { commit, checks, run } = topic(t, {
+    before: { "src/a.test.ts": "1", "src/b.test.ts": "1" },
+    after: { "src/a.test.ts": "2" },
+  });
+  await run([commit, "--file", "src/b.test.ts", "--file", "src/a.test.ts"]);
+  await run([`${commit}~1`, "--file", "src/b.test.ts"]);
+  assert.deepEqual(
+    checks.map(({ tests }) => tests),
+    [["src/a.test.ts", "src/b.test.ts"], ["src/b.test.ts"]],
+  );
+});
+
+test("a commit that edits no test file has nothing to run and passes", async (t) => {
+  const { commit, checks, run } = topic(t, { after: { "src/code.ts": "1" } });
+  const { code, line } = await run([commit]);
+  assert.deepEqual([code, line.status, line.tests, checks], [0, "none", [], []]);
+});
+
+test("a run that did not pass exits 3 with its failures", async (t) => {
+  const { commit, run } = topic(t, { after: { "src/a.test.ts": "1" } });
+  const failed = {
+    status: "failed",
+    url: "https://example.invalid/run",
+    failures: ["src/a.test.ts:1 boom"],
+  };
+  const { code, line } = await run([commit], failed);
+  assert.deepEqual([code, line], [3, { commit, tests: ["src/a.test.ts"], ...failed }]);
+});
+
+test("refuses a --file that is no test file of the commit before it asks GitHub", async (t) => {
+  const { commit, checks, run } = topic(t, { after: { "src/code.ts": "1", "src/a.test.ts": "1" } });
+  for (const file of ["src/missing.test.ts", "src/code.ts", "src"]) {
+    const { code, line } = await run([commit, "--file", file]);
+    assert.deepEqual([code, line.status], [3, "unreadable"], file);
+    assert.match(line.reason, new RegExp(`: ${file.replaceAll(".", "\\.")}\\.`));
+  }
+  assert.deepEqual(checks, []);
+});
+
+test("asks for a rebase when the commit's workflow cannot run named tests", async (t) => {
+  const { commit, checks, run } = topic(t, {
+    after: {
+      ".github/workflows/windows-check-fork.yml": "on:\n  workflow_dispatch:\n",
+      "src/a.test.ts": "1",
+    },
+  });
+  const { code, line } = await run([commit]);
+  assert.deepEqual([code, line.status, checks], [3, "unreadable", []]);
+  assert.match(line.reason, /rebase it onto origin\/main/);
+});

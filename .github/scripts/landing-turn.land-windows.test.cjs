@@ -4,7 +4,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 const {
   LEASE_REF,
-  testing: { acquireCheckoutSlot, runManagedWindowsCheck },
+  runManagedWindowsCheck,
+  testing: { acquireCheckoutSlot },
 } = require("./landing-turn.cjs");
 const { land } = require("./landing-turn.api.testkit.cjs");
 const { ZERO } = require("./landing-turn.env.testkit.cjs");

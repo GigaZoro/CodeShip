@@ -187,6 +187,9 @@ After landing, the ship skill and the upstream sync run
 `node .github/scripts/windows-check.cjs <commit>`, which waits for that commit's windows-check-fork.yml
 run and exits 3 with its failures when it does not pass. Without a token GitHub shows no runs of a private fork, so
 there it exits 3 as `unreadable`.
+Before a review, `node .github/scripts/windows-tests.cjs <commit>` runs only the test files the commit edits
+since it left `main`, in one job of the same workflow, and answers the same way. Add `--file <test file>` for each
+other test to run, such as the one that reads a helper the commit changes.
 
 ### Windows shadow sample
 

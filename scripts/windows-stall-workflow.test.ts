@@ -23,7 +23,10 @@ const decodeWorkflow = Schema.decodeUnknownSync(
             withRest({
               matrix: Schema.Record(
                 Schema.String,
-                Schema.Array(Schema.Union([Schema.String, Schema.Number])),
+                Schema.Union([
+                  Schema.Array(Schema.Union([Schema.String, Schema.Number])),
+                  Schema.String,
+                ]),
               ),
             }),
           ),
@@ -40,6 +43,8 @@ const decodeWorkflow = Schema.decodeUnknownSync(
     }),
   ),
 );
+
+const decodeParts = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 const workflows = {
   "changed files": decodeWorkflow(
@@ -67,12 +72,17 @@ const windowsJobs = Object.entries(workflows).flatMap(([workflow, { jobs, ...wor
     })),
 );
 
+// A matrix the run's inputs choose is an expression over one quoted JSON list for each choice.
+const matrixValues = (values: string | ReadonlyArray<string | number>) =>
+  typeof values === "string"
+    ? Array.from(values.matchAll(/'(\[[^']*\])'/g), ([, list = ""]) => decodeParts(list)).flat()
+    : values;
 // The sampler finds its own job in the run's job list by this name, so it must be the name GitHub shows.
 const jobNames = ({ name = "", strategy }: (typeof windowsJobs)[number]) =>
   Object.entries(strategy?.matrix ?? {}).reduce(
     (names, [key, values]) =>
       names.flatMap((each) =>
-        values.map((value) => each.replace(`\${{ matrix.${key} }}`, String(value))),
+        matrixValues(values).map((value) => each.replace(`\${{ matrix.${key} }}`, String(value))),
       ),
     [name],
   );
@@ -115,6 +125,7 @@ const shards = (name: (shard: number) => string) =>
 describe("Windows stall diagnostics", () => {
   it("sample every Windows test job of the changed-files and full-suite runs", () => {
     expect(windowsJobs.flatMap(jobNames)).toEqual([
+      "Windows tests",
       "Windows checks",
       ...shards((shard) => `Windows ${shard}/8`),
       ...shards((shard) => `Server ${shard}`),

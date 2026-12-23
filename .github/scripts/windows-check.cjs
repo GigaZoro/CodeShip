@@ -488,12 +488,14 @@ async function waitForWindowsCheck({
 
 /**
  * Dispatches `windows-check-fork.yml` for a temporary ref holding `commit` against `base` and waits for its result.
+ * With `tests` the run holds one job, which runs those test files and nothing else.
  */
 async function dispatchWindowsCheck({
   repository,
   ref,
   commit,
   base,
+  tests,
   token,
   signal,
   pollMs = token ? AUTH_POLL_MS : POLL_MS,
@@ -526,7 +528,10 @@ async function dispatchWindowsCheck({
   try {
     dispatch = await api(`/repos/${repository}/actions/workflows/${WORKFLOW}/dispatches`, {
       method: "POST",
-      body: { ref: branch, inputs: { ref: commit, base } },
+      body: {
+        ref: branch,
+        inputs: { ref: commit, base, ...(tests && { tests: tests.join("\n") }) },
+      },
     });
   } catch (error) {
     if (signal?.aborted) {
@@ -760,7 +765,10 @@ if (require.main === module) {
 
 module.exports = {
   LocalCheckFailed,
+  NOT_PASSED_EXIT,
+  WORKFLOW_PATH,
   dispatchWindowsCheck,
+  git,
   githubRepository,
   main,
   prePushWindowsCheckPlan,

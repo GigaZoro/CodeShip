@@ -1,5 +1,5 @@
 name: Windows check (fork)
-run-name: Windows landing shards ${{ github.sha }}
+run-name: Windows ${{ inputs.tests && 'edited tests' || 'landing shards' }} ${{ github.sha }}
 
 # The pre-push gate runs check:changed only on the machine that pushes, so a
 # change landed from macOS or Linux would otherwise never run its tests on
@@ -9,6 +9,7 @@ run-name: Windows landing shards ${{ github.sha }}
 # nothing for a public repository; ci.yml runs the server shards on Windows.
 # The lander waits for this run and gets its failures
 # (.github/scripts/windows-check.cjs), so its limits must fit the largest push.
+# With `tests`, a run before review holds one job for those files (.github/scripts/windows-tests.cjs).
 
 on:
   push:
@@ -23,6 +24,10 @@ on:
         description: "Base commit SHA (origin/main) for check:changed"
         required: true
         type: string
+      tests:
+        description: "Run only these test files, one per line, in one job"
+        default: ""
+        type: string
 
 permissions:
   contents: read
@@ -32,6 +37,7 @@ jobs:
   # that the landing waits for it too.
   desktop_package:
     name: Desktop package
+    if: ${{ !inputs.tests }}
     uses: ./.github/workflows/desktop-package-fork.yml
     permissions:
       actions: read
@@ -45,7 +51,7 @@ jobs:
     strategy:
       fail-fast: true
       matrix:
-        part: [checks, 1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8, 8/8]
+        part: ${{ fromJSON(inputs.tests && '["tests"]' || '["checks","1/8","2/8","3/8","4/8","5/8","6/8","7/8","8/8"]') }}
     if: github.repository != 'pingdotgg/t3code'
     permissions:
       actions: read
@@ -100,6 +106,7 @@ jobs:
         id: check
         env:
           T3_WINDOWS_CHECK_PART: ${{ matrix.part }}
+          T3_WINDOWS_CHECK_TESTS: ${{ inputs.tests }}
           CHECK_CHANGED_METRICS_FILE: ${{ runner.temp }}/check-metrics.json
           T3_CI_WINDOWS_OUTLIERS: ${{ runner.temp }}/windows-stall/outliers.jsonl
           T3_CI_WINDOWS_RECEIPT: ${{ runner.temp }}/windows-receipt.txt
