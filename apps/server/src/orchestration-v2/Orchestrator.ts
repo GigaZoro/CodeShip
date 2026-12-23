@@ -12116,6 +12116,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // goal run, they are never seen. Never interrupt/restart a turn for one.
     const noticeKind = command.notification?.source.kind;
     const commandNotice = noticeKind === "command" && command.creationSource === "server";
+    let noticeJoinsTurn = false;
     if (
       !freshContext &&
       // A steer follow-up was declined by the active turn; steering it again loses it.
@@ -12143,6 +12144,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         active !== undefined &&
         sameKnownDemand(active.demandId, incomingDemand) &&
         activeTurn !== undefined &&
+        // The notice stays on the turn's account, so only the turn's own decision can cover it.
+        (!dispatchKeepsAuto(projection.thread, command, autoRoute) ||
+          matchingAutoRoute(projection.thread.autoRouteOwnerRunId, active, projection.runs) !==
+            null) &&
         providerThread?.providerSessionId != null &&
         (!commandNotice || providerThread.goal?.status === "active") &&
         (activeMessage === undefined || !isNativeMaintenanceCommand(activeMessage))
@@ -12157,6 +12162,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           !(yield* stopReachedRun(command, command.threadId, active.id))
         ) {
           dispatchMode = { type: "steer_active", targetRunId: active.id };
+          noticeJoinsTurn = true;
         }
       }
     }
@@ -12265,7 +12271,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       queuedRunStop?.runId ??
       steerWhenReadyRunId ??
       ("targetRunId" in dispatchMode ? dispatchMode.targetRunId : undefined);
-    if (boundRun !== undefined && liveTargetRunId !== undefined) {
+    if (boundRun !== undefined && liveTargetRunId !== undefined && !noticeJoinsTurn) {
       return yield* routeUnavailable(command.commandId);
     }
     if (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active") {
@@ -12280,7 +12286,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             projection,
             target,
             steerSelection,
-            autoRoute,
+            noticeJoinsTurn ? undefined : autoRoute,
           )
         : undefined;
       yield* ensureGoalCommandSupported(command, command, steerSelection.instanceId);

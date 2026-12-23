@@ -3674,6 +3674,157 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
     }),
   );
 
+  // Auto picks an account for each message as it arrives. One that joins the running turn stays
+  // on that turn's account, so the pick made for the message must not refuse it (AB#18198).
+  it.effect.each([
+    { mode: "joins", notice: "completion" },
+    { mode: "joins", notice: "command" },
+    { mode: "joins with an outdated pick", notice: "completion" },
+    { mode: "waits", notice: "completion" },
+    { mode: "waits", notice: "command" },
+  ] as const)(
+    "a $notice notice $mode when Auto now prefers another account than the running turn's",
+    ({ mode, notice }) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const threadId = ThreadId.make(`auto-${notice}-${mode.replaceAll(" ", "-")}`);
+        const messageId = MessageId.make(`${threadId}:notice`);
+        const commandId = CommandId.make(`${threadId}:notice`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Auto parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:first`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:first`),
+          text: "Delegate the work and keep going.",
+          attachments: [],
+          modelSelection,
+          autoRoute: autoDecision,
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          dispatchMode: { type: "start_immediately" },
+        });
+        const parentRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          createdBy: "agent",
+          creationSource: "mcp",
+          commandId: CommandId.make(`${threadId}:delegate`),
+          parentThreadId: threadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Check the change.",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+        });
+        const delegated = yield* orchestrator.getThreadProjection(threadId);
+        const taskIds = [delegated.subagents[0]!.id];
+        const running = delegated.runs[0]!;
+        const { now, providerThread } = yield* attachRunningTurn(
+          threadId,
+          mode === "waits"
+            ? {
+                ...running,
+                autoRoute: { ...autoDecision, selection: { ...modelSelection, model: "gpt-5.5" } },
+              }
+            : running,
+        );
+        yield* eventSink.write({
+          events: [
+            delegatedCompletionUpdated({
+              id: `${threadId}:cohort`,
+              threadId,
+              runId: parentRun.id,
+              occurredAt: now,
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: { messageId, generation: 1, taskIds },
+              },
+            }),
+            // A command's notice only joins a turn that is working toward a goal.
+            {
+              id: EventId.make(`${threadId}:goal`),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                ...providerThread,
+                goal: { objective: "Finish the work", status: "active" },
+              },
+            },
+          ],
+        });
+        const preferred = { ...modelSelection, instanceId: alternateInstanceId };
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId,
+          threadId,
+          messageId,
+          text: "Delegated task finished",
+          attachments: [],
+          modelSelection: preferred,
+          autoRoute: { ...autoDecision, selection: preferred },
+          autoRoutePreviousRunId:
+            mode === "joins with an outdated pick" ? RunId.make("earlier") : parentRun.id,
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+          dispatchMode: { type: "queue_after_active" },
+          ...(notice === "completion"
+            ? { delegatedCompletion: { parentRunId: parentRun.id, generation: 1, taskIds } }
+            : {
+                demandSourceRunId: parentRun.id,
+                notification: {
+                  source: { kind: "command" as const },
+                  outcome: "completed" as const,
+                  summary: "Command finished",
+                },
+              }),
+        });
+
+        const after = yield* orchestrator.getThreadProjection(threadId);
+        const current = after.runs.find((run) => run.id === parentRun.id)!;
+        const effects = (yield* outbox.listByCommandId(commandId)).map(({ request }) => request);
+        assert.equal(current.status, "running");
+        assert.deepEqual(current.modelSelection, modelSelection);
+        if (mode === "waits") {
+          // Nothing verified the running turn's account, so the message gets a turn of its own.
+          const queued = after.runs.find((run) => run.userMessageId === messageId)!;
+          assert.equal(queued.status, "queued");
+          assert.deepEqual(queued.modelSelection, preferred);
+          assert.isFalse(effects.some((effect) => effect.type === "provider-turn.steer"));
+          return;
+        }
+        assert.lengthOf(after.runs, 1);
+        assert.equal(after.messages.find((row) => row.id === messageId)?.runId, parentRun.id);
+        assert.deepEqual(current.autoRoute, autoDecision);
+        assert.deepEqual(after.thread.modelSelection, delegated.thread.modelSelection);
+        assert.equal(after.thread.autoRouteOwnerRunId, parentRun.id);
+        assert.lengthOf(effects, 1);
+        assert.equal(effects[0]?.type, "provider-turn.steer");
+        assert.isFalse("modelSelection" in effects[0]!);
+      }),
+  );
+
   it.effect("resolves delivery intent against the active run and starts after it completes", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

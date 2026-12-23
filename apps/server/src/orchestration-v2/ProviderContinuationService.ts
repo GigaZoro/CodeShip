@@ -3,6 +3,7 @@ import {
   isOrchestrationV2TerminalRunStatus,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -57,6 +58,15 @@ function currentDelegatedCompletionDelivery(
   return delivery;
 }
 
+/** A finished task's parent is waiting for it, so a refusal this old is a fault, not a race. */
+const UNDELIVERED_COMPLETION_REPORT_MS = 60_000;
+
+interface RefusedCompletion {
+  readonly attempts: number;
+  readonly since: number;
+  readonly reported: boolean;
+}
+
 function delegatedCompletionRetryKey(
   request: ProviderContinuationRequests.ProviderContinuationRequest,
   completion: NonNullable<
@@ -72,7 +82,7 @@ export const layer = Layer.effectDiscard(
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
-    const retryAttempts = yield* Ref.make(new Map<string, number>());
+    const retryAttempts = yield* Ref.make(new Map<string, RefusedCompletion>());
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
     const clearRetryAttempt = (key: string) =>
@@ -83,13 +93,28 @@ export const layer = Layer.effectDiscard(
         return updated;
       });
 
-    const nextRetryDelay = (key: string) =>
-      Ref.modify(retryAttempts, (current) => {
-        const attempt = current.get(key) ?? 0;
+    const nextRetry = Effect.fn("ProviderContinuationService.nextRetry")(function* (key: string) {
+      const now = Number((yield* Clock.monotonicTimeNanos) / 1_000_000n);
+      return yield* Ref.modify(retryAttempts, (current) => {
+        const { attempts, since, reported } = current.get(key) ?? {
+          attempts: 0,
+          since: now,
+          reported: false,
+        };
+        const report = !reported && now - since >= UNDELIVERED_COMPLETION_REPORT_MS;
         const updated = new Map(current);
-        updated.set(key, attempt + 1);
-        return [Math.min(100 * 2 ** Math.min(attempt, 6), 5_000), updated] as const;
+        updated.set(key, { attempts: attempts + 1, since, reported: reported || report });
+        return [
+          {
+            delay: Math.min(100 * 2 ** Math.min(attempts, 6), 5_000),
+            attempts: attempts + 1,
+            refusedForMs: now - since,
+            report,
+          },
+          updated,
+        ] as const;
       });
+    });
 
     // Cancelling or stopping a queued continuation ends it unstarted; only the request can release the adapter's wake latch.
     const releaseIfNeverStarted = Effect.fn("ProviderContinuationService.releaseIfNeverStarted")(
@@ -395,9 +420,21 @@ export const layer = Layer.effectDiscard(
               if (request.delegatedCompletion !== undefined) {
                 const completion = request.delegatedCompletion;
                 const retryKey = delegatedCompletionRetryKey(request, completion);
-                const retryDelay = yield* nextRetryDelay(retryKey);
+                const retry = yield* nextRetry(retryKey);
+                if (retry.report) {
+                  yield* Effect.logError(
+                    "orchestration-v2.provider-continuation.completion-undelivered",
+                    {
+                      threadId: request.threadId,
+                      parentRunId: completion.parentRunId,
+                      attempts: retry.attempts,
+                      refusedForMs: retry.refusedForMs,
+                      cause,
+                    },
+                  );
+                }
                 yield* Effect.gen(function* () {
-                  yield* Effect.sleep(`${retryDelay} millis`);
+                  yield* Effect.sleep(`${retry.delay} millis`);
                   const projection = yield* threads.getThreadRecords(
                     request.threadId,
                     ["messages", "runs", "providerTurns"],
