@@ -9,8 +9,10 @@ import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
+import { RunId } from "@t3tools/contracts/baseSchemas";
 import {
   DESKTOP_UPDATE_RESTART_MARKER_FILE,
   DESKTOP_UPDATE_RESUME_THREADS_MARKER_FILE,
@@ -18,6 +20,8 @@ import {
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 
+import { STATE_DB_FILENAME } from "../../src/config.ts";
+import { restartContinuationEffectId } from "../../src/orchestration-v2/EffectOutbox.ts";
 import { CHAOS_INSTANCE_ID, CHAOS_MODEL_ID } from "./protocol.ts";
 
 const SERVER_BIN = NodeURL.fileURLToPath(new URL("../../src/bin.ts", import.meta.url));
@@ -29,6 +33,7 @@ const SERVER_EXIT_MS = 30_000;
 const EVENT_MS = 60_000;
 const CLI_MS = 180_000;
 const AGENT_EXIT_MS = 10_000;
+const DB_BUSY_MS = 5_000;
 const LOG_TAIL_CHARS = 4_000;
 const EVENT_TEXT_CHARS = 200;
 // The provider switches for the folders holding their logins (scripts/lib/dev-provider-homes.ts).
@@ -72,6 +77,11 @@ export interface ChaosServer {
   stop(kind: StopKind): Promise<void>;
 }
 
+export interface StartedThread {
+  readonly threadId: string;
+  readonly runId: string;
+}
+
 export interface ThreadState {
   readonly status: string;
   readonly messages: ReadonlyArray<{ readonly role: string; readonly text: string }>;
@@ -84,8 +94,13 @@ export interface ChaosEnvironment extends AsyncDisposable {
   startServer(version: ServerVersion): Promise<ChaosServer>;
   /** SIGKILLs a fake agent while the server lives on. */
   killAgent(pid: number): void;
-  startThread(message: string): Promise<string>;
+  startThread(message: string): Promise<StartedThread>;
   showThread(threadId: string): Promise<ThreadState>;
+  /**
+   * Resolves once a restarted server has decided whether the run its crash cut goes on. Check that
+   * a run did not resume only after this: another thread's progress says nothing about it.
+   */
+  waitForRestartDecision(runId: string): Promise<void>;
   events(): ReadonlyArray<AgentEvent>;
   wire(): ReadonlyArray<WireCapture>;
   waitForEvent(
@@ -328,8 +343,8 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
         CHAOS_INSTANCE_ID,
         "--model",
         CHAOS_MODEL_ID,
-      ])) as { threadId: string };
-      return launched.threadId;
+      ])) as StartedThread;
+      return { threadId: launched.threadId, runId: launched.runId };
     },
     showThread: async (threadId) => {
       const shown = (await cli(["thread", "show", threadId])) as {
@@ -337,6 +352,31 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
         messages: ThreadState["messages"];
       };
       return { status: shown.thread.status, messages: shown.messages };
+    },
+    waitForRestartDecision: async (runId) => {
+      using db = new NodeSqlite.DatabaseSync(NodePath.join(stateDir, STATE_DB_FILENAME), {
+        readOnly: true,
+        timeout: DB_BUSY_MS,
+      });
+      // Recovery ends a cut run and queues its continuation in one commit, and the continuation
+      // settles once it has resumed the run or left it.
+      const decided = db.prepare(`
+        SELECT 1 FROM orchestration_v2_projection_runs
+        WHERE run_id = ?
+          AND status IN ('completed', 'interrupted', 'failed', 'cancelled')
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_effect_outbox
+            WHERE effect_id = ? AND status IN ('pending', 'running')
+          )
+      `);
+      const effectId = restartContinuationEffectId(RunId.make(runId));
+      await waitUntil(
+        stateDir,
+        `the restart decision about ${runId}`,
+        () => (decided.get(runId, effectId) === undefined ? undefined : true),
+        EVENT_MS,
+        tail,
+      );
     },
     events,
     wire: () => readNdjson<WireCapture>(wireFile),
