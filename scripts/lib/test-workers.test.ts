@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans the repository's Vite configs on disk.
+import { loadConfigFromFile } from "vite-plus";
 import { describe, expect, it } from "vite-plus/test";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -52,29 +53,41 @@ describe("vitest configs", () => {
     expect(unguarded).toEqual([]);
   });
 
-  // A config that lists its own setup files, or has no test settings, leaves timeouts unexplained.
-  // Browser projects run outside Node, where the setup file cannot work.
-  it("every package whose test script runs vitest explains its timeouts", () => {
+  // Browser projects run outside Node, where the setup file cannot work. A project named by its folder
+  // is that package's own config.
+  it("every package whose test script runs vitest explains its timeouts", async () => {
+    const timeoutReport = NodePath.join(root, "packages/shared/src/testing/timeoutReport.ts");
     const manifests = NodeFS.globSync(
       "{evals,oxlint-plugin-t3code,scripts,apps/*,infra/*,packages/*}/package.json",
       { cwd: root },
     );
-    const testScript = (file: string): string =>
-      JSON.parse(NodeFS.readFileSync(NodePath.join(root, file), "utf8")).scripts?.test ?? "";
-    const tested = manifests.filter((file) => /\bvp test run\b/.test(testScript(file)));
-    const unexplained = tested.filter((file) => {
-      if (/ --config (?:\.\.\/)+vite\.config\.ts\b/.test(testScript(file))) return false;
-      const config = NodePath.join(root, NodePath.dirname(file), "vite.config.ts");
-      const source = NodeFS.readFileSync(config, "utf8");
-      const count = (pattern: RegExp) => source.match(pattern)?.length ?? 0;
-      return (
-        !/\bbaseConfig\.test\b/.test(source) &&
-        (count(/testing\/timeoutReport\.ts["']/g) === 0 ||
-          count(/testing\/timeoutReport\.ts["']/g) !== count(/testing\/providerEnv\.ts["']/g))
-      );
+    const tested = manifests.flatMap((file) => {
+      const { scripts } = JSON.parse(NodeFS.readFileSync(NodePath.join(root, file), "utf8"));
+      const script: string = scripts?.test ?? "";
+      if (!/\bvp test run\b/.test(script)) return [];
+      const [, config = "vite.config.ts"] = / --config (\S+)/.exec(script) ?? [];
+      return [{ folder: NodePath.dirname(file), config }];
     });
+    const unexplained = await Promise.all(
+      tested.map(async ({ folder, config }) => {
+        const loaded = await loadConfigFromFile(
+          { command: "serve", mode: "test" },
+          NodePath.join(root, folder, config),
+        );
+        const { projects, setupFiles = [], ...test } = loaded?.config.test ?? {};
+        const all = await Promise.all(projects ?? [{ test: { ...test, setupFiles } }]);
+        return all.flatMap((project) => {
+          if (typeof project !== "object" || project.test?.browser?.enabled) return [];
+          const inherited = "extends" in project && project.extends === true ? setupFiles : [];
+          const files = [inherited, project.test?.setupFiles ?? []]
+            .flat()
+            .map((file) => NodePath.resolve(root, folder, file));
+          return files.includes(timeoutReport) ? [] : [`${folder} ${project.test?.name ?? ""}`];
+        });
+      }),
+    );
     expect(tested.length).toBeGreaterThan(30);
-    expect(unexplained).toEqual([]);
+    expect(unexplained.flat()).toEqual([]);
   });
 
   // Without a config beside it, `vp test run <file>` from the package folder uses Vitest's defaults
