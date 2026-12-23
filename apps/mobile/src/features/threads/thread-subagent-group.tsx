@@ -51,6 +51,7 @@ function SubagentElapsed({ agents }: { readonly agents: ReadonlyArray<AgentTimin
 }
 
 function SubagentAvatar(props: {
+  readonly isCommand: boolean;
   readonly item: SubagentItem;
   readonly config: ServerConfig | null | undefined;
 }) {
@@ -86,7 +87,9 @@ function SubagentAvatar(props: {
       accessible={false}
       className="h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-card"
     >
-      {showBadge ? (
+      {props.isCommand ? (
+        <SymbolView name="terminal" size={13} tintColorClassName="accent-icon-muted" />
+      ) : showBadge ? (
         <ProviderInstanceIcon
           provider={provider.driver}
           iconUrl={provider.iconUrl}
@@ -160,7 +163,11 @@ export function ThreadSubagentGroup(props: {
           <View className="flex-row items-center">
             {agents.slice(0, 3).map((agent, index) => (
               <View key={agent.item.id} style={{ marginLeft: index === 0 ? 0 : -7 }}>
-                <SubagentAvatar item={agent.item} config={configOf(agent.item)} />
+                <SubagentAvatar
+                  isCommand={isBackgroundCommand(agent)}
+                  item={agent.item}
+                  config={configOf(agent.item)}
+                />
               </View>
             ))}
             {agents.length > 3 ? (
