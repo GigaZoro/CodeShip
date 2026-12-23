@@ -5,10 +5,7 @@ import type {
 } from "@t3tools/client-runtime/state/thread-requests";
 import { linkRequestTargetName } from "@t3tools/client-runtime/link-request";
 import { turnItemIsRunStartDetail } from "@t3tools/client-runtime/state/turn-item-presentation";
-import {
-  formatSubagentDisplayTitle,
-  waitingOnTasksLabel,
-} from "@t3tools/client-runtime/state/subagent-display";
+import { subagentTitle, waitingOnTasksLabel } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isLiveSubagentTurnItem,
   type SubagentTurnItem,
@@ -673,8 +670,7 @@ function itemSummary(
     (item.type === "dynamic_tool"
       ? dynamicToolTitle(item.toolName, item.input, item.title, resolve)
       : undefined) ?? item.title?.trim();
-  if (item.type === "subagent")
-    return formatSubagentDisplayTitle(title || resolve(msg("Subagent")));
+  if (item.type === "subagent") return subagentTitle(item, resolve);
   if (title) return toolPresentation?.displayName ?? capitalizePhrase(title);
   switch (item.type) {
     case "reasoning":

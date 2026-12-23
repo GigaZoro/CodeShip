@@ -1,16 +1,15 @@
 import { msg, t } from "../../lib/i18n";
 import { resolveLinkedThreadOpen } from "@t3tools/client-runtime/linked-thread";
 import {
-  formatSubagentDisplayTitle,
   isBackgroundCommand,
   resolveSubagentMetadata,
   subagentCardDetail,
   subagentDetailPreview,
+  subagentTitle,
   type TaskGroupKind,
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isActiveSubagentStatus,
-  promptTitle,
   type RuntimeSubagent,
   type SubagentWorkflowGroup,
 } from "@t3tools/client-runtime/state/subagentRuntime";
@@ -110,17 +109,6 @@ type SubagentRowInput = Pick<
 > &
   Partial<Pick<OrchestrationV2Subagent, "origin">>;
 
-function rowTitle(
-  subagent: Pick<OrchestrationV2Subagent, "title" | "prompt">,
-  resolve: typeof t,
-): string {
-  const title = subagent.title?.trim();
-  if (title) return formatSubagentDisplayTitle(title);
-  const prompt = subagent.prompt.trim();
-  if (prompt.length === 0) return resolve(msg("Subagent"));
-  return promptTitle(prompt);
-}
-
 function rowTone(status: OrchestrationV2Subagent["status"]): SubagentRowTone {
   if (isActiveSubagentStatus(status)) return "working";
   if (status === "completed") return "completed";
@@ -157,7 +145,7 @@ export function resolveSubagentRowPresentation(
 ): SubagentRowPresentation {
   const live = isActiveSubagentStatus(subagent.status);
   return {
-    title: rowTitle(subagent, resolve),
+    title: subagentTitle(subagent, resolve),
     detail: subagentDetailPreview(subagent),
     statusLabel: rowStatusLabel(subagent, resolve),
     tone: rowTone(subagent.status),

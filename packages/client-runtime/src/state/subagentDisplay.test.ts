@@ -6,6 +6,7 @@ import {
   subagentCardDetail,
   subagentDetailPreview,
   subagentGroupSummary,
+  subagentTitle,
   waitingOnTasksLabel,
 } from "./subagentDisplay.js";
 
@@ -28,6 +29,15 @@ describe("background command presentation", () => {
       failed: true,
       active: true,
     });
+  });
+
+  it.each([
+    { title: "Unit tests", prompt: "vp test run", expected: "Unit tests" },
+    { title: null, prompt: "vp test run", expected: "vp test run" },
+    { title: " ", prompt: " vp test run ", expected: "vp test run" },
+    { title: null, prompt: " ", expected: "Subagent" },
+  ])("titles a task called $title that was asked for $prompt", ({ title, prompt, expected }) => {
+    expect(subagentTitle({ title, prompt })).toBe(expected);
   });
 
   it.each([

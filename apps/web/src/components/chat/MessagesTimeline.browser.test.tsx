@@ -506,6 +506,38 @@ describe("MessagesTimeline work rows", () => {
     });
   });
 
+  it("names a command without a label by what it ran", async () => {
+    setup();
+    await using screen = await renderTimeline(
+      [
+        {
+          kind: "event",
+          id: "unlabeled-command",
+          createdAt: CREATED_AT,
+          projectedItem: v2Item("subagent", {
+            subagentId: NodeId.make("unlabeled-command"),
+            origin: "app_owned",
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            status: "failed",
+            prompt: "vp test run",
+            result: null,
+            command: {
+              command: "vp test run",
+              cwd: "/repo",
+              logPath: "/logs/test",
+              timeoutMinutes: 5,
+            },
+          }),
+        },
+      ],
+      { foldFinishedWork: "never" },
+    );
+    expect(screen.text()).toContain("vp test run");
+    expect(screen.text()).not.toContain("Subagent");
+  });
+
   it("keeps a failed delegate a delegate when it reports a command's exit", async () => {
     setup();
     const entry: Entry = {

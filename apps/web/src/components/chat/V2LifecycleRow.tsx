@@ -23,6 +23,7 @@ import {
 } from "@t3tools/client-runtime/handoff";
 import {
   formatSubagentDisplayTitle,
+  subagentTitle,
   isBackgroundCommand,
   subagentCardDetail,
 } from "@t3tools/client-runtime/state/subagent-display";
@@ -170,7 +171,7 @@ export function V2LifecycleRow(props: {
         command={item.command}
         status={item.status}
         driver={item.driver}
-        title={formatSubagentDisplayTitle(item.title ?? t("Subagent"))}
+        title={subagentTitle(item)}
         result={item.result}
         progress={item.progress}
         startedAt={item.startedAt}
@@ -394,7 +395,7 @@ export function SubagentNotificationLink(props: {
       origin={agent.origin}
       status={agent.status}
       driver={agent.driver}
-      title={formatSubagentDisplayTitle(agent.title ?? t("Subagent"))}
+      title={subagentTitle(agent)}
       result={agent.result}
       progress={agent.progress}
       startedAt={agent.startedAt}
