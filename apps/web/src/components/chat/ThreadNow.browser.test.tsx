@@ -18,6 +18,7 @@ function statusRow(attention: boolean, elapsed: string) {
     id: attention ? "run-stop:one" : "background-work:one",
     icon: <TerminalIcon data-testid="icon" />,
     title,
+    announce: title,
     actions: (
       <>
         <span className="tabular-nums">{elapsed}</span>
@@ -62,7 +63,7 @@ it("announces the change of state without announcing every tick", async () => {
       <ThreadNow attention={null} work={null} goal={null} />
     </div>,
   );
-  const region = screen.container.querySelector('[role="status"]');
+  const region = screen.container.querySelector('[role="alert"]');
   expect(region?.textContent).toBe("");
   await screen.rerender(statusRow(true, "26s"));
   expect(region?.textContent).toContain(title);
@@ -70,6 +71,19 @@ it("announces the change of state without announcing every tick", async () => {
   await expect.element(screen.getByText("27s")).toBeVisible();
   expect(region?.isConnected).toBe(true);
   expect(region?.textContent).toBe(title);
+});
+
+// An idle chat has no footer, so the footer often mounts with its first message already inside.
+// Screen readers skip a status region that arrives with its text, and announce an alert.
+it.each([
+  { attention: true, alert: title, status: ["", ""] },
+  { attention: false, alert: "", status: [title, ""] },
+])("mounts with attention=$attention as an alert only", async ({ attention, alert, status }) => {
+  await using screen = await render(statusRow(attention, "26s"));
+  const texts = (role: string) =>
+    [...screen.container.querySelectorAll(`[role="${role}"]`)].map((node) => node.textContent);
+  expect(texts("alert")).toEqual([alert]);
+  expect(texts("status")).toEqual(status);
 });
 
 it("keeps one way to open background details when the label is clipped", async () => {
