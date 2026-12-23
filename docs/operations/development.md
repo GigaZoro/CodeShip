@@ -421,7 +421,8 @@ not download.
   With no `node_modules` and no `.t3/setup-*` marker, run `T3CODE_PROJECT_ROOT=<main checkout> node scripts/setup-worktree.ts` from the worktree.
   Setup needs the main checkout path before it can write its markers.
   A managed checkout can also have `.t3/setup-done` and no installed packages after its last tools session.
-  Open a new terminal in CodeShip or run the same setup command to recover its verified offline copy.
+  Open a new terminal in CodeShip or run the same setup command to put back its offline copy.
+  The copy is what was installed before, so after a pull the setup command also updates it.
   If the message names a folder that is in the way, move that folder out of the checkout and try again.
   If recovery stops for another reason, preserve the files named `t3-idle-install-v1*` under `git rev-parse --absolute-git-dir` along with the checkout while investigating.
 - **Interrupted worktree setup.**

@@ -473,7 +473,7 @@ export const setupLinkParent = async (cwd: string, name: string, rootDevice: big
   return (await NodeFSP.realpath(parent)) === parent;
 };
 
-interface SetupProof {
+export interface SetupProof {
   readonly root: string;
   readonly checkout: string;
   readonly head: string;
@@ -492,6 +492,54 @@ interface SetupProof {
 const stampPattern = /^(?:v2|\d+)\/[1-9]\d*(?:\/\d+){4}$/;
 const markerPattern = /^[a-f0-9-]{36}\n$/;
 const modulePathPattern = /^(?:[a-z0-9_-]+\/)*node_modules$/i;
+
+/** Whether `value` has the shape setup writes. It says nothing about the checkout it came from. */
+export const isSetupProof = (value: unknown): value is SetupProof => {
+  const proof = value as SetupProof | null | undefined;
+  return (
+    typeof proof?.root === "string" &&
+    typeof proof.checkout === "string" &&
+    stampPattern.test(proof.checkout) &&
+    typeof proof.head === "string" &&
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(proof.head) &&
+    typeof proof.marker === "string" &&
+    markerPattern.test(proof.marker) &&
+    (proof.inPlace === undefined || proof.inPlace === true) &&
+    [proof.posixMetadataV1, proof.markerMetadataV1].every(
+      (digest) =>
+        digest === undefined || (typeof digest === "string" && digestPattern.test(digest)),
+    ) &&
+    !!proof.modules &&
+    typeof proof.modules === "object" &&
+    Object.hasOwn(proof.modules, "node_modules") &&
+    Object.entries(proof.modules).every(
+      ([name, digest]) =>
+        modulePathPattern.test(name) && typeof digest === "string" && digestPattern.test(digest),
+    ) &&
+    (proof.cacheSlots === undefined ||
+      (!!proof.cacheSlots &&
+        Object.keys(proof.cacheSlots).length === Object.keys(proof.modules).length &&
+        Object.keys(proof.modules).every((name) => {
+          const slots = proof.cacheSlots?.[name];
+          return (
+            typeof slots === "number" &&
+            Number.isInteger(slots) &&
+            slots >= 0 &&
+            slots < 1 << cacheNames.length
+          );
+        }))) &&
+    Array.isArray(proof.links) &&
+    proof.links.length <= setupEnvFiles.length &&
+    new Set(proof.links.map((link) => link?.name)).size === proof.links.length &&
+    proof.links.every(
+      (link) =>
+        typeof link?.stamp === "string" &&
+        stampPattern.test(link.stamp) &&
+        legacyProofDevice(link.stamp) === legacyProofDevice(proof.checkout) &&
+        setupEnvFiles.some((candidate) => candidate === link.name),
+    )
+  );
+};
 
 export const readSetupProof = async (admin: string, projectRoot: string, cwd: string) => {
   const file = NodePath.join(admin, setupProofName);
@@ -520,7 +568,7 @@ export const readSetupProof = async (admin: string, projectRoot: string, cwd: st
     file,
     NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
   );
-  let proof: SetupProof;
+  let proof: unknown;
   try {
     const buffer = Buffer.alloc(Number(stat.size) + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
@@ -534,60 +582,32 @@ export const readSetupProof = async (admin: string, projectRoot: string, cwd: st
     await handle.close();
   }
   if (
-    proof?.root !== projectRoot ||
-    typeof proof.checkout !== "string" ||
-    !stampPattern.test(proof.checkout) ||
-    !matchesFilesystemIdentity(setupFileStamp(checkout), proof.checkout) ||
-    typeof proof.head !== "string" ||
-    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(proof.head) ||
-    typeof proof.marker !== "string" ||
-    !markerPattern.test(proof.marker) ||
-    (proof.inPlace !== undefined && proof.inPlace !== true) ||
-    ![proof.posixMetadataV1, proof.markerMetadataV1].every(
-      (value) => value === undefined || (typeof value === "string" && digestPattern.test(value)),
-    ) ||
-    !proof.modules ||
-    typeof proof.modules !== "object" ||
-    !Object.hasOwn(proof.modules, "node_modules") ||
-    !Object.entries(proof.modules).every(
-      ([name, value]) =>
-        modulePathPattern.test(name) && typeof value === "string" && digestPattern.test(value),
-    ) ||
-    (proof.cacheSlots !== undefined &&
-      (!proof.cacheSlots ||
-        Object.keys(proof.cacheSlots).length !== Object.keys(proof.modules).length ||
-        !Object.keys(proof.modules).every((name) => {
-          const slots = proof.cacheSlots?.[name];
-          return (
-            typeof slots === "number" &&
-            Number.isInteger(slots) &&
-            slots >= 0 &&
-            slots < 1 << cacheNames.length
-          );
-        }))) ||
-    !Array.isArray(proof.links) ||
-    proof.links.length > setupEnvFiles.length ||
-    new Set(proof.links.map((link) => link?.name)).size !== proof.links.length ||
-    !proof.links.every(
-      (link) =>
-        typeof link?.stamp === "string" &&
-        stampPattern.test(link.stamp) &&
-        legacyProofDevice(link.stamp) === legacyProofDevice(proof.checkout) &&
-        setupEnvFiles.some((candidate) => candidate === link.name),
-    )
+    !isSetupProof(proof) ||
+    proof.root !== projectRoot ||
+    !matchesFilesystemIdentity(setupFileStamp(checkout), proof.checkout)
   )
     throw checkError("Unrecognized setup proof");
   return proof;
 };
 
-export const writeSetupProof = async (admin: string, stagingFile: string, proof: SetupProof) => {
+const setupProofBody = (proof: SetupProof) => {
   const body = JSON.stringify(proof);
   if (Buffer.byteLength(body) > maxProofBytes) throw checkError("Setup proof exceeds size limit");
-  await NodeFSP.writeFile(stagingFile, body, { flag: "wx", mode: 0o600 });
+  return body;
+};
+
+export const writeSetupProof = async (admin: string, stagingFile: string, proof: SetupProof) => {
+  await NodeFSP.writeFile(stagingFile, setupProofBody(proof), { flag: "wx", mode: 0o600 });
   const destination = NodePath.join(admin, setupProofName);
   if (await NodeFSP.lstat(destination).catch(missingSetupPath))
     throw checkError("Setup proof already exists");
   await NodeFSP.rename(stagingFile, destination);
+};
+
+/** Safe to repeat after a crash at any point: `stagingFile` may be left over from the last attempt. */
+export const replaceSetupProof = async (admin: string, stagingFile: string, proof: SetupProof) => {
+  await NodeFSP.writeFile(stagingFile, setupProofBody(proof), { mode: 0o600, flush: true });
+  await NodeFSP.rename(stagingFile, NodePath.join(admin, setupProofName));
 };
 
 export const hasSetupOnlyStatus = (proof: SetupProof, status: string) => {
