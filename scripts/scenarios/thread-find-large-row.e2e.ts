@@ -10,7 +10,7 @@ test("Find works in a row with 200,000 matches", WEB, async ({ t3, app, screen, 
   await expect(thread).toBeVisible({ timeout: 120_000 });
   await thread.tap();
   await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
-  await browser.keyboard.press("Control+f");
+  await browser.keyboard.press("ControlOrMeta+f");
   const find = screen.getByRole("searchbox", "Find in thread");
   await expect(find).toBeVisible();
   // A DOM fixture reaches the real highlight effect without a giant replay recording.

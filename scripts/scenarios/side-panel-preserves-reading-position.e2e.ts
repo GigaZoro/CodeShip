@@ -121,7 +121,7 @@ test(
         for (let frame = 0; frame < 2; frame++) await new Promise(requestAnimationFrame);
         return range.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
       }, length);
-      await browser.keyboard.press("Control+Alt+B");
+      await browser.keyboard.press("ControlOrMeta+Alt+B");
       await panelIs(length !== 0);
       shortcutShifts.push(Math.abs((await position(true, false)) - shortcutBefore));
       await app.screenshot(length === 0 ? "draft-caret-shortcut" : "draft-selection-shortcut");

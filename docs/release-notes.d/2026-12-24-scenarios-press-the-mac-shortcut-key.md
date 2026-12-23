@@ -1,0 +1,4 @@
+## 2026-12-24 — Maintenance: app walkthroughs press the right shortcut key on a Mac
+
+- Maintainers: web scenarios that open Find, the file picker and other panels by shortcut, or a terminal link by click, now press Cmd on a Mac. They held Ctrl on every system, so a landing from a Mac that ran one of them always failed (AB#9173).
+- Maintainers: a new lint rule, `t3code/no-control-only-shortcut`, reports a scenario or app render test that presses Ctrl alone.

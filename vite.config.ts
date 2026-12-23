@@ -678,6 +678,11 @@ export default defineConfig({
         rules: { "t3code/no-raw-resize-observer": "error" },
       },
       {
+        // These run the whole app with its default shortcuts, on Macs and on Linux. Tests in src set their own.
+        files: ["scripts/scenarios/**", "apps/web/test/**"],
+        rules: { "t3code/no-control-only-shortcut": "error" },
+      },
+      {
         files: ["apps/web/src/**"],
         rules: { "shadcn/no-unknown-classes": "error" },
       },

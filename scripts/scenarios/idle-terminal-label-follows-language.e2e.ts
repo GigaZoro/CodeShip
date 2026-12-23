@@ -35,6 +35,7 @@ test(
     await browser.keyboard.type("sleep 60\n");
     await screen.getByRole("button", "sleep", { exact: true }).waitFor({ timeout: 40_000 });
     await input.focus();
+    // oxlint-disable-next-line t3code/no-control-only-shortcut -- A terminal's interrupt is Ctrl+C on every system.
     await browser.keyboard.press("Control+C");
     await secondTerminal.waitFor({ timeout: 40_000 });
 
