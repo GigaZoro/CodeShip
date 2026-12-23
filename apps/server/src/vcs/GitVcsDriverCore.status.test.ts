@@ -389,13 +389,18 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
-  // Main edits the same lines last in every case, so the tips always conflict.
   const land = run("cherry-pick", "feature");
   const landAll = run("cherry-pick", "main..feature");
   const revert = run("revert", "--no-edit", "HEAD");
   const edit = write({ "code.py": codeReturning("    return 3") });
   const editMoved = write({ "moved.py": codeReturning("    return 3") });
   const rename = [run("mv", "code.py", "moved.py"), run("commit", "-m", "rename")];
+  const addNote = [
+    run("switch", "feature"),
+    write({ "note.md": "note\n" }),
+    run("switch", "main"),
+    landAll,
+  ];
   const landOn = (branch: string) => [
     run("switch", "-c", branch),
     write({ [`${branch}.txt`]: "own\n" }),
@@ -443,8 +448,68 @@ it.layer(layerTest)("Git repository status", (it) => {
         edit,
       ],
     ],
+    // The title is all that is left to go by: main never got the commit the message names.
+    [
+      "reverted on another branch, from which both were picked",
+      1,
+      [
+        run("switch", "-c", "next"),
+        write({ "next.txt": "next\n" }),
+        land,
+        revert,
+        run("switch", "main"),
+        run("cherry-pick", "next~1", "next"),
+        edit,
+      ],
+    ],
+    [
+      "reverted by a squashed pull request",
+      1,
+      [land, run("rm", "code.py"), run("commit", "-m", 'Revert "code.py" (#12)')],
+    ],
+    [
+      "reverted by the branch's own commit id",
+      1,
+      [land, run("revert", "--no-edit", "feature"), edit],
+    ],
+    [
+      "reverted with main's side of a later merge",
+      1,
+      [
+        ...landOn("side").filter((step) => step !== land),
+        land,
+        run("merge", "--no-ff", "side"),
+        run("revert", "--no-edit", "--reference", "-m", "2", "HEAD"),
+        edit,
+      ],
+    ],
     // Its exact copy stays in main's history, so nothing is lost: what follows is main's own work.
     ["taken back by hand", 0, [land, write({ "code.py": codeReturning("  return 1") }), edit]],
+    [
+      "taken back by hand and left alone",
+      0,
+      [land, write({ "code.py": codeReturning("  return 1") })],
+    ],
+    [
+      "left with an added file deleted",
+      0,
+      [...addNote, run("rm", "note.md"), run("commit", "-m", "rm")],
+    ],
+    [
+      "left with an added file renamed",
+      0,
+      [...addNote, run("mv", "note.md", "moved.md"), run("commit", "-m", "mv")],
+    ],
+    [
+      "left with an added file folded into another",
+      0,
+      [...addNote, run("rm", "note.md"), write({ "notes.txt": "old\nnote\n" })],
+    ],
+    [
+      "landed with the branch's own revert of it",
+      0,
+      [run("switch", "feature"), revert, ...addNote, run("rm", "note.md"), edit],
+    ],
     ["left with its file deleted", 0, [land, run("rm", "code.py"), run("commit", "-m", "delete")]],
     ["landed on a branch main merged", 0, [...landOn("side"), run("merge", "side"), edit]],
     [
@@ -462,26 +527,19 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
-  it.effect("counts a landed commit a later message calls reverted by its short id", () =>
+  it.effect.each([
+    ["short id", "HEAD"],
+    ["short id on the branch", "feature"],
+  ])("counts a landed commit a later message calls reverted by its %s", ([, named]) =>
     Effect.gen(function* () {
       const { cwd, play, count } = yield* divergedLanding;
       yield* play([land]);
-      const landed = (yield* git(cwd, ["rev-parse", "--short", "HEAD"])).trim();
+      const landed = (yield* git(cwd, ["rev-parse", "--short", named!])).trim();
       yield* play([
         run("rm", "code.py"),
         run("commit", "-m", `Take it out\n\nThis reverts commit ${landed}.`),
         edit,
       ]);
-
-      assert.equal(yield* count(true), 1);
-    }),
-  );
-
-  // Main has more of its own, but nothing in it overlaps: the merge itself shows what it lacks.
-  it.effect("counts a landed commit main took back by hand and left alone", () =>
-    Effect.gen(function* () {
-      const { play, count } = yield* divergedLanding;
-      yield* play([land, write({ "code.py": codeReturning("  return 1") })]);
 
       assert.equal(yield* count(true), 1);
     }),
@@ -611,21 +669,40 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
-  it.effect("counts a commit whose landing left out what a merge driver dropped", () =>
+  // Each setting keeps main's side and says it merged, so a merge that reads it cannot see the loss.
+  const driver = '[merge "notes"]\n\tdriver = true\n';
+  it.effect.each<[setting: string, attributes: string, config: string, notes: string]>([
+    ["driver", "notes.txt merge=notes\n", driver, "feature\nold\n"],
+    ["default driver", "", `${driver}[merge]\n\tdefault = notes\n`, "feature\nold\n"],
+    ["renormalizing", "* text\n", "[merge]\n\trenormalize = true\n", "old\r\n"],
+  ])("counts a commit whose landing left out what a merge %s dropped", (setting) =>
     Effect.gen(function* () {
+      const [, attributes, config, notes] = setting;
       const { cwd, commit, count } = yield* divergedLanding;
-      // Keeps main's side and says it merged, so a merge that runs it cannot see the lost line.
-      yield* git(cwd, ["config", "merge.notes.driver", "true"]);
-      yield* writeTextFile(cwd, ".git/info/attributes", "notes.txt merge=notes\n");
       yield* git(cwd, ["switch", "feature"]);
-      yield* writeTextFile(cwd, "notes.txt", "feature\nold\n");
+      yield* writeTextFile(cwd, "notes.txt", notes);
       yield* git(cwd, ["commit", "-a", "--amend", "--no-edit"]);
       yield* git(cwd, ["switch", "main"]);
       yield* commit({ "notes.txt": "main\nold\n" });
       yield* commit({ "code.py": codeReturning("    return 2") });
-      yield* commit({ "code.py": codeReturning("    return 3") });
+      // No driver settles a deleted file, so the tips conflict and the landing check decides.
+      yield* git(cwd, ["rm", "code.py"]);
+      yield* git(cwd, ["commit", "-m", "delete"]);
+      const settings = yield* makeTmpDir();
+      yield* writeTextFile(settings, "attributes", attributes);
+      yield* writeTextFile(
+        settings,
+        "config",
+        `${config}[core]\n\tattributesFile = ${settings.replaceAll("\\", "/")}/attributes\n`,
+      );
 
-      assert.equal(yield* count(true), 1);
+      const unmerged = yield* count(true).pipe(
+        Effect.provideService(HostProcess.Environment, {
+          ...(yield* HostProcess.Environment),
+          GIT_CONFIG_GLOBAL: NodePath.join(settings, "config"),
+        }),
+      );
+      assert.equal(unmerged, 1);
     }),
   );
 

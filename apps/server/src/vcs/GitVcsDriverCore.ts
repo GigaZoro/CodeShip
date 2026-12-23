@@ -77,7 +77,7 @@ import { countGitSpawn } from "./GitSpawnBudget.ts";
 import {
   LISTED_COMMIT_FORMAT,
   type ListedCommit,
-  makeStandingCopies,
+  findStandingCopies,
   parseListedCommits,
 } from "./landingHistory.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
@@ -7973,7 +7973,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const mergeWithoutDrivers = Effect.fn("GitVcsDriver.mergeWithoutDrivers")(function* (
     operation: string,
     cwd: string,
-    merges: ReadonlyArray<{ base?: string; ours: string; theirs: string }>,
+    merges: ReadonlyArray<{ base: string; ours: string; theirs: string }>,
   ) {
     if (merges.length > LANDING_MERGES_MAX) return null;
     const objects = path.join(yield* resolveGitCommonDir(cwd), "objects");
@@ -7981,8 +7981,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "rev-parse",
       "--show-object-format",
     ])).trim();
-    // A merge driver can drop a side and report success, so the merges run in an empty
-    // repository that borrows the objects but none of the attributes that name drivers.
+    // A merge driver, or a setting such as merge.renormalize, can drop a side and report success. So
+    // the merges run in an empty repository that borrows the objects but reads none of the settings.
     const scratch = yield* fileSystem.makeTempDirectoryScoped({
       prefix: "t3code-landing-",
     });
@@ -8007,8 +8007,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       [
         "--git-dir",
         scratch,
-        "-c",
-        `core.attributesFile=${path.join(scratch, "no-attributes")}`,
         "merge-tree",
         "--write-tree",
         "--no-messages",
@@ -8017,10 +8015,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ],
       {
         allowNonZeroExit: true,
-        env: { GIT_ATTR_NOSYSTEM: "1" },
-        stdin: merges
-          .map(({ base, ours, theirs }) => `${base ? `${base} -- ` : ""}${ours} ${theirs}\n`)
-          .join(""),
+        env: { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(scratch, "no-settings") },
+        stdin: merges.map(({ base, ours, theirs }) => `${base} -- ${ours} ${theirs}\n`).join(""),
         maxOutputBytes: REF_SNAPSHOT_MAX_OUTPUT_BYTES,
         appendTruncationMarker: true,
       },
@@ -8037,8 +8033,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   /**
    * Whether the base's history holds a copy of every one of HEAD's commits, one that no later revert
    * names. A copy is a base commit that HEAD's reproduces byte for byte on the copy's parent. As with
-   * a commit that reached the base under its own SHA, what the base later made of the lines is not
-   * asked.
+   * a commit that reached the base under its own SHA, what the base later made of it is not asked.
    */
   const everyCommitLanded = Effect.fn("GitVcsDriver.everyCommitLanded")(function* (
     cwd: string,
@@ -8081,14 +8076,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
     if (new Set(replays.map(({ commit }) => commit)).size < commits.length) return false;
 
-    const trees = yield* mergeWithoutDrivers(operation, cwd, [
-      { ours: tip, theirs: head },
-      ...replays.map(({ commit, copy }) => ({
+    const trees = yield* mergeWithoutDrivers(
+      operation,
+      cwd,
+      replays.map(({ commit, copy }) => ({
         base: commit.parents[0]!,
         ours: copy.parents[0]!,
         theirs: commit.sha,
       })),
-    ]).pipe(
+    ).pipe(
       Effect.scoped,
       Effect.mapError(
         // Name the checkout, not the scratch repository, which is gone by now.
@@ -8105,19 +8101,15 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ),
     );
     if (trees === null) return false;
-    const [tipsMerged, ...replayed] = trees;
-    // Tips that merge cleanly show by themselves that the base lacks something of HEAD's.
-    if (tipsMerged !== null) return false;
-    const copies = replays.filter(({ copy }, at) => replayed[at] === copy.tree);
-    const standingCopies = makeStandingCopies(history);
+    const standing = findStandingCopies(
+      history,
+      replays.filter(({ copy }, at) => trees[at] === copy.tree),
+    );
     const used = new Set<ListedCommit>();
     return commits.every((commit) => {
-      const candidates = copies.filter((replay) => replay.commit === commit);
-      const copy = standingCopies(candidates.map((replay) => replay.copy)).find(
-        (candidate) => !used.has(candidate),
-      );
-      if (copy !== undefined) used.add(copy);
-      return copy !== undefined;
+      const landed = standing.find((copy) => copy.commit === commit && !used.has(copy.copy));
+      if (landed !== undefined) used.add(landed.copy);
+      return landed !== undefined;
     });
   });
 
