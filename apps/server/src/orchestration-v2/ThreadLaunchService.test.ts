@@ -4391,6 +4391,48 @@ it.effect("cancels tracked setup before provider work is released", () =>
   }),
 );
 
+it.effect("remembers a person's cancel when removing the worktree outlasts the setup card", () =>
+  Effect.gen(function* () {
+    const settingUp = yield* Deferred.make<void>();
+    const removing = yield* Deferred.make<void>();
+    const harness = makeHarness({
+      runSetup: () => Deferred.succeed(settingUp, undefined).pipe(Effect.andThen(Effect.never)),
+      git: {
+        removeWorktree: () =>
+          Deferred.succeed(removing, undefined).pipe(Effect.andThen(Effect.sleep("2 minutes"))),
+      },
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const { threadId } = yield* launches.launch(
+        launchInput({
+          command: "launch:slow-rollback",
+          thread: "thread:slow-rollback",
+          message: "Start",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      yield* Deferred.await(settingUp);
+      const cancelling = yield* Effect.forkChild(tracker.cancel(threadId));
+      yield* Deferred.await(removing);
+
+      yield* TestClock.adjust("2 minutes");
+      yield* Fiber.join(cancelling);
+
+      assert.isNull(yield* tracker.get(threadId));
+      const { turnItems } = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        turnItems.flatMap((item) =>
+          item.type === "error" ? [item.failure.cancelledByPerson] : [],
+        ),
+        [true],
+      );
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
 // A project whose approved layout command leaves a line in `ran` each time it runs.
 const withLayoutProject = <A, E>(
   test: (context: {

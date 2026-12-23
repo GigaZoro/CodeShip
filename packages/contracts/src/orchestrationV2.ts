@@ -5396,6 +5396,8 @@ export type OrchestrationV2ServerCommand =
   | (QueueResumeCommand & {
       /** Server-only: an agent must not clear a repository-cap hold by resuming the queue. */
       readonly respectRepoCapHold?: true;
+      /** Server-only: the agent's caller holds a repository slot, which a failed setup needs to start again. */
+      readonly repoSlotAdmitted?: true;
       /** Server admission chose this route for one queued selection in this workspace. */
       readonly queuedAutoRoute?: {
         readonly runId: RunId;

@@ -34,6 +34,8 @@ export class WorktreeSetupTracker extends Context.Service<
       readonly baseRef: string | null;
       readonly stages: ReadonlyArray<WorktreeSetupStageId>;
       readonly fiber: Fiber.Fiber<unknown, unknown> | null;
+      /** Runs when `cancel` ends this setup, before its rollback, and never for a failure or a shutdown. */
+      readonly onCancel?: Effect.Effect<void>;
     }) => Effect.Effect<void>;
     readonly update: (
       threadId: ThreadId,
@@ -63,8 +65,6 @@ export class WorktreeSetupTracker extends Context.Service<
     /** Call just before dispatch so late cancellation cannot roll back a started agent's thread. */
     readonly markUncancellable: (threadId: ThreadId) => Effect.Effect<void>;
     readonly cancel: (threadId: ThreadId) => Effect.Effect<boolean>;
-    /** Whether `cancel` ended the thread's latest setup, rather than a failure or a shutdown. */
-    readonly wasCancelled: (threadId: ThreadId) => Effect.Effect<boolean>;
     /** Holds a newly allocated workspace through blocking preparation and any rollback. */
     readonly holdWorkspace: (threadId: ThreadId) => Effect.Effect<Effect.Effect<void>>;
     readonly workspaceIsHeld: (threadId: ThreadId) => Effect.Effect<boolean>;
@@ -90,7 +90,7 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 interface TrackedSetup {
   readonly snapshot: WorktreeSetupSnapshot;
   readonly fiber: Fiber.Fiber<unknown, unknown> | null;
-  readonly cancelRequested: boolean;
+  readonly onCancel: Effect.Effect<void>;
 }
 
 function emptyStage(id: WorktreeSetupStageId): WorktreeSetupStage {
@@ -176,7 +176,11 @@ export const make = Effect.gen(function* () {
       lastSequenceByThread.set(input.threadId, snapshot.sequence);
       yield* Ref.update(setups, (current) => {
         const next = new Map(current);
-        next.set(input.threadId, { snapshot, fiber: input.fiber, cancelRequested: false });
+        next.set(input.threadId, {
+          snapshot,
+          fiber: input.fiber,
+          onCancel: input.onCancel ?? Effect.void,
+        });
         return next;
       });
       yield* publish(input.threadId, snapshot);
@@ -297,22 +301,12 @@ export const make = Effect.gen(function* () {
   const cancel: WorktreeSetupTracker["Service"]["cancel"] = Effect.fn(
     "WorktreeSetupTracker.cancel",
   )(function* (threadId) {
-    const fiber = yield* Ref.modify(setups, (current) => {
-      const tracked = current.get(threadId);
-      if (!tracked || tracked.snapshot.phase !== "running" || !tracked.fiber) {
-        return [null, current] as const;
-      }
-      const next = new Map(current);
-      next.set(threadId, { ...tracked, cancelRequested: true });
-      return [tracked.fiber, next] as const;
-    });
-    if (fiber === null) return false;
-    yield* Fiber.interrupt(fiber);
+    const tracked = (yield* Ref.get(setups)).get(threadId);
+    if (!tracked || tracked.snapshot.phase !== "running" || !tracked.fiber) return false;
+    yield* tracked.onCancel;
+    yield* Fiber.interrupt(tracked.fiber);
     return true;
   });
-
-  const wasCancelled: WorktreeSetupTracker["Service"]["wasCancelled"] = (threadId) =>
-    Ref.get(setups).pipe(Effect.map((current) => current.get(threadId)?.cancelRequested === true));
 
   const get: WorktreeSetupTracker["Service"]["get"] = (threadId) =>
     Ref.get(setups).pipe(Effect.map((current) => current.get(threadId)?.snapshot ?? null));
@@ -366,7 +360,6 @@ export const make = Effect.gen(function* () {
     finish,
     markUncancellable,
     cancel,
-    wasCancelled,
     holdWorkspace,
     workspaceIsHeld,
     get,

@@ -450,6 +450,100 @@ it.effect("t3_queue shows a held queue and sends every queue command the compose
   );
 });
 
+it.effect.each([
+  { action: "Resume", slot: "free" },
+  { action: "Resume", slot: "taken" },
+  { action: "Send now", slot: "free" },
+  { action: "Send now", slot: "taken" },
+] as const)(
+  "t3_queue $action asks for a repository slot to set a failed worktree up again: $slot",
+  ({ action, slot }) => {
+    const target = ThreadId.make("failed-setup-thread");
+    const runId = RunId.make("waiting-run");
+    const shell = McpToolAccessTestkit.liveThreadShell(target, { activeRunId: null });
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const slotChecks: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+
+      const result = yield* server
+        .callTool({
+          name: "t3_queue",
+          arguments: {
+            threadId: target,
+            action: "resume",
+            ...(action === "Send now" ? { queuedRunId: runId } : {}),
+          },
+        })
+        .pipe(
+          Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
+          Effect.provideService(McpSchema.McpServerClient, client),
+        );
+
+      expect(slotChecks).toEqual([target]);
+      const admitted = dispatched.filter(
+        (command) => "repoSlotAdmitted" in command && command.repoSlotAdmitted === true,
+      );
+      if (slot === "free") {
+        expect(result.isError).toBe(false);
+        expect(admitted).toMatchObject([
+          action === "Resume"
+            ? { type: "queue.resume", threadId: target, respectRepoCapHold: true }
+            : { type: "queued-run.start", threadId: target, runId, respectRepoCapHold: true },
+        ]);
+      } else {
+        expect(admitted).toEqual([]);
+        expect(declaredFailure(result)).toMatchObject({
+          code: "repo_capacity_full",
+          message: expect.stringContaining("Send the thread a message instead"),
+        });
+      }
+    }).pipe(
+      Effect.provide(
+        layerThreadToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            RepoConcurrencyAdmission.layerTest((input) =>
+              Effect.sync(() => {
+                slotChecks.push(input.wakeThreadId);
+                return {
+                  allowed: slot === "free",
+                  activeCount: slot === "free" ? 0 : 4,
+                  requestedCount: 1,
+                  limit: 4,
+                  repoKey: null,
+                  breakdown: [],
+                };
+              }),
+            ),
+          ),
+          Layer.provide(
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              ...McpToolAccessTestkit.threadRecordsFromShell((id) =>
+                Effect.succeed(id === target ? shell : McpToolAccessTestkit.liveThreadShell(id)),
+              ),
+              getProjectThreadRecords: () =>
+                Effect.succeed(McpToolAccessTestkit.idleThreadProjection(shell)),
+              dispatch: (command) => {
+                dispatched.push(command);
+                return "repoSlotAdmitted" in command && command.repoSlotAdmitted === true
+                  ? Effect.succeed({ sequence: 3, storedEvents: [] })
+                  : Effect.fail(
+                      new Orchestrator.OrchestratorRepoCapAdmissionRequiredError({
+                        commandId: command.commandId,
+                        threadId: target,
+                      }),
+                    );
+              },
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
 it.effect(
   "t3_queue refuses resume under the orchestrator lock when a repo-cap-held send commits between the MCP read and dispatch",
   () => {

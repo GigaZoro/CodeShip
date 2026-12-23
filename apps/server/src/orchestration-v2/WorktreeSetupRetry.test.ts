@@ -59,7 +59,10 @@ const chatWithFailedSetup = Effect.fn("test.worktreeSetupRetry.chatWithFailedSet
   const send = (
     message: string,
     sender: typeof person | typeof agent | typeof server,
-    options: { readonly holdForRepoCap?: true } = {},
+    options: {
+      readonly holdForRepoCap?: true;
+      readonly manualContinuationOfRunId?: RunId;
+    } = {},
   ) =>
     orchestrator.dispatch({
       type: "message.dispatch",
@@ -142,23 +145,19 @@ const chatWithFailedSetup = Effect.fn("test.worktreeSetupRetry.chatWithFailedSet
 
 type FailedSetupChat = Effect.Success<ReturnType<typeof chatWithFailedSetup>>;
 
-const resume = (chat: FailedSetupChat, by: "agent" | "client") =>
+const agentWithoutSlot = { respectRepoCapHold: true } as const;
+const agentWithSlot = { ...agentWithoutSlot, repoSlotAdmitted: true } as const;
+const client = {} as const;
+type ResumedBy = typeof agentWithoutSlot | typeof agentWithSlot | typeof client;
+
+const resume = (chat: FailedSetupChat, by: ResumedBy) =>
   Effect.flatMap(Orchestrator.OrchestratorV2, (orchestrator) =>
-    orchestrator.dispatch({
-      type: "queue.resume",
-      ...chat.command("resume"),
-      ...(by === "agent" ? { respectRepoCapHold: true } : {}),
-    }),
+    orchestrator.dispatch({ type: "queue.resume", ...chat.command("resume"), ...by }),
   );
 
-const sendNow = (chat: FailedSetupChat, runId: RunId) =>
+const sendNow = (chat: FailedSetupChat, runId: RunId, by: ResumedBy) =>
   Effect.flatMap(Orchestrator.OrchestratorV2, (orchestrator) =>
-    orchestrator.dispatch({
-      type: "queued-run.start",
-      ...chat.command("send-now"),
-      runId,
-      respectRepoCapHold: true,
-    }),
+    orchestrator.dispatch({ type: "queued-run.start", ...chat.command("send-now"), runId, ...by }),
   );
 
 /** Finishes the retried setup, as the memory queue and the workspace preparation do. */
@@ -227,7 +226,7 @@ it.effect.each(["with messages waiting", "with nothing waiting"] as const)(
       const waits = queue === "with messages waiting";
       if (waits) yield* chat.send("from-person", person);
 
-      yield* resume(chat, "agent");
+      yield* resume(chat, agentWithSlot);
 
       assert.isTrue(orchestrationV2RunAwaitsMemory(yield* chat.runOf("setup")));
       assert.deepEqual(yield* chat.state, [
@@ -243,7 +242,7 @@ it.effect("an agent's Send now sets the worktree up again and puts its message n
     yield* chat.send("first", person);
     yield* chat.send("second", person);
 
-    yield* sendNow(chat, (yield* chat.runOf("second")).id);
+    yield* sendNow(chat, (yield* chat.runOf("second")).id, agentWithSlot);
 
     assert.deepEqual(yield* chat.state, [
       ["setup", "preparing", "free"],
@@ -251,6 +250,27 @@ it.effect("an agent's Send now sets the worktree up again and puts its message n
       ["first", "queued", "free"],
     ]);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["Resume", "Send now"] as const)(
+  "an agent's %s without a repository slot leaves the failed setup alone",
+  (action) =>
+    Effect.gen(function* () {
+      const chat = yield* chatWithFailedSetup(`no-slot ${action}`);
+      yield* chat.send("from-person", person);
+
+      const refusal = yield* (
+        action === "Resume"
+          ? resume(chat, agentWithoutSlot)
+          : sendNow(chat, (yield* chat.runOf("from-person")).id, agentWithoutSlot)
+      ).pipe(Effect.flip);
+
+      assert.equal(refusal._tag, "OrchestratorRepoCapAdmissionRequiredError");
+      assert.deepEqual(yield* chat.state, [
+        ["setup", "failed", "free"],
+        ["from-person", "queued", "held"],
+      ]);
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a setup that fails again holds the messages again, until the next one asks", () =>
@@ -292,7 +312,7 @@ it.effect("a setup the person cancelled waits for the person, who can still retr
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const chat = yield* chatWithFailedSetup("cancelled", { cancelledByPerson: true });
     yield* chat.send("from-agent", agent);
-    const refusal = yield* resume(chat, "agent").pipe(Effect.flip);
+    const refusal = yield* resume(chat, agentWithSlot).pipe(Effect.flip);
     const afterAgent = yield* chat.state;
 
     yield* orchestrator.dispatch({
@@ -341,17 +361,11 @@ it.effect("at the repository's cap the setup starts again once a slot is free", 
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("a cancelled setup's messages leave the line for a slot and wait for the person", () =>
+it.effect("at the cap a message to a cancelled setup waits for the person, not for a slot", () =>
   Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
     const chat = yield* chatWithFailedSetup("cancelled-at-cap", { cancelledByPerson: true });
-    yield* chat.send("from-agent", agent, { holdForRepoCap: true });
 
-    yield* orchestrator.dispatch({
-      type: "run.repo-cap-admit",
-      ...chat.command("cap-admit"),
-      runId: (yield* chat.runOf("from-agent")).id,
-    });
+    yield* chat.send("from-agent", agent, { holdForRepoCap: true });
 
     assert.deepEqual(yield* chat.state, [
       ["setup", "failed", "free"],
@@ -360,12 +374,35 @@ it.effect("a cancelled setup's messages leave the line for a slot and wait for t
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  {
+    name: "failed by itself",
+    failure: {},
+    advice: "Send the message without continuationOfRunId",
+  },
+  {
+    name: "was cancelled",
+    failure: { cancelledByPerson: true },
+    advice: "A person has to retry it in the app",
+  },
+])("continuing a run whose setup $name says what helps", ({ name, failure, advice }) =>
+  Effect.gen(function* () {
+    const chat = yield* chatWithFailedSetup(`continue ${name}`, failure);
+
+    const refusal = yield* chat
+      .send("continue", agent, { manualContinuationOfRunId: chat.setupRunId })
+      .pipe(Effect.flip);
+
+    assert.include(String(refusal.cause), advice);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("neither a person's message nor the server's own sets the worktree up again", () =>
   Effect.gen(function* () {
     const chat = yield* chatWithFailedSetup("not-an-agent");
     yield* chat.send("from-person", person);
     yield* chat.send("from-server", server);
-    const refusal = yield* resume(chat, "client").pipe(Effect.flip);
+    const refusal = yield* resume(chat, client).pipe(Effect.flip);
 
     assert.include(String(refusal.cause), "Retry worktree setup or choose a workspace");
     assert.deepEqual(yield* chat.state, [
@@ -392,7 +429,7 @@ it.effect("a stopped setup stays stopped when an agent asks", () =>
     });
 
     yield* chat.send("from-agent", agent);
-    yield* resume(chat, "agent").pipe(Effect.flip);
+    yield* resume(chat, agentWithSlot).pipe(Effect.flip);
 
     assert.deepEqual(yield* chat.state, [
       ["setup", "interrupted", "free"],

@@ -351,6 +351,10 @@ the agent gets the message once, as you wrote it. An agent that sent nothing at 
 awaited is stopped first, so the retry starts a new one. If it fails again three times before the
 agent gets anything done, the thread stays failed for you to look at.
 
+When a worktree could not be set up for another reason, such as a full disk, a message from
+another chat sets it up again and the waiting messages follow. Your own message waits until you
+press **Retry**. A setup you cancel or stop starts again only when you ask for it.
+
 If Claude, Codex or Kimi reports an overloaded API, T3.CodeShip waits two to three minutes
 before trying again. Once the provider has received your request, T3.CodeShip automatically
 resumes it at most once after an overload or a lost connection. If that attempt also stops,

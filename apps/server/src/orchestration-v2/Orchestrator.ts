@@ -627,7 +627,7 @@ export class OrchestratorRepoCapAdmissionRequiredError extends Schema.TaggedErro
   { commandId: CommandId, threadId: ThreadId },
 ) {
   override get message(): string {
-    return `Thread ${this.threadId} became idle before dispatch; re-enter repository admission before starting.`;
+    return `Thread ${this.threadId} needs a repository slot to start; enter repository admission first.`;
   }
 }
 
@@ -1730,6 +1730,15 @@ function latestRunWithoutWorktree(
     ? latest
     : undefined;
 }
+
+/** Whether the run's latest failure is a person's cancel, which an agent's work must not undo. */
+const cancelledByPerson = (
+  run: OrchestrationV2Run,
+  turnItems: OrchestrationV2ThreadProjection["turnItems"],
+): boolean => latestRootProviderFailure(run, turnItems)?.cancelledByPerson === true;
+
+const WORKTREE_NEEDS_PERSON =
+  "A person has to retry it in the app, or the work goes to a new thread.";
 
 const skippedRecoveryItemId = (runId: RunId) => TurnItemId.make(`scheduled-recovery-skip:${runId}`);
 
@@ -11254,13 +11263,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.deletedAt !== null ||
         projection.runtimeRequests.some((request) => request.status === "pending")
       ) {
+        const neverSetUp =
+          source !== undefined && latestRunWithoutWorktree(projection)?.id === source.id;
+        const setsUpAgain =
+          neverSetUp &&
+          source.status === "failed" &&
+          !cancelledByPerson(source, projection.turnItems);
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
           commandType: command.type,
-          cause:
-            source !== undefined && latestRunWithoutWorktree(projection)?.id === source.id
-              ? `${RUN_NOT_RESUMABLE} Its worktree was never set up. Send the message without continuationOfRunId to set the worktree up again.`
-              : RUN_NOT_RESUMABLE,
+          cause: !neverSetUp
+            ? RUN_NOT_RESUMABLE
+            : `${RUN_NOT_RESUMABLE} Its worktree was never set up. ${
+                setsUpAgain
+                  ? "Send the message without continuationOfRunId to set the worktree up again."
+                  : WORKTREE_NEEDS_PERSON
+              }`,
         });
       }
     }
@@ -12322,7 +12340,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       !sentByUserFromClient &&
       !holdsForRepoCapWithoutActiveRun &&
       (dispatchMode.type === "queue_after_active" || dispatchMode.type === "start_immediately") &&
-      (yield* retryFailedSetupForAgent(command, projection, events))
+      // A send that found no free slot waits in the repo-cap line, which the check above skips.
+      (yield* retryFailedSetupForAgent(command, projection, events, { hasRepoSlot: true }))
     ) {
       projection = yield* getProjectionWithPendingEvents(command.threadId, events);
     }
@@ -12369,10 +12388,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       activeRun ?? worktreeMissingRun ?? stoppedSteerRun ?? steerFollowUpSource;
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const queueForUpdateDrain = updateDraining && queueBehindRun === undefined && startsOrQueuesRun;
-    // An agent woke an idle implementation thread at its repository's cap: the message waits, held,
-    // for the repo-cap queue. Behind a run it already waits on that run's slot, so only an idle
-    // thread holds it: a failed worktree setup has no slot, and its retry needs one. Once one
-    // message waits so, later agent messages join its line, in order, instead of starting first.
+    // At the repository's cap an agent's message waits, held, unless a run it queues behind holds a
+    // slot. A failed worktree setup holds none, and its retry needs one; a setup the person
+    // cancelled waits for them instead. Later agent messages join the line, in order.
     const joinsRepoCapQueue =
       command.createdBy === "agent" &&
       command.creationSource === "mcp" &&
@@ -12381,7 +12399,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (projection.runs.some((run) => run.status === "queued" && run.queueHeldByRepoCap === true) ||
         (command.holdForRepoCap === true &&
           (queueBehindRun === undefined ||
-            (queueBehindRun === worktreeMissingRun && queueBehindRun.status === "failed"))));
+            (queueBehindRun === worktreeMissingRun &&
+              queueBehindRun.status === "failed" &&
+              !cancelledByPerson(queueBehindRun, projection.turnItems)))));
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
     const heldRunsToRelease =
       sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
@@ -18669,7 +18689,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.runtimeMode,
       runtimeModeCeiling?.maxRuntimeMode,
     );
-    if (!aboveCeiling && (yield* retryFailedSetupForAgent(command, projection, events))) {
+    if (
+      !aboveCeiling &&
+      (yield* retryFailedSetupForAgent(command, projection, events, { hasRepoSlot: true }))
+    ) {
       yield* followRestartedRun;
       return "skip";
     }
@@ -19247,11 +19270,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   /**
    * An agent has no Retry button, so work it sends or resumes behind a failed worktree setup sets
    * the worktree up again and follows it. A setup that was stopped or cancelled waits for a person.
+   * Setting it up again takes a repository slot, so a caller without one is sent to admission.
    */
   const retryFailedSetupForAgent = Effect.fn("Orchestrator.retryFailedSetupForAgent")(function* (
     command: RevivingCommand,
     current: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    { hasRepoSlot }: { readonly hasRepoSlot: boolean },
   ) {
     const source = latestRunWithoutWorktree(current);
     if (source?.status !== "failed" || current.runs.some(isActiveRun)) return false;
@@ -19275,6 +19300,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (verdict.kind === "refuse") {
       yield* recordResumeHeld({ threadId: command.threadId, origin, source, verdict });
       return false;
+    }
+    if (!hasRepoSlot) {
+      return yield* new OrchestratorRepoCapAdmissionRequiredError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+      });
     }
     const now = yield* DateTime.now;
     yield* restartPreparation(
@@ -22949,7 +22980,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // Only the MCP paths for Resume and Send now must respect an existing repo-cap hold.
         const releasedBy = command.respectRepoCapHold === true ? "mcp" : "client";
         const setupRetried =
-          releasedBy === "mcp" && (yield* retryFailedSetupForAgent(command, projection, events));
+          releasedBy === "mcp" &&
+          (yield* retryFailedSetupForAgent(command, projection, events, {
+            hasRepoSlot: command.repoSlotAdmitted === true,
+          }));
         if (!setupRetried && worktreeSetupPending(projection)) {
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
@@ -22957,7 +22991,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause:
               releasedBy === "client"
                 ? "Retry worktree setup or choose a workspace before resuming the queue."
-                : "This thread has no worktree, and its setup was stopped or cannot start again by itself. A person has to retry it in the app, or the work goes to a new thread.",
+                : `This thread has no worktree, and its setup was stopped or cannot start again by itself. ${WORKTREE_NEEDS_PERSON}`,
           });
         }
         const now = yield* DateTime.now;

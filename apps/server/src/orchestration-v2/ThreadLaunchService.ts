@@ -834,6 +834,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId | null,
     releaseWorkspace: Effect.Effect<void>,
+    onCancel: Effect.Effect<void>,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError(mapError(input, "resolve-project", threadId)),
@@ -872,6 +873,7 @@ const make = Effect.gen(function* () {
         baseRef: input.workspaceStrategy.baseRef,
         stages: ["fetch", "checkout", "submodules", "setup-script", "agent"],
         fiber: yield* Effect.fiber,
+        onCancel,
       });
     } else if (reused !== undefined) {
       yield* setupTracker.begin({
@@ -880,6 +882,7 @@ const make = Effect.gen(function* () {
         baseRef: reused.baseRef,
         stages: ["setup-script", "agent"],
         fiber: yield* Effect.fiber,
+        onCancel,
       });
     }
     const projectCommandsNow = projectCommandsFor(input, threadId);
@@ -1786,6 +1789,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId | null,
   ) {
+    let cancelledByPerson = false;
     const preparation = Effect.gen(function* () {
       // Take the disk reservation immediately, then let launch return its original projection.
       yield* Effect.yieldNow;
@@ -1793,7 +1797,16 @@ const make = Effect.gen(function* () {
         input.workspaceStrategy.type === "worktree"
           ? setupTracker.holdWorkspace(threadId)
           : Effect.succeed(Effect.void),
-        (release) => prepareInBackground(input, threadId, runId, release),
+        (release) =>
+          prepareInBackground(
+            input,
+            threadId,
+            runId,
+            release,
+            Effect.sync(() => {
+              cancelledByPerson = true;
+            }),
+          ),
         (release) => release,
       );
       if (
@@ -1822,14 +1835,12 @@ const make = Effect.gen(function* () {
     });
     yield* preparation.pipe(
       Effect.onError((cause) =>
-        Effect.flatMap(setupTracker.wasCancelled(threadId), (cancelledByPerson) =>
-          failPreparedRun(
-            input,
-            threadId,
-            runId,
-            Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
-            { cancelledByPerson },
-          ),
+        failPreparedRun(
+          input,
+          threadId,
+          runId,
+          Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+          { cancelledByPerson },
         ),
       ),
       Effect.ignoreCause,

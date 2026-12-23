@@ -180,6 +180,63 @@ const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
   });
 });
 
+/**
+ * Starts a held queue, from `queuedRunId` when given. Behind a failed worktree setup the
+ * orchestrator asks for a repository slot, because the setup starts again before the queue does.
+ */
+const resumeQueue = Effect.fn("mcp.resumeQueue")(function* (
+  threads: ThreadManagement.ThreadManagementService["Service"],
+  thread: OrchestrationV2AppThread,
+  queuedRunId: RunId | undefined,
+) {
+  const send = Effect.fn("mcp.resumeQueue.send")(function* (repoSlotAdmitted: boolean) {
+    const command = {
+      commandId: yield* newCommandId(),
+      threadId: thread.id,
+      respectRepoCapHold: true,
+      ...(repoSlotAdmitted ? { repoSlotAdmitted: true as const } : {}),
+    } as const;
+    const { sequence } = yield* threads.dispatch(
+      queuedRunId === undefined
+        ? { ...command, type: "queue.resume" }
+        : { ...command, type: "queued-run.start", runId: queuedRunId },
+    );
+    return { sequence };
+  });
+  return yield* send(false).pipe(
+    Effect.catchTags({
+      OrchestratorRepoCapAdmissionRequiredError: () =>
+        isNonImplementationThread(thread)
+          ? send(true)
+          : Effect.gen(function* () {
+              const { caller } = yield* readCaller();
+              return yield* withRepoSlotOrUserRequest({
+                admission: yield* Effect.serviceOption(
+                  RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+                ),
+                projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+                projectId: thread.projectId,
+                wakeThreadId: thread.id,
+                caller,
+                runId: caller?.activeRunId ?? null,
+                use: () => send(true),
+              });
+            }),
+    }),
+    Effect.mapError((error) =>
+      error._tag !== "OrchestratorMcpFailure"
+        ? dispatchFailure(error)
+        : RepoConcurrencyAdmission.isRepoCapacityFull(error)
+          ? new OrchestratorMcpFailure({
+              code: "repo_capacity_full",
+              message: `This thread's worktree was never set up, and setting it up again needs a repository slot. Send the thread a message instead: it waits for a slot and sets the worktree up then. ${error.message}`,
+              ...(error.gateFailure && { gateFailure: error.gateFailure }),
+            })
+          : error,
+    ),
+  );
+});
+
 const readQuestion = Effect.fn("mcp.readQuestion")(function* (input: {
   threadId?: ThreadId | undefined;
   requestId: RuntimeRequestId;
@@ -588,7 +645,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         if (input.action === "resume") {
           // Starting a message that waits for a repository slot by hand would exceed the cap; the
           // repo-cap queue starts it when a slot frees.
-          const { projection } = yield* readThread(input.threadId, ["runs", "messages"]);
+          const { threads, projection } = yield* readThread(input.threadId, ["runs", "messages"]);
           const waitingForSlot = queuedRunsInDeliveryOrder(projection).filter(
             (run) => run.queueHeldByRepoCap === true,
           );
@@ -598,16 +655,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
               message: repoCapQueueHeldMessage(waitingForSlot.length),
             });
           }
-          return yield* dispatch(input.threadId, (common) =>
-            input.queuedRunId === undefined
-              ? { ...common, type: "queue.resume", respectRepoCapHold: true }
-              : {
-                  ...common,
-                  type: "queued-run.start",
-                  runId: input.queuedRunId,
-                  respectRepoCapHold: true,
-                },
-          );
+          return yield* resumeQueue(threads, projection.thread, input.queuedRunId);
         }
         const runId = yield* required(input.queuedRunId, "queuedRunId");
         switch (input.action) {
