@@ -1,8 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off - Standalone landing and the server share OS-released SQLite locks.
 import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
-import * as NodeSqlite from "node:sqlite";
+
+import { tryLockFile, type FileLock } from "./fileLocks.ts";
 
 const MiB = 1024 ** 2;
 // Peak writes and space to undo them, per operation, until a measurement is available.
@@ -58,33 +59,21 @@ interface Demand {
 interface Lease {
   readonly bytes: number;
   readonly file?: string;
-  readonly release: () => void;
+  readonly release: () => Promise<void>;
 }
 
 export type WorkspaceClaims = Map<string, Lease>;
 
+// The gate is held for a few file reads. A longer wait means that its holder is stuck.
+const GATE_TIMEOUT_MS = 5_000;
 const ticket = /^([a-f0-9]{64})-([0-9]+)-[0-9a-f-]{36}\.lock$/;
 const volumeKey = (id: string) => NodeCrypto.createHash("sha256").update(id).digest("hex");
 
-function tryLock(file: string, timeout: number) {
-  const db = new NodeSqlite.DatabaseSync(file, { timeout });
-  try {
-    // These files only hold locks. A disk journal could be mistaken for a malformed ticket.
-    db.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
-    return db;
-  } catch (cause) {
-    db.close();
-    if (cause instanceof Error && "errcode" in cause && cause.errcode === 5) return null;
-    throw cause;
-  }
-}
-
-function foreignClaims(folder: string, held: WorkspaceClaims | undefined) {
+async function foreignClaims(folder: string, held: WorkspaceClaims | undefined) {
   const amounts = new Map<string, number>();
-  const files = NodeFS.readdirSync(folder, { withFileTypes: true });
+  const files = await NodeFSP.readdir(folder, { withFileTypes: true });
   let ticketCount = 0;
   for (const entry of files) {
-    if (entry.name === "gate") continue;
     const match = ticket.exec(entry.name);
     if (!match || !entry.isFile()) continue;
     if (++ticketCount > 1024) throw new Error("Too many concurrent workspace claims");
@@ -92,10 +81,10 @@ function foreignClaims(folder: string, held: WorkspaceClaims | undefined) {
     const file = NodePath.join(folder, entry.name);
     if (held?.get(key!)?.file === file) continue;
     // Only a dead owner's file is lockable. PID reuse and wall-clock changes cannot expire a live claim.
-    const stale = tryLock(file, 0);
+    const stale = await tryLockFile(file);
     if (stale) {
-      stale.close();
-      NodeFS.rmSync(file, { force: true });
+      await stale.close();
+      await NodeFSP.rm(file, { force: true });
       continue;
     }
     const amount = (amounts.get(key!) ?? 0) + Number(size);
@@ -105,60 +94,81 @@ function foreignClaims(folder: string, held: WorkspaceClaims | undefined) {
   return amounts;
 }
 
-/** Check every volume before publishing any increase. Only the short comparison holds the gate. */
+// A claim waiting for the gate holds up the lock worker, so the claim that has the gate must be done first.
+let lastClaim: Promise<unknown> = Promise.resolve();
+function afterOtherClaims<T>(claim: () => Promise<T>) {
+  const result = lastClaim.then(claim);
+  lastClaim = result.catch(() => {});
+  return result;
+}
+
+/**
+ * Check every volume before publishing any increase. Only the short comparison holds the gate. An aborted claim
+ * publishes nothing, so `held` can be released right after the abort.
+ */
 export function claimWorkspaceCapacity<T extends Demand>(
   demands: ReadonlyArray<T>,
   held: WorkspaceClaims | undefined,
   folder: string | undefined,
   local: Map<string, number>,
+  signal?: AbortSignal,
 ) {
-  let gate: NodeSqlite.DatabaseSync | undefined;
-  const pending: WorkspaceClaims = new Map();
-  try {
-    if (folder) {
-      NodeFS.mkdirSync(folder, { recursive: true, mode: 0o700 });
-      if (!NodeFS.lstatSync(folder).isDirectory())
-        throw new Error("Invalid workspace claims directory");
-      const lock = tryLock(NodePath.join(folder, "gate"), 2_000);
-      if (!lock) throw new Error("Workspace claims busy");
-      gate = lock;
-    }
-    const other = folder ? foreignClaims(folder, held) : undefined;
-    for (const demand of demands) {
-      const key = volumeKey(demand.id);
-      const previous = held?.get(key);
-      const others = other ? (other.get(key) ?? 0) : (local.get(key) ?? 0) - (previous?.bytes ?? 0);
-      const bytes = demand.peakBytes + demand.rollbackBytes;
-      if (!Number.isSafeInteger(bytes + others) || demand.freeBytes < bytes + others) {
-        return { demand, reservedBytes: others + demand.peakBytes };
-      }
-      if (!held || bytes <= (previous?.bytes ?? 0)) continue;
+  // Without a folder nothing here waits before the claim is published.
+  const claim = async () => {
+    signal?.throwIfAborted();
+    let gate: FileLock | null = null;
+    const unused: WorkspaceClaims = new Map();
+    try {
       if (folder) {
-        const file = NodePath.join(folder, `${key}-${bytes}-${NodeCrypto.randomUUID()}.lock`);
-        const db = tryLock(file, 0);
-        if (!db) throw new Error("Unable to reserve workspace capacity");
-        pending.set(key, { bytes, file, release: () => db.close() });
-      } else {
-        local.set(key, (local.get(key) ?? 0) + bytes);
-        pending.set(key, {
-          bytes,
-          release() {
-            const remaining = (local.get(key) ?? 0) - bytes;
-            if (remaining === 0) local.delete(key);
-            else local.set(key, remaining);
-          },
-        });
+        await NodeFSP.mkdir(folder, { recursive: true, mode: 0o700 });
+        if (!(await NodeFSP.lstat(folder)).isDirectory())
+          throw new Error("Invalid workspace claims directory");
+        gate = await tryLockFile(NodePath.join(folder, "gate"), GATE_TIMEOUT_MS);
+        if (!gate) throw new Error("Workspace claims busy");
       }
+      const other = folder ? await foreignClaims(folder, held) : undefined;
+      for (const demand of demands) {
+        const key = volumeKey(demand.id);
+        const previous = held?.get(key);
+        const others = other
+          ? (other.get(key) ?? 0)
+          : (local.get(key) ?? 0) - (previous?.bytes ?? 0);
+        const bytes = demand.peakBytes + demand.rollbackBytes;
+        if (!Number.isSafeInteger(bytes + others) || demand.freeBytes < bytes + others) {
+          return { demand, reservedBytes: others + demand.peakBytes };
+        }
+        if (!held || bytes <= (previous?.bytes ?? 0)) continue;
+        if (folder) {
+          const file = NodePath.join(folder, `${key}-${bytes}-${NodeCrypto.randomUUID()}.lock`);
+          const lock = await tryLockFile(file);
+          if (!lock) throw new Error("Unable to reserve workspace capacity");
+          unused.set(key, { bytes, file, release: lock.close });
+        } else {
+          local.set(key, (local.get(key) ?? 0) + bytes);
+          unused.set(key, {
+            bytes,
+            release: async () => {
+              const remaining = (local.get(key) ?? 0) - bytes;
+              if (remaining === 0) local.delete(key);
+              else local.set(key, remaining);
+            },
+          });
+        }
+      }
+      signal?.throwIfAborted();
+      for (const [key, lease] of unused) {
+        const previous = held!.get(key);
+        held!.set(key, lease);
+        if (previous) unused.set(key, previous);
+        else unused.delete(key);
+      }
+      return null;
+    } finally {
+      await Promise.all([
+        gate?.close(),
+        ...Array.from(unused.values(), (lease) => lease.release()),
+      ]);
     }
-    for (const [key, lease] of pending) {
-      const previous = held!.get(key);
-      held!.set(key, lease);
-      pending.delete(key);
-      previous?.release();
-    }
-    return null;
-  } finally {
-    gate?.close();
-    for (const lease of pending.values()) lease.release();
-  }
+  };
+  return folder ? afterOtherClaims(claim) : claim();
 }

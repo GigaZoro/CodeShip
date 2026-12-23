@@ -4576,6 +4576,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     ".github/scripts/worktree-lock.cjs",
     "packages/shared/src/windowsProcessTreeScript.ts",
     "packages/shared/src/machineCheckPolicy.ts",
+    "packages/shared/src/fileLocks.ts",
     "packages/shared/src/workspaceCapacity.ts",
     ".github/scripts/lease-queue.cjs",
     ".github/scripts/release-notes.cjs",

@@ -1,8 +1,13 @@
+// @effect-diagnostics nodeBuiltinImport:off - Holds the claims' own lock file from outside.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import type * as NodeOS from "node:os";
+import * as NodeSqlite from "node:sqlite";
+import type * as FileLocks from "@t3tools/shared/fileLocks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { landingCheckoutsRoot } from "@t3tools/shared/machineCheckPolicy";
+import { claimWorkspaceCapacity } from "@t3tools/shared/workspaceCapacity";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -14,6 +19,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as HostResources from "./HostResources.ts";
 
 // An 8-CPU host; every cpus() call advances each CPU by 100 ms at `host.busy` utilization.
@@ -33,6 +39,17 @@ vi.mock("node:os", async (importOriginal) => {
         irq: 0,
       };
       return Array.from({ length: 8 }, () => ({ model: "test", speed: 1, times }));
+    },
+  };
+});
+const fileLocks = vi.hoisted(() => ({ asked: (_file: string) => {} }));
+vi.mock("@t3tools/shared/fileLocks", async (importOriginal) => {
+  const actual = await importOriginal<typeof FileLocks>();
+  return {
+    ...actual,
+    tryLockFile: (file: string, timeoutMs?: number) => {
+      fileLocks.asked(file);
+      return actual.tryLockFile(file, timeoutMs);
     },
   };
 });
@@ -454,6 +471,77 @@ describe("workspace space policy", () => {
         const blocked = yield* check(home, home);
         assert.equal(blocked?.unavailable, true);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  const sharedLedger = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const env = { XDG_CACHE_HOME: path.join(home, "cache") };
+    const folder = path.join(landingCheckoutsRoot(home, env, "linux"), "capacity");
+    const provideHost = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Environment, env),
+      );
+    const statfs = yield* provideHost(
+      HostResources.WorkspaceStatFs.pipe(Effect.provide(HostResources.layerWorkspaceStatFs)),
+    );
+    const check = yield* HostResources.makeWorkspaceDiskCheck.pipe(
+      Effect.provideService(HostResources.WorkspaceStatFs, statfs),
+    );
+    const { volumeId } = yield* Effect.promise(() => statfs(home));
+    // What others hold on the volume, read as a claim that can never fit.
+    const claimedBytes = Effect.promise(() =>
+      claimWorkspaceCapacity(
+        [{ id: volumeId!, freeBytes: 0, peakBytes: 1, rollbackBytes: 1 }],
+        undefined,
+        folder,
+        new Map(),
+      ),
+    ).pipe(Effect.map((refusal) => refusal!.reservedBytes - 1));
+    return { home, folder, check, claimedBytes };
+  });
+
+  it.effect("claims and releases shared space without disk work on the server's thread", () =>
+    Effect.gen(function* () {
+      const { home, check, claimedBytes } = yield* sharedLedger;
+      const calls = yield* recordSyncDiskCalls(home);
+      yield* HostResources.withWorkspaceDiskReservation(
+        Effect.gen(function* () {
+          assert.isNull(yield* check(home, home, { operation: "restore" }));
+          assert.equal(yield* claimedBytes, 320 * MiB);
+        }),
+      );
+      assert.equal(yield* claimedBytes, 0);
+      assert.deepEqual(calls, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("leaves no claim behind when a reservation ends during a background check", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { home, folder, check, claimedBytes } = yield* sharedLedger;
+      yield* fs.makeDirectory(folder, { recursive: true });
+      const gate = new NodeSqlite.DatabaseSync(path.join(folder, "gate"));
+      gate.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+      const atGate = yield* Deferred.make<void>();
+      fileLocks.asked = () => Deferred.doneUnsafe(atGate, Effect.void);
+      const background = yield* HostResources.withWorkspaceDiskReservation(
+        check(home, home, { operation: "restore" }).pipe(
+          Effect.forkDetach({ startImmediately: true }),
+          Effect.tap(() => Deferred.await(atGate)),
+        ),
+      );
+      gate.close();
+      assert.isNull(yield* Fiber.join(background));
+      assert.equal(yield* claimedBytes, 0);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => (fileLocks.asked = () => {}))),
+      Effect.provide(NodeServices.layer),
+    ),
   );
 });
 

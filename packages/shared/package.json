@@ -12,6 +12,11 @@
       "import": "./src/machineCheckPolicy.ts",
       "require": "./src/machineCheckPolicy.ts"
     },
+    "./fileLocks": {
+      "types": "./src/fileLocks.ts",
+      "import": "./src/fileLocks.ts",
+      "require": "./src/fileLocks.ts"
+    },
     "./workspaceCapacity": {
       "types": "./src/workspaceCapacity.ts",
       "import": "./src/workspaceCapacity.ts",

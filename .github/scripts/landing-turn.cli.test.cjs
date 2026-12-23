@@ -137,7 +137,7 @@ test("a command given an argument it does not take is refused before it takes th
   }
 });
 
-test("two processes cannot spend the same free space and exit releases the claim", () => {
+test("two processes cannot spend the same free space and exit releases the claim", async () => {
   const { root } = setup();
   try {
     const helper = require.resolve("../../packages/shared/src/workspaceCapacity.ts");
@@ -151,18 +151,18 @@ test("two processes cannot spend the same free space and exit releases the claim
           "-e",
           `
         const { claimWorkspaceCapacity } = require(${JSON.stringify(helper)});
-        const low = claimWorkspaceCapacity(${JSON.stringify(demands)}, new Map(), ${JSON.stringify(folder)}, new Map());
-        process.stdout.write(low ? "held" : "admitted");
+        claimWorkspaceCapacity(${JSON.stringify(demands)}, new Map(), ${JSON.stringify(folder)}, new Map())
+          .then((low) => process.stdout.write(low ? "held" : "admitted"));
       `,
         ],
         { encoding: "utf8", timeout: 30_000 },
       );
     const claims = new Map();
-    assert.equal(claimWorkspaceCapacity(demands, claims, folder, new Map()), null);
+    assert.equal(await claimWorkspaceCapacity(demands, claims, folder, new Map()), null);
     try {
       assert.equal(contender(), "held");
     } finally {
-      for (const claim of claims.values()) claim.release();
+      await Promise.all(Array.from(claims.values(), (claim) => claim.release()));
     }
     assert.equal(contender(), "admitted");
     assert.equal(contender(), "admitted");
