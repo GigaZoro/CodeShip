@@ -98,6 +98,7 @@ import {
   sameSetupFile,
   setupProofName,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
+import { SETUP_STEP_LIMIT_MS } from "../../../../scripts/lib/worktree-setup-progress.ts";
 import {
   checkWindowsWorktreeFiles,
   WindowsWorktreeInspectionError,
@@ -3864,7 +3865,7 @@ const windowsInspectionHold = (
     try: (signal) => checkWindowsWorktreeFiles(root, { ...options, signal }),
     catch: releaseIoError("inspect Windows worktree files", root),
   }).pipe(
-    Effect.timeout("10 minutes"),
+    Effect.timeout(Duration.millis(SETUP_STEP_LIMIT_MS)),
     Effect.as(null),
     Effect.catch((error) =>
       Effect.succeed(

@@ -489,7 +489,10 @@ export const installWorktreeDependencies = async (
   } finally {
     // The setup owner defers Windows cleanup so a lock cannot mask the install result.
     if (stage && deferCleanup) deferCleanup(stage);
-    else if (stage) await removeWindowsDependencyStage(staging, stage.ino);
-    else await NodeFSP.rm(staging, { recursive: true, force: true });
+    else if (stage) {
+      await removeWindowsDependencyStage(staging, stage.ino, undefined, {
+        expectedVolumeSerial: stage.dev,
+      });
+    } else await NodeFSP.rm(staging, { recursive: true, force: true });
   }
 };
