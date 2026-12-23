@@ -166,7 +166,7 @@ export function EnvironmentRoutesSection({
               {AUTH_SCOPE_OPTIONS.map(({ scope, title }) => (
                 <Text key={scope} className="text-sm text-foreground">
                   {t("{title}: {state}", {
-                    title,
+                    title: t(title),
                     state: sessionGrantsScope(session, scope) ? t("Allowed") : t("Not granted"),
                   })}
                 </Text>

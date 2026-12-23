@@ -651,10 +651,15 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
   };
 
   return (
-    <div className="flex flex-wrap items-center justify-end gap-2">
-      <Button size="xs" variant="outline" onClick={() => openUseInAnotherApp(environmentId)}>
+    <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
+      <Button
+        size="xs"
+        variant="outline"
+        className="min-w-0 max-w-full"
+        onClick={() => openUseInAnotherApp(environmentId)}
+      >
         <PlugIcon className="size-3" />
-        {t("Use in another app (MCP)")}
+        <span className="min-w-0 truncate">{t("Use in another app (MCP)")}</span>
       </Button>
       <Button
         size="xs"
@@ -709,14 +714,14 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
               />
             </label>
             <section className="space-y-3">
-              <div className="flex items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h3 className="text-xs font-medium text-foreground">{t("Permissions")}</h3>
                   <p className="text-xs text-muted-foreground">
                     {t("Limit what the paired client can do.")}
                   </p>
                 </div>
-                <div className="flex gap-1">
+                <div className="flex flex-wrap gap-2">
                   <Button
                     size="xs"
                     variant="outline"
@@ -764,9 +769,11 @@ export const AuthorizedClientsHeaderAction = memo(function AuthorizedClientsHead
                         onCheckedChange={(checked) => togglePairingScope(scope, checked === true)}
                       />
                       <span className="min-w-0">
-                        <span className="block text-xs font-medium text-foreground">{title}</span>
+                        <span className="block text-xs font-medium text-foreground">
+                          {t(title)}
+                        </span>
                         <span className="block text-xs leading-snug text-muted-foreground">
-                          {description}
+                          {t(description)}
                         </span>
                         {terminalSelected && scope === AuthTerminalOperateScope ? (
                           <span className="block text-xs text-warning">

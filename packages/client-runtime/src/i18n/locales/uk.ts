@@ -20439,7 +20439,7 @@ const catalog: MessageCatalog = {
   "Use for light mode only": "Лише для світлого режиму",
   "Use global default": "Використовувати глобальне значення за замовчуванням",
   "Use group {group}": "Вибрати групу {group}",
-  "Use in another app (MCP)": "Використовувати в іншому застосунку (MCP)",
+  "Use in another app (MCP)": "Підключити через MCP",
   "Use it": "Використати",
   "Use julius/ followed by the issue ID and a short description.":
     "Використовуйте julius/, а далі ID задачі та короткий опис.",
