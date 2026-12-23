@@ -796,18 +796,26 @@ remain machine-wide.
 
 A completed run makes a checkout eligible for inspection. A timer or a deleted chat
 alone cannot establish that a checkout is safe to remove. Cleanup protects tracked
-edits, untracked files, ignored files and altered packages even when an older client
-selected a less restrictive rule. If the source must stay, CodeShip can store a smaller
-offline copy of a verified installation and restore it before tools use it. If a folder
-you added is in the way, the message names it: move it, then send your message again.
+edits, untracked files and ignored files even when an older client selected a less
+restrictive rule. What setup makes again does not hold a checkout: `node_modules`, links,
+empty folders and CodeShip's own finished-setup marker. Other build output does, and the
+cleanup result names the first such file.
+
+Releasing the checkout of an idle chat also protects altered packages. If the source must
+stay, CodeShip can store a smaller offline copy of a verified installation and restore it
+before tools use it. If a folder you added is in the way, the message names it: move it,
+then send your message again.
 
 On macOS and Linux, cleanup keeps a checkout when a tracked file or directory has metadata
 that Git cannot restore, such as a resource fork, a custom extended attribute or an access
 control list. This also applies to tracked files inside populated submodules.
 For an explicitly requested cleanup, merge and inactivity preferences also apply.
 They cannot override file or ownership checks. **Delete worktrees with deleted threads**
-allows cleanup of eligible checkouts after their last chat is deleted. The server waits for
-active users to finish. It keeps any scratch folder that still contains files.
+is on unless you turn it off. It allows cleanup of eligible checkouts after their last chat
+is deleted, and turning it on later also frees those of chats you deleted before. The
+server waits for active users to finish. It keeps any scratch folder that still contains
+files. A worktree outside CodeShip's own folders is never cleaned up: the web and desktop
+apps ask whether to remove it when you delete its last chat.
 
 ### Explicit release for integrations
 

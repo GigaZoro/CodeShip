@@ -527,8 +527,8 @@ const defaultSetupProcessProbe: SetupProcessProbeShape = {
     const verifyDescendantsStopped = Effect.fn("SetupProcessProbe.verifyDescendantsStopped")(
       function* (pidReused: boolean) {
         // On non-Linux POSIX (macOS), ps -E cannot inspect SIP-protected binaries (such as /bin/sh
-        // or /bin/sleep) spawned detached without FD 9. Require worktreePath so lsof can inspect
-        // checkout holders without relying on process environments.
+        // or /bin/sleep) spawned detached without FD 9. lsof finds those by the checkout files they
+        // hold, so one that also left the checkout and holds nothing in it goes unseen.
         if (platform !== "linux" && !proof.worktreePath) {
           return "unknown" as const;
         }
