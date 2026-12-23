@@ -3,6 +3,7 @@
 // stays the tree's; should its caller die first, the anchor has the tree ended. On Windows, which has no process
 // groups, the shared PowerShell walk ends the tree.
 const { spawn, spawnSync } = require("node:child_process");
+const { readFileSync } = require("node:fs");
 // How long ending a tree may take, counted from the stop's start.
 const STOP_TREE_MS = 30 * 1000;
 const GONE_POLL_MS = 50;
@@ -290,20 +291,49 @@ function spawnChild(command, args, options) {
   return { child, stop: () => {}, done, group: null };
 }
 
+/**
+ * Ends the anchor's tree from within, for when no stopper did. The anchor cannot freeze the group it is in, so a tree
+ * that goes on starting groups can leave some behind; a stopper outside the group leaves none.
+ */
+function endFromInside() {
+  const deadline = performance.now() + STOP_TREE_MS;
+  try {
+    const below = groupsBelow(listProcesses(deadline), new Set([process.pid]), new Set());
+    for (const group of below.toReversed()) {
+      try {
+        signalGroup(group, "SIGKILL", deadline);
+      } catch {
+        // A group this process may not signal, such as sudo's. The others still have to end, and no caller is left to
+        // tell.
+      }
+    }
+  } finally {
+    // oxlint-disable-next-line t3code/no-raw-process-group-signal -- anchor itself is live and leads this group
+    process.kill(-process.pid, "SIGKILL");
+  }
+}
+
 /** The anchor: runs the command in its group, reports how it ended, and lives on until the tree ends. */
 function anchor(spec) {
   const { command, args, shell } = JSON.parse(spec);
+  // The checkout that holds this file can be deleted before the caller dies, so the stopper runs from memory.
+  const source = readFileSync(__filename, "utf8");
   process.on("disconnect", () => {
     // The caller died before it ended the tree. The group's id must stay the tree's until a stopper outside the
-    // group ends it, since a process cannot freeze a group it is in.
-    setInterval(() => {}, 60 * 1000);
-    const stopper = spawn(process.execPath, [__filename, "stop", String(process.pid)], {
+    // group ends it, since a process cannot freeze a group it is in. A stopper that did its work has killed this
+    // anchor, so one that exits, fails to start or takes too long left the tree to end from here.
+    setTimeout(endFromInside, STOP_TREE_MS);
+    const stopper = spawn(process.execPath, ["-", String(process.pid)], {
       detached: true,
-      stdio: "ignore",
+      // A preload named in NODE_OPTIONS can be gone with the checkout too.
+      env: { ...process.env, NODE_OPTIONS: undefined },
+      stdio: ["pipe", "ignore", "ignore"],
     });
-    // oxlint-disable-next-line t3code/no-raw-process-group-signal -- anchor itself is live and leads this group
-    stopper.on("error", () => process.kill(-process.pid, "SIGKILL"));
-    stopper.unref();
+    stopper.on("error", endFromInside);
+    stopper.on("exit", endFromInside);
+    // A stopper that ends before it read its source breaks this pipe; its exit is handled above.
+    stopper.stdin.on("error", () => {});
+    stopper.stdin.end(`${source}\nendGroup(Number(process.argv[2]));\n`);
   });
   const child = spawn(command, args, { shell, stdio: "inherit" });
   const report = (message) => {
@@ -314,16 +344,10 @@ function anchor(spec) {
 }
 
 if (require.main === module) {
-  const [mode, value, ...unread] = process.argv.slice(2);
-  const valid = value !== undefined && unread.length === 0;
-  if (valid && mode === "anchor") anchor(value);
-  else if (valid && mode === "stop" && /^\d+$/.test(value)) {
-    endGroup(Number(value)).catch((error) => {
-      process.stderr.write(`${error.message}\n`);
-      process.exitCode = 1;
-    });
-  } else {
-    process.stderr.write("usage: process-tree.cjs anchor <spec> | stop <group>\n");
+  const [mode, spec, ...unread] = process.argv.slice(2);
+  if (mode === "anchor" && spec !== undefined && unread.length === 0) anchor(spec);
+  else {
+    process.stderr.write("usage: process-tree.cjs anchor <spec>\n");
     process.exitCode = 2;
   }
 }

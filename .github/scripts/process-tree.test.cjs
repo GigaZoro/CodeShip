@@ -1,6 +1,12 @@
 const assert = require("node:assert/strict");
 const { spawn, spawnSync } = require("node:child_process");
+const { once } = require("node:events");
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs");
+const { createServer } = require("node:net");
+const { tmpdir } = require("node:os");
+const { join } = require("node:path");
 const { test } = require("node:test");
+const { setTimeout } = require("node:timers/promises");
 
 const { endGroup, spawnTree } = require("./process-tree.cjs");
 
@@ -193,4 +199,102 @@ test("a stop ends a member that left the group while the stop arrived", POSIX_ON
 
   assert.equal(raced, true);
   assert.equal(running(escaped), false, `${escaped} outlived the stop`);
+});
+
+// Well under STOP_TREE_MS, so a tree only its anchor's deadline ended does not pass for one that was stopped.
+const TREE_GONE_MS = 20 * 1000;
+
+/** Rejects, naming what `left()` tells, when `gone` takes longer than TREE_GONE_MS. */
+async function goneInTime(gone, left) {
+  const timeout = new AbortController();
+  const late = setTimeout(TREE_GONE_MS, undefined, { signal: timeout.signal }).then(() => {
+    throw new Error(`still running: ${left()}`);
+  });
+  try {
+    await Promise.race([gone, late]);
+  } finally {
+    timeout.abort();
+  }
+}
+
+/**
+ * Starts a tree under a caller that loads `source` as its process-tree.cjs from `folder`; the command starts a child in
+ * a group of its own. `ended` resolves once the anchor, the command and that child are gone, since each holds the
+ * caller's output.
+ */
+async function startOwnedTree(t, { source, env }) {
+  const folder = mkdtempSync(join(tmpdir(), "process-tree-"));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const script = join(folder, "process-tree.cjs");
+  writeFileSync(script, source);
+  writeFileSync(join(folder, "preload.cjs"), "");
+  const command = [
+    'const { spawn } = require("node:child_process");',
+    // The child reports itself, so a test deletes nothing it still has to load.
+    "const live = 'process.stdout.write(`${process.pid}\\\\n`); setInterval(() => {}, 60 * 1000);';",
+    'spawn(process.execPath, ["-e", live], { detached: true, stdio: ["ignore", "inherit", "ignore"] });',
+    "process.stdout.write(`${process.ppid}\\n`);",
+    "eval(live);",
+  ].join("\n");
+  const call = [script, command, { cwd: folder, stdio: ["ignore", "inherit", "inherit"] }];
+  const caller = spawn(
+    process.execPath,
+    [
+      "-e",
+      `const [script, command, options] = ${JSON.stringify(call)};
+      require(script).spawnTree(process.execPath, ["-e", command], options);`,
+    ],
+    { env: { ...process.env, ...env?.(folder) }, stdio: ["ignore", "pipe", "inherit"] },
+  );
+  const ended = once(caller.stdout, "end");
+  const pids = (await linesUntil(caller.stdout, (lines) => lines.length === 3)).map(Number);
+  t.after(() => {
+    for (const pid of pids) if (running(pid)) process.kill(pid, "SIGKILL");
+  });
+  return { caller, folder, ended, left: () => pids.filter(running).join(", ") };
+}
+
+const processTreeSource = readFileSync(require.resolve("./process-tree.cjs"), "utf8");
+
+/** `source` with `declaration` in place of its function of that name: the last declaration wins. */
+const withFunction = (source, declaration) => `${source}\n${declaration}\n`;
+
+for (const { when, deleted, env } of [
+  { when: "its caller dies", deleted: false },
+  { when: "its caller dies after the checkout with this script was deleted", deleted: true },
+  {
+    when: "its caller dies after the checkout with a NODE_OPTIONS preload was deleted",
+    deleted: true,
+    env: (folder) => ({ NODE_OPTIONS: `--require=${join(folder, "preload.cjs")}` }),
+  },
+]) {
+  test(`a tree ends when ${when}`, POSIX_ONLY, async (t) => {
+    // Without the anchor's own fallback, which would hide a stopper that no longer starts.
+    const source = withFunction(processTreeSource, "function endFromInside() {}");
+    const tree = await startOwnedTree(t, { source, env });
+    if (deleted) rmSync(tree.folder, { recursive: true });
+
+    tree.caller.kill("SIGKILL");
+
+    await goneInTime(tree.ended, tree.left);
+  });
+}
+
+test("a tree ends within the limit when its stopper hangs", POSIX_ONLY, async (t) => {
+  // This stopper only holds a connection open, which tells when it is gone.
+  const server = createServer((socket) => t.after(() => socket.destroy()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const { port } = server.address();
+  const hanging = `function endGroup() { require("node:net").connect(${port}, "127.0.0.1"); }`;
+  const shortLimit = processTreeSource.replace("STOP_TREE_MS = 30 * 1000", "STOP_TREE_MS = 1000");
+  assert.notEqual(shortLimit, processTreeSource);
+  const tree = await startOwnedTree(t, { source: withFunction(shortLimit, hanging) });
+
+  tree.caller.kill("SIGKILL");
+
+  await goneInTime(tree.ended, tree.left);
+  const stopperGone = new Promise((resolve) => server.close(resolve));
+  await goneInTime(stopperGone, () => "the stopper");
 });

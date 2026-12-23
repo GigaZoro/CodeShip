@@ -144,9 +144,8 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["--ref-transaction", UNREAD], 2, "usage: worktree-lock.cjs [--ref-transaction]"],
   ],
   "../.github/scripts/process-tree.cjs": [
-    [["anchor", "{}", UNREAD], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
-    [["stop", "4194304", UNREAD], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
-    [["stop", "group"], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
+    [["anchor", "{}", UNREAD], 2, "usage: process-tree.cjs anchor <spec>"],
+    [["anchor"], 2, "usage: process-tree.cjs anchor <spec>"],
   ],
   "../.github/scripts/release-notes.cjs": [
     [["compile", "HEAD", UNREAD], 1, "Usage: node .github/scripts/release-notes.cjs check|render"],
