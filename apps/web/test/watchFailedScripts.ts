@@ -1,3 +1,4 @@
+import type { Request } from "playwright";
 import type { BrowserCommand } from "vite-plus/test/node";
 
 const ANSWER_START_LENGTH = 200;
@@ -27,6 +28,25 @@ export const watchFailedScripts: BrowserCommand<[]> = ({ page }) => {
   if (watchedPages.has(page)) return;
   watchedPages.add(page);
 
+  // A frame inside a test file's own frame is a page the test shows, and its failures are the test's.
+  const isWatched = (request: Request) => {
+    if (request.resourceType() !== "script") return false;
+    const parent = request.frame().parentFrame();
+    return parent === null || parent === page.mainFrame();
+  };
+  // Vitest removes a finished test file's frame, which aborts what it was still loading. Chromium
+  // tells of the abort first, and of the removal before it answers the page's next call.
+  const endedWithItsFrame = async (request: Request) => {
+    if (request.failure()?.errorText !== "net::ERR_ABORTED") return false;
+    try {
+      await page.evaluate("0");
+    } catch {
+      // The run closed the page, and every frame with it.
+      return true;
+    }
+    return request.frame().isDetached();
+  };
+
   // Chromium also fails a request whose answer it refused, so each is printed once.
   const refused = new WeakSet<object>();
   // The reason is printed before asking again: the run can end while the second answer is awaited.
@@ -36,14 +56,14 @@ export const watchFailedScripts: BrowserCommand<[]> = ({ page }) => {
   };
   page.on("response", (response) => {
     const request = response.request();
-    if (request.resourceType() !== "script" || response.status() === 304) return;
+    if (!isWatched(request) || response.status() === 304) return;
     const type = response.headers()["content-type"] ?? "no content type";
     if (response.ok() && type.includes("javascript")) return;
     refused.add(request);
     void report(request.url(), `HTTP ${response.status()}, ${type}`);
   });
-  page.on("requestfailed", (request) => {
-    if (request.resourceType() !== "script" || refused.has(request)) return;
-    void report(request.url(), request.failure()?.errorText ?? "no reason given");
+  page.on("requestfailed", async (request) => {
+    if (!isWatched(request) || refused.has(request) || (await endedWithItsFrame(request))) return;
+    await report(request.url(), request.failure()?.errorText ?? "no reason given");
   });
 };

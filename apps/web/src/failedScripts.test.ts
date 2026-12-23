@@ -19,6 +19,9 @@ import webConfig from ${JSON.stringify(NodePath.join(webDir, "vite.config.ts").r
 const { projects } = webConfig({ command: "serve", mode: "test" }).test;
 const { browser, sequence, setupFiles } = projects.find(({ test }) => test.name === "browser").test;
 
+let sawUnfinished;
+const unfinishedAsked = new Promise((resolve) => (sawUnfinished = resolve));
+
 const answers = {
   "/refused.mjs": (request, response) => {
     response.statusCode = 500;
@@ -29,6 +32,16 @@ const answers = {
   "/page.mjs": (request, response) => {
     response.setHeader("content-type", "text/html");
     response.end("<!doctype html><title>Not a script</title>");
+  },
+  "/shown.html": (request, response) => {
+    response.setHeader("content-type", "text/html");
+    response.end('<script src="/shown.mjs" onerror="parent.postMessage(0, String.fromCharCode(42))"></script>');
+  },
+  "/shown.mjs": (request) => request.socket.destroy(),
+  "/unfinished.mjs": () => sawUnfinished(),
+  "/unfinished-asked": async (request, response) => {
+    await unfinishedAsked;
+    response.end();
   },
 };
 
@@ -51,10 +64,34 @@ export default {
   test: {
     browser,
     globals: true,
+    // One page for all files, so each file's frame is removed when the next one starts.
+    maxWorkers: 1,
     sequence,
     setupFiles: setupFiles.map((file) => fileURLToPath(new URL(file, ${WEB_URL}))),
   },
 };
+`;
+
+// A page a test shows in a frame, whose script fails.
+const SHOWN = `
+it("shows a page", async () => {
+  const failed = new Promise((resolve) => addEventListener("message", resolve, { once: true }));
+  const frame = document.createElement("iframe");
+  frame.sandbox = "allow-scripts";
+  frame.src = "/shown.html";
+  document.body.append(frame);
+  await failed;
+});
+`;
+
+// Its frame is removed while a script is still on its way.
+const UNFINISHED = `
+it("ends before a script has loaded", async () => {
+  // A variable: Vite resolves a literal path before the browser asks for it.
+  const url = "/unfinished.mjs";
+  import(/* @vite-ignore */ url).catch(() => {});
+  await fetch("/unfinished-asked");
+});
 `;
 
 let root: string;
@@ -71,6 +108,10 @@ beforeAll(() => {
     write(`${name}.mjs`, "export {};");
     write(`${name}.test.mjs`, `import "./${name}.mjs";\nit("runs", () => {});\n`);
   }
+  write("shown.test.mjs", SHOWN);
+  // Two: the run closes the page after its last file, which may be one of them.
+  write("unfinished.test.mjs", UNFINISHED);
+  write("unfinished-too.test.mjs", UNFINISHED);
   NodeFS.symlinkSync(
     NodePath.join(webDir, "node_modules"),
     NodePath.join(root, "node_modules"),
@@ -110,8 +151,16 @@ it("names the script a test file could not load, the reason and the start of the
   ]);
 });
 
-it("still fails the files that did not load, and prints nothing for the one that did", () => {
+it("still fails the files that did not load, and prints nothing for the ones that passed", () => {
   expect(status).toBe(1);
-  expect(terminal).toMatch(/Test Files {2}3 failed \| 1 passed \(4\)/);
-  expect(terminal.match(/\[script-failed\]/g)).toHaveLength(6);
+  expect(terminal, terminal).toMatch(/Test Files {2}3 failed \| 4 passed \(7\)/);
+  const named = [...terminal.matchAll(/\[script-failed\] http:\/\/localhost:\d+(\S+): /g)];
+  expect(named.map(([, path]) => path).sort()).toEqual([
+    "/dropped.mjs",
+    "/dropped.mjs",
+    "/page.mjs",
+    "/page.mjs",
+    "/refused.mjs",
+    "/refused.mjs",
+  ]);
 });
