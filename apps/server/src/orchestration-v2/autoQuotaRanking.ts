@@ -35,6 +35,8 @@ export interface QuotaRow {
   readonly provider: number;
   /** Jobs Auto gave its account in the last hour. */
   readonly starts: number;
+  /** The last of those jobs to be given and finished has failed. */
+  readonly lastJobFailed: boolean;
   readonly last: number | null;
   readonly tie: number;
   readonly budgets: readonly PoolBudget[] | null;
@@ -58,6 +60,7 @@ type AutoQuotaReason =
   | "independent_review"
   | "workflow_required"
   | "workflow_headroom"
+  // Its week reset unread. Older clients reject a decision with a reason they do not know.
   | "available_capacity"
   | "upcoming_reset"
   | "depletion_balance"
@@ -84,22 +87,18 @@ function usefulAutoQuotaReset(candidate: QuotaRow, time: AutoQuotaPolicyTime): n
   if (windows.some((w) => w.chargeDelayMs === null || w.fixedPerHour === null)) return null;
   const chargeBy = time.nowMs + Math.max(...windows.map((w) => w.chargeDelayMs!));
   if (windows.some((w) => w.resetAtMs !== null && w.resetAtMs <= chargeBy)) return null;
-  if (
-    windows.some(
-      (w) => w.remaining - w.reserved - w.fixedPerHour! * ((chargeBy - time.nowMs) / HOUR) < 1,
-    )
-  )
-    return null;
+  /** Fixed work until then leaves the meter a turn to spare. */
+  const spares = (w: PoolBudget, endMs: number) =>
+    w.remaining - w.reserved - w.fixedPerHour! * ((endMs - time.nowMs) / HOUR) >= 1;
+  if (windows.some((w) => !spares(w, chargeBy))) return null;
   // The plan's final day comes before a refill. A meter that refills sooner only has to
   // carry its fixed work until then.
-  if (
-    weekly !== null &&
-    windows.every((w) => {
-      const end = w.refill === null ? weekly : Math.min(w.resetAtMs ?? weekly, weekly);
-      return w.remaining - w.reserved - w.fixedPerHour! * ((end - time.nowMs) / HOUR) >= 1;
-    })
-  )
-    return weekly;
+  if (weekly !== null)
+    return windows.every((w) =>
+      spares(w, w.refill === null ? weekly : Math.min(w.resetAtMs ?? weekly, weekly)),
+    )
+      ? weekly
+      : null;
   const deadlines = [
     ...new Set(
       windows.flatMap((w) =>
@@ -113,7 +112,15 @@ function usefulAutoQuotaReset(candidate: QuotaRow, time: AutoQuotaPolicyTime): n
     ),
   ].sort((a, b) => a - b);
   for (const deadline of deadlines) {
-    if (windows.some((w) => w.resetAtMs !== null && w.resetAtMs <= deadline && w.refill === null))
+    // A turn spent on this refill also draws on the meters that reset later. Where fixed work
+    // needs all of one, the refill has nothing to give.
+    if (
+      windows.some(
+        (w) =>
+          w.resetAtMs !== null &&
+          (w.resetAtMs <= deadline ? w.refill === null : !spares(w, w.resetAtMs)),
+      )
+    )
       continue;
     // A cost that might post after an earlier refill cannot be assumed to vanish at that refill.
     const room = (serve: number) =>
@@ -242,11 +249,21 @@ export function rankQuota(input: QuotaRanking) {
     reason: "only_available",
     alternative: null,
   };
-  const narrow = (next: QuotaRow[], why: AutoQuotaReason) => {
-    if (next.length === routes.length) return;
-    decision.alternative = routes.find((r) => !next.includes(r)) ?? null;
-    decision.reason = why;
+  const isRival = (r: QuotaRow | null) =>
+    r !== null && routes.every((route) => route.provider !== r.provider);
+  const keep = (
+    next: QuotaRow[],
+    why: AutoQuotaReason,
+    passed = routes.filter((r) => !next.includes(r)),
+  ) => {
     routes = next;
+    decision.reason = why;
+    // Another account of the chosen provider says less than a provider passed over before it.
+    const rival = passed.find(isRival);
+    if (rival || !isRival(decision.alternative)) decision.alternative = rival ?? passed[0] ?? null;
+  };
+  const narrow = (next: QuotaRow[], why: AutoQuotaReason) => {
+    if (next.length < routes.length) keep(next, why);
   };
   narrow(
     minimum(routes, (r) => Number(r.paid)),
@@ -272,9 +289,9 @@ export function rankQuota(input: QuotaRanking) {
   const leastProspective = Math.min(...routes.map((r) => r.prospective ?? Infinity));
   // No reset moves work onto a draining route or one that costs a future workflow more.
   // An unknown cost is not a higher one: an unread week never has a cost, and only a turn
-  // can read it.
+  // can read it. A broken login uses no allowance, so a reset would send it every job.
   const givesWay = (r: QuotaRow) =>
-    r.draining || (r.prospective !== null && r.prospective > leastProspective);
+    r.draining || r.lastJobFailed || (r.prospective !== null && r.prospective > leastProspective);
   // A provider spends first the account whose unused week is lost first. Another of its accounts
   // can do the same work later, even if a session of that one refills sooner.
   const weekEnd = (r: QuotaRow) =>
@@ -331,9 +348,10 @@ export function rankQuota(input: QuotaRanking) {
     else if (routes.every((r) => r.room === null)) comparisonFailure = "missing_budget";
     const best = comparisonFailure ? routes : balanced(routes, pools, groupOf, input);
     const group = groupOf(leastRecent(best, pools, groupOf));
-    decision.reason = comparisonFailure ? "provider_rotation" : "depletion_balance";
-    decision.alternative = routes.find((r) => groupOf(r) !== group)!;
-    routes = routes.filter((r) => groupOf(r) === group);
+    keep(
+      routes.filter((r) => groupOf(r) === group),
+      comparisonFailure ? "provider_rotation" : "depletion_balance",
+    );
   };
   // Compare providers by all their accounts together, used-up ones included. The
   // order in which one spends its accounts must not change its share of the work.
@@ -355,18 +373,15 @@ export function rankQuota(input: QuotaRanking) {
     const { provider } = routes[0]!;
     const due = eligible.filter((r) => r.provider === provider && weekEnd(r) < Infinity);
     const first = onePerPool(due.filter(nextInLine));
-    const later = onePerPool([...due, ...routes]).find(
-      (r) => !first.some((next) => next.pool === r.pool),
-    );
-    if (first.length && later) {
-      // Weeks that end together leave the choice made above in place.
-      const kept = first.filter((next) => routes.some((r) => r.pool === next.pool));
-      routes = kept.length ? kept : first;
-      if (!comparisonFailure) {
-        decision.reason = "upcoming_reset";
-        decision.alternative = later;
-        for (const r of due) expiry.set(r, r.planResetMs);
-      }
+    const isFirst = (r: QuotaRow) => first.some((next) => next.pool === r.pool);
+    const later = onePerPool([...due, ...routes]).filter((r) => !isFirst(r));
+    // Weeks that end together leave the choice made above in place.
+    const kept = routes.filter(isFirst);
+    const explained = kept.length === routes.length && isRival(decision.alternative);
+    if (first.length && later.length && !explained) {
+      const why = comparisonFailure ? "provider_rotation" : "upcoming_reset";
+      keep(kept.length ? kept : first, why, later);
+      if (!comparisonFailure) for (const r of due) expiry.set(r, r.planResetMs);
     }
   }
   choose((r) => r.pool, routes);

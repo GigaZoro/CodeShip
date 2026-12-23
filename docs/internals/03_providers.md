@@ -179,7 +179,13 @@ an account whose effect on them is unknown gives way to one known to cost them n
 Auto compares providers before it picks an account, so both steps must agree on which account would
 get the job. A session refill counts for a provider only on the account that provider would spend
 next. A refill on any other account is never spent, and would keep taking work from the other
-providers. One decision cannot show this: test such a rule with a sequence of jobs.
+providers. Nor does it count when fixed work needs all that is left of a longer window, since the
+turn draws on that window too. One decision cannot show this: test such a rule with a sequence of
+jobs, against a provider with ordinary allowance.
+
+An account whose last job failed gets no priority from a reset until a job works there or an hour
+passes. A start that fails uses no allowance, so its readings stay good and the reset order would
+send it every job.
 
 Save the provider's original measurement in quota history. Repeated events for a different meter
 must never extend a reset or hold.

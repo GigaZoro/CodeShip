@@ -77,6 +77,7 @@ export function replayWeek() {
         acceptedContributionsLost: 0,
         prospectiveContributionsLost: index % 2 === 0 ? null : 0,
         flexibleStartsInEpoch: 0,
+        lastJobFailed: false,
         lastProviderStart: a.driver === "antigravity" ? nowMs - 2 * hour : nowMs - hour,
         lastEntitlementStart: a.key === null ? null : last,
         lastInstanceStart: last,

@@ -33,6 +33,7 @@ export interface AutoQuotaRouteFacts {
   readonly acceptedContributionsLost: number | null;
   readonly prospectiveContributionsLost: number | null;
   readonly flexibleStartsInEpoch: number;
+  readonly lastJobFailed: boolean;
   readonly lastProviderStart: number | null;
   readonly lastEntitlementStart: number | null;
   readonly lastInstanceStart: number | null;
@@ -199,6 +200,7 @@ export function quotaRanking(
       pool,
       provider,
       starts: facts.flexibleStartsInEpoch,
+      lastJobFailed: facts.lastJobFailed,
       last: entitlement.key === null ? null : (facts.lastEntitlementStart ?? 0),
       tie,
       budgets,

@@ -40,6 +40,7 @@ const row = Schema.Struct({
   pool: Schema.Natural,
   provider: Schema.Natural,
   starts: Schema.Natural,
+  lastJobFailed: Schema.Boolean,
   last: optionalAmount,
   tie: amount,
   budgets: Schema.NullOr(Schema.Array(budget).check(Schema.isMinLength(1))),

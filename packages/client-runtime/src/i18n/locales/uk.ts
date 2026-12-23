@@ -4460,6 +4460,8 @@ const catalog: MessageCatalog = {
   "Checkpoint captured": "Контрольну точку створено",
   Checks: "Перевірки",
   "checks {state}": "перевірки: {state}",
+  "Checks an account whose weekly allowance has reset":
+    "Перевіряє обліковий запис, тижневу квоту якого поновлено",
   "Checks completed": "Перевірки завершено",
   "checks failing": "перевірки не пройдено",
   "Checks failing": "Перевірки не пройдено",
@@ -8888,7 +8890,6 @@ const catalog: MessageCatalog = {
   "hardware keyboard": "апаратна клавіатура",
   "Has conflicts": "Має конфлікти",
   "Has not run yet.": "Ще не запускався.",
-  "Has room for this turn": "Вистачає квоти на цей хід",
   "Having trouble signing in?": "Проблеми з входом?",
   Header: "Заголовок",
   Headers: "Заголовки",

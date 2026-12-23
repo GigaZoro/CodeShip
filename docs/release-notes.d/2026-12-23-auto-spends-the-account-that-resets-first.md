@@ -5,3 +5,4 @@
 - Among accounts of one provider, one that has been idle for days is no longer passed over because its last reading is old.
 - When an account's weekly allowance has reset while it was idle, Auto gives it the next chat to find out when the new week ends, unless another subscription is in the last 24 hours of its week. Before, that whole week could pass unused.
 - Between providers, Auto compares the usage left across all of a provider's accounts, including used-up ones and those running on credits, so choosing the account that resets first does not change how much work each provider gets.
+- An account whose last chat failed gets no priority for a week that ends soon until a chat works there or an hour has passed, so one broken sign-in cannot take every new chat.

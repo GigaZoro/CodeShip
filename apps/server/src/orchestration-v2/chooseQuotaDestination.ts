@@ -761,6 +761,11 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     const entitlementStarts = decisions.filter(
       (run) => run.driver === account.driver && run.owner === account.key,
     );
+    const recentStarts = entitlementStarts.filter((run) => run.at >= epochStartMs);
+    const lastFinished = recentStarts
+      .filter((run) => run.completed !== null)
+      .toSorted((a, b) => a.at - b.at)
+      .at(-1);
     const pools = new Map<string, AutoQuotaPoolFacts>();
     const provider = current.get(route.selection.instanceId)!;
     for (const window of route.windows) {
@@ -863,7 +868,8 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       needsSignIn: (context.mcpSignInsNeeded.get(route.selection.instanceId)?.length ?? 0) > 0,
       acceptedContributionsLost: 0,
       prospectiveContributionsLost: 0,
-      flexibleStartsInEpoch: entitlementStarts.filter((run) => run.at >= epochStartMs).length,
+      flexibleStartsInEpoch: recentStarts.length,
+      lastJobFailed: lastFinished?.status === "failed",
       // Provider and instance recency only exist in the offline rotation baseline.
       lastProviderStart: null,
       lastEntitlementStart: account.key === null ? null : latest(entitlementStarts),

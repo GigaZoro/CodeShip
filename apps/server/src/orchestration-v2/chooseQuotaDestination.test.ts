@@ -35,7 +35,7 @@ import { ProviderMcp } from "../provider/ProviderMcp.ts";
 import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import { runMigrations } from "../persistence/Migrations.ts";
 import { traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
-import { autoQuotaCapacities } from "./autoQuotaCapacity.ts";
+import { autoQuotaCapacities, type AutoQuotaEntitlement } from "./autoQuotaCapacity.ts";
 import { acceptedLinkedSeat, describeAutoRouteExclusions } from "./AutoQuotaRouting.ts";
 import {
   chooseQuotaDestination,
@@ -1648,6 +1648,40 @@ it.effect(
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+/** A job Auto gave `account`. Without `turn` it ended before the provider started one. */
+const saveClaudeRun = Effect.fn(function* (
+  account: AutoQuotaEntitlement,
+  run: {
+    readonly id: string;
+    readonly status: string;
+    readonly startedAt: number;
+    readonly endedAt: number | null;
+    readonly turn?: false;
+  },
+) {
+  const sql = yield* SqlClient.SqlClient;
+  const { id, status } = run;
+  const { selection } = account.routes[0]!;
+  const started = time(run.startedAt);
+  const ended = run.endedAt === null ? null : time(run.endedAt);
+  const payload = JSON.stringify({
+    modelSelection: selection,
+    autoRoute: {
+      driver: account.driver,
+      entitlement: account.key,
+      decidedAt: started,
+      workClass: "interactive",
+    },
+  });
+  yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
+    VALUES (${id},'thread',${-run.startedAt},'claudeAgent',${selection.instanceId},${status},${started},${ended},${payload})`;
+  yield* sql`INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+    VALUES (${id},'thread',${id},1,${id},'claudeAgent',${id},${status},'{}')`;
+  if (run.turn === false) return;
+  yield* sql`INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
+    VALUES (${id},'thread',${id},${id},${id},1,${status},${started},${ended},'{}')`;
+});
+
 it.effect("gives a Claude account the next job once its week has reset unread", () =>
   Effect.gen(function* () {
     yield* runMigrations();
@@ -1680,26 +1714,8 @@ it.effect("gives a Claude account the next job once its week has reset unread", 
     const [, account] = autoQuotaCapacities(
       contextOf(yield* streamedClaudeAccounts({ busy, rolled: rolledOver })),
     );
-    const saveRun = (id: string, status: string, startedAt: number, endedAt: number | null) => {
-      const payload = JSON.stringify({
-        modelSelection: account!.routes[0]!.selection,
-        autoRoute: {
-          driver: account!.driver,
-          entitlement: account!.key,
-          decidedAt: time(startedAt),
-          workClass: "interactive",
-        },
-      });
-      const ended = endedAt === null ? null : time(endedAt);
-      return Effect.gen(function* () {
-        yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
-          VALUES (${id},'thread',${-startedAt},'claudeAgent','rolled',${status},${time(startedAt)},${ended},${payload})`;
-        yield* sql`INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
-          VALUES (${id},'thread',${id},1,${id},'claudeAgent',${id},${status},'{}')`;
-        yield* sql`INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
-          VALUES (${id},'thread',${id},${id},${id},1,${status},${time(startedAt)},${ended},'{}')`;
-      });
-    };
+    const saveRun = (id: string, status: string, startedAt: number, endedAt: number | null) =>
+      saveClaudeRun(account!, { id, status, startedAt, endedAt });
     // A turn ends after its last reading. That one belongs to the week that is over.
     yield* saveRun("last-week", "completed", -30 * 60 - 5, -30 * 60 + 5);
     expect(yield* pick(rolledOver)).toMatchObject({ kind: "selected", decision: first });
@@ -1724,6 +1740,40 @@ it.effect("gives a Claude account the next job once its week has reset unread", 
       decision: { selection: { instanceId: "rolled" }, reason: "upcoming_reset" },
     });
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect.each([36, 20])(
+  "gives a Claude account whose last job failed no priority for a week that ends in %i hours",
+  (resetHours) =>
+    Effect.gen(function* () {
+      yield* runMigrations();
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
+      const context = contextOf(
+        yield* streamedClaudeAccounts({
+          soon: { used: 60, resetHours },
+          later: { used: 20, resetHours: 100 },
+        }),
+      );
+      const [soon] = autoQuotaCapacities(context);
+      const pick = chooseQuotaDestination(context, "interactive").pipe(
+        Effect.map((chosen) =>
+          chosen.kind === "selected" ? chosen.decision.selection.instanceId : chosen.kind,
+        ),
+      );
+      const save = (run: Parameters<typeof saveClaudeRun>[1]) => saveClaudeRun(soon!, run);
+      // An hour later it gets another chance.
+      yield* save({ id: "old", status: "failed", startedAt: -80, endedAt: -79, turn: false });
+      expect(yield* pick).toBe("soon");
+      // A start that fails before its turn uses no allowance, so the reading never shows it.
+      yield* save({ id: "no-turn", status: "failed", startedAt: -40, endedAt: -39, turn: false });
+      expect(yield* pick).toBe("later");
+      yield* save({ id: "works", status: "completed", startedAt: -30, endedAt: -25 });
+      expect(yield* pick).toBe("soon");
+      yield* save({ id: "with-turn", status: "failed", startedAt: -20, endedAt: -19 });
+      expect(yield* pick).toBe("later");
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
 it.effect("keeps the reset order when only another provider's turn costs are known", () =>
