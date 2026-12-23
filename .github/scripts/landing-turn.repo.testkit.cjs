@@ -28,7 +28,9 @@ function setup() {
   git(root, "init", "--bare", "-b", "main", origin);
   const clone = (name) => {
     const dir = path.join(root, name);
-    git(root, "clone", "-q", origin, dir);
+    // What git's automatic maintenance does depends on its version (2.56 also prunes worktree registrations), and it
+    // runs detached, so a test that leaves it on can lose what it set up.
+    git(root, "clone", "-q", "-c", "maintenance.auto=false", origin, dir);
     return dir;
   };
   const seed = clone("seed");
