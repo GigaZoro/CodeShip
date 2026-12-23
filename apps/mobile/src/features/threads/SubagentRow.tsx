@@ -82,7 +82,16 @@ export function SubagentRow(props: {
             <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
           ) : null}
         </View>
-        <SubagentMetadata environmentId={props.environmentId} subagent={props.subagent} />
+        {presentation.isCommand ? (
+          <View className="min-w-0 flex-row items-center gap-1.5">
+            <SymbolView name="terminal" size={11} tintColorClassName="accent-icon-muted" />
+            <Text className="min-w-0 shrink text-xs text-foreground-muted" numberOfLines={1}>
+              {t("Background command")}
+            </Text>
+          </View>
+        ) : (
+          <SubagentMetadata environmentId={props.environmentId} subagent={props.subagent} />
+        )}
         {detail ? (
           <Text
             numberOfLines={3}

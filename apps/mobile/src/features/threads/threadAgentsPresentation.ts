@@ -33,6 +33,8 @@ export interface SubagentRowPresentation {
   readonly canOpenThread: boolean;
   /** The linked environment the task runs in, when it runs in one. */
   readonly runsOn: string | null;
+  /** A background command has no model or provider of its own to show. */
+  readonly isCommand: boolean;
 }
 
 export interface SubagentThreadTarget {
@@ -140,6 +142,7 @@ export function resolveSubagentRowPresentation(
     canOpenThread:
       subagent.childThreadId !== null || (subagent.remoteChild !== undefined && canOpenRemote),
     runsOn: subagent.remoteChild?.label ?? null,
+    isCommand: isBackgroundCommand(subagent),
   };
 }
 
