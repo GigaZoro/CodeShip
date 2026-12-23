@@ -3702,14 +3702,15 @@ const make = Effect.gen(function* () {
       const info = yield* fs.stat(cwd).pipe(
         Effect.mapError(({ reason }) => {
           const cause = reason.cause;
-          const message =
-            reason._tag === "NotFound"
-              ? `No folder at ${cwd}.`
-              : reason._tag === "PermissionDenied"
-                ? `Permission denied: ${cwd}.`
-                : cause instanceof Error && "code" in cause && cause.code === "ENOTDIR"
-                  ? `Not a directory: ${cwd}.`
-                  : `Could not inspect ${cwd} (${reason._tag}).`;
+          // Below a regular file, Windows reports ENOENT where macOS and Linux report ENOTDIR.
+          const missing =
+            reason._tag === "NotFound" ||
+            (cause instanceof Error && "code" in cause && cause.code === "ENOTDIR");
+          const message = missing
+            ? `No folder at ${cwd}.`
+            : reason._tag === "PermissionDenied"
+              ? `Permission denied: ${cwd}.`
+              : `Could not inspect ${cwd} (${reason._tag}).`;
           return failure("invalid_request", message);
         }),
       );

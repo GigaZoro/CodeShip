@@ -1346,7 +1346,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           for (const [cwd, expected] of [
             ["missing", "No folder at"],
             ["file", "Not a directory"],
-            [NodePath.join("file", "child"), "Not a directory"],
+            [NodePath.join("file", "child"), "No folder at"],
             ["denied", "Permission denied"],
           ] as const) {
             const error = yield* runner
