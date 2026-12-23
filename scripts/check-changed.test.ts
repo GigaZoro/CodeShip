@@ -3202,8 +3202,9 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
 
       const { gid, mode } = NodeFS.statSync(file);
       assert.strictEqual(mode & 0o7777, 0o2644);
-      // An account that is in /tmp's group keeps the bit even in a folder of that group.
-      assert.strictEqual(gid, NodeOS.userInfo().gid);
+      // An account that is in /tmp's group keeps the bit even in a folder of that group. Linux has no
+      // folder to correct: a file there takes the group the session runs in.
+      if (!isLinuxHost) assert.strictEqual(gid, NodeOS.userInfo().gid);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -5649,8 +5650,8 @@ it("isolates test TMPDIR without busting cache, removes leaked files on pass and
       if (process.platform !== "win32") {
         chmodSync(leaked, 0o2644);
         expect(statSync(leaked).mode & 0o7777).toBe(0o2644);
-        expect(statSync(leaked).gid).toBe(os.userInfo().gid);
       }
+      if (process.platform === "darwin") expect(statSync(leaked).gid).toBe(os.userInfo().gid);
       console.log("GROUP_TMP=" + dir);
     });`,
   );
