@@ -5,7 +5,7 @@ import { calleeName, resolveStringValue } from "../utils.ts";
 
 const KEY_CALLS = new Set(["press", "down", "up", "keyboard"]);
 // `Control+f` in Playwright's spelling, `{Control>}f{/Control}` in user-event's.
-const CONTROL_CHORD = /(?:^|\+)Control(?:\+|$)|\{Control>?\}/u;
+const CONTROL_CHORD = /(?:^|\+)Control(?:Left|Right)?(?:\+|$)|\{Control>?\}/u;
 
 export default defineRule({
   meta: {

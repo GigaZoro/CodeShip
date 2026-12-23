@@ -24,11 +24,12 @@ describe("t3code/no-control-only-shortcut", () => {
       await browser.keyboard.press("Shift+Control+t");
       await browser.keyboard.down("Control");
       await browser.keyboard.up("Control");
+      await browser.keyboard.down("ControlLeft");
       await userEvent.keyboard("{Control>}d{/Control}");
     `,
     (output) => {
       assert.match(output, /Press `ControlOrMeta\+…`/);
-      assert.equal(output.match(/no-control-only-shortcut/g)?.length, 5);
+      assert.equal(output.match(/no-control-only-shortcut/g)?.length, 6);
     },
   );
 

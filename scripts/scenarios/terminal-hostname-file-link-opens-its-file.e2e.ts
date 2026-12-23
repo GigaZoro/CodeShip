@@ -21,7 +21,7 @@ const readLines = (file: string) =>
   );
 
 test(
-  "Ctrl+click on a GNU ls --hyperlink filename, whose file URI names this machine, opens that file",
+  "Ctrl or Cmd+click on a GNU ls --hyperlink filename, whose file URI names this machine, opens that file",
   WEB,
   async ({ t3, app, browser, screen }) => {
     await runPromise(
@@ -60,7 +60,7 @@ test(
     await browser.mouse.down();
     await browser.mouse.up();
     await browser.keyboard.up("ControlOrMeta");
-    await app.screenshot("after-ctrl-click");
+    await app.screenshot("after-link-click");
 
     await expect
       .poll(() => readLines(EDITOR_ARGS), { timeout: 15_000 })

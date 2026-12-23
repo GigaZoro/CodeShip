@@ -27,8 +27,6 @@ export async function openFileSuggestionsUnderTallDraft(browser: Browser, screen
     await browser.keyboard.type(`line ${line}`);
     if (line < 14) await browser.keyboard.press("Shift+Enter");
   }
-  // oxlint-disable-next-line t3code/no-control-only-shortcut -- For Linux; on a Mac, typing has already left the caret at the end.
-  await browser.keyboard.press("Control+End");
   await browser.keyboard.type(" @");
   await expect
     .poll(() =>

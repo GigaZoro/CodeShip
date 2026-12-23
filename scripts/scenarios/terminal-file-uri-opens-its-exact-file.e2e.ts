@@ -40,7 +40,7 @@ const LINKS = [
 ];
 
 test(
-  "Ctrl+click on a terminal file URI opens the exact file it names, even one ending like a position",
+  "Ctrl or Cmd+click on a terminal file URI opens the exact file it names, even one ending like a position",
   WEB,
   async ({ t3, app, browser, screen }) => {
     await removeEditorArgs();

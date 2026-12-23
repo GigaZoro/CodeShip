@@ -2743,6 +2743,48 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     }),
   );
 
+  it.effect("passes scenarios this system skips, and no other run without a test", () =>
+    Effect.gen(function* () {
+      const file = "scripts/scenarios/linux-only.e2e.ts";
+      const noTests = (reason: string) =>
+        ` ERROR  configuration error NO_TESTS (collection)\n${reason}; pass --pass-with-no-tests to allow this\n`;
+      const collected = (reasons: string) =>
+        noTests(`154 tests were collected but none is runnable: ${reasons}`);
+      const skipped = collected(
+        "153 file not selected by a positional argument, 1 skipped with test.skip",
+      );
+      const result = (platform: string, output: string) =>
+        webScenarioSteps({ run: [{ file, reason: "changed" }], left: [] }, platform, 4300, () =>
+          Effect.succeed({ ok: false, output }),
+        ).steps[0]!.run(1, () => {});
+
+      const passed = yield* result("darwin", skipped);
+      assert.isTrue(passed.ok);
+      assert.deepStrictEqual(passed.note, [
+        `${file}: changed`,
+        "no selected scenario runs on darwin; the daily run on Linux covers them",
+      ]);
+      const skippedFirst = collected(
+        "1 skipped with test.skip, 153 file not selected by a positional argument",
+      );
+      assert.isTrue((yield* result("darwin", skippedFirst)).ok);
+
+      // Linux runs every scenario, so one skipped there is a mistake.
+      assert.isFalse((yield* result("linux", skipped)).ok);
+      for (const output of [
+        noTests("no test file matched scenarios/linux-only.e2e.ts"),
+        collected("154 file not selected by a positional argument"),
+        collected(
+          "153 file not selected by a positional argument, 1 declare platforms other than web",
+        ),
+        skipped.replaceAll("NO_TESTS", "OTHER"),
+        "1 failed",
+      ]) {
+        assert.isFalse((yield* result("darwin", output)).ok, output);
+      }
+    }),
+  );
+
   it("splits a path list into steps whose arguments fit a Windows command line", () => {
     assert.deepStrictEqual(argumentBatches([], 10), []);
     assert.deepStrictEqual(argumentBatches(["aaaa", "bbbb", "cc", "dddddddddddd", "e"], 10), [

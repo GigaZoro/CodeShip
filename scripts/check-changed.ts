@@ -2158,6 +2158,23 @@ export const suiteSteps = (
 
 const LISTED_SCENARIOS = 10;
 
+const NOTHING_RUNNABLE =
+  /NO_TESTS \(collection\)\n\d+ tests were collected but none is runnable: ([^;\n]+);/u;
+const SKIPPED_SCENARIOS = /^\d+ skipped with test\.skip$/u;
+const UNSELECTED_SCENARIOS = /^\d+ file not selected by a positional argument$/u;
+
+/**
+ * Whether e2e ran nothing only because each selected scenario is skipped on this system, as one that
+ * needs Linux is on a Mac. `--pass-with-no-tests` would also pass a path that names no scenario.
+ */
+const allSkippedHere = (output: string) => {
+  const reasons = NOTHING_RUNNABLE.exec(output)?.[1]?.split(", ") ?? [];
+  return (
+    reasons.some((reason) => SKIPPED_SCENARIOS.test(reason)) &&
+    reasons.every((reason) => SKIPPED_SCENARIOS.test(reason) || UNSELECTED_SCENARIOS.test(reason))
+  );
+};
+
 /**
  * The step that runs a change's web scenarios. They run on macOS and Linux only, so on Windows there
  * is none and `skipped` says what the daily run is left with. scripts/e2e.config.ts limits the app's
@@ -2202,7 +2219,21 @@ export const webScenarioSteps = (
       {
         name: `web scenarios (${files.length} files)`,
         run: (_slots, collect) =>
-          run(args, collect).pipe(Effect.map((result) => ({ ...result, note }))),
+          run(args, collect).pipe(
+            Effect.map((result) =>
+              // Linux runs every scenario, so one skipped there is a mistake.
+              !result.ok && platform !== "linux" && allSkippedHere(result.output)
+                ? {
+                    ...result,
+                    ok: true,
+                    note: [
+                      ...note,
+                      `no selected scenario runs on ${platform}; the daily run on Linux covers them`,
+                    ],
+                  }
+                : { ...result, note },
+            ),
+          ),
         serial: true,
         slowTest: true,
         timeoutSeconds,
