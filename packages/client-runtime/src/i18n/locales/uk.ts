@@ -11759,8 +11759,8 @@ const catalog: MessageCatalog = {
   "On a device already connected to {host}, open Settings > Machines & access and approve this device.":
     "На пристрої, уже підключеному до {host}, відкрийте «Налаштування → Комп’ютери й доступ» і схваліть цей пристрій.",
   "On a draft thread": "У чернетці чату",
-  "On a Mac, clone new worktrees from a checkout cached in the T3 home folder instead of writing every file. Uses Git’s normal checkout when it can’t. Turning it off deletes the cache.":
-    "На Mac клонувати нові worktree із робочої копії, кешованої в домашній папці T3, замість запису кожного файлу. Якщо це неможливо, використовується звичайний checkout Git. Вимкнення видаляє кеш.",
+  "On a Mac, when several worktrees of a project are created at once, clone them from one temporary checkout instead of writing every file each time. Uses Git’s normal checkout when it can’t.":
+    "На Mac, коли водночас створюються кілька worktree одного проєкту, клонувати їх з однієї тимчасової робочої копії замість запису кожного файлу щоразу. Якщо це неможливо, використовується звичайний checkout Git.",
   "On a remote host, paste the final URL back when asked.":
     "На віддаленому хості вставте кінцевий URL, коли з’явиться запит.",
   "On all machines ({count})": "На всіх комп’ютерах ({count})",
