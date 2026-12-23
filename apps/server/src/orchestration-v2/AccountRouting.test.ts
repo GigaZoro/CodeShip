@@ -20,6 +20,7 @@ import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
+import { AutoStartAccountUnanswered } from "@t3tools/provider-core/server/failure";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -4409,7 +4410,7 @@ describe("verified funding for automatic admission", () => {
                           id === instanceId
                             ? Ref.set(snapshots, [ready, signedOut]).pipe(Effect.as(ready))
                             : primaryCheck === "fails"
-                              ? Effect.fail(new ProviderRegistry.AutoStartAccountUnanswered())
+                              ? Effect.fail(new AutoStartAccountUnanswered())
                               : Effect.never,
                         ),
                       ),

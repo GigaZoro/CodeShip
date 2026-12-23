@@ -5,7 +5,7 @@ import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsage
 import type { CodexSettings } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import { unansweredFundingProbe } from "../autoProbe.ts";
+import { failAutoProbe } from "../autoProbe.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -16,6 +16,7 @@ import { makeCodexTextGeneration } from "../../textGeneration/CodexTextGeneratio
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import {
   CHATGPT_SHARING_SCOPE,
+  CHATGPT_SIGNED_OUT,
   codexSharingWorkspaceId,
   type CodexChatGptCredentials,
 } from "../CodexChatGptAuth.ts";
@@ -579,7 +580,12 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             ? funding
             : ("unknown" as const);
         }),
-        Effect.catchCause(unansweredFundingProbe("codex_managed")),
+        // A sign-in that is gone cannot pay; a renewal that failed says nothing about it.
+        Effect.catchIf(
+          (error) => error.retryable === false || error.operation === CHATGPT_SIGNED_OUT,
+          () => Effect.succeed("unknown" as const),
+        ),
+        Effect.catchCause(failAutoProbe("codex_managed")),
       ),
     orchestrationAdapter,
     textGeneration,

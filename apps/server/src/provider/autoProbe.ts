@@ -1,35 +1,57 @@
-import { WorkspaceFundingUnanswered } from "@t3tools/provider-core/server/errors";
+import { AutoStartAccountUnanswered } from "@t3tools/provider-core/server/failure";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 
-type AutoProbe = "auto_catalog" | "credential_owner" | "workspace_funding";
-type FundingProbe = WorkspaceFundingUnanswered["probe"];
+const isUnanswered = Schema.is(AutoStartAccountUnanswered);
+
+/**
+ * Limits each check of the account a turn is about to start on. One can start the provider's CLI or
+ * queue behind another refresh, which runs well past 10 seconds on a loaded machine, and a timeout
+ * delays the turn to a retry.
+ */
+export const AUTO_START_CHECK_TIMEOUT = "60 seconds";
+
+type AutoProbe =
+  | "auto_catalog"
+  | "credential_owner"
+  | "workspace_funding"
+  | "claude_workspace"
+  | "codex_workspace"
+  | "codex_client"
+  | "codex_managed";
 
 /** Native error text can contain login details, environment values or workspace paths. */
-export const autoProbeFailureReason = (
-  cause: Cause.Cause<unknown>,
-): WorkspaceFundingUnanswered["reason"] =>
+export const autoProbeFailureReason = (cause: Cause.Cause<unknown>) =>
   Cause.isTimeoutError(Cause.squash(cause))
-    ? "timeout"
+    ? ("timeout" as const)
     : Cause.hasDies(cause)
-      ? "defect"
-      : "probe_failed";
+      ? ("defect" as const)
+      : ("probe_failed" as const);
 
-const reportFailedProbe = (probe: AutoProbe | FundingProbe, cause: Cause.Cause<unknown>) => {
-  if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
-  const reason = autoProbeFailureReason(cause);
-  return Effect.logWarning("provider.auto-probe-failed", { probe, reason }).pipe(Effect.as(reason));
-};
+/** Fails a probe that did not finish, logging the one record of which probe it was and why. */
+export const unansweredAutoProbe = (
+  probe: AutoProbe,
+  reason: ReturnType<typeof autoProbeFailureReason> | "no_usage" | "no_owner",
+): Effect.Effect<never, AutoStartAccountUnanswered> =>
+  Effect.logWarning("provider.auto-probe-failed", { probe, reason }).pipe(
+    Effect.andThen(
+      Effect.fail(
+        new AutoStartAccountUnanswered({
+          detail: `its ${probe} check gave no answer (${reason}).`,
+        }),
+      ),
+    ),
+  );
 
-export const recoverAutoProbe =
-  <const A extends "unknown" | false | null>(probe: AutoProbe, fallback: A) =>
-  (cause: Cause.Cause<unknown>): Effect.Effect<A> =>
-    reportFailedProbe(probe, cause).pipe(Effect.as(fallback));
-
-/** For a driver's funding check: only its caller knows whether no answer means a retry. */
-export const unansweredFundingProbe =
-  (probe: FundingProbe) =>
-  (cause: Cause.Cause<unknown>): Effect.Effect<never, WorkspaceFundingUnanswered> =>
-    reportFailedProbe(probe, cause).pipe(
-      Effect.flatMap((reason) => Effect.fail(new WorkspaceFundingUnanswered({ probe, reason }))),
-    );
+/** A probe that did not finish says nothing about the account, so no caller may read it as a "no". */
+export const failAutoProbe =
+  (probe: AutoProbe) =>
+  (cause: Cause.Cause<unknown>): Effect.Effect<never, AutoStartAccountUnanswered> => {
+    if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+    const error = Cause.squash(cause);
+    // Probes nest, and the inner one already logged the reason.
+    return isUnanswered(error)
+      ? Effect.fail(error)
+      : unansweredAutoProbe(probe, autoProbeFailureReason(cause));
+  };

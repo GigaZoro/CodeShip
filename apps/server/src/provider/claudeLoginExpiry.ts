@@ -5,10 +5,12 @@ import { usageAccountKey } from "@t3tools/provider-core/server/usageLimits";
 import { collectStreamAsString } from "@t3tools/provider-core/server/snapshotProbe";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import type * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import type { ClaudeSettings } from "@t3tools/contracts/settings";
@@ -79,11 +81,7 @@ const readKeychainItem = Effect.fn("claudeLoginExpiry.readKeychainItem")(functio
       { concurrency: "unbounded" },
     );
     return exitCode === 0 ? Option.some(stdout) : Option.none<string>();
-  }).pipe(
-    Effect.scoped,
-    Effect.timeoutOption(KEYCHAIN_READ_TIMEOUT_MS),
-    Effect.map(Option.flatten),
-  );
+  }).pipe(Effect.scoped, Effect.timeout(KEYCHAIN_READ_TIMEOUT_MS));
 });
 
 const readCredentialsFile = Effect.fn("claudeLoginExpiry.readCredentialsFile")(function* (
@@ -101,23 +99,37 @@ export interface ClaudeCredentialStore {
   readonly claudeConfigDirEnv: string | undefined;
 }
 
-/** The saved credentials document Claude is using, or none when it is missing or unreadable. */
-export const readClaudeCredentials = Effect.fn("claudeLoginExpiry.readCredentials")(function* (
-  store: ClaudeCredentialStore,
-): Effect.fn.Return<
-  Option.Option<string>,
-  never,
-  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
-> {
-  if ((yield* HostProcess.Platform) === "darwin") {
-    const stored = yield* readKeychainItem(claudeKeychainService(store.claudeConfigDirEnv)).pipe(
-      Effect.orElseSucceed(() => Option.none<string>()),
+/**
+ * The saved credentials document Claude is using, or none when nothing is saved. Fails when the
+ * Keychain or the file could not be read, since that says nothing about the login it holds.
+ */
+export const confirmClaudeCredentials = Effect.fn("claudeLoginExpiry.confirmCredentials")(
+  function* (
+    store: ClaudeCredentialStore,
+  ): Effect.fn.Return<
+    Option.Option<string>,
+    Cause.TimeoutError | PlatformError.PlatformError,
+    ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+  > {
+    if ((yield* HostProcess.Platform) === "darwin") {
+      const stored = yield* readKeychainItem(claudeKeychainService(store.claudeConfigDirEnv)).pipe(
+        Effect.catchReason("PlatformError", "NotFound", () => Effect.succeedNone),
+      );
+      // The Keychain holds the login Claude is using; a file left by an older login must not outvote it.
+      if (Option.isSome(stored)) return stored;
+    }
+    return yield* readCredentialsFile(store.configDir).pipe(
+      Effect.asSome,
+      Effect.catchReason("PlatformError", "NotFound", () => Effect.succeedNone),
     );
-    // The Keychain holds the login Claude is using; a file left by an older login must not outvote it.
-    if (Option.isSome(stored)) return stored;
-  }
-  return yield* readCredentialsFile(store.configDir).pipe(Effect.option);
-});
+  },
+);
+
+/** `confirmClaudeCredentials` for a best guess: the file's login, or none, when a read fails. */
+export const readClaudeCredentials = (store: ClaudeCredentialStore) =>
+  confirmClaudeCredentials(store).pipe(
+    Effect.catch(() => readCredentialsFile(store.configDir).pipe(Effect.option)),
+  );
 
 /**
  * When a Claude subscription login lapses, from the saved login itself. Never runs `claude`, which

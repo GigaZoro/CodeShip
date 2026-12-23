@@ -18,6 +18,7 @@ import {
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
 import { confirmTestBilling, layerNoSpend, legacyCheckSpend } from "./ApiCreditBalance.testkit.ts";
 import * as CodexErrors from "effect-codex-app-server/errors";
+import { AutoStartAccountUnanswered } from "@t3tools/provider-core/server/failure";
 import { vi } from "vite-plus/test";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
@@ -97,10 +98,7 @@ import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
-import {
-  ProviderDriverError,
-  WorkspaceFundingUnanswered,
-} from "@t3tools/provider-core/server/errors";
+import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
@@ -553,6 +551,7 @@ const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(functio
     readonly cached: ServerProvider;
     readonly confirmCredentialOwner: NonNullable<ProviderInstance["confirmCredentialOwner"]>;
   },
+  checks?: Pick<ProviderInstance, "confirmCredentialOwner" | "fundingForWorkspace">,
 ) {
   const initial = yield* Ref.get(snapshot);
   const { driver, instanceId } = initial;
@@ -564,6 +563,7 @@ const buildRegistryOverSnapshot = Effect.fn("buildRegistryOverSnapshot")(functio
       continuationKey: `${driver}:instance:${instanceId}`,
     },
     ...(boot && { confirmCredentialOwner: boot.confirmCredentialOwner }),
+    ...checks,
     displayName: undefined,
     enabled: true,
     snapshot: {
@@ -888,6 +888,14 @@ it.layer(
                     });
                   if (cwd === "/redirected")
                     return Effect.succeed({ config: { model_provider: "paid" } });
+                  if (cwd === "/unanswered")
+                    return Effect.fail(
+                      new CodexErrors.CodexAppServerRequestError({
+                        code: -32603,
+                        errorMessage: "no answer",
+                        method: "config/read",
+                      }),
+                    );
                   if (cwd === "/shadowed")
                     return Effect.succeed({
                       config: {
@@ -924,9 +932,8 @@ it.layer(
           assert.equal(yield* read("/subscription", "self_serve_business_prolite"), "included");
           assert.equal(yield* read("/subscription", "future-plan"), "unknown");
           assert.include(yield* Effect.flip(read("/unanswered")), {
-            _tag: "WorkspaceFundingUnanswered",
-            probe: "codex_workspace",
-            reason: "probe_failed",
+            _tag: "AutoStartAccountUnanswered",
+            detail: "its codex_workspace check gave no answer (probe_failed).",
           });
         }),
     );
@@ -3686,12 +3693,7 @@ it.layer(
                   : cwd === "/stuck"
                     ? Effect.never
                     : cwd === "/unanswered"
-                      ? Effect.fail(
-                          new WorkspaceFundingUnanswered({
-                            probe: "claude_workspace",
-                            reason: "timeout",
-                          }),
-                        )
+                      ? Effect.fail(new AutoStartAccountUnanswered({}))
                       : Effect.succeed("included"),
             autoCatalogForCwd: (cwd) =>
               Effect.gen(function* () {
@@ -5753,6 +5755,101 @@ it.layer(
             Effect.provide(Logger.layer([unobservedLogger], { mergeWithExisting: false })),
           );
         }),
+    );
+
+    // regression: AB#15580 a check that ran past 8 seconds refused the start as if it had said no
+    it.effect.each(["owner", "funding"] as const)(
+      "waits for the selected account's %s check and never takes silence for an answer",
+      (check) =>
+        Effect.gen(function* () {
+          const ready = {
+            ...codexUpdateSnapshot("current"),
+            models: [{ slug: "default", name: "Default", isCustom: false, capabilities: null }],
+            usageLimits: {
+              checkedAt: "2026-06-10T00:00:00.000Z",
+              windows: [],
+              credentialFingerprint: "a".repeat(64),
+            },
+          } as const satisfies ServerProvider;
+          const snapshot = yield* Ref.make<ServerProvider>(ready);
+          let answer: Effect.Effect<boolean, AutoStartAccountUnanswered> = Effect.never;
+          const services = yield* buildRegistryOverSnapshot(snapshot, undefined, {
+            confirmCredentialOwner: () => Effect.suspend(() => answer),
+            fundingForWorkspace: () =>
+              Effect.suspend(() => answer).pipe(
+                Effect.map((included) => (included ? "included" : "metered")),
+              ),
+          });
+          const registry = yield* ProviderRegistry.ProviderRegistry.pipe(Effect.provide(services));
+          const account = (yield* registry.getProviders)[0]!;
+          const confirm =
+            check === "owner"
+              ? registry.confirmAutoCredentialOwner!(account)
+              : registry.observeAutoStartFunding!({
+                  provider: account,
+                  cwd: "/workspace",
+                  model: "default",
+                }).pipe(Effect.map((funding) => funding === "included"));
+
+          answer = Effect.succeed(true).pipe(Effect.delay("20 seconds"));
+          const slow = yield* Effect.forkChild(confirm);
+          yield* TestClock.adjust("20 seconds");
+          assert.isTrue(yield* Fiber.join(slow));
+          answer = Effect.succeed(false);
+          assert.isFalse(yield* confirm);
+
+          for (const silence of [
+            Effect.never,
+            Effect.die(new Error("simulated check failure")),
+            Effect.fail(new AutoStartAccountUnanswered()),
+          ]) {
+            answer = silence;
+            const asked = yield* confirm.pipe(Effect.flip, Effect.forkChild);
+            yield* TestClock.adjust("60 seconds");
+            assert.include(yield* Fiber.join(asked), { _tag: "AutoStartAccountUnanswered" });
+          }
+          answer = Effect.interrupt;
+          const cancelled = yield* Effect.exit(confirm);
+          assert.isTrue(Exit.isFailure(cancelled) && Cause.hasInterruptsOnly(cancelled.cause));
+
+          // The account's own check can fail while this one runs. Only a signed-out account is a no.
+          answer = Effect.succeed(true);
+          yield* Ref.set(snapshot, { ...ready, status: "error" });
+          yield* registry.refreshInstance(ready.instanceId);
+          assert.include(yield* Effect.flip(confirm), { _tag: "AutoStartAccountUnanswered" });
+          yield* Ref.set(snapshot, {
+            ...ready,
+            status: "error",
+            auth: { status: "unauthenticated" },
+          });
+          yield* registry.refreshInstance(ready.instanceId);
+          assert.isFalse(yield* confirm);
+        }),
+    );
+
+    // regression: AB#15580 a probe that could not read the credential refused the start
+    it.effect("leaves the owner of an unread credential unanswered", () =>
+      Effect.gen(function* () {
+        const ready = {
+          ...codexUpdateSnapshot("current"),
+          usageLimits: { checkedAt: "2026-06-10T00:00:00.000Z", windows: [] },
+        } as const satisfies ServerProvider;
+        const snapshot = yield* Ref.make<ServerProvider>(ready);
+        const services = yield* buildRegistryOverSnapshot(snapshot, undefined, {
+          confirmCredentialOwner: () => Effect.die("no credential to confirm"),
+        });
+        const registry = yield* ProviderRegistry.ProviderRegistry.pipe(Effect.provide(services));
+        const confirm = (reason: "probeFailed" | "unsupported") =>
+          registry.confirmAutoCredentialOwner!({
+            ...ready,
+            usageLimits: { ...ready.usageLimits, unavailable: { reason } },
+          });
+        assert.include(yield* Effect.flip(confirm("probeFailed")), {
+          _tag: "AutoStartAccountUnanswered",
+        });
+        assert.isFalse(yield* confirm("unsupported"));
+        assert.isFalse(yield* registry.confirmAutoCredentialOwner!(ready));
+      }),
     );
 
     describe("update results across refreshes", () => {

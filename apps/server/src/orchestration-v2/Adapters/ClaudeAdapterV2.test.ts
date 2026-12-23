@@ -195,7 +195,10 @@ import { AGENT_FEEDBACK_INSTRUCTIONS } from "@t3tools/provider-core/server/runti
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 import type * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
-import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
+import {
+  AutoStartAccountUnanswered,
+  makeProviderFailure,
+} from "@t3tools/provider-core/server/failure";
 import * as ClaudeAdapterV2 from "./ClaudeAdapterV2.ts";
 import * as ProjectionStore from "../ProjectionStore.ts";
 import { compactionDelegatedTasksNote } from "../RestartBackgroundNote.ts";
@@ -394,6 +397,7 @@ const CLAUDE_TEST_RESTART_MODEL_SELECTION = {
   options: [{ id: "thinking", value: false }],
 } satisfies ModelSelection;
 const isReviewRefusal = Schema.is(McpProviderSession.ReviewAssignmentRefusedError);
+const isAccountUnanswered = Schema.is(AutoStartAccountUnanswered);
 const reviewRefusalIn = (error: unknown) => {
   let cause = error;
   while (typeof cause === "object" && cause !== null) {
@@ -6753,6 +6757,62 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       },
     );
 
+    // regression: AB#15580 a payer check that never answered refused the turn like another payer
+    it.effect.each([
+      { name: "never answers", check: Effect.never, unanswered: true },
+      {
+        name: "fails",
+        check: Effect.fail(
+          new ClaudeAdapterV2.ClaudeAgentSdkQueryRunnerError({
+            method: "getWorkspaceFunding",
+            cause: "no answer",
+          }),
+        ),
+        unanswered: true,
+      },
+      { name: "finds another payer", check: Effect.succeed(false), unanswered: false },
+    ])("closes a new process unprompted when its payer check $name", ({ check, unanswered }) =>
+      Effect.gen(function* () {
+        const outcome = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const asked = yield* Deferred.make<void>();
+            let closes = 0;
+            const harness = yield* makeWakeHarnessWithOptions({
+              close: () =>
+                Effect.sync(() => {
+                  closes += 1;
+                }),
+              readWorkspaceFunding: () =>
+                Deferred.succeed(asked, undefined).pipe(Effect.andThen(check)),
+            }).pipe(Effect.provideService(ApiCreditBalance.ApiCreditBalance, journaled([])));
+            const start = yield* harness.runtime
+              .startTurn({
+                ...makeClaudeTestTurnInput({
+                  threadId: harness.threadId,
+                  providerThread: harness.providerThread,
+                  now: yield* DateTime.now,
+                  attemptId: RunAttemptId.make("unanswered-payer-check"),
+                  text: "Request",
+                  attachments: [],
+                }),
+                workspaceFundingAccount: autoFundingAccount,
+              })
+              .pipe(Effect.flip, Effect.forkScoped);
+            yield* Deferred.await(asked);
+            yield* TestClock.adjust("60 seconds");
+            const refusal = yield* Fiber.join(start);
+            return {
+              beforePrompt: "beforePrompt" in refusal && refusal.beforePrompt,
+              unanswered: "cause" in refusal && isAccountUnanswered(refusal.cause),
+              prompts: harness.offeredMessages.length,
+              closes,
+            };
+          }),
+        );
+        assert.deepEqual(outcome, { beforePrompt: true, unanswered, prompts: 0, closes: 1 });
+      }).pipe(Effect.provide(layers)),
+    );
+
     it.effect(
       "starts a new session when a first prompt refused for spent API credit is retried",
       () => {
@@ -11999,7 +12059,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       auth: { status: "authenticated", email: "zero@example.test", fundingScope: "workspace" },
       checkedAt: nowIso,
     };
-    const regularQuery = (spendEnabled?: boolean) => ({
+    const regularQuery = (spendEnabled?: boolean, usage?: object) => ({
       initializationResult: async () => ({
         account: {
           email: "zero@example.test",
@@ -12008,14 +12068,29 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         },
       }),
       getSettings: async () => ({ effective: {}, sources: [] }),
-      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({
-        rate_limits_available: true,
-        rate_limits: {
-          ...(spendEnabled === undefined ? {} : { spend: { enabled: spendEnabled } }),
-          extra_usage: { is_enabled: true, monthly_limit: 0 },
+      usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () =>
+        usage ?? {
+          rate_limits_available: true,
+          rate_limits: {
+            ...(spendEnabled === undefined ? {} : { spend: { enabled: spendEnabled } }),
+            extra_usage: { is_enabled: true, monthly_limit: 0 },
+          },
         },
-      }),
     });
+    // regression: AB#15580 limits Claude has but could not read were taken for a metered account
+    const readReply = (usage: object) =>
+      ClaudeAdapterV2.readClaudeSessionFunding(
+        regularQuery(undefined, usage),
+        {},
+        regularExpected,
+        undefined,
+        nowMs,
+        { host: fundingHost },
+      );
+    await expect(
+      readReply({ rate_limits_available: true, rate_limits: null }),
+    ).rejects.toBeInstanceOf(AutoStartAccountUnanswered);
+    expect(await readReply({ rate_limits_available: false, rate_limits: null })).toBe(false);
     expect(
       await ClaudeAdapterV2.readClaudeSessionFunding(
         regularQuery(undefined),

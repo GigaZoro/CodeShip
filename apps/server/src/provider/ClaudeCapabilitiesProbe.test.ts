@@ -20,11 +20,15 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
+import { ChildProcessSpawner } from "effect/process";
 
 import {
   buildClaudeCapabilitiesProbeQueryOptions,
+  ClaudeCapabilitiesProbeFailedError,
   claudeWorkspaceFunding,
   probeClaudeCapabilities,
   probeClaudeWorkspaceSnapshot,
@@ -126,6 +130,7 @@ it.effect("verifies Claude's funding for the actual destination and active login
       skills: [],
     } as const satisfies ServerProvider;
     let probes = 0;
+    let reply: "complete" | "without usage" | "unread limits" | "failed" = "complete";
     const funding = (
       overage: boolean | null,
       email: string = provider.auth.email,
@@ -141,6 +146,8 @@ it.effect("verifies Claude's funding for the actual destination and active login
           probes++;
           assert.equal(directory, cwd);
           assert.deepEqual(launch?.settingSources, ["user", "project", "local"]);
+          if (reply === "failed")
+            return Effect.fail(new ClaudeCapabilitiesProbeFailedError({ cause: "no answer" }));
           return Effect.succeed({
             email,
             subscriptionType: "max",
@@ -148,20 +155,26 @@ it.effect("verifies Claude's funding for the actual destination and active login
             apiKeySource,
             apiProvider: "firstParty",
             slashCommands: [],
-            usage: {
-              rate_limits_available: true,
-              rate_limits:
-                overage === null
-                  ? {}
-                  : {
-                      extra_usage: {
-                        is_enabled: overage,
-                        monthly_limit: null,
-                        used_credits: null,
-                        utilization: null,
-                      },
-                    },
-            },
+            ...(reply === "without usage"
+              ? {}
+              : {
+                  usage: {
+                    rate_limits_available: true,
+                    rate_limits:
+                      reply === "unread limits"
+                        ? null
+                        : overage === null
+                          ? {}
+                          : {
+                              extra_usage: {
+                                is_enabled: overage,
+                                monthly_limit: null,
+                                used_credits: null,
+                                utilization: null,
+                              },
+                            },
+                  },
+                }),
           });
         },
       ).pipe(Effect.provideService(HostProcess.HomeDirectory, homePath));
@@ -175,6 +188,46 @@ it.effect("verifies Claude's funding for the actual destination and active login
     assert.equal(yield* funding(true), "metered");
     assert.equal(yield* funding(null), "unknown");
     assert.equal(yield* funding(false, "other@example.test"), "unknown");
+    // regression: AB#15580 an account Claude did not finish reading was refused as unfunded
+    const unanswered = { _tag: "AutoStartAccountUnanswered" } as const;
+    reply = "failed";
+    assert.include(yield* Effect.flip(funding(false)), unanswered);
+    for (const unread of ["without usage", "unread limits"] as const) {
+      reply = unread;
+      assert.include(yield* Effect.flip(funding(false)), unanswered);
+      assert.equal(yield* funding(false, "other@example.test"), "unknown");
+    }
+    reply = "complete";
+    const unstartable = PlatformError.systemError({
+      _tag: "PermissionDenied",
+      module: "ChildProcess",
+      method: "spawn",
+      description: "The settings worker cannot start.",
+    });
+    const noWorker = ChildProcessSpawner.make(() => Effect.fail(unstartable));
+    assert.include(
+      yield* funding(false).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noWorker),
+        Effect.flip,
+      ),
+      unanswered,
+    );
+    const workerStarts = yield* Queue.unbounded<void>();
+    const stalled = yield* funding(false).pipe(
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() =>
+          Queue.offer(workerStarts, undefined).pipe(Effect.andThen(Effect.never)),
+        ),
+      ),
+      Effect.flip,
+      Effect.forkChild,
+    );
+    for (let attempt = 0; attempt < 2; attempt++) {
+      yield* Queue.take(workerStarts);
+      yield* TestClock.adjust("30 seconds");
+    }
+    assert.include(yield* Fiber.join(stalled), unanswered);
     const savedWorkspace = {
       ...provider,
       auth: { ...provider.auth, workspaceId: "org-a" },
@@ -205,6 +258,12 @@ it.effect("verifies Claude's funding for the actual destination and active login
     assert.equal(yield* savedFunding, "unknown");
     yield* writeCredential("org-b", "member-a");
     assert.equal(yield* savedFunding, "unknown");
+    const credentialPath = path.join(homePath, ".credentials.json");
+    yield* fs.remove(credentialPath);
+    assert.equal(yield* savedFunding, "unknown");
+    // A folder in the file's place fails the read without saying the login is missing.
+    yield* fs.makeDirectory(credentialPath);
+    assert.include(yield* Effect.flip(savedFunding), unanswered);
     const filename = path.join(cwd, ".claude", "settings.local.json");
     for (const local of [
       { env: { ANTHROPIC_BASE_URL: "https://gateway.example.test" } },
@@ -214,7 +273,7 @@ it.effect("verifies Claude's funding for the actual destination and active login
       yield* fs.writeFileString(filename, JSON.stringify(local));
       assert.equal(yield* funding(false), "unknown");
     }
-    assert.equal(probes, 8);
+    assert.equal(probes, 13);
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
@@ -722,9 +781,8 @@ it.effect("says a funding check that ran out of time gave no answer", () =>
     yield* Deferred.await(asked);
     yield* TestClock.adjust("1 minute");
     assert.include(yield* Fiber.join(check), {
-      _tag: "WorkspaceFundingUnanswered",
-      probe: "claude_workspace",
-      reason: "timeout",
+      _tag: "AutoStartAccountUnanswered",
+      detail: "its claude_workspace check gave no answer (timeout).",
     });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

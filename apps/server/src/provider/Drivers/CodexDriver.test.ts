@@ -228,7 +228,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           accessToken: workspaceChange ? workspaceToken("workspace-A") : "dummy-owned-access",
           refreshToken: "dummy-refresh",
           expiresAt: Number.MAX_SAFE_INTEGER,
-          earliestRefreshAt: null,
+          earliestRefreshAt: null as number | null,
           scopes: ["chatgpt.tokens.use.direct"],
           subject: "test-user",
           email,
@@ -501,6 +501,28 @@ it.layer(layerTest)("CodexDriver", (it) => {
             );
           }
         }
+        // Only a sign-in that cannot pay refuses; a renewal that failed says nothing about it.
+        const fundingWith = Effect.fnUntraced(function* (saved: Partial<typeof connection>) {
+          const tokens = yield* encodeCredentials({
+            ...connection,
+            accessToken: workspaceToken("workspace-A"),
+            ...saved,
+          });
+          yield* store.set(new TextEncoder().encode(tokens));
+          return yield* instance.fundingForWorkspace!({
+            provider: included,
+            cwd: sharedHome,
+            model: "gpt-5.4",
+          });
+        });
+        expect(yield* fundingWith({})).toBe("included");
+        expect(yield* fundingWith({ scopes: [] })).toBe("unknown");
+        expect(
+          yield* Effect.flip(
+            fundingWith({ expiresAt: 0, earliestRefreshAt: Number.MAX_SAFE_INTEGER }),
+          ),
+        ).toMatchObject({ _tag: "AutoStartAccountUnanswered" });
+        yield* store.set(new TextEncoder().encode(json));
         expect(restored.runtimePaths?.homePath).toBe(sharedHome);
         expect(restored.runtimePaths?.shadowHomePath).toContain(
           NodePath.join("providers", "codex", instanceId, "shadow"),
@@ -1816,7 +1838,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
           model: "gpt-6.2-sol",
           provider,
         }).pipe(Effect.flip),
-      ).toMatchObject({ _tag: "WorkspaceFundingUnanswered", probe: "codex_client" });
+      ).toMatchObject({
+        _tag: "AutoStartAccountUnanswered",
+        detail: "its codex_client check gave no answer (probe_failed).",
+      });
     }).pipe(
       Effect.provideService(
         ChildProcessSpawner.ChildProcessSpawner,

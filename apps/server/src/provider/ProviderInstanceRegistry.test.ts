@@ -16,6 +16,7 @@ import {
   secretReferencesInSettings,
   SettingsSecretValue,
 } from "@t3tools/contracts/settingsSecretValue";
+import { usageAccountKey } from "@t3tools/provider-core/server/usageLimits";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CodexInstallation from "./CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "./CodexManagedTokenBroker.ts";
@@ -862,10 +863,10 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
     return { homePath };
   });
 
-  const openTokenAccount = Effect.fn("ProviderInstanceRegistry.test.openTokenAccount")(function* (
+  const makeClaudeAccount = Effect.fn("ProviderInstanceRegistry.test.makeClaudeAccount")(function* (
     homePath: string,
     name: string,
-    token: string,
+    token?: string,
   ) {
     const id = ProviderInstanceId.make(name);
     const { registry } = yield* makeProviderInstanceRegistry<ClaudeDriverEnv>({
@@ -875,7 +876,9 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
           driver: ClaudeDriver.driverKind,
           enabled: true,
           environment: [
-            { name: "CLAUDE_CODE_OAUTH_TOKEN", value: token, sensitive: true },
+            ...(token === undefined
+              ? []
+              : [{ name: "CLAUDE_CODE_OAUTH_TOKEN", value: token, sensitive: true }]),
             // Let the test deadline bound both probes on a busy Windows runner.
             { name: "T3CODE_CLAUDE_PROBE_TIMEOUT_MS", value: "180000", sensitive: false },
           ],
@@ -883,10 +886,49 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         },
       },
     });
-    const instance = yield* registry.getInstance(id);
-    const snapshot = yield* instance!.snapshot.refresh;
-    return { instance: instance!, snapshot };
+    return (yield* registry.getInstance(id))!;
   });
+
+  const openTokenAccount = Effect.fn("ProviderInstanceRegistry.test.openTokenAccount")(function* (
+    homePath: string,
+    name: string,
+    token: string,
+  ) {
+    const instance = yield* makeClaudeAccount(homePath, name, token);
+    const snapshot = yield* instance.snapshot.refresh;
+    return { instance, snapshot };
+  });
+
+  // regression: AB#15580 a `.claude.json` Claude was rewriting was taken for another account
+  it.live("leaves a browser login's funding unanswered while its account cannot be read", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { homePath } = yield* setupTokenFixture;
+      const instance = yield* makeClaudeAccount(homePath, "browser_account");
+      const snapshot = yield* instance.snapshot.getSnapshot;
+      const funding = (workspaceId: string) =>
+        instance.fundingForWorkspace!({
+          cwd: homePath,
+          model: "claude-sonnet-4-6",
+          provider: {
+            ...snapshot,
+            auth: { status: "authenticated", workspaceId },
+            usageLimits: {
+              checkedAt: snapshot.checkedAt,
+              windows: [],
+              accountKey: usageAccountKey("browser")!,
+            },
+          },
+        });
+      expect(yield* funding("another-org")).toBe("unknown");
+
+      yield* fs.writeFileString(path.join(homePath, ".claude.json"), '{"oauthAccount":');
+      expect(yield* Effect.flip(funding("browser-org"))).toMatchObject({
+        _tag: "AutoStartAccountUnanswered",
+      });
+    }).pipe(Effect.provide(layerTest)),
+  );
 
   it.live(
     "scopes provisional Claude usage to the setup token and server when tokenSource is absent",

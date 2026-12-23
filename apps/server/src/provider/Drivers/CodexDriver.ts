@@ -7,7 +7,7 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import type * as Signature from "effect/crypto/Signature";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import { unansweredFundingProbe } from "../autoProbe.ts";
+import { failAutoProbe } from "../autoProbe.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -600,9 +600,9 @@ export const CodexDriver: ProviderDriver<
       snapshot,
       fundingForWorkspace: (input) =>
         openClientIn(effectiveConfig.homePath, input.cwd).pipe(
-          Effect.catchCause(unansweredFundingProbe("codex_client")),
           Effect.flatMap((client) => codexWorkspaceFunding(client, input, processEnv)),
           Effect.scoped,
+          Effect.catchCause(failAutoProbe("codex_client")),
         ),
       snapshotForCwd,
       consumeResetCredit,

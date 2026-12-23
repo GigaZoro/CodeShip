@@ -225,6 +225,24 @@ export function usageLoginIdentity(
   };
 }
 
+/**
+ * Whether a read gave limits but not the account the provider names on them, so the account may be
+ * any login. A setup token never has a name, and a login without limits has none to give.
+ */
+export function usageAccountUnnamed(
+  driver: ProviderDriverKind,
+  limits: ServerProviderUsageLimits | undefined,
+  profileId: string | undefined,
+): boolean {
+  return (
+    usageIdentityFormats[driver] !== undefined &&
+    limits !== undefined &&
+    limits.unavailable?.reason !== "unsupported" &&
+    limits.accountKey === undefined &&
+    usageLoginIdentity(driver, limits, profileId).profileId === undefined
+  );
+}
+
 export function hasSupportedUsageLimits(
   driver: ProviderDriverKind,
   limits: ServerProviderUsageLimits,

@@ -19,9 +19,11 @@ import {
   type OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import { usageAccountUnnamed } from "@t3tools/contracts/providerUsageLimits";
 import type { ProviderWorkflowParticipation } from "@t3tools/contracts/providerWorkflow";
 import {
   AutoAccountCheckOfflineError,
+  AutoStartAccountUnanswered,
   makeProviderFailure,
 } from "@t3tools/provider-core/server/failure";
 import type { IdAllocatorV2 } from "@t3tools/provider-core/server/IdAllocator";
@@ -32,7 +34,7 @@ import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
 import * as Option from "effect/Option";
 import type { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
-import { AutoStartAccountUnanswered, type ProviderRegistry } from "../provider/ProviderRegistry.ts";
+import type { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import type { AccountRouting } from "./AccountRouting.ts";
 import {
   autoQuotaAccountBinding,
@@ -50,8 +52,6 @@ export class AutoQuotaFundingUnverified extends Schema.TaggedError<AutoQuotaFund
   "AutoQuotaFundingUnverified",
   { message: Schema.String, failure: Schema.optional(OrchestrationV2ProviderFailure) },
 ) {}
-
-const isAccountCheckUnanswered = Schema.is(AutoStartAccountUnanswered);
 
 export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInitializedRoute")(
   function* (input: {
@@ -73,26 +73,23 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
         message: "The initialized provider workspace is unknown.",
       });
     // Offline, every account fails its checks, so it is a lost connection to retry, not a refusal.
-    const failOnline = Effect.fn("AutoQuotaRouting.failOnline")(function* <E>(error: E) {
+    const failUnlessOffline = Effect.fnUntraced(function* (
+      error: AutoStartAccountUnanswered | AutoQuotaFundingUnverified,
+    ) {
       const isOnline = yield* NetworkProbe;
-      if (!(yield* isOnline)) return yield* new AutoAccountCheckOfflineError({ instanceId });
-      return yield* Effect.fail(error);
+      return yield* (yield* isOnline) ? error : new AutoAccountCheckOfflineError({ instanceId });
     });
     const observed = input.registry.observeAutoStartAccount
-      ? yield* input.registry.observeAutoStartAccount(instanceId).pipe(
-          Effect.catchTags({
-            AutoStartAccountUnanswered: (unanswered) => Effect.succeed(unanswered),
-          }),
-        )
+      ? yield* input.registry
+          .observeAutoStartAccount(instanceId)
+          .pipe(Effect.catchTags({ AutoStartAccountUnanswered: failUnlessOffline }))
       : null;
-    if (!observed || isAccountCheckUnanswered(observed)) {
-      return yield* failOnline(
-        observed ??
-          new AutoQuotaFundingUnverified({
-            message: "Auto could not verify the active provider account.",
-          }),
+    if (!observed)
+      return yield* failUnlessOffline(
+        new AutoQuotaFundingUnverified({
+          message: "Auto could not verify the active provider account.",
+        }),
       );
-    }
     const context = yield* input.accounts.quotaCandidateContext({
       projectId: input.projectId,
       cwd,
@@ -129,12 +126,20 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
       observed.usageLimits?.accountKey === undefined &&
       fingerprint !== undefined &&
       current.usageLimits?.credentialFingerprint === fingerprint;
+    // An account the read could not name may still be the chosen one, so only its owner check refuses.
+    const unnamed =
+      !matchesEntitlement &&
+      usageAccountUnnamed(observed.driver, observed.usageLimits, observed.auth.profileId);
     const owner =
-      matchesEntitlement &&
-      (decision.accountBinding !== undefined || legacyCredential) &&
+      (unnamed ||
+        (matchesEntitlement && (decision.accountBinding !== undefined || legacyCredential))) &&
       input.registry.confirmAutoCredentialOwner
-        ? yield* input.registry.confirmAutoCredentialOwner(observed)
+        ? yield* input.registry
+            .confirmAutoCredentialOwner(observed)
+            .pipe(Effect.catchTags({ AutoStartAccountUnanswered: failUnlessOffline }))
         : undefined;
+    if (unnamed && owner !== false)
+      return yield* failUnlessOffline(new AutoStartAccountUnanswered({}));
     const binding =
       legacyCredential && owner === true ? observedBinding : (decision.accountBinding ?? null);
     const modelIncludesFunding =
@@ -159,11 +164,9 @@ export const verifyInitializedAutoRoute = Effect.fn("AutoQuotaRouting.verifyInit
       const actual =
         input.registry.observeAutoStartFunding === undefined
           ? "unknown"
-          : yield* input.registry.observeAutoStartFunding({ provider: current, cwd, model }).pipe(
-              Effect.catchTags({
-                AutoStartAccountUnanswered: (unanswered) => failOnline(unanswered),
-              }),
-            );
+          : yield* input.registry
+              .observeAutoStartFunding({ provider: current, cwd, model })
+              .pipe(Effect.catchTags({ AutoStartAccountUnanswered: failUnlessOffline }));
       funding.set(instanceId, new Map([[model, actual]]));
     }
     const recoveries = autoQuotaCapacities({

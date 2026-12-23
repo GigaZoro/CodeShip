@@ -1,8 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
@@ -16,6 +18,8 @@ import * as Layer from "effect/Layer";
 import {
   claudeKeychainService,
   claudeCredentialPayer,
+  confirmClaudeCredentials,
+  readClaudeCredentials,
   parseClaudeLoginExpiry,
   readClaudeLoginExpiry,
 } from "./claudeLoginExpiry.ts";
@@ -80,7 +84,12 @@ describe("parseClaudeLoginExpiry", () => {
   });
 });
 
-const keychain = (reply: { readonly stdout: string; readonly code: number } | "hang") => {
+const keychain = (
+  reply:
+    | { readonly stdout: string; readonly code: number }
+    | { readonly spawnError: "NotFound" | "PermissionDenied" }
+    | "hang",
+) => {
   const requests: Array<ReadonlyArray<unknown>> = [];
   const spawner = ChildProcessSpawner.make((command) => {
     if (!ChildProcess.isStandardCommand(command)) {
@@ -94,6 +103,16 @@ const keychain = (reply: { readonly stdout: string; readonly code: number } | "h
       );
     }
     requests.push([command.command, ...command.args]);
+    if (reply !== "hang" && "spawnError" in reply) {
+      return Effect.fail(
+        PlatformError.systemError({
+          _tag: reply.spawnError,
+          module: "ChildProcess",
+          method: "spawn",
+          description: "`security` did not start.",
+        }),
+      );
+    }
     return Effect.succeed(
       ChildProcessSpawner.makeHandle({
         pid: ChildProcessSpawner.ProcessId(900_000_301),
@@ -139,6 +158,51 @@ const read = (input: {
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, input.spawner),
     Effect.provide(platform(input.os)),
   );
+
+it.effect("confirms a saved login only from a Keychain that answered", () =>
+  withConfigDir((configDir) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const saved = login({ organizationUuid: "older-login" });
+      yield* fileSystem.writeFileString(path.join(configDir, ".credentials.json"), saved);
+      const confirm = (reply: Parameters<typeof keychain>[0]) =>
+        confirmClaudeCredentials({ configDir, claudeConfigDirEnv: undefined }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, keychain(reply).spawner),
+          Effect.provide(platform("darwin")),
+        );
+      assert.deepEqual(yield* confirm({ stdout: "", code: 44 }), Option.some(saved));
+
+      const hanging = yield* confirm("hang").pipe(Effect.flip, Effect.forkChild);
+      yield* TestClock.adjust("5 seconds");
+      assert.isTrue(Cause.isTimeoutError(yield* Fiber.join(hanging)));
+
+      // A host without the tool has no Keychain login; a tool that could not start says nothing.
+      assert.deepEqual(yield* confirm({ spawnError: "NotFound" }), Option.some(saved));
+      assert.include(yield* Effect.flip(confirm({ spawnError: "PermissionDenied" })), {
+        _tag: "PlatformError",
+      });
+    }),
+  ).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("tells a missing saved login from one it could not read", () =>
+  withConfigDir((configDir) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const store = { configDir, claudeConfigDirEnv: undefined };
+      assert.isTrue(Option.isNone(yield* confirmClaudeCredentials(store)));
+
+      // A folder in the file's place fails the read without saying the login is missing.
+      yield* fileSystem.makeDirectory(path.join(configDir, ".credentials.json"));
+      assert.include(yield* Effect.flip(confirmClaudeCredentials(store)), {
+        _tag: "PlatformError",
+      });
+      assert.isTrue(Option.isNone(yield* readClaudeCredentials(store)));
+    }),
+  ).pipe(Effect.scoped, Effect.provide(Layer.merge(platform("linux"), NodeServices.layer))),
+);
 
 describe("readClaudeLoginExpiry", () => {
   it.effect("reads the Keychain item named for the config folder on macOS", () =>

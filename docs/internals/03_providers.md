@@ -131,7 +131,10 @@ Declare `included` only when the executable account or model can use its
 allowance without falling through to paid usage. Leave funding unknown when a login, model
 name or quota reading does not establish this. If the destination can select a different payer,
 set `auth.fundingScope` to `workspace` and implement `fundingForWorkspace` on the instance.
-Auto calls it with the actual launch directory and model before choosing the account.
+Auto calls it with the actual launch directory and model before choosing the account, and again,
+like `confirmCredentialOwner`, before the first prompt. There a "no" or `unknown` refuses the
+account for good, so a check that timed out or could not be read fails with
+`AutoStartAccountUnanswered` instead: nothing is sent, and the turn is retried a few times.
 ACP agents can declare funding for each model
 through `_meta["t3.codes/funding"]` on its model entry or model-select choice. That declaration
 must hold across the workspaces where the instance advertises it.

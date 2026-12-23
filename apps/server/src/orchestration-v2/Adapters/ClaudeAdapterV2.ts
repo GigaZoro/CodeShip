@@ -178,6 +178,7 @@ import {
   allClaudeEnvEntriesMatch,
   classifyClaudeStreamedOverageFunding,
   classifyClaudeUsageFunding,
+  isClaudeUsageUnread,
   hasConflictingClaudeEnvOverride,
   hasNonEmptyClaudeEnvEntry,
   hasUnsafeClaudeEnvironment,
@@ -185,7 +186,11 @@ import {
   isClaudeOverageMetered,
   type ClaudeHost,
 } from "../../provider/claudeFunding.ts";
-import { claudeCredentialPayer, readClaudeCredentials } from "../../provider/claudeLoginExpiry.ts";
+import { AUTO_START_CHECK_TIMEOUT } from "../../provider/autoProbe.ts";
+import {
+  claudeCredentialPayer,
+  confirmClaudeCredentials,
+} from "../../provider/claudeLoginExpiry.ts";
 import { claudeOAuthTokenProfileId } from "../../provider/claudeOAuthToken.ts";
 import { CLAUDE_MODEL_FAMILIES, claudeUsageWindowScope } from "@t3tools/shared/usageLimits";
 import { compareSemverVersions } from "@t3tools/shared/semver";
@@ -336,6 +341,7 @@ import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import {
+  AutoStartAccountUnanswered,
   makeProviderFailure,
   makeProviderRetryTurnItem,
   promptNotSentFailure,
@@ -1177,6 +1183,7 @@ export async function readClaudeSessionFunding(
   const usage = await query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({
     skipBehaviors: true,
   });
+  if (isClaudeUsageUnread(usage)) throw new AutoStartAccountUnanswered({});
   return classifyClaudeUsageFunding(usage, expected.usageLimits, nowMs) === "included";
 }
 
@@ -2439,19 +2446,20 @@ export const layerQueryRunner: Layer.Layer<
         !hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN") &&
         !hasNonEmptyClaudeEnvEntry(launchEnv, "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR") &&
         !hasNonEmptyClaudeEnvEntry(launchEnv, "ANTHROPIC_API_KEY")
-          ? readClaudeCredentials({
+          ? confirmClaudeCredentials({
               configDir: explicitConfigDir
                 ? path.resolve(options.cwd ?? home, explicitConfigDir)
                 : path.join(home, ".claude"),
               claudeConfigDirEnv: explicitConfigDir,
             }).pipe(
               Effect.map(Option.map(claudeCredentialPayer)),
+              Effect.mapError((cause) => queryRunnerError(cause, "getWorkspaceFunding")),
               Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
               Effect.provideService(FileSystem.FileSystem, fileSystem),
               Effect.provideService(Path.Path, path),
             )
           : Effect.succeed(Option.none<ReturnType<typeof claudeCredentialPayer>>());
-      const openedPayer = Option.getOrUndefined(yield* observePayer);
+      const openedPayer = yield* Effect.result(observePayer);
       const queryRuntime = yield* Effect.uninterruptibleMask((restore) =>
         Effect.try({
           try: () =>
@@ -2734,31 +2742,31 @@ export const layerQueryRunner: Layer.Layer<
               }),
             ),
           ),
-        readWorkspaceFunding: (expected, fundingOptions) =>
-          Effect.all([
-            fundingOptions?.apiCreditKey !== undefined
-              ? Effect.succeed(Option.none<ReturnType<typeof claudeCredentialPayer>>())
-              : observePayer,
-            DateTime.now,
-          ]).pipe(
-            Effect.flatMap(([current, now]) =>
-              Effect.tryPromise({
-                try: () =>
-                  readClaudeSessionFunding(
-                    queryRuntime,
-                    options.env,
-                    expected,
-                    {
-                      opened: openedPayer,
-                      current: Option.getOrUndefined(current),
-                    },
-                    DateTime.toEpochMillis(now),
-                    { ...fundingOptions, host: { home, platform } },
-                  ),
-                catch: (cause) => queryRunnerError(cause, "getWorkspaceFunding"),
-              }),
-            ),
-          ),
+        readWorkspaceFunding: Effect.fn("readWorkspaceFunding")(function* (
+          expected: ProviderAdapter.ProviderWorkspaceFundingAccount,
+          fundingOptions?: { readonly apiCreditKey?: string },
+        ) {
+          const credential =
+            fundingOptions?.apiCreditKey === undefined
+              ? {
+                  opened: Option.getOrUndefined(yield* Effect.fromResult(openedPayer)),
+                  current: Option.getOrUndefined(yield* observePayer),
+                }
+              : undefined;
+          const now = yield* DateTime.now;
+          return yield* Effect.tryPromise({
+            try: () =>
+              readClaudeSessionFunding(
+                queryRuntime,
+                options.env,
+                expected,
+                credential,
+                DateTime.toEpochMillis(now),
+                { ...fundingOptions, host: { home, platform } },
+              ),
+            catch: (cause) => queryRunnerError(cause, "getWorkspaceFunding"),
+          });
+        }),
         readExecutionProfile: Effect.tryPromise({
           try: () => readClaudeExecutionProfile(queryRuntime),
           catch: (cause) => queryRunnerError(cause, "getExecutionProfile"),
@@ -18059,7 +18067,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   : undefined;
                 const included = liveFunding
                   ? yield* liveFunding(account, fundingOptions).pipe(
-                      Effect.timeout("8 seconds"),
+                      Effect.timeout(AUTO_START_CHECK_TIMEOUT),
                       Effect.tapError((cause) =>
                         Effect.logWarning(
                           "orchestration-v2.claude-workspace-funding-check-failed",
@@ -18070,7 +18078,13 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                           },
                         ),
                       ),
-                      Effect.orElseSucceed(() => false),
+                      Effect.mapError(() =>
+                        ProviderAdapter.executionProfileRefusal(
+                          CLAUDE_PROVIDER,
+                          turnInput,
+                          new AutoStartAccountUnanswered({}),
+                        ),
+                      ),
                     )
                   : false;
                 if (!included)

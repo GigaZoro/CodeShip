@@ -7,6 +7,7 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Cache from "effect/Cache";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -20,11 +21,13 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import type * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
-import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
+import { FetchHttpClient, HttpClient, HttpClientError, HttpClientRequest } from "effect/http";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
+import { AutoStartAccountUnanswered } from "@t3tools/provider-core/server/failure";
+import { failAutoProbe, unansweredAutoProbe } from "./autoProbe.ts";
 import {
   clampPercent,
   makeUnavailableUsageLimits,
@@ -49,6 +52,15 @@ const UPDATE_MESSAGE = `Update Antigravity to ${ANTIGRAVITY_USAGE_MIN_VERSION} o
 const SIGN_IN_MESSAGE = "Sign in with Google to see Antigravity limits.";
 const FAILED_MESSAGE = "Could not read Antigravity limits. Refresh provider status to retry.";
 const BUSINESS_MESSAGE = "Limits are not available for Antigravity business sign-ins yet.";
+
+/** Whether a failed owner lookup rules the sign-in out: it holds no usable token, or Google refused it. */
+const refusesSignIn = (error: unknown) => {
+  if (Cause.isNoSuchElementError(error)) return true;
+  if (!HttpClientError.isHttpClientError(error) || error.reason._tag !== "StatusCodeError")
+    return false;
+  const { status } = error.reason.response;
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+};
 
 const UsageBucket = Schema.Struct({
   id: Schema.String,
@@ -216,6 +228,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         readonly account: string;
         readonly confirmed: boolean;
         readonly resolved: boolean;
+        readonly unanswered: boolean;
         readonly refreshAt: number;
       }
     | undefined;
@@ -233,35 +246,33 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
 
   const hash = (text: string) =>
     digester.digest(Digest.sha256, new TextEncoder().encode(text)).pipe(Effect.map(Hex.encode));
-  const readCredential = Effect.fn("AntigravityUsageProbe.readCredential")(
-    function* () {
-      if (!tokenFiles) return undefined;
-      const profileDirectory = input.profileDirectory;
-      const startedGeneration = generation;
-      let contents = "";
-      for (const tokenFile of tokenFiles) {
-        contents = yield* fs
-          .readFileString(path.join(profileDirectory, "antigravity-acp", tokenFile))
-          .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
-        if (contents.trim()) break;
-      }
-      if (!contents.trim()) return undefined;
-      const token = yield* decodeTokenFile(contents).pipe(Effect.orElseSucceed(() => undefined));
-      // The access token in a 1.5.25 token rotates, so only the refresh token identifies it.
-      const refreshToken = token?.refresh_token ?? token?.token?.refresh_token;
-      const fingerprint = yield* hash(
-        refreshToken !== undefined
-          ? `${token?.client_id ?? ""}\0${refreshToken}\0${token?.project_id ?? ""}`
-          : `native-credential\0${contents}`,
-      );
-      return {
-        contents,
-        token,
-        key: { profileDirectory, fingerprint, generation: startedGeneration },
-      };
-    },
-    Effect.orElseSucceed(() => undefined),
-  );
+  /** The saved sign-in, or undefined when there is none. Fails when it could not be read. */
+  const readCredential = Effect.fn("AntigravityUsageProbe.readCredential")(function* () {
+    if (!tokenFiles) return undefined;
+    const profileDirectory = input.profileDirectory;
+    const startedGeneration = generation;
+    let contents = "";
+    for (const tokenFile of tokenFiles) {
+      contents = yield* fs
+        .readFileString(path.join(profileDirectory, "antigravity-acp", tokenFile))
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("")));
+      if (contents.trim()) break;
+    }
+    if (!contents.trim()) return undefined;
+    const token = yield* decodeTokenFile(contents).pipe(Effect.orElseSucceed(() => undefined));
+    // The access token in a 1.5.25 token rotates, so only the refresh token identifies it.
+    const refreshToken = token?.refresh_token ?? token?.token?.refresh_token;
+    const fingerprint = yield* hash(
+      refreshToken !== undefined
+        ? `${token?.client_id ?? ""}\0${refreshToken}\0${token?.project_id ?? ""}`
+        : `native-credential\0${contents}`,
+    );
+    return {
+      contents,
+      token,
+      key: { profileDirectory, fingerprint, generation: startedGeneration },
+    };
+  });
   type Credential = NonNullable<Effect.Success<ReturnType<typeof readCredential>>>;
   const isActiveProfile = (key: CredentialKey) =>
     key.profileDirectory === input.profileDirectory && key.generation === generation;
@@ -432,7 +443,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
     { key, contents }: Credential,
     refreshToken: string,
   ) {
-    if (input.authMethod !== "oauth-business") yield* Cache.get(quotas, key);
+    const usage = input.authMethod === "oauth-business" ? undefined : yield* Cache.get(quotas, key);
     const usageCopy = yield* fs.readFileString(usageTokenPath).pipe(Effect.orElseSucceed(() => ""));
     const now = yield* Clock.currentTimeMillis;
     for (const candidate of [usageCopy, contents]) {
@@ -443,7 +454,10 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         return Option.some<OwnerAccessToken>({ accessToken: token.access_token, validUntil });
       }
     }
-    return Option.none<OwnerAccessToken>();
+    // The next usage read can refresh the token; without usage reads, nothing here does.
+    return usage === undefined || usage.unavailable?.reason === "unsupported"
+      ? Option.none<OwnerAccessToken>()
+      : yield* new AutoStartAccountUnanswered({});
   });
   // "identity" (quota display and dedupe) keeps a resolved Google account until the credential
   // changes; "confirm" (Auto routing) re-checks that the credential still refreshes.
@@ -461,7 +475,16 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
           }
         : undefined;
     const runtimeRefreshToken = token?.token?.refresh_token;
-    const accessToken: Effect.Effect<Option.Option<OwnerAccessToken>> | undefined = client
+    const accessToken:
+      | Effect.Effect<
+          OwnerAccessToken,
+          | HttpClientError.HttpClientError
+          | Schema.SchemaError
+          | Cause.TimeoutError
+          | Cause.NoSuchElementError
+          | AutoStartAccountUnanswered
+        >
+      | undefined = client
       ? request(
           HttpClientRequest.post("https://oauth2.googleapis.com/token").pipe(
             HttpClientRequest.bodyUrlParams({ ...client, grant_type: "refresh_token" }),
@@ -470,16 +493,21 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
           Effect.flatMap(decodeTokenResponse),
           Effect.map(({ access_token }): OwnerAccessToken => ({ accessToken: access_token })),
           Effect.timeout("5 seconds"),
-          Effect.option,
         )
       : runtimeRefreshToken
-        ? refreshedAccessToken(credential, runtimeRefreshToken)
+        ? refreshedAccessToken(credential, runtimeRefreshToken).pipe(
+            Effect.flatMap(Effect.fromOption),
+          )
         : undefined;
-    if (!accessToken) return { account: key.fingerprint, confirmed: false, resolved: false };
+    if (!accessToken)
+      return { account: key.fingerprint, confirmed: false, resolved: false, unanswered: false };
     const now = yield* Clock.currentTimeMillis;
     const previous = Equal.equals(cachedOwner?.key, key) ? cachedOwner : undefined;
-    if (previous && (previous.refreshAt > now || (purpose === "identity" && previous.resolved)))
-      return previous;
+    if (previous) {
+      const fresh = previous.refreshAt > now;
+      if (purpose === "identity" ? previous.resolved || fresh : fresh && !previous.unanswered)
+        return previous;
+    }
     const fallback = previous?.account ?? key.fingerprint;
     // `agy usage` omits the owner. The Google subject lets Auto recognize the same allowance on
     // different machines.
@@ -487,9 +515,9 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       readonly account: string;
       readonly resolved: boolean;
       readonly confirmed: boolean;
+      readonly unanswered: boolean;
       readonly validUntil?: number | undefined;
     } = yield* accessToken.pipe(
-      Effect.flatMap(Effect.fromOption),
       Effect.flatMap(({ accessToken, validUntil }) =>
         request(
           HttpClientRequest.get("https://www.googleapis.com/oauth2/v2/userinfo").pipe(
@@ -499,22 +527,34 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
           Effect.flatMap(decodeUserInfo),
           Effect.flatMap(({ id }) => hash(`google-account\0${id}`)),
           Effect.timeout("2 seconds"),
-          Effect.map((account) => ({ account, resolved: true, confirmed: true, validUntil })),
-          // A refresh that succeeded confirms the credential on its own; a runtime access token is
-          // confirmed only by Google accepting it, since it may outlive a revoked sign-in.
-          Effect.orElseSucceed(() => ({
-            account: fallback,
-            resolved: previous?.resolved === true,
-            confirmed: validUntil === undefined,
+          Effect.map((account) => ({
+            account,
+            resolved: true,
+            confirmed: true,
+            unanswered: false,
             validUntil,
           })),
+          // A refresh that succeeded confirms the credential on its own; a runtime access token is
+          // confirmed only by Google accepting it, since it may outlive a revoked sign-in.
+          Effect.catch((error) =>
+            Effect.succeed({
+              account: fallback,
+              resolved: previous?.resolved === true,
+              confirmed: validUntil === undefined,
+              unanswered: !refusesSignIn(error),
+              validUntil,
+            }),
+          ),
         ),
       ),
-      Effect.orElseSucceed(() => ({
-        account: fallback,
-        confirmed: false,
-        resolved: previous?.resolved === true,
-      })),
+      Effect.catch((error) =>
+        Effect.succeed({
+          account: fallback,
+          confirmed: false,
+          resolved: previous?.resolved === true,
+          unanswered: !refusesSignIn(error),
+        }),
+      ),
     );
     const settled = owner.confirmed && owner.resolved;
     // A confirmation by a runtime access token lasts no longer than that token.
@@ -526,6 +566,7 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
       account: owner.account,
       confirmed: owner.confirmed,
       resolved: owner.resolved,
+      unanswered: owner.unanswered,
       key,
       refreshAt,
     };
@@ -572,17 +613,31 @@ export const makeAntigravityUsageProbe = Effect.fn("makeAntigravityUsageProbe")(
         if (reading) return reading;
       }
       return yield* unavailable("probeFailed", FAILED_MESSAGE);
-    }),
-    confirmCredentialOwner: Effect.fn("AntigravityUsageProbe.confirmCredentialOwner")(function* (
-      expected: string,
-    ) {
-      const credential = yield* readCredential();
-      if (!credential || !isActiveProfile(credential.key)) return false;
-      const owner = yield* readOwner(credential, "confirm");
-      if (!owner.confirmed || owner.account !== expected) return false;
-      const current = yield* readCredential();
-      return isCurrent(credential.key, current?.key);
-    }),
+    }).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Antigravity's saved sign-in could not be read.", {
+          error: error._tag,
+        }).pipe(Effect.andThen(unavailable("probeFailed", FAILED_MESSAGE))),
+      ),
+    ),
+    confirmCredentialOwner: Effect.fn("AntigravityUsageProbe.confirmCredentialOwner")(
+      function* (expected: string) {
+        const credential = yield* readCredential();
+        if (!credential || !isActiveProfile(credential.key)) return false;
+        const owner = yield* readOwner(credential, "confirm");
+        // A row read before Google named the owner carries the credential's own hash.
+        const isExpected = expected === owner.account || expected === credential.key.fingerprint;
+        if (owner.confirmed && isExpected) {
+          const current = yield* readCredential();
+          return isCurrent(credential.key, current?.key);
+        }
+        // A login already known to belong to another account stays a refusal.
+        return owner.unanswered && (!owner.resolved || isExpected)
+          ? yield* unansweredAutoProbe("credential_owner", "no_owner")
+          : false;
+      },
+      Effect.catchCause(failAutoProbe("credential_owner")),
+    ),
     // Sign-out and sign-in remove the converted credential and the CLI's account cache with it.
     clear: Effect.sync(() => {
       generation++;
