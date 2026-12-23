@@ -20,11 +20,32 @@ describe("readShellScript", () => {
       ["git push"],
     ],
     ["past a wrapper's `--`", "env -- FOO=1 git push", ["git push"]],
+    [
+      "past the wrappers of util-linux",
+      "setsid ionice -c 3 -n 7 taskset 0x1 flock -w 5 /tmp/lock git push",
+      ["git push"],
+    ],
     ["a wrapper with nothing to run", "env; timeout 60", ["env", "timeout 60"]],
-    ["the body of a PowerShell try", "try { git push }", ["git push }"]],
     ["the program of a path", "/usr/local/bin/Git push", ["git push"]],
     ["a quoted Windows path", String.raw`"C:\Program Files\Git\git.exe" push`, ["git push"]],
     ["a bare Windows path", String.raw`C:\Git\git.exe push`, ["git push"]],
+    ["a program and its arguments on two lines", "git\\\n push", ["git push"]],
+    ["a wrapper that ends its line", "timeout\\\n 60 git push", ["git push"]],
+    ["a Windows folder before a separator", "cd C:\\a\\; git push", ["cd C:a/", "git push"]],
+    ["a Windows folder at the end of a line", "cd ..\\a\\\ngit push", ["cd ..a/", "git push"]],
+    ["a quoted Windows folder", 'git -C "C:\\a\\" push', ["git -C C:\\a/ push"]],
+    ["an escaped space, which ends no folder", "cat My\\ File; ls", ["cat My File", "ls"]],
+    ["the program xargs runs", "ls | xargs -I {} git push {}", ["ls", "git push {}"]],
+    [
+      "each program find runs",
+      "find . -exec git push {} + -exec sh -c 'git pull' \\;",
+      [
+        "find . -exec git push {} + -exec sh -c git pull ;",
+        "git push {}",
+        "sh -c git pull",
+        "git pull",
+      ],
+    ],
     [
       "words without their quotes",
       String.raw`git 'com'mit -m "a b" c\ d`,
@@ -41,10 +62,17 @@ describe("readShellScript", () => {
     ["-lc", "bash -lc 'cd app && git push'", ["cd app", "git push"]],
     ["options after -c", "bash -c -e 'git push'", ["git push"]],
     ["an option with a value", "bash -euo pipefail -c 'git push'", ["git push"]],
+    ["-c and an option with a value", "bash -oc pipefail 'git push'", ["git push"]],
+    ["two options with values", "bash -oO pipefail extglob -c 'git push'", ["git push"]],
     ["a disabled option", "bash +o posix -c 'git push'", ["git push"]],
     ["a long option with a value", "bash --rcfile x -c 'git push'", ["git push"]],
     ["-- before the script", "bash -c -- 'git push'", ["git push"]],
     ["a heredoc", "bash <<'EOF'\ngit push\nEOF", ["git push"]],
+    [
+      "a heredoc that keeps an escaped quote",
+      'bash <<EOF\necho \\"; git push\nEOF',
+      ['echo "', "git push"],
+    ],
     ["a here-string", "bash - <<< 'git push'", ["git push"]],
     ["a heredoc on another descriptor, which it does not run", "bash 3<<EOF\ngit push\nEOF", []],
     ["standard input with arguments", "bash -s one <<< 'git push'", ["git push"]],
@@ -58,6 +86,62 @@ describe("readShellScript", () => {
     const inner = readShellScript(input).commands.filter(({ shell }) => shell !== undefined);
 
     expect(inner.map(lineOf)).toEqual(lines);
+  });
+
+  it.each([
+    ["eval", "eval 'npm test; git push'", ["npm test", "git push"]],
+    ["eval, which joins its words", "eval npm test '&& git' push", ["npm test", "git push"]],
+    ["a trap", "trap -- 'git push' EXIT", ["git push"]],
+    ["a trap that is reset", "trap - EXIT; trap EXIT", []],
+  ])("reads the script of %s", (_name, input, lines) => {
+    const inner = readShellScript(input).commands.filter(({ shell }) => shell !== undefined);
+
+    expect(inner.map(lineOf)).toEqual(lines);
+  });
+
+  it.each([
+    ["a program in a variable", "$CMD push"],
+    ["a script in a variable", 'bash -c "$SCRIPT"'],
+    ["a script that a command prints", 'bash -c "$(cat deploy.sh)"'],
+    ["evaluated output", 'eval "$(ssh-agent)"'],
+    ["a script from a pipe", "echo 'git push' | bash"],
+    ["a subcommand from a pipe", "echo push | xargs git"],
+    ["a wrapper option it does not know", "flock lock -c 'git push'"],
+    ["a PowerShell block", "try { npm test } catch { git push }"],
+    ["a PowerShell block beside its command", "1..2 | %{git push}"],
+    ["a PowerShell array", "Write-Output @(git push)"],
+    ["a PowerShell assignment", "$null = git push"],
+  ])("says the list is incomplete for %s", (_name, input) => {
+    expect(readShellScript(input).incomplete).toBe(true);
+    expect(readCommands(locatedText(input)).incomplete).toBe(false);
+  });
+
+  it.each([
+    ["a program in a known folder", '"$HOME/bin/git" push'],
+    ["a script file", "bash deploy.sh"],
+    ["a script file as input", "bash -s one < deploy.sh"],
+    ["arguments from a pipe", "ls | xargs git add"],
+    ["braces in a word", "find . -name {a,b} -exec ls {} +; git show stash@{0}"],
+    ["a quoted block", "awk '{ print }' a; echo \"{ a\""],
+    ["a printed block", "echo { git push }"],
+  ])("says the list is complete for %s", (_name, input) => {
+    expect(readShellScript(input).incomplete).toBe(false);
+  });
+
+  it("gives each command in an indented, escaped heredoc its place in the input", () => {
+    const input = 'bash <<-EOF\n\tgit commit -m "\\$(date)"\n\t\tgit \\\n\tpush\n\tEOF';
+
+    const spelled = readShellScript(input).commands.map(
+      ({ span }) => span && input.slice(span.start, span.end),
+    );
+
+    expect(spelled).toEqual(["bash <<-EOF", 'git commit -m "\\$(date)"', "date", "git \\\n\tpush"]);
+  });
+
+  it("gives a program its indented heredoc without the tabs that start each line", () => {
+    const [python] = readShellScript("python3 <<-A\n\tif a:\n\t\tb\t# c\n\tA").commands;
+
+    expect(python?.redirects[0]?.target.value).toBe("if a:\nb\t# c\n");
   });
 
   it("lists a substitution once, though the outer shell and the script both spell it", () => {
@@ -324,6 +408,13 @@ describe("the cost of a hostile script", () => {
     ["heredocs", (n) => `${"cat <<A\nx\nA\n".repeat(n)}git push`],
     ["nested substitutions", (n) => `${"echo $(".repeat(n)}git push${")".repeat(n)}`],
     ["prefix commands", (n) => `${"sudo -u root ".repeat(n)}git push`],
+    ["open blocks in a group", (n) => `ls @(${"{ ".repeat(n * 2)}})`],
+    ["open groups in a word", (n) => `ls ${"@(".repeat(n * 2)}${")".repeat(n * 2)}`],
+    ["programs of find", (n) => `find . ${"-exec ".repeat(n)}`],
+    ["words of eval", (n) => `${"eval ".repeat(n)}git push`],
+    ["tabs in a heredoc", (n) => `bash <<-A\n${"a\t".repeat(n * 4)}git push\nA`],
+    ["quoted parts of a word", (n) => `bash -c ${`'a'"b"c`.repeat(n * 2)}`],
+    ["expansions in a heredoc", (n) => `bash <<A\n${"$a b ".repeat(n * 2)}\nA`],
     ["mixed unclosed openers", (n) => '"$(`"${('.repeat(n)],
     ["shells in the script of a shell", (n) => `${'bash -c "$('.repeat(n)}a${')"'.repeat(n)}`],
     ["shells beside each other", (n) => `${"bash -c 'git push';".repeat(n)}`],
@@ -377,7 +468,8 @@ describe.skipIf(isWindowsHost)("the same commands as bash", () => {
     ["a background job", "true & wait"],
     ["a redirect", "echo a > /dev/null 2>&1"],
   ];
-  // The parser ends a substitution too early after `\'` in `$'…'`, and reports the broken rest.
+  // The parser ends a substitution or an array too early after `\'` in `$'…'`, and reports the
+  // broken rest.
   const MISREAD_PRELUDE = "an ANSI-C string";
   const ARITHMETIC_HOST = "an arithmetic command that opens a subshell";
   const hosts: ReadonlyArray<readonly [string, (body: string) => string]> = [
@@ -543,6 +635,79 @@ describe.skipIf(isWindowsHost)("the same commands as bash", () => {
     const ran = compared.filter((script) => script.ran);
     expect(ran.length).toBeGreaterThan(100);
     expect(ran.filter(({ read }) => read === false)).toEqual([]);
+  });
+
+  type Deliver = (script: string, end: string) => string;
+  const quoted = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
+  const escaped = (text: string) => text.replace(/[\\$`]/gu, "\\$&");
+  const indented = (text: string) => text.replace(/^/gmu, "\t");
+  // Every way a shell is given a script. `end` closes a heredoc, so one can hold another.
+  const DELIVERIES: ReadonlyArray<readonly [string, Deliver]> = [
+    ["an argument", (script) => `bash -c ${quoted(script)}`],
+    ["an argument after an option's value", (script) => `bash -oc pipefail ${quoted(script)}`],
+    ["a here-string", (script) => `bash <<< ${quoted(script)}`],
+    ["a quoted heredoc", (script, end) => `bash <<'${end}'\n${script}\n${end}`],
+    ["an escaped heredoc", (script, end) => `bash <<${end}\n${escaped(script)}\n${end}`],
+    ["an expanded heredoc", (script, end) => `bash <<${end}\n${script}\n${end}`],
+    ["an indented heredoc", (script, end) => `bash <<-'${end}'\n${indented(script)}\n\t${end}`],
+    [
+      "an indented escaped heredoc",
+      (script, end) => `bash <<-${end}\n${indented(escaped(script))}\n\t${end}`,
+    ],
+    ["eval", (script) => `eval ${quoted(script)}`],
+    ["a trap", (script) => `(trap ${quoted(script)} EXIT)`],
+  ];
+  // What a backslash means here decides whether the push runs.
+  const BACKSLASH_SCRIPTS: ReadonlyArray<string> = [
+    ...["\\", "\\\\", "\\\\\\", "\\\\\\\\"].flatMap((slashes) => [
+      `echo a${slashes}\n${PUSH}`,
+      `echo "a ${slashes}$(${PUSH})"`,
+      `echo "a ${slashes}\`${PUSH}\`"`,
+      `echo a ${slashes}; ${PUSH}`,
+    ]),
+    `echo '$(${PUSH})'`,
+    `if [ -n "$(${PUSH})" ]; then :; fi`,
+    `git\\\n push origin main`,
+    `cat <<X\n\ta\n\tX\n${PUSH}\nX`,
+  ];
+
+  /** Scripts bash accepted, and that the reader could read. */
+  const disagreements = (compared: Awaited<ReturnType<typeof comparePushes>>) =>
+    compared.filter(({ finished, ran, read }) => finished && read !== "incomplete" && read !== ran);
+
+  it("reads a backslash as the shell that gets the script does, however it gets it", async () => {
+    const compared = await comparePushes(
+      BACKSLASH_SCRIPTS.flatMap((script) =>
+        DELIVERIES.map(([, deliver]) => deliver(script, "END")),
+      ),
+    );
+
+    expect(disagreements(compared)).toEqual([]);
+    const pushed = compared.filter(({ ran }) => ran).length;
+    expect(pushed).toBeGreaterThan(compared.length / 4);
+    expect(pushed).toBeLessThan(compared.length);
+  });
+
+  it("reads generated scripts as bash does, whichever two shells pass them on", async () => {
+    const pick = seededPick(1_812_802);
+    const leaf = () =>
+      pick([
+        pick(CLOSERS)[1](pick(["", " "])),
+        pick(preludes)[1],
+        pick(BACKSLASH_SCRIPTS),
+        inHost(pick(hosts)[1], pick(preludes)[1], pick([PUSH, `echo "${PUSH}"`])),
+      ]);
+    // Text that a heredoc expands reaches the shell changed, so what it runs is not in the input.
+    const unchanged = DELIVERIES.filter(([name]) => name !== "an expanded heredoc");
+    const deliver = (script: string, end: string) => pick(unchanged)[1](script, end);
+
+    const compared = await comparePushes(
+      Array.from({ length: 500 }, () => deliver(deliver(`${leaf()}\n${leaf()}`, "IN"), "OUT")),
+    );
+
+    expect(disagreements(compared)).toEqual([]);
+    const readable = compared.filter(({ finished, read }) => finished && read !== "incomplete");
+    expect(readable.length).toBeGreaterThan(350);
   });
 
   it("reads past generated conditionals exactly as bash does", async () => {

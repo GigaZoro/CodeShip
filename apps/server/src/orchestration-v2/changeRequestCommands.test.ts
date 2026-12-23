@@ -86,6 +86,14 @@ describe("isPushCommand", () => {
     "gh stack submit --auto",
     "cafe stack submit",
     "jj git push",
+    "git --git-dir /repo/.git --work-tree /repo push",
+    "git\\\n  push origin main",
+    'bash <<EOF\necho "\\$(git push)"\nEOF',
+    "trap 'git push' EXIT",
+    "find repos -maxdepth 1 -exec git -C {} push \\;",
+    "echo push | xargs git",
+    'G="git -C app"; $G push',
+    'echo "$(git push',
     "timeout -k5 60 git push origin main",
     'bash -lc "git push -u origin $(git branch --show-current)"',
     '/run/current-system/sw/bin/zsh -lc "git push -u origin main"',
@@ -125,12 +133,11 @@ describe("isPushCommand", () => {
     'cat <<\\EOF\nbash -lc "git push origin main"\nEOF',
     "bash -lc 'echo $0' git push",
     "bash -lc 'echo \"$@\"' _ \\; git push",
+    "bash <<EOF\necho a\\\\\ngit push\nEOF",
+    'echo "$(date',
+    'bash -c "$SCRIPT"',
   ])("finds no push in %j", (input) => {
     expect(isPushCommand(input)).toBe(false);
-  });
-
-  it("counts a command it cannot read to the end as a push", () => {
-    expect(isPushCommand('echo "$(date')).toBe(true);
   });
 });
 
@@ -394,6 +401,38 @@ describe("changeRequestsCreatedBy", () => {
       output: "https://github.com/owner/repository/pull/140\n",
       linked: [140],
     },
+    {
+      name: "a listing after the create command of a script that breaks off",
+      input: "gh pr create --fill; gh pr list; echo $(",
+      output: "https://github.com/owner/repository/pull/140\n",
+      linked: [],
+    },
+    {
+      name: "a pull request looked up by its number before another is created",
+      input: "gh pr view 12 --json url -q .url; gh pr create --fill",
+      output:
+        "https://github.com/owner/repository/pull/12\nhttps://github.com/owner/repository/pull/140\n",
+      linked: [140],
+    },
+    {
+      name: "an open merge request that was updated",
+      input: "glab mr update --title x || glab mr create --fill",
+      output: "https://gitlab.com/owner/repository/-/merge_requests/140\n",
+      linked: [],
+    },
+    {
+      name: "an open merge request that was commented on",
+      input: "glab mr note -m x || glab mr create --fill",
+      output: "https://gitlab.com/owner/repository/-/merge_requests/140\n",
+      linked: [],
+    },
+    {
+      name: "a merge request created and then updated",
+      input: "glab mr create --fill && glab mr update --title x",
+      output:
+        "https://gitlab.com/owner/repository/-/merge_requests/140\nhttps://gitlab.com/owner/repository/-/merge_requests/140\n",
+      linked: [140],
+    },
   ])("links what the command created: $name", ({ input, output, linked }) => {
     expect(createdNumbers(input, output)).toEqual(linked);
   });
@@ -474,8 +513,38 @@ describe("PowerShell commands", () => {
     ["a quoted folder that ends in a backslash", 'cd "C:\\repo\\"; git push origin main'],
     ["a hash literal", "$h = @{ a = 1; b = 2 }; git push"],
     ["a type", "[Console]::OutputEncoding = [Text.Encoding]::UTF8; git push origin main"],
+    ["a catch", "try { npm test } catch { git push }"],
+    ["a finally", "try { npm test } finally { git push }"],
+    ["a multi-line catch", "try {\n  npm test\n} catch {\n  git push\n}"],
+    ["a loop over a pipe", "1..3 | ForEach-Object { git push }"],
+    ["a loop's short name", "1..3 | % {git push}"],
+    ["a loop without spaces", "1..3 | %{git push}"],
+    ["a remote block", "Invoke-Command { git push }"],
+    ["a called block", "& { git push }"],
+    ["a while loop", "while ($true) { git push; break }"],
+    ["a switch", "switch ($x) { a { git push } }"],
+    ["an array", "@(git push)"],
+    ["a captured array", "$x = @(git push 2>&1)"],
+    ["a captured output", "$x = git push 2>&1"],
+    ["a discarded output", "$null = git push"],
+    ["a cast", "[void](git push)"],
+    ["a bare folder that ends in a backslash", "Push-Location C:\\repo\\; git push; Pop-Location"],
+    ["a relative folder that ends in a backslash", "cd ..\\repo\\; git push"],
+    ["a nested folder that ends in a backslash", "cd apps\\web\\; git push"],
+    ["a folder at the end of a line", "cd C:\\repo\\\ngit push"],
+    ["a folder of git", "git -C C:\\repo\\ push"],
+    ["a quoted folder of git", 'git -C "C:\\repo\\" push'],
+    ["two quoted folders", 'cd "C:\\a\\"; git push; cd "C:\\b\\"'],
   ])("finds a push: %s", (_name, input) => {
     expect(isPushCommand(input)).toBe(true);
+  });
+
+  it.each([
+    ["a block", "Get-ChildItem | ForEach-Object { $_.Name }"],
+    ["an assignment", "$branch = git branch --show-current"],
+    ["a folder", "cd C:\\repo\\; git status"],
+  ])("finds no push: %s", (_name, input) => {
+    expect(isPushCommand(input)).toBe(false);
   });
 
   it.each([
@@ -491,10 +560,32 @@ describe("PowerShell commands", () => {
     ["a backtick at the line end", 'gh pr create `\n  --title "a" `\n  --body "b"'],
     ["a subexpression", 'gh pr create --title "Fix $($x.Name)" --body "b"'],
     ["a quote escaped by a backtick", 'gh pr create --title "a" --body "say `"hi`" now"'],
+    ["a try", "try { gh pr create --fill } catch { throw }"],
+    ["a finally", "try { npm test } catch { } finally { gh pr create --fill }"],
+    ["a loop over a pipe", "1..1 | ForEach-Object { gh pr create --fill }"],
+    ["a captured output", "$u = gh pr create --fill; gh pr view $u --json url -q .url"],
+    ["a captured array", "$u = @(gh pr create --fill); $u"],
+    ["a folder that ends in a backslash", "cd C:\\repo\\; gh pr create --fill"],
   ])("links a pull request: %s", (_name, input) => {
     expect(createdNumbers(input, CREATED)).toEqual([140]);
   });
 });
+
+it.each([
+  ["in a block", "try { gh pr view --json url -q .url } catch { gh pr create --fill }"],
+  ["in a variable", "$u = gh pr view --json url --jq .url; if (!$u) { gh pr create --fill }; $u"],
+])("does not link an open pull request PowerShell shows %s", (_name, input) => {
+  expect(createdNumbers(input, CREATED)).toEqual([]);
+});
+
+it.each(["gh pr create --fill", "gh pr create --fill || gh pr view --json url -q .url"])(
+  "does not link the pull request %s found open",
+  (input) => {
+    const error = 'a pull request for branch "x" into branch "main" already exists:\n';
+
+    expect(createdNumbers(input, `${error}${CREATED}${CREATED}`)).toEqual([]);
+  },
+);
 
 describe("the cost of a hostile script", () => {
   const REPEATS = 20_000;
@@ -516,6 +607,19 @@ describe("the cost of a hostile script", () => {
     ["mentions of one variable", `a=$(gh pr list); ${"b=$a;".repeat(REPEATS)} gh pr create`],
     ["options of git", `git ${"-c a ".repeat(REPEATS)}pull; gh pr create`],
     ["a script that breaks off", `${"gh pr create; ".repeat(REPEATS)}$(`],
+    [
+      "lookups before a script that breaks off",
+      `${"gh pr view -q ".repeat(REPEATS)}; gh pr create $(`,
+    ],
+    [
+      "one long lookup",
+      `gh pr view ${"-q u".repeat(REPEATS)} ${"-q ur ".repeat(REPEATS)}; gh pr create`,
+    ],
+    ["options in one word", `gh pr view ${"-q".repeat(REPEATS * 5)}; gh pr create`],
+    [
+      "numbers in a comment on a pull request",
+      `gh pr comment ${"1a ".repeat(REPEATS)}; gh pr create`,
+    ],
   ])("stays within a linear CPU budget: %s", (_name, input) => {
     const before = process.cpuUsage();
     isPushCommand(input);
@@ -528,6 +632,7 @@ describe("the cost of a hostile script", () => {
 
 describe.skipIf(isWindowsHost)("create commands that bash runs", () => {
   const LIST = "gh pr list --head feat --json url --jq '.[].url'";
+  const VIEW = "gh pr view --json url -q .url";
   const COUNT = "gh pr list --head feat --json number --jq length";
   /** `prints`: the script may print what it captured, so a URL in its output proves nothing. */
   const CREATE_SCRIPTS: ReadonlyArray<
@@ -635,6 +740,24 @@ describe.skipIf(isWindowsHost)("create commands that bash runs", () => {
       `bash -c 'echo "$1"; true' _ "$(${LIST})"; [ -n "$(${LIST})" ] || gh pr create --fill`,
       "prints",
     ],
+    ["an open one shown", `${VIEW} || gh pr create --fill`, "prints"],
+    [
+      "an open one shown by jq",
+      'gh pr view --json number,url | jq -r .url; [ -n "$OPEN_PR" ] || gh pr create --fill',
+      "prints",
+    ],
+    ["an open one edited", "gh pr edit --title x || gh pr create --fill", "prints"],
+    ["an open one commented on", "gh pr comment --body x || gh pr create --fill", "prints"],
+    ["an open one shown to nobody", `${VIEW} >/dev/null 2>&1 || gh pr create --fill`, "silent"],
+    ["a list shown to nobody", `${LIST} >/dev/null; gh pr create --fill`, "silent"],
+    ["an open one read by a guard", `[ -n "$(${VIEW})" ] || gh pr create --fill`, "silent"],
+    [
+      "the state of an open one",
+      "gh pr view --json state -q .state || gh pr create --fill",
+      "silent",
+    ],
+    ["the created one shown", `gh pr create --fill && ${VIEW}`, "silent"],
+    ["the created one edited", "gh pr create --fill && gh pr edit --add-label x", "silent"],
     ["a listing after a failed create", `gh pr create --fill || ${LIST}`, "prints"],
     ["a here-string", `cat <<< "$(${LIST})"; gh pr create --fill`, "prints"],
   ];
@@ -644,6 +767,9 @@ describe.skipIf(isWindowsHost)("create commands that bash runs", () => {
     '  "pr create"*) [ -z "$OPEN_PR" ] || exit 1; echo https://github.com/owner/repository/pull/140;;',
     '  *"--jq length") if [ -n "$OPEN_PR" ]; then echo 1; else echo 0; fi;;',
     '  "pr list"*) [ -z "$OPEN_PR" ] || echo "$OPEN_PR";;',
+    '  "pr view"*url* | "pr edit"* | "pr comment"*)',
+    '    if [ -n "$OPEN_PR" ]; then echo "$OPEN_PR"; else exit 1; fi;;',
+    '  "pr view"*) [ -n "$OPEN_PR" ] || exit 1; echo OPEN;;',
     "  *) echo main;;",
     "esac",
   ].join("\n");
@@ -651,7 +777,7 @@ describe.skipIf(isWindowsHost)("create commands that bash runs", () => {
   const runScripts = (env: Record<string, string> = {}) =>
     runInBash(
       CREATE_SCRIPTS.map(([, script]) => script),
-      { gh: ghStub },
+      { gh: ghStub, jq: "cat" },
       env,
     );
 

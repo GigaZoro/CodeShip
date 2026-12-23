@@ -8,6 +8,7 @@ import {
   formatGeneratedBranchName,
   buildTemporaryWorktreeBranchName,
   flattenTemporaryWorktreeBranchName,
+  gitSubcommand,
   isBareGitConfig,
   isTemporaryWorktreeBranch,
   normalizeGitRemoteUrl,
@@ -113,6 +114,21 @@ describe("normalizeGitRemoteUrl", () => {
       "https://git.example.com/repo",
     );
     expect(normalizeGitRemoteUrl("/srv/git/Repo.git")).toBe("/srv/git/repo");
+  });
+});
+
+describe("gitSubcommand", () => {
+  it.each([
+    ["push origin main", "push"],
+    ["--no-pager -C ../repo -c user.name=push push", "push"],
+    ["--git-dir /repo/.git --work-tree /repo push", "push"],
+    ["--git-dir=/repo/.git --namespace push fetch", "fetch"],
+    ["--config-env http.extraHeader=TOKEN push", "push"],
+    ["--attr-source HEAD push", "push"],
+    ["--version", undefined],
+    ["-C push", undefined],
+  ])("reads git %s", (args, subcommand) => {
+    expect(gitSubcommand(args.split(" "))).toBe(subcommand);
   });
 });
 

@@ -4,6 +4,7 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import * as Predicate from "effect/Predicate";
 
+import { gitSubcommand } from "./git.ts";
 import {
   HTML_RENDER_TOOL_NAME,
   readHtmlRenderReference,
@@ -346,15 +347,6 @@ const SEARCH_ERROR_OUTPUT_RE =
   /^\s*(?:rg|grep|egrep|fgrep|git|fatal|error|zsh|bash|sh):|\b(?:invalid regex|regex parse error|permission denied|unrecognized option|unknown flag|unexpected argument)\b/im;
 const HARNESS_EXIT_HEADER_RE =
   /^(?:command\s+exited\s+with\s+(?:exit\s+)?code\s+\d+\.?|exited\s+with\s+exit\s+code\s+\d+\.?|no\s+output\s+from\s+the\s+command\.?|command\s+output:)\s*$/gim;
-const GIT_GLOBAL_VALUE_FLAGS = new Set([
-  "-C",
-  "-c",
-  "--git-dir",
-  "--work-tree",
-  "--namespace",
-  "--super-prefix",
-  "--config-env",
-]);
 
 function unwrapShellCommand(raw: string): string {
   const trimmed = raw.trim();
@@ -470,19 +462,7 @@ function isSearchNoMatchCommand(input: string | undefined): boolean {
   const executable = tokens[index]?.split("/").at(-1);
   if (!executable) return false;
   if (SEARCH_COMMANDS.has(executable)) return true;
-  if (executable !== "git") return false;
-
-  for (let i = index + 1; i < tokens.length; i++) {
-    const token = tokens[i]!;
-    if (token === "--") return false;
-    if (GIT_GLOBAL_VALUE_FLAGS.has(token)) {
-      i++;
-      continue;
-    }
-    if (token.startsWith("-")) continue;
-    return token === "grep";
-  }
-  return false;
+  return executable === "git" && gitSubcommand(tokens.slice(index + 1)) === "grep";
 }
 
 function searchOutputIndicatesError(output: string | undefined): boolean {

@@ -1,4 +1,5 @@
 import type { ThreadPullRequestKey } from "@t3tools/contracts/threadPullRequest";
+import { gitSubcommand } from "@t3tools/shared/git";
 import {
   readShellScript,
   type ShellCommand,
@@ -25,26 +26,38 @@ const CREATE_COMMANDS = sourceControlDefinitions.definitions.flatMap(
           },
         ],
 );
-// A push, directly or through a stack tool, that can start checks on a linked pull request.
-const PUSH_COMMAND =
-  /^(?:git(?:\s+(?:-[cC]\s+\S+|-(?![cC]\s)\S+))*\s+push|gh\s+stack\s+(?:push|submit)|cafe\s+stack\s+submit|jj\s+git\s+push)(?=$|\s)/u;
+// Tools that push for the caller.
+const PUSHES_FOR_CALLER =
+  /^(?:gh\s+stack\s+(?:push|submit)|cafe\s+stack\s+submit|jj\s+git\s+push)(?=$|\s)/u;
+const NAMES_PUSH = /\b(?:push|submit)\b/u;
 // Commands that print other change requests' URLs, so output beside them proves nothing.
 const LISTS_CHANGE_REQUESTS =
   /\b(?:gh\s+(?:pr\s+(?:list|status)|search\s+prs|api)|glab\s+(?:mr\s+list|api))\b/u;
+// Commands that can print the URL of the branch's own change request, which may be an older one.
+const SHOWS_CHANGE_REQUEST =
+  /^(?:gh\s+pr\s+(?:edit|comment)\b|glab\s+mr\s+(?:update|note)\b|gh\s+pr\s+view\b.*\s(?:-q|--jq|-t|--template)[\s=]?\S*\burl\b|jq\s.*\burl\b)/u;
 // Commands that print every variable without naming one.
 const PRINTS_VARIABLES =
   /^(?:env(?:\s.*)?|printenv|set|(?:declare|export|local|readonly|typeset)(?:\s+-\w*p\w*)?)$/u;
 const NAMED_NUMBER = /(?<=^|[\s#/=("'])\d+(?=$|[\s);&|/"'\\])/gu;
 const URL_LINE = /^[ \t]*(https?:\/\/\S+)[ \t]*$/gmu;
+// What `gh pr create` says, with the URL of the open one, when the branch already has one.
+const ALREADY_EXISTS = /already exists:\s+(\S+)/gu;
 
 /** A command on one line, with spaces only between its words. */
 const commandLine = ({ name, args }: ShellCommand) =>
   [name, ...args.map(({ value }) => value.replace(/\s/gu, "_"))].join(" ");
 
-/** Whether a shell input may push. One that cannot be read in full counts as a push. */
+/** Whether a shell input may push. One that names a push counts when it cannot be read in full. */
 export function isPushCommand(input: string): boolean {
   const { commands, incomplete } = readShellScript(input);
-  return incomplete || commands.some((command) => PUSH_COMMAND.test(commandLine(command)));
+  return commands.some(pushes) || (incomplete && NAMES_PUSH.test(input));
+}
+
+function pushes(command: ShellCommand): boolean {
+  return command.name === "git"
+    ? gitSubcommand(command.args.map(({ value }) => value)) === "push"
+    : PUSHES_FOR_CALLER.test(commandLine(command));
 }
 
 /**
@@ -67,8 +80,9 @@ export function changeRequestsCreatedBy(input: string, output: string) {
 
   const others = input.split("");
   for (const { start, end } of creates.places) others.fill(" ", start, end);
+  const existing = Array.from(output.matchAll(ALREADY_EXISTS), ([, url]) => url);
   // Quoted text in the other commands counts, as in `printf '.../pull/12'`.
-  const named = new Set(others.join("").match(NAMED_NUMBER));
+  const named = new Set([others.join(""), ...existing].join(" ").match(NAMED_NUMBER));
   const hosts = new Set(creates.kinds);
   const created = new Map<string, ThreadPullRequestKey & { readonly url: string }>();
   for (const { url, kind, link } of printed) {
@@ -123,17 +137,42 @@ function textPlacesOf(creates: ReadonlyArray<ShellCommand>): ShellSpan[] {
 }
 
 /**
- * Whether the output may hold a listing of change requests. One a test or a create command
- * reads stays out of it, and so does one kept in a variable that is never printed.
+ * Whether a command can print the URL of a change request that is not the created one: a list, or
+ * the branch's own one shown before the first create command. After it, that is the created one.
+ */
+function mayPrintOlder(line: string, beforeCreate: boolean): boolean {
+  return (
+    LISTS_CHANGE_REQUESTS.test(line) ||
+    (beforeCreate && SHOWS_CHANGE_REQUEST.test(line) && line.match(NAMED_NUMBER) === null)
+  );
+}
+
+const discardsOutput = ({ redirects }: ShellCommand) =>
+  redirects.some(({ fd, target }) => fd === 1 && target.value === "/dev/null");
+
+/**
+ * Whether the output may show older change requests. A URL a test or a create command reads stays
+ * out of it, and so does one kept in a variable that is never printed.
  */
 function printsListing(
   input: string,
   { commands, sinks, incomplete }: ShellScript,
   createPlaces: ReadonlyArray<ShellSpan>,
 ): boolean {
-  if (incomplete) return LISTS_CHANGE_REQUESTS.test(input);
+  if (incomplete) {
+    const firstCreate = Math.min(
+      ...CREATE_COMMANDS.map(({ named }) => input.search(named)).filter((index) => index >= 0),
+    );
+    // Each piece starts where a command that can show one does.
+    const pieces = input.slice(0, firstCreate).split(/[\n;|&]|\b(?=(?:gh|glab|jq)\s)/u);
+    return LISTS_CHANGE_REQUESTS.test(input) || pieces.some((piece) => mayPrintOlder(piece, true));
+  }
+  const firstCreate = Math.min(...createPlaces.map(({ start }) => start));
   const lines = commands.map((command) => ({ command, line: commandLine(command) }));
-  const listings = lines.filter(({ line }) => LISTS_CHANGE_REQUESTS.test(line));
+  const listings = lines.filter(
+    ({ command, line }) =>
+      mayPrintOlder(line, (command.span?.start ?? 0) < firstCreate) && !discardsOutput(command),
+  );
   if (listings.length === 0) return false;
 
   const tests = commands.flatMap(({ name, span }) =>

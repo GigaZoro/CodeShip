@@ -20,8 +20,9 @@ import type {
 import type { OrchestrationV2ProviderFailureClass } from "@t3tools/contracts/orchestrationV2";
 import { FORCE_STOP_REASON, USER_STOP_REASON } from "../orchestration-v2/runInterruptResult.ts";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { gitSubcommand } from "@t3tools/shared/git";
 import { redactSensitiveText } from "@t3tools/shared/redaction";
-import { readShellScript } from "@t3tools/shared/shellScript";
+import { readShellScript, SHELLS } from "@t3tools/shared/shellScript";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
@@ -346,24 +347,17 @@ function scriptPhase(script: string): MonitoringCommandPhase {
 
 const firstOperand = (words: ReadonlyArray<string>) => words.find((word) => !word.startsWith("-"));
 
-/** Git's global options that take the next word as their value, as in `git -C repo push`. */
-const GIT_VALUE_OPTIONS: ReadonlySet<string> = new Set([
-  "-C",
-  "-c",
-  "--git-dir",
-  "--work-tree",
-  "--namespace",
-]);
+/** After one of these a runner takes its code from the next word, as in `node -e '…'`. */
+const INLINE_CODE_OPTION = /^(?:-[a-zA-Z]*[cep]|--eval|--print)(?:=|$)/;
 
-function gitSubcommand(args: ReadonlyArray<string>): string | undefined {
-  let skipValue = false;
-  for (const arg of args) {
-    if (skipValue) skipValue = false;
-    else if (GIT_VALUE_OPTIONS.has(arg)) skipValue = true;
-    else if (!arg.startsWith("-")) return arg;
-  }
-  return undefined;
+/** The file a runner such as `node` runs, or undefined when its code is on the command line. */
+function scriptFile(tool: string, args: ReadonlyArray<string>): string | undefined {
+  // A shell's `-e` stops it at errors, and what it is given with `-c` is read as commands.
+  const options = SHELLS.has(tool) ? undefined : INLINE_CODE_OPTION;
+  const first = args.find((arg) => !arg.startsWith("-") || options?.test(arg));
+  return first?.startsWith("-") ? undefined : first;
 }
+
 const operandsAfter = (words: ReadonlyArray<string>, operand: string | undefined) =>
   operand === undefined ? [] : words.slice(words.indexOf(operand) + 1);
 
@@ -402,7 +396,7 @@ function toolPhase(tool: string, args: ReadonlyArray<string>): MonitoringCommand
   if (PACKAGE_MANAGERS.has(tool)) return packageManagerPhase(tool, args);
   if (INSPECT_TOOLS.has(tool)) return "inspect";
   if (SCRIPT_RUNNERS.has(tool)) {
-    return LANDING_SCRIPT_PATTERN.test(subcommand ?? "") ? "ship" : "run";
+    return LANDING_SCRIPT_PATTERN.test(scriptFile(tool, args) ?? "") ? "ship" : "run";
   }
   switch (tool) {
     case "git":

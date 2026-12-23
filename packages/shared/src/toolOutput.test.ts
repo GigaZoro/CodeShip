@@ -255,6 +255,7 @@ describe("commandIndicatesFailure", () => {
     ["egrep no matches", { input: 'egrep "a|b" file.txt', exitCode: 1, output: "" }],
     ["fgrep no matches", { input: 'fgrep "literal" file.txt', exitCode: 1, output: "" }],
     ["git grep no matches", { input: 'git -C /repo grep -n "needle"', exitCode: 1, output: "" }],
+    ["git grep in a tree", { input: "git --attr-source HEAD grep a", exitCode: 1, output: "" }],
     [
       "pipeline ending in grep",
       {

@@ -3,6 +3,7 @@ import {
   type Assignment,
   type Command,
   type DoubleQuotedChild,
+  type HereDoc,
   type Redirection,
   type SyntaxNode,
   type Word,
@@ -37,7 +38,7 @@ export interface ShellRedirect {
   readonly operator: Redirection["operator"];
   /** Undefined when the shell picks the descriptor, as in `{log}> file`. */
   readonly fd: number | undefined;
-  /** A path, a here-string, or the body of a heredoc. */
+  /** A path, a here-string, or the body of a heredoc as the program receives it. */
   readonly target: ShellWord;
   readonly delimiter?: string;
 }
@@ -51,7 +52,9 @@ export interface ShellCommand {
   readonly span: ShellSpan | undefined;
   /** Another command takes the output, as in `$(…)`. */
   readonly captured: boolean;
-  /** The shell command whose script this one is in. */
+  /** Its words do not show all it runs, as in `$CMD`, `… | bash` or PowerShell's `% { … }`. */
+  readonly opaque: boolean;
+  /** The command whose script this one is in, such as `bash -c` or `eval`. */
   readonly shell?: ShellCommand | undefined;
 }
 
@@ -64,7 +67,8 @@ export interface ShellSink {
 export interface ShellScript {
   readonly commands: ReadonlyArray<ShellCommand>;
   readonly sinks: ReadonlyArray<ShellSink>;
-  /** Broken syntax or too much nesting: the script may run commands that are not listed. */
+  /** The script may run commands that are not listed: broken syntax, too much nesting, or, from
+   * `readShellScript`, an opaque command. */
   readonly incomplete: boolean;
 }
 
@@ -97,11 +101,28 @@ const WRAPPERS: Record<string, Wrapper> = {
   timeout: { valueOptions: new Set(["-k", "--kill-after", "-s", "--signal"]), operands: 1 },
   stdbuf: { valueOptions: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]) },
   caffeinate: { valueOptions: new Set(["-t", "-w"]) },
-  // PowerShell's `try { git push } catch { … }` reads as one command with these words.
-  try: { valueOptions: new Set(), operands: 1 },
+  setsid: { valueOptions: new Set() },
+  ionice: { valueOptions: new Set(["-c", "--class", "-n", "--classdata"]) },
+  taskset: { valueOptions: new Set(), operands: 1 },
+  flock: { valueOptions: new Set(["-w", "--timeout", "-E"]), operands: 1 },
+  xargs: { valueOptions: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"]) },
 };
 
-const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"]);
+export const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"]);
+const RUNS_SCRIPTS: ReadonlySet<string> = new Set([...SHELLS, "eval", "trap"]);
+/** After these, `find` runs the words up to `;` or `+` as a command. */
+const FIND_ACTIONS: ReadonlySet<string> = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
+
+/** A program named by an expansion, a block, or an option that a wrapper left unread. */
+const UNKNOWN_PROGRAM = /^[-$`]|[)}`]$/u;
+/** PowerShell's `{ git push }` and `@(git push)`, which bash reads as plain words. */
+const POWERSHELL_BLOCK = /^[^"'\\`$]*(?:\{[^{}]*$|@\((?:[^)@\s]|@(?!\())*\s)/u;
+/**
+ * The last backslash of a Windows folder, as in `cd C:\repo\; git push`. PowerShell ends the word
+ * there, and bash would escape the character after it.
+ */
+const FOLDER_END =
+  /(?<![\w.\\-])(?:(?:(?:[a-z]:|~|\.{1,2})(?:\\[\w.-]+)*|[\w.-]+(?:\\[\w.-]+)+)\\(?=[\s;&|)])|[a-z]:(?:\\[\w.-]+)+\\(?="))/giu;
 
 /** Bash fills BASH_REMATCH with what `=~` matched, and zsh fills the other two. */
 const MATCH_VARIABLES = ["BASH_REMATCH", "MATCH", "match"];
@@ -121,7 +142,13 @@ export function readShellScript(input: string): ShellScript {
   const seen = new Set<string>();
   let incomplete = false;
   const pending: Array<{ sources: () => ShellText[]; depth: number; shell?: ShellCommand }> = [
-    { sources: () => [locatedText(input)], depth: 0 },
+    // A slash takes the backslash's place, so every position stays.
+    {
+      sources: () => [
+        locatedText(input.replace(FOLDER_END, (folder) => `${folder.slice(0, -1)}/`)),
+      ],
+      depth: 0,
+    },
   ];
   // Each script is built when its turn comes, so the budget also bounds the memory they take.
   for (const { sources, depth, shell } of pending) {
@@ -140,7 +167,8 @@ export function readShellScript(input: string): ShellScript {
         const captured = command.captured || shell?.captured === true;
         const placed: ShellCommand = { ...command, captured, shell };
         commands.push(placed);
-        if (SHELLS.has(placed.name)) {
+        incomplete ||= placed.opaque;
+        if (RUNS_SCRIPTS.has(placed.name)) {
           pending.push({ sources: () => shellScripts(placed), depth: depth + 1, shell: placed });
         }
       }
@@ -166,8 +194,7 @@ export function readCommands(
       if (budget.remaining < 0) return { commands, sinks, incomplete: true };
       if (node.type === "Script" && node.errors?.length) incomplete = true;
       if (node.type === "Command") {
-        const command = shellCommand(node, visit);
-        if (command) commands.push(command);
+        for (const command of shellCommands(node, visit)) commands.push(command);
       }
       const sink = sinkOf(node, visit.source);
       if (sink) sinks.push(sink);
@@ -245,16 +272,55 @@ function spanOf(source: ShellText, pos: number, end: number): ShellSpan | undefi
   return start === undefined || stop === undefined ? undefined : { start, end: stop };
 }
 
-function shellCommand(command: Command, { source, captured }: Visit): ShellCommand | undefined {
-  if (!command.name) return undefined;
+/** A command, and the ones `find -exec` runs. */
+function shellCommands(command: Command, { source, captured }: Visit): ShellCommand[] {
+  if (!command.name) return [];
   const words = [command.name, ...command.args];
+  const redirects = command.redirects.flatMap((redirect) => shellRedirect(redirect, source) ?? []);
+  const shown = shellCommand(words, redirects, source, captured);
+  // Its redirects can stand before the program's name.
+  const first = { ...shown, span: spanOf(source, command.pos, command.end) };
+  if (first.name !== "find") return [first];
+  const found = [first];
+  let action: Array<Word | Assignment> | undefined;
+  for (const word of words) {
+    const value = wordValue(word);
+    if (action === undefined) {
+      if (FIND_ACTIONS.has(value)) action = [];
+    } else if (value !== ";" && value !== "+") {
+      action.push(word);
+    } else {
+      if (action.length > 0) found.push(shellCommand(action, [], source, captured));
+      action = undefined;
+    }
+  }
+  return found;
+}
+
+function shellCommand(
+  words: ReadonlyArray<Word | Assignment>,
+  redirects: ReadonlyArray<ShellRedirect>,
+  source: ShellText,
+  captured: boolean,
+): ShellCommand {
   const index = programIndex(words);
+  const name = programName(words[index]!);
+  const args = words.slice(index + 1).map((word) => shellWord(word, source));
+  // `xargs git` takes even the subcommand from its input.
+  const namedByInput =
+    args.length === 0 && words.slice(0, index).some((word) => programName(word) === "xargs");
   return {
-    name: programName(words[index]!),
-    args: words.slice(index + 1).map((word) => shellWord(word, source)),
-    redirects: command.redirects.flatMap((redirect) => shellRedirect(redirect, source) ?? []),
-    span: spanOf(source, command.pos, command.end),
+    name,
+    args,
+    redirects,
+    span: spanOf(source, words[0]!.pos, words.at(-1)!.end),
     captured,
+    opaque:
+      namedByInput ||
+      UNKNOWN_PROGRAM.test(name) ||
+      // `echo { git push }` prints the block in both shells.
+      (name !== "echo" && words.some(({ text }) => POWERSHELL_BLOCK.test(text))) ||
+      (SHELLS.has(name) && shellInput(args).fromStdin && redirects.every(({ fd }) => fd !== 0)),
   };
 }
 
@@ -281,8 +347,10 @@ function programIndex(words: ReadonlyArray<Word | Assignment>): number {
 }
 
 function programName(word: Word | Assignment): string {
-  // Bash reads `C:\Python312\python.exe` unquoted as escapes; Windows meant a path.
-  const path = word.text.includes("\\") ? word.text.replace(/^["']|["']$/gu, "") : wordValue(word);
+  // Bash reads `C:\Python312\python.exe` unquoted as escapes; Windows meant a path. A backslash at
+  // the end of a line only continues it.
+  const text = word.text.replaceAll("\\\n", "");
+  const path = text.includes("\\") ? text.replace(/^["']|["']$/gu, "") : wordValue(word);
   return (path.split(/[\\/]/u).at(-1) ?? "").toLowerCase().replace(/\.exe$/u, "");
 }
 
@@ -312,18 +380,34 @@ function shellRedirect(redirect: Redirection, source: ShellText): ShellRedirect 
   if (redirect.type !== "HereDoc") {
     return redirect.target && { operator, fd, target: shellWord(redirect.target, source) };
   }
-  const { pos, end, text } = redirect.body;
-  const script = () => ({
-    text,
-    starts: source.starts.slice(pos, end),
-    ends: source.ends.slice(pos, end),
-  });
+  const { pos, end } = redirect.body;
+  const script = () => heredocScript(redirect, source);
   return {
     operator,
     fd,
-    target: { value: text, span: spanOf(source, pos, end), script },
+    target: {
+      get value() {
+        return script().text;
+      },
+      span: spanOf(source, pos, end),
+      script,
+    },
     delimiter: redirect.delimiter?.value ?? "",
   };
+}
+
+/** The body as the program receives it, with its expansions still spelled out. */
+function heredocScript({ operator, delimiter, body }: HereDoc, source: ShellText): ShellText {
+  const builder = new ShellTextBuilder(source, operator === "<<-");
+  if (delimiter?.quoted) builder.addRaw(body.text, body.pos);
+  else if (body.parts === undefined) builder.addEscaped(body, HEREDOC_ESCAPES);
+  else {
+    for (const part of body.parts) {
+      if (part.type === "Literal") builder.addEscaped(part, HEREDOC_ESCAPES);
+      else builder.addRaw(part.text, part.pos);
+    }
+  }
+  return builder.build();
 }
 
 /** What a program that reads its script from standard input is given in the command itself. */
@@ -333,10 +417,28 @@ export function stdinScripts(command: ShellCommand): ShellText[] {
     .map(({ target }) => target.script());
 }
 
-/** The scripts a shell runs from its command line, as in `bash -lc '…'` or `sh <<EOF`. */
+/** The scripts a command runs from its own words or input: `bash -lc '…'`, `sh <<EOF`, `eval '…'`. */
 export function shellScripts(command: ShellCommand): ShellText[] {
-  if (!SHELLS.has(command.name)) return [];
-  const { args } = command;
+  const { name, args } = command;
+  if (SHELLS.has(name)) {
+    const { inline, fromStdin } = shellInput(args);
+    return inline ? [inline.script()] : fromStdin ? stdinScripts(command) : [];
+  }
+  if (!RUNS_SCRIPTS.has(name)) return [];
+  const words = args[0]?.value === "--" ? args.slice(1) : args;
+  // `trap 'git push' EXIT` runs its first word later; `trap EXIT` and `trap - EXIT` run nothing.
+  if (name === "trap") {
+    return words.length > 1 && !words[0]!.value.startsWith("-") ? [words[0]!.script()] : [];
+  }
+  if (words.length > 1) return [unlocatedText(words.map(({ value }) => value).join(" "))];
+  return words.map((word) => word.script());
+}
+
+/** Where a shell finds its script. With neither, it runs a file. */
+function shellInput(args: ReadonlyArray<ShellWord>): {
+  readonly inline?: ShellWord | undefined;
+  readonly fromStdin: boolean;
+} {
   let index = 0;
   let inline = false;
   let fromStdin = false;
@@ -348,93 +450,102 @@ export function shellScripts(command: ShellCommand): ShellText[] {
       index += 1;
       break;
     }
-    if (/^-[a-zA-Z]*c[a-zA-Z]*$/u.test(value)) inline = true;
-    if (/^-[a-zA-Z]*s[a-zA-Z]*$/u.test(value)) fromStdin = true;
-    if (/^[-+][a-zA-Z]*[oO]$|^--(?:rcfile|init-file)$/u.test(value)) index += 1;
+    if (value.startsWith("--")) {
+      if (/^--(?:rcfile|init-file)$/u.test(value)) index += 1;
+      continue;
+    }
+    if (/^-.*c/u.test(value)) inline = true;
+    if (/^-.*s/u.test(value)) fromStdin = true;
+    // Each `o` takes the name of an option from the next words, as in `-euo pipefail`.
+    index += value.match(/o/giu)?.length ?? 0;
   }
   const first = args[index];
-  if (inline) return first ? [first.script()] : [];
+  if (inline) return { inline: first, fromStdin: false };
   // Any other operand is a script file, except `-`, which is standard input.
-  fromStdin ||= first === undefined || first.value === "-";
-  return fromStdin ? stdinScripts(command) : [];
+  return { fromStdin: fromStdin || first === undefined || first.value === "-" };
 }
 
 /** Keeps the spelling of expansions, which the program receives already expanded. */
 function wordScript(word: Word, source: ShellText): ShellText {
-  const builder = new ShellTextBuilder(source);
   const parts: ReadonlyArray<WordPart> = word.parts ?? [
     { type: "Literal", pos: word.pos, end: word.end, text: word.text, value: word.value },
   ];
-  const located = source.starts.length > 0 && parts.every((part) => builder.addPart(part));
-  return located ? builder.build() : unlocatedText(word.value);
+  if (!parts.every(isPlaced)) return unlocatedText(word.value);
+  const builder = new ShellTextBuilder(source);
+  for (const part of parts) builder.addPart(part);
+  return builder.build();
 }
+
+/** False when an escape such as `\x41` hides where each character stands. */
+const isPlaced = (part: WordPart) =>
+  part.type !== "AnsiCQuoted" || part.value === part.text.slice(2, -1);
+
+/** What a backslash escapes between double quotes, and in a heredoc whose delimiter is unquoted. */
+const DOUBLE_QUOTED_ESCAPES = '$`"\\\n';
+const HEREDOC_ESCAPES = "$`\\\n";
 
 class ShellTextBuilder {
   private text = "";
   private readonly starts: number[] = [];
   private readonly ends: number[] = [];
   private readonly source: ShellText;
+  /** `<<-` drops the tabs that start each line. */
+  private readonly stripTabs: boolean;
+  private atLineStart = true;
 
-  constructor(source: ShellText) {
+  constructor(source: ShellText, stripTabs = false) {
     this.source = source;
+    this.stripTabs = stripTabs;
   }
 
-  /** False when the part's characters have no positions of their own. */
-  addPart(part: WordPart): boolean {
+  addPart(part: WordPart): void {
     switch (part.type) {
       case "Literal":
-        return this.addEscaped(part, false);
+        return this.addEscaped(part);
       case "SingleQuoted":
         return this.addRaw(part.value, part.pos + 1);
+      case "AnsiCQuoted":
+        return this.addRaw(part.value, part.pos + 2);
       case "DoubleQuoted":
       case "LocaleString":
-        return part.parts.every((child) => this.addDoubleQuotedChild(child));
-      case "AnsiCQuoted":
-        return part.value === part.text.slice(2, -1) && this.addRaw(part.value, part.pos + 2);
+        for (const child of part.parts) this.addDoubleQuotedChild(child);
+        return;
       default:
         return this.addRaw(part.text, part.pos);
     }
   }
 
   build(): ShellText {
-    return { text: this.text, starts: this.starts, ends: this.ends };
+    const { text, starts, ends } = this;
+    return this.source.starts.length > 0 ? { text, starts, ends } : unlocatedText(text);
   }
 
-  private addDoubleQuotedChild(child: DoubleQuotedChild): boolean {
-    return child.type === "Literal"
-      ? this.addEscaped(child, true)
-      : this.addRaw(child.text, child.pos);
+  private addDoubleQuotedChild(child: DoubleQuotedChild): void {
+    if (child.type === "Literal") this.addEscaped(child, DOUBLE_QUOTED_ESCAPES);
+    else this.addRaw(child.text, child.pos);
   }
 
-  private addRaw(text: string, pos: number): boolean {
+  addRaw(text: string, pos: number): void {
     for (let index = 0; index < text.length; index += 1) this.push(text[index]!, pos + index, 1);
-    return true;
   }
 
-  private addEscaped(
-    literal: { pos: number; text: string; value: string },
-    doubleQuoted: boolean,
-  ): boolean {
-    const before = this.text.length;
-    const { text, pos } = literal;
+  /** Without `escapes`, a backslash escapes any character. */
+  addEscaped({ text, pos }: { text: string; pos: number }, escapes?: string): void {
     for (let index = 0; index < text.length; index += 1) {
       const next = text[index + 1];
-      if (
-        text[index] === "\\" &&
-        next !== undefined &&
-        (!doubleQuoted || '$`"\\\n'.includes(next))
-      ) {
-        // A backslash-newline joins lines and spells nothing.
-        if (next !== "\n") this.push(next, pos + index, 2);
-        index += 1;
-      } else {
+      if (text[index] !== "\\" || next === undefined || escapes?.includes(next) === false) {
         this.push(text[index]!, pos + index, 1);
+        continue;
       }
+      // A backslash-newline joins lines and spells nothing.
+      if (next !== "\n") this.push(next, pos + index, 2);
+      index += 1;
     }
-    return this.text.slice(before) === literal.value;
   }
 
   private push(character: string, pos: number, length: number): void {
+    if (this.stripTabs && this.atLineStart && character === "\t") return;
+    this.atLineStart = character === "\n";
     this.text += character;
     this.starts.push(this.source.starts[pos]!);
     this.ends.push(this.source.ends[pos + length - 1]!);
