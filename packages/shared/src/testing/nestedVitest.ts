@@ -9,11 +9,16 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { vi } from "vite-plus/test";
 
 import * as HostProcess from "../HostProcess.ts";
 import { layerHeldProcessGroups } from "../processGroup.ts";
 import { endingWindowsTrees } from "../windowsProcessTree.ts";
 
+/**
+ * A run takes 2 to 9 s. While one Mac stalled every process for some minutes, runs took up to 57 s.
+ */
+const TEST_TIMEOUT_MS = 180_000;
 /** For Vitest to close its browser, which leads a process group of its own. */
 const STOP_GRACE = "5 seconds";
 
@@ -33,12 +38,12 @@ interface NestedVitestOptions {
 }
 
 /**
- * One Vitest run on fixture files in a temp folder, shared by the tests of a file. A test asks for it
- * with its own `signal`, so the time limit of the test that waits also ends the run's processes, and
- * the other tests then fail at once with the reason. Call it from a test, not a hook: only a test's
- * signal says what the processes were doing (`timeoutReport.ts`).
+ * One Vitest run on fixture files, shared by a file's tests. Call it at the file's top level, where it
+ * sets their time limit, and `run` from a test, not a hook: only a test's signal ends the run and says
+ * what its processes were doing (`timeoutReport.ts`). The other tests then fail with the same reason.
  */
 export const nestedVitest = ({ packageDir, files, args = [] }: NestedVitestOptions) => {
+  vi.setConfig({ testTimeout: TEST_TIMEOUT_MS });
   const ended = new AbortController();
   let folder: string | undefined;
   let running: Promise<NestedVitestResult> | undefined;
