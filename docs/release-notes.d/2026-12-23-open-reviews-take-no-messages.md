@@ -1,0 +1,3 @@
+## 2026-12-23 — A message can no longer void a review that is still running
+
+- When a chat asks another agent to review one exact commit, the verdict only counts if nothing else happens in the reviewer's chat. Until now a follow-up message, or an automatic continue after a usage limit, went through and silently voided the whole review. Such messages are now refused with the reason and what to do instead: cancel the review and start a new one. A review that hits a usage limit stops and tells the chat that asked for it, instead of continuing on another account with a verdict that would not count.

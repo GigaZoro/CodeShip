@@ -53,6 +53,7 @@ import {
   type OrchestrationV2ContextTransfer,
   type OrchestrationV2ContextTransferResolution,
   type OrchestrationV2ConversationMessage,
+  type OrchestrationV2CreationSource,
   type OrchestrationV2DelegatedCompletionCohort,
   type OrchestrationV2DelegatedCompletionDelivery,
   type OrchestrationV2DelegatedReviewRequest,
@@ -529,6 +530,15 @@ export class OrchestratorSubagentThreadReadOnlyError extends Schema.TaggedError<
   }
 }
 
+export class OrchestratorReviewRunningError extends Schema.TaggedError<OrchestratorReviewRunningError>()(
+  "OrchestratorReviewRunningError",
+  { commandId: CommandId, threadId: ThreadId },
+) {
+  override get message(): string {
+    return "This review is still open and takes no messages, because one would void its verdict. To add or correct something, cancel this review and start a new one.";
+  }
+}
+
 export class OrchestratorThreadAboveModeLimitError extends Schema.TaggedError<OrchestratorThreadAboveModeLimitError>()(
   "OrchestratorThreadAboveModeLimitError",
   {
@@ -795,6 +805,7 @@ export const OrchestratorV2Error = Schema.Union([
   OrchestratorCommandPreviouslyRejectedError,
   OrchestratorCommandIdConflictError,
   OrchestratorSubagentThreadReadOnlyError,
+  OrchestratorReviewRunningError,
   OrchestratorAutoRouteUnavailableError,
   OrchestratorSendTargetUnavailableError,
   OrchestratorThreadAboveModeLimitError,
@@ -10813,8 +10824,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly origin: ResumeOrigin;
     readonly source: OrchestrationV2Run;
     readonly projection: Pick<OrchestrationV2ThreadProjection, "thread" | "turnItems">;
+    readonly pinnedReview?: boolean;
   }) {
-    const { command, origin, source, projection } = input;
+    const { command, origin, source, projection, pinnedReview = false } = input;
     const { thread } = projection;
     const stopRequests = yield* storedStopRequests(command.threadId, source.id).pipe(
       Effect.catch(deferUnreadable(command, "its Stop requests")),
@@ -10827,6 +10839,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       stoppedAt: source.completedAt,
       stopRequest: stopRequestOf(stopRequests, source.id),
       failureClass: latestRootProviderFailure(source, projection.turnItems)?.class,
+      pinnedReview,
       scopeTakenBy: yield* scopeTakenBy(command, thread),
       branchMove: null,
     };
@@ -10876,7 +10889,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
    */
   const admitResume = Effect.fn("Orchestrator.admitResume")(function* (input: {
     readonly command: Extract<
-      OrchestrationV2Command,
+      OrchestrationV2ServerCommand,
       { readonly type: "message.dispatch" | "prepared-run.retry" }
     >;
     readonly origin: ResumeOrigin;
@@ -10902,9 +10915,36 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     const source = projection.runs.find((run) => run.id === sourceRunId);
     if (source === undefined) return null;
-    const verdict = yield* resumeVerdictFor({ command, origin, source, projection });
+    // Retrying a run whose brief was never sent keeps its one turn, and the chat that asked for the
+    // review may still continue it on purpose.
+    const pinnedReview =
+      command.type === "message.dispatch" &&
+      origin !== "delegator" &&
+      (yield* isPinnedReviewRun(thread, source, { includeSettled: true }));
+    const verdict = yield* resumeVerdictFor({ command, origin, source, projection, pinnedReview });
     if (verdict.kind === "admit") return null;
     yield* recordResumeHeld({ threadId: command.threadId, origin, source, verdict });
+    // A paused review would wait hours for its reset. Stopped, it wakes the chat that asked for it,
+    // which can start a new one where there is room.
+    if (
+      verdict.kind === "refuse" &&
+      verdict.reason === "review" &&
+      command.type === "message.dispatch" &&
+      command.expectedHeldAttemptId !== undefined
+    )
+      return {
+        cancelUnsettledEffects: yield* dispatchRunInterrupt(
+          {
+            type: "run.interrupt",
+            commandId: command.commandId,
+            threadId: command.threadId,
+            runId: source.id,
+            reason: verdict.detail,
+          },
+          events,
+          effects,
+        ),
+      };
     const { limitRecovery } = thread;
     // Usage-limit failover and reset-credit resumes arrive as automatic continuations of the run.
     const limitContinuation =
@@ -10963,11 +11003,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
   });
 
-  // Providers own native subagent conversations; messages cannot target them, and adapters ask questions on the parent.
-  const refuseNativeSubagentMessage = Effect.fnUntraced(function* (
+  /**
+   * The thread a message is for, when it may take one. Providers own native subagent conversations,
+   * and adapters ask their questions on the parent. An open review takes only its brief.
+   */
+  const threadTakingMessage = Effect.fnUntraced(function* (
     command: Pick<OrchestrationV2Command, "commandId"> & {
       readonly threadId: ThreadId;
       readonly sendToProjectId?: ProjectId | undefined;
+      readonly creationSource: OrchestrationV2CreationSource;
     },
   ) {
     const thread = yield* projectionStore
@@ -10995,6 +11039,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: command.threadId,
       });
     }
+    if (
+      command.creationSource !== "server" &&
+      command.creationSource !== "provider" &&
+      (yield* hasOpenReview(thread))
+    )
+      return yield* new OrchestratorReviewRunningError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+      });
     return thread;
   });
 
@@ -11026,6 +11079,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (options?.includeSettled ||
           (task.result === null && isOrchestrationV2WorkActive(task.status))),
     );
+  });
+
+  /** False before the brief makes the first run, so the brief itself is never refused. */
+  const hasOpenReview = Effect.fnUntraced(function* (thread: OrchestrationV2AppThread) {
+    const isRemoteReview = thread.delegatedFrom?.reviewHead !== undefined;
+    if (!isRemoteReview && thread.lineage.relationshipToParent !== "subagent") return false;
+    const { runs } = yield* projectionStore
+      .getThreadRecords(thread.id, ["runs"])
+      .pipe(
+        Effect.mapError((cause) => new OrchestratorProjectionError({ threadId: thread.id, cause })),
+      );
+    const opening = runs.find((run) => run.ordinal === 1);
+    if (opening === undefined || !(yield* isPinnedReviewRun(thread, opening))) return false;
+    // A remote review's task is on the machine that asked, so here only its run says it is open.
+    return !isRemoteReview || opening.status === "queued" || isActiveRun(opening);
   });
 
   /* dispatchMessage owns the span; this creates the run in whichever branch fits the thread. */
@@ -18063,6 +18131,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} is not queued.`,
       });
     }
+    if (yield* isPinnedReviewRun(projection.thread, queuedRun)) {
+      return yield* new OrchestratorReviewRunningError({
+        commandId: command.commandId,
+        threadId: command.threadId,
+      });
+    }
     const queuedMessage = projection.messages.find(
       (candidate) => candidate.id === queuedRun.userMessageId,
     );
@@ -22903,7 +22977,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       case "thread.metadata.update": {
         const continuation = metadataUpdateContinuation(command);
-        if (continuation !== undefined) yield* refuseNativeSubagentMessage(command);
+        if (continuation !== undefined) yield* threadTakingMessage(continuation);
         yield* dispatchThreadMutation(command, events, effects);
         if (continuation !== undefined) {
           cancelUnsettledEffects = yield* dispatchMessage(continuation, events, effects);
@@ -22946,7 +23020,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchThreadProjectAdoptFolder(command, events);
         break;
       case "message.dispatch": {
-        const thread = yield* refuseNativeSubagentMessage(command);
+        const thread = yield* threadTakingMessage(command);
         const guestSend =
           command.guestMessageId === undefined
             ? undefined
@@ -23648,6 +23722,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause._tag === "OrchestratorContinuationSnoozedError" ||
             cause._tag === "OrchestratorRecoveryDeferredError" ||
             cause._tag === "OrchestratorReviewRoundLimitError" ||
+            cause._tag === "OrchestratorReviewRunningError" ||
             cause._tag === "OrchestratorRepoCapAdmissionRequiredError" ||
             cause._tag === "OrchestratorRepoCapQueueHeldError" ||
             (command.type === "message.dispatch" &&

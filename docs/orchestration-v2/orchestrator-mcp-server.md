@@ -148,6 +148,12 @@ before delivery, invalidates the turn. Each could carry a verdict about another 
 an unverified checkout. Assignment-isolated reviews and linked ones without
 `worktreeCommit` have no pinned subject and leave no record.
 
+So while such a review is open, its thread refuses messages from agents and people, and edits to
+a brief that is still queued. To correct or add something, cancel the review and start a new one.
+No recovery continues it with a second turn either: a review paused on a usage limit stops instead
+of moving to another account, which wakes the chat that asked for it. Sending again a brief that
+a restart cut before it reached the provider stays allowed, since that is still the first turn.
+
 If a server restart interrupts a pinned review, the server ends the task. The completion
 wake explains the interruption and `task_status` returns `reviewUnrecorded`.
 Start a fresh `delegate_task` with the same commit and a new `clientRequestId`.
