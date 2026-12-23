@@ -2222,7 +2222,7 @@ const gitNames = (root: string, objects: string, args: ReadonlyArray<string>) =>
 // Cached passes key on the files tests read, which leave out modes, link targets and gitlink
 // commits. Git's modes leave out the execute bits of files it trusts the index for, of symlinks it
 // checks out as files, and of files in embedded repositories, so also key on the on-disk execute
-// bits and access of every file outside .git and installed node_modules.
+// bits and access of every file outside .git, .t3 and installed node_modules.
 export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (input: {
   readonly root: string;
   readonly objects: string;
@@ -2281,6 +2281,8 @@ export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (
     "--others",
     "--",
     ":(exclude,glob)**/node_modules/**",
+    // A dev server's home: its agents write and delete programs there while tests run.
+    ":(exclude,glob).t3/**",
   ]);
   const listed = new Set([...(yield* names(["ls-files", "-z"])), ...others].filter(Boolean));
   yield* Effect.try({

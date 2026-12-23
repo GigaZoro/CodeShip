@@ -6024,6 +6024,26 @@ describe.skipIf(isWindowsHost)("checkoutState", () => {
     ([kind, mode, fileMode, name]) => stateChangesWithMode(kind, mode, fileMode, name),
   );
 
+  it.effect("leaves out the .t3 home, where a running dev server's agents write programs", () =>
+    Effect.gen(function* () {
+      isolateGit();
+      const project = yield* Effect.acquireDisposable(Effect.sync(() => fixture({})));
+      const { git, root, write } = project;
+      write(".gitignore", ".t3\n");
+      git("add", ".gitignore");
+      git("commit", "-m", "ignore");
+      const objects = NodePath.join(root, ".git", "checked-objects");
+      NodeFS.mkdirSync(objects);
+      const state = Effect.suspend(() =>
+        checkoutState({ root, objects, tree: workingTree(root, objects) }),
+      ).pipe(Effect.provide(NodeServices.layer));
+      const before = yield* state;
+      write(".t3/provider-homes/codex/tmp/tool.sh", "#!/bin/sh\n");
+      NodeFS.chmodSync(NodePath.join(root, ".t3/provider-homes/codex/tmp/tool.sh"), 0o755);
+      expect(yield* state).toBe(before);
+    }),
+  );
+
   // A runner in the file's group may run it though its owner may not.
   it.effect(
     "keys the checkout state on a file only its group may run changing from mode 654 to 644",
