@@ -4,11 +4,14 @@ import { describe, it } from "vite-plus/test";
 
 import {
   codexAppServerArgs,
+  codexAppServerArgsForFolder,
+  codexAppServerArgsWithoutPlugins,
   codexExecLaunchArgs,
   withPrivateMcpSignIns,
   codexMcpListLaunchArgs,
   resolveCodexLaunchArgs,
 } from "./codexLaunchArgs.ts";
+import { PLUGIN_ENABLING_ARGS } from "./testFixtures/codexPluginSync.ts";
 
 describe("codexAppServerArgs", () => {
   it("preserves escaped TOML quotes in config values", () => {
@@ -55,6 +58,70 @@ describe("codexAppServerArgs", () => {
       "-c",
       "thread_unload_delay_secs=0",
       ...row.expected,
+    ]);
+  });
+});
+
+describe("codexAppServerArgsWithoutPlugins", () => {
+  it("turns plugins off after the user's own arguments, without an --enable that would win", () => {
+    NodeAssert.deepStrictEqual(
+      codexAppServerArgsWithoutPlugins(
+        "--enable plugins --enable=plugins --enable foo -c features.plugins=true",
+      ),
+      [
+        "app-server",
+        "-c",
+        "thread_unload_delay_secs=0",
+        "--enable",
+        "foo",
+        "-c",
+        "features.plugins=true",
+        "-c",
+        "features.plugins=false",
+      ],
+    );
+  });
+});
+
+describe("codexAppServerArgsForFolder", () => {
+  const folder = String.raw`C:\Users\a "b"\launch`;
+  const trust = ["-c", String.raw`projects={"C:\\Users\\a \"b\"\\launch"={trust_level="trusted"}}`];
+
+  it.each(PLUGIN_ENABLING_ARGS)(
+    "drops '%s', which would beat the folder's config",
+    (launchArgs) => {
+      NodeAssert.deepStrictEqual(
+        codexAppServerArgsForFolder(folder, `--strict-config ${launchArgs} -c model=a`),
+        [
+          "app-server",
+          "-c",
+          "thread_unload_delay_secs=0",
+          "--strict-config",
+          "-c",
+          "model=a",
+          ...trust,
+        ],
+      );
+    },
+  );
+
+  it("keeps arguments that turn plugins off or name something else", () => {
+    const kept = [
+      "--disable",
+      "plugins",
+      "-c",
+      "features.plugins=false",
+      "--enable=plugins_v2",
+      "-c",
+      "features.plugins_v2=true",
+      "-cfeatures={plugins=false}",
+    ];
+    NodeAssert.deepStrictEqual(codexAppServerArgsForFolder(folder, kept.join(" ")), [
+      "app-server",
+      "-c",
+      "thread_unload_delay_secs=0",
+      ...kept,
+      ...trust,
     ]);
   });
 });

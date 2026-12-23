@@ -15,6 +15,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as Types from "effect/Types";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -46,7 +47,15 @@ import {
   formatCodexModelName,
 } from "@t3tools/shared/model";
 import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
-import { codexAppServerArgs, resolveCodexLaunchArgs } from "./codexLaunchArgs.ts";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import * as ServerConfig from "../config.ts";
+import {
+  codexAppServerArgs,
+  codexAppServerArgsForFolder,
+  codexAppServerArgsWithoutPlugins,
+  resolveCodexLaunchArgs,
+} from "./codexLaunchArgs.ts";
+import { downloadedPluginSkillRoots } from "./codexRemotePluginSkills.ts";
 import { isCodexLoginRejected } from "./CodexLoginRejected.ts";
 import type { CodexInstallation } from "./CodexInstallation.ts";
 import {
@@ -782,20 +791,27 @@ export function makeCodexSetSkillEnabled<E>(input: {
   );
 }
 
-export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(function* (input: {
+interface CodexAppServerProcess {
   readonly binaryPath: string;
   readonly homePath?: string | undefined;
-  readonly launchArgs?: string | undefined;
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv | undefined;
-}) {
+}
+
+const codexAppServerSpawnError = (binaryPath: string) => (cause: unknown) =>
+  new CodexErrors.CodexAppServerSpawnError({ command: `${binaryPath} app-server`, cause });
+
+const openCodexAppServer = Effect.fn("openCodexAppServer")(function* (
+  input: CodexAppServerProcess,
+  args: ReadonlyArray<string>,
+) {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const environment = yield* codexProcessEnvironment(input);
-  const spawnCommand = yield* resolveSpawnCommand(
-    input.binaryPath,
-    codexAppServerArgs(input.launchArgs),
-    { cwd: input.cwd, env: environment, extendEnv: true },
-  );
+  const spawnCommand = yield* resolveSpawnCommand(input.binaryPath, args, {
+    cwd: input.cwd,
+    env: environment,
+    extendEnv: true,
+  });
   const child = yield* spawner
     .spawn(
       makeResolvedCommand(spawnCommand, {
@@ -805,15 +821,7 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
         forceKillAfter: CODEX_APP_SERVER_PROBE_FORCE_KILL_AFTER,
       }),
     )
-    .pipe(
-      Effect.mapError(
-        (cause) =>
-          new CodexErrors.CodexAppServerSpawnError({
-            command: `${input.binaryPath} app-server`,
-            cause,
-          }),
-      ),
-    );
+    .pipe(Effect.mapError(codexAppServerSpawnError(input.binaryPath)));
   const clientContext = yield* Layer.build(CodexClient.layerChildProcess(child));
   const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
     Effect.provide(clientContext),
@@ -821,6 +829,118 @@ export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(fu
   const initialize = yield* client.request("initialize", buildCodexInitializeParams());
   yield* client.notify("initialized", undefined);
   return { client, initialize, pid: child.pid };
+});
+
+/**
+ * Starts a short-lived app server. With plugins on, Codex downloads the account's plugins at
+ * launch, and stopping it before that ends leaves half-unpacked ones in the Codex home for good.
+ * So "sync" is only for what needs Codex's plugins; read skills with `withCodexSkillsClient`.
+ */
+export const withCodexAppServerClient = Effect.fn("withCodexAppServerClient")(
+  (
+    input: CodexAppServerProcess & {
+      readonly launchArgs?: string | undefined;
+      readonly plugins: "off" | "sync";
+    },
+  ) =>
+    openCodexAppServer(
+      input,
+      input.plugins === "off"
+        ? codexAppServerArgsWithoutPlugins(input.launchArgs)
+        : codexAppServerArgs(input.launchArgs),
+    ),
+);
+
+const CODEX_SKILLS_LAUNCH_CONFIG = "[features]\nplugins = false\n";
+
+/**
+ * Starts an app server that lists plugin skills without downloading plugins. Codex decides about
+ * the download from the folder it is launched in, and about skills from each folder it is asked
+ * for. The launch folder stays, as Windows cannot remove one a process still runs in.
+ */
+const withCodexSkillsClient = Effect.fn("withCodexSkillsClient")(function* (
+  input: Omit<CodexAppServerProcess, "cwd"> & { readonly launchArgs?: string | undefined },
+) {
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const folder = path.join(stateDir, "codex-skills-launch");
+  const configPath = path.join(folder, ".codex", "config.toml");
+  const cwd = yield* fileSystem.readFileString(configPath).pipe(
+    Effect.orElseSucceed(() => undefined),
+    Effect.filterOrElse(
+      (config) => config === CODEX_SKILLS_LAUNCH_CONFIG,
+      () =>
+        writeFileStringAtomically({ filePath: configPath, contents: CODEX_SKILLS_LAUNCH_CONFIG }),
+    ),
+    Effect.andThen(fileSystem.realPath(folder)),
+    Effect.mapError(codexAppServerSpawnError(input.binaryPath)),
+  );
+  // A path relative to this process would not resolve from the launch folder.
+  const binaryPath = /[\\/]/u.test(input.binaryPath)
+    ? path.resolve(input.binaryPath)
+    : input.binaryPath;
+  return yield* openCodexAppServer(
+    { ...input, binaryPath, cwd },
+    codexAppServerArgsForFolder(cwd, input.launchArgs),
+  );
+});
+
+const CodexPluginFeatures = Schema.Struct({
+  features: Schema.optionalKey(
+    Schema.NullOr(
+      Schema.Struct({
+        plugins: Schema.optionalKey(Schema.Boolean),
+        remote_plugin: Schema.optionalKey(Schema.Boolean),
+      }),
+    ),
+  ),
+});
+const decodeCodexPluginFeatures = Schema.decodeUnknownOption(CodexPluginFeatures);
+
+/** Codex shows an account's downloaded plugins to a ChatGPT login whose config keeps them on. */
+const readDownloadedPluginSkillRoots = Effect.fn("readDownloadedPluginSkillRoots")(function* (
+  client: CodexClient.CodexAppServerClient["Service"],
+  codexHome: string,
+  cwd: string,
+) {
+  const [{ account }, { config }] = yield* Effect.all(
+    [
+      client.request("account/read", {}),
+      client.request("config/read", { cwd, includeLayers: false }),
+    ],
+    { concurrency: "unbounded" },
+  );
+  const chatGptLogin = account
+    ? account.type === "chatgpt"
+    : (yield* readCodexStoredChatGptLogin(codexHome)) !== undefined;
+  const features = Option.getOrUndefined(decodeCodexPluginFeatures(config))?.features;
+  return !chatGptLogin || features?.plugins === false || features?.remote_plugin === false
+    ? []
+    : yield* downloadedPluginSkillRoots(codexHome);
+});
+
+/** Lists a folder's skills through a client from `withCodexSkillsClient`. */
+const readCodexSkills = Effect.fn("readCodexSkills")(function* (input: {
+  readonly client: CodexClient.CodexAppServerClient["Service"];
+  readonly codexHome: string;
+  readonly cwd: string;
+  readonly forceReload?: boolean;
+}) {
+  const { client, codexHome, cwd, forceReload } = input;
+  // An older CLI without these methods still lists every other skill.
+  yield* readDownloadedPluginSkillRoots(client, codexHome, cwd).pipe(
+    Effect.flatMap((extraRoots) => client.request("skills/extraRoots/set", { extraRoots })),
+    Effect.timeout(CODEX_CONFIG_PROBE_TIMEOUT_MS),
+    Effect.catch((cause) =>
+      Effect.logDebug("Codex could not add downloaded plugins to its skills.", { cause }),
+    ),
+  );
+  const response = yield* client.request("skills/list", {
+    cwds: [cwd],
+    ...(forceReload ? { forceReload } : {}),
+  });
+  return parseCodexSkillsListResponse(response, cwd);
 });
 
 // Codex runs git (ssh for ssh URLs) for plugin marketplaces at launch and exits without waiting
@@ -887,7 +1007,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
           Effect.asVoid,
         ),
   );
-  const opened = yield* withCodexAppServerClient(input).pipe(Scope.provide(processScope));
+  const opened = yield* withCodexSkillsClient(input).pipe(Scope.provide(processScope));
   pid = opened.pid;
   const { client, initialize } = opened;
 
@@ -906,9 +1026,16 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
 
   // Optional discovery must finish before the outer timeout can discard the account result.
   const deadlineMs = spawnedAtMs + input.probeTimeoutMs - CODEX_DISCOVERY_MARGIN_MS;
-  const [skillsResponse, models, { config, nativeUsage, rateLimits }] = yield* Effect.all(
+  const [skills, models, { config, nativeUsage, rateLimits }] = yield* Effect.all(
     [
-      withCodexDiscoveryDeadline(client.request("skills/list", { cwds: [input.cwd] }), deadlineMs),
+      withCodexDiscoveryDeadline(
+        readCodexSkills({ client, codexHome: initialize.codexHome, cwd: input.cwd }),
+        deadlineMs,
+      ).pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("Codex skills read failed.", { cause }).pipe(Effect.as(undefined)),
+        ),
+      ),
       accountResponse.account?.type === "chatgpt"
         ? requestCodexChatGptModels({
             client,
@@ -973,7 +1100,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
       (config === undefined || cyberAccess?.features?.api_key_cyber_access_programs === false),
     usesNativeOpenAiBackend:
       config !== undefined && nativeCodexBackend(config, input.environment ?? {}),
-    skills: skillsResponse ? parseCodexSkillsListResponse(skillsResponse, input.cwd) : [],
+    skills: skills ?? [],
     ...(storedLogin ? { storedLogin } : {}),
   } satisfies CodexAppServerProviderSnapshot;
 });
@@ -1036,12 +1163,11 @@ export const probeCodexSkillsForCwd = Effect.fn("probeCodexSkillsForCwd")(functi
   readonly cwd: string;
   readonly environment?: NodeJS.ProcessEnv;
 }) {
-  const { client } = yield* withCodexAppServerClient({
+  const { client, initialize } = yield* withCodexSkillsClient({
     ...input,
     environment: providerProbeEnvironment(input.environment ?? process.env),
   });
-  const skillsResponse = yield* client.request("skills/list", { cwds: [input.cwd] });
-  return parseCodexSkillsListResponse(skillsResponse, input.cwd);
+  return yield* readCodexSkills({ client, codexHome: initialize.codexHome, cwd: input.cwd });
 });
 
 // Long enough for a burst of workspace switches; short because the helper holds the user's
@@ -1051,15 +1177,23 @@ const CODEX_SKILLS_HELPER_IDLE_TTL = "30 seconds";
 /** Reuses one app-server per launch identity; each read passes its cwd and rescans from disk. */
 export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* () {
   const helpers = yield* RcMap.make({
-    lookup: (launch: {
+    lookup: Effect.fn("CodexSkillsProbe.open")(function* (launch: {
       readonly binaryPath: string;
       readonly homePath?: string;
       readonly launchArgs?: string;
       readonly environment: NodeJS.ProcessEnv;
-    }) =>
-      withCodexAppServerClient({ ...launch, cwd: process.cwd() }).pipe(
-        Effect.map(({ client }) => client),
-      ),
+    }) {
+      const { client, initialize } = yield* withCodexSkillsClient(launch);
+      // The extra skill folders are per process, so reads for two folders must not overlap.
+      const oneRead = yield* Semaphore.make(1);
+      return (cwd: string) =>
+        readCodexSkills({
+          client,
+          codexHome: initialize.codexHome,
+          cwd,
+          forceReload: true,
+        }).pipe(oneRead.withPermit);
+    }),
     idleTimeToLive: CODEX_SKILLS_HELPER_IDLE_TTL,
   });
   return Effect.fn("CodexSkillsProbe.probe")(function* (input: {
@@ -1079,14 +1213,13 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
       (key) => !Equal.equals(key, launch),
     );
     yield* Effect.forEach(stale, (key) => RcMap.invalidate(helpers, key), { discard: true });
-    const skillsResponse = yield* RcMap.get(helpers, launch).pipe(
-      Effect.flatMap((client) => client.request("skills/list", { cwds: [cwd], forceReload: true })),
+    return yield* RcMap.get(helpers, launch).pipe(
+      Effect.flatMap((readSkills) => readSkills(cwd)),
       Effect.scoped,
       // RcMap keeps a failed spawn, and a dead helper keeps failing; drop it so the retry respawns.
       Effect.onError(() => RcMap.invalidate(helpers, launch)),
       Effect.retry({ times: 1 }),
     );
-    return parseCodexSkillsListResponse(skillsResponse, cwd);
   });
 });
 
@@ -1292,6 +1425,12 @@ function accountProbeStatus(
   return { status: "ready", auth };
 }
 
+type CodexProbeServices =
+  | ChildProcessSpawner.ChildProcessSpawner
+  | FileSystem.FileSystem
+  | Path.Path
+  | ServerConfig.ServerConfig;
+
 export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(function* (
   codexSettings: CodexSettings,
   probe: (input: {
@@ -1305,15 +1444,11 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   }) => Effect.Effect<
     CodexAppServerProviderSnapshot,
     CodexErrors.CodexAppServerError,
-    ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path | Scope.Scope
+    CodexProbeServices | Scope.Scope
   > = probeCodexAppServerProvider,
   environment?: NodeJS.ProcessEnv,
   managedAuth?: ServerProvider["auth"],
-): Effect.fn.Return<
-  ServerProviderDraft,
-  ServerSettingsError,
-  ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
-> {
+): Effect.fn.Return<ServerProviderDraft, ServerSettingsError, CodexProbeServices> {
   const resolvedEnvironment = providerProbeEnvironment(environment ?? process.env);
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const emptyModels = emptyCodexModelsFromSettings(codexSettings);

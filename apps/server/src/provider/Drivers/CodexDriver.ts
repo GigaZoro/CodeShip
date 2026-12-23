@@ -221,7 +221,8 @@ export const CodexDriver: ProviderDriver<
       environment,
       yield* HostProcess.Environment,
     );
-    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const serverConfig = yield* ServerConfig.ServerConfig;
+    const { stateDir } = serverConfig;
     const platform = yield* HostProcess.Platform;
     const { layout: baseLayout, bindingKey: credentialKey } = yield* ProviderLoginHome.codexBinding(
       config,
@@ -414,6 +415,7 @@ export const CodexDriver: ProviderDriver<
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(Path.Path, pathService),
+      Effect.provideService(ServerConfig.ServerConfig, serverConfig),
     );
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
@@ -478,6 +480,8 @@ export const CodexDriver: ProviderDriver<
               ),
               Effect.timeout(resolveProviderProbeTimeoutMs("codex", 20_000, processEnv)),
               Effect.scoped,
+              Effect.provideService(FileSystem.FileSystem, fileSystem),
+              Effect.provideService(Path.Path, pathService),
             ),
           ]).pipe(
             Effect.map(([machineSnapshot, skills]) => ({ ...machineSnapshot, skills })),
@@ -492,7 +496,10 @@ export const CodexDriver: ProviderDriver<
             ),
           );
 
-    const openClientIn = (homePath: string, cwd = process.cwd()) =>
+    const openClientIn = (
+      homePath: string,
+      { plugins = "off", cwd = process.cwd() }: { plugins?: "off" | "sync"; cwd?: string } = {},
+    ) =>
       acquireBinaryPath.pipe(
         Effect.flatMap((binaryPath) =>
           withCodexAppServerClient({
@@ -502,6 +509,7 @@ export const CodexDriver: ProviderDriver<
               resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
               privateMcpSignIns,
             ),
+            plugins,
             cwd,
             environment: processEnv,
           }),
@@ -510,13 +518,12 @@ export const CodexDriver: ProviderDriver<
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       );
     const openAppServerClient = openClientIn(effectiveConfig.homePath);
-    const plugins = yield* makeCodexPluginManagement({
-      instanceId,
-      openClient: openAppServerClient,
-    });
+    // Plugins can bring MCP servers, so both settings pages need them.
+    const openPluginClient = openClientIn(effectiveConfig.homePath, { plugins: "sync" });
+    const plugins = yield* makeCodexPluginManagement({ instanceId, openClient: openPluginClient });
     const mcp = yield* makeCodexMcpManagement({
       instanceId,
-      openClient: openAppServerClient,
+      openClient: openPluginClient,
       runCli: (args) =>
         resolveBinaryPath.pipe(
           Effect.flatMap((binaryPath) =>
@@ -599,7 +606,7 @@ export const CodexDriver: ProviderDriver<
       enabled,
       snapshot,
       fundingForWorkspace: (input) =>
-        openClientIn(effectiveConfig.homePath, input.cwd).pipe(
+        openClientIn(effectiveConfig.homePath, { cwd: input.cwd }).pipe(
           Effect.catchCause(unansweredFundingProbe("codex_client")),
           Effect.flatMap((client) => codexWorkspaceFunding(client, input, processEnv)),
           Effect.scoped,

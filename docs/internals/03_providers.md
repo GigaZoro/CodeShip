@@ -82,6 +82,11 @@ and permission claims match what the protocol can enforce.
 - **Health checks must stay passive.** Background status and model probes must never open a session
   that starts MCP servers, runs hooks, or launches a login flow. Reserve heavier probes for explicit
   refresh or setup.
+- **A Codex process that will soon stop must not sync plugins.** Codex downloads the account's
+  plugins at launch whenever plugins are on, and one stopped midway leaves its unpacked files behind
+  for good. Turning plugins off also hides their skills, and signing the process out hides the
+  downloaded ones and makes Codex clone a public marketplace instead. So skill reads launch Codex in
+  a folder whose own config turns plugins off, and ask it about the user's folder, which keeps them.
 - **Updates run only through a provably owning installer.** Prove ownership from the resolved
   executable path (or use a self-updater that checks its own install); leave ambiguous, pinned, or
   read-only installs (such as Nix) manual-only.

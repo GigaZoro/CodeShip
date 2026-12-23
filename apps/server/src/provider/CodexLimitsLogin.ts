@@ -68,6 +68,7 @@ export const makeCodexLimitsLogin = Effect.fn("makeCodexLimitsLogin")(function* 
       withCodexAppServerClient({
         binaryPath,
         homePath: options.home,
+        plugins: "off",
         cwd: process.cwd(),
         environment: options.environment,
       }),

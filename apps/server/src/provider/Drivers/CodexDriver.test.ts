@@ -26,6 +26,7 @@ import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -55,6 +56,12 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProviderCredentialStore from "../ProviderCredentialStore.ts";
 import { codexAccountLimitsHomePath } from "../CodexLimitsLogin.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
+import {
+  codexAppServerLaunch,
+  codexLaunchSyncsPlugins,
+  PLUGIN_ENABLING_ARGS,
+  type CodexAppServerLaunch,
+} from "../testFixtures/codexPluginSync.ts";
 
 const layerDeps = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-codex-driver-maintenance-",
@@ -275,6 +282,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
         > = [];
 
+        const probeLaunches: Array<CodexAppServerLaunch> = [];
         let togglingSkills = false;
         let holdWorkspaceUsage = false;
         const skillWrites: Array<unknown> = [];
@@ -332,6 +340,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
             ChildProcessSpawner.ChildProcessSpawner,
             ChildProcessSpawner.make((command) =>
               Effect.gen(function* () {
+                const probeLaunch = codexAppServerLaunch(command);
+                if (probeLaunch) probeLaunches.push(probeLaunch);
                 if (
                   ChildProcess.isStandardCommand(command) &&
                   (togglingSkills || command.options.env?.CODEX_HOME === limitsHome)
@@ -561,6 +571,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
         expect(Option.isNone(yield* store.get)).toBe(true);
         const signedOutScan = yield* instance.snapshotForCwd!(serverConfig.stateDir);
         expect(signedOutScan.skills).toEqual([]);
+        const pluginSyncs = yield* Effect.forEach(probeLaunches, ({ args, cwd }) =>
+          codexLaunchSyncsPlugins(args, cwd),
+        );
+        expect(new Set(pluginSyncs)).toEqual(new Set([false]));
       }).pipe(
         Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
         Effect.provideService(
@@ -1829,5 +1843,79 @@ it.layer(layerTest)("CodexDriver", (it) => {
         ),
       ),
     ),
+  );
+
+  it.effect.each(["", ...PLUGIN_ENABLING_ARGS])(
+    "starts Codex with its plugin sync only to manage plugins and MCP servers, launched with '%s'",
+    (launchArgs) => {
+      const launches: Array<CodexAppServerLaunch> = [];
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.suspend(() => {
+          const launch = codexAppServerLaunch(command);
+          if (launch) launches.push(launch);
+          return PlatformError.badArgument({
+            module: "ChildProcessSpawner",
+            method: "spawn",
+            description: "The fixture has no Codex executable",
+          });
+        }),
+      );
+      return Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-plugin-sync-" });
+        const instanceId = ProviderInstanceId.make("codex-plugin-sync");
+        const instance = yield* CodexDriver.create({
+          instanceId,
+          displayName: "Codex plugin sync",
+          enabled: true,
+          environment: [],
+          config: {
+            ...CodexDriver.defaultConfig(),
+            binaryPath: NodePath.join(root, "codex"),
+            homePath: NodePath.join(root, "shared"),
+            shadowHomePath: NodePath.join(root, "account"),
+            launchArgs,
+          },
+        });
+        const provider = yield* instance.snapshot.refresh;
+        const actions: Record<string, Effect.Effect<unknown, never, Scope.Scope>> = {
+          status: Effect.exit(instance.snapshot.refresh),
+          workspaceSkills: Effect.exit(instance.snapshotForCwd!(root)),
+          setSkillEnabled: Effect.exit(
+            instance.setSkillEnabled!({ name: "a", path: root, enabled: true }),
+          ),
+          consumeResetCredit: Effect.exit(instance.consumeResetCredit!()),
+          fundingForWorkspace: Effect.exit(
+            instance.fundingForWorkspace!({ provider, cwd: root, model: "m" }),
+          ),
+          shellEnvironment: Effect.exit(
+            instance.shellEnvironment!(root, {}, { instanceId, model: "m" }),
+          ),
+          signOut: Effect.exit(instance.auth!.logout(Effect.void)),
+          plugins: Effect.exit(instance.plugins!.catalog),
+          mcp: Effect.exit(instance.mcp!.list),
+        };
+        const syncs: Record<string, boolean | string> = {};
+        for (const [name, action] of Object.entries(actions)) {
+          launches.length = 0;
+          yield* Effect.scoped(action);
+          const launch = launches[0];
+          syncs[name] = launch
+            ? yield* codexLaunchSyncsPlugins(launch.args, launch.cwd)
+            : "did not start Codex";
+        }
+        expect(syncs).toEqual({
+          status: false,
+          workspaceSkills: false,
+          setSkillEnabled: false,
+          consumeResetCredit: false,
+          fundingForWorkspace: false,
+          shellEnvironment: false,
+          signOut: false,
+          plugins: true,
+          mcp: true,
+        });
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    },
   );
 });

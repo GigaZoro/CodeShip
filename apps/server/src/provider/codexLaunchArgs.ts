@@ -84,13 +84,48 @@ const filterLaunchArgs = (launchArgs: string | undefined, allowed: LaunchArgFilt
 const MCP_LIST_DISABLED_FEATURES = new Set(["apps", "connectors", "plugins"]);
 const EXEC_DISABLED_FEATURES = new Set([...MCP_LIST_DISABLED_FEATURES, "hooks", "codex_hooks"]);
 
+/** Drops each of these flags whose value matches, in the `flag value` and the inline forms. */
+const omitFlagValues = (
+  args: ReadonlyArray<string>,
+  flags: ReadonlyArray<string>,
+  omits: (value: string) => boolean,
+) =>
+  args.filter((arg, index) => {
+    if (flags.includes(args[index - 1] ?? "")) return !omits(arg);
+    if (flags.includes(arg)) return !omits(args[index + 1] ?? "");
+    const inlineFlag = flags.find((flag) => arg.startsWith(flag));
+    return inlineFlag === undefined || !omits(arg.slice(inlineFlag.length).replace(/^=/u, ""));
+  });
+
 // Codex can apply explicit --enable flags after trailing -c overrides.
 const omitFeatureEnables = (args: ReadonlyArray<string>, features: ReadonlySet<string>) =>
-  args.filter((arg, index) => {
-    if (arg.startsWith("--enable=")) return !features.has(arg.slice("--enable=".length));
-    if (arg === "--enable") return !features.has(args[index + 1] ?? "");
-    return !(args[index - 1] === "--enable" && features.has(arg));
-  });
+  omitFlagValues(args, ["--enable"], (feature) => features.has(feature));
+
+const PLUGINS_FEATURE = new Set(["plugins"]);
+
+/** Launch args for an app server without plugins, whatever the user's own args turn on. */
+export const codexAppServerArgsWithoutPlugins = (launchArgs?: string) => [
+  ...omitFeatureEnables(codexAppServerArgs(launchArgs), PLUGINS_FEATURE),
+  "-c",
+  "features.plugins=false",
+];
+
+const turnsPluginsOn = (override: string) =>
+  /^\s*features(?:\.plugins\s*=|\s*=.*\bplugins\s*=)\s*true\b/u.test(override);
+
+/**
+ * Launch args for an app server that follows the config of `folder`, which decides about plugins.
+ * An arg that turns them on would beat it. Codex reads a folder's config only once it is trusted.
+ */
+export const codexAppServerArgsForFolder = (folder: string, launchArgs?: string) => [
+  ...omitFlagValues(
+    omitFeatureEnables(codexAppServerArgs(launchArgs), PLUGINS_FEATURE),
+    ["--config", "-c"],
+    turnsPluginsOn,
+  ),
+  "-c",
+  `projects={${JSON.stringify(folder)}={trust_level="trusted"}}`,
+];
 
 export const codexExecLaunchArgs = (launchArgs?: string) =>
   omitFeatureEnables(filterLaunchArgs(launchArgs, EXEC_FILTER), EXEC_DISABLED_FEATURES);

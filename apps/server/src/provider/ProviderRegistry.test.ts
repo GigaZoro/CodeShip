@@ -688,6 +688,9 @@ const layerTestNodeServices = Layer.mergeAll(
       return yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
     }),
   ).pipe(Layer.provide(NodeServices.layer)),
+  ServerConfig.layerTest(process.cwd(), { prefix: "t3-provider-registry-" }).pipe(
+    Layer.provide(NodeServices.layer),
+  ),
 );
 
 // The mock app-server launches through a Bash wrapper.
