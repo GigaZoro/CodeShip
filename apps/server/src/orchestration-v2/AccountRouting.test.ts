@@ -3206,10 +3206,12 @@ describe("a thread whose provider has no account with room", () => {
     ) => threadLimitStand(input(limited, overrides));
 
     const limitedRun = RunId.make("run:limited");
-    /** The stand of a stored chat whose scheduled run may only move to an account that is out too. */
+    /** The stand of a stored chat whose scheduled run may only move to `savedFallback`, by default out too. */
     const storedStand = Effect.fn(function* (
-      run: Pick<OrchestrationV2ThreadShell, "activeRunId" | "latestRunId" | "lastErrorClass">,
+      run: Pick<OrchestrationV2ThreadShell, "activeRunId" | "latestRunId" | "lastErrorClass"> &
+        Partial<OrchestrationV2ThreadShell>,
       overrides: Parameters<typeof input>[1] = {},
+      savedFallback: ModelSelection = { instanceId: codexSpare, model: codexModel },
     ) {
       yield* TestClock.setTime(nowMs);
       const asked: Array<RunId> = [];
@@ -3218,11 +3220,15 @@ describe("a thread whose provider has no account with room", () => {
         overrides,
       );
       const shell = {
-        ...run,
         projectId,
         runtimeMode,
         modelSelection: selection,
+        providerInstanceId: selection.instanceId,
+        latestRunModelSelection: selection,
+        archivedAt: null,
+        settledOverride: null,
         lineage: { parentThreadId: null, relationshipToParent: null },
+        ...run,
       };
       const shown = yield* AccountRouting.AccountRouting.pipe(
         Effect.flatMap((routing) => routing.threadLimitStand(ThreadId.make("thread:stored"))),
@@ -3244,7 +3250,7 @@ describe("a thread whose provider has no account with room", () => {
                     Effect.sync(() => {
                       asked.push(runId);
                       return {
-                        selections: [{ instanceId: codexSpare, model: codexModel }],
+                        selections: [savedFallback],
                         workDone: false,
                       };
                     }),
@@ -3337,6 +3343,53 @@ describe("a thread whose provider has no account with room", () => {
         assert.deepEqual(asked, []);
         // The notice answers null when it fails, so only a shown one proves it was worked out.
         assert.isNotNull(shown);
+      }),
+    );
+
+    it.effect.each([
+      ["hides the limit of a chat another provider takes", null, false],
+      ["shows the limit of a delegated chat, which keeps its provider", "subagent", true],
+    ] as const)("%s", ([, relationshipToParent, waits]) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make("thread:parent");
+        const { shown } = yield* storedStand(
+          {
+            activeRunId: null,
+            latestRunId: null,
+            lastErrorClass: null,
+            lineage: { rootThreadId: threadId, parentThreadId: threadId, relationshipToParent },
+          },
+          { funding: "included" },
+        );
+        assert.equal(shown !== null, waits);
+      }),
+    );
+
+    it.effect.each([
+      ["recovery still continues", {}, false],
+      ["was stopped", { latestRunStopRequested: true }, true],
+      [
+        "keeps auto-resume off",
+        { limitRecovery: { runId: limitedRun, resetAt: mainReset, autoResume: false } },
+        true,
+      ],
+      ["was settled", { settledOverride: "settled" }, true],
+      ["was archived", { archivedAt: DateTime.makeUnsafe(nowMs) }, true],
+      ["the person snoozed", { snoozedUntil: DateTime.makeUnsafe(nowMs + 3_600_000) }, true],
+      [
+        "ran on an account the chat has left",
+        { latestRunModelSelection: { instanceId: codexSpare, model: codexModel } },
+        true,
+      ],
+    ] as const)("judges a scheduled run that %s by what continues it", ([, stop, offersChoice]) =>
+      Effect.gen(function* () {
+        // Recovery may use a saved fallback whose funding is unconfirmed; a person's message may not.
+        const { shown } = yield* storedStand(
+          { activeRunId: null, latestRunId: limitedRun, lastErrorClass: "usage_limit", ...stop },
+          {},
+          { instanceId: second, model: "claude-opus-5-5" },
+        );
+        assert.equal(shown !== null, offersChoice);
       }),
     );
 

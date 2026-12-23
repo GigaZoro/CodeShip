@@ -107,6 +107,7 @@ import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { recoveryMovesLimitedRun } from "./ResumeEligibility.ts";
 
 export interface AccountRoutingContext {
   readonly settings: Pick<
@@ -3712,10 +3713,19 @@ export const layer = Layer.effect(
             reach: limitReach({
               auto: false,
               delegated: isDelegatedAppThread(shell),
+              // Only recovery uses the saved fallbacks; a person's message does not.
               scheduled:
-                limitedRunId === null
-                  ? undefined
-                  : yield* projections.getScheduledRunFallbacks(threadId, limitedRunId),
+                limitedRunId !== null &&
+                recoveryMovesLimitedRun(
+                  shell,
+                  {
+                    id: limitedRunId,
+                    providerInstanceId: shell.latestRunModelSelection?.instanceId,
+                  },
+                  nowMs,
+                )
+                  ? yield* projections.getScheduledRunFallbacks(threadId, limitedRunId)
+                  : undefined,
             }),
             projectId: shell.projectId,
             runtimeMode: shell.runtimeMode,

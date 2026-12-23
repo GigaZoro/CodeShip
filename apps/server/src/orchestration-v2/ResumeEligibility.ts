@@ -1,5 +1,9 @@
 import type { RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { limitRecoveryDeclined, snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 
@@ -66,6 +70,35 @@ function snoozeHolds(facts: ResumeFacts): boolean {
     case "delegator":
       return snoozeHoldsStop(thread, runId, nowMs);
   }
+}
+
+/**
+ * Whether usage-limit recovery may still move this limited run by itself. Otherwise the thread's
+ * next turn is the person's message, so the limit notice asks here too: judging the run by what
+ * recovery would do leaves a thread that neither moves nor offers a choice.
+ */
+export function recoveryMovesLimitedRun(
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    | "archivedAt"
+    | "settledOverride"
+    | "providerInstanceId"
+    | "latestRunStopRequested"
+    | "limitRecovery"
+    | "snoozedUntil"
+  >,
+  run: { readonly id: RunId; readonly providerInstanceId: ProviderInstanceId | null | undefined },
+  nowMs: number,
+): boolean {
+  return (
+    thread.archivedAt === null &&
+    thread.settledOverride !== "settled" &&
+    // A Stop or turning auto-resume off keeps the thread until the person continues it.
+    thread.latestRunStopRequested !== true &&
+    !limitRecoveryDeclined(thread.limitRecovery, run.id) &&
+    run.providerInstanceId === thread.providerInstanceId &&
+    !snoozeHoldsStop(thread, run.id, nowMs)
+  );
 }
 
 /**
