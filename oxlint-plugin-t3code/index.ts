@@ -58,6 +58,7 @@ import requireCenteredScrollGutter from "./rules/require-centered-scroll-gutter.
 import requireDisposableRender from "./rules/require-disposable-render.ts";
 import requireForceKillUnderDeadline from "./rules/require-force-kill-under-deadline.ts";
 import requireJsonWrappedSubquery from "./rules/require-json-wrapped-subquery.ts";
+import requireSettledEditorFocus from "./rules/require-settled-editor-focus.ts";
 import requireSuppressionReason from "./rules/require-suppression-reason.ts";
 import noProviderDriverBranching from "./rules/no-provider-driver-branching.ts";
 import requireToastSource from "./rules/require-toast-source.ts";
@@ -125,6 +126,7 @@ export default definePlugin({
     "require-disposable-render": requireDisposableRender,
     "require-force-kill-under-deadline": requireForceKillUnderDeadline,
     "require-json-wrapped-subquery": requireJsonWrappedSubquery,
+    "require-settled-editor-focus": requireSettledEditorFocus,
     "require-suppression-reason": requireSuppressionReason,
     "no-provider-driver-branching": noProviderDriverBranching,
     "require-toast-source": requireToastSource,

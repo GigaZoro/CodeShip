@@ -3,6 +3,7 @@ import * as Option from "effect/Option";
 
 import {
   ANY_KIND,
+  chainRoot,
   type ConstReading,
   type ConstWrite,
   isGlobal,
@@ -36,18 +37,6 @@ const TIMEOUT_MESSAGE =
   "Per-test timeouts and retries hide waits that should be event-driven; the project timeout is the ceiling. Remove the override and await the milestone.";
 const SKIP_MESSAGE =
   "A skipped test needs a tracking issue in the comment above it: `// quarantine: #1234 <why>`.";
-
-// Walks `it.effect.each(cases)` / `describe.skipIf(x)` / `it.layer(L)` down to the
-// identifier that registers the test.
-const chainRoot = (node: unknown): Option.Option<string> => {
-  const expression = unwrapExpression(node);
-  if (Option.isNone(expression)) return Option.none();
-  const value = expression.value;
-  if (value.type === "Identifier") return Option.some(value.name);
-  if (value.type === "MemberExpression") return chainRoot(value.object);
-  if (value.type === "CallExpression") return chainRoot(value.callee);
-  return Option.none();
-};
 
 const isFunctionValue = (node: ESTree.Node) =>
   node.type === "ArrowFunctionExpression" ||
