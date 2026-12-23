@@ -354,7 +354,8 @@ const setup = async () => {
   if (!project)
     throw new Error("T3CODE_PROJECT_ROOT is not set. Run this through the t3.json setup action.");
   const projectRoot = await NodeFSP.realpath(project);
-  if (await restoreIdleInstall(projectRoot, worktree)) return;
+  // The steps below then judge the restored install like any other one.
+  await restoreIdleInstall(projectRoot, worktree);
 
   NodeFS.mkdirSync(markerDir, { recursive: true });
   const markerDirectory = NodeFS.lstatSync(markerDir, { bigint: true });
