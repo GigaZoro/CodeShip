@@ -175,10 +175,13 @@ and delegated tasks, and runs the helper before it activates only when the launc
 start committed that version and the boot has not changed since the handoff, so the reboot cuts
 nothing and the held work resumes after the boot. Any other start (unmanaged, rolled back, or on a
 later boot) removes the request. On Linux the launcher stops that trial server moments after the
-commit, usually before the helper answers, and starts another, so the request also records how far
-the helper got and when the wait for its reboot ends: `started`, with a deadline systemd's stop
+commit, often while the helper still runs, and starts another. A stop must not cut the helper off:
+it would die before it rebooted anything, and the next server would wait for a reboot nobody issued.
+So a stopping server first waits for the answer and records it. The request says how far the helper
+got and when the wait for its reboot ends: `started`, with a deadline systemd's stop
 limit away, before a server runs the helper, which it runs only once that record is written, and
-`rebooting`, with a fresh deadline, once the helper answered 10. A server that finds either never
+`rebooting`, with a fresh deadline, once the helper answered 10. Only a server that was killed leaves
+`started` behind, and it may have issued the reboot. A server that finds either never
 asks the helper again, so it runs at most once per request; it waits only what is left of the
 recorded deadline, and should writing `rebooting` fail, the deadline recorded with `started` still
 bounds every replacement's wait. The deadline is wall-clock, since other processes read it, and one
