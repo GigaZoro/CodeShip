@@ -611,14 +611,14 @@ export class GitVcsDriver extends Context.Service<
       input: GitResolveCommitInput,
     ) => Effect.Effect<GitResolveCommitResult, GitCommandError>;
     /**
-     * Counts HEAD's commits whose changes the base does not have. A commit that reached the base
-     * under another SHA (cherry-pick, a rebase shipped from another worktree) is not counted.
-     * Without `baseRef` the branch's own base is used, and a detached HEAD is compared with the
-     * default branch; a detached HEAD in a repository with no default branch fails.
+     * Counts HEAD's commits whose changes the base (`baseRef`, else the branch's own, else the
+     * default branch) does not hold now, under any SHA. `acceptOverlappedLanding` also clears commits
+     * that landed exactly and were overlapped later: never set it to decide what to delete.
      */
     readonly countUnmergedCommits: (input: {
       readonly cwd: string;
       readonly baseRef?: string;
+      readonly acceptOverlappedLanding?: boolean;
     }) => Effect.Effect<number, GitCommandError>;
     /**
      * Newest first: each HEAD move in `cwd`'s reflog. Empty when Git keeps no reflog there; fails

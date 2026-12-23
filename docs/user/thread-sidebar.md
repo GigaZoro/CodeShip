@@ -668,7 +668,8 @@ unshipped work does not slip out of view. The base branch is the one the
 worktree's branch was cut from, usually the default branch. Commits count as
 merged once they or the same changes reach the base branch, for example by
 cherry-pick or a rebase shipped from another worktree, or the branch's pull
-request merges into it. When Git cannot read the worktree, settling says its work
+request merges into it. Later changes to the same lines do not undo that, but a
+commit the base branch reverted counts as unmerged again. When Git cannot read the worktree, settling says its work
 could not be checked, and automatic settlement leaves the thread active until a
 later check succeeds.
 

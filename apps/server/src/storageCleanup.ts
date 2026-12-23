@@ -3442,7 +3442,7 @@ const make = Effect.gen(function* () {
             allowNonZeroExit: true,
           });
           // Work that reached the default branch under other SHAs (cherry-pick, a rebase shipped
-          // from another worktree) counts as integrated too.
+          // from another worktree) counts as integrated too, while the branch still holds it.
           const integrated =
             ancestor.exitCode === 0 ||
             (yield* git.countUnmergedCommits({ cwd: worktreePath, baseRef: base.commitSha })) === 0;

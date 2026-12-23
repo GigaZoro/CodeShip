@@ -758,7 +758,11 @@ export const make = Effect.gen(function* () {
     ) {
       // A head pushed from elsewhere may be missing here, so the work stays unaccounted for.
       const outsidePullRequest = yield* gitWorkflow
-        .countUnmergedCommits({ cwd, baseRef: pullRequest.headSha })
+        .countUnmergedCommits({
+          cwd,
+          baseRef: pullRequest.headSha,
+          acceptOverlappedLanding: true,
+        })
         .pipe(Effect.orElseSucceed(() => null));
       if (outsidePullRequest === 0) return release();
     }

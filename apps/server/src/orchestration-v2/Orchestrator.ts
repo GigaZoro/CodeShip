@@ -10319,7 +10319,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const remoteDefault = yield* GitWorkflowService.resolveRemoteDefaultBranch(git, cwd);
     if (remoteDefault === null) return true;
     const baseRef = `refs/remotes/${remoteDefault.remoteName}/${remoteDefault.branch}`;
-    return (yield* git.countUnmergedCommits({ cwd, baseRef })) > 0;
+    return (yield* git.countUnmergedCommits({ cwd, baseRef, acceptOverlappedLanding: true })) > 0;
   });
 
   /**

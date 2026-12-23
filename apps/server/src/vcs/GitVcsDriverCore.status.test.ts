@@ -59,6 +59,46 @@ const commitDivergedNotes = (cwd: string, driverCommand: string) =>
     yield* git(cwd, ["switch", "feature"]);
   });
 
+// The feature's commits and main's part at notes.txt. Every commit has the same author and date, so
+// only the changes themselves tell a landed copy from any other commit.
+const divergedLanding = Effect.gen(function* () {
+  const cwd = yield* makeTmpDir();
+  yield* initRepoWithCommit(cwd);
+  yield* git(cwd, ["branch", "-M", "main"]);
+  const commit = (files: Record<string, string>) =>
+    Effect.gen(function* () {
+      for (const [name, contents] of Object.entries(files))
+        yield* writeTextFile(cwd, name, contents);
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, [
+        "commit",
+        "--date=2026-01-01T00:00:00Z",
+        "-m",
+        Object.keys(files).join(" "),
+      ]);
+    });
+  yield* commit({ "code.py": codeReturning("  return 1"), "notes.txt": "old\n" });
+  yield* git(cwd, ["switch", "-c", "feature"]);
+  yield* commit({ "code.py": codeReturning("    return 2") });
+  yield* git(cwd, ["switch", "main"]);
+  yield* commit({ "other.txt": "other\n" });
+  const driver = yield* GitVcsDriver.GitVcsDriver;
+  return {
+    cwd,
+    commit,
+    land: git(cwd, ["cherry-pick", "feature"]),
+    overlap: commit({ "code.py": codeReturning("    return 3") }),
+    count: (acceptOverlappedLanding: boolean) =>
+      git(cwd, ["switch", "feature"]).pipe(
+        Effect.andThen(
+          driver.countUnmergedCommits({ cwd, baseRef: "main", acceptOverlappedLanding }),
+        ),
+      ),
+  };
+});
+const codeReturning = (line: string, header = "def f():") =>
+  `# 1\n# 2\n# 3\n# 4\n${header}\n${line}\n# 5\n# 6\n# 7\n# 8\n`;
+
 it.layer(layerTest)("Git repository status", (it) => {
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "kills a timed-out git command that ignores SIGTERM",
@@ -251,6 +291,109 @@ it.layer(layerTest)("Git repository status", (it) => {
       yield* git(cwd, ["branch", "-m", base, "trunk"]);
       const error = yield* Effect.flip(driver.countUnmergedCommits({ cwd }));
       assert.equal(error.operation, "GitVcsDriver.countUnmergedCommits.base");
+    }),
+  );
+
+  it.effect(
+    "counts a landed commit main later overlaps only for a caller that needs it held now",
+    () =>
+      Effect.gen(function* () {
+        const { land, overlap, count } = yield* divergedLanding;
+        yield* land;
+        yield* overlap;
+
+        assert.equal(yield* count(true), 0);
+        assert.equal(yield* count(false), 1);
+      }),
+  );
+
+  it.effect("finds an overlapped landing whose surrounding lines main had already changed", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, count } = yield* divergedLanding;
+      yield* commit({ "code.py": codeReturning("  return 1").replace("# 3", "# three") });
+      yield* git(cwd, ["cherry-pick", "feature"]);
+      yield* commit({ "code.py": codeReturning("    return 3") });
+
+      assert.equal(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("counts a commit main holds only reformatted", () =>
+    Effect.gen(function* () {
+      const { commit, overlap, count } = yield* divergedLanding;
+      yield* commit({ "code.py": codeReturning("  return 2") });
+      yield* overlap;
+
+      assert.equal(yield* count(true), 1);
+    }),
+  );
+
+  it.effect("counts an unlanded commit beside an overlapped landing", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, land, overlap, count } = yield* divergedLanding;
+      yield* land;
+      yield* overlap;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* commit({ "extra.txt": "extra\n" });
+
+      assert.equal(yield* count(true), 1);
+    }),
+  );
+
+  it.effect("counts a commit amended after it landed", () =>
+    Effect.gen(function* () {
+      const { cwd, land, overlap, count } = yield* divergedLanding;
+      yield* land;
+      yield* overlap;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* writeTextFile(cwd, "code.py", codeReturning("    return 2  # why"));
+      yield* git(cwd, ["commit", "-a", "--amend", "--no-edit"]);
+
+      assert.equal(yield* count(true), 1);
+    }),
+  );
+
+  // The default branch no longer has the work, so a chat that holds it is not finished.
+  it.effect("counts a landed commit main later reverted", () =>
+    Effect.gen(function* () {
+      const { cwd, land, count } = yield* divergedLanding;
+      yield* land;
+      yield* git(cwd, ["revert", "--no-edit", "HEAD"]);
+
+      assert.equal(yield* count(true), 1);
+      assert.equal(yield* count(false), 1);
+    }),
+  );
+
+  it.effect("counts a reverted landing beside an overlapped one", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, overlap, count } = yield* divergedLanding;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* commit({ "extra.txt": "extra\n" });
+      yield* git(cwd, ["switch", "main"]);
+      yield* git(cwd, ["cherry-pick", "main..feature"]);
+      yield* git(cwd, ["revert", "--no-edit", "HEAD"]);
+      yield* overlap;
+
+      assert.isAbove(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("counts a commit whose landing left out what a merge driver dropped", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, count } = yield* divergedLanding;
+      // Keeps main's side and says it merged, so a merge that runs it cannot see the lost line.
+      yield* git(cwd, ["config", "merge.notes.driver", "true"]);
+      yield* writeTextFile(cwd, ".git/info/attributes", "notes.txt merge=notes\n");
+      yield* git(cwd, ["switch", "feature"]);
+      yield* writeTextFile(cwd, "notes.txt", "feature\nold\n");
+      yield* git(cwd, ["commit", "-a", "--amend", "--no-edit"]);
+      yield* git(cwd, ["switch", "main"]);
+      yield* commit({ "notes.txt": "main\nold\n" });
+      yield* commit({ "code.py": codeReturning("    return 2") });
+      yield* commit({ "code.py": codeReturning("    return 3") });
+
+      assert.equal(yield* count(true), 1);
     }),
   );
 

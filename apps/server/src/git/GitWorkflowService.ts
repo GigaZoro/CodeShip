@@ -96,11 +96,7 @@ export class GitWorkflowService extends Context.Service<
       readonly cwd: string;
       readonly refName: string;
     }) => Effect.Effect<boolean, GitCommandError>;
-    /** Counts HEAD's commits whose changes `baseRef` (else the branch's own base) lacks. */
-    readonly countUnmergedCommits: (input: {
-      readonly cwd: string;
-      readonly baseRef?: string;
-    }) => Effect.Effect<number, GitCommandError>;
+    readonly countUnmergedCommits: GitVcsDriver.GitVcsDriver["Service"]["countUnmergedCommits"];
     readonly status: (
       input: VcsStatusInput,
     ) => Effect.Effect<VcsStatusResult, GitManagerServiceError>;
@@ -643,6 +639,7 @@ export const make = Effect.gen(function* () {
           ? 0
           : yield* git.countUnmergedCommits({
               cwd: input.cwd,
+              acceptOverlappedLanding: true,
               ...(base === undefined ? {} : { baseRef: base.ref }),
             });
       const work = { refName, changedFileCount, unmergedCommitCount };

@@ -10901,6 +10901,8 @@ describe("storage cleanup reports and local file policies", () => {
   it.live.each([
     ["cherry-picked", "removed", "Its changes are on the default branch"],
     ["cherry-picked with an extra commit", "kept", "Has commits beyond the default branch"],
+    // Its slot is free and its chat may settle, but deleting needs the change on the branch now.
+    ["cherry-picked and then overlapped", "kept", "Has commits beyond the default branch"],
   ] as const)(
     "a worktree whose commit reached the default branch by %s is %s",
     ([state, outcome, reason]) =>
@@ -10922,10 +10924,14 @@ describe("storage cleanup reports and local file policies", () => {
           // -x changes the message: a pick in the same second as its commit would get the same SHA.
           yield* command(repo, ["cherry-pick", "-x", shipped]);
           expect((yield* command(repo, ["rev-parse", "main"])).stdout.trim()).not.toBe(shipped);
+          if (state === "cherry-picked and then overlapped") {
+            yield* fs.writeFileString(`${repo}/tracked.txt`, "later work\n");
+            yield* command(repo, ["commit", "-am", "later work"]);
+          }
           yield* command(repo, ["push", "origin", "main:main"]);
           yield* command(repo, ["fetch", "origin"]);
           yield* command(repo, ["remote", "set-head", "origin", "main"]);
-          if (state !== "cherry-picked") {
+          if (state === "cherry-picked with an extra commit") {
             yield* fs.writeFileString(`${worktree}/extra.txt`, "extra\n");
             yield* command(worktree, ["add", "extra.txt"]);
             yield* command(worktree, ["commit", "-m", "extra"]);
