@@ -7982,7 +7982,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       "--show-object-format",
     ])).trim();
     // A merge driver, or a setting such as merge.renormalize, can drop a side and report success. So
-    // the merges run in an empty repository that borrows the objects but reads none of the settings.
+    // the merges run in an empty repository that borrows only the objects: its own attributes win over
+    // the user's and the system's, and `env` below shuts out their settings and inherited ones.
     const scratch = yield* fileSystem.makeTempDirectoryScoped({
       prefix: "t3code-landing-",
     });
@@ -8001,6 +8002,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       path.join(scratch, "objects", "info", "alternates"),
       `${objects.replaceAll("\\", "/")}\n`,
     );
+    yield* fileSystem.makeDirectory(path.join(scratch, "info"), { recursive: true });
+    yield* fileSystem.writeFileString(path.join(scratch, "info", "attributes"), "* merge\n");
     const result = yield* executeGit(
       operation,
       scratch,
@@ -8015,7 +8018,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ],
       {
         allowNonZeroExit: true,
-        env: { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(scratch, "no-settings") },
+        env: {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: path.join(scratch, "no-settings"),
+          GIT_CONFIG_COUNT: "0",
+          GIT_CONFIG_PARAMETERS: "",
+        },
         stdin: merges.map(({ base, ours, theirs }) => `${base} -- ${ours} ${theirs}\n`).join(""),
         maxOutputBytes: REF_SNAPSHOT_MAX_OUTPUT_BYTES,
         appendTruncationMarker: true,

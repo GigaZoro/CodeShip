@@ -40,8 +40,14 @@ const REVERTED = new RegExp(
   "g",
 );
 
-// A forge adds the pull request's number to the title.
-const titleOf = (message: string) => message.split("\n", 1)[0]!.replace(/ \(#\d+\)$/, "");
+// One spelling for each title: a forge adds pull request numbers, some projects write `revert: "x"`,
+// and Git calls the revert of `Revert "x"` `Reapply "x"`.
+const titleOf = (message: string) =>
+  message
+    .split("\n", 1)[0]!
+    .replaceAll(/ \(#\d+\)/g, "")
+    .replace(/^revert:? "(.*)"$/i, 'Revert "$1"')
+    .replace(/^Reapply "(.*)"$/, 'Revert "Revert "$1""');
 
 /**
  * Finds which of `copies` still stand in `history` (parents first): those no revert undid, and those
@@ -81,7 +87,7 @@ export const findStandingCopies = (
     });
     if (byId.length > 0) return byId;
     // A squash drops the id, and a rebase leaves it naming a commit the base never got.
-    const title = /^Revert "(.*)"$/.exec(titleOf(message))?.[1];
+    const title = /^Revert "(.*)"$/.exec(titles[at]!)?.[1];
     if (title === undefined) return [];
     const reverted = titleOf(title);
     return [

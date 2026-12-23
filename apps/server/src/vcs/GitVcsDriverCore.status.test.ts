@@ -468,6 +468,46 @@ it.layer(layerTest)("Git repository status", (it) => {
       [land, run("rm", "code.py"), run("commit", "-m", 'Revert "code.py" (#12)')],
     ],
     [
+      "reverted by a squashed pull request with another way to write it",
+      1,
+      [land, run("rm", "code.py"), run("commit", "-m", 'revert: "code.py" (#12) (#13)')],
+    ],
+    [
+      "reverted by title, then reapplied by title",
+      0,
+      [
+        land,
+        run("rm", "code.py"),
+        run("commit", "-m", 'Revert "code.py (#12)" (#13)'),
+        edit,
+        run("commit", "--allow-empty", "-m", 'Reapply "code.py (#12)" (#14)'),
+      ],
+    ],
+    [
+      "reverted by title, with its reapply reverted by title",
+      1,
+      [
+        land,
+        run("rm", "code.py"),
+        run("commit", "-m", 'Revert "code.py"'),
+        edit,
+        run("commit", "--allow-empty", "-m", 'Reapply "code.py"'),
+        run("commit", "--allow-empty", "-m", 'Revert "Reapply "code.py""'),
+      ],
+    ],
+    [
+      "named as a revert itself, and reapplied by title",
+      1,
+      [
+        run("switch", "feature"),
+        run("commit", "--amend", "-m", 'Revert "old work"'),
+        run("switch", "main"),
+        land,
+        edit,
+        run("commit", "--allow-empty", "-m", 'Reapply "old work"'),
+      ],
+    ],
+    [
       "reverted by the branch's own commit id",
       1,
       [land, run("revert", "--no-edit", "feature"), edit],
@@ -669,15 +709,55 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
-  // Each setting keeps main's side and says it merged, so a merge that reads it cannot see the loss.
+  // A merge that reads one of these settings keeps main's side and says it merged, or crashes.
   const driver = '[merge "notes"]\n\tdriver = true\n';
-  it.effect.each<[setting: string, attributes: string, config: string, notes: string]>([
-    ["driver", "notes.txt merge=notes\n", driver, "feature\nold\n"],
-    ["default driver", "", `${driver}[merge]\n\tdefault = notes\n`, "feature\nold\n"],
-    ["renormalizing", "* text\n", "[merge]\n\trenormalize = true\n", "old\r\n"],
-  ])("counts a commit whose landing left out what a merge %s dropped", (setting) =>
+  const renormalize = "[merge]\n\trenormalize = true\n";
+  type Settings = {
+    readonly attributes?: string;
+    readonly config?: string;
+    readonly env?: (config: string) => NodeJS.ProcessEnv;
+    readonly notes: string;
+  };
+  it.effect.each<[source: string, settings: Settings]>([
+    ["a merge driver", { attributes: "* merge=notes\n", config: driver, notes: "feature\nold\n" }],
+    [
+      "a default merge driver",
+      { config: `${driver}[merge]\n\tdefault = notes\n`, notes: "feature\nold\n" },
+    ],
+    ["the user's attributes", { attributes: "* merge=union\n", notes: "" }],
+    ["the user's settings", { attributes: "* text\n", config: renormalize, notes: "old\r\n" }],
+    [
+      "the system's settings",
+      {
+        attributes: "* text\n",
+        config: renormalize,
+        env: (config) => ({ GIT_CONFIG_SYSTEM: config }),
+        notes: "old\r\n",
+      },
+    ],
+    [
+      "settings in the environment",
+      {
+        attributes: "* text\n",
+        env: () => ({
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "merge.renormalize",
+          GIT_CONFIG_VALUE_0: "true",
+        }),
+        notes: "old\r\n",
+      },
+    ],
+    [
+      "settings an outer git command passed on",
+      {
+        attributes: "* text\n",
+        env: () => ({ GIT_CONFIG_PARAMETERS: "'merge.renormalize=true'" }),
+        notes: "old\r\n",
+      },
+    ],
+  ])("counts a commit whose landing left out what %s dropped", ([, settings]) =>
     Effect.gen(function* () {
-      const [, attributes, config, notes] = setting;
+      const { attributes = "", config = "", notes } = settings;
       const { cwd, commit, count } = yield* divergedLanding;
       yield* git(cwd, ["switch", "feature"]);
       yield* writeTextFile(cwd, "notes.txt", notes);
@@ -688,18 +768,16 @@ it.layer(layerTest)("Git repository status", (it) => {
       // No driver settles a deleted file, so the tips conflict and the landing check decides.
       yield* git(cwd, ["rm", "code.py"]);
       yield* git(cwd, ["commit", "-m", "delete"]);
-      const settings = yield* makeTmpDir();
-      yield* writeTextFile(settings, "attributes", attributes);
-      yield* writeTextFile(
-        settings,
-        "config",
-        `${config}[core]\n\tattributesFile = ${settings.replaceAll("\\", "/")}/attributes\n`,
-      );
+      const home = yield* makeTmpDir();
+      const configFile = NodePath.join(home, "config");
+      yield* writeTextFile(home, "config", config);
+      yield* writeTextFile(home, "git/attributes", attributes);
 
       const unmerged = yield* count(true).pipe(
         Effect.provideService(HostProcess.Environment, {
           ...(yield* HostProcess.Environment),
-          GIT_CONFIG_GLOBAL: NodePath.join(settings, "config"),
+          XDG_CONFIG_HOME: home,
+          ...(settings.env?.(configFile) ?? { GIT_CONFIG_GLOBAL: configFile }),
         }),
       );
       assert.equal(unmerged, 1);
