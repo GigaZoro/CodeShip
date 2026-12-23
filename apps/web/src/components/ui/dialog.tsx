@@ -8,6 +8,7 @@ import {
   type CSSProperties,
   createContext,
   type ReactNode,
+  type RefObject,
   use,
   useInsertionEffect,
   useRef,
@@ -67,14 +68,11 @@ function useDialogActionInitialFocus() {
   return { popupRef, initialFocus };
 }
 
-const dialogAround = (element: Element | null) =>
-  element?.closest('[role="dialog"], [role="alertdialog"]') ?? null;
-
 /**
  * Base UI notes the focused element after a field's `autoFocus` has already moved focus into the
  * popup, so closing returned to whatever opened an earlier popup. An insertion effect runs first.
  */
-function useDialogReturnFocus() {
+function useDialogReturnFocus(popupRef: RefObject<HTMLDivElement | null>) {
   const open = use(ControlledOpenContext);
   const openerRef = useRef<Element | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- reads the DOM focus at the moment the popup opens, before autoFocus moves it
@@ -85,8 +83,10 @@ function useDialogReturnFocus() {
   return () => {
     const opener = openerRef.current;
     const active = document.activeElement;
+    // Popups opened from this one portal inside its portal, so focus in them still counts as here.
+    const closing = popupRef.current?.closest("[data-base-ui-portal]");
     const movedElsewhere =
-      active !== null && active !== document.body && dialogAround(active) === dialogAround(opener);
+      active !== null && active !== document.body && closing?.contains(active) === false;
     if (movedElsewhere) return false;
     // Safari does not focus a clicked button, so a container here means Base UI knows better.
     return opener instanceof HTMLElement && opener.isConnected && opener.tabIndex >= 0
@@ -153,7 +153,7 @@ function DialogPopup({
   mediaControlsPlacement?: "inside" | "outside";
 }) {
   const { popupRef, initialFocus } = useDialogActionInitialFocus();
-  const finalFocus = useDialogReturnFocus();
+  const finalFocus = useDialogReturnFocus(popupRef);
   const popup = useRender({
     ref: popupRef,
     render: (
