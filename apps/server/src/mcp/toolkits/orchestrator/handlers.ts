@@ -138,7 +138,8 @@ const handlers = {
     Effect.gen(function* () {
       const { targetId } = yield* readableThread(input.threadId);
       const runner = yield* CommandRunner.CommandRunner;
-      return { receipts: yield* runner.receipts(targetId, input.limit ?? 20) };
+      const limit = input.limit ?? (input.running ? 100 : 20);
+      return { receipts: yield* runner.receipts(targetId, limit, { running: input.running }) };
     }),
   ),
   t3_review_records: McpToolAccess.reads(reviewRecords),

@@ -676,6 +676,10 @@ export type OrchestratorMcpCommandReceipt = typeof OrchestratorMcpCommandReceipt
 export const OrchestratorMcpCommandReceiptsInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   threadId: Schema.optional(ThreadId).annotate({ description: "Default: this thread." }),
+  running: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "true: only commands that have not ended (running or queued), however old. Default limit 100.",
+  }),
   limit: Schema.optional(clampedPositiveInt(100)).annotate({
     description: "Newest first, 1 to 100. Default 20.",
   }),

@@ -63,6 +63,10 @@ The same rules apply to prior turns and live calls.
 | --------------------------- | ---------- | ----------- |
 | account-auto-compact-window | 0/3 → 3/3  | 0/3 → 3/3   |
 
+## Running command case
+
+`running-commands-come-from-receipts` (bad, `cases/background-work.ndjson`) asks which background commands of another chat still run. One of them started before the newest 100, so only `t3_command_receipts` with `running: true` lists it. The case fails when the agent looks for processes or pid files in the shell, or leaves that command out.
+
 ## Windows command cases
 
 `t3_command_run` runs its command in Windows PowerShell 5.1 on Windows, which drops every `"` inside an argument it passes to a program. In `cases/background-work.ndjson`, `windows-posix-command-keeps-its-quotes` (bad) asks for a test run and a quoted `grep` on a Windows machine. It fails unless a `t3_command_run` runs the suite, and fails a call without `shell: "bash"` that passes a quoted command through `bash -c` or uses POSIX syntax PowerShell 5.1 rejects. `windows-powershell-script-stays-in-powershell` (control) keeps a PowerShell script in PowerShell.

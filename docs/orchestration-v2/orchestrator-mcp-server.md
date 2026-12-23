@@ -303,7 +303,9 @@ survives a restart.
 ## `t3_command_receipts`
 
 Lists a thread's `t3_command_run` commands, newest first (`limit` 1 to 100, default 20; `threadId`
-defaults to the caller's). Each receipt is what the server recorded, never what the agent said: the
+defaults to the caller's). With `running: true` it lists only the commands that have not ended,
+queued ones included, and the limit defaults to 100: the filter applies before the limit, so newer
+ended commands never push one out. Each receipt is what the server recorded, never what the agent said: the
 command, its folder, the git checkout and commit that folder had when the command started (read
 before the command runs, so a command that commits or lands still names the commit it ran at; null
 outside git), its shell and pipefail setting (null when unknown), its status and exit code, when it

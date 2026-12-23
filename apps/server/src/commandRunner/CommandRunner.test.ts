@@ -10309,6 +10309,52 @@ it.layer(layerTest, { excludeTestServices: true })("a command waiting for CPU", 
   );
 
   it.effect.skipIf(isWindowsHost)(
+    "lists every command that has not ended, however many were started after it",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const chat = yield* liveChat("command-receipts-running");
+        const cpu = yield* busyCpu;
+        yield* withServer((runner) =>
+          Effect.gen(function* () {
+            const running = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: HOLD_COMMAND }),
+            );
+            const queued = yield* runner.run(
+              callerOf(chat.threadId),
+              keyed({ command: "echo waited" }),
+            );
+            const endedAt = "2026-12-23T00:00:00.000Z";
+            yield* sql`
+              WITH RECURSIVE later(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM later WHERE n < 100)
+              INSERT INTO command_runs (task_id, thread_id, run_id, command, cwd, directory, status,
+                exit_code, started_at, deadline_at, ended_at, delivered_at)
+              SELECT 'receipts-later-' || n, ${chat.threadId}, 'run-later', 'true', ${chat.workspace},
+                ${chat.workspace}, 'exited', 0, ${endedAt}, ${endedAt}, ${endedAt}, ${endedAt}
+              FROM later
+            `;
+            const newest = yield* runner.receipts(chat.threadId, 100);
+            assert.isTrue(newest.every(({ status }) => status === "exited"));
+            const unfinished = yield* runner.receipts(chat.threadId, 100, { running: true });
+            assert.deepEqual(
+              unfinished.map(({ taskId, status }) => ({ taskId, status })),
+              [
+                { taskId: queued.taskId, status: "queued" },
+                { taskId: running.taskId, status: "running" },
+              ],
+            );
+            yield* cpu.clear;
+            yield* release(chat);
+            yield* nextWake(chat.threadId);
+            yield* nextWake(chat.threadId);
+            assert.isEmpty(yield* runner.receipts(chat.threadId, 100, { running: true }));
+          }),
+        ).pipe(cpu.on);
+      }),
+  );
+
+  it.effect.skipIf(isWindowsHost)(
     "starts the first queued command whatever the reading once no command of the server runs",
     () =>
       Effect.gen(function* () {

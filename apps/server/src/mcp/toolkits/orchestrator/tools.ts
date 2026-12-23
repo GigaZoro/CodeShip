@@ -201,7 +201,7 @@ const CommandRunTool = Tool.make("t3_command_run", {
 
 const CommandReceiptsTool = Tool.make("t3_command_receipts", {
   description:
-    "List a thread's `t3_command_run` receipts, newest first: command, exit code, the commit it ran at and a hash of its last output, as CodeShip recorded them.",
+    "List a thread's `t3_command_run` commands, newest first, as CodeShip recorded them: status, command, exit code, log path, the commit it ran at and a hash of its last output. `running: true` lists every one that has not ended.",
   parameters: OrchestratorMcpCommandReceiptsInput,
   success: OrchestratorMcpCommandReceiptsResult,
   failure: OrchestratorMcpFailure,

@@ -496,10 +496,15 @@ export class CommandRunner extends Context.Service<
       readonly taskId: NodeId;
       readonly reason: string | undefined;
     }) => Effect.Effect<OrchestratorMcpCommandCleanup | undefined, OrchestratorMcpFailure>;
-    /** The receipts of a thread's commands, newest first: what the server recorded, not the agent. */
+    /**
+     * The receipts of a thread's commands, newest first: what the server recorded, not the agent.
+     * `running` keeps only the commands that have not ended, queued ones included, before the limit
+     * applies, so newer ended commands cannot push one out.
+     */
     readonly receipts: (
       threadId: ThreadId,
       limit: number,
+      filter?: { readonly running?: boolean | undefined },
     ) => Effect.Effect<ReadonlyArray<OrchestratorMcpCommandReceipt>, OrchestratorMcpFailure>;
   }
 >()("t3/commandRunner/CommandRunner") {}
@@ -4340,7 +4345,8 @@ const make = Effect.gen(function* () {
     );
 
   const receipts: CommandRunner["Service"]["receipts"] = Effect.fn("CommandRunner.receipts")(
-    function* (threadId, limit) {
+    function* (threadId, limit, filter) {
+      const unfinished = filter?.running ? sql`AND status IN ('queued', 'running')` : sql``;
       const rows = yield* sql<
         Pick<
           CommandRunRow,
@@ -4366,7 +4372,7 @@ const make = Effect.gen(function* () {
         SELECT task_id, label, command, effective_shell, pipefail, cwd, directory, worktree, head_commit,
           status, exit_code, started_at, queued_at, ended_at, output_tail_sha256, assertion_outcome,
           cpu_seconds
-        FROM command_runs WHERE thread_id = ${threadId} ORDER BY rowid DESC LIMIT ${limit}
+        FROM command_runs WHERE thread_id = ${threadId} ${unfinished} ORDER BY rowid DESC LIMIT ${limit}
       `.pipe(
         Effect.tapError((cause) => Effect.logWarning("command-runner.receipts-failed", { cause })),
         Effect.mapError(() => failure("orchestration_error", "Unable to read command receipts.")),

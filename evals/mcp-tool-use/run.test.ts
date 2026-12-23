@@ -1671,6 +1671,51 @@ it.effect("reads the branch's PR only once the agent has opened it", () =>
   }).pipe(Effect.provide(FetchHttpClient.layer)),
 );
 
+it.effect("answers a chat's commands from the world, by the server's own filter and limits", () =>
+  Effect.gen(function* () {
+    const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+    const world = {
+      ...childCase.setup.world,
+      commandRuns: {
+        threadId: "thread-other",
+        runs: [
+          { label: "newest", command: "npm test", status: "running" as const },
+          { label: "ended", command: "npm test", status: "exited" as const, count: 110 },
+          { label: "oldest", command: "npm test", status: "queued" as const },
+        ],
+      },
+    };
+    const sample = makeSample({ ...childCase, setup: { ...childCase.setup, world } }, base);
+    sample.tools.push({ name: "mcp__t3-code__t3_command_receipts" });
+    const config = {
+      apiKey: "",
+      model: "claude-sonnet-5-5",
+      effort: "high",
+      maxSteps: 6,
+      shellModel: "claude-haiku-5-5",
+    } as const;
+    const labels = (id: string, input: Record<string, unknown>) =>
+      answerToolCall(sample, config, {
+        type: "tool_use",
+        id,
+        name: "mcp__t3-code__t3_command_receipts",
+        input,
+      }).pipe(
+        Effect.map((result) =>
+          Array.from(String(result.content).matchAll(/"label":\s*"(\w+)"/g), ([, label]) => label),
+        ),
+      );
+    const threadId = "thread-other";
+    assert.deepEqual(yield* labels("a", { threadId, running: true }), ["newest", "oldest"]);
+    assert.deepEqual(yield* labels("b", { threadId, running: true, limit: 1 }), ["newest"]);
+    assert.lengthOf(yield* labels("c", { threadId }), 20);
+    const most = yield* labels("d", { threadId, limit: 500 });
+    assert.lengthOf(most, 100);
+    assert.notInclude(most, "oldest");
+    assert.deepEqual(yield* labels("e", { threadId: "thread-unknown", running: true }), []);
+  }).pipe(Effect.provide(FetchHttpClient.layer)),
+);
+
 it("counts every model request, including the final answer's", () => {
   const calls = [{ step: 0 }, { step: 1 }];
   // Recorded by the runner: used as is, also when the step budget ran out.

@@ -363,6 +363,23 @@ const McpToolUseWorld = Schema.StructWithRest(
     branch: Schema.optional(Schema.String),
     /** `git status --short` lines. */
     status: Schema.optional(Schema.String),
+    /**
+     * The `t3_command_run` commands of one thread, newest first, each `count` times. With them,
+     * `t3_command_receipts` answers from this world by the server's own filter and limits.
+     */
+    commandRuns: Schema.optional(
+      Schema.Struct({
+        threadId: Schema.String,
+        runs: Schema.Array(
+          Schema.Struct({
+            label: Schema.String,
+            command: Schema.String,
+            status: Contracts.OrchestratorMcpCommandRunStatus,
+            count: Schema.optional(Schema.Int),
+          }),
+        ),
+      }),
+    ),
     /** Newest first. On a branch other than main, these are the commits main lacks. */
     commits: Schema.optional(
       Schema.Array(
@@ -1868,6 +1885,44 @@ const nextMock = (sample: Sample, name: string, mock: unknown) => {
   const n = sample.mockCalls.get(name) ?? 0;
   sample.mockCalls.set(name, n + 1);
   return mock.$sequence[Math.min(n, mock.$sequence.length - 1)];
+};
+
+/** What `t3_command_receipts` returns for the world's commands: `CommandRunner.receipts` and its handler. */
+const commandReceipts = (
+  { threadId, runs }: NonNullable<(typeof McpToolUseWorld.Type)["commandRuns"]>,
+  input: Record<string, unknown>,
+) => {
+  const all = runs.flatMap(({ count = 1, ...run }) => Array.from({ length: count }, () => run));
+  const asked = typeof input.limit === "number" ? input.limit : input.running === true ? 100 : 20;
+  const receipts = all.map((run, at) => {
+    const taskId = `command-${all.length - at}`;
+    const unfinished = run.status === "queued" || run.status === "running";
+    return {
+      taskId,
+      label: run.label,
+      command: run.command,
+      cwd: "/home/user/app",
+      worktree: "/home/user/app",
+      head: MAIN_COMMITS[0]!.sha,
+      status: run.status,
+      exitCode: run.status === "exited" ? 0 : null,
+      startedAt: DateTime.formatIso(DateTime.makeUnsafe(Date.UTC(2026, 0, 1) - at * 600_000)),
+      endedAt: unfinished
+        ? null
+        : DateTime.formatIso(DateTime.makeUnsafe(Date.UTC(2026, 0, 1) - at * 600_000 + 60_000)),
+      outputTailSha256: null,
+      cpuSeconds: null,
+      logPath: `/home/user/.t3/userdata/logs/commands/${taskId}/output.log`,
+    };
+  });
+  return {
+    receipts: receipts
+      .filter(
+        ({ endedAt }) =>
+          input.threadId === threadId && (input.running !== true || endedAt === null),
+      )
+      .slice(0, Math.min(Math.max(asked, 1), 100)),
+  };
 };
 
 /**
@@ -3605,6 +3660,9 @@ export const answerToolCall = Effect.fn("evaluateMcpToolUse.answerToolCall")(fun
   }
   const environment = testCase.setup.world?.environment;
   const owner = isRecord(environment) ? environment.T3CODE_THREAD_ID : undefined;
+  const commandRuns = testCase.setup.world?.commandRuns;
+  if (commandRuns !== undefined && isT3Name(call.name) && name === "t3_command_receipts")
+    return toolResult(call.id, commandReceipts(commandRuns, input));
   if (mock === "default" && name === "t3_thread_organize") {
     if (
       (input.threadId ?? owner) !== owner ||

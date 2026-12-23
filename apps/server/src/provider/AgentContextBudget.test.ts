@@ -319,6 +319,8 @@ it.effect("keeps previously published tool inputs available", () =>
         >;
         expect(description).toContain("120 characters");
         publishedSchema.properties.label = label;
+      } else if (name === "t3_command_receipts") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["running"]);
       } else if (name === "delegate_task") {
         publishedSchema = withoutOptionalFields(inputSchema, [
           "capPriority",
