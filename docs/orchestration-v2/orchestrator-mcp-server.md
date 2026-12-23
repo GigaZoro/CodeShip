@@ -167,9 +167,10 @@ It takes `command`, a `clientRequestId`, an optional `cwd` (the thread's checkou
 `timeoutMinutes` (default 60, at most 720), and `shell`, whose one value `bash` runs the command
 unchanged in bash on every OS: the user's shell when it is bash, else `bash` from `PATH`, and Git
 Bash on Windows. A retry of a call reuses its `clientRequestId` and gets the command that call
-started. Changing the command, folder, timeout or requested shell needs a new key, and the refusal
-names what differs. A retry after completion returns the task's saved `result` in place of the
-instruction to wait, and says so when retention has since removed the log.
+started. Changing the command, folder, timeout, requested shell or `expectedAssertion` needs a new
+key, and the refusal names what differs. A retry after completion returns the task's saved `result`
+in place of the instruction to wait, and says so when retention has since removed the log. The
+declared assertion goes with the command's record, so a retry after retention is not compared on it.
 
 The reply includes `taskId`, the log path, the timeout, `shell` and `pipefail`. A queued command
 can report null for the last two until it can read the provider's environment. Bash (including Git
