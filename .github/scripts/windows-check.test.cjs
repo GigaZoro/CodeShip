@@ -206,6 +206,47 @@ test("a failed run whose jobs or annotations GitHub does not answer reports what
   }
 });
 
+test("a failed run's jobs and annotations are read again after a server error, within one limit for them all", async () => {
+  const failing = { status: "completed", conclusion: "failure" };
+  const step = { name: "Check the pushed commits", conclusion: "failure" };
+  const jobs = [11, 12].map((id) => ({
+    id,
+    name: `Windows ${id}`,
+    conclusion: "failure",
+    steps: [step],
+  }));
+  const stepsFailed = jobs.map(({ name }) => `${name}: step "${step.name}" failed`);
+  const failsOnce = (failure, body) => {
+    let failed = false;
+    return () => {
+      if (failed) return Response.json(body);
+      failed = true;
+      if (failure instanceof Error) throw failure;
+      return new Response("{}", { status: failure });
+    };
+  };
+  for (const failure of [502, new Error("ECONNRESET")]) {
+    const fake = github({
+      runs: [failing],
+      jobs: failsOnce(failure, { jobs }),
+      annotations: { 11: failsOnce(failure, []) },
+    });
+    const result = await waitForWindowsCheck(fake);
+    assert.deepEqual(result.failures, stepsFailed);
+    assert.equal(fake.elapsed(), 30 * 1000);
+  }
+
+  const down = github({ runs: [failing], jobs, annotations: { 11: 503, 12: 503 } });
+  const result = await waitForWindowsCheck(down);
+  assert.deepEqual(result.failures, [
+    stepsFailed[0],
+    "GitHub answered 503 for the annotations of Windows 11.",
+    stepsFailed[1],
+    "GitHub answered 503 for the annotations of Windows 12.",
+  ]);
+  assert.equal(down.elapsed(), 310 * 1000);
+});
+
 test("a run that passed, one GitHub skips and a workflow GitHub does not show end the wait at once", async () => {
   for (const [runs, status, url] of [
     [[{ status: "completed", conclusion: "success" }], "passed", RUN_URL],
@@ -690,6 +731,89 @@ test("dispatchWindowsCheck posts workflow_dispatch inputs, waits for the matchin
       "scripts/foo.test.ts:12 EPERM on Windows",
     ],
   });
+});
+
+/**
+ * A fake GitHub for one landing's dispatches: `dispatches` are its answers in order, the last one repeated. Each is a
+ * status, or an Error for an answer that got lost, and `created` says after which dispatch GitHub has the run.
+ * `listings` are the statuses of the run listings in order, 200 once they are used up. `seconds` lists when each
+ * dispatch was sent.
+ */
+function dispatching({ dispatches, created, listings = [] }) {
+  let elapsed = 0;
+  const seconds = [];
+  return {
+    seconds,
+    elapsed: () => elapsed / 1000,
+    options: {
+      repository: "example/app",
+      ref: `refs/heads/${DISPATCH_BRANCH}`,
+      commit: COMMIT,
+      base: "1".repeat(40),
+      token: "test-token",
+      clock: () => elapsed,
+      now: () => elapsed,
+      sleep: async (ms) => {
+        elapsed += ms;
+      },
+      fetch: async (url, init = {}) => {
+        const { pathname } = new URL(url);
+        if (init.method === "POST" && pathname.endsWith("/dispatches")) {
+          seconds.push(elapsed / 1000);
+          const answer = dispatches[Math.min(seconds.length, dispatches.length) - 1];
+          if (answer instanceof Error) throw answer;
+          return answer === 204
+            ? new Response(null, { status: 204 })
+            : new Response('{"message":"Failed to run workflow dispatch"}', { status: answer });
+        }
+        if (pathname.endsWith("/windows-check-fork.yml/runs")) {
+          const status = listings.shift() ?? 200;
+          if (status !== 200) return new Response("{}", { status });
+          return Response.json({ workflow_runs: seconds.length >= created ? [DISPATCH_RUN] : [] });
+        }
+        throw new Error(`unexpected request: ${init.method ?? "GET"} ${url}`);
+      },
+    },
+  };
+}
+
+test("a dispatch GitHub fails to serve is sent again, but not while its run may exist", async () => {
+  const lost = new TypeError("fetch failed");
+  for (const [name, answers, seconds] of [
+    ["a server error", { dispatches: [500, 204], created: 2 }, [0, 10]],
+    ["two server errors", { dispatches: [502, 503, 204], created: 3 }, [0, 10, 30]],
+    ["a lost answer", { dispatches: [lost, 204], created: 2 }, [0, 10]],
+    ["a server error for a dispatch GitHub took", { dispatches: [500], created: 1 }, [0]],
+    ["a lost answer for a dispatch GitHub took", { dispatches: [lost], created: 1 }, [0]],
+    // Only a listing says that no run exists, so a failed one is asked for again first.
+    [
+      "a server error for the listing too",
+      { dispatches: [500, 204], created: 2, listings: [502] },
+      [0, 30],
+    ],
+  ]) {
+    const fake = dispatching(answers);
+    const result = await dispatchWindowsCheck(fake.options);
+    assert.deepEqual(result, { status: "passed", url: RUN_URL }, name);
+    assert.deepEqual(fake.seconds, seconds, name);
+  }
+});
+
+test("a dispatch GitHub keeps failing ends unreadable after five retries, and a refused one at once", async () => {
+  const failing = dispatching({ dispatches: [500], created: Infinity });
+  assert.deepEqual(await dispatchWindowsCheck(failing.options), {
+    status: "unreadable",
+    url: WORKFLOW_URL,
+    reason:
+      'GitHub refused to dispatch windows-check-fork.yml for example/app: HTTP 500 ({"message":"Failed to run workflow dispatch"}).',
+  });
+  assert.deepEqual(failing.seconds, [0, 10, 30, 70, 150, 310]);
+
+  const refused = dispatching({ dispatches: [422], created: Infinity });
+  const result = await dispatchWindowsCheck(refused.options);
+  assert.equal(result.status, "unreadable");
+  assert.match(result.reason, /HTTP 422/);
+  assert.deepEqual([refused.seconds, refused.elapsed()], [[0], 0]);
 });
 
 test("prePushWindowsCheckPlan checks platform, GitHub remote, and base workflow_dispatch support", () => {

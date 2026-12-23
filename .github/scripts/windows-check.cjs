@@ -22,6 +22,10 @@ const REPORT_MS = 5 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 30 * 1000;
 // GitHub asks a client it refuses to wait at least a minute when it names no time, and longer after each refusal.
 const RETRY_MS = 60 * 1000;
+// A server error or a lost answer is usually over within minutes. The pauses double from the first, about five minutes
+// in all, while the landing's local check runs anyway.
+const SERVER_ERROR_RETRY_MS = 10 * 1000;
+const SERVER_ERROR_RETRIES = 5;
 const MAX_FAILURES = 20;
 const NOT_PASSED_EXIT = 3;
 // Bounds cancelling a run after the landing stopped waiting, so teardown never waits long on GitHub.
@@ -137,22 +141,46 @@ function githubApi({ fetch, sleep, clock, now, deadline, token, signal }) {
   };
 }
 
+/**
+ * The pauses before asking GitHub again after it failed to serve a request. Each call waits for the next one and
+ * resolves to true, or to false once they are used up or `signal` aborts.
+ */
+function serverErrorPauses(sleep, signal) {
+  let used = 0;
+  return async () => {
+    if (used >= SERVER_ERROR_RETRIES || signal?.aborted) return false;
+    await sleep(SERVER_ERROR_RETRY_MS * 2 ** used, signal);
+    used += 1;
+    return !signal?.aborted;
+  };
+}
+
 const OUT_OF_REQUESTS = "GitHub allows this address no more requests before the time limit.";
 
-async function failuresOf(get, repository, run, observations) {
+async function failuresOf(get, { repository, run, observations, sleep, signal }) {
   const failures = [];
   const failedOutliers = [];
+  // Every read of one report shares these pauses, so an outage cannot multiply them by the number of jobs.
+  const pause = serverErrorPauses(sleep, signal);
   const read = async (path, what) => {
-    try {
-      const answer = await get(path);
-      if (answer?.body) return answer.body;
-      failures.push(
-        answer ? `GitHub answered ${answer.status} for ${what}.` : `${OUT_OF_REQUESTS} (${what})`,
-      );
-    } catch (error) {
-      failures.push(`GitHub could not be reached for ${what}: ${error.message}`);
+    for (;;) {
+      let problem;
+      let serverFailed;
+      try {
+        const answer = await get(path);
+        if (answer?.body) return answer.body;
+        serverFailed = answer?.status >= 500;
+        problem = answer
+          ? `GitHub answered ${answer.status} for ${what}.`
+          : `${OUT_OF_REQUESTS} (${what})`;
+      } catch (error) {
+        serverFailed = true;
+        problem = `GitHub could not be reached for ${what}: ${error.message}`;
+      }
+      if (serverFailed && (await pause())) continue;
+      failures.push(problem);
+      return null;
     }
-    return null;
   };
   const jobs = await read(
     `/repos/${repository}/actions/runs/${run.id}/jobs?per_page=30`,
@@ -448,7 +476,7 @@ async function waitForWindowsCheck({
       const observations = [];
       if (run.conclusion === "success") {
         if (run.display_title?.startsWith("Windows landing shards "))
-          await failuresOf(get, repository, run, observations);
+          await failuresOf(get, { repository, run, observations, sleep, signal });
         return { status: "passed", url, ...(observations.length ? { observations } : {}) };
       }
       if (run.conclusion === "skipped") {
@@ -458,7 +486,7 @@ async function waitForWindowsCheck({
           reason: "GitHub skips the Windows check in this repository.",
         };
       }
-      const failures = await failuresOf(get, repository, run, observations);
+      const failures = await failuresOf(get, { repository, run, observations, sleep, signal });
       return {
         status: "failed",
         url,
@@ -483,6 +511,51 @@ async function waitForWindowsCheck({
       };
     }
     await sleep(Math.min(pollMs, FINISH_LIMIT_MS - elapsed), signal);
+  }
+}
+
+/**
+ * Asks GitHub once to start the Windows check. `taken` is null when only GitHub's run list can tell: it can take a
+ * dispatch and still answer with a server error, and its answer can be lost.
+ */
+async function sendDispatch(api, { repository, commit, branch, base }) {
+  let answer;
+  try {
+    answer = await api(`/repos/${repository}/actions/workflows/${WORKFLOW}/dispatches`, {
+      method: "POST",
+      body: { ref: branch, inputs: { ref: commit, base } },
+    });
+  } catch (error) {
+    return {
+      taken: null,
+      reason: `GitHub could not be reached to dispatch ${WORKFLOW}: ${error.message}`,
+    };
+  }
+  if (!answer) return { taken: false, status: "unfinished", reason: OUT_OF_REQUESTS };
+  if (answer.status >= 200 && answer.status < 300) return { taken: true };
+  const detail = answer.text ? ` (${answer.text.slice(0, 200).trim()})` : "";
+  return {
+    taken: answer.status >= 500 ? null : false,
+    status: "unreadable",
+    reason: `GitHub refused to dispatch ${WORKFLOW} for ${repository}: HTTP ${answer.status}${detail}.`,
+  };
+}
+
+/** Whether GitHub lists a run for this landing's dispatch, or null when it does not answer. */
+async function listsDispatchedRun(api, { repository, commit, branch, signal, log }) {
+  try {
+    const { answer, run } = await findRun(api, {
+      repository,
+      commit,
+      event: "workflow_dispatch",
+      branch,
+      signal,
+    });
+    if (run) return true;
+    return answer?.body ? false : null;
+  } catch (error) {
+    log(`landing: Windows check: GitHub could not be reached for its runs: ${error.message}`);
+    return null;
   }
 }
 
@@ -522,67 +595,44 @@ async function dispatchWindowsCheck({
     token,
     signal,
   });
-  let dispatch;
-  try {
-    dispatch = await api(`/repos/${repository}/actions/workflows/${WORKFLOW}/dispatches`, {
-      method: "POST",
-      body: { ref: branch, inputs: { ref: commit, base } },
+  // The wait finds the run of a dispatch GitHub took, and cancels it when the abort asks for that.
+  const waitForRun = () =>
+    waitForWindowsCheck({
+      repository,
+      commit,
+      event: "workflow_dispatch",
+      branch,
+      token,
+      signal,
+      pollMs,
+      fetch,
+      sleep,
+      clock,
+      now,
+      log,
     });
-  } catch (error) {
-    if (signal?.aborted) {
-      const result = { status: "aborted", url: workflowUrl, reason: "Windows check aborted." };
-      // GitHub may have taken the dispatch before the landing stopped waiting for its answer.
-      if (!cancelRequested(signal)) return result;
-      const cancel = await cancelDispatchedRun({
-        repository,
-        commit,
-        branch,
-        run: null,
-        token,
-        fetch,
-        sleep,
-        clock,
-        now,
-        log,
-      });
-      return { ...result, cancel };
+  const pause = serverErrorPauses(sleep, signal);
+  for (;;) {
+    const sent = await sendDispatch(api, { repository, commit, branch, base });
+    if (sent.taken) return waitForRun();
+    if (sent.taken === false) {
+      return signal?.aborted
+        ? { status: "aborted", url: workflowUrl, reason: "Windows check aborted." }
+        : { status: sent.status, url: workflowUrl, reason: sent.reason };
     }
-    return {
-      status: "unreadable",
-      url: workflowUrl,
-      reason: `GitHub could not be reached to dispatch ${WORKFLOW}: ${error.message}`,
-    };
+    // A second dispatch would start a second run, so it is sent only once GitHub lists no run of this branch.
+    let listed = null;
+    while (listed === null) {
+      if (!(await pause())) {
+        return signal?.aborted
+          ? waitForRun()
+          : { status: "unreadable", url: workflowUrl, reason: sent.reason };
+      }
+      log(`landing: Windows check: asking GitHub again after: ${sent.reason}`);
+      listed = await listsDispatchedRun(api, { repository, commit, branch, signal, log });
+    }
+    if (listed || signal?.aborted) return waitForRun();
   }
-  const accepted = dispatch && !dispatch.aborted && dispatch.status >= 200 && dispatch.status < 300;
-  // An accepted dispatch goes on to the wait, which cancels its run when the abort asks for that.
-  if (!accepted && (dispatch?.aborted || signal?.aborted)) {
-    return { status: "aborted", url: workflowUrl, reason: "Windows check aborted." };
-  }
-  if (!dispatch) {
-    return { status: "unfinished", url: workflowUrl, reason: OUT_OF_REQUESTS };
-  }
-  if (dispatch.status < 200 || dispatch.status >= 300) {
-    const detail = dispatch.text ? ` (${dispatch.text.slice(0, 200).trim()})` : "";
-    return {
-      status: "unreadable",
-      url: workflowUrl,
-      reason: `GitHub refused to dispatch ${WORKFLOW} for ${repository}: HTTP ${dispatch.status}${detail}.`,
-    };
-  }
-  return waitForWindowsCheck({
-    repository,
-    commit,
-    event: "workflow_dispatch",
-    branch,
-    token,
-    signal,
-    pollMs,
-    fetch,
-    sleep,
-    clock,
-    now,
-    log,
-  });
 }
 
 function resolveGitHubToken({ env = process.env, readGhToken } = {}) {
