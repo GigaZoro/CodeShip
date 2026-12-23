@@ -14259,8 +14259,8 @@ const catalog: MessageCatalog = {
   "Restore panel size": "Відновити розмір панелі",
   "Restore prompt": "Відновити запит",
   "Restore stashed prompt: {prompt}": "Відновити відкладений запит: {prompt}",
-  "Restore the settings on these pages to their defaults. Connections, accounts and your own lists stay as they are.":
-    "Поверніть параметрам на цих сторінках значення за замовчуванням. Підключення, облікові записи та ваші власні списки не зміняться.",
+  "Restore the settings on these pages to their defaults. Connections, accounts, your own lists and the rules for deleting data and settling or parking threads stay as they are.":
+    "Поверніть параметрам на цих сторінках значення за замовчуванням. Підключення, облікові записи, ваші власні списки та правила видалення даних, завершення й паркування чатів не зміняться.",
   "Restore this prompt after the agent's question is answered.":
     "Відновіть цей запит після відповіді на запитання агента.",
   "Restore this prompt in the environment that received its files.":

@@ -206,7 +206,8 @@ function LicenseHeaderAction({
           }}
           onChange={(event) => onQueryChange(event.currentTarget.value)}
           onKeyDown={(event) => {
-            if (event.key !== "Escape") return;
+            if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229)
+              return;
             event.preventDefault();
             event.stopPropagation();
             // Unmounting the focused input can move focus to a control whose

@@ -51,6 +51,11 @@ it("Esc in the license search closes it without passing Escape to the workspace"
   };
   await openSearch();
   await search.fill("react");
+  // Escape that cancels an input method's word keeps the search.
+  search
+    .element()
+    .dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", keyCode: 229, bubbles: true }));
+  await expect.element(search).toHaveValue("react");
 
   await userEvent.keyboard("{Escape}");
 

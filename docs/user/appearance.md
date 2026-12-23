@@ -6,6 +6,7 @@ at the times you set (07:00 and 19:00 by default, on the device's clock). The bu
 theme is designed as a matched day and night pair. To use different themes for light and dark mode, select
 the corresponding preview within each theme. Appearance preferences are saved separately on each
 device or browser, unless you [use the same look on all your devices](#the-same-look-on-all-your-devices). Each Settings page has a **Reset page** button in its header to restore that page's defaults.
+Rules for what is deleted, and for when threads settle or park, keep your values: change those on their own rows.
 
 On web and desktop, use **Change theme** in the command palette to select a theme without leaving chat.
 Press **Cmd+Option+A** on macOS or **Ctrl+Alt+A** on Windows/Linux to open the theme picker directly.

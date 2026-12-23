@@ -1,9 +1,4 @@
-import {
-  ClientSettingsSchema,
-  DEFAULT_UNIFIED_SETTINGS,
-  ServerSettings,
-  StorageCleanupSettings,
-} from "@t3tools/contracts";
+import { ClientSettingsSchema, DEFAULT_UNIFIED_SETTINGS, ServerSettings } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import { describe, expect, it } from "vite-plus/test";
 import {
@@ -157,7 +152,21 @@ const KEPT_ON_RESET: Partial<Record<keyof typeof DEFAULT_UNIFIED_SETTINGS, strin
   boringSidebarEnabled: "internal state or file-only, no control shows it",
   runLoopGuard: "internal state or file-only, no control shows it",
   sidebarAutoParkHandoffCommand: "internal state or file-only, no control shows it",
-  worktreeCleanup: "a project's own choice of what is deleted, changed on its own row",
+  storageCleanup: "decides what is deleted and when, changed on its own row",
+  worktreeCleanup: "decides what is deleted and when, changed on its own row",
+  workflowSkippedRunsKept: "decides what is deleted and when, changed on its own row",
+  sidebarAutoSettleAfterDays:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleIdleLandedHours:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleKeepPullRequests:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleOpensPullRequests:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleScheduledThreads:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleOnMerge: "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoParkIdleHours: "decides when a chat ends and its files can go, changed on its own row",
   usageHistoryRetentionDays: "internal state or file-only, no control shows it",
   defaultTheme: "the theme reset handles the look",
   defaultThemeSetAt: "the theme reset handles the look",
@@ -205,11 +214,11 @@ describe("page reset", () => {
     const plan = projectScopedRestorePlan(
       changedMachineWide,
       "/settings/threads",
-      new Set(["sidebarAutoSettleAfterDays", "pullRequestMergeMethod"]),
+      new Set(["defaultRuntimeMode", "pullRequestMergeMethod"]),
     );
     // Machine-wide rows can't be reset from a project; only the project's own overrides clear.
-    expect(plan.clearKeys).toEqual(["sidebarAutoSettleAfterDays"]);
-    expect(plan.labels).toEqual(["Auto-settle inactive threads"]);
+    expect(plan.clearKeys).toEqual(["defaultRuntimeMode"]);
+    expect(plan.labels).toEqual(["Permissions"]);
     expect(plan.devicePatch).toEqual({});
 
     const chat = projectScopedRestorePlan(
@@ -314,68 +323,51 @@ describe("page reset", () => {
     const settings = {
       ...DEFAULT_UNIFIED_SETTINGS,
       keepAwakeWhileAgentsWork: false,
-      storageCleanup: { ...DEFAULT_UNIFIED_SETTINGS.storageCleanup, toolOutputAfterDays: 3 },
+      automatedStartMemoryGuard: {
+        ...DEFAULT_UNIFIED_SETTINGS.automatedStartMemoryGuard,
+        enabled: !DEFAULT_UNIFIED_SETTINGS.automatedStartMemoryGuard.enabled,
+      },
     };
     for (const page of ["/settings/maintenance", null]) {
       expect(onOneMachine(settings, page)).toEqual({
-        labels: ["Keep awake while agents work", "Artifacts and logs"],
+        labels: ["Keep awake while agents work", "Memory limits for automated starts"],
         patch: {
           keepAwakeWhileAgentsWork: true,
-          storageCleanup: DEFAULT_UNIFIED_SETTINGS.storageCleanup,
+          automatedStartMemoryGuard: DEFAULT_UNIFIED_SETTINGS.automatedStartMemoryGuard,
         },
       });
     }
   });
 
-  it("never deletes sooner than the user chose", () => {
-    const defaults = DEFAULT_UNIFIED_SETTINGS.storageCleanup;
-    // Every rule measured in days, so a new one is covered too.
-    const dayRules = Object.keys(StorageCleanupSettings.fields).filter((key) =>
-      key.endsWith("AfterDays"),
+  // A settled or parked chat loses its tool output and worktree later, and Undo does not reopen it.
+  it("never changes what is deleted, or when a chat settles or parks", () => {
+    const chosen = {
+      storageCleanup: { ...DEFAULT_UNIFIED_SETTINGS.storageCleanup, toolOutputAfterDays: null },
+      worktreeCleanup: { mode: "off" },
+      workflowSkippedRunsKept: 10_000,
+      sidebarAutoSettleAfterDays: null,
+      sidebarAutoSettleIdleLandedHours: null,
+      sidebarAutoSettleKeepPullRequests: true,
+      sidebarAutoSettleOpensPullRequests: false,
+      sidebarAutoSettleScheduledThreads: false,
+      sidebarAutoSettleOnMerge: false,
+      sidebarAutoParkIdleHours: null,
+    } as const satisfies Partial<typeof DEFAULT_UNIFIED_SETTINGS>;
+    // By name, so a new rule of this kind has to be added to the list above.
+    const deciding = Object.keys(ServerSettings.fields).filter((key) =>
+      /^sidebarAuto(Settle|Park)|Cleanup$|Kept$/.test(key),
     );
-    expect(dayRules).toContain("toolOutputAfterDays");
-    for (const page of ["/settings/maintenance", null]) {
-      for (const rule of dayRules) {
-        for (const days of [null, 365]) {
-          const settings = {
-            ...DEFAULT_UNIFIED_SETTINGS,
-            storageCleanup: { ...defaults, logsAfterDays: 30, [rule]: days },
-          };
-          const { patch } = onOneMachine(settings, page);
-          const reset: number | null | undefined = Reflect.get(
-            patch.storageCleanup ?? settings.storageCleanup,
-            rule,
-          );
-          expect(reset === null || (reset ?? 0) >= (days ?? Infinity), `${rule} ${days}`).toBe(
-            true,
-          );
-        }
-      }
-      for (const toolOutputAfterDays of [null, 365]) {
-        expect(
-          onOneMachine(
-            {
-              ...DEFAULT_UNIFIED_SETTINGS,
-              storageCleanup: { ...defaults, toolOutputAfterDays },
-              workflowSkippedRunsKept: 10_000,
-            },
-            page,
-          ),
-        ).toEqual({ labels: [], patch: {} });
-      }
-      expect(
-        onOneMachine({ ...DEFAULT_UNIFIED_SETTINGS, workflowSkippedRunsKept: 3 }, page),
-      ).toEqual({ labels: ["Skipped runs kept"], patch: { workflowSkippedRunsKept: 500 } });
-    }
-  });
+    expect(deciding.filter((key) => key !== "sidebarAutoParkHandoffCommand").toSorted()).toEqual(
+      Object.keys(chosen).toSorted(),
+    );
 
-  it("keeps a project's own worktree cleanup, which may be what stops the machine's rules", () => {
-    const plan = projectScopedRestorePlan(
-      { ...DEFAULT_UNIFIED_SETTINGS, worktreeCleanup: { mode: "off" } },
-      null,
-      new Set(["worktreeCleanup", "skillAvailability"]),
-    );
-    expect(plan.clearKeys).toEqual(["skillAvailability"]);
+    const settings = { ...DEFAULT_UNIFIED_SETTINGS, ...chosen };
+    for (const page of ["/settings/threads", "/settings/maintenance", null]) {
+      expect(onOneMachine(settings, page)).toEqual({ labels: [], patch: {} });
+      const project = projectScopedRestorePlan(settings, page, new Set(deciding));
+      expect(project).toMatchObject({ labels: [], clearKeys: [] });
+      expect(deciding.filter((key) => key in project.devicePatch)).toEqual([]);
+    }
   });
 
   it("knows for every setting whether a reset restores or keeps it", () => {
