@@ -10,6 +10,8 @@ import {
   type WordPart,
 } from "unbash";
 
+import { gitSubcommand } from "./git.ts";
+
 /**
  * A script, and where the original input spells each of its characters: starts[i]..ends[i] covers
  * text[i] with its escapes. Both are empty when an escape such as `\x41` hides the positions.
@@ -20,16 +22,9 @@ export interface ShellText {
   readonly ends: ReadonlyArray<number>;
 }
 
-/** A range of the original input. */
-export interface ShellSpan {
-  readonly start: number;
-  readonly end: number;
-}
-
 export interface ShellWord {
   /** The word without its quotes. Expansions such as `$(date)` keep their spelling. */
   readonly value: string;
-  readonly span: ShellSpan | undefined;
   /** The word as a script of its own, for programs that run it. */
   readonly script: () => ShellText;
 }
@@ -48,8 +43,6 @@ export interface ShellCommand {
   readonly name: string;
   readonly args: ReadonlyArray<ShellWord>;
   readonly redirects: ReadonlyArray<ShellRedirect>;
-  /** Excludes heredoc bodies, which start on the next line. */
-  readonly span: ShellSpan | undefined;
   /** Another command takes the output, as in `$(…)`. */
   readonly captured: boolean;
   /** Its words do not show all it runs, as in `$CMD`, `… | bash` or PowerShell's `% { … }`. */
@@ -58,18 +51,19 @@ export interface ShellCommand {
   readonly shell?: ShellCommand | undefined;
 }
 
-/** A place that prints none of what it captures: a test, or an assignment to `variables`. */
-export interface ShellSink {
-  readonly span: ShellSpan;
-  readonly variables: ReadonlyArray<string>;
-}
-
 export interface ShellScript {
   readonly commands: ReadonlyArray<ShellCommand>;
-  readonly sinks: ReadonlyArray<ShellSink>;
   /** The script may run commands that are not listed: broken syntax, too much nesting, or, from
    * `readShellScript`, an opaque command. */
   readonly incomplete: boolean;
+}
+
+export interface ShellReading {
+  /**
+   * PowerShell may run the script too, so what either shell runs is listed. It escapes nothing
+   * with a backslash: `cd ..\; git push` is two commands there.
+   */
+  readonly powerShell?: boolean;
 }
 
 /** Work left for one input, in syntax nodes, shared by every script inside it. */
@@ -84,32 +78,96 @@ const CHARACTERS_PER_NODE = 256;
 const MAX_SHELL_DEPTH = 4;
 
 interface Wrapper {
-  readonly valueOptions: ReadonlySet<string>;
+  readonly flags?: RegExp;
+  readonly valueOptions?: ReadonlySet<string>;
   /** Words between the options and the program, such as the duration of `timeout`. */
   readonly operands?: number;
 }
 
+/** The options of each wrapper that leave the program in its own words. Any other makes it opaque. */
 const WRAPPERS: Record<string, Wrapper> = {
-  env: { valueOptions: new Set(["-u", "--unset", "-C", "--chdir"]) },
-  sudo: { valueOptions: new Set(["-u", "--user", "-g", "--group", "-C", "-D", "--chdir"]) },
-  nice: { valueOptions: new Set(["-n", "--adjustment"]) },
-  nohup: { valueOptions: new Set() },
-  exec: { valueOptions: new Set(["-a"]) },
-  command: { valueOptions: new Set() },
-  builtin: { valueOptions: new Set() },
-  time: { valueOptions: new Set(["-f", "--format", "-o", "--output"]) },
-  timeout: { valueOptions: new Set(["-k", "--kill-after", "-s", "--signal"]), operands: 1 },
+  env: {
+    flags: /^-(?:[i0v]*|-ignore-environment|-null|-debug)$/u,
+    valueOptions: new Set(["-u", "--unset", "-C", "--chdir"]),
+  },
+  sudo: {
+    flags:
+      /^-(?:[AbEHknPS]+|-askpass|-background|-set-home|-reset-timestamp|-non-interactive|-preserve-groups|-stdin|-preserve-env(?:=.*)?)$/u,
+    valueOptions: new Set([
+      "-u",
+      "--user",
+      "-g",
+      "--group",
+      "-h",
+      "--host",
+      "-p",
+      "--prompt",
+      "-C",
+      "--close-from",
+      "-D",
+      "--chdir",
+      "-R",
+      "--chroot",
+      "-T",
+      "--command-timeout",
+    ]),
+  },
+  nice: { flags: /^--?\d+$/u, valueOptions: new Set(["-n", "--adjustment"]) },
+  nohup: {},
+  exec: { flags: /^-[cl]+$/u, valueOptions: new Set(["-a"]) },
+  command: { flags: /^-[pvV]+$/u },
+  builtin: {},
+  time: {
+    flags: /^-(?:[apqv]+|-append|-portability|-quiet|-verbose)$/u,
+    valueOptions: new Set(["-f", "--format", "-o", "--output"]),
+  },
+  timeout: {
+    flags: /^-(?:[fpv]+|-foreground|-preserve-status|-verbose)$/u,
+    valueOptions: new Set(["-k", "--kill-after", "-s", "--signal"]),
+    operands: 1,
+  },
   stdbuf: { valueOptions: new Set(["-i", "--input", "-o", "--output", "-e", "--error"]) },
-  caffeinate: { valueOptions: new Set(["-t", "-w"]) },
-  setsid: { valueOptions: new Set() },
-  ionice: { valueOptions: new Set(["-c", "--class", "-n", "--classdata"]) },
-  taskset: { valueOptions: new Set(), operands: 1 },
-  flock: { valueOptions: new Set(["-w", "--timeout", "-E"]), operands: 1 },
-  xargs: { valueOptions: new Set(["-a", "-d", "-E", "-I", "-L", "-n", "-P", "-s"]) },
+  caffeinate: { flags: /^-[dimsu]+$/u, valueOptions: new Set(["-t", "-w"]) },
+  setsid: { flags: /^-(?:[cfw]+|-ctty|-fork|-wait)$/u },
+  ionice: {
+    flags: /^-(?:t|-ignore)$/u,
+    valueOptions: new Set(["-c", "--class", "-n", "--classdata"]),
+  },
+  taskset: { flags: /^-(?:[ac]+|-all-tasks|-cpu-list)$/u, operands: 1 },
+  flock: {
+    flags: /^-(?:[sxeunoF]+|-shared|-exclusive|-unlock|-nb|-nonblock|-close|-no-fork|-verbose)$/u,
+    valueOptions: new Set(["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"]),
+    operands: 1,
+  },
+  xargs: {
+    flags:
+      /^-(?:[0oprtx]+|[eil].*|-null|-open-tty|-interactive|-no-run-if-empty|-verbose|-exit|-(?:replace|eof|max-lines)(?:=.*)?)$/u,
+    valueOptions: new Set([
+      "-a",
+      "--arg-file",
+      "-d",
+      "--delimiter",
+      "-E",
+      "-I",
+      "-J",
+      "-L",
+      "-R",
+      "-S",
+      "-n",
+      "--max-args",
+      "-P",
+      "--max-procs",
+      "-s",
+      "--max-chars",
+      "--process-slot-var",
+    ]),
+  },
 };
 
 export const SHELLS: ReadonlySet<string> = new Set(["sh", "bash", "zsh", "dash", "ash", "ksh"]);
-const RUNS_SCRIPTS: ReadonlySet<string> = new Set([...SHELLS, "eval", "trap"]);
+const READS_SCRIPTS: ReadonlySet<string> = new Set([...SHELLS, "source", "."]);
+const RUNS_SCRIPTS: ReadonlySet<string> = new Set([...READS_SCRIPTS, "eval", "trap"]);
+const STANDARD_INPUT: ReadonlySet<string> = new Set(["-", "/dev/stdin", "/dev/fd/0"]);
 /** After these, `find` runs the words up to `;` or `+` as a command. */
 const FIND_ACTIONS: ReadonlySet<string> = new Set(["-exec", "-execdir", "-ok", "-okdir"]);
 
@@ -117,15 +175,6 @@ const FIND_ACTIONS: ReadonlySet<string> = new Set(["-exec", "-execdir", "-ok", "
 const UNKNOWN_PROGRAM = /^[-$`]|[)}`]$/u;
 /** PowerShell's `{ git push }` and `@(git push)`, which bash reads as plain words. */
 const POWERSHELL_BLOCK = /^[^"'\\`$]*(?:\{[^{}]*$|@\((?:[^)@\s]|@(?!\())*\s)/u;
-/**
- * The last backslash of a Windows folder, as in `cd C:\repo\; git push`. PowerShell ends the word
- * there, and bash would escape the character after it.
- */
-const FOLDER_END =
-  /(?<![\w.\\-])(?:(?:(?:[a-z]:|~|\.{1,2})(?:\\[\w.-]+)*|[\w.-]+(?:\\[\w.-]+)+)\\(?=[\s;&|)])|[a-z]:(?:\\[\w.-]+)+\\(?="))/giu;
-
-/** Bash fills BASH_REMATCH with what `=~` matched, and zsh fills the other two. */
-const MATCH_VARIABLES = ["BASH_REMATCH", "MATCH", "match"];
 
 export function locatedText(text: string): ShellText {
   const starts = Array.from({ length: text.length }, (_, index) => index);
@@ -135,35 +184,26 @@ export function locatedText(text: string): ShellText {
 const unlocatedText = (text: string): ShellText => ({ text, starts: [], ends: [] });
 
 /** The commands of a script and of every shell script inside it, as in `bash -lc '…'`. */
-export function readShellScript(input: string): ShellScript {
+export function readShellScript(
+  input: string,
+  { powerShell = false }: ShellReading = {},
+): ShellScript {
   const budget: ReadBudget = { remaining: NODE_LIMIT };
   const commands: ShellCommand[] = [];
-  const sinks: ShellSink[] = [];
-  const seen = new Set<string>();
   let incomplete = false;
+  const readings = [input];
+  // A slash is an ordinary character in both shells.
+  if (powerShell && input.includes("\\")) readings.push(input.replaceAll("\\", "/"));
   const pending: Array<{ sources: () => ShellText[]; depth: number; shell?: ShellCommand }> = [
-    // A slash takes the backslash's place, so every position stays.
-    {
-      sources: () => [
-        locatedText(input.replace(FOLDER_END, (folder) => `${folder.slice(0, -1)}/`)),
-      ],
-      depth: 0,
-    },
+    { sources: () => readings.map((reading) => locatedText(reading)), depth: 0 },
   ];
   // Each script is built when its turn comes, so the budget also bounds the memory they take.
   for (const { sources, depth, shell } of pending) {
     for (const source of sources()) {
-      if (depth > MAX_SHELL_DEPTH || budget.remaining < 0) {
-        return { commands, sinks, incomplete: true };
-      }
+      if (depth > MAX_SHELL_DEPTH || budget.remaining < 0) return { commands, incomplete: true };
       const script = readCommands(source, budget);
       incomplete ||= script.incomplete;
-      for (const sink of script.sinks) sinks.push(sink);
       for (const command of script.commands) {
-        // The outer shell runs `$(…)` inside `bash -c "…"`, and the inner script spells it again.
-        const place = command.span && `${command.span.start}:${command.span.end}`;
-        if (place !== undefined && seen.has(place)) continue;
-        if (place !== undefined) seen.add(place);
         const captured = command.captured || shell?.captured === true;
         const placed: ShellCommand = { ...command, captured, shell };
         commands.push(placed);
@@ -174,7 +214,7 @@ export function readShellScript(input: string): ShellScript {
       }
     }
   }
-  return { commands, sinks, incomplete };
+  return { commands, incomplete };
 }
 
 /** The commands of one script. Scripts it passes to another shell stay arguments. */
@@ -183,7 +223,6 @@ export function readCommands(
   budget: ReadBudget = { remaining: NODE_LIMIT },
 ): ShellScript {
   const commands: ShellCommand[] = [];
-  const sinks: ShellSink[] = [];
   let incomplete = false;
   try {
     const pending: Visit[] = [{ node: parse(source.text), source, captured: false }];
@@ -191,13 +230,11 @@ export function readCommands(
       const { node } = visit;
       budget.remaining -=
         node.type === "Script" ? 1 + (node.end - node.pos) / CHARACTERS_PER_NODE : 1;
-      if (budget.remaining < 0) return { commands, sinks, incomplete: true };
+      if (budget.remaining < 0) return { commands, incomplete: true };
       if (node.type === "Script" && node.errors?.length) incomplete = true;
       if (node.type === "Command") {
         for (const command of shellCommands(node, visit)) commands.push(command);
       }
-      const sink = sinkOf(node, visit.source);
-      if (sink) sinks.push(sink);
       pushChildren(pending, visit);
     }
   } catch (error) {
@@ -205,7 +242,7 @@ export function readCommands(
     if (!(error instanceof RangeError)) throw error;
     incomplete = true;
   }
-  return { commands, sinks, incomplete };
+  return { commands, incomplete };
 }
 
 interface Visit {
@@ -243,43 +280,12 @@ function isNode(value: unknown): value is SyntaxNode {
   return typeof value === "object" && value !== null && "type" in value;
 }
 
-function sinkOf(node: SyntaxNode, source: ShellText): ShellSink | undefined {
-  const sink = (pos: number, end: number, variables: ReadonlyArray<string>) => {
-    const span = spanOf(source, pos, end);
-    return span && { span, variables };
-  };
-  switch (node.type) {
-    case "Assignment":
-      return sink(node.pos, node.end, [node.name]);
-    case "For":
-    case "Select":
-      return sink(node.name.pos, node.wordlist?.at(-1)?.end ?? node.name.end, [node.name.value]);
-    case "TestBinary":
-      return node.operator === "=~" ? sink(node.pos, node.end, MATCH_VARIABLES) : undefined;
-    case "TestCommand":
-    case "ArithmeticCommand":
-      return sink(node.pos, node.end, []);
-    case "Case":
-      return sink(node.word.pos, node.word.end, []);
-    default:
-      return undefined;
-  }
-}
-
-function spanOf(source: ShellText, pos: number, end: number): ShellSpan | undefined {
-  const start = source.starts[pos];
-  const stop = source.ends[end - 1];
-  return start === undefined || stop === undefined ? undefined : { start, end: stop };
-}
-
 /** A command, and the ones `find -exec` runs. */
 function shellCommands(command: Command, { source, captured }: Visit): ShellCommand[] {
   if (!command.name) return [];
   const words = [command.name, ...command.args];
   const redirects = command.redirects.flatMap((redirect) => shellRedirect(redirect, source) ?? []);
-  const shown = shellCommand(words, redirects, source, captured);
-  // Its redirects can stand before the program's name.
-  const first = { ...shown, span: spanOf(source, command.pos, command.end) };
+  const first = shellCommand(words, redirects, source, captured);
   if (first.name !== "find") return [first];
   const found = [first];
   let action: Array<Word | Assignment> | undefined;
@@ -303,47 +309,65 @@ function shellCommand(
   source: ShellText,
   captured: boolean,
 ): ShellCommand {
-  const index = programIndex(words);
+  const { index, unsure, addsInput } = findProgram(words);
   const name = programName(words[index]!);
   const args = words.slice(index + 1).map((word) => shellWord(word, source));
-  // `xargs git` takes even the subcommand from its input.
+  // `xargs git -C app` takes even the subcommand from its input.
   const namedByInput =
-    args.length === 0 && words.slice(0, index).some((word) => programName(word) === "xargs");
+    addsInput &&
+    (name === "git" ? gitSubcommand(args.map(({ value }) => value)) : args[0]) === undefined;
   return {
     name,
     args,
     redirects,
-    span: spanOf(source, words[0]!.pos, words.at(-1)!.end),
     captured,
     opaque:
+      unsure ||
       namedByInput ||
       UNKNOWN_PROGRAM.test(name) ||
       // `echo { git push }` prints the block in both shells.
       (name !== "echo" && words.some(({ text }) => POWERSHELL_BLOCK.test(text))) ||
-      (SHELLS.has(name) && shellInput(args).fromStdin && redirects.every(({ fd }) => fd !== 0)),
+      (READS_SCRIPTS.has(name) && hidesScript(args, redirects)),
   };
 }
 
-function programIndex(words: ReadonlyArray<Word | Assignment>): number {
+/** Whether a shell takes its script from a pipe or from the output of another command. */
+function hidesScript(
+  args: ReadonlyArray<ShellWord>,
+  redirects: ReadonlyArray<ShellRedirect>,
+): boolean {
+  const { inline, file, fromStdin } = shellInput(args);
+  if (!fromStdin) return inline === undefined && (file === undefined || isOutput(file));
+  const inputs = redirects.filter(({ fd }) => fd === 0);
+  return inputs.length === 0 || inputs.some(({ target }) => isOutput(target));
+}
+
+/** A process substitution, as in `bash <(curl …)`. */
+const isOutput = ({ value }: ShellWord) => value.startsWith("<(");
+
+/** Past the wrappers. `unsure`: one has an option that may take a value or run a script itself. */
+function findProgram(words: ReadonlyArray<Word | Assignment>) {
   let index = 0;
+  let unsure = false;
+  let addsInput = false;
   while (index < words.length) {
     const name = programName(words[index]!);
-    if (!Object.hasOwn(WRAPPERS, name)) return index;
-    const { valueOptions, operands = 0 } = WRAPPERS[name]!;
-    index += 1;
-    while (index < words.length) {
+    if (!Object.hasOwn(WRAPPERS, name)) return { index, unsure, addsInput };
+    const { flags, valueOptions, operands = 0 } = WRAPPERS[name]!;
+    addsInput ||= name === "xargs";
+    for (index += 1; index < words.length; index += 1) {
       const value = wordValue(words[index]!);
-      const isOption = value.startsWith("-");
-      if (isOption || /^[A-Za-z_]\w*=/u.test(value)) {
-        index += isOption && valueOptions.has(value) ? 2 : 1;
-      } else {
-        break;
-      }
+      if (valueOptions?.has(value)) index += 1;
+      else if (value.startsWith("-")) {
+        // The value can be attached, as in `-k5` and `--signal=9`.
+        const option = value.startsWith("--") ? value.split("=", 1)[0]! : value.slice(0, 2);
+        unsure ||= value !== "--" && !flags?.test(value) && !valueOptions?.has(option);
+      } else if (!/^[A-Za-z_]\w*=/u.test(value)) break;
     }
     index += operands;
   }
   // A wrapper with nothing to run is the program, as `env` is when it lists the variables.
-  return 0;
+  return { index: 0, unsure, addsInput };
 }
 
 function programName(word: Word | Assignment): string {
@@ -362,7 +386,6 @@ function wordValue(word: Word | Assignment): string {
 function shellWord(word: Word | Assignment, source: ShellText): ShellWord {
   return {
     value: wordValue(word),
-    span: spanOf(source, word.pos, word.end),
     script: () => (word.type === "Word" ? wordScript(word, source) : unlocatedText(word.text)),
   };
 }
@@ -380,7 +403,6 @@ function shellRedirect(redirect: Redirection, source: ShellText): ShellRedirect 
   if (redirect.type !== "HereDoc") {
     return redirect.target && { operator, fd, target: shellWord(redirect.target, source) };
   }
-  const { pos, end } = redirect.body;
   const script = () => heredocScript(redirect, source);
   return {
     operator,
@@ -389,7 +411,6 @@ function shellRedirect(redirect: Redirection, source: ShellText): ShellRedirect 
       get value() {
         return script().text;
       },
-      span: spanOf(source, pos, end),
       script,
     },
     delimiter: redirect.delimiter?.value ?? "",
@@ -420,7 +441,7 @@ export function stdinScripts(command: ShellCommand): ShellText[] {
 /** The scripts a command runs from its own words or input: `bash -lc '…'`, `sh <<EOF`, `eval '…'`. */
 export function shellScripts(command: ShellCommand): ShellText[] {
   const { name, args } = command;
-  if (SHELLS.has(name)) {
+  if (READS_SCRIPTS.has(name)) {
     const { inline, fromStdin } = shellInput(args);
     return inline ? [inline.script()] : fromStdin ? stdinScripts(command) : [];
   }
@@ -434,9 +455,10 @@ export function shellScripts(command: ShellCommand): ShellText[] {
   return words.map((word) => word.script());
 }
 
-/** Where a shell finds its script. With neither, it runs a file. */
+/** Where a shell finds its script. With none of them, `-c` is missing its script. */
 function shellInput(args: ReadonlyArray<ShellWord>): {
   readonly inline?: ShellWord | undefined;
+  readonly file?: ShellWord | undefined;
   readonly fromStdin: boolean;
 } {
   let index = 0;
@@ -461,8 +483,9 @@ function shellInput(args: ReadonlyArray<ShellWord>): {
   }
   const first = args[index];
   if (inline) return { inline: first, fromStdin: false };
-  // Any other operand is a script file, except `-`, which is standard input.
-  return { fromStdin: fromStdin || first === undefined || first.value === "-" };
+  if (fromStdin || first === undefined || STANDARD_INPUT.has(first.value))
+    return { fromStdin: true };
+  return { file: first, fromStdin: false };
 }
 
 /** Keeps the spelling of expansions, which the program receives already expanded. */

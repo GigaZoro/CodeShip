@@ -16,6 +16,7 @@ import type {
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   PullRequestOperationError,
+  type PullRequestPreview,
   type PullRequestRef,
   type PullRequestStack,
   type PullRequestSummary,
@@ -27,6 +28,7 @@ import type {
   ThreadPullRequestLink,
   ThreadPullRequestSnapshot,
 } from "@t3tools/contracts/threadPullRequest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeV8 from "node:v8";
 import * as Stream from "effect/Stream";
 import { assert, describe, it } from "@effect/vitest";
@@ -55,6 +57,7 @@ import * as PullRequestSyncReactor from "./PullRequestSyncReactor.ts";
 import { type PullRequestTestThread, v2PullRequestThread } from "./testkit/pullRequestFixtures.ts";
 
 const NOW = "2026-08-28T12:00:00.000Z";
+const HOUR_BEFORE = "2026-08-28T11:00:00.000Z";
 const PROJECT_ID = ProjectId.make("sync-project");
 
 type SyncCommand = Extract<
@@ -176,6 +179,20 @@ function makeSummary(
   };
 }
 
+function makePreview(input: PullRequestRef, createdAt = NOW): PullRequestPreview {
+  return {
+    projectId: input.projectId,
+    repository: input.repository,
+    number: input.number,
+    title: "Pull request",
+    url: `https://github.com/${input.repository}/pull/${input.number}`,
+    author: null,
+    state: "open",
+    isDraft: false,
+    createdAt,
+  };
+}
+
 const missingSummary = Effect.fail(
   new PullRequestOperationError({
     operation: "summary",
@@ -195,6 +212,10 @@ interface HarnessOptions {
     input: PullRequestRef,
   ) => Effect.Effect<PullRequestStack | null, PullRequestOperationError>;
   readonly onSync?: (command: SyncCommand) => Effect.Effect<unknown>;
+  /** Defaults to a pull request created right now. */
+  readonly preview?: (
+    input: PullRequestRef,
+  ) => Effect.Effect<PullRequestPreview, PullRequestService.PullRequestError>;
 }
 
 const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: HarnessOptions) {
@@ -207,6 +228,7 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
   const reopenCommands = yield* Queue.unbounded<ChecksReopenCommand>();
   const summaryCalls = yield* Ref.make<ReadonlyArray<PullRequestRef>>([]);
   const stackCalls = yield* Ref.make<ReadonlyArray<PullRequestRef>>([]);
+  const previewCalls = yield* Ref.make<ReadonlyArray<PullRequestRef>>([]);
   const domainEvents = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
   const stateChanges = yield* Queue.unbounded<ThreadPullRequestKey>();
 
@@ -253,6 +275,10 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
       batchesReads: (input) => Effect.succeed(options.batchesReads?.(input) ?? true),
       summary,
       stack,
+      preview: (input) =>
+        Ref.update(previewCalls, (calls) => [...calls, input]).pipe(
+          Effect.andThen(options.preview?.(input) ?? Effect.succeed(makePreview(input))),
+        ),
       invalidate: options.invalidate ?? (() => Effect.void),
       subscribeStateChanges: Effect.succeed(Stream.fromQueue(stateChanges)),
     }),
@@ -260,6 +286,7 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
       subscribePullRequestStateChanges: Effect.succeed(Stream.empty),
     }),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
+      getThreadShell: (threadId) => Effect.succeed(v2PullRequestThread(makeThread(threadId))),
       getThreadsWithPullRequests: (threadId) =>
         Queue.offer(snapshotReads, undefined).pipe(
           Effect.andThen(Ref.get(snapshots)),
@@ -308,6 +335,7 @@ const makeHarness = Effect.fn("makePullRequestSyncHarness")(function* (options: 
     reopenCommands,
     summaryCalls,
     stackCalls,
+    previewCalls,
     domainEvents,
     stateChanges,
     layer: PullRequestSyncReactor.layer.pipe(Layer.provide(layerDependencies)),
@@ -389,6 +417,7 @@ function commandRan(
   input: string,
   output?: string,
   name = "command",
+  startedAt: DateTime.Utc | null = DateTime.makeUnsafe(NOW),
 ): OrchestrationV2DomainEvent {
   const runId = RunId.make(`run:${threadId}:1`);
   const at = DateTime.makeUnsafe(NOW);
@@ -410,7 +439,7 @@ function commandRan(
       ordinal: 1,
       status: "completed",
       title: null,
-      startedAt: at,
+      startedAt,
       completedAt: at,
       updatedAt: at,
       type: "command_execution",
@@ -546,6 +575,27 @@ const linksFrom = Effect.fn("linksFrom")(function* (
 
 const mergingSnapshot = () =>
   makeSnapshot([makeThread(MERGING_THREAD, { pullRequests: [makeLink(7, { state: "open" })] })]);
+
+const WATCH = {
+  startedAt: NOW,
+  headSha: "aaaaaaaaaa",
+  failedChecks: [],
+  passed: true,
+  passedChecks: ["test"],
+  remarksThrough: NOW,
+  remarkIds: [],
+  conflicting: false,
+  wakes: 0,
+};
+const WATCHED_THREAD = ThreadId.make("watched");
+
+/** A thread that watches a pull request whose checks have ended, so a push reopens them. */
+const watchedSnapshot = () =>
+  makeSnapshot([
+    makeThread(WATCHED_THREAD, {
+      pullRequests: [makeLink(7, { state: "open" }, { watch: { ...WATCH, checksPending: false } })],
+    }),
+  ]);
 
 describe("PullRequestSyncReactor", () => {
   it.effect("lets a finished sweep's links go while a cache keeps the fiber that read them", () =>
@@ -2061,26 +2111,15 @@ describe("PullRequestSyncReactor", () => {
   it.effect("reopens a watch's checks when its thread's agent pushes", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
-      const watch = {
-        startedAt: NOW,
-        headSha: "aaaaaaaaaa",
-        failedChecks: [],
-        passed: true,
-        passedChecks: ["test"],
-        remarksThrough: NOW,
-        remarkIds: [],
-        conflicting: false,
-        wakes: 0,
-      };
       const fixture = yield* makeHarness({
         snapshot: makeSnapshot([
           makeThread("agent", {
             pullRequests: [
-              makeLink(7, { state: "open" }, { watch: { ...watch, checksPending: false } }),
+              makeLink(7, { state: "open" }, { watch: { ...WATCH, checksPending: false } }),
             ],
           }),
           makeThread("unread", {
-            pullRequests: [makeLink(8, { state: "open" }, { watch })],
+            pullRequests: [makeLink(8, { state: "open" }, { watch: WATCH })],
           }),
         ]),
       });
@@ -2229,6 +2268,7 @@ describe("PullRequestSyncReactor", () => {
       input: "gh pr view 120 --json url --jq .url && gh pr create --fill",
       output:
         "https://github.com/owner/repository/pull/120\nhttps://github.com/owner/repository/pull/124",
+      older: [120],
       linked: [124],
     },
     {
@@ -2288,11 +2328,12 @@ describe("PullRequestSyncReactor", () => {
       linked: [],
     },
     {
-      name: "more URLs than create commands",
+      name: "an open pull request shown beside a new one",
       input: "gh pr view --json url --jq .url && gh pr create --fill",
       output:
         "https://github.com/owner/repository/pull/120\nhttps://github.com/owner/repository/pull/124",
-      linked: [],
+      older: [120],
+      linked: [124],
     },
     {
       name: "a create command only in heredoc text",
@@ -2311,6 +2352,7 @@ describe("PullRequestSyncReactor", () => {
       name: "a create beside a command that lists other pull requests",
       input: "gh pr list --json url --jq '.[].url' && gh pr create --fill > /dev/null",
       output: "https://github.com/owner/repository/pull/120",
+      older: [120],
       linked: [],
     },
     {
@@ -2324,12 +2366,17 @@ describe("PullRequestSyncReactor", () => {
       input:
         "printf '%s\\n' 'https://github.com/owner/repository/pull/120'; gh pr create --fill > /dev/null",
       output: "https://github.com/owner/repository/pull/120",
+      older: [120],
       linked: [],
     },
-  ])("links what the command created: $name", ({ input, output, linked }) =>
+  ])("links what the command created: $name", ({ input, output, older = [], linked }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
-      const fixture = yield* makeHarness({ snapshot: mergingSnapshot() });
+      const fixture = yield* makeHarness({
+        snapshot: mergingSnapshot(),
+        preview: (ref) =>
+          Effect.succeed(makePreview(ref, older.includes(ref.number) ? HOUR_BEFORE : NOW)),
+      });
 
       yield* Effect.gen(function* () {
         const reactor = yield* startAndSweep(fixture);
@@ -2342,6 +2389,159 @@ describe("PullRequestSyncReactor", () => {
         );
       }).pipe(Effect.provide(fixture.layer));
     }),
+  );
+
+  it.effect.each<{ name: string; created: Record<number, string | null>; linked: number[] }>([
+    { name: "the only one it cannot date", created: { 124: null }, linked: [124] },
+    { name: "the only one with an unreadable date", created: { 124: "soon" }, linked: [124] },
+    { name: "neither of two it cannot date", created: { 124: null, 125: null }, linked: [] },
+    {
+      name: "the one it cannot date when the other is older",
+      created: { 120: HOUR_BEFORE, 124: null },
+      linked: [124],
+    },
+    {
+      name: "the new one, not the one it cannot date",
+      created: { 120: null, 124: NOW },
+      linked: [124],
+    },
+    {
+      name: "a new one of a host whose clock runs four minutes behind",
+      created: { 124: "2026-08-28T11:56:00.000Z" },
+      linked: [124],
+    },
+    {
+      name: "none from six minutes before the command",
+      created: { 124: "2026-08-28T11:54:00.000Z" },
+      linked: [],
+    },
+  ])("links by the host's creation times: $name", ({ created, linked }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const fixture = yield* makeHarness({
+        snapshot: mergingSnapshot(),
+        preview: (ref) => {
+          const createdAt = created[ref.number];
+          return createdAt ? Effect.succeed(makePreview(ref, createdAt)) : missingSummary;
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const reactor = yield* startAndSweep(fixture);
+        const links = yield* linksFrom(fixture, reactor, [
+          commandRan(
+            ThreadId.make("agent"),
+            "gh pr create --fill || gh pr list",
+            Object.keys(created)
+              .map((number) => `https://github.com/owner/repository/pull/${number}`)
+              .join("\n"),
+          ),
+        ]);
+
+        assert.deepStrictEqual(
+          links.map(({ number }) => number),
+          linked,
+        );
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("asks the host about the ten newest pull requests, and none without a start time", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const fixture = yield* makeHarness({ snapshot: mergingSnapshot() });
+
+      yield* Effect.gen(function* () {
+        const reactor = yield* startAndSweep(fixture);
+        const agent = ThreadId.make("agent");
+        const url = (number: number) => `https://github.com/owner/repository/pull/${number}`;
+        const newest = Array.from({ length: 10 }, (_, index) => 102 + index);
+
+        const links = yield* linksFrom(fixture, reactor, [
+          commandRan(agent, "gh pr create --fill", url(90), "undated", null),
+          commandRan(
+            agent,
+            "gh pr create --fill; gh pr list",
+            [100, 101, ...newest].map(url).join("\n"),
+          ),
+        ]);
+
+        assert.deepStrictEqual(
+          yield* Ref.get(fixture.previewCalls),
+          newest.map((number) => ({
+            projectId: PROJECT_ID,
+            host: "github.com",
+            repository: "owner/repository",
+            number,
+          })),
+        );
+        assert.deepStrictEqual(
+          links.map(({ number }) => number),
+          [90, ...newest],
+        );
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect("reopens a watch's checks while a host has not dated a pull request yet", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const asked = yield* Deferred.make<void>();
+      const fixture = yield* makeHarness({
+        snapshot: watchedSnapshot(),
+        preview: () => Deferred.succeed(asked, undefined).pipe(Effect.andThen(Effect.never)),
+      });
+
+      yield* Effect.gen(function* () {
+        yield* startAndSweep(fixture);
+        yield* Queue.offer(
+          fixture.domainEvents,
+          commandRan(
+            WATCHED_THREAD,
+            "gh pr create --fill",
+            "https://github.com/owner/repository/pull/124",
+            "create",
+          ),
+        );
+        yield* Deferred.await(asked);
+        yield* Queue.offer(
+          fixture.domainEvents,
+          commandRan(WATCHED_THREAD, "git push", undefined, "push"),
+        );
+
+        const command = yield* Queue.take(fixture.reopenCommands);
+        assert.strictEqual(command.commandId, "server:pr-push-checks:watched:item:watched:push");
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  );
+
+  it.effect.each([
+    { platform: "win32", reopened: ["folder", "plain"] },
+    { platform: "linux", reopened: ["plain"] },
+  ] as const)(
+    "reads a folder that ends in a backslash as PowerShell only on Windows: $platform",
+    ({ platform, reopened }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const fixture = yield* makeHarness({ snapshot: watchedSnapshot() });
+
+        yield* Effect.gen(function* () {
+          yield* startAndSweep(fixture);
+          yield* Queue.offerAll(fixture.domainEvents, [
+            commandRan(WATCHED_THREAD, "cd C:\\repo\\; git push", undefined, "folder"),
+            commandRan(WATCHED_THREAD, "git push", undefined, "plain"),
+          ]);
+
+          const commands = yield* Queue.takeN(fixture.reopenCommands, reopened.length);
+          assert.deepStrictEqual(
+            commands.map(({ commandId }) => commandId.split(":").at(-1)),
+            [...reopened],
+          );
+        }).pipe(
+          Effect.provide(fixture.layer),
+          Effect.provideService(HostProcess.Platform, platform),
+        );
+      }),
   );
 
   it.effect("links a created pull request once its command settles, with one command id", () =>

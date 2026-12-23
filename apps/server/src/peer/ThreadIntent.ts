@@ -1,5 +1,6 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
+import { gitSubcommand } from "@t3tools/shared/git";
 import { tokenizeShellList } from "../process/shellList.ts";
 
 // A package-runner prefix (`pnpm exec`, `npx`) still runs the same check; missing it let the
@@ -285,13 +286,17 @@ function isVerificationStep(words: ReadonlyArray<string>): boolean {
 }
 
 const STEP_PREFIX = /^(?:!|if|then|elif|else|while|until|do|\w+=.*)$/s;
-const TEXT_STEP =
-  /^(?:rg|echo|printf|which|pgrep|pkill|killall|git(?: -[cC] \S+)* (?:commit|grep|log))(?= |$)/i;
+const TEXT_PROGRAM = /^(?:rg|echo|printf|which|pgrep|pkill|killall)$/i;
+const TEXT_GIT_COMMANDS: ReadonlySet<string | undefined> = new Set(["commit", "grep", "log"]);
 
 /** Whether a step only prints, searches or stores its words. */
 function isTextStep(words: ReadonlyArray<string>): boolean {
-  const step = words.slice(words.findIndex((word) => !STEP_PREFIX.test(word)));
-  return FILE_READERS.test(step[0] ?? "") || TEXT_STEP.test(step.join(" "));
+  const [program = "", ...args] = words.slice(words.findIndex((word) => !STEP_PREFIX.test(word)));
+  return (
+    FILE_READERS.test(program) ||
+    TEXT_PROGRAM.test(program) ||
+    (/^git$/i.test(program) && TEXT_GIT_COMMANDS.has(gitSubcommand(args)))
+  );
 }
 
 /** The steps that may run their words. Text piped to a command can be what that command runs. */

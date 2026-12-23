@@ -1,14 +1,23 @@
 import { describe, expect, it } from "vite-plus/test";
 
+import type { ShellReading } from "@t3tools/shared/shellScript";
 import { runInBash } from "@t3tools/shared/testing/bashRuns";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
-import { changeRequestsCreatedBy, isPushCommand } from "./changeRequestCommands.ts";
+import { changeRequestCandidates, isPushCommand, openedAmong } from "./changeRequestCommands.ts";
 
 const CREATED = "https://github.com/owner/repository/pull/140\n";
+const EXISTING = "https://github.com/owner/repository/pull/12\n";
+const POWERSHELL: ShellReading = { powerShell: true };
 
-const createdNumbers = (input: string, output: string) =>
-  changeRequestsCreatedBy(input, output).map(({ number }) => number);
+/** What is linked when the host says that all but number 12 are newer than the command. */
+const createdNumbers = (input: string, output: string, reading?: ShellReading) =>
+  openedAmong(
+    changeRequestCandidates(input, output, reading).map(({ number }) => ({
+      number,
+      isNew: number !== 12,
+    })),
+  ).map(({ number }) => number);
 
 describe("isPushCommand", () => {
   it.each([
@@ -92,6 +101,12 @@ describe("isPushCommand", () => {
     "trap 'git push' EXIT",
     "find repos -maxdepth 1 -exec git -C {} push \\;",
     "echo push | xargs git",
+    "echo push | xargs git -C .",
+    "echo x | xargs --max-args 1 git push",
+    "flock --wait 5 lock git push",
+    "env -S 'git push'",
+    "bash <(echo git push)",
+    "source /dev/stdin <<'EOF'\ngit push\nEOF",
     'G="git -C app"; $G push',
     'echo "$(git push',
     "timeout -k5 60 git push origin main",
@@ -141,7 +156,7 @@ describe("isPushCommand", () => {
   });
 });
 
-describe("changeRequestsCreatedBy", () => {
+describe("the change requests a command opened", () => {
   it.each([
     {
       name: "a shell wrapper with outer command substitution",
@@ -164,8 +179,9 @@ describe("changeRequestsCreatedBy", () => {
     {
       name: "a shell wrapper with trailing chain that lists pull requests",
       input: 'bash -lc "gh pr create --fill" && gh pr list',
-      output: "https://github.com/owner/repository/pull/131\n",
-      linked: [],
+      output:
+        "https://github.com/owner/repository/pull/131\nhttps://github.com/owner/repository/pull/12\n",
+      linked: [131],
     },
     {
       name: "a Nix system-profile shell wrapper creating a pull request",
@@ -365,33 +381,8 @@ describe("changeRequestsCreatedBy", () => {
       linked: [],
     },
     {
-      name: "more pull requests than create commands",
-      input: "gh pr create --fill; cat links.txt",
-      output:
-        "https://github.com/owner/repository/pull/140\nhttps://github.com/owner/repository/pull/141\n",
-      linked: [],
-    },
-    {
       name: "another subcommand that starts with the same letters",
       input: "gh pr create#x",
-      output: "https://github.com/owner/repository/pull/140\n",
-      linked: [],
-    },
-    {
-      name: "a listing kept in a variable that `env` prints",
-      input: "export x=$(gh pr list); env; gh pr create --fill",
-      output: "https://github.com/owner/repository/pull/140\n",
-      linked: [],
-    },
-    {
-      name: "a listing kept in a variable for the create command alone",
-      input: 'x=$(gh pr list) gh pr create --fill; echo "$x"',
-      output: "https://github.com/owner/repository/pull/140\n",
-      linked: [140],
-    },
-    {
-      name: "a listing in a script that breaks off",
-      input: "gh pr list; gh pr create --fill; echo $(",
       output: "https://github.com/owner/repository/pull/140\n",
       linked: [],
     },
@@ -402,29 +393,11 @@ describe("changeRequestsCreatedBy", () => {
       linked: [140],
     },
     {
-      name: "a listing after the create command of a script that breaks off",
-      input: "gh pr create --fill; gh pr list; echo $(",
-      output: "https://github.com/owner/repository/pull/140\n",
-      linked: [],
-    },
-    {
       name: "a pull request looked up by its number before another is created",
       input: "gh pr view 12 --json url -q .url; gh pr create --fill",
       output:
         "https://github.com/owner/repository/pull/12\nhttps://github.com/owner/repository/pull/140\n",
       linked: [140],
-    },
-    {
-      name: "an open merge request that was updated",
-      input: "glab mr update --title x || glab mr create --fill",
-      output: "https://gitlab.com/owner/repository/-/merge_requests/140\n",
-      linked: [],
-    },
-    {
-      name: "an open merge request that was commented on",
-      input: "glab mr note -m x || glab mr create --fill",
-      output: "https://gitlab.com/owner/repository/-/merge_requests/140\n",
-      linked: [],
     },
     {
       name: "a merge request created and then updated",
@@ -442,6 +415,7 @@ describe("changeRequestsCreatedBy", () => {
     "timeout -k5 60 gh pr create --fill",
     "/usr/bin/env FOO=1 gh pr create --fill",
     "sudo --user=root gh pr create --fill",
+    "gh pr cre\\ate --fill",
   ];
   const wrappers: ReadonlyArray<(command: string) => string> = [
     (command) => command,
@@ -487,17 +461,46 @@ describe("changeRequestsCreatedBy", () => {
   });
 
   it.each([";", "&", "|"])("reads no command in a pattern group with %s", (separator) => {
-    const input = `[[ $title =~ (gh pr list${separator}a) ]] && gh pr create --fill`;
+    const input = `[[ $title =~ (a${separator}gh pr create) ]] && gh pr view`;
 
-    expect(createdNumbers(input, CREATED)).toEqual([140]);
+    expect(createdNumbers(input, CREATED)).toEqual([]);
   });
 
-  it("does not link a number that names the pull request in a script the shell reads as input", () => {
-    const script = "gh pr view 12 --json url --jq .url; gh pr create --fill > /dev/null";
+  it("does not link the pull request a create command found open", () => {
+    const error = 'a pull request for branch "x" into branch "main" already exists:\n';
 
-    expect(createdNumbers(`bash <<'EOF'\n${script}\nEOF`, CREATED.replace("140", "12"))).toEqual(
-      [],
-    );
+    expect(createdNumbers("gh pr create --fill", `${error}${EXISTING}`)).toEqual([]);
+  });
+
+  it("asks about at most ten, the newest, and names each once", () => {
+    const urls = Array.from({ length: 14 }, (_, index) => CREATED.replace("140", `${100 + index}`));
+    const output = [...urls.toReversed(), ...urls].join("");
+
+    const candidates = changeRequestCandidates("gh pr create --fill; gh pr list", output);
+
+    expect(candidates.map(({ number }) => number)).toEqual([
+      104, 105, 106, 107, 108, 109, 110, 111, 112, 113,
+    ]);
+    expect(candidates[0]).toEqual({
+      host: "github.com",
+      repository: "owner/repository",
+      number: 104,
+      url: "https://github.com/owner/repository/pull/104",
+    });
+  });
+
+  it.each([
+    ["the one the host dates after the command", [false, true], [2]],
+    ["each one of several", [true, false, true], [1, 3]],
+    ["the only one when the host gives no answer", [undefined], [1]],
+    ["none of two when the host gives no answer", [undefined, undefined], []],
+    ["the one left when the others are older", [false, undefined, false], [2]],
+    ["the new one, not the one without an answer", [undefined, true], [2]],
+    ["none that is older", [false], []],
+  ] as const)("opened %s", (_name, answers, opened) => {
+    const candidates = answers.map((isNew, index) => ({ number: index + 1, isNew }));
+
+    expect(openedAmong(candidates).map(({ number }) => number)).toEqual(opened);
   });
 });
 
@@ -535,8 +538,13 @@ describe("PowerShell commands", () => {
     ["a folder of git", "git -C C:\\repo\\ push"],
     ["a quoted folder of git", 'git -C "C:\\repo\\" push'],
     ["two quoted folders", 'cd "C:\\a\\"; git push; cd "C:\\b\\"'],
+    ["two quoted folders without a drive", 'cd "repo\\"; git push; cd "..\\"'],
+    ["a folder without a drive", "cd repo\\; git push"],
+    ["a folder in a variable", "cd $HOME\\; git push"],
+    ["a folder after a dot", "cd ./repo\\; git push"],
+    ["a folder with an accent", "cd répo\\; git push"],
   ])("finds a push: %s", (_name, input) => {
-    expect(isPushCommand(input)).toBe(true);
+    expect(isPushCommand(input, POWERSHELL)).toBe(true);
   });
 
   it.each([
@@ -544,7 +552,7 @@ describe("PowerShell commands", () => {
     ["an assignment", "$branch = git branch --show-current"],
     ["a folder", "cd C:\\repo\\; git status"],
   ])("finds no push: %s", (_name, input) => {
-    expect(isPushCommand(input)).toBe(false);
+    expect(isPushCommand(input, POWERSHELL)).toBe(false);
   });
 
   it.each([
@@ -566,26 +574,19 @@ describe("PowerShell commands", () => {
     ["a captured output", "$u = gh pr create --fill; gh pr view $u --json url -q .url"],
     ["a captured array", "$u = @(gh pr create --fill); $u"],
     ["a folder that ends in a backslash", "cd C:\\repo\\; gh pr create --fill"],
+    ["a title that names a listing", '$x = 1; gh pr create --title "Use gh pr list" --body a'],
+    ["a guard", "if (-not $(gh pr view --json url -q .url)) { gh pr create --fill }"],
   ])("links a pull request: %s", (_name, input) => {
-    expect(createdNumbers(input, CREATED)).toEqual([140]);
+    expect(createdNumbers(input, CREATED, POWERSHELL)).toEqual([140]);
+  });
+
+  it.each([
+    ["in a block", "try { gh pr view --json url -q .url } catch { gh pr create --fill }"],
+    ["in a variable", "$u = gh pr view --json url --jq .url; if (!$u) { gh pr create --fill }; $u"],
+  ])("does not link an open pull request shown %s", (_name, input) => {
+    expect(createdNumbers(input, EXISTING, POWERSHELL)).toEqual([]);
   });
 });
-
-it.each([
-  ["in a block", "try { gh pr view --json url -q .url } catch { gh pr create --fill }"],
-  ["in a variable", "$u = gh pr view --json url --jq .url; if (!$u) { gh pr create --fill }; $u"],
-])("does not link an open pull request PowerShell shows %s", (_name, input) => {
-  expect(createdNumbers(input, CREATED)).toEqual([]);
-});
-
-it.each(["gh pr create --fill", "gh pr create --fill || gh pr view --json url -q .url"])(
-  "does not link the pull request %s found open",
-  (input) => {
-    const error = 'a pull request for branch "x" into branch "main" already exists:\n';
-
-    expect(createdNumbers(input, `${error}${CREATED}${CREATED}`)).toEqual([]);
-  },
-);
 
 describe("the cost of a hostile script", () => {
   const REPEATS = 20_000;
@@ -595,35 +596,17 @@ describe("the cost of a hostile script", () => {
   ).join("");
 
   it.each([
-    [
-      "variables that pass a listing on",
-      `v0=$(gh pr list); ${Array.from({ length: REPEATS }, (_, index) => `v${index + 1}=$v${index};`).join("")} gh pr create`,
-    ],
     ["many create commands", "gh pr create;".repeat(REPEATS)],
-    [
-      "create commands beside many inputs",
-      `bash -c '${"gh pr create;".repeat(REPEATS / 4)}' ${"<<<a ".repeat(REPEATS)}`,
-    ],
-    ["mentions of one variable", `a=$(gh pr list); ${"b=$a;".repeat(REPEATS)} gh pr create`],
+    ["many lookups", "gh pr view;".repeat(REPEATS)],
+    ["words of one command", `gh pr view ${"-q u ".repeat(REPEATS)}; gh pr create`],
     ["options of git", `git ${"-c a ".repeat(REPEATS)}pull; gh pr create`],
     ["a script that breaks off", `${"gh pr create; ".repeat(REPEATS)}$(`],
-    [
-      "lookups before a script that breaks off",
-      `${"gh pr view -q ".repeat(REPEATS)}; gh pr create $(`,
-    ],
-    [
-      "one long lookup",
-      `gh pr view ${"-q u".repeat(REPEATS)} ${"-q ur ".repeat(REPEATS)}; gh pr create`,
-    ],
-    ["options in one word", `gh pr view ${"-q".repeat(REPEATS * 5)}; gh pr create`],
-    [
-      "numbers in a comment on a pull request",
-      `gh pr comment ${"1a ".repeat(REPEATS)}; gh pr create`,
-    ],
+    ["half a create command in a script that breaks off", `${"gh  ".repeat(REPEATS)}; $(`],
+    ["folders of PowerShell", "cd a\\; gh pr create;".repeat(REPEATS)],
   ])("stays within a linear CPU budget: %s", (_name, input) => {
     const before = process.cpuUsage();
-    isPushCommand(input);
-    changeRequestsCreatedBy(input, urls);
+    isPushCommand(input, POWERSHELL);
+    changeRequestCandidates(input, urls, POWERSHELL);
     const used = process.cpuUsage(before);
 
     expect((used.user + used.system) / 1_000).toBeLessThan(2_000);
@@ -634,177 +617,187 @@ describe.skipIf(isWindowsHost)("create commands that bash runs", () => {
   const LIST = "gh pr list --head feat --json url --jq '.[].url'";
   const VIEW = "gh pr view --json url -q .url";
   const COUNT = "gh pr list --head feat --json number --jq length";
-  /** `prints`: the script may print what it captured, so a URL in its output proves nothing. */
-  const CREATE_SCRIPTS: ReadonlyArray<
-    readonly [name: string, script: string, captured: "silent" | "prints"]
-  > = [
-    ["a [ guard", `if [ -z "$(${LIST})" ]; then gh pr create --fill; fi`, "silent"],
-    ["a [ guard in a list", `[ "$(${COUNT})" = 0 ] && gh pr create --fill`, "silent"],
-    ["a [[ guard", `if [[ -z "$(${LIST})" ]]; then gh pr create --fill; fi`, "silent"],
+  const CREATE_SCRIPTS: ReadonlyArray<readonly [name: string, script: string]> = [
+    ["a [ guard", `if [ -z "$(${LIST})" ]; then gh pr create --fill; fi`],
+    ["a [ guard in a list", `[ "$(${COUNT})" = 0 ] && gh pr create --fill`],
+    ["a [[ guard", `if [[ -z "$(${LIST})" ]]; then gh pr create --fill; fi`],
     [
       "a [[ guard with a list inside",
       `if [[ -z "$(${LIST})" || -n "$FORCE" ]]; then gh pr create --fill; fi`,
-      "silent",
     ],
-    [
-      "a [[ guard closed right after its group",
-      `[[ (-n "$(${LIST})")]] || gh pr create --fill`,
-      "silent",
-    ],
-    ["a redirected [[ guard", `[[ -n "$(${LIST})" ]]>/dev/null || gh pr create --fill`, "silent"],
-    ["a matching guard", `[[ "$(${LIST})" =~ .+ ]] || gh pr create --fill`, "silent"],
-    ["a test guard", `test -n "$(${LIST})" || gh pr create --fill`, "silent"],
-    ["an arithmetic guard", `(( $(${COUNT}) == 0 )) && gh pr create --fill`, "silent"],
-    [
-      "a case guard",
-      `case "$(${LIST})" in "") gh pr create --fill;; *) echo exists;; esac`,
-      "silent",
-    ],
+    ["a [[ guard closed right after its group", `[[ (-n "$(${LIST})")]] || gh pr create --fill`],
+    ["a redirected [[ guard", `[[ -n "$(${LIST})" ]]>/dev/null || gh pr create --fill`],
+    ["a matching guard", `[[ "$(${LIST})" =~ .+ ]] || gh pr create --fill`],
+    ["a test guard", `test -n "$(${LIST})" || gh pr create --fill`],
+    ["an arithmetic guard", `(( $(${COUNT}) == 0 )) && gh pr create --fill`],
+    ["a case guard", `case "$(${LIST})" in "") gh pr create --fill;; *) echo exists;; esac`],
     [
       "a variable read only by a guard",
       `n=$(${COUNT})\nif [ "$n" = 0 ]; then gh pr create --fill; fi`,
-      "silent",
     ],
     [
       "a variable passed only to the create command",
       'BASE="$(gh api repos/o/r --jq .default_branch)"\ngh pr create --base "$BASE" --fill',
-      "silent",
     ],
     [
       "a variable declared and never printed",
       `f() { local url="$(${LIST})"; [ -n "$url" ] || gh pr create --fill; }; f`,
-      "silent",
     ],
     [
       "a variable copied and never printed",
       `a=$(${LIST}); b=$a; [ -n "$b" ] || gh pr create --fill`,
-      "silent",
     ],
     [
       "a guard in a shell wrapper",
       `bash -c 'if [ -z "$(${LIST.replaceAll("'", '"')})" ]; then gh pr create --fill; fi'`,
-      "silent",
     ],
     [
       "an echoed variable",
       `url=$(${LIST}); if [ -n "$url" ]; then echo "$url"; else gh pr create --fill; fi`,
-      "prints",
     ],
     [
       "a variable echoed through another",
       `a=$(${LIST}); b="$a"; echo "$b"; [ -n "$b" ] || gh pr create --fill`,
-      "prints",
     ],
     [
       "a variable printed by eval",
       `a=$(${LIST}); eval "echo \\$a"; [ -n "$a" ] || gh pr create --fill`,
-      "prints",
     ],
     [
       "a variable printed by name",
       `a=$(${LIST}); n=a; echo "\${!n}"; [ -n "$a" ] || gh pr create --fill`,
-      "prints",
     ],
     [
       "an exported variable printed by printenv",
       `export A="$(${LIST})"; printenv A; [ -n "$A" ] || gh pr create --fill`,
-      "prints",
     ],
     [
       "an exported variable printed by another program",
       `export A="$(${LIST})"; awk 'BEGIN { print ENVIRON["A"] }'; [ -n "$A" ] || gh pr create --fill`,
-      "prints",
     ],
     [
       "text matched by a guard",
       `[[ "$(${LIST})" =~ .+ ]] || gh pr create --fill; echo "\${BASH_REMATCH[0]}"`,
-      "prints",
     ],
     [
       "a listing after a conditional closed right after its group",
       `gh pr create --fill; [[ (-n a)]]; echo "$(${LIST})"`,
-      "prints",
     ],
     [
       "a variable printed by its declaration",
       `a=$(${LIST}); [ -n "$a" ] || gh pr create --fill; declare -p a`,
-      "prints",
     ],
     [
       "a wrapper's variable",
       `A="$(${LIST})" bash -c 'echo "$A"; [ -n "$A" ] || gh pr create --fill'`,
-      "prints",
     ],
     [
       "a wrapper's argument",
       `bash -c 'echo "$1"; true' _ "$(${LIST})"; [ -n "$(${LIST})" ] || gh pr create --fill`,
-      "prints",
     ],
-    ["an open one shown", `${VIEW} || gh pr create --fill`, "prints"],
+    ["an open one shown", `${VIEW} || gh pr create --fill`],
     [
       "an open one shown by jq",
       'gh pr view --json number,url | jq -r .url; [ -n "$OPEN_PR" ] || gh pr create --fill',
-      "prints",
     ],
-    ["an open one edited", "gh pr edit --title x || gh pr create --fill", "prints"],
-    ["an open one commented on", "gh pr comment --body x || gh pr create --fill", "prints"],
-    ["an open one shown to nobody", `${VIEW} >/dev/null 2>&1 || gh pr create --fill`, "silent"],
-    ["a list shown to nobody", `${LIST} >/dev/null; gh pr create --fill`, "silent"],
-    ["an open one read by a guard", `[ -n "$(${VIEW})" ] || gh pr create --fill`, "silent"],
+    ["an open one edited", "gh pr edit --title x || gh pr create --fill"],
+    ["an open one commented on", "gh pr comment --body x || gh pr create --fill"],
+    ["an open one shown to nobody", `${VIEW} >/dev/null 2>&1 || gh pr create --fill`],
+    ["a list shown to nobody", `${LIST} >/dev/null; gh pr create --fill`],
+    ["an open one read by a guard", `[ -n "$(${VIEW})" ] || gh pr create --fill`],
+    ["the state of an open one", "gh pr view --json state -q .state || gh pr create --fill"],
+    ["the created one shown", `gh pr create --fill && ${VIEW}`],
+    ["the created one edited", "gh pr create --fill && gh pr edit --add-label x"],
+    ["a listing after a failed create", `gh pr create --fill || ${LIST}`],
+    ["a here-string", `cat <<< "$(${LIST})"; gh pr create --fill`],
+    ["an open one shown after a silent failure", `gh pr create --fill 2>/dev/null || ${VIEW}`],
+    ["the current one shown after a silent create", `gh pr create --fill >/dev/null 2>&1; ${VIEW}`],
     [
-      "the state of an open one",
-      "gh pr view --json state -q .state || gh pr create --fill",
-      "silent",
+      "the current one shown when the create command fails",
+      `if ! gh pr create --fill 2>/dev/null; then ${VIEW}; fi`,
     ],
-    ["the created one shown", `gh pr create --fill && ${VIEW}`, "silent"],
-    ["the created one edited", "gh pr create --fill && gh pr edit --add-label x", "silent"],
-    ["a listing after a failed create", `gh pr create --fill || ${LIST}`, "prints"],
-    ["a here-string", `cat <<< "$(${LIST})"; gh pr create --fill`, "prints"],
+    ["an open one edited after a failure", "gh pr create --fill || gh pr edit --add-label y"],
+    [
+      "an open one looked up by a branch with a number",
+      "gh pr view fix/7 --json url -q .url || gh pr create --fill",
+    ],
+    ["a comment that names an issue", "gh pr comment --body 'Fixes #7' || gh pr create --fill"],
+    ["a milestone's number", "gh pr edit --milestone 7 || gh pr create --fill"],
+    [
+      "an open one cut out of its JSON",
+      `gh pr view --json url | grep -o 'https[^"]*' || gh pr create --fill`,
+    ],
+    ["a create command in a function", `mk() { gh pr create --fill; }; ${VIEW} || mk`],
+    [
+      "a lookup in a function above the create command",
+      `show() { ${VIEW}; }; gh pr create --fill >/dev/null; show`,
+    ],
+    ["a create command in backticks", `URL=\`gh pr create --title \\\`date\\\`\`; ${VIEW}`],
+    [
+      "a create command in an escaped string",
+      `bash -c $'gh pr create --title "it\\'s" && ${VIEW}'`,
+    ],
+    ["a title that names a listing", 'gh pr create --title "Fix gh pr list paging" --body x'],
+    ["another shell's version", `bash --version >/dev/null; [ -n "$(${LIST})" ] || gh pr create`],
+    [
+      "another program's address",
+      "jq -r .repository.url package.json && git push && gh pr create --fill",
+    ],
+    [
+      "an open merge request shown by jq",
+      "glab mr view -F json | jq -r .web_url; glab mr create --fill",
+    ],
+    ["an open merge request updated", "glab mr update --title x || glab mr create --fill"],
+    ["an open merge request commented on", "glab mr note -m x || glab mr create --fill"],
   ];
-  const OPEN_PR = "https://github.com/owner/repository/pull/12";
-  const ghStub = [
-    'case "$*" in',
-    '  "pr create"*) [ -z "$OPEN_PR" ] || exit 1; echo https://github.com/owner/repository/pull/140;;',
-    '  *"--jq length") if [ -n "$OPEN_PR" ]; then echo 1; else echo 0; fi;;',
-    '  "pr list"*) [ -z "$OPEN_PR" ] || echo "$OPEN_PR";;',
-    '  "pr view"*url* | "pr edit"* | "pr comment"*)',
-    '    if [ -n "$OPEN_PR" ]; then echo "$OPEN_PR"; else exit 1; fi;;',
-    '  "pr view"*) [ -n "$OPEN_PR" ] || exit 1; echo OPEN;;',
-    "  *) echo main;;",
-    "esac",
-  ].join("\n");
+  // `$OPEN` holds the number of the open one, so a lookup after a create command finds it.
+  const hostStub = (url: string, noun: string) =>
+    [
+      `show() { sed 's,^,${url},' "$OPEN"; }`,
+      'case "$*" in',
+      `  "${noun} create"*) [ ! -s "$OPEN" ] || exit 1; echo 140 >"$OPEN"; show;;`,
+      '  *"--jq length") grep -c . "$OPEN";;',
+      `  "${noun} list"*) show;;`,
+      `  "${noun} view"*state*) [ -s "$OPEN" ] || exit 1; echo OPEN;;`,
+      `  "${noun} "*) [ -s "$OPEN" ] || exit 1; show;;`,
+      "  *) echo main;;",
+      "esac",
+    ].join("\n");
+  const STUBS = {
+    gh: hostStub("https://github.com/owner/repository/pull/", "pr"),
+    glab: hostStub("https://gitlab.com/owner/repository/-/merge_requests/", "mr"),
+    git: "true",
+    jq: 'case "$*" in *package.json) echo https://github.com/owner/repository;; *) cat;; esac',
+  };
+  // A script that cannot be read in full is taken at its text.
+  const SCRIPTS = CREATE_SCRIPTS.flatMap(([name, script]) => [
+    { name, script },
+    { name: `${name}, after an unread command`, script: `eval "$(echo A=1)"; ${script}` },
+  ]);
 
-  const runScripts = (env: Record<string, string> = {}) =>
-    runInBash(
-      CREATE_SCRIPTS.map(([, script]) => script),
-      { gh: ghStub, jq: "cat" },
-      env,
+  const linkedByRun = async (open: string) => {
+    const runs = await runInBash(
+      SCRIPTS.map(({ script }) => `export OPEN="$(mktemp ./open.XXXXXX)"; ${open}\n${script}`),
+      STUBS,
     );
+    return SCRIPTS.map(({ name, script }, index) => ({
+      name,
+      output: runs[index]!.output,
+      linked: createdNumbers(script, runs[index]!.output),
+    }));
+  };
 
-  it("links the pull request a guarded create command opened", async () => {
-    const runs = await runScripts();
+  it("links the change request each script opened", async () => {
+    const results = await linkedByRun("");
 
-    expect(
-      CREATE_SCRIPTS.map(([name, script], index) => [
-        name,
-        runs[index]!.output.includes("/pull/140\n"),
-        createdNumbers(script, runs[index]!.output),
-      ]),
-    ).toEqual(
-      CREATE_SCRIPTS.map(([name, , captured]) => [name, true, captured === "silent" ? [140] : []]),
-    );
+    expect(results.filter(({ linked }) => linked.join() !== "140")).toEqual([]);
   });
 
-  it("never links a pull request that was already open", async () => {
-    const runs = await runScripts({ OPEN_PR });
+  it("never links a change request that was already open", async () => {
+    const results = await linkedByRun('echo 12 >"$OPEN"');
 
-    expect(
-      CREATE_SCRIPTS.map(([name, script, captured], index) => [
-        name,
-        // The scripts that print show the open pull request reached the output.
-        captured === "silent" || runs[index]!.output.includes("/pull/12"),
-        createdNumbers(script, runs[index]!.output),
-      ]),
-    ).toEqual(CREATE_SCRIPTS.map(([name]) => [name, true, []]));
+    expect(results.filter(({ linked }) => linked.length > 0)).toEqual([]);
+    const shown = results.filter(({ output }) => /\/12$/mu.test(output)).length;
+    expect(shown).toBeGreaterThan(results.length / 2);
   });
 });

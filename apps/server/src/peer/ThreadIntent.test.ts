@@ -47,6 +47,8 @@ describe("provesCheckPassed", () => {
     "vp.cmd run check:changed",
     "pkill -f vitest; git grep -n vitest; vp test run a.test.ts",
     "git commit -m 'vp test run passes' && vp test run a.test.ts",
+    "git --no-pager log --grep 'vp test run' && vp test run a.test.ts",
+    "git --git-dir x/.git commit -m 'vp test run passes' && vp test run a.test.ts",
   ])("accepts a zero exit from %s", (command) => {
     expect(ThreadIntent.provesCheckPassed(command)).toBe(true);
   });

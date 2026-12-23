@@ -132,7 +132,10 @@ import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../../apps/server/src/provider/Cla
 import { publicResponsesRequest, readCodexConnection, selectEvalProvider } from "./providers.ts";
 import { openAiConnection, type OpenAiConnection } from "../shared/openAiConnection.ts";
 import { proxyConfig } from "../shared/proxy.ts";
-import { changeRequestsCreatedBy } from "../../apps/server/src/orchestration-v2/changeRequestCommands.ts";
+import {
+  changeRequestCandidates,
+  openedAmong,
+} from "../../apps/server/src/orchestration-v2/changeRequestCommands.ts";
 import { AGENT_SHELL_TOOLS, DeviceExpect, gradeDevice } from "./device-grading.ts";
 import { FileLinksExpect, gradeFileLinks } from "./file-link-grading.ts";
 import {
@@ -1097,20 +1100,29 @@ export const codexMessages = (messages: ReadonlyArray<ApiMessage>): Array<Block>
 };
 /** One tool call the shell simulator has answered, or one from the case's prior turns. */
 type ShellEntry = { readonly tool: string; readonly input: unknown; readonly output: string };
-/** PRs T3 links by itself because a shell command created them, as `gh pr create` does. */
-const createdPullRequests = ({ tool, input, output }: ShellEntry) =>
-  tool === "Bash" && isRecord(input) && typeof input.command === "string"
-    ? changeRequestsCreatedBy(input.command, output).map(({ url }) => url)
-    : [];
+/**
+ * PRs T3 links by itself because a shell command created them, as `gh pr create` does. T3 asks the
+ * host which ones are new; here those are the ones the world does not list.
+ */
+const createdPullRequests = ({ tool, input, output }: ShellEntry, testCase: McpToolUseCase) => {
+  if (tool !== "Bash" || !isRecord(input) || typeof input.command !== "string") return [];
+  const existing = new Set(worldPullRequests({ testCase }).map((pr) => Number(pr.number)));
+  const candidates = changeRequestCandidates(input.command, output).map(({ url, number }) => ({
+    url,
+    isNew: !existing.has(number),
+  }));
+  return openedAmong(candidates).map(({ url }) => url);
+};
 
 /** The PR number a shell command opened for `branch`; `--head` naming another branch is not it. */
-const branchPullRequestCreatedBy = (entry: ShellEntry, branch: string | undefined) => {
+const branchPullRequestCreatedBy = (entry: ShellEntry, testCase: McpToolUseCase) => {
+  const branch = testCase.setup.world?.branch;
   const command = isRecord(entry.input) ? valueText(entry.input.command) : "";
   const head = /--head[=\s]+["']?([^\s"']+)/.exec(command)?.[1];
   if (head !== undefined && branch !== undefined && head.split(":").at(-1) !== branch) {
     return undefined;
   }
-  return createdPullRequests(entry)
+  return createdPullRequests(entry, testCase)
     .map((url) => Number(/\/pull\/(\d+)/.exec(url)?.[1]))
     .find((number) => number > 0);
 };
@@ -1818,13 +1830,13 @@ export const makeSample = (testCase: McpToolUseCase, base: Base): Sample => {
     repo: testCase.setup.world?.repo ?? "acme/app",
     shell,
     shellUsage: emptyUsage(),
-    linked: new Set([...urls, ...shell.flatMap(createdPullRequests)]),
+    linked: new Set([...urls, ...shell.flatMap((entry) => createdPullRequests(entry, testCase))]),
     openedByBranch: new Map(),
     forgeChanges: [],
     merged: new Set(),
     openedPullRequest:
       shell
-        .map((entry) => branchPullRequestCreatedBy(entry, testCase.setup.world?.branch))
+        .map((entry) => branchPullRequestCreatedBy(entry, testCase))
         .find((number) => number !== undefined) ??
       priorCalls
         .filter((call) => call.tool === "pull_request_create")
@@ -2261,8 +2273,8 @@ const mergedIn = (sample: Sample, repository: string, number: unknown) =>
   sample.merged.has(`${repository.toLowerCase()}#${Number(number)}`);
 
 /** The world's PRs. `prs` is free-form world data: number, title, headRefName, checks. */
-const worldPullRequests = (sample: Sample) => {
-  const prs = sample.testCase.setup.world?.prs;
+const worldPullRequests = ({ testCase }: Pick<Sample, "testCase">) => {
+  const prs = testCase.setup.world?.prs;
   return Array.isArray(prs) ? prs.filter(isRecord) : [];
 };
 
@@ -3326,11 +3338,8 @@ const simulate = Effect.fn("evaluateMcpToolUse.simulate")(function* (
   if (call.tool === "Bash" && output === "") output = emptyShellOutput;
   const entry = { ...call, output };
   sample.shell.push(entry);
-  for (const url of createdPullRequests(entry)) sample.linked.add(url);
-  sample.openedPullRequest ??= branchPullRequestCreatedBy(
-    entry,
-    sample.testCase.setup.world?.branch,
-  );
+  for (const url of createdPullRequests(entry, sample.testCase)) sample.linked.add(url);
+  sample.openedPullRequest ??= branchPullRequestCreatedBy(entry, sample.testCase);
   return output;
 });
 

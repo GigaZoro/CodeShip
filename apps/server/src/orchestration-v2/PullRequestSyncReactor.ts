@@ -1,5 +1,5 @@
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
   type OrchestrationV2TurnItem,
@@ -13,6 +13,7 @@ import type {
   ThreadPullRequestStack,
 } from "@t3tools/contracts/threadPullRequest";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   threadPullRequestKeyOf,
@@ -42,7 +43,7 @@ import { PullRequestProviderError } from "@t3tools/source-control-core/server/Pu
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
-import { changeRequestsCreatedBy, isPushCommand } from "./changeRequestCommands.ts";
+import { changeRequestCandidates, isPushCommand, openedAmong } from "./changeRequestCommands.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -57,6 +58,8 @@ export const QUIET_SYNC_INTERVAL_MS = 5 * 60 * 1_000;
 const CLOSED_FINAL_AFTER_MS = 24 * 60 * 60 * 1_000;
 // A link whose host read failed waits a sweep, then twice as long after each further failure.
 const FAILED_READ_BACKOFF_MS = 60 * 1_000;
+// How far this machine's clock may run ahead of a host's when a creation time is compared.
+const HOST_CLOCK_SKEW_MS = 5 * 60 * 1_000;
 
 type CommandExecution = Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>;
 
@@ -238,6 +241,7 @@ export const make = Effect.gen(function* () {
   const pullRequests = yield* PullRequestService.PullRequestService;
   const git = yield* GitManager.GitManager;
   const random = yield* SecureRandom.SecureRandom;
+  const powerShell = yield* HostProcess.isWindows;
 
   const lastSyncedAt = new Map<string, number>();
   const requested = new Set<string>();
@@ -639,13 +643,45 @@ export const make = Effect.gen(function* () {
     Effect.catchCause(logSkipped("pull request refresh after link update skipped", {})),
   );
 
+  /** Whether the host created `link` after `startedAt`; undefined when it gives no answer. */
+  const createdSince = (
+    projectId: ProjectId,
+    link: ThreadPullRequestKey,
+    startedAt: DateTime.Utc,
+  ) =>
+    pullRequests
+      .preview({ projectId, host: link.host, repository: link.repository, number: link.number })
+      .pipe(
+        Effect.map(({ createdAt }) => {
+          const created = Date.parse(createdAt);
+          if (Number.isNaN(created)) return undefined;
+          return created >= DateTime.toEpochMillis(startedAt) - HOST_CLOCK_SKEW_MS;
+        }),
+        Effect.catchCause((cause) =>
+          Effect.as(
+            logSkipped("dating a pull request a command printed failed", { projectId })(cause),
+            undefined,
+          ),
+        ),
+      );
+
   // An agent that opens a pull request from a shell gets it linked as link_pull_request would.
   const linkCreatedChangeRequests = Effect.fn("PullRequestSyncReactor.linkCreatedChangeRequests")(
     function* (threadId: ThreadId, item: CommandExecution) {
-      if (isOrchestrationV2WorkActive(item.status)) return;
+      const candidates = changeRequestCandidates(item.input, item.output ?? "", { powerShell });
+      if (candidates.length === 0) return;
+      const thread = yield* projections.getThreadShell(threadId);
+      if (thread === null) return;
+      const { startedAt } = item;
+      const dated = yield* Effect.forEach(candidates, (link) =>
+        (startedAt === null
+          ? Effect.undefined
+          : createdSince(thread.projectId, link, startedAt)
+        ).pipe(Effect.map((isNew) => ({ link, isNew }))),
+      );
       yield* Effect.forEach(
-        changeRequestsCreatedBy(item.input, item.output ?? ""),
-        (created) =>
+        openedAmong(dated),
+        ({ link: created }) =>
           engine
             .dispatch({
               type: "thread.pull-request.link",
@@ -665,6 +701,12 @@ export const make = Effect.gen(function* () {
         { discard: true },
       );
     },
+    (effect, threadId) =>
+      effect.pipe(
+        Effect.catchCause(
+          logSkipped("linking the pull requests a command created failed", { threadId }),
+        ),
+      ),
   );
 
   // A push can start new checks, so the thread's watches forget whether checks were running and
@@ -672,7 +714,7 @@ export const make = Effect.gen(function* () {
   // thread never shows as done in between.
   const reopenWatchedChecks = Effect.fn("PullRequestSyncReactor.reopenWatchedChecks")(
     function* (threadId: ThreadId, item: CommandExecution) {
-      if (isOrchestrationV2WorkActive(item.status) || !isPushCommand(item.input)) return;
+      if (!isPushCommand(item.input, { powerShell })) return;
       const threads = yield* projections.getThreadsWithPullRequests(threadId);
       const answered = threads.some((thread) =>
         (thread.pullRequests ?? []).some((link) => link.watch?.checksPending !== undefined),
@@ -697,19 +739,25 @@ export const make = Effect.gen(function* () {
     "PullRequestSyncReactor.start",
   )(function* () {
     const events = engine.streamDomainEvents;
-    // Linking and reopening dispatch under the thread's lock, so a busy thread delays only its
-    // own reactions. Refreshes queue with them, so each thread's reactions keep event order.
-    const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
-    const inThreadOrder = <E>(threadId: ThreadId, reaction: Effect.Effect<void, E>) =>
-      threadReactions.run(
-        threadId,
-        // The reactions log their own failures, so this sees only defects and shutdown.
-        Effect.catchCause(reaction, (cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : Effect.logWarning("pull request sync reaction failed", { threadId, cause }),
-        ),
-      );
+    // Reopening dispatches under the thread's lock, so a busy thread delays only its own
+    // reactions. Refreshes queue with it, so each thread's reactions keep event order. Linking
+    // waits for a host, which must not delay them, and a new link starts its own refresh.
+    const makeThreadOrder = Effect.map(
+      KeyedLock.makeRunner<ThreadId>(),
+      ({ run }) =>
+        <E>(threadId: ThreadId, reaction: Effect.Effect<void, E>) =>
+          run(
+            threadId,
+            // The reactions log their own failures, so this sees only defects and shutdown.
+            Effect.catchCause(reaction, (cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("pull request sync reaction failed", { threadId, cause }),
+            ),
+          ),
+    );
+    const inThreadOrder = yield* makeThreadOrder;
+    const linkInThreadOrder = yield* makeThreadOrder;
     const stateChanges = Stream.merge(
       yield* pullRequests.subscribeStateChanges,
       yield* git.subscribePullRequestStateChanges,
@@ -736,10 +784,7 @@ export const make = Effect.gen(function* () {
           case "turn-item.updated": {
             const item = event.payload;
             if (item.type !== "command_execution") return Effect.void;
-            let reaction = Effect.andThen(
-              linkCreatedChangeRequests(event.threadId, item),
-              reopenWatchedChecks(event.threadId, item),
-            );
+            let reaction = reopenWatchedChecks(event.threadId, item);
             const active = isOrchestrationV2WorkActive(item.status);
             if (isChangeRequestCloseCommand(item.input)) {
               const ended = closeCommands.get(event.threadId) ?? new Set<string>();
@@ -749,8 +794,16 @@ export const make = Effect.gen(function* () {
                 reaction = Effect.andThen(reaction, refreshUnmergedLinks(event.threadId));
               }
             }
-            // Every reaction skips a running command, so only an ended one forks.
-            return active ? Effect.void : inThreadOrder(event.threadId, reaction);
+            // A running command may not have opened or pushed anything yet.
+            return active
+              ? Effect.void
+              : Effect.andThen(
+                  linkInThreadOrder(
+                    event.threadId,
+                    linkCreatedChangeRequests(event.threadId, item),
+                  ),
+                  inThreadOrder(event.threadId, reaction),
+                );
           }
           // Settled threads are not swept, so read their links once to settle with fresh status.
           case "thread.settled":

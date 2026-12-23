@@ -22,7 +22,7 @@ import { FORCE_STOP_REASON, USER_STOP_REASON } from "../orchestration-v2/runInte
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { gitSubcommand } from "@t3tools/shared/git";
 import { redactSensitiveText } from "@t3tools/shared/redaction";
-import { readShellScript, SHELLS } from "@t3tools/shared/shellScript";
+import { readShellScript, SHELLS, type ShellReading } from "@t3tools/shared/shellScript";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
@@ -162,6 +162,8 @@ export interface ThreadAnalysisInput {
   readonly subagents: ReadonlyArray<AnalysisSubagent>;
   /** Times the chat was reopened after its first settle. */
   readonly reopens: number;
+  /** How to read the shell commands of this machine. */
+  readonly shellReading?: ShellReading;
 }
 
 export const MINUTE_MS = 60_000;
@@ -457,8 +459,8 @@ function toolPhase(tool: string, args: ReadonlyArray<string>): MonitoringCommand
  * Classifies by executable and subcommand of each command in the line. One whose output another
  * command takes, as in `kill $(lsof -t)`, counts only when nothing else does.
  */
-export function commandPhase(command: string): MonitoringCommandPhase {
-  const all = readShellScript(command).commands;
+export function commandPhase(command: string, reading?: ShellReading): MonitoringCommandPhase {
+  const all = readShellScript(command, reading).commands;
   const shells = new Set(all.map(({ shell }) => shell));
   // A shell counts as the commands of its script, as in `bash -lc 'vp test'`.
   const commands = all.filter((item) => !NEUTRAL_TOOLS.has(item.name) && !shells.has(item));
@@ -678,22 +680,14 @@ interface CommandRun {
 }
 
 function commandRun(
-  runId: string | null,
-  command: string,
-  start: number,
-  end: number,
-  exitCode: number | null,
-  failed: boolean,
+  run: Omit<CommandRun, "normalized" | "phase">,
+  reading: ShellReading | undefined,
 ): CommandRun {
   return {
-    runId,
-    command,
-    normalized: normalizeCommand(command),
-    phase: commandPhase(command),
-    start,
-    end: Math.max(start, end),
-    exitCode,
-    failed,
+    ...run,
+    end: Math.max(run.start, run.end),
+    normalized: normalizeCommand(run.command),
+    phase: commandPhase(run.command, reading),
   };
 }
 
@@ -817,7 +811,19 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
           item.status === "failed" ||
           item.outputIndicatesFailure ||
           (item.exitCode !== null && item.exitCode !== 0);
-        commands.push(commandRun(item.runId, item.command, start, end, item.exitCode, failed));
+        commands.push(
+          commandRun(
+            {
+              runId: item.runId,
+              command: item.command,
+              start,
+              end,
+              exitCode: item.exitCode,
+              failed,
+            },
+            input.shellReading,
+          ),
+        );
         intervals.push({ start, end: Math.max(start, end), category: "command" });
         break;
       }
@@ -928,7 +934,17 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
     }
     if (kind === "command" && subagent.command !== null && start !== null && end !== null) {
       commands.push(
-        commandRun(null, subagent.command, start, end, null, subagent.status === "failed"),
+        commandRun(
+          {
+            runId: null,
+            command: subagent.command,
+            start,
+            end,
+            exitCode: null,
+            failed: subagent.status === "failed",
+          },
+          input.shellReading,
+        ),
       );
     }
     lanes.push({

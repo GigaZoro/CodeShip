@@ -808,7 +808,6 @@ describe("commandPhase and normalizeCommand", () => {
     ["node --eval=0 landing-turn.cjs", "run"],
     [`python3 -c "print('landing-turn.cjs')"`, "run"],
     ["git --git-dir /repo/.git push", "ship"],
-    ["cd C:\\repo\\; git push", "ship"],
     ["vp i", "install"],
     ["npm ci", "install"],
     ["vp run check:changed", "test"],
@@ -858,5 +857,12 @@ describe("commandPhase and normalizeCommand", () => {
     ["[[ $m =~ (a|b)#1 ]] && vp test run a.test.ts", "test"],
   ] as const)("classifies %s as %s", (text, phase) => {
     expect(commandPhase(text)).toBe(phase);
+  });
+
+  it("reads a folder that ends in a backslash as PowerShell does where it may run", () => {
+    const command = "cd C:\\repo\\; vp test run a.test.ts";
+
+    expect(commandPhase(command, { powerShell: true })).toBe("test");
+    expect(commandPhase(command)).toBe("other");
   });
 });
