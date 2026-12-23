@@ -610,6 +610,32 @@ it.layer(NodeServices.layer)("effect-acp protocol", (it) => {
     }),
   );
 
+  it.effect("logs a character split across two chunks as that character", () =>
+    Effect.gen(function* () {
+      const { stdio, input } = yield* makeInMemoryStdio();
+      const raw: Array<unknown> = [];
+      const transport = yield* AcpProtocol.makeAcpPatchedProtocol({
+        stdio,
+        serverRequestMethods: new Set(),
+        logIncoming: true,
+        logger: (event) =>
+          Effect.sync(() => {
+            if (event.stage === "raw") raw.push(event.payload);
+          }),
+      });
+
+      const params = { text: "price: 5 €, їжак 🦔" };
+      const line = `${encodeUnknownJsonString({ jsonrpc: "2.0", method: "x/text", params })}\n`;
+      const bytes = encoder.encode(line);
+      // One byte per chunk cuts every multi-byte character at each place it can be cut.
+      for (const byte of bytes) yield* Queue.offer(input, Uint8Array.of(byte));
+
+      const [received] = yield* transport.incoming.pipe(Stream.take(1), Stream.runCollect);
+      assert.deepEqual(received?.params, params);
+      assert.equal(raw.join(""), line);
+    }),
+  );
+
   it.effect("skips blank lines between agent messages", () =>
     Effect.gen(function* () {
       const { stdio, input } = yield* makeInMemoryStdio();
