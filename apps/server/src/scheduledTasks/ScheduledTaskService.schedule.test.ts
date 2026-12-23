@@ -3686,6 +3686,12 @@ it.effect.each([
                 Array.isArray(message) &&
                 message[0] === "Scheduled drain is waiting for a machine seat",
             );
+          // Its retries would hold up the scheduler pass that has to start the reviewer's.
+          if (implementation !== null)
+            yield* service.setEnabled(
+              { id: implementation.id, enabled: false },
+              ScheduledTaskService.CHANGED_IN_APP,
+            );
           // Each retry is timed from its own admission decision, on a five-second scheduler tick.
           for (const count of [2, 3, 4]) {
             yield* TestClock.adjust("130 seconds");
