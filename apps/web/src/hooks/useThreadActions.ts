@@ -753,7 +753,13 @@ export function useThreadActions() {
       if (!confirmationResult.value) {
         return AsyncResult.success(undefined);
       }
-    } else if (canDeleteWorktree && localApi && !automaticWorktreeCleanup && !isManagedWorktree) {
+    } else if (
+      canDeleteWorktree &&
+      localApi &&
+      !isManagedWorktree &&
+      // Such a server's own cleanup leaves this folder alone, so only this question can remove it.
+      (serverManagesWorktrees || !automaticWorktreeCleanup)
+    ) {
       const confirmationResult = await settlePromise(() =>
         localApi.dialogs.confirm(
           [

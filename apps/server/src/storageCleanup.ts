@@ -141,7 +141,7 @@ import {
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isNetworkPath } from "@t3tools/shared/path";
-import { setupStageName } from "../../../scripts/lib/worktree-setup-proof.ts";
+import { setupMarkers, setupStageName } from "../../../scripts/lib/worktree-setup-proof.ts";
 
 class IdleInstallReleaseError extends Schema.TaggedError<IdleInstallReleaseError>()(
   "IdleInstallReleaseError",
@@ -210,6 +210,9 @@ function cleanupFailureReason(error: { readonly message: string }) {
     ? `${error.command}: ${error.detail.split(/\r?\n/)[0]}${error.reason ? ` (${error.reason})` : ""}`
     : (error.message.split(/\r?\n/)[0] ?? error.message);
 }
+
+/** A marker of a running setup is not here: that setup still writes to the checkout. */
+const setupResults = new Set([`.t3/${setupMarkers.done}`, `.t3/${setupMarkers.failed}`]);
 
 const worktreeCleanupEnabled = (rules: WorktreeCleanupRules) =>
   rules.worktreeAfterDays !== null ||
@@ -1380,6 +1383,17 @@ const make = Effect.gen(function* () {
     return path.basename(resolved) === ".git" ? path.dirname(resolved) : resolved;
   });
 
+  // What installing and setup leave behind, which the next setup makes again. A link or an empty
+  // folder holds no data of its own.
+  const isRebuildable = Effect.fnUntraced(function* (cwd: string, name: string) {
+    const target = path.join(cwd, name);
+    const { type } = yield* fs.lstat(target);
+    if (type === "SymbolicLink" || setupResults.has(name)) return true;
+    if (type !== "Directory") return false;
+    if (path.basename(name) === "node_modules") return true;
+    return (yield* fs.readDirectory(target)).every((file) => setupResults.has(`${name}/${file}`));
+  });
+
   const localChangesReason = Effect.fn("StorageCleanup.localChangesReason")(function* (
     cwd: string,
     includeLocalFiles = true,
@@ -1415,17 +1429,9 @@ const make = Effect.gen(function* () {
       appendTruncationMarker: true,
     });
     if (ignored.stdoutTruncated) return "ignored files exceed the inspection limit";
-    for (const file of ignored.stdout.split("\0")) {
-      if (!file) continue;
-      if (file.endsWith("/")) {
-        const directory = path.join(cwd, file.slice(0, -1));
-        if (
-          (yield* fs.lstat(directory)).type === "Directory" &&
-          !(yield* fs.readDirectory(directory)).length
-        )
-          continue;
-      }
-      return `has ignored files (${file})`;
+    for (const entry of ignored.stdout.split("\0")) {
+      if (entry && !(yield* isRebuildable(cwd, entry.replace(/\/$/, ""))))
+        return `has ignored files (${entry})`;
     }
     return null;
   });
