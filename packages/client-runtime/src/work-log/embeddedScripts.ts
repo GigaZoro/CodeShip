@@ -1,19 +1,17 @@
 import { getFiletypeFromFileName } from "@pierre/diffs/utils/getFiletypeFromFileName";
 import {
-  parse,
-  type Command,
-  type DoubleQuotedChild,
-  type HereDoc,
-  type Word,
-  type WordPart,
-} from "unbash";
+  locatedText,
+  readCommands,
+  shellScripts,
+  stdinScripts,
+  type ShellCommand,
+  type ShellRedirect,
+  type ShellText,
+  type ShellWord,
+} from "@t3tools/shared/shellScript";
 
-/** starts[i]..ends[i] spans the original spelling of text[i], including escapes. */
-export interface EmbeddedScript {
+export interface EmbeddedScript extends ShellText {
   readonly language: string;
-  readonly text: string;
-  readonly starts: ReadonlyArray<number>;
-  readonly ends: ReadonlyArray<number>;
 }
 
 export interface SyntaxToken {
@@ -24,12 +22,6 @@ export interface SyntaxToken {
 }
 
 type TokenLines = ReadonlyArray<ReadonlyArray<SyntaxToken>>;
-
-interface MappedText {
-  readonly text: string;
-  readonly starts: ReadonlyArray<number>;
-  readonly ends: ReadonlyArray<number>;
-}
 
 interface Interpreter {
   readonly language: string;
@@ -50,13 +42,6 @@ const flagIn =
   (...flags: string[]) =>
   (flag: string) =>
     flags.includes(flag);
-
-const SHELL: Interpreter = {
-  language: "shellscript",
-  inline: (flag) => /^-[a-zA-Z]*c[a-zA-Z]*$/u.test(flag),
-  valueOptions: new Set(["-o", "-O", "--rcfile", "--init-file"]),
-  stdin: "without-script-file",
-};
 
 const PYTHON: Interpreter = {
   language: "python",
@@ -86,12 +71,6 @@ const SQL_SHELL = {
 } satisfies Omit<Interpreter, "inline">;
 
 const INTERPRETERS: Record<string, Interpreter> = {
-  sh: SHELL,
-  bash: SHELL,
-  zsh: SHELL,
-  dash: SHELL,
-  ash: SHELL,
-  ksh: SHELL,
   fish: { language: "fish", inline: flagIn("-c", "--command"), stdin: "without-script-file" },
   node: {
     language: "javascript",
@@ -146,16 +125,6 @@ const INTERPRETERS: Record<string, Interpreter> = {
 INTERPRETERS.powershell = INTERPRETERS.pwsh!;
 INTERPRETERS.mariadb = INTERPRETERS.mysql!;
 
-const PROGRAM_WRAPPERS: Record<string, ReadonlySet<string>> = {
-  env: new Set(["-u", "--unset", "-C", "--chdir"]),
-  sudo: new Set(["-u", "--user", "-g", "--group", "-C", "-D", "--chdir"]),
-  nice: new Set(["-n", "--adjustment"]),
-  nohup: new Set(),
-  exec: new Set(["-a"]),
-  command: new Set(),
-  builtin: new Set(),
-};
-
 const DELIMITER_LANGUAGES: Record<string, string> = {
   py: "python",
   python: "python",
@@ -184,74 +153,24 @@ const DELIMITER_LANGUAGES: Record<string, string> = {
 
 /** Returns nothing for commands that do not parse cleanly. */
 export function embeddedScripts(command: string): EmbeddedScript[] {
-  const identity = Array.from({ length: command.length }, (_, index) => index);
-  return scriptsIn(
-    { text: command, starts: identity, ends: identity.map((index) => index + 1) },
-    0,
-  );
+  return scriptsIn(locatedText(command), 0);
 }
 
-function scriptsIn(source: MappedText, depth: number): EmbeddedScript[] {
-  const script = parse(source.text);
-  if (script.errors?.length) return [];
+function scriptsIn(source: ShellText, depth: number): EmbeddedScript[] {
+  const { commands, incomplete } = readCommands(source);
+  if (incomplete) return [];
   const found: EmbeddedScript[] = [];
-  forEachCommand(script.commands, (command) => {
-    for (const { language, mapped } of commandScripts(command, source.text)) {
-      if (mapped.text.trim() === "") continue;
-      const embedded: EmbeddedScript = {
-        language,
-        text: mapped.text,
-        starts: mapped.starts.map((start) => source.starts[start]!),
-        ends: mapped.ends.map((end) => source.ends[end - 1]!),
-      };
-      found.push(embedded);
-      if (language === "shellscript" && depth + 1 < MAX_DEPTH) {
-        found.push(...scriptsIn(embedded, depth + 1));
+  for (const command of commands) {
+    for (const script of commandScripts(command)) {
+      // A script with escapes such as \x41 has no positions to color.
+      if (script.starts.length === 0 || script.text.trim() === "") continue;
+      found.push(script);
+      if (script.language === "shellscript" && depth + 1 < MAX_DEPTH) {
+        found.push(...scriptsIn(script, depth + 1));
       }
     }
-  });
+  }
   return found;
-}
-
-function isNode(value: unknown): value is { readonly type: string } {
-  return typeof value === "object" && value !== null && "type" in value;
-}
-
-function forEachCommand(
-  node: unknown,
-  visit: (command: Command) => void,
-  seen = new WeakSet<object>(),
-): void {
-  if (Array.isArray(node)) {
-    for (const child of node) forEachCommand(child, visit, seen);
-    return;
-  }
-  if (!isNode(node) || seen.has(node)) return;
-  seen.add(node);
-  switch (node.type) {
-    case "Command":
-      visit(node as Command);
-      break;
-    case "CommandExpansion":
-    case "ProcessSubstitution": {
-      const { script } = node as Extract<WordPart, { type: "CommandExpansion" }>;
-      if (script && !script.errors?.length && script.source === undefined) {
-        forEachCommand(script.commands, visit, seen);
-      }
-      return;
-    }
-  }
-  // Word parts are lazy getters, which Object.values skips.
-  if ("parts" in node) forEachCommand(node.parts, visit, seen);
-  for (const value of Object.values(node)) {
-    if (typeof value === "object") forEachCommand(value, visit, seen);
-  }
-}
-
-function programName(word: Word): string {
-  // Bash reads `C:\Python312\python.exe` unquoted as escapes; Windows meant a path.
-  const path = /\\/u.test(word.text) ? word.text.replace(/^["']|["']$/gu, "") : word.value;
-  return (path.split(/[\\/]/u).at(-1) ?? "").toLowerCase().replace(/\.exe$/u, "");
 }
 
 function interpreterFor(name: string): Interpreter | undefined {
@@ -259,91 +178,53 @@ function interpreterFor(name: string): Interpreter | undefined {
   return Object.hasOwn(INTERPRETERS, name) ? INTERPRETERS[name] : undefined;
 }
 
-function programIndex(words: ReadonlyArray<Word>): number {
-  let index = 0;
-  while (index < words.length) {
-    const name = programName(words[index]!);
-    if (!Object.hasOwn(PROGRAM_WRAPPERS, name)) return index;
-    const valueOptions = PROGRAM_WRAPPERS[name]!;
-    index += 1;
-    let optionsEnded = false;
-    while (index < words.length) {
-      const value = words[index]!.value;
-      const isOption = !optionsEnded && value.startsWith("-");
-      if (isOption && value === "--") optionsEnded = true;
-      // `env -- FOO=1 cmd` still takes assignments after the options end.
-      if (isOption || /^[A-Za-z_]\w*=/u.test(value)) {
-        index += isOption && valueOptions.has(value) ? 2 : 1;
-      } else {
-        break;
-      }
-    }
-  }
-  return index;
-}
-
-function commandScripts(
-  command: Command,
-  source: string,
-): Array<{ language: string; mapped: MappedText }> {
-  if (!command.name) return [];
-  const words = [command.name, ...command.args.filter((arg): arg is Word => arg.type === "Word")];
-  const index = programIndex(words);
-  const program = words[index];
-  if (!program) return [];
-  const name = programName(program);
-  const interpreter = interpreterFor(name);
-  const args = words.slice(index + 1);
-  const scripts: Array<{ language: string; mapped: MappedText }> = [];
-
-  let readsStdinScript = false;
-  if (interpreter) {
-    const found = interpreterArgs(interpreter, args);
-    for (const script of found.scripts) {
-      const mapped = wordText(script.word, source);
-      if (!mapped) continue;
-      const start = script.inValue ? mapped.text.indexOf("=") + 1 : 0;
-      scripts.push({ language: interpreter.language, mapped: sliceMapped(mapped, start) });
-    }
-    readsStdinScript =
-      interpreter.stdin !== "never" && found.scripts.length === 0 && !found.scriptFromFile;
-  }
-
-  const stdinLanguage = readsStdinScript ? interpreter?.language : undefined;
-  const writtenLanguage = writtenFileLanguage(name, command, args);
+function commandScripts(command: ShellCommand): EmbeddedScript[] {
+  const interpreter = interpreterFor(command.name);
+  const scripts = [
+    ...shellScripts(command).map((script) => ({ ...script, language: "shellscript" })),
+    ...(interpreter
+      ? interpreterScripts(interpreter, command).map((script) => ({
+          ...script,
+          language: interpreter.language,
+        }))
+      : []),
+  ];
+  const writtenLanguage = writtenFileLanguage(command);
   for (const redirect of command.redirects) {
-    const toStdin = isDescriptor(redirect.descriptor, 0);
-    if (redirect.type === "HereString" && toStdin && stdinLanguage && redirect.target) {
-      const mapped = wordText(redirect.target, source);
-      if (mapped) scripts.push({ language: stdinLanguage, mapped });
-    }
-    if (redirect.type === "HereDoc") {
-      const language =
-        (toStdin ? (stdinLanguage ?? writtenLanguage) : undefined) ?? delimiterLanguage(redirect);
-      if (language) scripts.push({ language, mapped: hereDocText(redirect, source) });
-    }
+    if (redirect.delimiter === undefined) continue;
+    const script = redirect.target.script();
+    // The program already runs this heredoc.
+    if (scripts.some(({ starts }) => starts[0] === script.starts[0])) continue;
+    const language =
+      (redirect.fd === 0 ? writtenLanguage : undefined) ?? delimiterLanguage(redirect.delimiter);
+    if (language) scripts.push({ ...script, language });
   }
   return scripts;
 }
 
-function isDescriptor(descriptor: HereDoc["descriptor"], fd: number): boolean {
-  return (
-    descriptor === undefined || (descriptor.type === "FileDescriptor" && descriptor.value === fd)
-  );
+function interpreterScripts(interpreter: Interpreter, command: ShellCommand): ShellText[] {
+  const { scripts, scriptFromFile } = interpreterArgs(interpreter, command.args);
+  if (scripts.length > 0) {
+    return scripts.map(({ word, inValue }) => {
+      const script = word.script();
+      return sliceText(script, inValue ? script.text.indexOf("=") + 1 : 0);
+    });
+  }
+  return interpreter.stdin === "never" || scriptFromFile ? [] : stdinScripts(command);
 }
 
 interface ScriptArgument {
-  readonly word: Word;
+  readonly word: ShellWord;
   readonly inValue: boolean;
 }
 
 function interpreterArgs(
   interpreter: Interpreter,
-  args: ReadonlyArray<Word>,
+  args: ReadonlyArray<ShellWord>,
 ): { scripts: ScriptArgument[]; scriptFromFile: boolean } {
-  const positionals: Word[] = [];
+  const positionals: ShellWord[] = [];
   const scripts: ScriptArgument[] = [];
-  const whole = (word: Word): ScriptArgument => ({ word, inValue: false });
+  const whole = (word: ShellWord): ScriptArgument => ({ word, inValue: false });
   let optionsEnded = false;
   let scriptFromFile = false;
   for (let index = 0; index < args.length; index += 1) {
@@ -363,12 +244,9 @@ function interpreterArgs(
         continue;
       }
       if (interpreter.inline(name)) {
-        // Only POSIX shells skip a `--` after `-c`, and they never read a missing `-c` script from stdin.
-        const next =
-          args[index + (interpreter === SHELL && args[index + 1]?.value === "--" ? 2 : 1)];
+        const next = args[index + 1];
         if (value !== undefined) scripts.push({ word: arg, inValue: true });
         else if (next) scripts.push(whole(next));
-        else if (interpreter === SHELL) scriptFromFile = true;
         if (!interpreter.repeatable) return { scripts, scriptFromFile };
         if (value === undefined) index += 1;
         continue;
@@ -393,31 +271,21 @@ function interpreterArgs(
   return { scripts, scriptFromFile: first !== undefined && first.value !== "-" };
 }
 
-function sliceMapped(mapped: MappedText, start: number): MappedText {
-  if (start === 0) return mapped;
+function sliceText(script: ShellText, start: number): ShellText {
   return {
-    text: mapped.text.slice(start),
-    starts: mapped.starts.slice(start),
-    ends: mapped.ends.slice(start),
+    text: script.text.slice(start),
+    starts: script.starts.slice(start),
+    ends: script.ends.slice(start),
   };
 }
 
-function writtenFileLanguage(
-  name: string,
-  command: Command,
-  args: ReadonlyArray<Word>,
-): string | undefined {
+const WRITES_FILE: ReadonlySet<ShellRedirect["operator"]> = new Set([">", ">>", ">|", "&>", "&>>"]);
+
+function writtenFileLanguage({ name, args, redirects }: ShellCommand): string | undefined {
   let path: string | undefined;
   if (name === "cat") {
-    for (const redirect of command.redirects) {
-      if (
-        redirect.type === "Redirect" &&
-        [">", ">>", ">|", "&>", "&>>"].includes(redirect.operator) &&
-        isDescriptor(redirect.descriptor, 1)
-      ) {
-        path = redirect.target?.value;
-      }
-    }
+    path = redirects.findLast(({ operator, fd }) => WRITES_FILE.has(operator) && fd === 1)?.target
+      .value;
   } else if (name === "tee") {
     path = args.find((arg) => !arg.value.startsWith("-"))?.value;
   }
@@ -426,97 +294,9 @@ function writtenFileLanguage(
   return language === "text" ? undefined : language;
 }
 
-function delimiterLanguage(hereDoc: HereDoc): string | undefined {
-  const name = hereDoc.delimiter?.value.toLowerCase();
-  return name && Object.hasOwn(DELIMITER_LANGUAGES, name) ? DELIMITER_LANGUAGES[name] : undefined;
-}
-
-function hereDocText(hereDoc: HereDoc, source: string): MappedText {
-  const { pos, end } = hereDoc.body;
-  const starts = Array.from({ length: end - pos }, (_, index) => pos + index);
-  return {
-    text: source.slice(pos, end),
-    starts,
-    ends: starts.map((start) => start + 1),
-  };
-}
-
-// Preserve literal expansions; return undefined for unmappable spellings.
-function wordText(word: Word, source: string): MappedText | undefined {
-  const builder = new MappedTextBuilder();
-  const parts: ReadonlyArray<WordPart> = word.parts ?? [
-    { type: "Literal", pos: word.pos, end: word.end, text: word.text, value: word.value },
-  ];
-  for (const part of parts) {
-    switch (part.type) {
-      case "Literal":
-        if (!builder.addEscaped(part, false)) return undefined;
-        break;
-      case "SingleQuoted":
-        builder.addRaw(part.value, part.pos + 1);
-        break;
-      case "DoubleQuoted":
-      case "LocaleString":
-        for (const child of part.parts) {
-          if (!builder.addDoubleQuotedChild(child)) return undefined;
-        }
-        break;
-      case "AnsiCQuoted":
-        // $'…' escapes such as \x41 do not map character for character.
-        if (part.value !== part.text.slice(2, -1)) return undefined;
-        builder.addRaw(part.value, part.pos + 2);
-        break;
-      default:
-        builder.addRaw(source.slice(part.pos, part.end), part.pos);
-    }
-  }
-  return builder.build();
-}
-
-class MappedTextBuilder {
-  private text = "";
-  private readonly starts: number[] = [];
-  private readonly ends: number[] = [];
-
-  addRaw(text: string, pos: number) {
-    for (let index = 0; index < text.length; index += 1) this.push(text[index]!, pos + index, 1);
-  }
-
-  addDoubleQuotedChild(child: DoubleQuotedChild): boolean {
-    if (child.type === "Literal") return this.addEscaped(child, true);
-    this.addRaw(child.text, child.pos);
-    return true;
-  }
-
-  addEscaped(literal: { pos: number; text: string; value: string }, doubleQuoted: boolean) {
-    const before = this.text.length;
-    const { text, pos } = literal;
-    for (let index = 0; index < text.length; index += 1) {
-      const next = text[index + 1];
-      if (
-        text[index] === "\\" &&
-        next !== undefined &&
-        (!doubleQuoted || '$`"\\\n'.includes(next))
-      ) {
-        // A backslash-newline joins lines and spells nothing.
-        if (next !== "\n") this.push(next, pos + index, 2);
-        index += 1;
-      } else {
-        this.push(text[index]!, pos + index, 1);
-      }
-    }
-    return this.text.slice(before) === literal.value;
-  }
-
-  build(): MappedText {
-    return { text: this.text, starts: this.starts, ends: this.ends };
-  }
-
-  private push(character: string, start: number, length: number) {
-    this.text += character;
-    this.starts.push(start);
-    this.ends.push(start + length);
-  }
+function delimiterLanguage(delimiter: string): string | undefined {
+  const name = delimiter.toLowerCase();
+  return Object.hasOwn(DELIMITER_LANGUAGES, name) ? DELIMITER_LANGUAGES[name] : undefined;
 }
 
 export function withEmbeddedScripts(

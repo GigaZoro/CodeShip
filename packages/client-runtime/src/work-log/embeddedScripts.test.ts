@@ -57,6 +57,8 @@ describe("embeddedScripts", () => {
   it.each([
     [`bash -Ec 'echo hi'`, "shellscript", "echo hi"],
     [`python3 -c 'print(1)'`, "python", "print(1)"],
+    [`x=$(python3 -c 'print(1)')`, "python", "print(1)"],
+    [`timeout 60 python3 -c 'print(1)'`, "python", "print(1)"],
     [`py -3 -c 'print(1)'`, "python", "print(1)"],
     [`"C:\\Program Files\\Python312\\python.exe" -c 'print(1)'`, "python", "print(1)"],
     [`node --eval "process.exit(0)"`, "javascript", "process.exit(0)"],

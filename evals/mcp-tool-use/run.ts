@@ -132,7 +132,7 @@ import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../../apps/server/src/provider/Cla
 import { publicResponsesRequest, readCodexConnection, selectEvalProvider } from "./providers.ts";
 import { openAiConnection, type OpenAiConnection } from "../shared/openAiConnection.ts";
 import { proxyConfig } from "../shared/proxy.ts";
-import { changeRequestsCreatedBy } from "../../apps/server/src/orchestration-v2/PullRequestSyncReactor.ts";
+import { changeRequestsCreatedBy } from "../../apps/server/src/orchestration-v2/changeRequestCommands.ts";
 import { AGENT_SHELL_TOOLS, DeviceExpect, gradeDevice } from "./device-grading.ts";
 import { FileLinksExpect, gradeFileLinks } from "./file-link-grading.ts";
 import {

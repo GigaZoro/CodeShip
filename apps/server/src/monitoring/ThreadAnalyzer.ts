@@ -21,11 +21,12 @@ import type { OrchestrationV2ProviderFailureClass } from "@t3tools/contracts/orc
 import { FORCE_STOP_REASON, USER_STOP_REASON } from "../orchestration-v2/runInterruptResult.ts";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { redactSensitiveText } from "@t3tools/shared/redaction";
+import { readShellScript } from "@t3tools/shared/shellScript";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
 /** Bump when the analysis changes, so stored analyses are made again. */
-export const ANALYZER_VERSION = 9;
+export const ANALYZER_VERSION = 10;
 
 const USAGE_LIMIT: OrchestrationV2ProviderFailureClass = "usage_limit";
 const PERSON_STOP_REASONS: ReadonlySet<string> = new Set([USER_STOP_REASON, FORCE_STOP_REASON]);
@@ -191,7 +192,8 @@ const TOOL_ITEM_TYPES: ReadonlySet<string> = new Set(["dynamic_tool", "file_sear
 const ROUTINE_PHASES: ReadonlySet<MonitoringCommandPhase> = new Set(["inspect", "git"]);
 
 // Commands arrive capped in length, so a wrapper, quote or heredoc may run to the end of the text.
-const WRAPPER_PATTERN = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*?)(?:\1\s*)?$/;
+const WRAPPER_PATTERN =
+  /^(?:\/[^\s'"]+\/)?(?:ba|z|da|k|a)?sh\s+-[a-zA-Z]*c\s+(['"])([\s\S]*?)(?:\1\s*)?$/;
 const SHELL_WORD_PART = String.raw`(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"';&|])`;
 const ASSIGNMENT = String.raw`[A-Za-z_]\w*=${SHELL_WORD_PART}*`;
 const LEADING_CD_PATTERN = new RegExp(String.raw`^cd\s+${SHELL_WORD_PART}+\s*(?:&&|;|\n)\s*`);
@@ -240,7 +242,7 @@ export function normalizeCommand(command: string): string {
     .replace(/\s+/g, " ");
 }
 
-/** When the segments of one line disagree, the phase listed first wins. */
+/** When the commands of one line disagree, the phase listed first wins. */
 const PHASE_PRECEDENCE: ReadonlyArray<MonitoringCommandPhase> = [
   "ship",
   "test",
@@ -255,25 +257,8 @@ const PHASE_PRECEDENCE: ReadonlyArray<MonitoringCommandPhase> = [
   "other",
 ];
 
-const SEGMENT_SEPARATOR = /&&|\|\||[;|\n]/;
-const LINE_CONTINUATION = /\\\n/g;
-/** A heredoc's body is data, not commands; the rest of its opening line stays. */
-const HEREDOC_PATTERN =
-  /<<-?\s*(['"]?)([A-Za-z_]\w*)\1([^\n]*)\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g;
-const QUOTED_PATTERN = /"(?:[^"\\]|\\.)*(?:"|$)|'[^']*(?:'|$)/g;
-const QUOTED_PATH_PATTERN = /^(["'])\/(?:[^"']*\/)?([\w.+-]+)\1$/;
-const ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const LANDING_SCRIPT_PATTERN = /landing-(?:turn|lease)/;
-const WRAPPER_TOOLS: ReadonlySet<string> = new Set([
-  "env",
-  "time",
-  "sudo",
-  "nohup",
-  "command",
-  "npx",
-  "bunx",
-  "vpx",
-]);
+const PACKAGE_RUNNERS: ReadonlySet<string> = new Set(["npx", "bunx", "vpx"]);
 const NEUTRAL_TOOLS: ReadonlySet<string> = new Set([
   "cd",
   "export",
@@ -395,7 +380,7 @@ function packageManagerPhase(tool: string, args: ReadonlyArray<string>): Monitor
     case "exec":
     case "dlx":
     case "x":
-      return segmentPhase(rest) ?? "other";
+      return packageRunnerPhase(rest);
     default:
       if (tool !== "npm") return scriptPhase(subcommand);
       if (subcommand === "test" || subcommand === "t") return "test";
@@ -403,27 +388,17 @@ function packageManagerPhase(tool: string, args: ReadonlyArray<string>): Monitor
   }
 }
 
-/** The phase of one command of a line; null for the ones that only set up or print. */
-function segmentPhase(words: ReadonlyArray<string>): MonitoringCommandPhase | null {
-  let rest = words;
-  let afterWrapper = false;
-  for (;;) {
-    const [head, ...tail] = rest;
-    if (head === undefined) return null;
-    const wrapper = WRAPPER_TOOLS.has(head);
-    if (ASSIGNMENT_PATTERN.test(head) || wrapper || (afterWrapper && head.startsWith("-"))) {
-      afterWrapper = wrapper || afterWrapper;
-      rest = tail;
-      continue;
-    }
-    const tool = head.slice(head.lastIndexOf("/") + 1);
-    if (NEUTRAL_TOOLS.has(tool)) return null;
-    return toolPhase(tool, tail);
-  }
+/** The phase of the package a runner such as `npx --yes` starts. */
+function packageRunnerPhase(args: ReadonlyArray<string>): MonitoringCommandPhase {
+  const tool = firstOperand(args);
+  if (tool === undefined) return "other";
+  // `@biomejs/biome` and `./node_modules/.bin/tsc` count by their last part.
+  return toolPhase(tool.slice(tool.lastIndexOf("/") + 1), operandsAfter(args, tool));
 }
 
 function toolPhase(tool: string, args: ReadonlyArray<string>): MonitoringCommandPhase {
   const subcommand = firstOperand(args);
+  if (PACKAGE_RUNNERS.has(tool)) return packageRunnerPhase(args);
   if (PACKAGE_MANAGERS.has(tool)) return packageManagerPhase(tool, args);
   if (INSPECT_TOOLS.has(tool)) return "inspect";
   if (SCRIPT_RUNNERS.has(tool)) {
@@ -485,16 +460,21 @@ function toolPhase(tool: string, args: ReadonlyArray<string>): MonitoringCommand
 }
 
 /**
- * Classifies by executable and subcommand of each command in the line. Quoted text never
- * counts, except a quoted absolute path, which counts by its file name.
+ * Classifies by executable and subcommand of each command in the line. One whose output another
+ * command takes, as in `kill $(lsof -t)`, counts only when nothing else does.
  */
 export function commandPhase(command: string): MonitoringCommandPhase {
-  const phases = unwrapShell(command)
-    .replace(LINE_CONTINUATION, " ")
-    .replace(HEREDOC_PATTERN, "$3")
-    .replace(QUOTED_PATTERN, (quoted) => QUOTED_PATH_PATTERN.exec(quoted)?.[2] ?? '""')
-    .split(SEGMENT_SEPARATOR)
-    .map((segment) => segmentPhase(segment.split(/\s+/).filter((word) => word !== "")));
+  const all = readShellScript(command).commands;
+  const shells = new Set(all.map(({ shell }) => shell));
+  // A shell counts as the commands of its script, as in `bash -lc 'vp test'`.
+  const commands = all.filter((item) => !NEUTRAL_TOOLS.has(item.name) && !shells.has(item));
+  const direct = commands.filter(({ captured }) => !captured);
+  const phases = (direct.length > 0 ? direct : commands).map(({ name, args }) =>
+    toolPhase(
+      name,
+      args.map(({ value }) => value),
+    ),
+  );
   return PHASE_PRECEDENCE.find((phase) => phases.includes(phase)) ?? "other";
 }
 

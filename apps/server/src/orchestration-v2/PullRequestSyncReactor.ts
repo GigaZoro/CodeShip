@@ -42,6 +42,7 @@ import { PullRequestProviderError } from "@t3tools/source-control-core/server/Pu
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { changeRequestsCreatedBy, isPushCommand } from "./changeRequestCommands.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -57,133 +58,7 @@ const CLOSED_FINAL_AFTER_MS = 24 * 60 * 60 * 1_000;
 // A link whose host read failed waits a sweep, then twice as long after each further failure.
 const FAILED_READ_BACKOFF_MS = 60 * 1_000;
 
-// Where a shell starts a command, past `NAME=value` assignments and wrappers like `timeout 60`.
-// A create command anywhere else, as in `echo "gh pr create"`, is text, not a command that runs.
-const COMMAND_START =
-  "(?:^|[;&|({`\\n]|\\b(?:do|then|else)\\s)\\s*(?:(?:\\w+=\\S*|env|time|nohup|timeout\\s+\\S+)\\s+)*";
-const CREATE_COMMANDS = sourceControlDefinitions.definitions.flatMap(
-  ({ kind, changeRequestCreateCommand: command }) =>
-    command === undefined
-      ? []
-      : // The subcommand must end its shell word: `gh pr create#x` runs another one.
-        [
-          {
-            kind,
-            command,
-            run: new RegExp(`${COMMAND_START}${command.source}(?=$|[\\s;&|)])`, "gu"),
-          },
-        ],
-);
-const createCommandCount = (code: string) =>
-  CREATE_COMMANDS.reduce((count, { run }) => count + [...code.matchAll(run)].length, 0);
-// A push, directly or through a stack tool, that can start checks on a linked pull request.
-const PUSH_COMMAND = new RegExp(
-  `${COMMAND_START}(?:git(?:\\s+-[cC]\\s+\\S+)*\\s+push|gh\\s+stack\\s+(?:push|submit)|cafe\\s+stack\\s+submit|jj\\s+git\\s+push)(?=$|[\\s;&|)])`,
-  "u",
-);
-
-// Codex runs each command as `/bin/zsh -lc <script>`, quoting the script in pieces such as
-// `"a "'`b`'" c"`.
-const SHELL_WRAPPER = /^\s*(?:\S*\/)?(?:ba|z|da|k)?sh\s+-l?c\s+(?=["'])([\s\S]*)$/u;
-const SHELL_WORD_PIECE = /"((?:\\[\s\S]|[^"\\])*)"|'([^']*)'|\\([\s\S])|(\S)/gu;
-// Heredoc bodies, quoted strings and comments are text a command carries, not commands it runs.
-const HEREDOC_BODY =
-  /<<-?[ \t]*(['"]?)(\w+)\1[^\n]*\n(?:(?:[\s\S]*?\n)?[ \t]*\2[ \t]*(?=\n|$)|[\s\S]*$)/gu;
-const QUOTED_OR_COMMENT = /'[^']*'|"(?:\\[\s\S]|[^"\\])*"|(?<=^|[\s;&|(])#[^\n]*/gmu;
-const COMMAND_SEPARATOR = /&&|\|\||[;|\n]/u;
-// Commands that print other change requests' URLs, so output beside them proves nothing.
-const LISTS_CHANGE_REQUESTS =
-  /\b(?:gh\s+(?:pr\s+(?:list|status)|search\s+prs|api)|glab\s+(?:mr\s+list|api))\b/u;
-const URL_LINE = /^[ \t]*(https?:\/\/\S+)[ \t]*$/gmu;
-
-/** The script a shell input runs, unwrapped from Codex's `sh -lc`. */
-function shellScript(input: string): string {
-  const [, wrapped] = SHELL_WRAPPER.exec(input) ?? [];
-  return wrapped === undefined
-    ? input
-    : Array.from(
-        wrapped.matchAll(SHELL_WORD_PIECE),
-        ([, double, single, escaped, bare]) =>
-          double?.replace(/\\(["\\$`])/gu, "$1") ?? single ?? escaped ?? bare,
-      ).join("");
-}
-
-/** A script split at command separators that sit outside quotes. */
-function shellSegments(script: string): ReadonlyArray<string> {
-  const segments: Array<string> = [];
-  let current = "";
-  let quote: string | null = null;
-  for (let index = 0; index < script.length; index++) {
-    const char = script[index] ?? "";
-    if (quote !== null) {
-      current += char;
-      if (char === "\\" && quote === '"') current += script[++index] ?? "";
-      else if (char === quote) quote = null;
-      continue;
-    }
-    if (char === "'" || char === '"') quote = char;
-    if (char === "\\") {
-      current += char + (script[++index] ?? "");
-      continue;
-    }
-    const pair = script.slice(index, index + 2);
-    if (pair === "&&" || pair === "||" || char === ";" || char === "|" || char === "\n") {
-      segments.push(current);
-      current = "";
-      if (pair === "&&" || pair === "||") index++;
-      continue;
-    }
-    current += char;
-  }
-  segments.push(current);
-  return segments;
-}
-
-/** The commands a script runs, without the text it carries. */
-const shellCode = (script: string) =>
-  script.replace(HEREDOC_BODY, "<<").replace(QUOTED_OR_COMMENT, "''");
-
-const isPushCommand = (input: string) => PUSH_COMMAND.test(shellCode(shellScript(input)));
-
 type CommandExecution = Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>;
-
-/**
- * The change requests a shell command opened: URLs on lines of their own in the output of a
- * command that runs a host's create command. One the command also names, as `gh pr view 12`
- * does, existed before it ran. More URLs than create commands means something else printed
- * some, such as `gh pr list`, so none are taken.
- */
-export function changeRequestsCreatedBy(input: string, output: string) {
-  if (!CREATE_COMMANDS.some(({ command }) => command.test(input))) return [];
-  const script = shellScript(input);
-  const code = shellCode(script);
-  const creates = createCommandCount(code);
-  if (creates === 0) return [];
-  const otherCommands = code
-    .split(COMMAND_SEPARATOR)
-    .filter((part) => createCommandCount(part) === 0)
-    .join("\n");
-  if (LISTS_CHANGE_REQUESTS.test(otherCommands)) return [];
-  const otherScript = shellSegments(script)
-    .filter((segment) => createCommandCount(shellCode(segment)) === 0)
-    .join("\n");
-  const creators = new Set(
-    CREATE_COMMANDS.filter(({ run }) => code.match(run) !== null).map(({ kind }) => kind),
-  );
-  const created = new Map<string, ThreadPullRequestKey & { readonly url: string }>();
-  for (const [, url = ""] of output.matchAll(URL_LINE)) {
-    const parsed = sourceControlDefinitions.parseChangeRequestUrl(url);
-    // Only the host whose create command ran can have printed a new change request.
-    if (parsed === null || !creators.has(parsed.definition.kind)) continue;
-    const { link } = parsed;
-    const named = new RegExp(`(?:^|(?<=[\\s#/=("']))${link.number}(?=$|[\\s);&|/"'])`, "u");
-    // Quoted text in the other commands counts, as in `printf '.../pull/12'`.
-    if (named.test(otherScript)) continue;
-    const key = normalizeThreadPullRequestKey(link);
-    created.set(threadPullRequestKeyOf(key), { ...key, url });
-  }
-  return created.size > creates ? [] : [...created.values()];
-}
 
 const isPullRequestProviderError = Schema.is(PullRequestProviderError);
 

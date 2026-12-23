@@ -887,8 +887,7 @@
     "@t3tools/source-control-definitions": "workspace:*",
     "effect": "catalog:",
     "jszip": "3.10.1",
-    "three": "0.180.0",
-    "unbash": "^5.0.0"
+    "three": "0.180.0"
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",
