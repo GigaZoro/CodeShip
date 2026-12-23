@@ -3148,6 +3148,96 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
       }),
   );
 
+  it.effect.each([
+    { name: "cap", refusal: {} },
+    { name: "memory", refusal: { memoryShortage: SHORTAGE } },
+  ])(
+    "remembers where a chat at its project's root was refused until it works there ($name)",
+    ({ name, refusal }) =>
+      Effect.gen(function* () {
+        const chat = yield* seedLiveParent({
+          name: `command-root-refused-${name}`,
+          driver,
+          modelSelection,
+        });
+        const checkouts = ["first", "second", "earlier"].map((checkout) =>
+          NodeFS.realpathSync(
+            NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), `t3-refused-${checkout}-`)),
+          ),
+        );
+        const [first, second, earlier] = checkouts as [string, string, string];
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            for (const checkout of checkouts) {
+              NodeFS.rmSync(checkout, { recursive: true, force: true });
+            }
+          }),
+        );
+        let full = true;
+        const otherRepositories = Layer.mergeAll(
+          RepoConcurrencyAdmission.layerTest(() =>
+            Effect.sync(() => ({
+              allowed: !full,
+              activeCount: full ? 1 : 0,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: "github.com/acme/other",
+              breakdown: [],
+              ...(full ? refusal : {}),
+            })),
+          ),
+          Layer.mock(ProjectEnrichmentService.ProjectEnrichmentService)({
+            readRepositoryIdentity: (path) =>
+              Effect.succeed(
+                checkouts.includes(path)
+                  ? {
+                      canonicalKey: "github.com/acme/other",
+                      locator: {
+                        source: "git-remote" as const,
+                        remoteName: "origin",
+                        remoteUrl: "https://github.com/acme/other.git",
+                      },
+                    }
+                  : null,
+              ),
+          }),
+        );
+        const sql = yield* SqlClient.SqlClient;
+        const refusals = sql<{ readonly checkout: string; readonly run: string }>`
+          SELECT checkout_path AS checkout, run_id AS run FROM command_slot_refusals
+          WHERE thread_id = ${chat.threadId} ORDER BY checkout_path
+        `;
+        const run = (cwd: string) =>
+          withServer((runner) =>
+            runner
+              .run(callerOf(chat.threadId), keyed({ command: "echo moved", cwd }))
+              .pipe(Effect.tap(() => nextWake(chat.threadId))),
+          ).pipe(Effect.provide(otherRepositories));
+        yield* sql`
+          INSERT INTO command_slot_refusals (thread_id, checkout_path, run_id)
+          VALUES (${chat.threadId}, ${earlier}, 'run:earlier')
+        `;
+
+        yield* run(first).pipe(Effect.flip);
+        yield* run(first).pipe(Effect.flip);
+        yield* run(second).pipe(Effect.flip);
+        assert.sameDeepMembers(
+          [...(yield* refusals)],
+          [
+            { checkout: earlier, run: "run:earlier" },
+            { checkout: first, run: chat.runId },
+            { checkout: second, run: chat.runId },
+          ],
+        );
+
+        full = false;
+        yield* run(first);
+        assert.deepEqual(yield* refusals, [{ checkout: second, run: chat.runId }]);
+        yield* run(second);
+        assert.deepEqual(yield* refusals, []);
+      }),
+  );
+
   it.effect("gives a retry its recorded command back once that repository is full", () =>
     Effect.gen(function* () {
       const chat = yield* seedLiveParent({

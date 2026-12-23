@@ -4152,6 +4152,55 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   );
   assert.deepEqual(yield* store.getTurnCommandCheckouts(ThreadId.make("wake:task-open")), []);
 
+  // Between turns, a chat goes on where its newest finished work with a command ran or was refused.
+  const resumeId = "resume:commands";
+  const resume = store.getThreadResumeCheckouts(ThreadId.make(resumeId));
+  const resumeRun = (ordinal: number) => RunId.make(`run:${resumeId}:${ordinal}`);
+  const ranIn = (ordinal: number, cwd: string) =>
+    addTask(resumeId, "app_owned", "completed", "npm test", {
+      runId: resumeRun(ordinal),
+      cwd,
+      key: `${ordinal}:${cwd}`,
+    });
+  const refusedIn = (ordinal: number, cwd: string) => sql`
+    INSERT INTO command_slot_refusals (thread_id, checkout_path, run_id)
+    VALUES (${resumeId}, ${cwd}, ${resumeRun(ordinal)})
+  `;
+  yield* create(resumeId, { worktreePath: null });
+  assert.deepEqual(yield* resume, []);
+  yield* addRun(resumeId, 1, "completed");
+  yield* refusedIn(1, "/checkouts/refused-first");
+  assert.deepEqual(yield* resume, ["/checkouts/refused-first"]);
+  // A later turn that runs no command, or is only waiting in line, leaves that work to be done.
+  yield* addRun(resumeId, 2, "failed");
+  yield* addRun(resumeId, 9, "queued");
+  assert.deepEqual(yield* resume, ["/checkouts/refused-first"]);
+  // Newer work replaces older, whether it ran or was refused.
+  yield* addRun(resumeId, 3, "interrupted");
+  yield* ranIn(3, "/checkouts/third");
+  yield* ranIn(3, "/checkouts/third-too");
+  assert.deepEqual(yield* resume, ["/checkouts/third", "/checkouts/third-too"]);
+  yield* refusedIn(3, "/checkouts/refused-third");
+  yield* addRun(resumeId, 4, "completed");
+  yield* refusedIn(4, "/checkouts/refused-fourth");
+  assert.deepEqual(yield* resume, [
+    "/checkouts/refused-fourth",
+    "/checkouts/refused-third",
+    "/checkouts/third",
+    "/checkouts/third-too",
+  ]);
+  yield* addRun(resumeId, 5, "completed");
+  yield* ranIn(5, "/checkouts/fifth");
+  assert.deepEqual(yield* resume, ["/checkouts/fifth"]);
+  // An undone turn asks for nothing, and a running one is judged by its own commands.
+  yield* addRun(resumeId, 6, "rolled_back");
+  yield* ranIn(6, "/checkouts/undone");
+  yield* refusedIn(6, "/checkouts/refused-undone");
+  assert.deepEqual(yield* resume, ["/checkouts/fifth"]);
+  yield* addRun(resumeId, 7, "running");
+  yield* ranIn(7, "/checkouts/running");
+  assert.deepEqual(yield* resume, []);
+
   const addProviderThread = (id: string, providerThreadId: ProviderThreadId, working: boolean) =>
     store.apply({
       id: EventId.make(`event:${id}:${providerThreadId}`),

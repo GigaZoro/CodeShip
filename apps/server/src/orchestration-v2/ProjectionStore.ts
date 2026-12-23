@@ -1233,6 +1233,13 @@ export interface ProjectionStoreV2Shape {
   readonly getTurnCommandCheckouts: (
     threadId?: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ProjectionTurnCommandCheckout>, ProjectionStoreV2Error>;
+  /**
+   * Where a thread between turns goes on working: the folders its newest finished run that started
+   * a command ran them in, and those a command was refused in since. Empty while a run is active.
+   */
+  readonly getThreadResumeCheckouts: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
   readonly getThreadGitWrites: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionThreadGitWrites, ProjectionStoreV2Error>;
@@ -2431,6 +2438,8 @@ const RESUME_DEPTH_LIMIT = 12;
 // Busy chats record a few hundred git commits and pushes. A chat with more is no longer settled or
 // parked by itself, because an older one that was cut may still be unlanded.
 export const GIT_WRITE_COMMANDS_LIMIT = 500;
+/** Each one is a disk check and a repository to admit against at every wake. */
+const RESUME_CHECKOUTS_LIMIT = 50;
 const GIT_WRITE_OUTPUT_EDGE_CHARS = 16 * 1024;
 
 // Server-emitted workspace setup uses command_execution without a provider turn; it is not agent work.
@@ -12821,6 +12830,51 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    const getThreadResumeCheckouts: ProjectionStoreV2Shape["getThreadResumeCheckouts"] = (
+      threadId,
+    ) => {
+      const isFinished = sql`run.status IN ('completed', 'interrupted', 'failed', 'cancelled')`;
+      const isCommandOfRun = sql`task.thread_id = run.thread_id AND task.run_id = run.run_id
+        AND task.origin = 'app_owned'
+        AND task.child_thread_id IS NULL
+        AND json_type(task.payload_json, '$.command') = 'object'`;
+      return sql<{ readonly cwd: string }>`
+        WITH latest AS (
+          SELECT run.thread_id, run.run_id, run.ordinal
+          FROM orchestration_v2_projection_runs AS run
+          WHERE run.thread_id = ${threadId} AND ${isFinished}
+            AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_subagents AS task WHERE ${isCommandOfRun}
+            )
+          ORDER BY run.ordinal DESC
+          LIMIT 1
+        ),
+        checkouts AS (
+          SELECT json_extract(task.payload_json, '$.command.cwd') AS cwd
+          FROM latest AS run
+          CROSS JOIN orchestration_v2_projection_subagents AS task ON ${isCommandOfRun}
+          UNION
+          SELECT refusal.checkout_path AS cwd
+          FROM command_slot_refusals AS refusal
+          JOIN orchestration_v2_projection_runs AS run
+            ON run.thread_id = refusal.thread_id AND run.run_id = refusal.run_id
+          WHERE refusal.thread_id = ${threadId} AND ${isFinished}
+            AND run.ordinal >= COALESCE((SELECT ordinal FROM latest), 0)
+        )
+        SELECT cwd FROM checkouts
+        WHERE NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId}
+            AND status IN ('preparing', 'starting', 'running', 'waiting')
+        )
+        ORDER BY cwd
+        LIMIT ${RESUME_CHECKOUTS_LIMIT}
+      `.pipe(
+        Effect.map((rows) => rows.map((row) => row.cwd)),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+    };
+
     const payloadJson = sql`payload_json`;
 
     // The text these reads can rely on. A missing, blank, over-long or non-text value is NULL, and
@@ -14471,6 +14525,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         readOpenCommandTasks(threadId).pipe(NodeSqliteClient.readOnly),
       getTurnCommandCheckouts: (threadId) =>
         getTurnCommandCheckouts(threadId).pipe(NodeSqliteClient.readOnly),
+      getThreadResumeCheckouts: (threadId) =>
+        getThreadResumeCheckouts(threadId).pipe(NodeSqliteClient.readOnly),
       getThreadGitWrites: readOnReader(getThreadGitWrites),
       getThreadEditedFiles: readOnReader(getThreadEditedFiles),
       getThreadScratchActivity: readOnReader(getThreadScratchActivity),
