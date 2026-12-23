@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
 
 import { T3_HOME } from "../e2e.config.ts";
+import { sendAsPerson } from "./app-steps.ts";
 import { makeState, rpcClient, runPromise, test, WEB } from "./t3.ts";
 
 // The agent drops "model-a" from its model list after its first reply, as an agent that lost its
@@ -100,14 +101,14 @@ test(
       );
       const { cli } = makeState(T3_HOME);
       type Run = { threadId: string; status: string; reply: string | null; error: string | null };
-      const refusedModel = (run: Run) =>
-        run.status === "failed" && (run.error ?? "").includes('did not accept the model "model-a"');
-      const send = async (threadId: string, text: string): Promise<Run> => {
-        const sent = await runPromise(
-          cli(["thread", "send", threadId, text, "--wait", "--json"], [0, 1]),
+      const send = (threadId: string, text: string) =>
+        runPromise(
+          sendAsPerson(app.baseUrl ?? "", {
+            threadId,
+            text,
+            mode: "start_immediately",
+          }),
         );
-        return JSON.parse(sent.stdout) as Run;
-      };
       const started = await runPromise(
         cli(
           [
@@ -132,13 +133,26 @@ test(
         throw new Error(`The first turn did not complete: ${JSON.stringify(first)}`);
       }
       const session = first.reply.split(" ")[0];
+      const latestTurn = async (threadId: string) => {
+        const shown = await runPromise(cli(["thread", "show", threadId, "--json"]));
+        const { thread, messages, error } = JSON.parse(shown.stdout) as {
+          thread: { status: string };
+          messages: ReadonlyArray<{ role: string; text: string }>;
+          error: string | null;
+        };
+        return {
+          text: messages.findLast((message) => message.role === "user")?.text,
+          status: thread.status,
+          refusedModel: (error ?? "").includes('did not accept the model "model-a"'),
+        };
+      };
 
       // Two messages while the agent no longer offers the model: both are refused before a prompt.
       for (const text of ["Second request", "Third request"]) {
-        const refused = await send(first.threadId, text);
-        if (!refusedModel(refused)) {
-          throw new Error(`The agent was expected to refuse the model: ${JSON.stringify(refused)}`);
-        }
+        await send(first.threadId, text);
+        await expect
+          .poll(() => latestTurn(first.threadId), { timeout: 60_000 })
+          .toEqual({ text, status: "failed", refusedModel: true });
       }
 
       // The composer names the model only once the server has the agent's model list offering it,
@@ -147,16 +161,13 @@ test(
       const modelLabel = browser.locator("[data-chat-provider-model-picker-label]").first();
       await NodeFSP.writeFile(onlineFlag, "online");
       await expect(modelLabel).toHaveText("Model A", { timeout: 30_000 });
-      const last = await send(first.threadId, "Fourth request");
-      if (last.status !== "completed") {
-        throw new Error(`The fourth request did not complete: ${JSON.stringify(last)}`);
-      }
-
-      const reply = screen.getByText(/answered prompt/).last();
-      await reply.waitFor({ timeout: 60_000 });
+      await send(first.threadId, "Fourth request");
       try {
         // The refused messages never reached the agent, so the same session answers its second prompt.
-        await expect(reply).toHaveText(`${session} answered prompt 2`);
+        await expect(screen.getByText(/answered prompt/).last()).toHaveText(
+          `${session} answered prompt 2`,
+          { timeout: 60_000 },
+        );
       } finally {
         await app.screenshot("reply-after-refused-model");
       }

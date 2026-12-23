@@ -8,6 +8,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
+import { openThreadDetails, showInThreadDetails } from "./app-steps.ts";
 import { ScenarioError } from "./shell.ts";
 import { runPromise, test, WEB } from "./t3.ts";
 
@@ -61,7 +62,9 @@ test(
         ]).pipe(Scope.provide(scope)),
       );
       await browser.setViewport({ width: 1920, height: 1000 });
+      await showInThreadDetails(t3, screen, "Servers");
       await t3.open(thread);
+      await openThreadDetails(screen);
 
       const servers = screen.getByRole("region", "Servers");
       await servers.getByText(`localhost:${serverPort}`).waitFor({ timeout: 60_000 });

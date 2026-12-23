@@ -120,7 +120,7 @@ test(
       const { threadId } = JSON.parse(started.stdout) as { threadId: string };
 
       await t3.open({ threadId });
-      await screen.getByText("Read demo/later.png", { exact: true }).waitFor({ timeout: 60_000 });
+      await screen.getByRole("button", /^Read .*later\.png/).waitFor({ timeout: 60_000 });
       // The strip's frame shows either state; the bug is which one it is while the Read runs.
       const frame = browser.locator('[data-image-gallery] :is([role="status"], [role="alert"])');
       await frame.first().waitFor({ timeout: 10_000 });

@@ -1,6 +1,7 @@
 import { expect } from "e2e";
 
 import { T3_HOME } from "../e2e.config.ts";
+import { addMachine } from "./app-steps.ts";
 import { SECOND_HOME, startSecondServer } from "./second-server.ts";
 import { makeState, runPromise, test, WEB } from "./t3.ts";
 
@@ -29,14 +30,7 @@ test(
       await t3.open("/settings/general");
       await screen.getByRole("switch", "In-app toasts").check();
       await app.open("/settings/connections");
-      await screen.getByRole("button", "List").tap();
-      await screen.getByRole("button", "Add environment").tap();
-      const dialog = screen.getByRole("dialog");
-      await dialog.getByPlaceholder("backend.example.com").fill(host);
-      await dialog.getByPlaceholder("PAIRCODE").fill(token);
-      await dialog.getByRole("button", "Add environment").tap();
-      const moreActions = screen.getByRole("button", "More actions for Scenario");
-      await expect(moreActions).toBeVisible({ timeout: 60_000 });
+      const moreActions = await addMachine(screen, { host, token });
 
       // The client announces only a change it saw happen, so it must hold the thread first.
       await expect(screen.getByText("Finished elsewhere").first()).toBeAttached({

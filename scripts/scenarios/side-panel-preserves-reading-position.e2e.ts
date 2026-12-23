@@ -22,7 +22,6 @@ test(
     });
     await browser.setViewport({ width: 1440, height: 1000 });
     await t3.open(thread);
-    await screen.getByRole("button", "Toggle thread details panel").tap();
     await screen.getByRole("textbox").fill(text);
     await screen.getByRole("textbox").press("Enter");
     await screen.getByText("second fixture turn complete", { exact: false }).waitFor();
@@ -52,15 +51,24 @@ test(
             scroller.scrollTop +=
               range.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 48;
           }
-          await new Promise<void>((resolve) =>
-            requestAnimationFrame(() =>
-              requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-            ),
-          );
-          return range.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+          // The app corrects the position after a frame's animation callbacks and before it paints,
+          // so one reading taken here can be a place nobody is shown. Read until frames agree.
+          let top = Number.NaN;
+          for (let steady = 0; steady < 3;) {
+            await new Promise(requestAnimationFrame);
+            const next = range.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+            steady = next === top ? steady + 1 : 0;
+            top = next;
+          }
+          return top;
         },
         { draft, place },
       );
+
+    // The layout changes only once the app has opened or closed the panel, which can take frames.
+    const panelToggle = screen.getByRole("button", "Toggle right panel");
+    const panelIs = (open: boolean) =>
+      expect(panelToggle).toHaveAttribute("aria-pressed", String(open));
 
     const point = await browser.evaluate(() => {
       const box = document.querySelector(".messages-timeline-scroll")!.getBoundingClientRect();
@@ -80,24 +88,27 @@ test(
     if (Math.abs(timelineBefore - 48) > 2)
       throw new Error(`The conversation did not settle at the reading position: ${timelineBefore}`);
     await app.screenshot("conversation-panel-closed");
-    await screen.getByRole("button", "Toggle right panel").tap();
+    await panelToggle.tap();
+    await panelIs(true);
     const timelineAfter = await position(false, false);
     await app.screenshot("conversation-panel-open");
-    await screen.getByRole("button", "Toggle right panel").tap();
+    await panelToggle.tap();
+    await panelIs(false);
 
     await screen.getByRole("textbox").fill(text);
     const draftBefore = await position(true, true);
     if (Math.abs(draftBefore - 48) > 2)
       throw new Error("The draft did not settle at the reading position");
     await app.screenshot("draft-panel-closed");
-    await screen.getByRole("button", "Toggle right panel").tap();
+    await panelToggle.tap();
+    await panelIs(true);
     const draftAfter = await position(true, false);
     await app.screenshot("draft-panel-open");
 
     // The panel shortcut is pressed inside the focused draft, with a caret and then a selection.
     const shortcutShifts: number[] = [];
     for (const length of [0, 20]) {
-      const shortcutBefore = await browser.evaluate((length) => {
+      const shortcutBefore = await browser.evaluate(async (length) => {
         const scroller = document.querySelector<HTMLElement>(".composer-tiptap")!;
         scroller.focus();
         const node = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT).nextNode()!;
@@ -106,19 +117,22 @@ test(
         range.setStart(node, 2500);
         scroller.scrollTop +=
           range.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 48;
+        // The app notes the reading place when the scroll is reported, a frame later.
+        for (let frame = 0; frame < 2; frame++) await new Promise(requestAnimationFrame);
         return range.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
       }, length);
       await browser.keyboard.press("Control+Alt+B");
+      await panelIs(length !== 0);
       shortcutShifts.push(Math.abs((await position(true, false)) - shortcutBefore));
       await app.screenshot(length === 0 ? "draft-caret-shortcut" : "draft-selection-shortcut");
     }
 
-    expect(
-      Math.max(
-        Math.abs(timelineAfter - timelineBefore),
-        Math.abs(draftAfter - draftBefore),
-        ...shortcutShifts,
-      ),
-    ).toBeLessThan(30);
+    const shifts = {
+      conversation: Math.abs(timelineAfter - timelineBefore),
+      draft: Math.abs(draftAfter - draftBefore),
+      caret: shortcutShifts[0]!,
+      selection: shortcutShifts[1]!,
+    };
+    expect(Object.entries(shifts).filter(([, shift]) => shift >= 30)).toEqual([]);
   },
 );

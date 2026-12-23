@@ -56,6 +56,10 @@ jobs:
       - name: Install Chromium
         run: node scripts/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
 
+      # Ubuntu blocks the sandbox of the browser the app's Browser panel starts.
+      - name: Allow the Browser panel's sandbox
+        run: sudo "$(node -p process.execPath)" apps/server/src/bin.ts browser setup --base-dir "$RUNNER_TEMP/browser-setup"
+
       # The step's own limit fails it, so a hung shard still uploads what it has.
       # An exit code above 1 means the run broke, and Verdict cannot trust it.
       - name: Run
@@ -120,6 +124,10 @@ jobs:
       - name: Install Chromium
         if: steps.again.outputs.files == 'true'
         run: node scripts/node_modules/playwright-core/cli.js install --with-deps --only-shell chromium
+
+      - name: Allow the Browser panel's sandbox
+        if: steps.again.outputs.files == 'true'
+        run: sudo "$(node -p process.execPath)" apps/server/src/bin.ts browser setup --base-dir "$RUNNER_TEMP/browser-setup"
 
       - name: Run the failed files again
         if: steps.again.outputs.files == 'true'

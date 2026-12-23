@@ -4,6 +4,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 
 import { T3_HOME } from "../e2e.config.ts";
+import { addMachine } from "./app-steps.ts";
 import { SECOND_HOME, startSecondServer } from "./second-server.ts";
 import { run } from "./shell.ts";
 import { makeState, runPromise, test, WEB } from "./t3.ts";
@@ -49,16 +50,7 @@ test(
       await runPromise(second.cli(["project", "add", workspace, "--title", "demo"]));
 
       await t3.open("/settings/connections");
-      await screen.getByRole("button", "Add environment").tap();
-      const dialog = screen.getByRole("dialog");
-      await dialog.getByPlaceholder("backend.example.com").fill(host);
-      await dialog.getByPlaceholder("PAIRCODE").fill(token);
-      await dialog.getByRole("button", "Add environment").tap();
-      // The map is the default view; its rows carry no actions menu.
-      await screen.getByRole("button", "List", { exact: true }).tap();
-      await expect(screen.getByRole("button", "More actions for Scenario")).toBeVisible({
-        timeout: 60_000,
-      });
+      await addMachine(screen, { host, token });
       await app.open("/");
       // Shift adds a model to the draft instead of replacing it.
       await screen.getByRole("button", "Showcase", { exact: false }).first().tap();
@@ -68,14 +60,16 @@ test(
       const models = screen.getByRole("button", "Showcase, Plan and reads", { exact: false });
       await expect(models.first()).toBeVisible();
 
-      // Both machines are named Scenario; the draft runs on the checked one.
-      const runOn = () => screen.getByText("Scenario").last().tap();
-      const machine = (index: number) => browser.locator('[role="menuitemradio"]').nth(index);
-      await runOn();
-      const target = (await machine(0).getAttribute("aria-checked")) === "true" ? 1 : 0;
-      await machine(target).click();
-      await runOn();
-      await expect(machine(target)).toHaveAttribute("aria-checked", "true");
+      // Both machines are named Scenario; the draft runs on the selected one.
+      const runOn = screen.getByRole("combobox", "Run on", { exact: true });
+      const machine = (index: number) =>
+        screen.getByRole("option", "Scenario", { exact: true }).nth(index);
+      await runOn.tap();
+      await machine(1).waitFor({ timeout: 60_000 });
+      const target = (await machine(0).getAttribute("aria-selected")) === "true" ? 1 : 0;
+      await machine(target).tap();
+      await runOn.tap();
+      await expect(machine(target)).toHaveAttribute("aria-selected", "true");
       await browser.keyboard.press("Escape");
 
       await app.screenshot("after-machine-switch");

@@ -24,7 +24,6 @@ test(
     );
     await dialog.getByRole("button", "Add theme", { exact: true }).tap();
     await dialog.waitFor({ state: "hidden" });
-    await screen.getByRole("button", "Use Quoted Preview theme", { exact: true }).tap();
 
     try {
       await expect

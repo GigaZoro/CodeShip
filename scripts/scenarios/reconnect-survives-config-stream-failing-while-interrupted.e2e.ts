@@ -64,8 +64,7 @@ test(
     await browser.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
     await t3.open(thread);
 
-    const reply = screen.getByText("The command printed one JSON line.");
-    await expect(reply.first()).toBeVisible();
+    await expect(screen.getByText("The command printed one JSON line.")).toBeVisible();
     await app.screenshot("1-connected");
 
     const delivered = await browser.evaluate(() =>
@@ -80,6 +79,6 @@ test(
     await screen.getByRole("textbox").press("Enter");
     await runPromise(Effect.sleep("3 seconds"));
     await app.screenshot("3-after-pressing-enter");
-    await expect(reply.nth(1)).toBeVisible();
+    await expect(screen.getByText("Typecheck found two errors; the build finished.")).toBeVisible();
   },
 );

@@ -2,6 +2,7 @@ import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
+import { openCommitDialog, showInThreadDetails } from "./app-steps.ts";
 import { run } from "./shell.ts";
 import { runPromise, test, WEB } from "./t3.ts";
 
@@ -25,9 +26,9 @@ test(
     await write("actual");
     const thread = await t3.thread({ project, title: "First commit", messages: ["first"] });
 
+    await showInThreadDetails(t3, screen, "Git actions");
     await t3.open(thread);
-    await screen.getByRole("button", "Git action options").tap();
-    await screen.getByRole("menuitem", "Commit").tap();
+    await openCommitDialog(screen);
     const row = screen.getByRole("button", "Open new.txt in editor");
     await expect(row).toBeVisible();
     await app.screenshot("commit-dialog");

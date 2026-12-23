@@ -1,4 +1,3 @@
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -6,7 +5,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { T3_HOME } from "../e2e.config.ts";
-import { rpcClient, runPromise, test, WEB } from "./t3.ts";
+import { sendAsPerson } from "./app-steps.ts";
+import { runPromise, test, WEB } from "./t3.ts";
 
 const SettingsJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 const decodeSettings = Schema.decodeEffect(SettingsJson);
@@ -25,29 +25,6 @@ const threadRuntimeSettings = Effect.gen(function* () {
     restore: fs.writeFileString(settingsPath, original),
   };
 });
-
-/**
- * Queues `/compact` the way a person's own browser does. The CLI sends as an agent, whose queued
- * messages offer no Send now, and a composer send on the waiting thread declines its approval.
- */
-const queueCompactAsPerson = Effect.fn("scenario.queueCompactAsPerson")(function* (
-  origin: string,
-  threadId: string,
-) {
-  const client = yield* rpcClient(T3_HOME, origin);
-  const commandId = CommandId.make(`queue-compact-${threadId}`);
-  yield* client["orchestration.dispatchCommand"]({
-    type: "message.dispatch",
-    commandId,
-    threadId: ThreadId.make(threadId),
-    messageId: MessageId.make(commandId),
-    text: "/compact",
-    attachments: [],
-    dispatchMode: { type: "queue_after_active" },
-    createdBy: "user",
-    creationSource: "web",
-  });
-}, Effect.scoped);
 
 test(
   "/compact sent while the agent works waits for the turn",
@@ -85,7 +62,14 @@ test(
         messages: ["Change the file"],
         model: "approval",
       });
-      await runPromise(queueCompactAsPerson(app.baseUrl ?? "", waiting.threadId));
+      // Not from the composer: a message sent there declines the waiting approval.
+      await runPromise(
+        sendAsPerson(app.baseUrl ?? "", {
+          threadId: waiting.threadId,
+          text: "/compact",
+          mode: "queue_after_active",
+        }),
+      );
       await t3.open(waiting);
       await screen.getByRole("button", "Approve").waitFor();
       const sendNow = screen.getByRole("button", "Send now");

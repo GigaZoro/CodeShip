@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 import { expect } from "e2e";
 
+import { receiveWholeSocketFrames } from "./app-steps.ts";
 import { test, WEB } from "./t3.ts";
 
 test(
@@ -10,6 +11,7 @@ test(
     const project = await t3.project("scenario-scratch");
     const thread = await t3.thread({ project, title: "Scratch work", messages: ["Start"] });
 
+    await receiveWholeSocketFrames(browser);
     // The scenario home is inside a Git checkout, where the server disables native scratch.
     // Advertise the seeded workspace as scratch while leaving the real project and thread in place.
     await browser.addInitScript((scratchWorkspaceRoot) => {
@@ -35,22 +37,13 @@ test(
         if (type !== "message" || typeof listener !== "function") {
           return addEventListener.call(this, type, listener, options);
         }
-        // Large RPC frames arrive split across `\u001e`-prefixed parts (`socketFrameParts.ts`).
-        let pending = "";
         return addEventListener.call(
           this,
           type,
           (event: Event) => {
             const raw = (event as MessageEvent).data;
             if (typeof raw !== "string") return listener.call(this, event);
-            if (raw.startsWith("\u001e")) {
-              pending += raw.slice(1);
-              return listener.call(this, new MessageEvent("message", { data: '{"_tag":"Pong"}' }));
-            }
-            const data = pending === "" ? raw : pending + raw;
-            const joined = pending !== "";
-            pending = "";
-            const parsed = JSON.parse(data);
+            const parsed = JSON.parse(raw);
             let changed = false;
             for (const message of [parsed].flat()) {
               if (
@@ -67,9 +60,7 @@ test(
             }
             return listener.call(
               this,
-              changed || joined
-                ? new MessageEvent("message", { data: changed ? JSON.stringify(parsed) : data })
-                : event,
+              changed ? new MessageEvent("message", { data: JSON.stringify(parsed) }) : event,
             );
           },
           options,

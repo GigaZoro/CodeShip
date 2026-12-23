@@ -7,6 +7,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { T3_HOME } from "../e2e.config.ts";
+import { receiveWholeSocketFrames } from "./app-steps.ts";
 import { runPromise, test, WEB } from "./t3.ts";
 
 const SettingsJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
@@ -66,6 +67,7 @@ test(
   "Two custom model edits saved before the first one's settings echo both persist",
   WEB,
   async ({ t3, app, browser, screen }) => {
+    await receiveWholeSocketFrames(browser);
     // Holds the server config stream while active, so a save's reply arrives before its settings
     // echo, and records settings save replies by request id.
     await browser.addInitScript(() => {

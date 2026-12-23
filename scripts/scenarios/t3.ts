@@ -93,7 +93,7 @@ type ServerApi = {
  */
 const serverApis = new Map<string, Promise<ServerApi>>();
 
-const uuid = SecureRandom.SecureRandom.pipe(
+export const uuid = SecureRandom.SecureRandom.pipe(
   Effect.flatMap((random) => random.uuidV4()),
   Effect.provide(NodeCrypto.layer),
 );
@@ -345,6 +345,9 @@ export const test = base.extend<{ t3: T3 }>({
             ? target
             : `/${await runPromise(environmentId(baseUrl))}/${target.threadId}`,
         );
+        // Vite compiles the app on a run's first page load, which outlasts an ordinary wait on a
+        // busy machine.
+        await browser.locator("#boot-shell").waitFor({ state: "detached", timeout: 90_000 });
       },
     });
     await runPromise(cleanup);

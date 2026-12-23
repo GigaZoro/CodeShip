@@ -1,6 +1,7 @@
 import { expect } from "e2e";
 import * as Schema from "effect/Schema";
 
+import { openMachineList, submitMachine } from "./app-steps.ts";
 import { SECOND_HOME, startSecondServer } from "./second-server.ts";
 import { makeState, runPromise, test, WEB } from "./t3.ts";
 
@@ -23,15 +24,11 @@ test(
       const { credential } = await runPromise(decodePairing(issued.stdout));
 
       await t3.open("/settings/connections");
-      await screen.getByRole("button", "Add environment").tap();
-      const dialog = screen.getByRole("dialog");
-      await dialog.getByPlaceholder("backend.example.com").fill(host);
-      await dialog.getByPlaceholder("PAIRCODE").fill(credential);
-      await dialog.getByRole("button", "Add environment").tap();
+      await submitMachine(screen, { host, token: credential });
 
       const notice = screen.getByText("Permissions have changed for Scenario", { exact: true });
       await notice.waitFor({ timeout: 60_000 });
-      const actions = screen.getByRole("button", "More actions for Scenario");
+      const actions = await openMachineList(screen);
       await actions.press("Enter");
       await screen.getByRole("menuitem", "Remove from this device…").press("Enter");
       await screen.getByRole("button", "Confirm").press("Enter");

@@ -2,6 +2,7 @@ import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
+import { openCommitDialog, showInThreadDetails } from "./app-steps.ts";
 import { run } from "./shell.ts";
 import { runPromise, test, WEB } from "./t3.ts";
 
@@ -26,17 +27,17 @@ test(
       }),
     );
 
+    await showInThreadDetails(t3, screen, "Git actions");
     await t3.open(thread);
     const openCommit = async () => {
-      await screen.getByRole("button", "Git action options").tap();
-      await screen.getByRole("menuitem", "Commit", { exact: true }).tap();
+      await openCommitDialog(screen);
       await screen.getByRole("button", "Open later.txt in editor").waitFor();
     };
     const laterFile = screen.getByRole("button", "Open later.txt in editor");
     await openCommit();
     await screen.getByRole("button", "Edit", { exact: true }).tap();
     await screen.getByRole("checkbox", "Include later.txt").tap();
-    await laterFile.getByText("Excluded", { exact: true }).waitFor();
+    await screen.getByText("Excluded", { exact: true }).waitFor();
     await screen.getByPlaceholder("Leave empty to auto-generate").fill("Commit the first change");
     await screen.getByRole("button", "Commit", { exact: true }).tap();
     const failure = screen.getByText("Action failed", { exact: true });

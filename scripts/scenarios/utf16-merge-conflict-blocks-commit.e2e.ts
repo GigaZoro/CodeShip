@@ -2,6 +2,7 @@ import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
+import { openCommitDialog, showInThreadDetails } from "./app-steps.ts";
 import { run } from "./shell.ts";
 import { runPromise, test, WEB } from "./t3.ts";
 
@@ -38,9 +39,9 @@ test(
     await git(["merge", "--quiet", "feature"], [1]);
     const thread = await t3.thread({ project, title: "Merge", messages: ["merge"] });
 
+    await showInThreadDetails(t3, screen, "Git actions");
     await t3.open(thread);
-    await screen.getByRole("button", "Git action options").tap();
-    await screen.getByRole("menuitem", "Commit").tap();
+    await openCommitDialog(screen);
     await screen.getByPlaceholder("Leave empty to auto-generate").fill("Finish merge");
     await screen.getByRole("button", "Commit", { exact: true }).tap();
     // On a failed assertion e2e captures the committed merge itself.
