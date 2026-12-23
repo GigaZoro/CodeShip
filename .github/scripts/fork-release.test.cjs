@@ -10,10 +10,13 @@ const {
   MACOS_POOLS,
   buildMacos,
   cancelMacosBuilds,
+  isPublished,
   macosFailureReason,
   macosFailureStreak,
+  macosFeedToCarry,
   macosStagePlan,
   recoverLatestMacos,
+  startMacos,
 } = require("./fork-release.cjs");
 
 const repository = "Example/Fork";
@@ -820,6 +823,91 @@ test("recovery of the latest release ends once it serves its own macOS feed", ()
   assert.deepEqual(recovery([], { assets, feed: feed("2026.1124.3") }), { action: "done", tag });
   // A release carries the previous release's feed until its own build attaches.
   assert.deepEqual(recovery([], { assets, feed: feed("2026.1124.2") }), dispatch);
+});
+
+const refused = new GitHubApiError("gh api failed: gh: Server Error (HTTP 500)");
+const missing = new GitHubApiError("gh api failed: gh: Not Found (HTTP 404)");
+/** Gives each answer in turn, then keeps giving the last one. */
+const inTurn = (...answers) => {
+  const ask = () => {
+    const answer = answers[Math.min(ask.calls++, answers.length - 1)];
+    if (answer instanceof Error) throw answer;
+    return answer;
+  };
+  ask.calls = 0;
+  return ask;
+};
+const waits = () => {
+  const sleep = async (ms) => void sleep.waited.push(ms);
+  sleep.waited = [];
+  return sleep;
+};
+
+test("a release counts as published only when GitHub says so", async () => {
+  const published = (api, sleep = waits()) => isPublished(tag, sha, { repository, api, sleep });
+  assert.equal(await published(answering({ [releasePath]: release })), true);
+  assert.equal(await published(inTurn(refused, refused, release)), true);
+  const sleep = waits();
+  assert.equal(await published(inTurn(missing), sleep), false);
+  assert.deepEqual(sleep.waited, []);
+  assert.equal(await published(inTurn({ ...release, draft: true })), false);
+  // Without an answer, a second publish could take a live release apart.
+  await assert.rejects(published(inTurn(refused)), /HTTP 500/);
+  const other = { ...release, target_commitish: "c".repeat(40) };
+  await assert.rejects(published(inTurn(other)), /already published from c{40}, not b{40}/);
+});
+
+test("a refused request is repeated for about two minutes", async () => {
+  const [api, sleep] = [inTurn(refused), waits()];
+  await assert.rejects(isPublished(tag, sha, { repository, api, sleep }), /HTTP 500/);
+  assert.equal(api.calls, sleep.waited.length + 1);
+  const total = sleep.waited.reduce((sum, ms) => sum + ms, 0);
+  assert.ok(total >= 110_000 && total <= 150_000, String(total));
+});
+
+test("a release carries the latest release's macOS feed through refused requests", async () => {
+  const carried = (api, readAsset = assert.fail) =>
+    macosFeedToCarry({ repository, api, readAsset, sleep: waits() });
+  const latest = { ...release, assets: [{ id: 7, name: "latest-mac.yml" }] };
+  const feed = "version: 2026.1124.3\npath: T3-Code-2026.1124.3-arm64.zip\n";
+  assert.deepEqual(await carried(inTurn(refused, latest), inTurn(refused, feed)), {
+    tag,
+    feed: feed.replace("path: ", `path: ../${tag}/`),
+  });
+  assert.deepEqual(await carried(inTurn({ ...release, assets: [] })), { tag });
+  assert.deepEqual(await carried(inTurn(missing)), {});
+  await assert.rejects(carried(inTurn(refused)), /HTTP 500/);
+  await assert.rejects(carried(inTurn(latest), inTurn(refused)), /HTTP 500/);
+});
+
+test("a published release starts one macOS build, however GitHub answers", async () => {
+  const start = async (runs, dispatchMacos) => {
+    const api = () => page("workflow_runs", runs);
+    const github = { api, dispatchMacos: (started) => dispatchMacos(started, runs) };
+    return startMacos(tag, sha, { repository, github, sleep: waits() });
+  };
+  const queued = { ...firstMac, status: "queued", conclusion: null };
+  const accepting = inTurn(undefined);
+  assert.equal(await start([], accepting), true);
+  assert.equal(accepting.calls, 1);
+
+  const refusedOnce = inTurn(refused, undefined);
+  assert.equal(await start([], refusedOnce), true);
+  assert.equal(refusedOnce.calls, 2);
+
+  let dispatched = 0;
+  const startsButFails = (started, runs) => {
+    assert.equal(started, tag);
+    dispatched += 1;
+    runs.push(queued);
+    throw refused;
+  };
+  assert.equal(await start([], startsButFails), true);
+  assert.equal(dispatched, 1);
+  assert.equal(await start([queued], assert.fail), true);
+
+  // The release is out, and the schedule starts a macOS build that is missing.
+  assert.equal(await start([], inTurn(refused)), false);
 });
 
 test("the macOS alert counts failed versions once and stops at a version that succeeded", () => {

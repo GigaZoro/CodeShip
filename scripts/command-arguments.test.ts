@@ -122,11 +122,10 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
   ],
   "../.github/scripts/fork-release.cjs": [
     [["public-config", ".env.example", UNREAD], 1, "Usage: fork-release.cjs public-config"],
-    [
-      ["carry-macos-feed", "v1", "latest-mac.yml", UNREAD],
-      1,
-      "Usage: fork-release.cjs public-config",
-    ],
+    [["read", "repos/o/r/releases", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["published", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["carry-macos-feed", "latest-mac.yml", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["start-macos", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
     [["build-macos", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
     [["macos-stage", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
     [["cancel-macos-builds", UNREAD], 1, "Usage: fork-release.cjs public-config"],

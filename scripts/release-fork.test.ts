@@ -100,29 +100,44 @@ const publishJob = () => readWorkflow("release-fork.yml").jobs.release!;
 const isPublishTry = (step: Step) => step.uses?.startsWith("softprops/action-gh-release@") === true;
 const waitSeconds = (step: Step) => Number(/^sleep (\d+)$/.exec(step.run?.trim() ?? "")?.[1] ?? 0);
 
-/** Runs the publish job as GitHub would when its publish tries end with these outcomes. */
-const runPublishJob = (outcomes: ReadonlyArray<"success" | "failure">) => {
-  const pending = [...outcomes];
-  const outcomeOf = new Map<string, string>();
-  const run = { result: "success", tries: 0, waited: 0, startedMacBuild: false };
+type PublishTry = "succeeds" | "fails" | "publishes, then fails";
+
+/** Runs the publish job as GitHub would when its publish tries end like this. */
+const runPublishJob = (tries: ReadonlyArray<PublishTry>, { published = false } = {}) => {
+  const pending = [...tries];
+  const values = new Map<string, string>();
+  const run = {
+    result: "success",
+    tries: 0,
+    waited: 0,
+    published,
+    replacedPublishedFiles: false,
+    startedMacBuild: false,
+  };
   for (const step of publishJob().steps!) {
-    const condition = /^steps\.(\w+)\.outcome == '(\w+)'$/.exec(step.if ?? "");
+    const condition = /^steps\.(\w+\.(?:outcome|outputs\.\w+)) == '(\w+)'$/.exec(step.if ?? "");
     if (step.if !== undefined && condition === null)
       throw new Error(`Unhandled condition in the publish job: ${step.if}`);
     // GitHub adds success() to a condition that names no status function.
     const runs =
       run.result === "success" &&
-      (condition === null || outcomeOf.get(condition[1]!) === condition[2]);
-    const outcome = !runs
-      ? "skipped"
-      : isPublishTry(step)
-        ? (pending.shift() ?? "failure")
-        : "success";
-    if (step.id !== undefined) outcomeOf.set(step.id, outcome);
+      (condition === null || values.get(condition[1]!) === condition[2]);
+    let outcome = runs ? "success" : "skipped";
+    if (runs && isPublishTry(step)) {
+      const ending = pending.shift() ?? "fails";
+      run.tries += 1;
+      run.replacedPublishedFiles ||= run.published;
+      run.published ||= ending !== "fails";
+      if (ending !== "succeeds") outcome = "failure";
+    }
+    if (step.id !== undefined) {
+      values.set(`${step.id}.outcome`, outcome);
+      if (runs && step.run?.includes("fork-release.cjs published "))
+        values.set(`${step.id}.outputs.published`, String(run.published));
+    }
     if (!runs) continue;
-    if (isPublishTry(step)) run.tries += 1;
     run.waited += waitSeconds(step);
-    if (step.run?.includes("gh workflow run release-fork-macos.yml ")) run.startedMacBuild = true;
+    if (step.run?.includes("fork-release.cjs start-macos ")) run.startedMacBuild = true;
     if (outcome === "failure" && step["continue-on-error"] !== true) run.result = "failure";
   }
   return run;
@@ -270,12 +285,12 @@ describe("fork release", () => {
     expect(retry).toContain("activity?ref=refs/heads/$DEFAULT_BRANCH");
   });
 
-  it("dispatches the macOS build against the published tag after the default branch advances", () => {
-    const commands = workflowSource("release-fork.yml")
-      .split("\n")
-      .filter((line) => line.includes("gh workflow run release-fork-macos.yml "));
-    expect(commands).toHaveLength(1);
-    expect(commands[0]).toContain('--ref "v$VERSION"');
+  it("sends every GitHub request of a release through the script that repeats it", () => {
+    const scripts = Object.values(readWorkflow("release-fork.yml").jobs)
+      .flatMap((job) => job.steps ?? [])
+      .flatMap((step) => step.run ?? []);
+    expect(scripts.filter((script) => script.includes("fork-release.cjs read "))).not.toEqual([]);
+    for (const script of scripts) expect(script).not.toMatch(/(?<![\w-])(?:gh|curl) /);
   });
 
   it("pins the publishing action to one commit and names its version", () => {
@@ -285,16 +300,18 @@ describe("fork release", () => {
   });
 
   it("publishes once when GitHub accepts the release", () => {
-    expect(runPublishJob(["success"])).toEqual({
+    expect(runPublishJob(["succeeds"])).toEqual({
       result: "success",
       tries: 1,
       waited: 0,
+      published: true,
+      replacedPublishedFiles: false,
       startedMacBuild: true,
     });
   });
 
   it("waits and publishes again when the first try fails", () => {
-    const run = runPublishJob(["failure", "success"]);
+    const run = runPublishJob(["fails", "succeeds"]);
     expect(run).toMatchObject({ result: "success", tries: 2, startedMacBuild: true });
     expect(run.waited).toBeGreaterThanOrEqual(60);
   });
@@ -307,6 +324,12 @@ describe("fork release", () => {
     });
   });
 
+  it("leaves a published release alone, whichever try or run published it", () => {
+    const finished = { result: "success", replacedPublishedFiles: false, startedMacBuild: true };
+    expect(runPublishJob(["publishes, then fails"])).toMatchObject({ ...finished, tries: 1 });
+    expect(runPublishJob([], { published: true })).toMatchObject({ ...finished, tries: 0 });
+  });
+
   it("gives the second try the first one's inputs", () => {
     const [first, second, ...others] = publishJob().steps!.filter(isPublishTry);
     expect(others).toEqual([]);
@@ -314,12 +337,18 @@ describe("fork release", () => {
     expect(second?.with).toEqual(first?.with);
   });
 
-  it("leaves room in the publish job for two slow tries and the wait", () => {
-    // Uploading the installers has taken more than four minutes.
-    const slowTry = 5 * 60;
-    const { tries, waited } = runPublishJob([]);
-    expect(tries).toBe(2);
-    expect(Number(publishJob()["timeout-minutes"]) * 60).toBeGreaterThan(tries * slowTry + waited);
+  it("ends a stalled try in time for the second one", () => {
+    // The slowest of 53 releases took these seconds to publish, and to get there.
+    const slowest = { publish: 457, preparation: 130 };
+    const limits = publishJob()
+      .steps!.filter(isPublishTry)
+      .map((step) => Number(step["timeout-minutes"]) * 60);
+    expect(limits).toHaveLength(2);
+    for (const limit of limits) expect(limit).toBeGreaterThan(slowest.publish * 1.25);
+    const publishing = limits.reduce((sum, limit) => sum + limit, runPublishJob([]).waited);
+    expect(Number(publishJob()["timeout-minutes"]) * 60).toBeGreaterThan(
+      slowest.preparation + publishing,
+    );
   });
 
   it("recovers a failed macOS build from the build itself", () => {

@@ -44,6 +44,9 @@ const VERIFY_JOB_NAME = "Desktop macOS arm64 / Verify";
 const BUILD_VERIFY_JOB_NAME = "Desktop macOS arm64 / Build and verify macOS arm64";
 const WAIT_FOR_SIGNING_STEP = "Wait for signing";
 const MACOS_ALERT_THRESHOLD = 3;
+const MACOS_FEED = "latest-mac.yml";
+// Two minutes in all, as long as the wait between the two tries to publish.
+const REQUEST_WAITS_MS = [10_000, 30_000, 80_000];
 const RELEASE_TAG = /^v[0-9]+\.[0-9]+\.[0-9]+$/;
 const macosTitle = (tag) => `Release (fork) macOS ${tag}`;
 const macosBuildTitle = (tag, runner) => `Release (fork) macOS build ${tag} on ${runner}`;
@@ -94,7 +97,11 @@ function carryMacosFeed(feed, tag) {
 }
 
 /** A GitHub API call that failed or answered in part. A later call can succeed. */
-class GitHubApiError extends Error {}
+class GitHubApiError extends Error {
+  get notFound() {
+    return this.message.includes("(HTTP 404)");
+  }
+}
 
 function gh(args) {
   try {
@@ -112,6 +119,45 @@ function gh(args) {
 
 function githubApi(endpoint) {
   return JSON.parse(gh([endpoint]));
+}
+
+/** Repeats `request` while GitHub fails to answer it. "Not found" is an answer. */
+async function persist(request, sleep = sleepFor) {
+  for (const wait of REQUEST_WAITS_MS) {
+    try {
+      return await request();
+    } catch (error) {
+      if (!(error instanceof GitHubApiError) || error.notFound) throw error;
+      console.error(`::warning::${error.message} Trying again in ${wait / 1000} seconds.`);
+    }
+    await sleep(wait);
+  }
+  return request();
+}
+
+/** What `request` answers, or undefined when GitHub says that it does not exist. */
+async function persistIfFound(request, sleep) {
+  try {
+    return await persist(request, sleep);
+  } catch (error) {
+    if (error instanceof GitHubApiError && error.notFound) return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Whether `tag` is published. The publishing action checks every file before it publishes, so a
+ * published release is complete, and publishing again would delete files that people download.
+ */
+async function isPublished(tag, sha, { repository, api = githubApi, sleep }) {
+  const release = await persistIfFound(
+    () => api(`repos/${repository}/releases/tags/${tag}`),
+    sleep,
+  );
+  if (release === undefined || release.draft) return false;
+  if (release.target_commitish !== sha)
+    throw new Error(`${tag} is already published from ${release.target_commitish}, not ${sha}.`);
+  return true;
 }
 
 function listPages(api, path, field) {
@@ -465,6 +511,14 @@ function githubActions(repository) {
       );
       return JSON.parse(answer).workflow_run_id;
     },
+    dispatchMacos: (tag) =>
+      post(
+        `actions/workflows/${MACOS_WORKFLOW}/dispatches`,
+        "-f",
+        `ref=${tag}`,
+        "-f",
+        `inputs[version]=${tag.slice(1)}`,
+      ),
     rerunFailedJobs: (id) => post(`actions/runs/${id}/rerun-failed-jobs`),
     cancel: (id) => post(`actions/runs/${id}/cancel`),
   };
@@ -515,18 +569,42 @@ function macosFailureReason({ id, run_attempt: attempt }, { repository, api = gi
   )?.message;
 }
 
+function macosRuns(tag, sha, { repository, api }) {
+  return listPages(
+    api,
+    `repos/${repository}/actions/workflows/${MACOS_WORKFLOW}/runs?event=workflow_dispatch&head_sha=${sha}`,
+    "workflow_runs",
+  ).filter((run) => isTaggedMacosRun(run, repository) && run.head_branch === tag);
+}
+
+/**
+ * Whether the macOS build of the release just published has a run. GitHub can report an error for
+ * a run it started, so each try looks for one first. The release is out by then, so a build that
+ * did not start is left to the schedule and does not fail it.
+ */
+async function startMacos(tag, sha, { repository, github, sleep }) {
+  try {
+    await persist(() => {
+      if (macosRuns(tag, sha, { repository, api: github.api }).length === 0)
+        github.dispatchMacos(tag);
+    }, sleep);
+    return true;
+  } catch (error) {
+    if (!(error instanceof GitHubApiError)) throw error;
+    console.error(
+      `::warning::${error.message} The schedule of release-fork-retry.yml starts the macOS build.`,
+    );
+    return false;
+  }
+}
+
 /**
  * Whether the macOS app of `tag` needs another run. `currentRunId` names the failing run that
  * asks, which is still in progress. Without it, the scheduled catch-up asks.
  */
 function recoverMacosRun(tag, sha, options) {
   const { repository, api = githubApi, now = Date.now(), currentRunId, publishedAt } = options;
-  const title = macosTitle(tag);
-  const runs = listPages(
-    api,
-    `repos/${repository}/actions/workflows/${MACOS_WORKFLOW}/runs?event=workflow_dispatch&head_sha=${sha}`,
-    "workflow_runs",
-  ).filter((run) => isTaggedMacosRun(run, repository) && run.display_title === title);
+  const runs = macosRuns(tag, sha, { repository, api });
   const others = runs.filter((run) => String(run.id) !== currentRunId);
   if (others.some((run) => run.status !== "completed" || run.conclusion === "success"))
     return { action: "wait" };
@@ -545,11 +623,30 @@ function recoverMacosRun(tag, sha, options) {
 }
 
 function readReleaseAsset(repository, id) {
-  return execFileSync(
-    "gh",
-    ["api", "-H", "Accept: application/octet-stream", `repos/${repository}/releases/assets/${id}`],
-    { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"], timeout: 30_000 },
-  );
+  return gh([
+    "-H",
+    "Accept: application/octet-stream",
+    `repos/${repository}/releases/assets/${id}`,
+  ]);
+}
+
+function macosFeedAsset(release) {
+  return (release.assets ?? []).find((asset) => asset.name === MACOS_FEED);
+}
+
+/** The latest release's tag, and its macOS feed for the next release. Each is absent if there is none. */
+async function macosFeedToCarry({
+  repository,
+  api = githubApi,
+  readAsset = (id) => readReleaseAsset(repository, id),
+  sleep,
+}) {
+  const latest = await persistIfFound(() => api(`repos/${repository}/releases/latest`), sleep);
+  if (latest === undefined) return {};
+  const tag = latest.tag_name;
+  const asset = macosFeedAsset(latest);
+  if (!asset) return { tag };
+  return { tag, feed: carryMacosFeed(await persist(() => readAsset(asset.id), sleep), tag) };
 }
 
 /**
@@ -566,7 +663,7 @@ function recoverLatestMacos(options) {
   if (typeof tag !== "string" || !RELEASE_TAG.test(tag) || !FULL_SHA.test(sha)) {
     throw new Error(`The latest release ${tag} at ${sha} is not a fork release.`);
   }
-  const feed = (release.assets ?? []).find((asset) => asset.name === "latest-mac.yml");
+  const feed = macosFeedAsset(release);
   if (
     feed &&
     readAsset(feed.id)
@@ -589,10 +686,15 @@ function requiredEnv(name) {
   return value;
 }
 
-/** The release a macOS workflow was dispatched for, from the tag it runs on. */
-function dispatchedRelease(version) {
+function releaseTag(version) {
   const tag = `v${version}`;
   if (!RELEASE_TAG.test(tag)) throw new Error("Pass a published version such as 2026.1113.13.");
+  return tag;
+}
+
+/** The release a macOS workflow was dispatched for, from the tag it runs on. */
+function dispatchedRelease(version) {
+  const tag = releaseTag(version);
   if (process.env.GITHUB_REF !== `refs/tags/${tag}`)
     throw new Error(`Dispatch this workflow from the published tag ${tag}.`);
   return {
@@ -610,9 +712,37 @@ async function main(argv) {
     process.stdout.write(`${publicConfig(fs.readFileSync(file, "utf8")).join("\n")}\n`);
     return;
   }
-  if (command === "carry-macos-feed" && args.length === 2) {
-    const [tag, file] = args;
-    process.stdout.write(carryMacosFeed(fs.readFileSync(file, "utf8"), tag));
+  if (command === "read" && args.length === 1) {
+    process.stdout.write(await persist(() => gh(args)));
+    return;
+  }
+  if (command === "published" && args.length === 1) {
+    const repository = requiredEnv("GITHUB_REPOSITORY");
+    const published = await isPublished(releaseTag(args[0]), requiredEnv("GITHUB_SHA"), {
+      repository,
+    });
+    process.stdout.write(`published=${published}\n`);
+    return;
+  }
+  if (command === "carry-macos-feed" && args.length === 1) {
+    const [file] = args;
+    const { tag, feed } = await macosFeedToCarry({ repository: requiredEnv("GITHUB_REPOSITORY") });
+    if (feed !== undefined) {
+      fs.writeFileSync(file, feed);
+      process.stdout.write(feed);
+    } else if (tag === undefined) {
+      console.log("The first release has no macOS update feed to carry.");
+    } else {
+      console.log(
+        `::warning::${tag} has no ${MACOS_FEED}, so Macs fail their update check until this release's macOS build is attached.`,
+      );
+    }
+    return;
+  }
+  if (command === "start-macos" && args.length === 1) {
+    const repository = requiredEnv("GITHUB_REPOSITORY");
+    const github = githubActions(repository);
+    await startMacos(releaseTag(args[0]), requiredEnv("GITHUB_SHA"), { repository, github });
     return;
   }
   if (command === "build-macos" && args.length === 1) {
@@ -644,14 +774,7 @@ async function main(argv) {
       currentRunId: process.env.RUN_ID || undefined,
     });
     process.stdout.write(`${tag}: ${action}\n`);
-    if (action === "dispatch") {
-      const inputs = ["-f", `version=${tag.slice(1)}`];
-      execFileSync(
-        "gh",
-        ["workflow", "run", MACOS_WORKFLOW, "--repo", repository, "--ref", tag, ...inputs],
-        { stdio: "inherit", timeout: 60_000 },
-      );
-    }
+    if (action === "dispatch") githubActions(repository).dispatchMacos(tag);
     return;
   }
   if (command === "alert-macos-failures" && args.length === 0) {
@@ -665,7 +788,7 @@ async function main(argv) {
     throw new Error(`${streak.length} consecutive macOS releases failed: ${failures.join(", ")}`);
   }
   throw new Error(
-    "Usage: fork-release.cjs public-config [.env.example] | carry-macos-feed <tag> <latest-mac.yml> | build-macos <version> | macos-stage <version> | cancel-macos-builds | recover-macos | alert-macos-failures",
+    "Usage: fork-release.cjs public-config [.env.example] | read <endpoint> | published <version> | carry-macos-feed <latest-mac.yml> | start-macos <version> | build-macos <version> | macos-stage <version> | cancel-macos-builds | recover-macos | alert-macos-failures",
   );
 }
 
@@ -683,9 +806,12 @@ module.exports = {
   buildMacos,
   cancelMacosBuilds,
   carryMacosFeed,
+  isPublished,
   macosFailureReason,
   macosFailureStreak,
+  macosFeedToCarry,
   macosStagePlan,
   publicConfig,
   recoverLatestMacos,
+  startMacos,
 };

@@ -36,8 +36,11 @@ t3 service install
 Builds use the public T3 Connect identifiers in `.env.example`. Releases also fail for reasons
 outside the build: a job waiting for a GitHub-hosted runner is cancelled after about 15 minutes
 without one, and GitHub outages make downloads such as Electron's time out for hours.
-When publishing fails, the same job tries once more after two minutes. The second try completes the
-release or draft the first one left for the tag, and the job fails only when both tries fail.
+The release workflow repeats each request it sends to GitHub itself for about two minutes. When
+publishing fails, the same job tries once more after two minutes and completes the draft that the
+first try left for the tag. A release that is already published is complete, so no try or rerun
+publishes it again. If GitHub refuses to start the macOS build, the release still succeeds and the
+schedule of `release-fork-retry.yml` starts the build.
 `release-fork-retry.yml` retries a failed release while its commit remains the head of `main`.
 Jobs that never got a runner can retry immediately, up to 24 attempts. Other failures get two
 immediate retries followed by the half-hourly schedule. The schedule also starts a missing release.
