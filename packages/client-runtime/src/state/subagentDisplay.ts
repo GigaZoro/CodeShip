@@ -10,7 +10,11 @@ import type {
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { fileDisplayName } from "@t3tools/shared/path";
 import { resolveModelShortName } from "../providerClients.ts";
-import { isActiveSubagentStatus, isTerminalSubagentStatus } from "./subagentRuntime.ts";
+import {
+  isActiveSubagentStatus,
+  isTerminalSubagentStatus,
+  promptTitle,
+} from "./subagentRuntime.ts";
 
 type TaskIdentity = Pick<OrchestrationV2Subagent, "childThreadId" | "remoteChild" | "command"> & {
   readonly origin?: OrchestrationV2Subagent["origin"];
@@ -99,6 +103,17 @@ export function formatSubagentDisplayTitle(title: string): string {
 
   const name = path[1]!.replace(/[_\s]+/gu, " ").trim();
   return name.replace(/(^|\s)\S/gu, (letter) => letter.toUpperCase()) || displayTitle;
+}
+
+/** A task without a title of its own is named by what it was asked to do. */
+export function subagentTitle(
+  task: Pick<OrchestrationV2Subagent, "title" | "prompt">,
+  resolve: typeof t = t,
+): string {
+  const title = task.title?.trim();
+  if (title) return formatSubagentDisplayTitle(title);
+  const prompt = task.prompt.trim();
+  return prompt === "" ? resolve(msg("Subagent")) : promptTitle(prompt);
 }
 
 export function resolveSubagentMetadata(
