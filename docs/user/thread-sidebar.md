@@ -881,7 +881,7 @@ separately under **When a thread hits a usage limit**: **Do nothing** keeps the
 agent stopped; **Resume when the limit resets** also continues it. Providers without
 a reset time offer manual retry and the normal snooze choices.
 
-With two or more accounts for one provider, choose **Switch to another account,
+With two or more accounts, of one provider or of several, choose **Switch to another account,
 else resume when the limit resets** in **Settings → Threads → When a thread hits
 a usage limit**. Arrange the tie-break account order in **Settings → Providers & models**. When
 an account stops a turn on a limit with a reset time, or Claude holds the turn
@@ -905,7 +905,18 @@ another model, or a newer usage check, does not. Agent launches (`t3_thread_laun
 in the app is not refused. Used-up usage windows still block until the last of them
 resets. A used-up window that reports no reset blocks for at most the same hold, counted
 from when CodeShip first saw it used up. A Codex account that Codex says may not be used now
-is skipped, even while its meters show room, until its fullest usage window resets. If none is free, the thread waits as above, and moves to the first
+is skipped, even while its meters show room, until its fullest usage window resets.
+
+When every account of the thread's provider is out of usage, the thread continues on another
+provider's account with plan usage left, on that provider's model for the same kind of work, and
+so does a message you send to a stopped thread. This holds for a thread you started on a named
+account as well as an **Auto** one. It never spends another provider's prepaid credits for a thread
+that names its account, and delegated threads keep the provider they were given. A scheduled run
+whose task saves fallback models moves only to those, and once it has done work it stays on its
+provider. The model picker shows where the thread runs now; pick another account there to move it
+again.
+
+If no account is free, the thread waits as above, and moves to the first
 account that gets usage back unless you stop it, snooze it or cancel its auto-resume; a thread
 hidden by **Hide limited threads until the limit resets** moves too, with or without
 **Resume when the limit resets**, and shows again. It moves when that account's last
