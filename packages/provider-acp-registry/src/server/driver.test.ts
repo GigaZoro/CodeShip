@@ -9,6 +9,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { toCustomModelSetting } from "@t3tools/shared/model";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import { AcpRegistrySettings } from "../settings.ts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
@@ -1317,9 +1318,7 @@ it.layer(driverLayer, { excludeTestServices: true })("AcpRegistryDriver", (it) =
     yield* fileSystem.writeFileString(modelsPath, JSON.stringify(levels));
     return {
       spawn: { command: process.execPath, args: [agentPath, logPath, modelsPath] },
-      modelSwitches: fileSystem
-        .readFileString(logPath)
-        .pipe(Effect.map((log) => log.split("\n").filter((line) => line.length > 0))),
+      modelSwitches: Effect.sync(() => readFinishedLines(logPath)),
     };
   });
   const createRegistryInstance = (
