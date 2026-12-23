@@ -427,21 +427,28 @@ function uiLiterals(fileName: string, text: string): UiLiterals {
   return { rendered, indirect };
 }
 
-/** Exact string literals and trimmed JSX text in one TypeScript/TSX file (never comments). */
-export function sourceStringLiterals(fileName: string, text: string): Set<string> {
+/** How often each string literal and trimmed JSX text occurs in one TypeScript/TSX file (never comments). */
+export function sourceLiteralCounts(fileName: string, text: string): Map<string, number> {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false);
-  const literals = new Set<string>();
+  const counts = new Map<string, number>();
+  const count = (literal: string) => {
+    if (literal.length > 0) counts.set(literal, (counts.get(literal) ?? 0) + 1);
+  };
   const visit = (node: ts.Node) => {
     if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-      if (node.text.length > 0) literals.add(node.text);
+      count(node.text);
     } else if (ts.isJsxText(node)) {
-      const normalized = node.getText(source).replace(/\s+/g, " ").trim();
-      if (normalized.length > 0) literals.add(normalized);
+      count(node.getText(source).replace(/\s+/g, " ").trim());
     }
     ts.forEachChild(node, visit);
   };
   visit(source);
-  return literals;
+  return counts;
+}
+
+/** Exact string literals and trimmed JSX text in one TypeScript/TSX file (never comments). */
+export function sourceStringLiterals(fileName: string, text: string): Set<string> {
+  return new Set(sourceLiteralCounts(fileName, text).keys());
 }
 
 function labelMatchesSet(texts: ReadonlySet<string>, label: ScenarioLabelReference): boolean {

@@ -13,6 +13,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag } from "effect/cli";
 
+import { scenarioTarget } from "./lib/scenario-target.ts";
 import { run, ScenarioError } from "./scenarios/shell.ts";
 
 /** The parts of e2e's report.json (schema/report-v1.schema.json) a proof reads. */
@@ -265,11 +266,10 @@ const runSide = Effect.fn("prove.runSide")(function* (
   return result;
 });
 
-/** The one target a scenario runs on: an iOS scenario imports `t3-mobile.ts`, a web one does not. */
 const targetOf = Effect.fn("prove.targetOf")(function* (scenarioPath: string) {
   const fs = yield* FileSystem.FileSystem;
   const source = yield* fs.readFileString(scenarioPath).pipe(Effect.orElseSucceed(() => ""));
-  return source.includes("t3-mobile") ? "ios" : "web";
+  return scenarioTarget(source);
 });
 
 /** Uploads the captures and maps each to its URL; a failed upload leaves the map empty. */

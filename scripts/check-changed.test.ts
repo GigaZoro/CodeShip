@@ -4561,6 +4561,10 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/staged-test-cache.ts",
     "scripts/lib/erased-type-edit.ts",
     "scripts/lib/import-targets.ts",
+    "scripts/lib/changed-scenarios.ts",
+    "scripts/lib/scenario-labels.ts",
+    "scripts/lib/scenario-target.ts",
+    "scripts/lib/i18n-messages.ts",
     ".github/scripts/ci-changes.cjs",
     ".github/scripts/check-node-runtime.cjs",
     ".github/scripts/check-changed-receipt.cjs",
@@ -6473,6 +6477,60 @@ it.each([
       "install --frozen-lockfile --prefer-offline",
     ].toSorted(),
   );
+});
+
+const scriptsPlaywright = "scripts/node_modules/playwright-core/cli.js";
+const scenario = (body: string) => `import { test, WEB } from "./t3.ts";\n${body}\n`;
+const scenarioCalls = (project: ReturnType<typeof launcherFixture>) =>
+  project
+    .calls()
+    .map(({ args }) => args)
+    .filter((args) => args.includes("scenarios") || args.includes(scriptsPlaywright));
+
+// Web scenarios run on macOS and Linux only.
+describe.skipIf(isWindowsHost)("web scenarios", () => {
+  it("runs a web scenario the change edits and fails with its name when it fails", () => {
+    using project = launcherFixture();
+    project.write("scripts/scenarios/rename.e2e.ts", scenario("await screen.reload();"));
+    const result = project.run("run --filter @t3tools/scripts scenarios");
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toContain("FAIL  web scenarios (1 files)");
+    expect(result.stdout).toContain("scripts/scenarios/rename.e2e.ts: changed");
+    const calls = scenarioCalls(project);
+    expect(calls.map((args) => args.join(" ")).toSorted()).toEqual([
+      `exec node ${scriptsPlaywright} install --only-shell chromium`,
+      "run --filter @t3tools/scripts scenarios --target=web --retries=1 --video=retain-on-failure --trace=retain-on-failure scenarios/rename.e2e.ts",
+    ]);
+  });
+
+  it("runs the scenario that names a label the change adds, and none for another edit", () => {
+    using project = launcherFixture();
+    const copy = "packages/shared/src/uiCopy.ts";
+    project.write(
+      "scripts/scenarios/rename.e2e.ts",
+      scenario('await screen.getByLabel("Display name").fill("x");'),
+    );
+    project.write(copy, 'export const field = "Display name";\n');
+    project.commit("a scenario and the label it names");
+
+    project.write(copy, 'export const field = "Display name";\nexport const id = "a";\n');
+    const other = project.run();
+    expect(other.status, other.stdout + other.stderr).toBe(0);
+    expect(other.stdout).not.toContain("web scenarios");
+    expect(scenarioCalls(project)).toEqual([]);
+
+    project.write(
+      copy,
+      'export const field = "Display name";\nexport const heading = "Display name";\n',
+    );
+    const repeated = project.run();
+    expect(repeated.status, repeated.stdout + repeated.stderr).toBe(0);
+    expect(repeated.stdout).toContain("pass  web scenarios (1 files)");
+    expect(repeated.stdout).toContain(
+      'scripts/scenarios/rename.e2e.ts: names "Display name", which the change adds to the UI',
+    );
+    expect(scenarioCalls(project)).toHaveLength(2);
+  });
 });
 
 it.each([

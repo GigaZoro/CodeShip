@@ -75,6 +75,7 @@ import { checkNodeRuntime } from "../.github/scripts/check-node-runtime.cjs";
 import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
 import { awakeNow } from "../.github/scripts/awake-clock.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
+import { changedWebScenarios, isWebUiSource } from "./lib/changed-scenarios.ts";
 import {
   isRepositoryCommandManifest,
   isRepositoryCommandSource,
@@ -1317,7 +1318,13 @@ const BROWSER_TEST = /^apps[/\\]([^/\\]+)[/\\].*\.browser\.test\.tsx?$/;
 const CHROMIUM_INSTALLERS = [
   ["web", "apps/web/node_modules/playwright/cli.js"],
   ["server", "apps/server/node_modules/playwright-core/cli.js"],
+  ["scenarios", "scripts/node_modules/playwright-core/cli.js"],
 ] as const;
+// scripts/e2e.config.ts gives the app and each of a scenario's two attempts five minutes, so e2e
+// reports what hung before this step is stopped.
+const SCENARIO_ATTEMPT_SECONDS = 300;
+const scenarioStepSeconds = (scenarios: number) =>
+  SCENARIO_ATTEMPT_SECONDS * (1 + 2 * scenarios) + 60;
 export const splitTests = (tests: Iterable<string>) => {
   const all = [...tests];
   return {
@@ -2890,8 +2897,22 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   }
 
+  const uiBefore = yield* Effect.forEach(
+    files.filter(isWebUiSource),
+    (file) => baseText(file).pipe(Effect.map((text) => [file, text] as const)),
+    { concurrency: 8 },
+  );
+  const scenarios = changedWebScenarios({
+    changed: files,
+    before: new Map(uiBefore),
+    after: contents,
+  });
+  // Scenarios run on macOS and Linux. The daily run covers a change landed from Windows.
+  const runScenarios = platform !== "win32" && scenarios.run.length > 0;
+
   // Web and server can pin different Chromium builds. Use each selected app's Playwright CLI.
   const browserApps = new Set(vitestTests.map((file) => BROWSER_TEST.exec(file)?.[1]));
+  if (runScenarios) browserApps.add("scenarios");
   if (files.some(movesRenderBudget)) browserApps.add("web");
   for (const [app, cli] of CHROMIUM_INSTALLERS) {
     if (!browserApps.has(app)) continue;
@@ -3155,6 +3176,39 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     timeoutSeconds: testStepLimit(vitestTests.length),
   };
 
+  const scenarioStep: Step<never> = {
+    name: `web scenarios (${scenarios.run.length} files)`,
+    run: (_slots, collect) =>
+      vp(
+        [
+          "run",
+          "--filter",
+          "@t3tools/scripts",
+          "scenarios",
+          "--target=web",
+          "--retries=1",
+          "--video=retain-on-failure",
+          "--trace=retain-on-failure",
+          ...scenarios.run.map(({ file }) => file.replace(/^scripts\//, "")),
+        ],
+        root,
+        collect,
+      ).pipe(
+        Effect.map((result) => ({
+          ...result,
+          note: [
+            ...scenarios.run.map(({ file, reason }) => `${file}: ${reason}`),
+            ...(scenarios.left.length > 0
+              ? [`left to the daily run, too many name a label: ${scenarios.left.join(", ")}`]
+              : []),
+          ],
+        })),
+      ),
+    serial: true,
+    slowTest: true,
+    timeoutSeconds: explicitTimeout ? timeoutSeconds : scenarioStepSeconds(scenarios.run.length),
+  };
+
   const steps: Array<Step<never>> = [
     command("release notes", ["exec", "node", ".github/scripts/release-notes.cjs", "check", base]),
     ...(runPatchCheck ? [{ name: "unused patches", run: () => checkPatches }] : []),
@@ -3227,6 +3281,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           },
         ]
       : []),
+    ...(runScenarios ? [scenarioStep] : []),
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({
@@ -3306,6 +3361,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   if (ciOnly.length > 0) summary.push(`  CI also runs: ${ciOnly.join(", ")}`);
   if (!runPatchCheck) summary.push("  unused patch check skipped: no dependency files changed");
   if (!runKnip) summary.push("  knip skipped: no code or manifest changed");
+  if (scenarios.run.length > 0 && !runScenarios) {
+    summary.push(
+      `  web scenarios skipped on Windows: ${scenarios.run.map(({ file }) => file).join(", ")}`,
+    );
+  }
   const waitedMs = metrics.slotWaitMs();
   const slotWaitLine = waitedMs >= 50 ? `  slot wait: ${(waitedMs / 1000).toFixed(1)}s` : undefined;
   // A test run keeps the version of each file it loaded first, so its result
