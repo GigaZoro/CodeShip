@@ -7,6 +7,7 @@ import { tryLockFile, type FileLock } from "@t3tools/shared/fileLocks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -230,7 +231,8 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     );
   });
 
-  yield* sweepStaleSessions();
+  // A dead session can hold gigabytes, and the server cannot start before this returns.
+  const startupSweep = yield* Effect.forkScoped(sweepStaleSessions());
 
   const git = (
     operation: string,
@@ -964,6 +966,8 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
   // Cancels in-flight publications, sweeps dead sessions/legacy layouts, and removes idle local copies right away.
   const clear = Effect.fn("WorktreeCheckoutCache.clear")(function* () {
     generation++;
+    // Its sessions are locked, so the sweep below would skip them while they are still on disk.
+    yield* Fiber.await(startupSweep);
     yield* sweepStaleSessions();
     yield* Effect.tryPromise({
       try: async () => {
@@ -992,5 +996,9 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     );
   });
 
-  return { create, build, clear: clear() };
+  return {
+    create,
+    build: (worktreePath: string) => Effect.suspend(() => build(worktreePath, generation)),
+    clear: clear(),
+  };
 });
