@@ -1822,6 +1822,92 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
   Layer.provide(layerPlatformTest),
 );
 
+const highEffort = [{ id: "reasoningEffort", value: "xhigh" }];
+
+const createWakeThread = (threadId: ThreadId) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: CommandId.make(`${threadId}:create`),
+      threadId,
+      projectId: ProjectId.make(`${threadId}:project`),
+      title: "Background wake",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: process.cwd(),
+    });
+  });
+
+/** Messages, a background wake and run endings for the tests that queue a wake. */
+const wakeThread = (threadId: ThreadId) => {
+  const message = (name: string) =>
+    ({
+      type: "message.dispatch",
+      createdBy: "user",
+      creationSource: "web",
+      commandId: CommandId.make(`${threadId}:${name}`),
+      threadId,
+      messageId: MessageId.make(`${threadId}:${name}`),
+      text: name,
+      attachments: [],
+    }) as const;
+  return {
+    message,
+    wake: {
+      ...message("wake"),
+      createdBy: "agent",
+      creationSource: "provider",
+      notification: {
+        source: { kind: "background_task" },
+        outcome: "completed",
+        summary: "Build finished",
+      },
+      dispatchMode: { type: "queue_after_active" },
+    } as const,
+    leftQueue: (runId: OrchestrationV2Run["id"]) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return yield* orchestrator.streamDomainEvents.pipe(
+          Stream.filter(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === runId &&
+              event.payload.status !== "queued",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped({ startImmediately: true }),
+        );
+      }),
+    complete: (run: Pick<OrchestrationV2Run, "id">) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const current = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (candidate) => candidate.id === run.id,
+        )!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${run.id}:ended`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: { ...current, status: "completed", startedAt: now, completedAt: now },
+            },
+          ],
+        });
+      }),
+  };
+};
+
 const attachRunningTurn = (
   threadId: ThreadId,
   run: OrchestrationV2Run,
@@ -3273,6 +3359,137 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
       assert.deepEqual(replacement.autoRoute, manual ? undefined : decision);
       assert.equal(after.thread.autoRouteOwnerRunId, manual ? undefined : active.id);
       assert.equal(after.thread.modelSelection.quotaAwareAuto === true, !manual);
+    }),
+  );
+
+  it.effect.each([
+    { name: "a raise", auto: true, destination: { options: highEffort } },
+    {
+      name: "a raise on another account",
+      auto: true,
+      destination: { instanceId: alternateInstanceId, options: highEffort },
+    },
+    { name: "a model picked by hand", auto: false, destination: { options: highEffort } },
+    {
+      name: "a model picked by hand on another account",
+      auto: false,
+      destination: { instanceId: alternateInstanceId },
+    },
+  ])("a wake queued behind $name leaves the chat's choice alone", ({ name, auto, destination }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make(`wake-behind-${name.replaceAll(" ", "-")}`);
+      const { complete, leftQueue, message, wake } = wakeThread(threadId);
+      const picked = { ...modelSelection, ...destination };
+      const chosen = auto ? { ...picked, quotaAwareAuto: true } : picked;
+      const asksAuto = auto && {
+        requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
+      };
+      yield* createWakeThread(threadId);
+      yield* orchestrator.dispatch({
+        ...message("original"),
+        ...asksAuto,
+        modelSelection,
+        ...(auto && { autoRoute: autoDecision }),
+        dispatchMode: { type: "start_immediately" },
+      });
+      const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      const { now, providerTurn } = yield* attachRunningTurn(threadId, first);
+      yield* orchestrator.dispatch({
+        ...message("hard"),
+        ...asksAuto,
+        modelSelection: picked,
+        ...(auto && {
+          autoRoute: { ...autoDecision, selection: picked },
+          autoRoutePreviousRunId: first.id,
+        }),
+        dispatchMode: { type: "queue_after_active" },
+      });
+      yield* orchestrator.dispatch(wake);
+      // A message sent after the wake follows the pick before it, never the wake's older one.
+      yield* orchestrator.dispatch({
+        ...message("next"),
+        ...(auto && { ...asksAuto, modelSelection: picked }),
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const [, hard, woken, next] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      assert.isDefined(hard);
+      assert.isDefined(woken);
+      assert.isDefined(next);
+      assert.deepEqual(next.modelSelection, picked);
+      const hardStarted = yield* leftQueue(hard.id);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:turn-ended`),
+            type: "provider-turn.updated",
+            threadId,
+            runId: first.id,
+            occurredAt: now,
+            payload: { ...providerTurn, status: "completed", startedAt: now, completedAt: now },
+          },
+        ],
+      });
+      yield* complete(first);
+      yield* Fiber.join(hardStarted);
+      const wakeStarted = yield* leftQueue(woken.id);
+      yield* complete(hard);
+      yield* Fiber.join(wakeStarted);
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const started = after.runs.find((run) => run.id === woken.id)!;
+      assert.equal(started.status, "starting");
+      // The wake stays on the account that started its turn.
+      assert.deepEqual(
+        started.modelSelection,
+        picked.instanceId === modelSelection.instanceId ? picked : modelSelection,
+      );
+      const expectChosen = (thread: typeof after.thread) => {
+        assert.deepEqual(thread.modelSelection, chosen);
+        assert.equal(thread.providerInstanceId, picked.instanceId);
+        assert.equal(thread.autoRouteOwnerRunId, auto ? hard.id : undefined);
+      };
+      expectChosen(after.thread);
+      const nextStarted = yield* leftQueue(next.id);
+      yield* complete(started);
+      yield* Fiber.join(nextStarted);
+      const last = yield* orchestrator.getThreadProjection(threadId);
+      const followed = last.runs.find((run) => run.id === next.id)!;
+      assert.equal(followed.status, "starting");
+      assert.deepEqual(followed.modelSelection, picked);
+      expectChosen(last.thread);
+    }),
+  );
+
+  it.effect("takes a wake while Auto has not decided for the chat yet", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const threadId = ThreadId.make("wake-before-auto-decides");
+      const { complete, leftQueue, message, wake } = wakeThread(threadId);
+      const auto = { ...modelSelection, model: "gpt-5.5", quotaAwareAuto: true };
+      yield* createWakeThread(threadId);
+      yield* orchestrator.dispatch({
+        ...message("original"),
+        modelSelection,
+        dispatchMode: { type: "start_immediately" },
+      });
+      const first = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      yield* attachRunningTurn(threadId, first);
+      yield* orchestrator.dispatch({
+        type: "thread.model-selection.set",
+        commandId: CommandId.make(`${threadId}:auto`),
+        threadId,
+        modelSelection: auto,
+      });
+      yield* orchestrator.dispatch(wake);
+      const woken = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+      const started = yield* leftQueue(woken.id);
+      yield* complete(first);
+      yield* Fiber.join(started);
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(after.runs[1]?.status, "starting");
+      assert.deepEqual(after.thread.modelSelection, auto);
+      assert.isUndefined(after.thread.autoRouteOwnerRunId);
     }),
   );
 

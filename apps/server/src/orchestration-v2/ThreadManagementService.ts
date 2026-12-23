@@ -60,7 +60,6 @@ import {
 } from "@t3tools/contracts/chatAttachment";
 import {
   hasVendorExclusions,
-  type AutoCapabilityTier,
   type AutoRouteConstraints,
   type AutoRoutingConstraints,
   type ModelSelection,
@@ -110,11 +109,11 @@ import {
   evaluateRecoveryScarcity,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
-import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import { typedByPersonInClient } from "./CommandPolicy.ts";
+import { autoOwnerSelection } from "./autoRouteProof.ts";
 import { personTurnTier, withTurnTier } from "./autoTurnTier.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { originalDemandId } from "./demandId.ts";
@@ -1359,13 +1358,11 @@ const make = Effect.gen(function* () {
     return binding ? { ...autoRoute, linkedBinding: binding } : autoRoute;
   });
 
-  /** The decisions a new message may raise; none when a message queued before it picked its model. */
-  const turnToRaise = Effect.fn("ThreadManagementService.turnToRaise")(function* (
+  /** The last queued run whose pick a new message waits behind. */
+  const queuedPickAhead = Effect.fn("ThreadManagementService.queuedPickAhead")(function* (
     thread: Pick<OrchestrationV2ThreadShell, "id" | "hasQueuedRuns">,
-    ownerRunId: RunId,
-    tier: AutoCapabilityTier,
   ) {
-    if (thread.hasQueuedRuns !== true) return { ownerRunId, tier };
+    if (thread.hasQueuedRuns !== true) return undefined;
     const { runs } = yield* orchestrator.getThreadRecords(thread.id, ["runs"], {
       runStatuses: ["queued"],
     });
@@ -1373,16 +1370,7 @@ const make = Effect.gen(function* () {
       messageRoles: ["user"],
       messageIds: runs.map((queued) => queued.userMessageId),
     });
-    // A waiting background wake was never routed, so its missing decision is no one's pick.
-    const wakes = new Set(
-      queue.messages.filter(isBufferedProviderNotification).map(({ id }) => id),
-    );
-    const ahead = Orchestrator.queueTailSelectionOwner({
-      ...queue,
-      runs: runs.filter((run) => !wakes.has(run.userMessageId)),
-    });
-    if (!ahead) return { ownerRunId, tier };
-    return ahead.autoRoute ? { ownerRunId, queuedRunId: ahead.id, tier } : undefined;
+    return Orchestrator.queueTailSelectionOwner({ ...queue, runs });
   });
 
   /** A thread created with its first message starts that turn as a fresh thread's own would. */
@@ -1697,11 +1685,16 @@ const make = Effect.gen(function* () {
       if (selection.quotaAwareAuto === true) {
         if (yield* hasReceipt(command.commandId)) return command;
         if (started && !restricted) {
-          const owner = pinnedModelSelection(
-            thread.modelSelection.quotaAwareAuto && thread.autoRouteOwnerRunId !== undefined
-              ? (thread.latestRunModelSelection ?? thread.modelSelection)
-              : thread.modelSelection,
-          );
+          // A steer joins the running turn, whose effort is already set. Only a message that starts
+          // its own turn can raise the chat, or run on a decision that waits in the queue before it.
+          const startsOwnTurn =
+            command.type === "message.dispatch" &&
+            (thread.activeRunId === null || command.dispatchMode.type === "queue_after_active");
+          const ahead = startsOwnTurn ? yield* queuedPickAhead(thread) : undefined;
+          const owner =
+            ahead?.autoRoute && ahead.queueHeld !== true
+              ? pinnedModelSelection(ahead.modelSelection)
+              : autoOwnerSelection(thread);
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
           const recoveryTarget =
             command.type === "message.dispatch" &&
@@ -1726,18 +1719,19 @@ const make = Effect.gen(function* () {
                 ? undefined
                 : sent.options,
           );
-          // A steer joins the running turn, whose effort is already set. Only a message that starts
-          // its own turn can raise the chat.
-          const startsOwnTurn =
-            command.type === "message.dispatch" &&
-            (thread.activeRunId === null || command.dispatchMode.type === "queue_after_active");
+          // A model picked by hand before this message stands, so nothing is raised past it.
           const turn =
             turnTier !== undefined &&
             startsOwnTurn &&
             thread.autoRouteOwnerRunId !== undefined &&
             input.routingConstraints === undefined &&
-            !rerouteOptions
-              ? yield* turnToRaise(thread, thread.autoRouteOwnerRunId, turnTier)
+            !rerouteOptions &&
+            (ahead === undefined || ahead.autoRoute !== undefined)
+              ? {
+                  ownerRunId: thread.autoRouteOwnerRunId,
+                  ...(ahead && { queuedRunId: ahead.id }),
+                  tier: turnTier,
+                }
               : undefined;
           const checked: AccountRouting.StartedAutoRoute =
             !recoveryTarget &&

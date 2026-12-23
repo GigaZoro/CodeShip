@@ -6192,9 +6192,16 @@ effectIt.effect.each([
     }),
 );
 
-effectIt.effect.each(["decision", "owner", "thread"] as const)(
-  "refuses an Auto account switch with no matching proof from the %s before starting a turn",
-  (kind) =>
+effectIt.effect.each([
+  { kind: "decision", wake: false },
+  { kind: "owner", wake: false },
+  { kind: "thread", wake: false },
+  // A wake's output is already there to deliver, but its account may not take a new prompt.
+  { kind: "owner", wake: true },
+  { kind: "thread", wake: true },
+] as const)(
+  "checks the proof of an Auto account switch from the $kind before starting a turn, wake: $wake",
+  ({ kind, wake }) =>
     Effect.gen(function* () {
       const harness = makeLocalCommandHarness({
         text: "Use the recovery account",
@@ -6235,7 +6242,39 @@ effectIt.effect.each(["decision", "owner", "thread"] as const)(
           ...(kind === "thread" ? { modelSelection: { ...previous, quotaAwareAuto: true } } : {}),
         },
         runs: [owner, { ...current, ...(kind === "decision" ? { autoRoute: decision } : {}) }],
+        messages: projection.messages.map((message) =>
+          wake && message.id === current.userMessageId
+            ? {
+                ...message,
+                createdBy: "agent" as const,
+                creationSource: "provider" as const,
+                notification: {
+                  source: { kind: "background_task" as const },
+                  outcome: "completed" as const,
+                  summary: "Build finished",
+                },
+              }
+            : message,
+        ),
       });
+      if (wake) {
+        const refusals: Array<unknown> = [];
+        harness.startRootRun.mockImplementation((runInput) =>
+          Effect.gen(function* () {
+            const { turnInput } = yield* runInput.prepareTurn!(
+              { ...runInput, threadId: runInput.run.threadId, runId: runInput.run.id } as never,
+              false,
+            );
+            expect(turnInput.expectedExecutionProfile).toBeUndefined();
+            refusals.push((yield* Effect.flip(turnInput.verifyAutoFunding!)).cause);
+          }).pipe(Effect.orDie),
+        );
+        yield* harness.start;
+        expect(refusals).toEqual([
+          expect.objectContaining({ message: "Auto could not recheck provider funding." }),
+        ]);
+        return;
+      }
       yield* harness.start;
       expect(harness.startTurn).not.toHaveBeenCalled();
       expect(harness.projection().runs.at(-1)?.status).toBe("failed");

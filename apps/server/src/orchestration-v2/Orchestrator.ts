@@ -2127,6 +2127,12 @@ function queuedRunModelSelection(
   run: OrchestrationV2Run,
 ): ModelSelection {
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+  // A wake shows a turn its account already started, so it stays on that account. There it runs on
+  // the chat's current pick; the one saved when it queued may be older.
+  if (message !== undefined && isBufferedProviderNotification(message)) {
+    const current = resolvedThreadModelSelection(projection);
+    return current.instanceId === run.modelSelection.instanceId ? current : run.modelSelection;
+  }
   if (!followsCurrentConversation(message)) return run.modelSelection;
   if (run.autoRoute !== undefined && threadIsAuto(projection.thread)) {
     return pinnedModelSelection(run.modelSelection);
@@ -2216,12 +2222,13 @@ function stopRequestOf(
     : "guard";
 }
 
-/** The last queued run that chooses a selection for messages behind it. */
+/** The last queued run that chooses a selection for messages behind it. A wake never does. */
 export function queueTailSelectionOwner(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
 ): OrchestrationV2Run | undefined {
   return queuedRunsInDeliveryOrder(projection).findLast((run) => {
     const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+    if (message !== undefined && isBufferedProviderNotification(message)) return false;
     return (
       !followsCurrentConversation(message) ||
       (run.autoRoute !== undefined && threadIsAuto(projection.thread))
@@ -4527,10 +4534,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const queuedKeepAuto = wake
           ? queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage)
           : originalAuto;
+        const bufferedWake = isBufferedWake(projection, queuedRun);
         // A queued edit or a change of owner can invalidate an earlier decision. Keep
         // the message intact. No registry lookup or provider call belongs in this lock.
+        // A wake's turn is already under way on its account, so there is nothing to route.
         if (
           queuedKeepAuto &&
+          !bufferedWake &&
           (queuedRun.queueNeedsAutoRoute ||
             matchingAutoRoute(
               projection.thread.autoRouteOwnerRunId,
@@ -5253,15 +5263,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const detachReason = freshContext
           ? FRESH_CONTEXT_DETACH_REASON
           : "Provider or model selection changed.";
-        const nextQueuedThreadSelection = threadSelectionWithAuto(
-          queuedRun.modelSelection,
-          queuedKeepAuto,
-        );
+        // A wake never picks for the chat, whichever account it runs on.
+        const nextQueuedThreadSelection = bufferedWake
+          ? projection.thread.modelSelection
+          : threadSelectionWithAuto(queuedRun.modelSelection, queuedKeepAuto);
         const nextQueuedAutoOwner =
           queuedRun.autoRoute !== undefined
             ? queuedRun.id
-            : queuedKeepAuto &&
-                modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection)
+            : bufferedWake ||
+                (queuedKeepAuto &&
+                  modelSelectionsEqual(projection.thread.modelSelection, queuedRun.modelSelection))
               ? projection.thread.autoRouteOwnerRunId
               : undefined;
         const queuedSelectionChanged =
@@ -12474,7 +12485,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // Admission and the thread lock are separate. A competing dispatch can invalidate a
     // decision between them. Do not create a runnable placeholder or commit its receipt.
+    // A wake's turn is already under way, so there is no decision to check.
     if (
+      !isBufferedProviderNotification(incomingMessage) &&
       dispatchKeepsAuto(projection.thread, command, autoRoute) &&
       matchingAutoRoute(
         admissionOwnerRunId,

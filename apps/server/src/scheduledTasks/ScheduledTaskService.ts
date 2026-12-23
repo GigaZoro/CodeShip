@@ -118,7 +118,6 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
-import { pinnedModelSelection } from "@t3tools/shared/model";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Exit from "effect/Exit";
@@ -138,6 +137,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import { autoOwnerSelection } from "../orchestration-v2/autoRouteProof.ts";
 import {
   AutoQuotaRouting,
   describeAutoRouteExclusions,
@@ -4642,11 +4642,7 @@ export const layer = Layer.effect(
           checkAutoAvailability = started || boundAutoThread.modelSelection.quotaAwareAuto === true;
           autoRequiredOptions = started ? undefined : boundAutoThread.modelSelection.options;
         } else {
-          const owner = pinnedModelSelection(
-            boundAutoThread.modelSelection.quotaAwareAuto
-              ? (boundAutoThread.latestRunModelSelection ?? boundAutoThread.modelSelection)
-              : boundAutoThread.modelSelection,
-          );
+          const owner = autoOwnerSelection(boundAutoThread);
           const routed =
             accountRouting.value.routeStartedAuto !== undefined
               ? yield* accountRouting.value.routeStartedAuto({

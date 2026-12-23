@@ -1852,6 +1852,7 @@ describe("a person's message in an Auto chat", () => {
     const { asked, layer } = router(input.runnable);
     const dispatched: OrchestrationV2ServerCommand[] = [];
     const turns: unknown[] = [];
+    const checked: ModelSelection[] = [];
     const layerTest = layerDispatchChokepointTest(settings, {
       started: true,
       autoRouteOwnerRunId: ownerRunId,
@@ -1862,7 +1863,8 @@ describe("a person's message in an Auto chat", () => {
       ...(input.activeRunId && { activeRunId: input.activeRunId }),
       quotaRouting: layer,
       accountRouting: Layer.mock(AccountRouting.AccountRouting)({
-        routeStartedAuto: ({ turn }) => {
+        routeStartedAuto: ({ selection, turn }) => {
+          checked.push(selection);
           turns.push(turn);
           return Effect.succeed({
             kind: "stay",
@@ -1878,6 +1880,7 @@ describe("a person's message in an Auto chat", () => {
       return {
         asked: asked.map((request) => request.routingConstraints),
         required: asked.map((request) => request.requiredOptions),
+        checked,
         dispatched,
         turns,
       };
@@ -1960,6 +1963,15 @@ describe("a person's message in an Auto chat", () => {
 
   const queuedRunId = RunId.make("run:thread-management:queued");
   const byPerson = { createdBy: "user", creationSource: "web" } as const;
+  const wakeSender = {
+    createdBy: "agent",
+    creationSource: "provider",
+    notification: {
+      source: { kind: "background_task" },
+      outcome: "completed",
+      summary: "Build finished",
+    },
+  } as const;
   it.effect.each<{
     readonly name: string;
     readonly queued?: Partial<OrchestrationV2Run>;
@@ -1980,15 +1992,7 @@ describe("a person's message in an Auto chat", () => {
     },
     {
       name: "past a background wake, which nobody routed",
-      sender: {
-        createdBy: "agent",
-        creationSource: "provider",
-        notification: {
-          source: { kind: "background_task" },
-          outcome: "completed",
-          summary: "Build finished",
-        },
-      },
+      sender: wakeSender,
       turn: { ownerRunId, tier: "frontier" },
     },
   ])("raises a message that waits in a queue: $name", ({ queued, sender, turn }) =>
@@ -2017,6 +2021,75 @@ describe("a person's message in an Auto chat", () => {
           sent.type === "message.dispatch" ? sent.autoRoutePreviousRunId : null,
         ),
       ).toEqual([turn === undefined ? undefined : queuedRunId]);
+    }),
+  );
+
+  const elsewhere = { ...sonnet, instanceId: spare };
+  const raise = { autoRoute: { selection: elsewhere } as OrchestrationV2Run["autoRoute"] };
+  it.effect.each<{
+    readonly name: string;
+    readonly queued?: Partial<OrchestrationV2Run>;
+    readonly sender?: Partial<OrchestrationV2ConversationMessage>;
+    readonly dispatchMode?: Extract<
+      OrchestrationV2ServerCommand,
+      { readonly type: "message.dispatch" }
+    >["dispatchMode"];
+    readonly expected: ModelSelection;
+  }>([
+    { name: "the chat's own after a wake ran on another account", expected: opus },
+    {
+      name: "the chat's own while a wake waits on another account",
+      queued: {},
+      sender: wakeSender,
+      expected: opus,
+    },
+    {
+      name: "a raise that waits before it",
+      queued: raise,
+      sender: byPerson,
+      expected: elsewhere,
+    },
+    {
+      name: "the chat's own for a steer, which no waiting raise reaches",
+      queued: raise,
+      sender: byPerson,
+      dispatchMode: {
+        type: "steer_active",
+        targetRunId: RunId.make("run:thread-management:active"),
+      },
+      expected: opus,
+    },
+    {
+      name: "the chat's own when the raise is held",
+      queued: { ...raise, queueHeld: true },
+      sender: byPerson,
+      expected: opus,
+    },
+  ])("checks a message against $name", ({ queued, sender, dispatchMode, expected }) =>
+    Effect.gen(function* () {
+      const waiting = MessageId.make("message:waiting");
+      const result = yield* followUp({
+        current: opus,
+        latest: elsewhere,
+        ...(queued && {
+          queuedRun: {
+            id: queuedRunId,
+            userMessageId: waiting,
+            status: "queued",
+            ordinal: 2,
+            modelSelection: elsewhere,
+            ...queued,
+          },
+          queuedMessage: { id: waiting, ...sender },
+        }),
+        runnable: [],
+        command: {
+          ...message("follow", "Rename the Save button"),
+          dispatchMode: dispatchMode ?? { type: "queue_after_active" },
+        },
+        activeRunId: RunId.make("run:thread-management:active"),
+      });
+      expect(result.checked).toEqual([expected]);
     }),
   );
 
