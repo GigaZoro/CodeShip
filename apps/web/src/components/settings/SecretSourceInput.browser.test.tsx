@@ -98,6 +98,35 @@ async function commitReference(screen: Screen, value: string) {
 }
 
 describe("SecretSourceInput", () => {
+  it.each(["readOnly", "disabled"] as const)("locks every part while %s", async (lock) => {
+    const onSecretChange = vi.fn();
+    const props = {
+      "aria-label": "API key",
+      value: { provider: personal, reference: "op://Private/OpenAI/credential" },
+      sources,
+      onCommit: () => {},
+      onSecretChange,
+    };
+    await using screen = await render(<SecretSourceInput {...props} />);
+    await userEvent.click(reference(screen));
+    await screen.rerender(<SecretSourceInput {...props} {...{ [lock]: true }} />);
+
+    const source = screen.getByRole("combobox", { name: "API key source" });
+    if (lock === "disabled") {
+      await expect.element(reference(screen)).toBeDisabled();
+      await expect.element(source).toBeDisabled();
+      return;
+    }
+    await expect.element(reference(screen)).toHaveFocus();
+    await userEvent.keyboard("changed{Enter}");
+    await expect.element(reference(screen)).toHaveValue("op://Private/OpenAI/credential");
+    await userEvent.click(source);
+    await userEvent.click(screen.getByRole("option", { name: "Value" }));
+    await userEvent.keyboard("{Escape}");
+    await expect.element(source).toHaveAttribute("title", "Personal");
+    expect(onSecretChange).not.toHaveBeenCalled();
+  });
+
   it("moves a reference to another provider only once one is committed for it", async () => {
     const onSecretChange = vi.fn();
     const onValidityChange = vi.fn();

@@ -4,6 +4,8 @@ import { page, userEvent } from "vite-plus/test/browser";
 
 import { requestConfirmDialog, resetConfirmDialogForTests } from "~/confirmDialog";
 import { act, render } from "../../../test/render";
+// The exit transitions keep a closing popup mounted while the next one takes focus.
+import "~/index.css";
 import { createWorkspaceFocusController } from "../../lib/workspaceFocus";
 import { ConfirmDialogHost } from "../ConfirmDialogHost";
 import { AlertDialog, AlertDialogPopup, AlertDialogTitle } from "./alert-dialog";
@@ -16,6 +18,7 @@ import {
   DialogTitle,
   DialogTrigger,
 } from "./dialog";
+import { Popover, PopoverPopup, PopoverTrigger } from "./popover";
 import { Sheet, SheetPopup, SheetTitle } from "./sheet";
 
 function OpenedByState({
@@ -57,27 +60,152 @@ function OpenedByState({
   );
 }
 
+const popupKinds = [
+  { kind: "dialog", root: Dialog, popup: DialogPopup, title: DialogTitle },
+  { kind: "alert", root: AlertDialog, popup: AlertDialogPopup, title: AlertDialogTitle },
+  { kind: "sheet", root: Sheet, popup: SheetPopup, title: SheetTitle },
+];
+
 describe("dialog return focus", () => {
-  it.each([
-    { kind: "dialog", root: Dialog, popup: DialogPopup, title: DialogTitle },
-    { kind: "alert", root: AlertDialog, popup: AlertDialogPopup, title: AlertDialogTitle },
-    { kind: "sheet", root: Sheet, popup: SheetPopup, title: SheetTitle },
-  ])("returns to the button that opened a $kind whose field takes focus", async (parts) => {
-    await using _screen = await render(
-      <>
-        <OpenedByState {...parts} label="First" />
-        <OpenedByState {...parts} label="Second" />
-      </>,
-    );
-    for (const name of ["First", "Second"]) {
-      const opener = page.getByRole("button", { name });
+  it.each(popupKinds)(
+    "returns to the button that opened a $kind whose field takes focus",
+    async (parts) => {
+      await using _screen = await render(
+        <>
+          <OpenedByState {...parts} label="First" />
+          <OpenedByState {...parts} label="Second" />
+        </>,
+      );
+      for (const name of ["First", "Second"]) {
+        const opener = page.getByRole("button", { name });
+        await act(() => opener.element().focus());
+        await userEvent.keyboard("{Enter}");
+        await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveFocus();
+        await userEvent.keyboard("{Escape}");
+        await expect.element(opener).toHaveFocus();
+      }
+    },
+  );
+
+  it.each(popupKinds)(
+    "leaves focus in the dialog that a closing $kind opened",
+    async ({ root: Root, popup: Popup, title: Title }) => {
+      function Handoff() {
+        const [open, setOpen] = useState<"menu" | "search" | null>(null);
+        return (
+          <>
+            <Button onClick={() => setOpen("menu")}>Menu</Button>
+            <Root open={open === "menu"} onOpenChange={() => setOpen(null)}>
+              <Popup>
+                <Title>Menu</Title>
+                <Button onClick={() => setOpen("search")}>New thread</Button>
+              </Popup>
+            </Root>
+            <Dialog open={open === "search"} onOpenChange={() => setOpen(null)}>
+              <DialogPopup>
+                <DialogTitle>Search</DialogTitle>
+                <input autoFocus aria-label="Search commands" />
+              </DialogPopup>
+            </Dialog>
+          </>
+        );
+      }
+      await using _screen = await render(<Handoff />);
+      await act(() => page.getByRole("button", { name: "Menu" }).element().focus());
+      await userEvent.keyboard("{Enter}");
+      const newThread = page.getByRole("button", { name: "New thread" });
+      await expect.element(newThread).toBeVisible();
+      await act(() => newThread.element().focus());
+      await userEvent.keyboard("{Enter}");
+      await expect.element(newThread).not.toBeInTheDocument();
+      await expect.element(page.getByRole("textbox", { name: "Search commands" })).toHaveFocus();
+    },
+  );
+
+  it.each(popupKinds)(
+    "returns to the opener when a $kind closes from a popover inside it",
+    async ({ root: Root, popup: Popup, title: Title }) => {
+      function WithPopover() {
+        const [open, setOpen] = useState(false);
+        return (
+          <>
+            <Button onClick={() => setOpen(true)}>Open</Button>
+            <Root open={open} onOpenChange={setOpen}>
+              <Popup>
+                <Title>Options</Title>
+                <Popover>
+                  <PopoverTrigger>More</PopoverTrigger>
+                  <PopoverPopup>
+                    <Button onClick={() => setOpen(false)}>Done</Button>
+                  </PopoverPopup>
+                </Popover>
+              </Popup>
+            </Root>
+          </>
+        );
+      }
+      await using _screen = await render(<WithPopover />);
+      const opener = page.getByRole("button", { name: "Open" });
       await act(() => opener.element().focus());
       await userEvent.keyboard("{Enter}");
-      await expect.element(page.getByRole("textbox", { name: "Name" })).toHaveFocus();
-      await userEvent.keyboard("{Escape}");
+      const more = page.getByRole("button", { name: "More" });
+      await expect.element(more).toBeVisible();
+      await act(() => more.element().focus());
+      await userEvent.keyboard("{Enter}");
+      const done = page.getByRole("button", { name: "Done" });
+      await expect.element(done).toBeVisible();
+      await act(() => done.element().focus());
+      await userEvent.keyboard("{Enter}");
+      await expect.element(more).not.toBeInTheDocument();
       await expect.element(opener).toHaveFocus();
-    }
-  });
+    },
+  );
+
+  it.each(["at once", "with its exit transition"])(
+    "returns to the opener when a confirmation closes its dialog %s",
+    async (closes) => {
+      resetConfirmDialogForTests();
+      function Editor() {
+        const [open, setOpen] = useState(false);
+        return (
+          <>
+            <Button onClick={() => setOpen(true)}>Edit</Button>
+            {open || closes !== "at once" ? (
+              <Dialog open={open} onOpenChange={setOpen}>
+                <DialogPopup>
+                  <DialogTitle>Edit</DialogTitle>
+                  <Button
+                    onClick={async () => {
+                      const discard = await requestConfirmDialog("Discard?", {
+                        initialFocus: "confirm",
+                      });
+                      if (discard) setOpen(false);
+                    }}
+                  >
+                    Discard
+                  </Button>
+                </DialogPopup>
+              </Dialog>
+            ) : null}
+            <ConfirmDialogHost />
+          </>
+        );
+      }
+      await using _screen = await render(<Editor />);
+      const opener = page.getByRole("button", { name: "Edit" });
+      await act(() => opener.element().focus());
+      await userEvent.keyboard("{Enter}");
+      const discard = page.getByRole("button", { name: "Discard" });
+      await expect.element(discard).toBeVisible();
+      await act(() => discard.element().focus());
+      await userEvent.keyboard("{Enter}");
+      await expect.element(page.getByRole("button", { name: "Confirm" })).toHaveFocus();
+      await userEvent.keyboard("{Enter}");
+      await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+      await expect.element(page.getByRole("dialog")).not.toBeInTheDocument();
+      await expect.element(opener).toHaveFocus();
+    },
+  );
 
   it("leaves focus where closing moved it", async () => {
     const target = createRef<HTMLInputElement>();

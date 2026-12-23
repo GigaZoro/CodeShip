@@ -59,7 +59,7 @@ function AlertDialogPopup({
   portalContainer?: AlertDialogPrimitive.Portal.Props["container"];
 }) {
   const { popupRef, initialFocus } = useDialogActionInitialFocus();
-  const finalFocus = useDialogReturnFocus();
+  const finalFocus = useDialogReturnFocus(popupRef);
   const popup = useRender({
     ref: popupRef,
     render: (

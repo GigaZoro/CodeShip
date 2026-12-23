@@ -88,7 +88,8 @@ export function SecretSourceSelect(props: {
   readonly value: SecretProviderId | null;
   readonly sources: ReadonlyArray<Pick<SecretSource, "id" | "label">>;
   readonly label: string;
-  readonly disabled?: boolean;
+  readonly disabled?: boolean | undefined;
+  readonly readOnly?: boolean | undefined;
   readonly onValueChange: (provider: SecretProviderId | null) => void;
 }) {
   const { value, sources } = props;
@@ -103,7 +104,8 @@ export function SecretSourceSelect(props: {
           next === STORED_VALUE || next === null ? null : (next as SecretProviderId),
         )
       }
-      {...(props.disabled === undefined ? {} : { disabled: props.disabled })}
+      disabled={props.disabled ?? false}
+      readOnly={props.readOnly ?? false}
     >
       <SelectTrigger
         size="sm"
@@ -262,6 +264,8 @@ export function SecretSourceInput({
         value={provider}
         sources={sources}
         label={label}
+        disabled={input.disabled}
+        readOnly={input.readOnly}
         onValueChange={(next) => {
           setRejectedReference(null);
           if (next === null) {
@@ -287,6 +291,8 @@ export function SecretSourceInput({
             size="sm"
             font="mono"
             className="min-w-0 flex-1"
+            disabled={input.disabled}
+            readOnly={input.readOnly}
             value={rejectedReference ?? reference}
             onCommit={(next) => {
               if (next.trim().length === 0) {
