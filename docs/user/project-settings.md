@@ -798,7 +798,8 @@ A completed run makes a checkout eligible for inspection. A timer or a deleted c
 alone cannot establish that a checkout is safe to remove. Cleanup protects tracked
 edits, untracked files, ignored files and altered packages even when an older client
 selected a less restrictive rule. If the source must stay, CodeShip can store a smaller
-offline copy of a verified installation and restore it before tools use it.
+offline copy of a verified installation and restore it before tools use it. If a folder
+you added is in the way, the message names it: move it, then send your message again.
 
 On macOS and Linux, cleanup keeps a checkout when a tracked file or directory has metadata
 that Git cannot restore, such as a resource fork, a custom extended attribute or an access
