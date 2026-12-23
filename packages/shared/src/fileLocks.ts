@@ -89,11 +89,14 @@ export async function tryLockFile(file: string, timeoutMs = 0): Promise<FileLock
   const host = (current ??= startWorker());
   const id = nextId++;
   if (!(await host.request(id, { file, timeout: timeoutMs }))) return null;
-  let closed: Promise<void> | undefined;
-  return {
-    close: () =>
-      (closed ??= host.isRunning()
-        ? host.request(nextId++, { close: id }).then(() => undefined)
-        : Promise.resolve()),
+  const giveUp = async () => {
+    if (!host.isRunning()) return;
+    try {
+      await host.request(nextId++, { close: id });
+    } catch (error) {
+      if (host.isRunning()) throw error;
+    }
   };
+  let closed: Promise<void> | undefined;
+  return { close: () => (closed ??= giveUp()) };
 }
