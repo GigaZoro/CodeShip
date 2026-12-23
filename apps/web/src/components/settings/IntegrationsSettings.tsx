@@ -969,6 +969,8 @@ function useDeviceControls() {
   const localTools = state.hosts.find((host) => host.kind === "local")?.tools;
   const versionActions = (tool: "hub" | "agent") => {
     const version = localTools?.[tool];
+    // aria-disabled keeps keyboard focus on the button while its own request runs.
+    const unavailable = !environmentId || pending !== null || busy;
     const needsUpdate = version && !version.installedVersions.includes(version.requiredVersion);
     return (
       <div className="space-y-2">
@@ -976,9 +978,9 @@ function useDeviceControls() {
           {state.supportsToolUpdate && needsUpdate ? (
             <Button
               size="sm"
-              disabled={!environmentId || pending !== null || busy}
+              aria-disabled={unavailable || undefined}
               onClick={() => {
-                if (!environmentId) return;
+                if (unavailable) return;
                 setUpdateErrorIn(null);
                 setPending(`update-${tool}`);
                 void list({ environmentId, input: { updateTool: tool } })
@@ -1000,9 +1002,9 @@ function useDeviceControls() {
             <Button
               size="sm"
               variant="outline"
-              disabled={!environmentId || pending !== null || busy}
+              aria-disabled={unavailable || undefined}
               onClick={() => {
-                if (!environmentId) return;
+                if (unavailable) return;
                 setPending("check");
                 void list({ environmentId, input: { inspectOnly: true } }).finally(() =>
                   setPending(null),

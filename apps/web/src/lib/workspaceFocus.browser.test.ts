@@ -291,6 +291,75 @@ describe("workspace area focus", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(expected));
   });
 
+  const settingsRows = (fixture: ReturnType<typeof setup>) => {
+    const settings = fixture.area("settings", 1);
+    settings.element.insertAdjacentHTML(
+      "beforeend",
+      ["A", "B", "C"]
+        .map(
+          (row) =>
+            `<div data-row="${row}"><button data-c="up">Up</button><button data-c="down">Down</button><button data-c="revoke">Revoke</button></div>`,
+        )
+        .join(""),
+    );
+    const control = (row: string, name: string) =>
+      settings.element.querySelector<HTMLButtonElement>(`[data-row="${row}"] [data-c="${name}"]`)!;
+    return { settings, control };
+  };
+
+  it.each([
+    ["the last arrow of a row turns off", "C", "down", "C", "up"],
+    ["the first arrow of a row turns off", "B", "up", "B", "down"],
+    ["the last of three controls turns off", "B", "revoke", "B", "down"],
+  ])("stays in the row when %s", async (_case, row, name, toRow, toName) => {
+    using fixture = setup();
+    const { control } = settingsRows(fixture);
+    control(row, name).focus();
+    control(row, name).disabled = true;
+    await vi.waitFor(() => expect(document.activeElement).toBe(control(toRow, toName)));
+  });
+
+  it.each([
+    ["previous row", "B", "A", "revoke"],
+    ["next row when the first is gone", "A", "B", "up"],
+  ])("moves to the %s when a row is removed", async (_case, row, toRow, toName) => {
+    using fixture = setup();
+    const { settings, control } = settingsRows(fixture);
+    settings.button.remove();
+    control(row, "revoke").focus();
+    settings.element.querySelector(`[data-row="${row}"]`)!.remove();
+    await vi.waitFor(() => expect(document.activeElement).toBe(control(toRow, toName)));
+  });
+
+  it("stays in an open popup when its focused control turns off", async () => {
+    using fixture = setup();
+    fixture.area("settings", 1);
+    const popup = fixture.append(
+      '<div role="dialog" data-slot="popover-popup" tabindex="-1"><button>Update</button><button>Check</button></div>',
+    );
+    const [update, check] = popup.querySelectorAll("button");
+    check!.focus();
+    check!.disabled = true;
+    await vi.waitFor(() => expect(document.activeElement).toBe(update));
+    update!.disabled = true;
+    await vi.waitFor(() => expect(document.activeElement).toBe(popup));
+  });
+
+  it("returns to the message input, not the nearest button, when Send turns off", async () => {
+    using fixture = setup();
+    const composer = fixture.area("composer", 2);
+    composer.element.insertAdjacentHTML(
+      "beforeend",
+      '<div contenteditable="true">Message</div><button>Model</button><button>Send</button>',
+    );
+    const send = composer.element.querySelector<HTMLButtonElement>("button:last-child")!;
+    send.focus();
+    send.disabled = true;
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(composer.element.querySelector("[contenteditable]")),
+    );
+  });
+
   it("falls back to the main content when the whole area disappears", async () => {
     using fixture = setup();
     const composer = fixture.area("composer", 2);
