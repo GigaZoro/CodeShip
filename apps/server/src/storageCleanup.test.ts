@@ -8106,11 +8106,7 @@ describe("deleted thread worktrees", () => {
     (scenario) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
-        const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
-          worktreeAfterDays: null,
-          worktreeOnDelete: true,
-        });
+        const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
         const owner = parent(fixture.worktree);
         fixture.setDeletedThreads([owner]);
         fixture.setThreads(scenario === "native subagent" ? [subagent(owner)] : []);
@@ -8122,6 +8118,44 @@ describe("deleted thread worktrees", () => {
         });
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
       }).pipe(Effect.provide(cleanupTestLayer)),
+  );
+
+  it.effect.each([
+    ["only what setup makes again", null, null],
+    ["a private file", ".env.local", ".env.local"],
+    ["private data beside the setup marker", ".t3/notes.txt", ".t3/"],
+    ["a setup that has not finished", ".t3/setup-running", ".t3/"],
+  ] as const)("cleans up a deleted thread's installed worktree with %s", ([, file, kept]) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
+      const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+      const { fs, repo, worktree } = fixture;
+      const owner = parent(worktree);
+      fixture.setDeletedThreads([owner]);
+      fixture.setThreads([]);
+      yield* fs.writeFileString(
+        NodePath.join(repo, ".git/info/exclude"),
+        ".env.local\n.t3/\nbuild/\ntools\n",
+      );
+      yield* fs.makeDirectory(NodePath.join(worktree, "node_modules/pkg"), { recursive: true });
+      yield* fs.writeFileString(NodePath.join(worktree, "node_modules/pkg/index.js"), "installed");
+      yield* fs.makeDirectory(NodePath.join(worktree, "build"));
+      yield* fs.makeDirectory(NodePath.join(worktree, ".t3"));
+      yield* fs.writeFileString(NodePath.join(worktree, ".t3/setup-done"), "");
+      const shared = NodePath.join(yield* fs.makeTempDirectoryScoped(), "tools");
+      yield* fs.makeDirectory(shared);
+      yield* fs.writeFileString(NodePath.join(shared, "shared.txt"), "keep");
+      yield* linkDirectory(shared, NodePath.join(worktree, "tools"));
+      if (file !== null) yield* fs.writeFileString(NodePath.join(worktree, file), "keep");
+
+      expect((yield* fixture.service.runNow).entries[0]).toMatchObject(
+        kept === null
+          ? { outcome: "removed", reason: "Thread was deleted" }
+          : { outcome: "kept", reason: `Has ignored files (${kept})` },
+      );
+      expect(yield* fs.exists(worktree)).toBe(kept !== null);
+      expect(yield* fs.readFileString(NodePath.join(shared, "shared.txt"))).toBe("keep");
+    }).pipe(Effect.provide(cleanupTestLayer), Effect.scoped),
   );
 
   it.effect("leaves a deleted owner's subagent on the owner's saved branch", () =>
@@ -10559,6 +10593,7 @@ describe("storage cleanup reports and local file policies", () => {
       runCleanupTest(
         Effect.gen(function* () {
           const { service, fs, worktree } = yield* cleanupFixture();
+          yield* fs.writeFileString(`${worktree}/notes.txt`, "unsaved");
           const sizes = yield* Effect.forEach(yield* fs.readDirectory(worktree), (name) =>
             allocatedBytes(fs, `${worktree}/${name}`),
           );
@@ -10614,6 +10649,7 @@ describe("storage cleanup reports and local file policies", () => {
             }),
           );
           const nodeModules = NodePath.join(worktree, "node_modules");
+          yield* fs.writeFileString(`${worktree}/notes.txt`, "unsaved");
           yield* fs.makeDirectory(`${nodeModules}/.pnpm/pkg@1.0.0`, { recursive: true });
           yield* fs.makeDirectory(`${nodeModules}/.vite`);
           yield* fs.writeFileString(
@@ -10665,6 +10701,7 @@ describe("storage cleanup reports and local file policies", () => {
             },
           }),
         );
+        yield* fs.writeFileString(`${worktree}/notes.txt`, "unsaved");
         yield* fs.makeDirectory(`${worktree}/node_modules`);
         yield* fs.writeFileString(
           `${worktree}/node_modules/.modules.yaml`,
@@ -10808,7 +10845,7 @@ describe("storage cleanup reports and local file policies", () => {
       }),
     ),
   );
-  it.effect("keeps an unverified worktree whose ignored files take over 30 seconds to walk", () =>
+  it.effect("removes a worktree whose packages take over 30 seconds to walk", () =>
     runCleanupTest(
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
@@ -10847,11 +10884,8 @@ describe("storage cleanup reports and local file policies", () => {
           yield* Deferred.await(entered[index]!);
           yield* TestClock.adjust("18 seconds");
         }
-        expect((yield* Fiber.join(run)).entries[0]).toMatchObject({
-          outcome: "kept",
-          reason: expect.stringContaining("ignored files"),
-        });
-        expect(yield* fs.exists(fixture.worktree)).toBe(true);
+        expect((yield* Fiber.join(run)).entries[0]).toMatchObject({ outcome: "removed" });
+        expect(yield* fs.exists(fixture.worktree)).toBe(false);
       }),
     ),
   );
