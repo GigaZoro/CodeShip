@@ -238,8 +238,11 @@ export type RepoConcurrencyCheckInput = {
   readonly requestedCount?: number;
   /** An idle local thread this request wakes: it is the requested slot, so it is not also counted. */
   readonly wakeThreadId?: ThreadId;
-  /** Refuses a wake that takes a new slot, before any linked machine is asked. */
-  readonly slotHolderOnly?: boolean;
+  /**
+   * Refuses, before any linked machine is asked, a wake whose chat holds no slot already: `held`
+   * accepts one an idle chat keeps, `running` only one that needs no further running slot.
+   */
+  readonly requiresSlot?: "held" | "running" | undefined;
   /** The woken thread is leaving a passive intent, so it takes the slot an implementation would. */
   readonly wakeLeavesPassiveIntent?: boolean;
   /** The thread delegating this one, whose landing unit the new child joins while it has room. */
@@ -1571,7 +1574,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       | "scheduledPurpose"
       | "senderThreadIds"
       | "linkedSenderDrains"
-      | "slotHolderOnly"
+      | "requiresSlot"
       | "wakeLeavesPassiveIntent"
       | "delegatingThreadId"
       | "requesterThreadId"
@@ -1630,7 +1633,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     }).pipe(
       Effect.provideService(HostProcess.Platform, platform),
       Effect.map((read) => {
-        const { capacity, unitsByHead, wakeUnitHead, wakeMember } = read;
+        const { capacity, unitsByHead, wakeUnitHead, wakeMember, wakeCounted } = read;
         // Only a unit counted under every key here holds a slot here to share: under a key it
         // lacks, such as an alias its members do not answer to, joining it takes a new slot.
         const countedHere = (unit: MachinePlacement.CountedUnit) =>
@@ -1645,17 +1648,27 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         // A woken child, or a landing chat woken into its children's unit, joins that unit behind
         // the members still starting there.
         const wakeHead = wakeUnitHead ?? wake?.threadId;
+        // The units leave the woken thread out; the seats occupied here do not.
+        const seatedMembers = (
+          units: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>,
+          head: ThreadId,
+        ): ReadonlyArray<MachinePlacement.SeatMember> => {
+          const members = units.get(head)?.members ?? [];
+          return head === wakeHead && wakeCounted !== undefined
+            ? [...members, wakeCounted]
+            : members;
+        };
         const joinSlots = (
           units: ReadonlyMap<ThreadId, MachinePlacement.CountedUnit>,
           uncounted: MachinePlacement.WakeDelta,
         ): MachinePlacement.WakeDelta => {
-          const unit = wakeHead === undefined ? undefined : units.get(wakeHead);
-          if (wakeHead === undefined || unit === undefined || wakeMember === undefined) {
-            return uncounted;
-          }
+          if (wakeHead === undefined || wakeMember === undefined) return uncounted;
+          const unit = units.get(wakeHead);
           return {
-            seats: seatsAdded(unit.members, pendingSeatsOf(wakeHead), [wakeMember]),
-            slots: countedHere(unit) ? 0 : uncounted.slots,
+            seats: seatsAdded(seatedMembers(units, wakeHead), pendingSeatsOf(wakeHead), [
+              wakeMember,
+            ]),
+            slots: unit !== undefined && countedHere(unit) ? 0 : uncounted.slots,
           };
         };
         const newSlots = joinSlots(unitsByHead, read.wake);
@@ -1673,7 +1686,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         let inFlightUnitOverflow = 0;
         let machineUnitOverflow = 0;
         for (const { head, seats, here } of pendingUnits) {
-          machineUnitOverflow += seatsAdded(countedUnits.get(head)?.members ?? [], [], seats);
+          machineUnitOverflow += seatsAdded(seatedMembers(countedUnits, head), [], seats);
           // A unit that is not counted here (idle, or its landing chat was archived) has no slot
           // to share, unless its landing chat is starting: that keeps the slot its children gave up.
           if (unitHere(countedUnits, head) === undefined) {
@@ -1884,9 +1897,12 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       viaUnit: local.viaUnit,
       seat: local.seat,
     });
-    const slotHolderOnly = input.slotHolderOnly === true;
+    const { requiresSlot } = input;
     const local = yield* readLocal;
-    if (slotHolderOnly && !local.continues) {
+    if (
+      (requiresSlot === "held" && !local.continues) ||
+      (requiresSlot === "running" && local.needed.slots > 0)
+    ) {
       return evaluation(
         {
           allowed: false,
@@ -1895,7 +1911,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           limit: yield* capFor(targetKeys),
           repoKey: targetKeys[0] ?? null,
           breakdown: [local.entry],
-          takesNewSlot: true,
+          ...(local.continues ? {} : { takesNewSlot: true as const }),
         },
         local,
       );
@@ -2088,10 +2104,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       });
     }
     const reservedAhead = enforce || slotsNeeded === 0 ? 0 : (placesAhead?.slots(peerCounts) ?? 0);
-    // Repo slots count each unit once, so a child joining its unit's slot passes them.
-    const legacyAllowed =
-      (local.joinsUnitOf !== undefined && slotsNeeded === 0) ||
-      activeCount + slotsNeeded + reservedAhead <= limit;
+    // A start that takes no slot, such as a child joining its unit's or a chat waiting for its own
+    // command, adds nothing to a repository even over its cap.
+    const legacyAllowed = slotsNeeded === 0 || activeCount + slotsNeeded + reservedAhead <= limit;
     yield* journalDecision(local, {
       requested: seatsNeeded,
       gatedSlots: local.gatedSlots,

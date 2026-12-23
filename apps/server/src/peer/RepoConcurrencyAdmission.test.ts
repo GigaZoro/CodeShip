@@ -6327,8 +6327,111 @@ describe("RepoConcurrencyAdmission landing units", () => {
         assert.isTrue(refused.takesNewSlot);
         assert.equal(peerLists, 1);
         // A caller that wants slot holders only learns so without asking the fleet.
-        assert.isFalse((yield* admission.check({ ...wake, slotHolderOnly: true })).allowed);
+        assert.isFalse((yield* admission.check({ ...wake, requiresSlot: "held" })).allowed);
         assert.equal(peerLists, 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  /** Its own background command is still open, which keeps its turn's place until it reports. */
+  const commandOf = (threadId: ThreadId, cwd: string): ProjectionOpenCommandTask => ({
+    parentThreadId: threadId,
+    taskId: NodeId.make(`cmd:${threadId}`),
+    threadTitle: threadId,
+    threadClosed: null,
+    label: null,
+    command: "npm test",
+    cwd,
+  });
+
+  it.effect.each([
+    // Seats: the waiting chat and the running one fill the machine, or more than fill it.
+    { mode: "enforce" as const, seats: 2, limit: 9, refusedBy: "machine_full" as const },
+    { mode: "enforce" as const, seats: 1, limit: 9, refusedBy: "machine_full" as const },
+    { mode: "shadow" as const, seats: 1, limit: 9, refusedBy: "machine_full" as const },
+    // Repository slots: the same, with seats to spare.
+    { mode: "shadow" as const, seats: 9, limit: 2, refusedBy: undefined },
+    { mode: "shadow" as const, seats: 9, limit: 1, refusedBy: undefined },
+  ])("a chat waiting for its own command wakes into the place it holds: %o", (scenario) =>
+    Effect.gen(function* () {
+      const { mode, seats, limit, refusedBy } = scenario;
+      const fixture = makeUnitFixture();
+      const worktrees = idleHolders(fixture, ["waiting", "idle"]);
+      const [waiting, idle] = worktrees.map(({ threadId }) => threadId);
+      fixture.startTurn(fixture.addThread("running"));
+      const layer = makeAdmissionLayer({
+        ...fixture,
+        worktrees,
+        openCommands: [commandOf(waiting!, "/worktrees/waiting")],
+        options: { limit },
+      }).pipe(Layer.provide(gateSettings(mode, seats)), Layer.provide(layerUnlandedWork()));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const wake = (wakeThreadId: ThreadId) =>
+          admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId });
+        const woken = yield* wake(waiting!);
+        assert.deepEqual([woken.allowed, woken.requestedCount], [true, 0]);
+        // An idle chat keeps only its worktree, so it still waits for a place.
+        const refused = yield* wake(idle!);
+        assert.deepEqual([refused.allowed, refused.gateFailure], [false, refusedBy]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("a waiting chat's own seat is not counted twice while its child starts in it", () =>
+    Effect.gen(function* () {
+      const fixture = makeUnitFixture();
+      const [parent] = idleHolders(fixture, ["parent"]);
+      const child = fixture.addThread("child", {
+        id: parent!.threadId,
+        relationship: "subagent",
+      });
+      const layer = makeAdmissionLayer({
+        ...fixture,
+        worktrees: [{ ...parent!, wakeReason: "active delegate" }],
+      }).pipe(Layer.provide(gateSettings("enforce", 2)), Layer.provide(layerUnlandedWork()));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const starting = yield* admission.withReservation(
+          { projectId: TARGET_PROJECT_ID, wakeThreadId: child },
+          () => admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId: parent!.threadId }),
+        );
+        // The child runs in the seat its parent lent, so the parent takes the second one.
+        assert.isTrue(starting.admitted);
+        if (!starting.admitted) return;
+        assert.deepEqual(
+          [starting.value.allowed, starting.value.activeCount, starting.value.requestedCount],
+          [true, 1, 1],
+        );
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("lets past a refused slot holder only a chat that needs no further running slot", () =>
+    Effect.gen(function* () {
+      const fixture = makeUnitFixture();
+      const worktrees = idleHolders(fixture, ["waiting", "idle"]);
+      const [waiting, idle] = worktrees.map(({ threadId }) => threadId);
+      let peerLists = 0;
+      const layer = makeAdmissionLayer({
+        ...fixture,
+        worktrees,
+        openCommands: [commandOf(waiting!, "/worktrees/waiting")],
+        options: { limit: 9 },
+        onPeerList: () => Effect.sync(() => (peerLists++, [])),
+      }).pipe(Layer.provide(gateSettings("shadow", 9)), Layer.provide(layerUnlandedWork()));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const check = (
+          wakeThreadId: ThreadId,
+          requiresSlot: RepoConcurrencyAdmission.RepoConcurrencyCheckInput["requiresSlot"],
+        ) => admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId, requiresSlot });
+        // Room in the repository does not matter: the older send it would pass takes it first.
+        const refused = yield* check(idle!, "running");
+        assert.deepEqual([refused.allowed, refused.takesNewSlot], [false, undefined]);
+        assert.equal(peerLists, 0);
+        assert.isTrue((yield* check(idle!, "held")).allowed);
+        assert.isTrue((yield* check(waiting!, "running")).allowed);
       }).pipe(Effect.provide(layer));
     }),
   );
@@ -6526,7 +6629,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
           const decision = yield* admission.check({
             projectId: TARGET_PROJECT_ID,
             wakeThreadId: child,
-            slotHolderOnly: true,
+            requiresSlot: "held",
           });
           assert.isTrue(decision.allowed);
           assert.equal(decision.wakesChildOf, head);
@@ -7452,7 +7555,6 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
         Effect.provide(
           makeAdmissionLayer({
             threads: new Map([holder, woken]),
-            activeWorkspaces: turning([woken]),
             worktrees: unmergedWorktrees([holder[0]]),
           }).pipe(Layer.provide(everyWorktreeUnmerged), Layer.provide(gateSettings("enforce", 1))),
         ),

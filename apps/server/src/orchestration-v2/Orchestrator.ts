@@ -5775,7 +5775,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
   // the server or scheduled tasks, or holds a restart placed, so a later completed run releases
-  // those unless it was stopped.
+  // those unless it was stopped. A send the repository cap holds follows only a turn it arrived
+  // before, as any message sent during that turn does; one that came later still needs a slot.
   const releaseUnattendedHolds = Effect.fn("Orchestrator.releaseUnattendedHolds")(function* (
     threadId: ThreadId,
     completedRunId: RunId,
@@ -5793,8 +5794,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     // Only the newest run completing shows the thread moved past the hold; a late or
     // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
+    const latest = latestExecutedRun(projection.runs);
     if (
-      latestExecutedRun(projection.runs)?.id !== completedRunId ||
+      latest?.id !== completedRunId ||
       projection.turnItems.length > 0 ||
       worktreeSetupPending(projection)
     )
@@ -5826,11 +5828,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       threadId,
       continues ? projection.runs.filter((run) => run.status === "cancelled") : [],
     );
-    const released = held.filter(
-      (run) =>
-        run.queueHeldByRestart === true ||
-        unattended.has(run.userMessageId) ||
-        queuedDuringRestartCut(run, cutRuns),
+    const turnEndedAt = latest.status === "completed" ? latest.completedAt : null;
+    const released = held.filter((run) =>
+      run.queueHeldByRepoCap === true
+        ? turnEndedAt !== null && DateTime.isGreaterThan(turnEndedAt, run.requestedAt)
+        : run.queueHeldByRestart === true ||
+          unattended.has(run.userMessageId) ||
+          queuedDuringRestartCut(run, cutRuns),
     );
     if (released.length === 0) return;
     yield* writeSystemEvents(

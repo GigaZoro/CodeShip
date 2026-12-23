@@ -118,7 +118,8 @@ export interface ReadLocalCapacityDeps extends SlotRepositoryDeps {
   readonly worktreeCapacity?: RepoWorktreeCapacity.RepoWorktreeCapacity["Service"] | undefined;
   /**
    * A thread about to be woken. It stays out of the per-repository counts, and `wake` says
-   * what waking it adds: none when it shares the slot of a landing unit already counted.
+   * what waking it adds: no slot when it shares that of a landing unit already counted, and no
+   * seat when it holds one, as while it waits for its own command.
    */
   readonly wakeThreadId?: ThreadId | undefined;
   /** The checkout the woken thread is admitted into when it has no worktree of its own. */
@@ -694,6 +695,7 @@ export interface CountedUnit {
 
 /** The slots a woken thread adds: machine seats, and slots under `targetRepoKeys`. */
 export interface WakeDelta {
+  /** Beyond the seat `occupiedImplementationSeats` counts for it already. */
   readonly seats: number;
   /** `seats` without `targetRepoKeys`. */
   readonly slots: number;
@@ -709,9 +711,14 @@ export interface LocalCapacityWithUnits {
   readonly wakeUnitHead: ThreadId | undefined;
   /** `wakeThreadId` as the running member of its unit it becomes; unset without projections. */
   readonly wakeMember: SeatMember | undefined;
+  /** `wakeThreadId` as it is counted before the wake; unset when it holds no slot or seat. */
+  readonly wakeCounted: SeatMember | undefined;
   /** What waking `wakeThreadId` adds to every counted unit; one seat and slot without projections. */
   readonly wake: WakeDelta;
-  /** What waking `wakeThreadId` adds to the running units; unset when no thread is woken. */
+  /**
+   * What waking `wakeThreadId` adds to the running units, itself among them when something of it
+   * runs; unset when no thread is woken.
+   */
   readonly wakeRunning: WakeDelta | undefined;
   /** Whether `wakeThreadId` itself keeps a slot while idle. */
   readonly wakeHoldsSlot: boolean;
@@ -808,6 +815,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           runningUnitsByHead,
           wakeUnitHead: undefined,
           wakeMember: undefined,
+          wakeCounted: undefined,
           wake: { seats: wakeSlots, slots: wakeSlots },
           wakeRunning: undefined,
           wakeHoldsSlot: false,
@@ -920,6 +928,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       let wakeHoldsSlot = false;
       let wakeUnitHead: ThreadId | undefined;
       let wakeMember: SeatMember | undefined;
+      let wakeCounted: SeatMember | undefined;
       let submittedReleased = 0;
 
       if (countedThreadIds.size > 0) {
@@ -1097,13 +1106,11 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             if (targetRepoKeys === undefined || inTarget(entry.keys)) submittedReleased += 1;
           }
         }
-        const units = new Map<ThreadId, Array<UnitMember>>();
-        const addToUnits = (entry: CountedThread, reason: string) => {
-          const unit = entry.head ?? entry.threadId;
-          const members = units.get(unit) ?? [];
+        const units = new Map<ThreadId, ReadonlyArray<UnitMember>>();
+        const memberOf = (entry: CountedThread, reason: string): UnitMember => {
           const { lineage } = entry.thread;
           const commandWake = commandWakeIds.has(entry.threadId);
-          members.push({
+          return {
             threadId: entry.threadId,
             parentId:
               lineage?.relationshipToParent === "subagent"
@@ -1112,9 +1119,15 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
             keys: entry.keys,
             running: commandWake || isRunningReason(reason),
             lends: !commandWake && LENDING_REASONS.has(reason),
-          });
-          units.set(unit, members);
+          };
         };
+        const joinUnit = (
+          joined: Map<ThreadId, ReadonlyArray<UnitMember>>,
+          { head, threadId }: CountedThread,
+          member: UnitMember,
+        ) => joined.set(head ?? threadId, [...(joined.get(head ?? threadId) ?? []), member]);
+        const holderReasonOf = ({ reason, parkedReason }: CountedThread) =>
+          reason === RepoWorktreeCapacity.SUBMITTED ? parkedReason : (reason ?? "implementation");
         const woken = implementationThreads.find(
           (entry) => entry !== null && entry.threadId === deps.wakeThreadId,
         );
@@ -1125,13 +1138,12 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
           if (released.has(entry.threadId)) {
             // Submission releases the checkout, but a command result can still resume its parent.
             if (commandWakeIds.has(entry.threadId))
-              addToUnits({ ...entry, keys: [] }, "command delivery");
+              joinUnit(units, entry, memberOf({ ...entry, keys: [] }, "command delivery"));
             continue;
           }
-          const { threadId, thread, head, reason, parkedReason, keys } = entry;
-          const holderReason =
-            reason === RepoWorktreeCapacity.SUBMITTED ? parkedReason : (reason ?? "implementation");
-          addToUnits(entry, holderReason);
+          const { threadId, thread, head, keys } = entry;
+          const holderReason = holderReasonOf(entry);
+          joinUnit(units, entry, memberOf(entry, holderReason));
           for (const key of keys) {
             (implementationSlotHoldersByRepo[key] ??= []).push({
               threadId,
@@ -1163,57 +1175,59 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         };
         countUnits(unitsByHead, everyKey);
         countUnits(runningUnitsByHead, running);
-        occupiedImplementationSeats = unitSeatCount(units);
         targetSlots = unitSlots(units, (member) => inTarget(member.keys));
+        let seated: ReadonlyMap<ThreadId, ReadonlyArray<UnitMember>> = units;
         // Counted after the others, so its slots are the difference it makes to its own unit. It
         // runs once started, so it is a running member too.
         if (woken != null) {
           wakeUnitHead = woken.head ?? undefined;
+          const { reason } = woken;
+          const isCounted =
+            (!isNonImplementationThread(woken.thread) || landingThreadIds.has(woken.threadId)) &&
+            (reason !== null || commandWakeIds.has(woken.threadId));
+          const heldKeys = yield* repositories.heldKeysOf({ ...woken.thread, id: woken.threadId });
+          if (isCounted) {
+            // Other starts count this seat already. A submitted change's slot may be released, so
+            // only the seat of one that still runs is its own.
+            const keepsSlot = reason !== null && reason !== RepoWorktreeCapacity.SUBMITTED;
+            const counted = memberOf(
+              { ...woken, keys: keepsSlot ? heldKeys : [] },
+              holderReasonOf(woken),
+            );
+            wakeCounted = counted;
+            seated = joinUnit(new Map(units), woken, counted);
+          }
+          const joining = memberOf(woken, "active turn");
+          wakeMember = joining;
+          const started = joinUnit(new Map(units), woken, joining);
           // Each key here is its own count: a unit counted under one alias takes a new slot under
           // another one its new member answers to.
-          const slotsByKey = (counts: (member: UnitMember) => boolean) =>
-            (targetRepoKeys ?? []).map((key) =>
-              unitSlots(units, (member) => counts(member) && member.keys.includes(key)),
-            );
-          const targetBefore = slotsByKey(everyKey);
-          const runningBefore = slotsByKey(running);
-          const slotsBefore = unitSlots(units, everyKey);
-          const runningSlotsBefore = unitSlots(units, running);
-          const slotsAdded = (
-            counts: (member: UnitMember) => boolean,
-            before: ReadonlyArray<number>,
-          ) =>
-            Math.max(0, ...slotsByKey(counts).map((slots, index) => slots - (before[index] ?? 0)));
-          addToUnits(woken, "active turn");
-          wakeMember = units.get(woken.head ?? woken.threadId)?.at(-1);
-          wake = {
-            seats: unitSeatCount(units) - occupiedImplementationSeats,
-            slots:
-              targetRepoKeys === undefined
-                ? unitSlots(units, everyKey) - slotsBefore
-                : slotsAdded(everyKey, targetBefore),
-          };
-          wakeRunning = {
-            seats: wake.seats,
-            slots:
-              targetRepoKeys === undefined
-                ? unitSlots(units, running) - runningSlotsBefore
-                : slotsAdded(running, runningBefore),
-          };
+          const slotsAdded = (from: typeof seated, counts: (member: UnitMember) => boolean) =>
+            targetRepoKeys === undefined
+              ? unitSlots(started, counts) - unitSlots(from, counts)
+              : Math.max(
+                  0,
+                  ...targetRepoKeys.map((key) => {
+                    const there = (member: UnitMember) =>
+                      counts(member) && member.keys.includes(key);
+                    return unitSlots(started, there) - unitSlots(from, there);
+                  }),
+                );
+          const seats = unitSeatCount(started) - unitSeatCount(seated);
+          // Repository gates judge the slot it takes as one work starts in, even its own again.
+          wake = { seats, slots: slotsAdded(units, everyKey) };
+          wakeRunning = { seats, slots: slotsAdded(seated, running) };
           // An unanswered worktree check keeps a slot counted but does not prove this thread has one.
           // It holds one only where it is counted already under every key, not in a repository or
           // alias it is woken into, and not while it leaves a passive intent.
           wakeHoldsSlot =
-            woken.reason !== null &&
-            woken.reason !== RepoWorktreeCapacity.CHECK_PENDING &&
-            (!isNonImplementationThread(woken.thread) || landingThreadIds.has(woken.threadId)) &&
+            isCounted &&
+            reason !== null &&
+            reason !== RepoWorktreeCapacity.CHECK_PENDING &&
             (targetRepoKeys === undefined ||
-              (targetRepoKeys.length > 0 &&
-                includesAll(
-                  yield* repositories.heldKeysOf({ ...woken.thread, id: woken.threadId }),
-                  targetRepoKeys,
-                )));
+              (targetRepoKeys.length > 0 && includesAll(heldKeys, targetRepoKeys)));
         }
+        occupiedImplementationSeats = unitSeatCount(seated);
       }
 
       return {
@@ -1227,6 +1241,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         runningUnitsByHead,
         wakeUnitHead,
         wakeMember,
+        wakeCounted,
         wake,
         wakeRunning,
         wakeHoldsSlot,
@@ -1275,6 +1290,7 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       runningUnitsByHead: projectionCounts.runningUnitsByHead,
       wakeUnitHead: projectionCounts.wakeUnitHead,
       wakeMember: projectionCounts.wakeMember,
+      wakeCounted: projectionCounts.wakeCounted,
       wake: projectionCounts.wake,
       wakeRunning: projectionCounts.wakeRunning,
       wakeHoldsSlot: projectionCounts.wakeHoldsSlot,

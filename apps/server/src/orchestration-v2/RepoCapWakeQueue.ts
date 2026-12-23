@@ -76,10 +76,10 @@ const affectsQueue = (event: OrchestrationV2DomainEvent, waiting: boolean) => {
 };
 
 /**
- * Starts the messages agents sent to idle implementation threads while their repository was at
- * its cap. Each waits, held, on its thread; this queue admits them oldest first, each through the
- * same reservation a fresh wake takes. A thread that already holds a slot needs room only among
- * the running ones, so idle holders cannot keep each other waiting.
+ * Starts the messages agents sent to idle implementation threads while no slot was free, oldest
+ * first, each through the reservation a fresh wake takes. Idle slot holders compete only with the
+ * running ones, so they cannot keep each other waiting, and a thread whose own turn completes
+ * first starts its sends itself.
  */
 export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -259,14 +259,11 @@ export const make = Effect.gen(function* () {
       yield* due.record(readVersion, Infinity, nowMs);
       return;
     }
-    // Once a repository at its cap refuses its oldest send, later ones for it wait behind that one.
-    // A gate refusal holds back only that send: a later one may need no new seat, or clear the gate.
+    // What a send must hold to pass one its repository's cap refused: a slot, as those free slots,
+    // or after a refused slot holder a running one. A gate refusal holds back only that send.
     // Keyed by the repository keys the thread works under, which another project's checkout can
     // share and a worktree of another repository does not.
-    const refused = new Set<string>();
-    // A refused chat that holds no slot waits for one to free. Only chats that already hold one may
-    // start past it: they are what frees slots.
-    const slotHoldersOnly = new Set<string>();
+    const requiredSlots = new Map<string, "held" | "running">();
     // Once a thread's oldest held send is seen in this sweep, later sends on it wait behind it.
     const seenThreads = new Set<ThreadId>();
     const seenHeldIds = new Set<RunId>();
@@ -299,13 +296,11 @@ export const make = Effect.gen(function* () {
         return false;
       }
       // The cap that refused an older send does not hold a chat that works for an exempt schedule.
-      const passesLine =
-        (refused.has(repository) || slotHoldersOnly.has(repository)) &&
-        (yield* skipsRepoCap(run.threadId));
-      if (refused.has(repository) && !passesLine) {
-        stillWaiting = true;
-        return false;
-      }
+      const lineRequires = requiredSlots.get(repository);
+      const requiresSlot =
+        lineRequires === undefined || (yield* skipsRepoCap(run.threadId))
+          ? undefined
+          : lineRequires;
       seenThreads.add(run.threadId);
       const runs = yield* threadRuns(run.threadId);
       // A thread that is busy again takes nothing new; its run ending wakes the queue.
@@ -349,7 +344,7 @@ export const make = Effect.gen(function* () {
             wakeThreadId: target.threadId,
             senderThreadIds: sendersOf(messages, target),
             ...(linkedSenderDrains(messages, target) ? { linkedSenderDrains: true } : {}),
-            ...(slotHoldersOnly.has(repository) && !passesLine ? { slotHolderOnly: true } : {}),
+            requiresSlot,
           },
           () => admit(target, nowMs),
         );
@@ -367,9 +362,10 @@ export const make = Effect.gen(function* () {
         // Memory is checked for a drain alone: its refusal says nothing about the sends behind it.
         if (
           result.decision.gateFailure === undefined &&
-          result.decision.memoryShortage === undefined
+          result.decision.memoryShortage === undefined &&
+          requiredSlots.get(repository) !== "running"
         ) {
-          (result.decision.takesNewSlot === true ? slotHoldersOnly : refused).add(repository);
+          requiredSlots.set(repository, result.decision.takesNewSlot === true ? "held" : "running");
         }
         stillWaiting = true;
         return false;

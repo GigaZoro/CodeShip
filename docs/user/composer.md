@@ -336,6 +336,12 @@ instead. If the original request never reached the provider, Resume sends that r
 Sending a new message also resumes the queue, unless it steers a turn that is already
 running. You can edit or remove held messages without starting them.
 
+A message another chat sends to an idle chat shows **Waiting for repository slot** when as many
+chats are working as the machine or the repository allows. It starts when a place frees up, or as
+soon as the chat completes a turn of its own in the meantime. A chat waiting for its own background
+command keeps its place, so a message to it starts right away. Send any message yourself to start
+the waiting ones at once.
+
 When a turn stops because the machine lost its internet connection, T3.CodeShip resumes it on
 its own once the connection is back, for failures up to a day old. A new thread whose worktree
 could not be set up because Git could not reach the remote is set up again the same way, and

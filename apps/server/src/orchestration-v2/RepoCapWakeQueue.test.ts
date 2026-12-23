@@ -138,9 +138,6 @@ it.effect("an agent's send to an idle thread at the cap waits held instead of st
     assert.equal(held?.queueHeld, true);
     assert.equal(held?.queueHeldByRepoCap, true);
 
-    // Only the repo-cap queue starts it: a later completed run's release of unattended holds,
-    // which reads the thread's held runs, never sees it.
-    assert.deepEqual(yield* projections.getHeldQueuedRuns(threadId), []);
     const line = yield* projections.getRepoCapHeldRuns();
     assert.deepEqual(
       line.map((run) => run.id),
@@ -216,6 +213,114 @@ it.effect("a later agent send joins the line behind the held one instead of star
   }).pipe(Effect.provide(layerTest)),
 );
 
+/**
+ * Two agent sends held for the cap, then a turn of the chat's own that ends after both arrived,
+ * and a third send held once the chat was idle again.
+ */
+const holdAroundOwnTurn = Effect.fn("test.repoCapWakeQueue.holdAroundOwnTurn")(function* (
+  name: string,
+) {
+  const sink = yield* EventSink.EventSinkV2;
+  const threadId = yield* createIdleThread(name);
+  const [first] = yield* agentSend(threadId, `${name}-1`, true);
+  yield* TestClock.adjust("1 second");
+  const [second] = yield* agentSend(threadId, `${name}-2`, true);
+  yield* TestClock.adjust("1 second");
+  const runId = RunId.make(`run:${name}-own-turn`);
+  yield* writeCompletedRun({ threadId, runId, ordinal: 3, text: "Own turn" });
+  const ownTurn = (yield* runsOf(threadId)).find((run) => run.id === runId)!;
+  yield* TestClock.adjust("1 second");
+  return {
+    threadId,
+    before: [first!.id, second!.id],
+    /** The update that ends the turn, or a later one about the same turn. */
+    updateOwnTurn: Effect.fn("test.repoCapWakeQueue.updateOwnTurn")(function* (
+      status: typeof ownTurn.status,
+    ) {
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:${name}:own-turn-updated`),
+            type: "run.updated",
+            threadId,
+            runId,
+            providerInstanceId: instanceId,
+            occurredAt: yield* DateTime.now,
+            payload: { ...ownTurn, status },
+          },
+        ],
+      });
+    }),
+  };
+});
+
+const holdsOf = (threadId: ThreadId, ids: ReadonlyArray<RunId>) =>
+  runsOf(threadId).pipe(
+    Effect.map((runs) =>
+      ids.map((id) => {
+        const run = runs.find((candidate) => candidate.id === id);
+        return [run?.status, run?.queueHeld === true, run?.queueHeldByRepoCap === true];
+      }),
+    ),
+  );
+
+it.effect("sends held for the cap follow the chat's own turn when it ends, oldest first", () =>
+  Effect.gen(function* () {
+    const sink = yield* EventSink.EventSinkV2;
+    const { threadId, before, updateOwnTurn } = yield* holdAroundOwnTurn("own-turn");
+    yield* updateOwnTurn("completed");
+
+    const started = yield* sink.stream({ threadId }).pipe(
+      Stream.filter(
+        ({ event }) =>
+          event.type === "run.updated" &&
+          before.includes(event.payload.id) &&
+          event.payload.status !== "queued",
+      ),
+      Stream.runHead,
+      Effect.timeoutOption("10 seconds"),
+      TestClock.withLive,
+    );
+    assert.isTrue(started._tag === "Some", "the oldest held send must start after the turn");
+    assert.deepEqual(yield* holdsOf(threadId, before), [
+      ["starting", false, false],
+      ["queued", false, false],
+    ]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("a restart releases only the sends held before the chat's last turn ended", () =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const { threadId, before } = yield* holdAroundOwnTurn("restart-release");
+    // The chat was idle again when this one came, so it takes a slot of its own.
+    const [after] = yield* agentSend(threadId, "restart-release-3", true);
+
+    yield* orchestrator.resumeQueuedRuns;
+    assert.deepEqual(yield* holdsOf(threadId, [...before, after!.id]), [
+      ["starting", false, false],
+      ["queued", false, false],
+      ["queued", true, true],
+    ]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each(["interrupted", "cancelled"] as const)(
+  "sends held for the cap stay held after a turn of the chat's own that was %s",
+  (status) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { threadId, before, updateOwnTurn } = yield* holdAroundOwnTurn(`own-${status}`);
+      yield* updateOwnTurn(status);
+
+      yield* orchestrator.resumeQueuedRuns;
+      assert.deepEqual(yield* holdsOf(threadId, before), [
+        ["queued", true, true],
+        ["queued", true, true],
+      ]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("run.repo-cap-admit lifts the hold and starts the run; a second one is a no-op", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -273,9 +378,9 @@ it.effect(
       const [runB] = yield* agentSend(threadB, "line-b", true);
       const queue = yield* RepoCapWakeQueue.make;
 
-      // Full: the oldest is refused, and the newer one waits behind it without a try of its own.
+      // Full: the oldest is refused, and so is the newer one, which needs a slot too.
       yield* queue.queueChanged;
-      assert.deepEqual(attempts, [threadA]);
+      assert.deepEqual(attempts, [threadA, threadB]);
       assert.equal((yield* runsOf(threadA))[0]?.status, "queued");
       assert.equal((yield* runsOf(threadB))[0]?.status, "queued");
       assert.isTrue(yield* queue.isWaiting);
@@ -304,62 +409,62 @@ it.effect(
   },
 );
 
-it.effect(
-  "slot holders start past a refused chat without a slot, which no newer one passes",
-  () => {
-    const attempts: Array<{ thread: ThreadId | undefined; slotHolderOnly: boolean }> = [];
-    const holders = new Set<ThreadId | undefined>();
-    const running = { free: 1 };
-    const admission = RepoConcurrencyAdmission.layerTest({
-      withReservation: (input, use) =>
-        Effect.gen(function* () {
-          attempts.push({
-            thread: input.wakeThreadId,
-            slotHolderOnly: input.slotHolderOnly === true,
-          });
-          const holdsSlot = holders.has(input.wakeThreadId);
-          const allowed = holdsSlot && running.free > 0;
-          const decision = {
-            allowed,
-            activeCount: 4,
-            requestedCount: 1,
-            limit: 1,
-            repoKey: "github.com/gigazoro/codeship",
-            breakdown: [],
-            ...(holdsSlot ? {} : { takesNewSlot: true as const }),
-          };
-          if (!allowed) return { admitted: false as const, decision };
-          running.free -= 1;
-          return { admitted: true as const, decision, value: yield* use(decision) };
-        }),
-    });
-    return Effect.gen(function* () {
-      const names = ["new-1", "holder-1", "new-2", "holder-2", "holder-3"];
-      const threads: Array<ThreadId> = [];
-      for (const name of names) {
-        const threadId = yield* createIdleThread(`slot-${name}`);
-        if (name.startsWith("holder")) holders.add(threadId);
-        yield* agentSend(threadId, `slot-${name}`, true);
-        yield* TestClock.adjust("1 millis");
-        threads.push(threadId);
-      }
-      const queue = yield* RepoCapWakeQueue.make;
-      yield* queue.queueChanged;
-      // The first holder refused ends the repository's turn: its chats already run at the cap.
-      assert.deepEqual(attempts, [
-        { thread: threads[0], slotHolderOnly: false },
-        { thread: threads[1], slotHolderOnly: true },
-        { thread: threads[2], slotHolderOnly: true },
-        { thread: threads[3], slotHolderOnly: true },
-      ]);
-      const queued = yield* Effect.forEach(threads, (threadId) =>
-        runsOf(threadId).pipe(Effect.map(([run]) => run?.status === "queued")),
-      );
-      assert.deepEqual(queued, [true, false, true, true, true]);
-      assert.isTrue(yield* queue.isWaiting);
-    }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
-  },
-);
+it.effect("a refused chat is passed only by those that take nothing it waits for", () => {
+  const attempts: Array<{ thread: ThreadId | undefined; requiresSlot: string | undefined }> = [];
+  const holders = new Set<ThreadId | undefined>();
+  // Its own background command still runs, so it wakes into the running slot it has.
+  let waiting: ThreadId | undefined;
+  const running = { free: 1 };
+  const admission = RepoConcurrencyAdmission.layerTest({
+    withReservation: (input, use) =>
+      Effect.gen(function* () {
+        attempts.push({ thread: input.wakeThreadId, requiresSlot: input.requiresSlot });
+        const holdsSlot = holders.has(input.wakeThreadId);
+        const needed = input.wakeThreadId === waiting ? 0 : 1;
+        const allowed =
+          holdsSlot && needed <= running.free && !(input.requiresSlot === "running" && needed > 0);
+        const decision = {
+          allowed,
+          activeCount: 4,
+          requestedCount: 1,
+          limit: 1,
+          repoKey: "github.com/gigazoro/codeship",
+          breakdown: [],
+          ...(holdsSlot ? {} : { takesNewSlot: true as const }),
+        };
+        if (!allowed) return { admitted: false as const, decision };
+        running.free -= needed;
+        return { admitted: true as const, decision, value: yield* use(decision) };
+      }),
+  });
+  return Effect.gen(function* () {
+    const names = ["new-1", "holder-1", "new-2", "holder-2", "holder-3", "new-3", "holder-4"];
+    const threads: Array<ThreadId> = [];
+    for (const name of names) {
+      const threadId = yield* createIdleThread(`slot-${name}`);
+      if (name.startsWith("holder")) holders.add(threadId);
+      yield* agentSend(threadId, `slot-${name}`, true);
+      yield* TestClock.adjust("1 millis");
+      threads.push(threadId);
+    }
+    waiting = threads.at(-1);
+    const queue = yield* RepoCapWakeQueue.make;
+    yield* queue.queueChanged;
+    // The first holder refused means the repository runs at its cap: from there on only a chat
+    // that needs no further running slot starts, and a refused one without a slot changes nothing.
+    assert.deepEqual(
+      attempts,
+      [undefined, "held", "held", "held", "running", "running", "running"].map(
+        (requiresSlot, index) => ({ thread: threads[index], requiresSlot }),
+      ),
+    );
+    const queued = yield* Effect.forEach(threads, (threadId) =>
+      runsOf(threadId).pipe(Effect.map(([run]) => run?.status === "queued")),
+    );
+    assert.deepEqual(queued, [true, false, true, true, true, true, false]);
+    assert.isTrue(yield* queue.isWaiting);
+  }).pipe(Effect.provide(Layer.merge(layerTest, admission)));
+});
 
 /** Makes the thread a chat of a schedule with this exemption, as the schedule's prompt does. */
 const seedScheduledPrompt = Effect.fn("test.repoCapWakeQueue.seedScheduledPrompt")(function* (
@@ -403,14 +508,14 @@ it.effect.each([
 ] as const)(
   "a chat of an exempt schedule starts past the sends its full repository holds: %o",
   ({ exemption, takesNewSlot }) => {
-    const attempts: Array<{ thread: ThreadId | undefined; slotHolderOnly: boolean }> = [];
+    const attempts: Array<{ thread: ThreadId | undefined; requiresSlot: string | undefined }> = [];
     let scheduled: ThreadId | undefined;
     const admission = RepoConcurrencyAdmission.layerTest({
       withReservation: (input, use) =>
         Effect.gen(function* () {
-          const slotHolderOnly = input.slotHolderOnly === true;
-          attempts.push({ thread: input.wakeThreadId, slotHolderOnly });
-          const allowed = input.wakeThreadId === scheduled && !slotHolderOnly;
+          const { requiresSlot } = input;
+          attempts.push({ thread: input.wakeThreadId, requiresSlot });
+          const allowed = input.wakeThreadId === scheduled && requiresSlot === undefined;
           const decision = {
             allowed,
             activeCount: 4,
@@ -435,8 +540,8 @@ it.effect.each([
       yield* queue.queueChanged;
 
       assert.deepEqual(attempts, [
-        { thread: older, slotHolderOnly: false },
-        { thread: scheduled, slotHolderOnly: false },
+        { thread: older, requiresSlot: undefined },
+        { thread: scheduled, requiresSlot: undefined },
       ]);
       const started = (yield* runsOf(scheduled)).find((run) => run.id === held?.id);
       assert.equal(started?.status, "starting");
@@ -503,7 +608,7 @@ it.effect(
       const queue = yield* RepoCapWakeQueue.make;
 
       yield* queue.queueChanged;
-      assert.deepEqual(attempts, [full, other]);
+      assert.deepEqual(attempts, [full, fullLater, other]);
       assert.notEqual(
         (yield* runsOf(other)).find((run) => run.id === otherRun?.id)?.status,
         "queued",
