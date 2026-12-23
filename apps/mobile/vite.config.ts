@@ -29,6 +29,7 @@ const reactTests = [
   "src/lib/filePreview.test.ts",
   "src/features/threads/thread-inspector-navigation.test.tsx",
   "src/features/threads/thread-subagent-group.test.tsx",
+  "src/features/threads/ThreadAgentsSheet.test.tsx",
   "src/features/diffs/nativeReviewDiffSurface.test.tsx",
   "src/features/pull-requests/usePullRequestDiff.test.tsx",
   "src/components/ProjectFavicon.test.tsx",

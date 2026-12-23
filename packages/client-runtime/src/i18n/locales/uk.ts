@@ -342,6 +342,12 @@ const catalog: MessageCatalog = {
     many: "{count} команд не зупиняться під час оновлення.",
     other: "{count} команди не зупиняться під час оновлення.",
   },
+  "{count} commands done": {
+    one: "{count} команду завершено",
+    few: "{count} команди завершено",
+    many: "{count} команд завершено",
+    other: "{count} команди завершено",
+  },
   "{count} comment attachments were not added. Messages can contain at most {max} attachments.": {
     one: "Не додано {count} вкладення з коментаря. У повідомленні може бути не більше ніж {max} вкладень.",
     few: "Не додано {count} вкладення з коментаря. У повідомленні може бути не більше ніж {max} вкладень.",
@@ -1223,6 +1229,12 @@ const catalog: MessageCatalog = {
     many: "{count} завдань",
     other: "{count} завдання",
   },
+  "{count} tasks done": {
+    one: "{count} завдання завершено",
+    few: "{count} завдання завершено",
+    many: "{count} завдань завершено",
+    other: "{count} завдання завершено",
+  },
   "{count} tasks now use the scheduled tasks model": {
     one: "{count} завдання тепер використовує модель запланованих завдань",
     few: "{count} завдання тепер використовують модель запланованих завдань",
@@ -1805,6 +1817,8 @@ const catalog: MessageCatalog = {
   "{line} (stopped)": "{line} (зупинено)",
   "{list}, switch list": "{list}, змінити список",
   "{live} of {total} agents working": "Працюють агенти: {live} із {total}",
+  "{live} of {total} commands running": "Виконуються команди: {live} із {total}",
+  "{live} of {total} tasks running": "Виконуються завдання: {live} із {total}",
   "{machine} · {status}": "{machine} · {status}",
   "{machine} · Not synced yet": "{machine} · Ще не синхронізовано",
   "{machine} cannot read prompts from files. Use the text instead or pick another machine.":
@@ -11922,6 +11936,7 @@ const catalog: MessageCatalog = {
   "Open checks: {summary}": "Відкрити перевірки: {summary}",
   "Open claude.ai → Settings → Billing → API credits and claim the grant for this plan.":
     "Відкрийте claude.ai → Settings → Billing → API credits і отримайте кредити для цього плану.",
+  "Open commands, {summary}": "Відкрити команди, {summary}",
   "Open comment on host": "Відкрити коментар на хості",
   "Open commit {sha}": "Відкрити коміт {sha}",
   "Open composer to compact and send": "Відкрийте поле повідомлення, щоб стиснути й надіслати",
@@ -12089,6 +12104,7 @@ const catalog: MessageCatalog = {
   "Open T3 Account": "Відкрити обліковий запис T3",
   "Open T3.CodeShip in the desktop app to use the in-app preview.":
     "Відкрийте T3.CodeShip у десктопному застосунку, щоб користуватися вбудованим попереднім переглядом.",
+  "Open tasks, {summary}": "Відкрити завдання, {summary}",
   "Open terminal": "Відкрити термінал",
   "Open terminal to start a shell.": "Відкрийте термінал, щоб запустити оболонку.",
   "Open that chat": "Відкрити цей чат",
@@ -12257,7 +12273,9 @@ const catalog: MessageCatalog = {
   "Opens this message in the composer for editing":
     "Відкриває це повідомлення в полі повідомлення для редагування",
   "Opens this run's thread.": "Відкриває чат цього запуску.",
+  "Opens this turn's commands": "Відкриває команди цього ходу",
   "Opens this turn's subagents": "Відкриває субагентів цього ходу",
+  "Opens this turn's tasks": "Відкриває завдання цього ходу",
   "OpenTelemetry export": "Експорт OpenTelemetry",
   "Operate tasks": "Керування завданнями",
   Operation: "Операція",
@@ -20864,11 +20882,23 @@ const catalog: MessageCatalog = {
     many: "Чекає на {count}",
     other: "Чекає на {count}",
   },
+  "Waiting on {count} commands": {
+    one: "Очікування {count} команди",
+    few: "Очікування {count} команд",
+    many: "Очікування {count} команд",
+    other: "Очікування {count} команди",
+  },
   "Waiting on {count} subagents": {
     one: "Очікування на {count} субагента",
     few: "Очікування на {count} субагентів",
     many: "Очікування на {count} субагентів",
     other: "Очікування на {count} субагента",
+  },
+  "Waiting on {count} tasks": {
+    one: "Очікування {count} завдання",
+    few: "Очікування {count} завдань",
+    many: "Очікування {count} завдань",
+    other: "Очікування {count} завдання",
   },
   "Waiting on {count} unanalyzed chats": {
     one: "Очікування аналізу {count} чату",

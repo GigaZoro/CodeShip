@@ -5860,6 +5860,15 @@ describe("parent run waiting on foreground subagents", () => {
     expect(liveRow([{ ...status, runId: RunId.make("other-run") }])).toEqual(thinking);
   });
 
+  it("does not count a running background command as a subagent", () => {
+    const command = {
+      ...child("background", 5),
+      origin: "app_owned",
+      command: { command: "vp test run", cwd: "/repo", logPath: "/logs/test", timeoutMinutes: 5 },
+    } as OrchestrationV2TurnItem;
+    expect(liveRow([command])).toEqual({ ...thinking, label: "Waiting on 3 tasks" });
+  });
+
   it("keeps Thinking when a hidden newer parent command follows the children", () => {
     const command: OrchestrationV2TurnItem = {
       ...base("command", 5),

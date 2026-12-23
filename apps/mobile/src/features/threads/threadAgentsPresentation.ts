@@ -6,6 +6,7 @@ import {
   resolveSubagentMetadata,
   subagentCardDetail,
   subagentDetailPreview,
+  type TaskGroupKind,
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isActiveSubagentStatus,
@@ -21,6 +22,28 @@ import {
   type ThreadId,
 } from "@t3tools/contracts";
 import { resolveSelectableModel } from "@t3tools/shared/model";
+
+/** How the pill that opens a turn's tasks, and the sheet it opens, name them. */
+export const TASK_GROUP_COPY = {
+  agents: {
+    icon: "person.2",
+    title: msg("Agents"),
+    open: msg("Open agents, {summary}"),
+    hint: msg("Opens this turn's subagents"),
+  },
+  commands: {
+    icon: "terminal",
+    title: msg("Commands"),
+    open: msg("Open commands, {summary}"),
+    hint: msg("Opens this turn's commands"),
+  },
+  tasks: {
+    icon: "person.2",
+    title: msg("Tasks"),
+    open: msg("Open tasks, {summary}"),
+    hint: msg("Opens this turn's tasks"),
+  },
+} as const satisfies Record<TaskGroupKind, Record<"icon" | "title" | "open" | "hint", string>>;
 
 export type SubagentRowTone = "working" | "completed" | "failed" | "stopped";
 

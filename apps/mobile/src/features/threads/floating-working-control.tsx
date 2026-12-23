@@ -24,6 +24,7 @@ import { BrowserPreviewButton } from "../browser/browser-preview-button";
 import { DevicePreviewButton } from "../devices/device-preview-button";
 import type { FloatingStatusAction, FloatingWorkingStatus } from "./floating-working-status";
 import { ShimmeringWorkContent } from "./thread-work-log";
+import { TASK_GROUP_COPY } from "./threadAgentsPresentation";
 import { t, tn } from "../../lib/i18n";
 
 const CONTROL_HEIGHT = 38.5;
@@ -260,14 +261,20 @@ export function FloatingWorkingControl(props: {
       {agents !== null ? (
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={t("Open agents, {summary}", { summary: agents.accessibilityLabel })}
-          accessibilityHint={t("Opens this turn's subagents")}
+          accessibilityLabel={t(TASK_GROUP_COPY[agents.kind].open, {
+            summary: agents.accessibilityLabel,
+          })}
+          accessibilityHint={t(TASK_GROUP_COPY[agents.kind].hint)}
           onPress={props.onOpenAgents}
           onLayout={(event) => setAgentsWidth(settleWidth(event.nativeEvent.layout.width))}
           className="h-11 flex-row items-center gap-1.5 px-3 active:opacity-70"
         >
           {hasStatus || hasPreview ? <View className="absolute left-0 h-4 w-px bg-border" /> : null}
-          <SymbolView name="person.2" size={13} tintColorClassName="accent-foreground" />
+          <SymbolView
+            name={TASK_GROUP_COPY[agents.kind].icon}
+            size={13}
+            tintColorClassName="accent-foreground"
+          />
           <Text className="font-t3-medium text-xs tabular-nums" numberOfLines={1}>
             {agents.label}
           </Text>

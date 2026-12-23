@@ -5,10 +5,13 @@ import type {
 } from "@t3tools/client-runtime/state/thread-requests";
 import { linkRequestTargetName } from "@t3tools/client-runtime/link-request";
 import { turnItemIsRunStartDetail } from "@t3tools/client-runtime/state/turn-item-presentation";
-import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
+import {
+  formatSubagentDisplayTitle,
+  waitingOnTasksLabel,
+} from "@t3tools/client-runtime/state/subagent-display";
 import {
   isLiveSubagentTurnItem,
-  waitingOnSubagentsLabel,
+  type SubagentTurnItem,
 } from "@t3tools/client-runtime/state/subagentRuntime";
 import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
 import { tallyTurnFoldWork, turnFoldLabel } from "@t3tools/client-runtime/work-log/turn-fold-label";
@@ -1997,12 +2000,16 @@ export function deriveThreadFeedPresentation(
           row.activities[0]?.projectedItem.item.status === "running"),
     )
   ) {
-    const waitingOn = activeRunId === null ? 0 : runningSubagentsAtRunTail(feed, activeRunId);
+    const waitingOn = activeRunId === null ? [] : runningTasksAtRunTail(feed, activeRunId);
     result.push(
       thinkingRow(
         activeWorkStartedAt,
         activeRunId,
-        waitingOn > 0 ? waitingOnSubagentsLabel(waitingOn) : zen ? liveAnswerPreview(feed) : null,
+        waitingOn.length > 0
+          ? waitingOnTasksLabel(waitingOn)
+          : zen
+            ? liveAnswerPreview(feed)
+            : null,
         latestRun?.providerStartingLabelMsg === undefined
           ? latestRun?.providerStartingLabel
           : resolveMarkedMessage(latestRun.providerStartingLabelMsg, resolve),
@@ -2081,8 +2088,8 @@ function isWorkLogFeedRow(row: ThreadFeedEntry | undefined): boolean {
 export const LIVE_ACTIVITY_ROW_ID = "live-activity-row";
 
 /** Reads the feed before tool visibility filters it, so hidden newer parent work still counts. */
-function runningSubagentsAtRunTail(feed: ReadonlyArray<ThreadFeedEntry>, runId: RunId): number {
-  let running = 0;
+function runningTasksAtRunTail(feed: ReadonlyArray<ThreadFeedEntry>, runId: RunId) {
+  const running: Array<SubagentTurnItem> = [];
   for (let index = feed.length - 1; index >= 0; index -= 1) {
     const entry = feed[index]!;
     // The run's own finished reply is the parent parking on the children, not new work.
@@ -2097,7 +2104,7 @@ function runningSubagentsAtRunTail(feed: ReadonlyArray<ThreadFeedEntry>, runId: 
     if (entry.type !== "activity-group" || entry.runId !== runId) break;
     const items = entry.activities.map((activity) => activity.projectedItem.item);
     if (items.some((item) => item.type !== "subagent")) break;
-    running += items.filter(isLiveSubagentTurnItem).length;
+    running.push(...items.filter(isLiveSubagentTurnItem));
   }
   return running;
 }
