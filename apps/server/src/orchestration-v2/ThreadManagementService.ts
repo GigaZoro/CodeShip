@@ -110,6 +110,7 @@ import {
   evaluateRecoveryScarcity,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
+import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
@@ -1372,7 +1373,14 @@ const make = Effect.gen(function* () {
       messageRoles: ["user"],
       messageIds: runs.map((queued) => queued.userMessageId),
     });
-    const ahead = Orchestrator.queueTailSelectionOwner({ ...queue, runs });
+    // A waiting background wake was never routed, so its missing decision is no one's pick.
+    const wakes = new Set(
+      queue.messages.filter(isBufferedProviderNotification).map(({ id }) => id),
+    );
+    const ahead = Orchestrator.queueTailSelectionOwner({
+      ...queue,
+      runs: runs.filter((run) => !wakes.has(run.userMessageId)),
+    });
     if (!ahead) return { ownerRunId, tier };
     return ahead.autoRoute ? { ownerRunId, queuedRunId: ahead.id, tier } : undefined;
   });

@@ -59,6 +59,9 @@ describe("classifyTurnTier", () => {
     "How do I reset the branch?",
     "Which rows did the cleanup truncate?",
     "What is the risk of running it again?",
+    "What is the command to uninstall everything?",
+    "Which flag skips the verification?",
+    "Where are the cleanup scripts?",
     `What is ${"a very ".repeat(40)}long question?`,
   ])("keeps the higher tier when the message is unclear: %s", (text) => {
     expect(tierOf(text)).toBe("deep");

@@ -2617,6 +2617,7 @@ describe("cross-provider launch routing", () => {
     runtimeMode: "full-access" as const,
     sameDriverOnly: false,
     threadLimited: true,
+    staysOnAccount: false,
     runId: RunId.make("run:queued"),
   };
 
@@ -2714,6 +2715,44 @@ describe("cross-provider launch routing", () => {
       options: [{ id: "reasoningEffort", value: "high" }],
       quotaAwareAuto: true,
     });
+  });
+
+  it("keeps an Auto chat waiting when the account with room lacks the effort its work needs", () => {
+    const olderSpent = (account: ServerProvider): ServerProvider => ({
+      ...account,
+      usageLimits: {
+        ...account.usageLimits!,
+        windows: [
+          ...account.usageLimits!.windows,
+          {
+            ...account.usageLimits!.windows[0]!,
+            id: "older-astra",
+            scope: { models: ["gpt-6.2-astra"] },
+            usedPercent: 100,
+          },
+        ],
+      },
+    });
+    const stand = (spare: ServerProvider) =>
+      threadLimitStand({
+        ...input([]),
+        selection: { instanceId: codexMain, model: "gpt-6.2-astra", quotaAwareAuto: true },
+        routingConstraints: { turnTier: "frontier" },
+        providers: [olderSpent(astraAccount(codexMain, true)), olderSpent(spare)],
+      });
+    const spare = astraAccount(codexSpare);
+    assert.isNull(stand(spare));
+    const withoutXhigh = spare.models.map((model) => ({
+      ...model,
+      capabilities: {
+        optionDescriptors: model.capabilities!.optionDescriptors!.map((descriptor) =>
+          descriptor.type === "select"
+            ? { ...descriptor, options: descriptor.options.filter(({ id }) => id !== "xhigh") }
+            : descriptor,
+        ),
+      },
+    }));
+    assert.equal(stand({ ...spare, models: withoutXhigh })?.reason, "all_accounts_limited");
   });
 
   it.each([
