@@ -1138,3 +1138,17 @@ export const calleeName = (sourceCode: SourceCode, callee: unknown) =>
       ? resolvePropertyName(sourceCode, expression.property)
       : getPropertyName(expression),
   );
+
+/**
+ * The identifier a call chain starts at: `it` in `it.effect.each(cases)` or `it.layer(L)`,
+ * which is what registers the test.
+ */
+export function chainRoot(node: unknown): Option.Option<string> {
+  const expression = unwrapExpression(node);
+  if (Option.isNone(expression)) return Option.none();
+  const { value } = expression;
+  if (value.type === "Identifier") return Option.some(value.name);
+  if (value.type === "MemberExpression") return chainRoot(value.object);
+  if (value.type === "CallExpression") return chainRoot(value.callee);
+  return Option.none();
+}
