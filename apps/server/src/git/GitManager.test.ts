@@ -59,7 +59,10 @@ import {
 } from "@t3tools/provider-core/server/textGenerationOperations";
 import * as WorkerProcessSpawner from "../process/WorkerProcessSpawner.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { awaitIndexRefreshesBeforeRemoval } from "../vcs/GitVcsDriverCore.testkit.ts";
+import {
+  awaitIndexRefreshesBeforeRemoval,
+  executeTestGit,
+} from "../vcs/GitVcsDriverCore.testkit.ts";
 import * as CheckoutCloner from "../vcs/CheckoutCloner.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -225,7 +228,7 @@ function runGit(
 > {
   return Effect.gen(function* () {
     const git = yield* GitVcsDriver.GitVcsDriver;
-    const result = yield* git.execute({
+    const result = yield* executeTestGit(git, {
       operation: "GitManager.test.runGit",
       cwd,
       args,

@@ -234,6 +234,18 @@ export const awaitIndexRefreshesBeforeRemoval = (directory: string) =>
       : Effect.void,
   );
 
+// Runs a test's own Git command. The server's removal waits for the checkout's background index
+// refresh; a plain `git worktree remove` does not, and fails when the refresh adds a file to the
+// folder it is deleting.
+export const executeTestGit = (
+  driver: Pick<GitVcsDriver.GitVcsDriver["Service"], "awaitWorktreeIndexRefresh" | "execute">,
+  input: GitVcsDriver.ExecuteGitInput,
+) =>
+  (input.args[0] === "worktree" && input.args[1] === "remove"
+    ? driver.awaitWorktreeIndexRefresh(input.cwd)
+    : Effect.void
+  ).pipe(Effect.andThen(driver.execute(input)));
+
 export const makeTmpDir = (
   prefix = "git-vcs-driver-test-",
 ): Effect.Effect<string, PlatformError.PlatformError, FileSystem.FileSystem | Scope.Scope> =>
@@ -266,7 +278,7 @@ export const git = (
 ): Effect.Effect<string, GitCommandError, GitVcsDriver.GitVcsDriver> =>
   Effect.gen(function* () {
     const driver = yield* GitVcsDriver.GitVcsDriver;
-    const result = yield* driver.execute({
+    const result = yield* executeTestGit(driver, {
       operation: "GitVcsDriver.test.git",
       cwd,
       args,

@@ -38,6 +38,7 @@ import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
+  executeTestGit,
   makeDriverHoldingIndexRefresh,
   withGitFileProtocol,
 } from "../vcs/GitVcsDriverCore.testkit.ts";
@@ -497,9 +498,9 @@ const sealedCheckout = (
     const project = path.join(root, "project");
     const checkout = path.join(root, "worktree");
     const git = (cwd: string, ...args: string[]) =>
-      gitDriver
-        .execute({ operation: "test.worktreeRelease", cwd, args })
-        .pipe(Effect.map(({ stdout }) => stdout.trimEnd()));
+      executeTestGit(gitDriver, { operation: "test.worktreeRelease", cwd, args }).pipe(
+        Effect.map(({ stdout }) => stdout.trimEnd()),
+      );
     yield* git(root, "init", "-b", "main", project);
     yield* fs.writeFileString(
       path.join(project, ".gitignore"),
