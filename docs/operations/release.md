@@ -220,6 +220,10 @@ A queued message to a chat that already holds a slot competes only with running 
 A chat waiting for its own command wakes into the seat and slot it holds, so a message to it starts even when the machine or repository is over its limit.
 A message held for a slot also starts once a turn of its chat that ended after it arrived has completed, as one sent during that turn does. A failed or stopped turn leaves it held.
 
+A chat at its project's root can run its commands in another repository's checkout. Its automatic wake then also waits for that repository, so its first command is not refused right after the turn starts.
+The wake looks at the last finished turn that started commands and at any checkout refused since. In enforce mode it follows the main of the repositories it works in, not the one of the root it starts from.
+Waiting there holds no slot, and the command is still checked when it starts.
+
 An idle chat releases its repository slot when its checkout is clean and HEAD matches a watched, open, non-draft pull request into the default branch.
 The pull request must have no request for changes, failing check, conflict or required rebase.
 A checkout whose remote names no default branch stays counted.

@@ -171,6 +171,8 @@ function makeAdmissionDependencies(input: {
   readonly afterActiveTurnWorkspaces?: Effect.Effect<void>;
   readonly openCommands?: ReadonlyArray<ProjectionOpenCommandTask>;
   readonly turnCommands?: ReadonlyArray<ProjectionTurnCommandCheckout>;
+  /** Where chats between turns go on working. */
+  readonly resumeCheckouts?: ReadonlyMap<ThreadId, ReadonlyArray<string>>;
   readonly worktrees?: Effect.Success<
     ReturnType<ProjectionStoreV2["Service"]["getRepoCapacityWorktrees"]>
   >;
@@ -257,6 +259,8 @@ function makeAdmissionDependencies(input: {
             (checkout) => threadId === undefined || checkout.threadId === threadId,
           ),
         ),
+      getThreadResumeCheckouts: (threadId) =>
+        Effect.succeed(input.resumeCheckouts?.get(threadId) ?? []),
       getRepoCapacityWorktrees: () => Effect.succeed(input.worktrees ?? []),
       getThreadsAwaitingLanding: Effect.succeed(input.awaitingLanding ?? []),
       hasChangeInFlight: (threadId) =>
@@ -7209,6 +7213,234 @@ describe("RepoConcurrencyAdmission checks the repository the work runs in", () =
     label: null,
     command: "npm test",
     cwd,
+  });
+
+  describe("a chat at its project's root whose work goes on in another repository", () => {
+    const ROOT_REPO = "github.com/gigazoro/codeship";
+    const OTHER_REPO = "github.com/gigazoro/other-repo";
+    const OTHER_CHECKOUT = "/wt/other-work";
+    const chat = thread("root-chat-between-turns");
+    const [chatId] = chat;
+    const busyHere = thread("root-chat-busy-here");
+    const busyOther = thread("root-chat-busy-other", { projectId: OTHER_PROJECT_ID });
+    const wake = { projectId: TARGET_PROJECT_ID, wakeThreadId: chatId } as const;
+    const firstCommand = {
+      ...wake,
+      checkoutPath: OTHER_CHECKOUT,
+      scheduledPurpose: "slot_move",
+    } as const;
+    const machine = ({
+      mode = "shadow",
+      checkouts = [OTHER_CHECKOUT],
+      busy = [],
+      seats = 4,
+      main = {},
+      asked = [],
+      ...input
+    }: {
+      readonly mode?: "enforce" | "shadow";
+      readonly checkouts?: ReadonlyArray<string>;
+      readonly busy?: ReadonlyArray<readonly [ThreadId, OrchestrationV2AppThread]>;
+      readonly seats?: number;
+      /** The state of each repository's main; one that is not named is unknown. */
+      readonly main?: Readonly<Record<string, string>>;
+      /** Collects the repositories whose main is read. */
+      readonly asked?: Array<string>;
+      readonly statfs?: HostResources.StatFs;
+      readonly turnCommands?: ReadonlyArray<ProjectionTurnCommandCheckout>;
+    }) =>
+      makeAdmissionLayer({
+        threads: new Map([chat, busyHere, busyOther]),
+        activeWorkspaces: turning(busy),
+        resumeCheckouts: new Map([[chatId, checkouts]]),
+        options: { limit: 1 },
+        useDefaultAdmissionMode: true,
+        ...input,
+      }).pipe(
+        Layer.provide(gateSettings(mode, seats)),
+        Layer.provide(recordingMainChecks(main, asked)),
+      );
+    const admission = RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+    const check = (request: RepoConcurrencyAdmission.RepoConcurrencyCheckInput) =>
+      admission.use((service) => service.check(request));
+
+    it.effect("waits for a slot where its commands run", () =>
+      Effect.gen(function* () {
+        const full = machine({ busy: [busyOther] });
+        const refused = yield* check(wake).pipe(Effect.provide(full));
+        assert.deepInclude(refused, { allowed: false, repoKey: OTHER_REPO });
+        const reserved = yield* admission
+          .use((service) => service.withReservation(wake, () => Effect.void))
+          .pipe(Effect.provide(full));
+        assert.isFalse(reserved.admitted);
+        assert.isTrue((yield* check(wake).pipe(Effect.provide(machine({})))).allowed);
+      }),
+    );
+
+    it.effect("still waits for a slot at its root, where its turn starts", () =>
+      Effect.gen(function* () {
+        const refused = yield* check(wake).pipe(Effect.provide(machine({ busy: [busyHere] })));
+        assert.deepInclude(refused, { allowed: false, repoKey: ROOT_REPO });
+      }),
+    );
+
+    it.effect("starts beside a full repository it does not work in", () =>
+      Effect.gen(function* () {
+        for (const checkouts of [[], [`/workspace/${TARGET_PROJECT_ID}`], ["/wt/codeship-work"]]) {
+          const decision = yield* check(wake).pipe(
+            Effect.provide(machine({ checkouts, busy: [busyOther] })),
+          );
+          assert.isTrue(decision.allowed);
+        }
+      }),
+    );
+
+    it.effect("keeps a slot in both repositories from other starts until its turn runs", () =>
+      Effect.gen(function* () {
+        const started = yield* admission
+          .use((service) =>
+            service.withReservation(wake, () =>
+              Effect.all([
+                service.check({ projectId: TARGET_PROJECT_ID }),
+                service.check({ projectId: OTHER_PROJECT_ID }),
+              ]),
+            ),
+          )
+          .pipe(Effect.provide(machine({})));
+        assert.isTrue(started.admitted);
+        if (started.admitted)
+          assert.deepEqual(
+            started.value.map((decision) => decision.allowed),
+            [false, false],
+          );
+      }),
+    );
+
+    it.effect("reads the main it works on, not the one of the root it starts from", () =>
+      Effect.gen(function* () {
+        const decide = (
+          main: Readonly<Record<string, string>>,
+          options: Omit<Parameters<typeof machine>[0], "main" | "mode"> = {},
+        ) => check(wake).pipe(Effect.provide(machine({ mode: "enforce", main, ...options })));
+        const asked: Array<string> = [];
+        const rootRed = { [ROOT_REPO]: "FAILURE", [OTHER_REPO]: "SUCCESS" };
+        const otherRed = { [ROOT_REPO]: "SUCCESS", [OTHER_REPO]: "FAILURE" };
+
+        assert.isTrue((yield* decide(rootRed, { asked })).allowed);
+        assert.deepEqual(asked, [OTHER_REPO]);
+        assert.deepInclude(yield* decide(otherRed), {
+          gateFailure: "main_red",
+          repoKey: OTHER_REPO,
+        });
+        // Freed seats do not turn that main green, so a full machine still names it; the root's
+        // red main is not what a full machine keeps it from.
+        assert.deepInclude(yield* decide(otherRed, { seats: 1, busy: [busyHere] }), {
+          gateFailure: "main_red",
+          repoKey: OTHER_REPO,
+        });
+        assert.equal(
+          (yield* decide(rootRed, { seats: 1, busy: [busyHere] })).gateFailure,
+          "machine_full",
+        );
+        // Working at the root as well, it needs both mains.
+        for (const checkouts of [
+          [OTHER_CHECKOUT, `/workspace/${TARGET_PROJECT_ID}`],
+          [OTHER_CHECKOUT, "/wt/fork-only-work"],
+          [],
+        ]) {
+          assert.deepInclude(yield* decide(rootRed, { checkouts }), {
+            gateFailure: "main_red",
+            repoKey: ROOT_REPO,
+          });
+        }
+      }),
+    );
+
+    it.effect("waits for no checkout whose folder is gone", () =>
+      Effect.gen(function* () {
+        const statfs =
+          (code: string): HostResources.StatFs =>
+          async (path) => {
+            if (path === OTHER_CHECKOUT) throw Object.assign(new Error(code), { code });
+            return { blocks: 2 * GIB, bsize: 1, bavail: GIB };
+          };
+        const wakeWith = (code: string, options: Parameters<typeof machine>[0]) =>
+          check(wake).pipe(Effect.provide(machine({ ...options, statfs: statfs(code) })));
+        assert.isTrue((yield* wakeWith("ENOENT", { busy: [busyOther] })).allowed);
+        assert.deepInclude(
+          yield* wakeWith("ENOENT", { mode: "enforce", main: { [ROOT_REPO]: "FAILURE" } }),
+          { gateFailure: "main_red", repoKey: ROOT_REPO },
+        );
+        // A drive that fails to answer does not say the folder is gone.
+        assert.isFalse((yield* wakeWith("EIO", { busy: [busyOther] })).allowed);
+      }),
+    );
+
+    it.effect("asks for no other slot when it moves into a checkout or only changes intent", () =>
+      Effect.gen(function* () {
+        const full = machine({ busy: [busyOther] });
+        for (const request of [
+          { ...firstCommand, checkoutPath: "/wt/codeship-work" },
+          { ...wake, wakeLeavesPassiveIntent: true },
+        ]) {
+          assert.isTrue((yield* check(request).pipe(Effect.provide(full))).allowed);
+        }
+      }),
+    );
+
+    it.effect("lets an older start waiting for either repository go first", () =>
+      Effect.gen(function* () {
+        const yieldingTo = (repoKey: string | null, options: Parameters<typeof machine>[0]) =>
+          admission
+            .use((service) =>
+              service.withReservation(
+                wake,
+                () => Effect.void,
+                (decision) => Effect.succeed(decision.repoKey === repoKey),
+              ),
+            )
+            .pipe(Effect.provide(machine(options)));
+        for (const repoKey of [ROOT_REPO, OTHER_REPO]) {
+          const result = yield* yieldingTo(repoKey, {});
+          assert.isFalse(result.admitted);
+          assert.deepInclude(result.decision, { allowed: true, repoKey });
+        }
+        assert.isTrue((yield* yieldingTo(null, {})).admitted);
+        // With no repository slots, an older start at the root can only wait for its red main.
+        const rootRed = { [ROOT_REPO]: "FAILURE", [OTHER_REPO]: "SUCCESS" };
+        const enforced = { mode: "enforce", main: rootRed } as const;
+        assert.isTrue((yield* yieldingTo(ROOT_REPO, enforced)).admitted);
+        assert.isFalse((yield* yieldingTo(OTHER_REPO, enforced)).admitted);
+      }),
+    );
+
+    it.effect("is never woken on a snapshot that refuses its first command", () =>
+      Effect.gen(function* () {
+        const woken: Array<string> = [];
+        for (const mode of ["shadow", "enforce"] as const)
+          for (const busy of [[], [busyHere], [busyOther], [busyHere, busyOther]])
+            for (const seats of [0, 1, 2, 3])
+              for (const red of [[], [ROOT_REPO], [OTHER_REPO], [ROOT_REPO, OTHER_REPO]]) {
+                const [wakes, runs] = yield* Effect.all([check(wake), check(firstCommand)]).pipe(
+                  Effect.provide(
+                    machine({
+                      mode,
+                      busy,
+                      seats,
+                      main: Object.fromEntries(red.map((repo) => [repo, "FAILURE"])),
+                    }),
+                  ),
+                );
+                const names = busy.map(([id]) => id).join("+");
+                const snapshot = `${mode} busy:${names} seats:${seats} red:${red.join("+")}`;
+                if (wakes.allowed) woken.push(snapshot);
+                assert.isTrue(!wakes.allowed || runs.allowed, snapshot);
+              }
+        // Otherwise a wake that is always held would pass.
+        assert.isAbove(woken.filter((snapshot) => snapshot.startsWith("shadow")).length, 0);
+        assert.isAbove(woken.filter((snapshot) => snapshot.startsWith("enforce")).length, 0);
+      }),
+    );
   });
 
   it.effect("checks a woken chat at its project's root where it falls back to, its root", () =>

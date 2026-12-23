@@ -247,15 +247,36 @@ function makeProbePool(statfs: StatFs) {
 
 const diskProbes = new WeakMap<StatFs, ReturnType<typeof makeProbePool>>();
 
-/** Free space on the nearest existing directory's drive, or null if unavailable within a second. */
-export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
+function probePoolOf(statfs: StatFs) {
   const probe = diskProbes.get(statfs) ?? makeProbePool(statfs);
   diskProbes.set(statfs, probe);
+  return probe;
+}
+
+const isMissingPath = ({ cause }: DiskSpaceCheckError) =>
+  cause instanceof Error && "code" in cause && cause.code === "ENOENT";
+
+/** Whether a folder is known to be gone. A slow or failing drive does not say so. */
+export const makeMissingFolderCheck = Effect.gen(function* () {
+  const probe = probePoolOf(yield* WorkspaceStatFs);
+  return (path: string): Effect.Effect<boolean> =>
+    probe(path).pipe(
+      Effect.as(false),
+      Effect.timeout("1 second"),
+      Effect.catchTags({
+        DiskSpaceCheckError: (error) => Effect.succeed(isMissingPath(error)),
+        TimeoutError: () => Effect.succeed(false),
+      }),
+    );
+});
+
+/** Free space on the nearest existing directory's drive, or null if unavailable within a second. */
+export function makeDiskSpaceReader(statfs: StatFs = NodeFSP.statfs) {
+  const probe = probePoolOf(statfs);
   const read = (path: string, dirname?: Path.Path["dirname"]): ReturnType<typeof probe> =>
     probe(path).pipe(
       Effect.catch((error) => {
-        const cause = error.cause;
-        if (dirname && cause instanceof Error && "code" in cause && cause.code === "ENOENT") {
+        if (dirname && isMissingPath(error)) {
           const parent = dirname(path);
           if (parent !== path) return read(parent, dirname);
         }

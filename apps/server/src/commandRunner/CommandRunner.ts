@@ -3892,6 +3892,12 @@ const make = Effect.gen(function* () {
                   if (recordedRow._tag === "Failure") {
                     return yield* unstarted(couldNotStart(recordedRow.failure.message));
                   }
+                  // Its work goes on here, so what an earlier turn was refused is settled.
+                  yield* sql`
+                    DELETE FROM command_slot_refusals
+                    WHERE thread_id = ${row.thread_id}
+                      AND (checkout_path = ${row.cwd} OR run_id <> ${row.run_id})
+                  `.pipe(Effect.ignore({ log: true }));
                   if (startEnv === undefined) {
                     queue.push(row);
                     return undefined;
@@ -3923,6 +3929,12 @@ const make = Effect.gen(function* () {
         () => start,
       );
       if (moved.admitted) return moved.value;
+      // The chat's next wake waits for room here instead of starting a turn only to be refused.
+      yield* sql`
+        INSERT INTO command_slot_refusals (thread_id, checkout_path, run_id)
+        VALUES (${scope.thread.threadId}, ${slotMove}, ${parentRun.id})
+        ON CONFLICT (thread_id, checkout_path) DO UPDATE SET run_id = excluded.run_id
+      `.pipe(Effect.ignore({ log: true }));
       // Memory sampled again under the admission lock can run short after this command's check.
       const shortage = moved.decision.memoryShortage;
       if (shortage !== undefined) {

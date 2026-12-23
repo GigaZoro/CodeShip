@@ -125,6 +125,8 @@ export interface ReadLocalCapacityDeps extends SlotRepositoryDeps {
   readonly wakeThreadId?: ThreadId | undefined;
   /** The checkout the woken thread is admitted into when it has no worktree of its own. */
   readonly wakeCheckoutPath?: string | null | undefined;
+  /** Where the woken thread's own unfinished work continues; see {@link SlotWake}. */
+  readonly wakeResumeCheckouts?: ReadonlyArray<string> | undefined;
   /** Whether the woken thread leaves a passive intent, so it is counted as implementation work. */
   readonly wakeLeavesPassiveIntent?: boolean | undefined;
   /**
@@ -327,6 +329,8 @@ export const resolveSlotRepository = Effect.fn("MachinePlacement.resolveSlotRepo
 export interface SlotWake {
   readonly threadId: ThreadId;
   readonly checkoutPath?: string | null | undefined;
+  /** Where a root chat's first commands will run. It needs a slot there, and holds none yet. */
+  readonly resumeCheckouts?: ReadonlyArray<string> | undefined;
 }
 
 const keysOfRepository = ({ identity }: SlotRepository): ReadonlyArray<string> =>
@@ -339,7 +343,7 @@ const includesAll = (keys: ReadonlyArray<string>, of: ReadonlyArray<string>) =>
  * Resolves each checkout's repository once per read. A landing unit follows where a thread lives
  * (its worktree or project root); its keys follow where it works: a root chat's open commands' and
  * its active turn's commands' checkouts (its root with none), plus, when it is being woken, the
- * checkout it is admitted into or else its root.
+ * checkouts it goes on working in and the one it is admitted into or else its root.
  */
 export function makeSlotRepositoryResolver(
   deps: SlotRepositoryDeps,
@@ -415,7 +419,13 @@ export function makeSlotRepositoryResolver(
   // Where it works once admitted: a woken root chat also works where it is woken into.
   const checkoutsOf = (thread: Pick<SlotThread, "id" | "worktreePath">) => {
     if (thread.worktreePath != null || thread.id !== wake?.threadId) return heldCheckoutsOf(thread);
-    return [...rootChatCheckoutsOf(thread.id).add(wake.checkoutPath ?? null)];
+    return [
+      ...new Set([
+        ...rootChatCheckoutsOf(thread.id),
+        ...(wake.resumeCheckouts ?? []),
+        wake.checkoutPath ?? null,
+      ]),
+    ];
   };
   const keysOf = (thread: Pick<SlotThread, "id" | "projectId" | "worktreePath">) =>
     keysOfCheckouts(thread.projectId, checkoutsOf(thread));
@@ -870,7 +880,11 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
         wake:
           deps.wakeThreadId === undefined
             ? undefined
-            : { threadId: deps.wakeThreadId, checkoutPath: deps.wakeCheckoutPath },
+            : {
+                threadId: deps.wakeThreadId,
+                checkoutPath: deps.wakeCheckoutPath,
+                resumeCheckouts: deps.wakeResumeCheckouts,
+              },
       });
       // A change waits to land in the repository its landing runs in, not every one its chat checks.
       const landedCheckouts = new Map<ThreadId, Set<string>>();
