@@ -66,6 +66,12 @@ function placeholders(text: string) {
  */
 function entryProblems(key: string, message: SourceMessage, entry: Entry): string[] {
   const problems: string[] = [];
+  // Without {count} in the text, t() has no number to pick a plural form with.
+  if (message.mixed && !placeholders(key).has("count")) {
+    problems.push(
+      `used by both t() and tn() (${[...message.files].join(", ")}); use tn() for both`,
+    );
+  }
   if (message.plural && typeof entry === "string") problems.push("plural message needs forms");
   if (!message.plural && typeof entry !== "string") problems.push("message is not plural");
   const other = placeholders(key);
