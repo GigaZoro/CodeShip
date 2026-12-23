@@ -3,12 +3,13 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
 import { T3_HOME } from "../e2e.config.ts";
+import { isMacPage } from "./mac-page.ts";
 import { runPromise, test, WEB } from "./t3.ts";
 
 test(
   "Editing one inherited shortcut keeps the other shortcut for the same command",
   WEB,
-  async ({ t3, app, screen }) => {
+  async ({ t3, app, browser, screen }) => {
     await t3.project("inherited-shortcuts");
     const keybindingsPath = `${T3_HOME}/userdata/keybindings.json`;
     const original = await runPromise(
@@ -32,11 +33,14 @@ test(
         .waitFor();
 
       await search.fill("Chat: New");
-      const unchanged = screen.getByRole("button", "Edit shortcut for Chat: New: Ctrl+N", {
+      const [kept, edited] = (await isMacPage(browser))
+        ? ["⌘N", "⇧⌘O"]
+        : ["Ctrl+N", "Ctrl+Shift+O"];
+      const unchanged = screen.getByRole("button", `Edit shortcut for Chat: New: ${kept}`, {
         exact: true,
       });
       await unchanged.waitFor();
-      await screen.getByRole("button", "Edit shortcut for Chat: New: Ctrl+Shift+O").tap();
+      await screen.getByRole("button", `Edit shortcut for Chat: New: ${edited}`).tap();
       await screen.getByRole("textbox", "Keybinding for Chat: New", { exact: true }).press("F8");
       await screen.getByRole("button", "Save", { exact: true }).tap();
       await screen

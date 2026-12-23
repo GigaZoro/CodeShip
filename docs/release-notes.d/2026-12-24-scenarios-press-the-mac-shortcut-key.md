@@ -3,3 +3,4 @@
 - Maintainers: web scenarios that open Find, the file picker and other panels by shortcut, or a terminal link by click, now press Cmd on a Mac. They held Ctrl on every system, so a landing from a Mac that ran one of them always failed (AB#9173).
 - Maintainers: a new lint rule, `t3code/no-control-only-shortcut`, reports a scenario or app render test that presses Ctrl alone.
 - Maintainers: the two scenarios that click file links in the terminal print those links themselves, in the bytes GNU `ls --hyperlink` writes. They called that `ls`, which a Mac does not have, so they failed there with no link to click.
+- Maintainers: the scenario that edits a shortcut looks for the label a Mac shows (⌘N, not Ctrl+N), and three scenarios that move the caret with Home or End press Cmd+Left or Cmd+Right on a Mac, where Home and End only scroll.

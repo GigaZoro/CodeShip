@@ -1,6 +1,6 @@
-import { isMacPlatform } from "@t3tools/shared/keybindingMatching";
 import { expect } from "e2e";
 
+import { isMacPage } from "./mac-page.ts";
 import { test, WEB } from "./t3.ts";
 
 test(
@@ -22,8 +22,7 @@ test(
     await input.waitFor();
     await input.focus();
     await browser.keyboard.type("printf 'first\\nsecond\\n'\n");
-    const mac = isMacPlatform(await browser.evaluate<string>("navigator.platform"));
-    await browser.keyboard.press(mac ? "Meta+A" : "Control+Shift+A");
+    await browser.keyboard.press((await isMacPage(browser)) ? "Meta+A" : "Control+Shift+A");
     await browser.locator("canvas.cursor-text").secondaryTap();
     await screen.getByText("Додати до чату", { exact: true }).tap();
 
