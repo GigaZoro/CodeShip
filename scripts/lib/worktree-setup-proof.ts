@@ -21,6 +21,9 @@ const maxProofBytes = 128 * 1024;
 // Bit positions are stored in the proof. Keep this order stable.
 const cacheNames = [".cache", ".vite", ".vite-temp", ".vitest-cache", ".astro"] as const;
 
+/** Whether build and test tools own this entry of an installed folder and can make it again. */
+export const isSetupCache = (name: string) => cacheNames.some((cache) => cache === name);
+
 type CacheSlots = Record<string, number>;
 interface TreeScan {
   modules: Record<string, string>;

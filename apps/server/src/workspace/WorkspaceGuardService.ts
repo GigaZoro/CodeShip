@@ -12,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { IdleInstallBlockedError } from "../../../../scripts/lib/install-worktree-dependencies.ts";
 import * as ServerConfig from "../config.ts";
 import {
   findCaseVariantWorkspaceInDatabase,
@@ -52,6 +53,8 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
   override get message(): string {
     const disk = this.diskFailure;
     if (disk) return disk.detail;
+    // Only the path tells the user what to move.
+    if (this.cause instanceof IdleInstallBlockedError) return this.cause.message;
     return this.branch === null
       ? `Could not recreate the worktree at ${this.worktreePath}.`
       : `Could not recreate the worktree for branch '${this.branch}' at ${this.worktreePath}.`;
