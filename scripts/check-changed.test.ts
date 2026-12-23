@@ -68,6 +68,7 @@ import {
   spawnVpIsolated,
   splitTests,
   suiteSteps,
+  webScenarioSteps,
   tempDirEnv,
   testStepTimeoutSeconds,
   translationsStepArgs,
@@ -2698,6 +2699,50 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     );
   });
 
+  it.effect("runs web scenarios one step at a time, stops them early, and says which it left", () =>
+    Effect.gen(function* () {
+      const file = (index: number) => `scripts/scenarios/case-${index}.e2e.ts`;
+      const selected = {
+        run: [{ file: file(0), reason: "changed" }],
+        left: Array.from({ length: 12 }, (_, index) => file(index + 1)),
+      };
+      const calls: Array<ReadonlyArray<string>> = [];
+      const plan = (platform: string, scenarios = selected) =>
+        webScenarioSteps(scenarios, platform, 4300, (args) => {
+          calls.push(args);
+          return Effect.succeed({ ok: true, output: "" });
+        });
+
+      const { steps, skipped } = plan("linux");
+      assert.deepStrictEqual(skipped, []);
+      assert.deepStrictEqual(
+        steps.map(({ name, serial, slowTest, timeoutSeconds }) => ({
+          name,
+          serial,
+          slowTest,
+          timeoutSeconds,
+        })),
+        [{ name: "web scenarios (1 files)", serial: true, slowTest: true, timeoutSeconds: 4300 }],
+      );
+      const listed = selected.left.slice(0, 10).join(", ");
+      const result = yield* steps[0]!.run(1, () => {});
+      assert.deepStrictEqual(result.note, [
+        `${file(0)}: changed`,
+        `left to the daily run, past the limit: ${listed} and 2 more`,
+      ]);
+      assert.deepStrictEqual(
+        calls.map((args) => args.at(-1)),
+        ["scenarios/case-0.e2e.ts"],
+      );
+
+      assert.deepStrictEqual(plan("win32", { ...selected, left: [file(1)] }), {
+        steps: [],
+        skipped: [`web scenarios skipped on Windows: ${file(0)}, ${file(1)}`],
+      });
+      assert.deepStrictEqual(plan("win32", { run: [], left: [] }), { steps: [], skipped: [] });
+    }),
+  );
+
   it("splits a path list into steps whose arguments fit a Windows command line", () => {
     assert.deepStrictEqual(argumentBatches([], 10), []);
     assert.deepStrictEqual(argumentBatches(["aaaa", "bbbb", "cc", "dddddddddddd", "e"], 10), [
@@ -4563,6 +4608,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/import-targets.ts",
     "scripts/lib/changed-scenarios.ts",
     "scripts/lib/scenario-labels.ts",
+    "scripts/lib/scenario-steps.ts",
     "scripts/lib/scenario-target.ts",
     "scripts/lib/i18n-messages.ts",
     ".github/scripts/ci-changes.cjs",

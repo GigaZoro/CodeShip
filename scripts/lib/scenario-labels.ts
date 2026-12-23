@@ -244,15 +244,12 @@ function collectScenarioFixtureTexts(source: ts.SourceFile): string[] {
   return fixtures;
 }
 
-/** Exact literal locator labels and `/settings/...` routes referenced by one scenario file. */
-export function extractScenarioReferences(fileName: string, text: string): ScenarioReferences {
-  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false);
-  const fixtureTexts = collectScenarioFixtureTexts(source);
+/** Every literal name the locators under `node` look for, and each `/settings/...` route opened. */
+export function readScenarioReferences(root: ts.Node): ScenarioReferences {
   const labels = new Map<string, ScenarioLabelReference>();
   const settingsRoutes = new Set<string>();
   const recordLabel = (label: string, exact: boolean) => {
     if (!HAS_LETTER.test(label)) return;
-    if (fixtureTexts.some((fixture) => matchesFixtureText(fixture, label))) return;
     labels.set(`${exact ? "1" : "0"}\u0000${label}`, { text: label, exact });
   };
 
@@ -284,13 +281,26 @@ export function extractScenarioReferences(fileName: string, text: string): Scena
     }
     ts.forEachChild(node, visit);
   };
-  visit(source);
+  visit(root);
   return {
     labels: [...labels.values()].toSorted(
       (left, right) =>
         left.text.localeCompare(right.text, "en") || Number(right.exact) - Number(left.exact),
     ),
     settingsRoutes: [...settingsRoutes].toSorted(),
+  };
+}
+
+/** One scenario file's literal references, without the names it gives its own test data. */
+export function extractScenarioReferences(fileName: string, text: string): ScenarioReferences {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, false);
+  const fixtureTexts = collectScenarioFixtureTexts(source);
+  const { labels, settingsRoutes } = readScenarioReferences(source);
+  return {
+    labels: labels.filter(
+      (label) => !fixtureTexts.some((fixture) => matchesFixtureText(fixture, label.text)),
+    ),
+    settingsRoutes,
   };
 }
 
@@ -525,6 +535,7 @@ export function findUpstreamScenarioDrift(input: {
   );
 }
 
+/** The references of every scenario and of every file of steps they share. */
 function readScenarioFiles(
   root: string,
   scenariosDir = SCENARIOS_DIR,
@@ -541,7 +552,7 @@ function readScenarioFiles(
         if (entry.name !== "node_modules") walk(absPath);
         continue;
       }
-      if (!entry.isFile() || !entry.name.endsWith(".e2e.ts")) continue;
+      if (!entry.isFile() || !/(?<!\.test)\.ts$/.test(entry.name)) continue;
       const relPath = NodePath.relative(root, absPath).replaceAll("\\", "/");
       const refs = extractScenarioReferences(absPath, NodeFS.readFileSync(absPath, "utf8"));
       entries.push({ file: relPath, ...refs });

@@ -257,6 +257,37 @@ describe("repository checks", () => {
     }
   });
 
+  it("fails checkRemovedScenarioLabels when only a step scenarios share uses the renamed label", () => {
+    const { dir, git, write, cleanup } = makeTempRepo();
+    try {
+      const catalog = "packages/client-runtime/src/i18n/locales/uk.ts";
+      write(
+        catalog,
+        'const catalog = { "Add environment": "Додати середовище" };\nexport default catalog;\n',
+      );
+      write(
+        "scripts/scenarios/app-steps.ts",
+        'await screen.getByRole("button", "Add environment").tap();\n',
+      );
+      write(
+        "scripts/scenarios/second-server.test.ts",
+        'screen.getByRole("button", "Add environment");\n',
+      );
+      git("add", ".");
+      git("commit", "-m", "base");
+      const base = git("rev-parse", "HEAD");
+      write(
+        catalog,
+        'const catalog = { "Add machine": "Додати машину" };\nexport default catalog;\n',
+      );
+      expect(checkRemovedScenarioLabels(dir, base).findings).toEqual([
+        { file: "scripts/scenarios/app-steps.ts", label: "Add environment" },
+      ]);
+    } finally {
+      cleanup();
+    }
+  });
+
   it("fails checkRemovedScenarioLabels on Ukrainian catalog drift and ignores seeded fixture content", () => {
     const repo = makeTempRepo();
     try {

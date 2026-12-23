@@ -75,7 +75,7 @@ import { checkNodeRuntime } from "../.github/scripts/check-node-runtime.cjs";
 import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
 import { awakeNow } from "../.github/scripts/awake-clock.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
-import { changedWebScenarios, isWebUiSource } from "./lib/changed-scenarios.ts";
+import { changedWebScenarios, isComparedForScenarios } from "./lib/changed-scenarios.ts";
 import {
   isRepositoryCommandManifest,
   isRepositoryCommandSource,
@@ -1320,11 +1320,6 @@ const CHROMIUM_INSTALLERS = [
   ["server", "apps/server/node_modules/playwright-core/cli.js"],
   ["scenarios", "scripts/node_modules/playwright-core/cli.js"],
 ] as const;
-// scripts/e2e.config.ts gives the app and each of a scenario's two attempts five minutes, so e2e
-// reports what hung before this step is stopped.
-const SCENARIO_ATTEMPT_SECONDS = 300;
-const scenarioStepSeconds = (scenarios: number) =>
-  SCENARIO_ATTEMPT_SECONDS * (1 + 2 * scenarios) + 60;
 export const splitTests = (tests: Iterable<string>) => {
   const all = [...tests];
   return {
@@ -2155,6 +2150,62 @@ export const suiteSteps = (
     slowTest: true,
   }));
 
+const LISTED_SCENARIOS = 10;
+
+/**
+ * The step that runs a change's web scenarios. They run on macOS and Linux only, so on Windows there
+ * is none and `skipped` says what the daily run is left with. `timeoutSeconds` only ends a run e2e
+ * itself lost: scripts/e2e.config.ts limits the app's start and each attempt.
+ */
+export const webScenarioSteps = (
+  scenarios: ReturnType<typeof changedWebScenarios>,
+  platform: string,
+  timeoutSeconds: number,
+  run: (
+    args: ReadonlyArray<string>,
+    collect: (chunk: string) => void,
+  ) => ReturnType<Step<never>["run"]>,
+): { readonly steps: Array<Step<never>>; readonly skipped: Array<string> } => {
+  const files = scenarios.run.map(({ file }) => file);
+  if (files.length === 0) return { steps: [], skipped: [] };
+  const listed = (names: ReadonlyArray<string>) =>
+    names.length > LISTED_SCENARIOS
+      ? `${names.slice(0, LISTED_SCENARIOS).join(", ")} and ${names.length - LISTED_SCENARIOS} more`
+      : names.join(", ");
+  if (platform === "win32") {
+    const skipped = listed([...files, ...scenarios.left]);
+    return { steps: [], skipped: [`web scenarios skipped on Windows: ${skipped}`] };
+  }
+  const note = scenarios.run.map(({ file, reason }) => `${file}: ${reason}`);
+  if (scenarios.left.length > 0) {
+    note.push(`left to the daily run, past the limit: ${listed(scenarios.left)}`);
+  }
+  const args = [
+    "run",
+    "--filter",
+    "@t3tools/scripts",
+    "scenarios",
+    "--target=web",
+    "--retries=1",
+    "--video=retain-on-failure",
+    "--trace=retain-on-failure",
+    ...files.map((file) => file.replace(/^scripts\//, "")),
+  ];
+  return {
+    steps: [
+      {
+        name: `web scenarios (${files.length} files)`,
+        run: (_slots, collect) =>
+          run(args, collect).pipe(Effect.map((result) => ({ ...result, note }))),
+        serial: true,
+        slowTest: true,
+        timeoutSeconds,
+      },
+    ],
+    skipped: [],
+  };
+};
+
 // Without -z, Git quotes a path that holds a quote, backslash, control or non-ASCII character.
 const gitNames = (root: string, objects: string, args: ReadonlyArray<string>) =>
   Effect.flatMap(
@@ -2897,22 +2948,25 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   }
 
-  const uiBefore = yield* Effect.forEach(
-    files.filter(isWebUiSource),
+  const scenarioTextsBefore = yield* Effect.forEach(
+    files.filter(isComparedForScenarios),
     (file) => baseText(file).pipe(Effect.map((text) => [file, text] as const)),
     { concurrency: 8 },
   );
-  const scenarios = changedWebScenarios({
-    changed: files,
-    before: new Map(uiBefore),
-    after: contents,
-  });
-  // Scenarios run on macOS and Linux. The daily run covers a change landed from Windows.
-  const runScenarios = platform !== "win32" && scenarios.run.length > 0;
+  const scenarios = webScenarioSteps(
+    changedWebScenarios({
+      changed: files,
+      before: new Map(scenarioTextsBefore),
+      after: contents,
+    }),
+    platform,
+    explicitTimeout ? timeoutSeconds : testStepMaxSeconds,
+    (args, collect) => vp(args, root, collect),
+  );
 
   // Web and server can pin different Chromium builds. Use each selected app's Playwright CLI.
   const browserApps = new Set(vitestTests.map((file) => BROWSER_TEST.exec(file)?.[1]));
-  if (runScenarios) browserApps.add("scenarios");
+  if (scenarios.steps.length > 0) browserApps.add("scenarios");
   if (files.some(movesRenderBudget)) browserApps.add("web");
   for (const [app, cli] of CHROMIUM_INSTALLERS) {
     if (!browserApps.has(app)) continue;
@@ -3176,39 +3230,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     timeoutSeconds: testStepLimit(vitestTests.length),
   };
 
-  const scenarioStep: Step<never> = {
-    name: `web scenarios (${scenarios.run.length} files)`,
-    run: (_slots, collect) =>
-      vp(
-        [
-          "run",
-          "--filter",
-          "@t3tools/scripts",
-          "scenarios",
-          "--target=web",
-          "--retries=1",
-          "--video=retain-on-failure",
-          "--trace=retain-on-failure",
-          ...scenarios.run.map(({ file }) => file.replace(/^scripts\//, "")),
-        ],
-        root,
-        collect,
-      ).pipe(
-        Effect.map((result) => ({
-          ...result,
-          note: [
-            ...scenarios.run.map(({ file, reason }) => `${file}: ${reason}`),
-            ...(scenarios.left.length > 0
-              ? [`left to the daily run, too many name a label: ${scenarios.left.join(", ")}`]
-              : []),
-          ],
-        })),
-      ),
-    serial: true,
-    slowTest: true,
-    timeoutSeconds: explicitTimeout ? timeoutSeconds : scenarioStepSeconds(scenarios.run.length),
-  };
-
   const steps: Array<Step<never>> = [
     command("release notes", ["exec", "node", ".github/scripts/release-notes.cjs", "check", base]),
     ...(runPatchCheck ? [{ name: "unused patches", run: () => checkPatches }] : []),
@@ -3281,7 +3302,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           },
         ]
       : []),
-    ...(runScenarios ? [scenarioStep] : []),
+    ...scenarios.steps,
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({
@@ -3361,11 +3382,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   if (ciOnly.length > 0) summary.push(`  CI also runs: ${ciOnly.join(", ")}`);
   if (!runPatchCheck) summary.push("  unused patch check skipped: no dependency files changed");
   if (!runKnip) summary.push("  knip skipped: no code or manifest changed");
-  if (scenarios.run.length > 0 && !runScenarios) {
-    summary.push(
-      `  web scenarios skipped on Windows: ${scenarios.run.map(({ file }) => file).join(", ")}`,
-    );
-  }
+  summary.push(...scenarios.skipped.map((line) => `  ${line}`));
   const waitedMs = metrics.slotWaitMs();
   const slotWaitLine = waitedMs >= 50 ? `  slot wait: ${(waitedMs / 1000).toFixed(1)}s` : undefined;
   // A test run keeps the version of each file it loaded first, so its result

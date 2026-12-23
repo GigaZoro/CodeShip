@@ -186,7 +186,7 @@ function check(options: RunOptions) {
   }
   if (scenarioFailed) {
     console.error(
-      "To fix scenario label drift, update the listed scripts/scenarios/*.e2e.ts locators.",
+      "To fix scenario label drift, update the locators in the listed scripts/scenarios files.",
     );
   }
   if (catalogFailed || scenarioFailed) {
