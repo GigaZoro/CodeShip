@@ -33,10 +33,9 @@ import {
   accountsWithRoom,
   autoLimitFailoverTarget,
   failoverLimitedLaunch,
-  limitReach,
-  type LimitReach,
   MIN_FAILOVER_WAIT_MS,
   hasActiveAuthRefreshCooldown,
+  isAutoThread,
   type McpSignIns,
   nextAutoFailoverRoomAt,
   nextCrossProviderRoomAt,
@@ -45,12 +44,13 @@ import {
   readMcpSignIns,
   runLiftsScope,
   modelWithRoom,
+  recoveryReach,
   nextAccountRoomAt,
   recoveryRoomAt,
   routeAccount,
   scheduledFallbackFailoverTarget,
 } from "./AccountRouting.ts";
-import { recoveryMovesLimitedRun } from "./ResumeEligibility.ts";
+import { waitingRunId } from "./ResumeEligibility.ts";
 import {
   boundedCandidates,
   type DispatchRecorder,
@@ -231,30 +231,6 @@ export function limitRecoveryTarget({
   return roomAtMs === null ? null : { selection, roomAtMs };
 }
 
-/**
- * The run of a thread a usage limit stopped, or its provider holds until the reset, while the
- * thread still waits on the account that ran it; null when nothing may continue it automatically.
- */
-function waitingRunId(
-  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
-  nowMs: number,
-): RunId | null {
-  if (
-    (thread.status !== "failed" &&
-      (thread.status !== "running" || thread.heldAttemptId === undefined)) ||
-    thread.lastErrorClass !== "usage_limit" ||
-    thread.pendingRuntimeRequest !== null ||
-    thread.latestRunId === null ||
-    !recoveryMovesLimitedRun(
-      thread,
-      { id: thread.latestRunId, providerInstanceId: thread.latestRunProviderInstanceId },
-      nowMs,
-    )
-  )
-    return null;
-  return thread.latestRunId;
-}
-
 const LIMIT_RESET_RESUME: ProjectionStore.LimitContinuationKind = "limit-reset-resume";
 
 /**
@@ -365,27 +341,6 @@ function failoverSearch({ thread, ...input }: FailoverInput) {
   };
 }
 
-function isAutoThread(
-  thread: Pick<
-    ProjectionStore.ProjectionLimitRecoveryCandidate,
-    "modelSelection" | "autoRouteOwnerRunId"
-  >,
-): boolean {
-  return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
-}
-
-function threadReach(thread: FailoverInput["thread"]): LimitReach {
-  return limitReach(
-    isAutoThread(thread)
-      ? { auto: true, restrictedReview: thread.restrictedReview === true }
-      : {
-          auto: false,
-          delegated: thread.delegated === true,
-          scheduled: thread.scheduledFallbacks,
-        },
-  );
-}
-
 /**
  * Moves a thread stopped or held by a usage limit to an account of its driver with plan usage left,
  * else to another provider's plan usage (a zero-work scheduled run: its saved fallbacks), else to
@@ -418,7 +373,7 @@ export function limitFailoverDecision(input: FailoverInput, switching = true) {
     }
   };
   const autoThread = isAutoThread(input.thread);
-  const reach = threadReach(input.thread);
+  const reach = recoveryReach(input.thread);
   const sameProvider =
     search === null || autoThread
       ? undefined
@@ -1028,7 +983,7 @@ const makeSweep = Effect.gen(function* () {
           );
         const nextFailoverRoomAt = isAutoThread(thread)
           ? nextAutoFailoverRoomAt
-          : threadReach(thread).kind === "any_provider"
+          : recoveryReach(thread).kind === "any_provider"
             ? nextCrossProviderRoomAt
             : null;
         if (switching && nextFailoverRoomAt !== null && waitingRunId(thread, nowMs) !== null) {

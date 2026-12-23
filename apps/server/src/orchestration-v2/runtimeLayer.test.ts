@@ -2585,6 +2585,78 @@ const queueReachInstances = {
   [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
 };
 const spentGemini = { instanceId: antigravityInstanceId, model: "gemini-4-neon" };
+const queueReachProviders = Effect.map(DateTime.now, (now) => {
+  const codex = recoveryProviders(now)[0]!;
+  // Auto takes a model only where it offers this effort.
+  const model = (slug: string) => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "effort",
+          label: "Effort",
+          type: "select" as const,
+          options: [{ id: "xhigh", label: "Extra high" }],
+        },
+      ],
+    },
+  });
+  return [
+    codex,
+    {
+      ...codex,
+      instanceId: claudeInstanceId,
+      driver: claudeDriver,
+      models: [model("claude-opus-5-5"), model(sonnet.model)],
+    },
+    {
+      ...codex,
+      instanceId: spentGemini.instanceId,
+      driver: antigravityDriver,
+      models: [model(spentGemini.model)],
+    },
+  ];
+});
+/** Codex and Antigravity are out of usage; Claude has room. */
+const queueReachLimits = Effect.map(DateTime.now, (now) => {
+  const spent = [
+    {
+      refusedAt: DateTime.formatIso(now),
+      resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+    },
+  ];
+  return new Map([
+    [modelSelection.instanceId, spent],
+    [spentGemini.instanceId, spent],
+  ]);
+});
+const seedFallbackTask = Effect.fn(function* (
+  taskId: ScheduledTaskId,
+  projectId: ProjectId,
+  savedFallback: ModelSelection,
+) {
+  const now = yield* DateTime.now;
+  const sql = yield* SqlClient.SqlClient;
+  const columns = yield* sql<{
+    readonly name: string;
+  }>`PRAGMA table_info(scheduled_tasks)`;
+  if (!columns.some((column) => column.name === "fallback_model_selections_json"))
+    yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
+  yield* sql`
+            INSERT INTO scheduled_tasks (
+              task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
+              model_selection_json, fallback_model_selections_json, runtime_mode, interaction_mode,
+              created_by, creation_source, created_at, updated_at, last_run_status, run_count
+            ) VALUES (
+              ${taskId}, 'Inbox', 'Check inbox', 0, '{"type":"interval","everyMs":3600000}',
+              ${projectId}, '{"type":"project"}', ${JSON.stringify(modelSelection)},
+              ${JSON.stringify([savedFallback])}, 'full-access', 'default', 'user', 'web',
+              ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, 'idle', 1
+            )
+          `;
+});
 for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } of [
   { name: "a chat takes another provider's plan usage", startsOn: "claude-opus-5-5" },
   {
@@ -2622,56 +2694,11 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
           providerInstances: queueReachInstances,
         }).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.map(DateTime.now, (now) => {
-            const codex = recoveryProviders(now)[0]!;
-            // Auto takes a model only where it offers this effort.
-            const model = (slug: string) => ({
-              slug,
-              name: slug,
-              isCustom: false,
-              capabilities: {
-                optionDescriptors: [
-                  {
-                    id: "effort",
-                    label: "Effort",
-                    type: "select" as const,
-                    options: [{ id: "xhigh", label: "Extra high" }],
-                  },
-                ],
-              },
-            });
-            return [
-              codex,
-              {
-                ...codex,
-                instanceId: claudeInstanceId,
-                driver: claudeDriver,
-                models: [model("claude-opus-5-5"), model(sonnet.model)],
-              },
-              {
-                ...codex,
-                instanceId: spentGemini.instanceId,
-                driver: antigravityDriver,
-                models: [model(spentGemini.model)],
-              },
-            ];
-          }),
+          getProviders: queueReachProviders,
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getAutoRoutingConstraints: () => Effect.undefined,
-          getUsageLimitedProviderInstances: () =>
-            Effect.map(DateTime.now, (now) => {
-              const spent = [
-                {
-                  refusedAt: DateTime.formatIso(now),
-                  resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
-                },
-              ];
-              return new Map([
-                [modelSelection.instanceId, spent],
-                [spentGemini.instanceId, spent],
-              ]);
-            }),
+          getUsageLimitedProviderInstances: () => queueReachLimits,
         }),
         Layer.mock(ProviderMcp.ProviderMcp)({
           listLoaded: () => Effect.succeedNone,
@@ -2701,24 +2728,7 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
         });
         const taskId = ScheduledTaskId.make(`${threadId}:task`);
         if (savedFallback) {
-          const sql = yield* SqlClient.SqlClient;
-          const columns = yield* sql<{
-            readonly name: string;
-          }>`PRAGMA table_info(scheduled_tasks)`;
-          if (!columns.some((column) => column.name === "fallback_model_selections_json"))
-            yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
-          yield* sql`
-            INSERT INTO scheduled_tasks (
-              task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
-              model_selection_json, fallback_model_selections_json, runtime_mode, interaction_mode,
-              created_by, creation_source, created_at, updated_at, last_run_status, run_count
-            ) VALUES (
-              ${taskId}, 'Inbox', 'Check inbox', 0, '{"type":"interval","everyMs":3600000}',
-              ${projectId}, '{"type":"project"}', ${JSON.stringify(modelSelection)},
-              ${JSON.stringify([savedFallback])}, 'full-access', 'default', 'user', 'web',
-              ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, 'idle', 1
-            )
-          `;
+          yield* seedFallbackTask(taskId, projectId, savedFallback);
         }
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -2808,6 +2818,152 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
     );
   });
 }
+
+it.layer(layerTest)("a run its provider holds at a limit", (it) => {
+  it.effect.each([
+    ["takes its saved fallback, so the notice hides", sonnet, false],
+    ["waits for its saved fallback, so the notice offers a choice", spentGemini, true],
+  ] as const)("%s, whatever is queued behind it", ([name, savedFallback, waits]) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make(`held-reach-${savedFallback.model}`);
+      const projectId = ProjectId.make(`${threadId}:project`);
+      const taskId = ScheduledTaskId.make(`${threadId}:task`);
+      const now = yield* DateTime.now;
+      yield* seedProject({
+        projectId,
+        title: name,
+        workspaceRoot: process.cwd(),
+        defaultModelSelection: null,
+        createdAt: DateTime.formatIso(now),
+      });
+      yield* seedFallbackTask(taskId, projectId, savedFallback);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`${threadId}:create`),
+        threadId,
+        projectId,
+        title: "Held at a limit",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const send = (key: string, message: object) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:${key}`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:${key}`),
+          text: key,
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+          ...message,
+        });
+      yield* send("scheduled", { scheduledTaskId: taskId });
+      const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:running`),
+            type: "run.updated",
+            threadId,
+            occurredAt: now,
+            payload: { ...run!, status: "running", startedAt: now },
+          },
+          {
+            id: EventId.make(`${threadId}:held`),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`${threadId}:held`),
+              type: "error",
+              threadId,
+              runId: run!.id,
+              nodeId: run!.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: "running",
+              title: "Usage limit reached",
+              startedAt: now,
+              completedAt: null,
+              updatedAt: now,
+              failure: {
+                class: "usage_limit",
+                message: "Plan limit reached.",
+                code: "usageLimitExceeded",
+                retryable: null,
+                resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+              },
+            },
+          },
+        ],
+      });
+      yield* send("typed", {
+        modelSelection: sonnet,
+        dispatchMode: { type: "queue_after_active" },
+      });
+
+      const switching = { failoverLimitedThreads: true, providerInstances: queueReachInstances };
+      const recordedLimits = yield* queueReachLimits;
+      const [candidate] = (yield* projections.getLimitRecoveryCandidates({
+        now,
+        autoResume: false,
+        snooze: false,
+        waiting: true,
+      })).filter((row) => row.id === threadId);
+      const move = limitFailoverCommand({
+        thread: candidate!,
+        settings: { ...DEFAULT_SERVER_SETTINGS, ...switching },
+        providers: yield* queueReachProviders,
+        recordedLimits,
+        mcpSignInsNeeded: new Map(),
+        nowMs: DateTime.toEpochMillis(now),
+      });
+      const shown = yield* AccountRouting.pipe(
+        Effect.flatMap((routing) => routing.threadLimitStand(threadId)),
+        Effect.provide(
+          accountRoutingLayer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ServerSettings.layerTest(switching).pipe(Layer.orDie),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: queueReachProviders,
+                }),
+                Layer.succeed(ProjectionStore.ProjectionStoreV2, {
+                  ...projections,
+                  getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
+                }),
+                Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+              ),
+            ),
+          ),
+        ),
+      );
+      assert.deepEqual(
+        {
+          moves: move?.type === "message.dispatch" ? move.modelSelection?.instanceId : undefined,
+          offered: shown?.alternatives.map(({ instanceId }) => instanceId),
+        },
+        waits
+          ? { moves: undefined, offered: [claudeInstanceId] }
+          : { moves: claudeInstanceId, offered: undefined },
+      );
+    }),
+  );
+});
 
 it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
   const seedFailingRollbackThread = (name: string) =>

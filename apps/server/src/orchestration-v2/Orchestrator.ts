@@ -4360,7 +4360,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           settings.autoResumeLimitedThreads &&
           !limitRecoveryDeclined(projection.thread.limitRecovery, failedRun.id) &&
           (yield* projectionStore.getLimitRecoveryCandidates({
-            failedThreadId: threadId,
+            threadId,
             now: nowForLimits ?? (yield* DateTime.now),
             autoResume: true,
             snooze: settings.snoozeLimitedThreads,

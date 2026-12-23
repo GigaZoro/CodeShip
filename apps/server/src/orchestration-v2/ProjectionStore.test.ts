@@ -13041,6 +13041,39 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("reads the limited run of one chat among several", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadIds = yield* Effect.forEach(["limited-one", "limited-two"], (name) =>
+        addRolledBackRecoveryCandidate(name),
+      );
+      yield* Effect.addFinalizer(() =>
+        sql`DELETE FROM orchestration_v2_projection_turn_items WHERE ${sql.in("thread_id", threadIds)}`.pipe(
+          Effect.orDie,
+        ),
+      );
+      for (const threadId of threadIds)
+        yield* applyFailedRunChain(threadId, [
+          { key: "limited", providerInstanceId, failure: usageLimitFailure },
+        ]);
+      const now = yield* DateTime.now;
+      for (const threadId of threadIds) {
+        const candidates = yield* store.getLimitRecoveryCandidates({
+          now,
+          autoResume: true,
+          snooze: false,
+          waiting: true,
+          threadId,
+        });
+        assert.deepEqual(
+          candidates.map((candidate) => candidate.latestRunId),
+          [RunId.make(`run:${threadId}:limited`)],
+        );
+      }
+    }),
+  );
+
   it.effect("a limited Auto chat keeps the tier its own run, else its first run, asked for", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;

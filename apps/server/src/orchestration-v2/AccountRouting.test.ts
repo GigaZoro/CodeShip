@@ -25,7 +25,14 @@ import { codexRateLimitsToLimits } from "../provider/codexUsageLimits.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { assert, describe, it } from "@effect/vitest";
-import { MessageId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  MessageId,
+  NodeId,
+  ProjectId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_MODEL } from "@t3tools/contracts/model";
 import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
@@ -3206,32 +3213,57 @@ describe("a thread whose provider has no account with room", () => {
     ) => threadLimitStand(input(limited, overrides));
 
     const limitedRun = RunId.make("run:limited");
-    /** The stand of a stored chat whose scheduled run may only move to `savedFallback`, by default out too. */
+    type Candidate = ProjectionStore.ProjectionLimitRecoveryCandidate;
+    /**
+     * The stand of a stored chat on `codexMain` with a message for `codexSpare` queued last.
+     * `recovery` changes the limited run recovery lists for it, by default one a task started that
+     * may only move to `codexSpare`; null when recovery lists none.
+     */
     const storedStand = Effect.fn(function* (
-      run: Pick<OrchestrationV2ThreadShell, "activeRunId" | "latestRunId" | "lastErrorClass"> &
-        Partial<OrchestrationV2ThreadShell>,
+      recovery: Partial<Candidate> | null,
       overrides: Parameters<typeof input>[1] = {},
-      savedFallback: ModelSelection = { instanceId: codexSpare, model: codexModel },
+      lineage: Partial<OrchestrationV2ThreadShell["lineage"]> = {},
     ) {
       yield* TestClock.setTime(nowMs);
-      const asked: Array<RunId> = [];
       const { providers, recordedLimits, runtimeMode, selection, settings } = input(
         codexOut,
         overrides,
       );
-      const shell = {
+      const thread = {
+        id: ThreadId.make("thread:stored"),
         projectId,
         runtimeMode,
         modelSelection: selection,
         providerInstanceId: selection.instanceId,
-        latestRunModelSelection: selection,
         archivedAt: null,
         settledOverride: null,
-        lineage: { parentThreadId: null, relationshipToParent: null },
-        ...run,
+        pendingRuntimeRequest: null,
+        limitRecovery: null,
+        snoozedUntil: null,
+        updatedAt: DateTime.makeUnsafe(nowMs),
       };
-      const shown = yield* AccountRouting.AccountRouting.pipe(
-        Effect.flatMap((routing) => routing.threadLimitStand(ThreadId.make("thread:stored"))),
+      const queued = { instanceId: codexSpare, model: codexModel };
+      const shell = {
+        ...thread,
+        activeRunId: null,
+        latestRunId: RunId.make("run:queued"),
+        latestRunModelSelection: queued,
+        lastErrorClass: null,
+        lineage: { parentThreadId: null, relationshipToParent: null, ...lineage },
+      };
+      const candidate: Candidate = {
+        ...thread,
+        status: "failed",
+        lastErrorClass: "usage_limit",
+        latestRunId: limitedRun,
+        latestRunProviderInstanceId: selection.instanceId,
+        usageLimitResetAt: mainReset,
+        latestRunCompletedAt: thread.updatedAt,
+        scheduledFallbacks: { selections: [queued], workDone: false },
+        ...recovery,
+      };
+      return yield* AccountRouting.AccountRouting.pipe(
+        Effect.flatMap((routing) => routing.threadLimitStand(thread.id)),
         Effect.provide(
           AccountRouting.layer.pipe(
             Layer.provide(
@@ -3246,14 +3278,11 @@ describe("a thread whose provider has no account with room", () => {
                 Layer.mock(ProjectionStore.ProjectionStoreV2)({
                   getThreadShell: () => Effect.succeed(shell as OrchestrationV2ThreadShell),
                   getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
-                  getScheduledRunFallbacks: (_, runId) =>
-                    Effect.sync(() => {
-                      asked.push(runId);
-                      return {
-                        selections: [savedFallback],
-                        workDone: false,
-                      };
-                    }),
+                  // Recovery reads stops that still wait for a reset only when asked.
+                  getLimitRecoveryCandidates: ({ threadId, waiting }) =>
+                    Effect.succeed(
+                      recovery !== null && threadId === thread.id && waiting ? [candidate] : [],
+                    ),
                 }),
                 Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
               ),
@@ -3261,7 +3290,6 @@ describe("a thread whose provider has no account with room", () => {
           ),
         ),
       );
-      return { asked, shown };
     });
 
     it("shows no limit when another provider's plan usage takes the chat's next turn", () => {
@@ -3323,26 +3351,12 @@ describe("a thread whose provider has no account with room", () => {
     });
 
     it.effect.each([
-      ["stopped", { activeRunId: null, latestRunId: limitedRun, lastErrorClass: "usage_limit" }],
-      ["held", { activeRunId: limitedRun, latestRunId: limitedRun, lastErrorClass: null }],
-    ] as const)("reads the saved fallbacks of a %s scheduled run", ([, shell]) =>
+      ["stopped", {}],
+      ["held", { status: "running", heldAttemptId: RunAttemptId.make("attempt:held") }],
+    ] as const)("keeps a %s scheduled run to its saved fallbacks", ([, recovery]) =>
       Effect.gen(function* () {
-        const { asked, shown } = yield* storedStand(shell, { funding: "included" });
-        assert.deepEqual(asked, [limitedRun]);
+        const shown = yield* storedStand(recovery, { funding: "included" });
         assert.isTrue(shown?.alternatives.some(({ instanceId }) => instanceId === primary));
-      }),
-    );
-
-    it.effect("reads no saved fallbacks once the scheduled run ended without a limit", () =>
-      Effect.gen(function* () {
-        const { asked, shown } = yield* storedStand({
-          activeRunId: null,
-          latestRunId: limitedRun,
-          lastErrorClass: null,
-        });
-        assert.deepEqual(asked, []);
-        // The notice answers null when it fails, so only a shown one proves it was worked out.
-        assert.isNotNull(shown);
       }),
     );
 
@@ -3351,15 +3365,10 @@ describe("a thread whose provider has no account with room", () => {
       ["shows the limit of a delegated chat, which keeps its provider", "subagent", true],
     ] as const)("%s", ([, relationshipToParent, waits]) =>
       Effect.gen(function* () {
-        const threadId = ThreadId.make("thread:parent");
-        const { shown } = yield* storedStand(
-          {
-            activeRunId: null,
-            latestRunId: null,
-            lastErrorClass: null,
-            lineage: { rootThreadId: threadId, parentThreadId: threadId, relationshipToParent },
-          },
+        const shown = yield* storedStand(
+          null,
           { funding: "included" },
+          { parentThreadId: ThreadId.make("thread:parent"), relationshipToParent },
         );
         assert.equal(shown !== null, waits);
       }),
@@ -3367,6 +3376,7 @@ describe("a thread whose provider has no account with room", () => {
 
     it.effect.each([
       ["recovery still continues", {}, false],
+      ["recovery does not list", null, true],
       ["was stopped", { latestRunStopRequested: true }, true],
       [
         "keeps auto-resume off",
@@ -3376,18 +3386,13 @@ describe("a thread whose provider has no account with room", () => {
       ["was settled", { settledOverride: "settled" }, true],
       ["was archived", { archivedAt: DateTime.makeUnsafe(nowMs) }, true],
       ["the person snoozed", { snoozedUntil: DateTime.makeUnsafe(nowMs + 3_600_000) }, true],
-      [
-        "ran on an account the chat has left",
-        { latestRunModelSelection: { instanceId: codexSpare, model: codexModel } },
-        true,
-      ],
+      ["ran on an account the chat has left", { latestRunProviderInstanceId: codexSpare }, true],
     ] as const)("judges a scheduled run that %s by what continues it", ([, stop, offersChoice]) =>
       Effect.gen(function* () {
         // Recovery may use a saved fallback whose funding is unconfirmed; a person's message may not.
-        const { shown } = yield* storedStand(
-          { activeRunId: null, latestRunId: limitedRun, lastErrorClass: "usage_limit", ...stop },
-          {},
-          { instanceId: second, model: "claude-opus-5-5" },
+        const selections = [{ instanceId: second, model: "claude-opus-5-5" }];
+        const shown = yield* storedStand(
+          stop && { scheduledFallbacks: { selections, workDone: false }, ...stop },
         );
         assert.equal(shown !== null, offersChoice);
       }),

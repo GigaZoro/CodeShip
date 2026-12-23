@@ -1055,8 +1055,8 @@ export interface ProjectionStoreV2Shape {
     readonly snooze: boolean;
     readonly waiting?: boolean;
     readonly observeStops?: boolean;
-    /** Check only this thread's failed turn before starting its next queued message. */
-    readonly failedThreadId?: ThreadId;
+    /** Read only this thread. */
+    readonly threadId?: ThreadId;
   }) => Effect.Effect<ReadonlyArray<ProjectionLimitRecoveryCandidate>, ProjectionStoreV2Error>;
   /**
    * What the task behind an Auto thread asked Auto for: the constraints `runId` was routed with,
@@ -6557,7 +6557,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             LIMIT 1
           )
           WHERE t.deleted_at IS NULL
-            ${options.failedThreadId === undefined ? sql.literal("") : sql`AND t.thread_id = ${options.failedThreadId}`}
+            ${options.threadId === undefined ? sql.literal("") : sql`AND t.thread_id = ${options.threadId}`}
             -- The sweep runs every scheduler tick. Without this list the latest-run
             -- lookup above sorts every run of every thread, tens of milliseconds
             -- for one long thread; only threads with a usage-limit failure qualify. These are
@@ -6566,7 +6566,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure
               -- Spelled as in 099_BackgroundRecoveryIndexes so the partial index serves it.
               WHERE failure.type = 'error' AND failure.status = 'failed'
-                ${options.failedThreadId === undefined ? sql.literal("") : sql`AND failure.thread_id = ${options.failedThreadId}`}
+                ${options.threadId === undefined ? sql.literal("") : sql`AND failure.thread_id = ${options.threadId}`}
                 AND CASE WHEN json_valid(failure.payload_json) THEN
                   json_extract(failure.payload_json, '$.failure.class') = 'usage_limit'
                   ELSE 0 END
@@ -6660,7 +6660,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               row.completed_at === null ? null : DateTime.makeUnsafe(row.completed_at),
           });
         }
-        if (options.failedThreadId !== undefined || options.waiting !== true) return candidates;
+        if (options.waiting !== true) return candidates;
         // Only account switching and reset credits act on a held turn; the provider resumes it at the
         // reset itself.
         const heldRows = yield* sql<{
@@ -6687,6 +6687,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           -- The first status term matches the live-item partial index.
           WHERE held.status IN ('pending', 'running', 'waiting')
             AND held.status = 'running'
+            ${options.threadId === undefined ? sql.literal("") : sql`AND held.thread_id = ${options.threadId}`}
             AND held.type = 'error'
             AND json_extract(held.payload_json, '$.failure.class') = 'usage_limit'
             AND julianday(json_extract(held.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)})

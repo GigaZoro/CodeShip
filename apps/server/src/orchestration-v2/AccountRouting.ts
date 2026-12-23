@@ -107,7 +107,7 @@ import { forkParked } from "../serverActivation.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as PrepaidCreditSpend from "./PrepaidCreditSpend.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { recoveryMovesLimitedRun } from "./ResumeEligibility.ts";
+import { waitingRunId } from "./ResumeEligibility.ts";
 
 export interface AccountRoutingContext {
   readonly settings: Pick<
@@ -1208,6 +1208,30 @@ export function limitReach(turn: LimitedTurn): LimitReach {
       ? { kind: "own_provider" }
       : { kind: "saved_fallbacks", selections: turn.scheduled.selections };
   return { kind: turn.delegated ? "own_provider" : "any_provider" };
+}
+
+export function isAutoThread(
+  thread: Pick<
+    ProjectionStore.ProjectionLimitRecoveryCandidate,
+    "modelSelection" | "autoRouteOwnerRunId"
+  >,
+): boolean {
+  return thread.modelSelection.quotaAwareAuto === true || thread.autoRouteOwnerRunId !== undefined;
+}
+
+/** Where recovery may move the limited run it works on. */
+export function recoveryReach(
+  thread: ProjectionStore.ProjectionLimitRecoveryCandidate,
+): LimitReach {
+  return limitReach(
+    isAutoThread(thread)
+      ? { auto: true, restrictedReview: thread.restrictedReview === true }
+      : {
+          auto: false,
+          delegated: thread.delegated === true,
+          scheduled: thread.scheduledFallbacks,
+        },
+  );
 }
 
 interface LaunchInput {
@@ -3704,29 +3728,26 @@ export const layer = Layer.effect(
           const providers = yield* providerRegistry.getProviders;
           const settings = yield* serverSettings.getSettings;
           const nowMs = DateTime.toEpochMillis(now);
-          const limitedRunId =
-            shell.activeRunId ??
-            (shell.lastErrorClass === "usage_limit" ? shell.latestRunId : null);
+          // The shell can describe a message queued behind the limited run, so only recovery's own
+          // record says whether it still moves that run. Otherwise the next turn is the person's.
+          const recovering = (yield* projections.getLimitRecoveryCandidates({
+            threadId,
+            now,
+            autoResume: settings.autoResumeLimitedThreads,
+            snooze: settings.snoozeLimitedThreads,
+            waiting: true,
+          })).find((candidate) => waitingRunId(candidate, nowMs) !== null);
           return threadLimitStand({
             selection: shell.modelSelection,
             ...(shell.autoRouteOwnerRunId === undefined ? {} : { autoRouted: true }),
-            reach: limitReach({
-              auto: false,
-              delegated: isDelegatedAppThread(shell),
-              // Only recovery uses the saved fallbacks; a person's message does not.
-              scheduled:
-                limitedRunId !== null &&
-                recoveryMovesLimitedRun(
-                  shell,
-                  {
-                    id: limitedRunId,
-                    providerInstanceId: shell.latestRunModelSelection?.instanceId,
-                  },
-                  nowMs,
-                )
-                  ? yield* projections.getScheduledRunFallbacks(threadId, limitedRunId)
-                  : undefined,
-            }),
+            reach:
+              recovering === undefined
+                ? limitReach({
+                    auto: false,
+                    delegated: isDelegatedAppThread(shell),
+                    scheduled: undefined,
+                  })
+                : recoveryReach(recovering),
             projectId: shell.projectId,
             runtimeMode: shell.runtimeMode,
             settings,
