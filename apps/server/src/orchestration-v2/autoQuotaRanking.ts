@@ -33,6 +33,7 @@ export interface QuotaRow {
   readonly pool: number;
   /** Request-local ordinal for accounts of the same provider. */
   readonly provider: number;
+  /** Jobs Auto gave its account in the last hour. */
   readonly starts: number;
   readonly last: number | null;
   readonly tie: number;
@@ -266,11 +267,17 @@ export function rankQuota(input: QuotaRanking) {
   const expiry = new Map<QuotaRow, number | null>();
   const leastProspective = Math.min(...routes.map((r) => r.prospective ?? Infinity));
   // One turn reads the new week, and other work goes on in the usual order meanwhile. Without
-  // it nothing would learn when that week ends, and all of it could be lost.
+  // it nothing would learn when that week ends, and all of it could be lost. A turn that fails
+  // reads nothing, so one job an hour keeps a broken login from taking all the work.
   const unread = uncertain
     ? []
     : routes.filter(
-        (r) => r.unreadWeek && r.settled && !r.draining && r.prospective === leastProspective,
+        (r) =>
+          r.unreadWeek &&
+          r.settled &&
+          r.starts === 0 &&
+          !r.draining &&
+          r.prospective === leastProspective,
       );
   if (!uncertain) {
     // Final-day plan allowance that would otherwise expire unused comes first,

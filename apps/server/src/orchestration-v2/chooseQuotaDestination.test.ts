@@ -1655,18 +1655,18 @@ it.effect("gives a Claude account the next job once its week has reset unread", 
     yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
       VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
     const busy = { used: 20, resetHours: 100 };
-    const rolledOver = { used: 60, resetHours: -1, readAt: -30 * 60 };
+    const rolledOver = { used: 60, resetHours: -2, readAt: -30 * 60 };
     const pick = (rolled: ClaudeReading) =>
       streamedClaudeAccounts({ busy, rolled }).pipe(
         Effect.flatMap((accounts) => chooseQuotaDestination(contextOf(accounts), "interactive")),
       );
     const first = { selection: { instanceId: "rolled" }, reason: "available_capacity" };
     const other = { selection: { instanceId: "busy" } };
-    // One hour into the new week, after a used-up week, and with the session meter still live.
+    // Two hours into the new week, after a used-up week, and with the session meter still live.
     for (const rolled of [
       rolledOver,
       { ...rolledOver, used: 100 },
-      { ...rolledOver, readAt: -90, sessionEndsAt: 90 },
+      { ...rolledOver, readAt: -150, sessionEndsAt: 90 },
     ]) {
       const chosen = yield* pick(rolled);
       expect(chosen).toMatchObject({ kind: "selected", decision: { ...first, resetsAt: null } });
@@ -1703,8 +1703,15 @@ it.effect("gives a Claude account the next job once its week has reset unread", 
     // A turn ends after its last reading. That one belongs to the week that is over.
     yield* saveRun("last-week", "completed", -30 * 60 - 5, -30 * 60 + 5);
     expect(yield* pick(rolledOver)).toMatchObject({ kind: "selected", decision: first });
+    // A turn can also end before it reads anything. A login that fails every turn must not
+    // take all the work, so it gets one job an hour.
+    yield* saveRun("failed", "failed", -80, -79);
+    expect(yield* pick(rolledOver)).toMatchObject({ kind: "selected", decision: first });
+    yield* saveRun("failed-again", "failed", -20, -19);
+    expect(yield* pick(rolledOver)).toMatchObject({ kind: "selected", decision: other });
+    yield* sql`DELETE FROM orchestration_v2_projection_runs WHERE run_id = 'failed-again'`;
     // One job is enough to read the new week, so the others go on in reset order.
-    yield* saveRun("reads-it", "running", -2, null);
+    yield* saveRun("reads-it", "running", -70, null);
     expect(yield* pick(rolledOver)).toMatchObject({ kind: "selected", decision: other });
     // Its reading decides from here: six days left, so the sooner reset goes first.
     expect(yield* pick({ used: 1, resetHours: 167, readAt: -1 })).toMatchObject({
