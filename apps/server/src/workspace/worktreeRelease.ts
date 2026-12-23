@@ -2442,12 +2442,6 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
       progress.near = batchSample;
       const results = yield* Effect.tryPromise({
         try: (signal) => {
-          const directories: Array<{
-            source: string;
-            target: string;
-            relative: string;
-            stat: NodeFS.BigIntStats;
-          }> = [];
           const work = allCompleted(
             batch.map(async (name) => {
               const relative = normalizeRelative(name);
@@ -2512,7 +2506,6 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                     remedy: `Check permissions and free space in the T3 home release directory and ${retrySame}.`,
                   });
                 }
-                directories.push({ source, target, relative, stat: original });
                 const children = await checkoutStep("read directory", relative, () =>
                   NodeFSP.readdir(source),
                 );
@@ -2536,6 +2529,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                 }
                 return {
                   relative,
+                  directory: { source, target, relative, stat: original },
                   children: children.map((child) => {
                     if (child.toLowerCase() === ".git") {
                       throw nestedRepositoryIssue(relative, retryClear);
@@ -2598,7 +2592,9 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
               });
               return { relative, children: [] as string[] };
             }),
-          ).then(async (children) => {
+          ).then(async (entries) => {
+            // In the batch's order, so that a refusal names the same folder on every retry.
+            const directories = entries.flatMap(({ directory }) => directory ?? []);
             await verifySavedDirectories(platform, cwd, saved, directories, signal, saveIgnored);
             if (platform !== "win32") {
               await allCompleted(
@@ -2656,7 +2652,7 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
                 }),
               );
             }
-            return children;
+            return entries;
           });
           if (capture)
             capture.pending = work.then(

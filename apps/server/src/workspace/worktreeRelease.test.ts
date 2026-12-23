@@ -91,7 +91,15 @@ vi.mock("node:child_process", async (importOriginal) => {
       [promisify.custom]: (...args: Parameters<typeof run>) => {
         const [file, program, options] = args;
         const [isolated, noSite, command, source, spec, ...rest] = program ?? [];
-        if (file !== "/usr/bin/python3" || !isolated || !noSite || !command || !source || !spec)
+        // Tests also run python3 themselves, without the inspector's -S.
+        if (
+          file !== "/usr/bin/python3" ||
+          noSite !== "-S" ||
+          !isolated ||
+          !command ||
+          !source ||
+          !spec
+        )
           return run(...args);
         const selection = JSON.parse(spec) as InspectorSpec;
         const failure = inspector.failure(selection);
@@ -113,9 +121,17 @@ vi.mock("node:child_process", async (importOriginal) => {
 const disk = vi.hoisted(() => ({
   /** The error Node reports for a new folder, or undefined to create it. */
   refusal: (_folder: string): NodeJS.ErrnoException | undefined => undefined,
+  /** What a new folder waits for, or undefined to create it at once. */
+  turn: (_folder: string): Promise<void> | undefined => undefined,
+  /** Told of each folder whose entries are read. */
+  read: (_folder: string) => {},
 }));
 const diskHasSpace = () => {
   disk.refusal = () => undefined;
+};
+const diskIsIdle = () => {
+  disk.turn = () => undefined;
+  disk.read = () => {};
 };
 const diskFull = () =>
   Object.assign(new Error("ENOSPC: no space left on device, mkdir"), {
@@ -134,6 +150,7 @@ const quotaReached = () => {
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs/promises")>();
   const mkdir = async (...[folder, options]: Parameters<typeof actual.mkdir>) => {
+    await disk.turn(String(folder));
     const refusal = disk.refusal(String(folder));
     if (!refusal) return actual.mkdir(folder, options);
     // Node's recursive mkdir passes on only a few errors and reports every other one as ENOENT.
@@ -149,7 +166,11 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     if (args[0] !== "/usr/bin/python3" || inspector.installed) return actual.access(...args);
     throw Object.assign(new Error("ENOENT: no such file or directory, access"), { code: "ENOENT" });
   };
-  return { ...actual, access, mkdir };
+  const readdir = ((...args: Parameters<typeof actual.readdir>) => {
+    disk.read(String(args[0]));
+    return actual.readdir(...args);
+  }) as typeof actual.readdir;
+  return { ...actual, access, mkdir, readdir };
 });
 
 const windows = vi.hoisted(() => ({ refusal: undefined as Error | undefined }));
@@ -171,6 +192,7 @@ vi.mock("../../../../scripts/lib/windows-worktree-files.ts", async (importOrigin
 afterEach(() => {
   inspectorWorks();
   diskHasSpace();
+  diskIsIdle();
   windows.refusal = undefined;
 });
 
@@ -469,6 +491,9 @@ const sealedCheckout = (
     // Keeps every path a hold reports long on any machine. Windows stays short: Git there needs
     // core.longpaths beyond 260 characters.
     const longRoot = options.longRoot && !isWindowsHost;
+    // On macOS a new file takes its folder's group, and /private/tmp gives one that this account is
+    // not in: it could then neither set the setgid bit nor give a file back to that group.
+    if (isDarwinHost) yield* fs.chown(temporary, process.getuid!(), process.getgid!());
     const root = longRoot ? path.join(temporary, "r".repeat(200)) : temporary;
     if (longRoot) yield* fs.makeDirectory(root);
     const project = path.join(root, "project");
@@ -2876,15 +2901,16 @@ os.setxattr(sys.argv[1], "system.posix_acl_default", acl)`,
           ),
       };
     },
+    // On macOS the saved folders take the list too, and they are checked before any file is copied.
     message: isDarwinHost
-      ? notBackedUp(
-          "saved copy: extended ACL",
-          `Clear the access control list on the T3 home release directory, ${retrySame}`,
-        )
+      ? `${couldNotInspect}directory ACL on saved backup of ".t3". Remove the inherited ACL with chmod -N on the T3 home release directory, ${retrySame}`
       : notBackedUp(
           "saved copy: extended attributes or ACL",
           `Clear the access control list and extended attributes on the T3 home release directory, ${retrySame}`,
         ),
+    span: isDarwinHost
+      ? { operation: "inventory", check: "directory-acl", path: '".t3"' }
+      : savedFileSpan,
   },
   "a file changed after its copy": {
     runs: posix,
@@ -2974,6 +3000,42 @@ for (const [name, refusal] of Object.entries(savedFileRefusals)) {
     }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
   );
 }
+
+it.live.skipIf(isWindowsHost)(
+  "names the same one of two refused folders whichever of them is saved last",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* ignoredBundle;
+      const folders = ["one", "two"].map((name) => NodePath.join(fixture.checkout, "dist", name));
+      for (const folder of folders) {
+        yield* fixture.fs.makeDirectory(folder);
+        yield* Effect.promise(() =>
+          isDarwinHost
+            ? runFile("/usr/bin/xattr", ["-w", "com.example.folder", "private data", folder])
+            : python(
+                "import os, sys; os.setxattr(sys.argv[1], 'user.folder', b'private data')",
+                folder,
+              ),
+        );
+      }
+      const refusals = [];
+      for (const [early, late] of [folders, folders.toReversed()] as const) {
+        const { promise, resolve } = Promise.withResolvers<void>();
+        const lateCopy = NodePath.join("dist", NodePath.basename(late!));
+        disk.turn = (folder) =>
+          folder.startsWith(releaseHome(fixture)) && folder.endsWith(lateCopy)
+            ? promise
+            : undefined;
+        // A folder's entries are read right after its own copy is there.
+        disk.read = (folder) => {
+          if (folder === early) resolve();
+        };
+        refusals.push(yield* refusedRelease(fixture, copiedBundle(fixture)));
+      }
+      expect(refusals[0]?.span).toMatchObject({ check: "directory-extended-attribute" });
+      expect(refusals[1]).toEqual(refusals[0]);
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), Effect.scoped),
+);
 
 it.live("an unreadable hard-link limit names the probe instead of blaming a file", () =>
   Effect.gen(function* () {
