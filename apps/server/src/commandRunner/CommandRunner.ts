@@ -3551,11 +3551,11 @@ const make = Effect.gen(function* () {
       if (input.command.includes("\0"))
         return yield* failure("invalid_request", "A command cannot contain a NUL character.");
       const operation = requiredOperation(input.command);
-      const testFile =
-        input.expectedAssertion === undefined ? undefined : assertionFile(input.command);
       if (
         input.expectedAssertion !== undefined &&
-        (!testFile || operation !== null || isLandingOrCheckCommand(input.command))
+        (!assertionFile(input.command) ||
+          operation !== null ||
+          isLandingOrCheckCommand(input.command))
       ) {
         return yield* failure(
           "invalid_request",
@@ -3626,10 +3626,15 @@ const make = Effect.gen(function* () {
         timeoutMinutes,
         ...(ended == null ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : { result: ended }),
       });
-      const declaredAssertion = (taskId: string) =>
-        testFile !== undefined && input.expectedAssertion !== undefined
-          ? assertionRef(taskId, path.resolve(cwd, testFile), input.expectedAssertion)
+      const declaredAssertion = (
+        taskId: string,
+        ran: { readonly command: string; readonly cwd: string },
+      ) => {
+        const file = assertionFile(ran.command);
+        return file !== undefined && input.expectedAssertion !== undefined
+          ? assertionRef(taskId, path.resolve(ran.cwd, file), input.expectedAssertion)
           : null;
+      };
       const replay = Effect.fnUntraced(function* (task: Effect.Success<typeof findRequest>) {
         const earlier = task?.command;
         if (task === undefined || earlier === undefined) return undefined;
@@ -3657,7 +3662,9 @@ const make = Effect.gen(function* () {
           ...(earlier.timeoutMinutes === timeoutMinutes
             ? []
             : [`timeout ${earlier.timeoutMinutes} min, not ${timeoutMinutes}`]),
-          ...(saved === undefined || saved.expected_assertion === declaredAssertion(task.id)
+          // Read against the earlier folder and file, whose own changes are named below.
+          ...(saved === undefined ||
+          saved.expected_assertion === declaredAssertion(task.id, earlier)
             ? []
             : [
                 saved.expected_assertion === null
@@ -3825,7 +3832,7 @@ const make = Effect.gen(function* () {
                     label: input.label ?? null,
                     command: input.command,
                     required_operation: operation,
-                    expected_assertion: declaredAssertion(taskId),
+                    expected_assertion: declaredAssertion(taskId, { command: input.command, cwd }),
                     assertion_outcome: null,
                     shell: input.shell ?? null,
                     ...shellRecord,

@@ -1539,14 +1539,26 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           Effect.gen(function* () {
             const replay = yield* runner.run(callerOf(chat.threadId), first.input);
             assert.equal(replay.taskId, first.started.taskId);
-            const changed = yield* runner
-              .run(callerOf(chat.threadId), {
-                ...first.input,
-                expectedAssertion: { ...expectedAssertion, column: 20 },
-              })
-              .pipe(Effect.flip);
-            assert.equal(changed.code, "invalid_request");
-            assert.include(changed.message, "(its own expected assertion)");
+            const elsewhere = NodePath.join(chat.workspace, "elsewhere");
+            const { expectedAssertion: _, ...undeclared } = first.input;
+            const refusals = yield* Effect.forEach(
+              [
+                { ...first.input, expectedAssertion: { ...expectedAssertion, column: 20 } },
+                undeclared,
+                { ...first.input, cwd: elsewhere },
+                { ...first.input, command: "vitest run other.test.js" },
+              ],
+              (retry) => runner.run(callerOf(chat.threadId), retry).pipe(Effect.flip),
+            );
+            assert.deepEqual(
+              refusals.map(({ code, message }) => [code, /\((.*)\)/.exec(message)?.[1]]),
+              [
+                ["invalid_request", "its own expected assertion"],
+                ["invalid_request", "its own expected assertion"],
+                ["invalid_request", `folder ${chat.workspace}`],
+                ["invalid_request", command],
+              ],
+            );
           }),
         );
         for (let i = 0; i < 2; i++)
