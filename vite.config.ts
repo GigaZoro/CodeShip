@@ -60,6 +60,11 @@ const RESTRICTED_IMPORT_PATHS = [
     message:
       "Use RefreshControl from src/components/ui/RefreshControl: Android bottom sheets own the pull at the top, so it steps aside there.",
   },
+  {
+    name: "unbash",
+    message:
+      "Read shell commands through @t3tools/shared/shellScript. The parser's lazy fields and separate error lists make a second reader miss commands.",
+  },
 ];
 
 const RESTRICTED_UI_VARIANT_PATTERNS = [
@@ -634,6 +639,11 @@ export default defineConfig({
             },
           ],
         },
+      },
+      {
+        // The one reader of shell commands, and the test that compares it with the parser's nodes.
+        files: ["packages/shared/src/shellScript.ts", "packages/shared/src/shellScript.test.ts"],
+        rules: { "eslint/no-restricted-imports": "off" },
       },
       {
         files: ["apps/mobile/src/**"],

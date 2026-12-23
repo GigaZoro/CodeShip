@@ -480,6 +480,10 @@
       "types": "./src/testing/leftoverChild.ts",
       "import": "./src/testing/leftoverChild.ts"
     },
+    "./testing/bashRuns": {
+      "types": "./src/testing/bashRuns.ts",
+      "import": "./src/testing/bashRuns.ts"
+    },
     "./testing/hostPlatform": {
       "types": "./src/testing/hostPlatform.ts",
       "import": "./src/testing/hostPlatform.ts"
@@ -800,6 +804,10 @@
       "types": "./src/desktopAutoUpdate.ts",
       "import": "./src/desktopAutoUpdate.ts"
     },
+    "./shellScript": {
+      "types": "./src/shellScript.ts",
+      "import": "./src/shellScript.ts"
+    },
     "./commandLine": {
       "types": "./src/commandLine.ts",
       "import": "./src/commandLine.ts"
@@ -889,6 +897,7 @@
     "remark-math": "6.0.0",
     "remark-parse": "catalog:",
     "remark-rehype": "catalog:",
+    "unbash": "^5.0.0",
     "unified": "catalog:",
     "yaml": "catalog:"
   },
