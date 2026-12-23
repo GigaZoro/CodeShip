@@ -1793,4 +1793,41 @@ it.layer(layerTest)("CodexDriver", (it) => {
       yield* Queue.take(probes);
     }),
   );
+
+  it.effect("says a funding check whose app server never started gave no answer", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-funding-" });
+      const instance = yield* CodexDriver.create({
+        instanceId: ProviderInstanceId.make("codex-funding"),
+        displayName: "Codex funding",
+        enabled: false,
+        environment: [],
+        config: {
+          ...CodexDriver.defaultConfig(),
+          binaryPath: NodePath.join(codexHome, "codex"),
+          homePath: codexHome,
+        },
+      });
+      const provider = yield* instance.snapshot.getSnapshot;
+      expect(
+        yield* instance.fundingForWorkspace!({
+          cwd: codexHome,
+          model: "gpt-6.2-sol",
+          provider,
+        }).pipe(Effect.flip),
+      ).toMatchObject({ _tag: "WorkspaceFundingUnanswered", probe: "codex_client" });
+    }).pipe(
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() =>
+          PlatformError.badArgument({
+            module: "ChildProcessSpawner",
+            method: "spawn",
+            description: "The fixture has no Codex executable",
+          }),
+        ),
+      ),
+    ),
+  );
 });

@@ -1,5 +1,4 @@
 import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
-import * as NodeSqlite from "node:sqlite";
 
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -12,6 +11,7 @@ import * as Hex from "effect/encoding/Hex";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import {
   clampPercent,
@@ -19,6 +19,7 @@ import {
   makeUsageLimits,
 } from "@t3tools/provider-core/server/usageLimits";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 
 const AuthFile = Schema.Struct({ "opencode-go": Schema.optionalKey(Schema.Unknown) });
 const ApiAuth = Schema.Struct({ type: Schema.Literal("api"), key: Schema.String });
@@ -41,47 +42,46 @@ const UsageResponse = Schema.Struct({
   usage: Schema.Struct({ rolling: UsageWindow, weekly: UsageWindow, monthly: UsageWindow }),
 });
 
-// Select before decoding so an OAuth or self-hosted connection cannot fall
-// through to another stored account. NULL-active rows predate the selection flag.
-class OpenCodeCredentialReadError extends Schema.TaggedError<OpenCodeCredentialReadError>()(
-  "OpenCodeCredentialReadError",
-  { databasePath: Schema.String, cause: Schema.Defect() },
-) {
-  override get message(): string {
-    return `Could not read OpenCode credentials from ${this.databasePath}.`;
+const storedApiKey = (value: unknown) => {
+  const stored =
+    typeof value === "string" ? Option.getOrUndefined(decodeStoredKey(value)) : undefined;
+  const server = stored?.metadata?.server;
+  if (typeof server === "string") {
+    const url = URL.parse(server);
+    if (
+      url === null ||
+      `${url.origin}${url.pathname.replace(/\/+$/, "")}` !== "https://opencode.ai/console"
+    )
+      return undefined;
   }
-}
+  return stored?.key.trim();
+};
 
-const readStoredApiKey = (databasePath: string, integrationId: "opencode" | "opencode-go") =>
-  Effect.try({
-    try: () => {
-      const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-      try {
-        database.exec("PRAGMA busy_timeout = 100");
-        const row = database
-          .prepare(
-            `SELECT value FROM credential
-             WHERE integration_id = ? AND active IS NOT 0
-             ORDER BY active DESC, time_created DESC, id DESC LIMIT 1`,
-          )
-          .get(integrationId);
-        const stored =
-          typeof row?.value === "string"
-            ? Option.getOrUndefined(decodeStoredKey(row.value))
-            : undefined;
-        const server = stored?.metadata?.server;
-        if (typeof server === "string") {
-          const url = new URL(server);
-          if (`${url.origin}${url.pathname.replace(/\/+$/, "")}` !== "https://opencode.ai/console")
-            return undefined;
-        }
-        return stored?.key.trim();
-      } finally {
-        database.close();
-      }
-    },
-    catch: (cause) => new OpenCodeCredentialReadError({ databasePath, cause }),
-  }).pipe(Effect.orElseSucceed(() => undefined));
+const readStoredApiKeys = Effect.fn("readStoredApiKeys")(
+  function* (_databasePath: string) {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`PRAGMA busy_timeout = 100`;
+    // OpenCode 2 imports auth.json once, so a replaced Go key only exists here.
+    return yield* Effect.forEach(["opencode", "opencode-go"], (integrationId) =>
+      // Select before decoding so an OAuth or self-hosted connection cannot fall
+      // through to another stored account. NULL-active rows predate the selection flag.
+      sql<{ readonly value: unknown }>`
+        SELECT value FROM credential
+        WHERE integration_id = ${integrationId} AND active IS NOT 0
+        ORDER BY active DESC, time_created DESC, id DESC LIMIT 1`.pipe(
+        Effect.map(([row]) => storedApiKey(row?.value)),
+      ),
+    );
+  },
+  (keys, databasePath) =>
+    keys.pipe(
+      // With a reader worker alone the client still opens the file once on the server's thread.
+      Effect.provide(
+        NodeSqliteClient.layer({ filename: databasePath, readonly: true, writerWorker: true }),
+      ),
+      Effect.orElseSucceed(() => []),
+    ),
+);
 
 /** External OpenCode servers own their credentials; never read the host's account for them. */
 export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(function* (input: {
@@ -124,11 +124,7 @@ export const readOpenCodeGoUsageLimits = Effect.fn("readOpenCodeGoUsageLimits")(
     const storedKeys =
       env.OPENCODE_AUTH_CONTENT || databaseFile === ":memory:"
         ? []
-        : [
-            yield* readStoredApiKey(databasePath, "opencode"),
-            // OpenCode 2 imports auth.json once, so a replaced Go key only exists here.
-            yield* readStoredApiKey(databasePath, "opencode-go"),
-          ];
+        : yield* readStoredApiKeys(databasePath);
     const keys = [...new Set([...storedKeys, goKey].filter((key): key is string => Boolean(key)))];
     let apiKey = keys[0];
     if (!apiKey) return unsupported;

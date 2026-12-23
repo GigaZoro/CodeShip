@@ -9509,7 +9509,8 @@ export const makeCodexAdapterV2 = Effect.fn("makeCodexAdapterV2")(function* (
                   client,
                   { provider: account, cwd },
                   resolvedRuntime?.environment ?? adapterOptions.environment,
-                )) !== "included"
+                  // The prompt was not sent, so either way Auto tries another account.
+                ).pipe(Effect.orElseSucceed(() => "unknown"))) !== "included"
               ) {
                 return yield* Effect.fail(
                   "Codex could not verify the payer of the loaded native thread.",

@@ -1,6 +1,7 @@
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
@@ -35,6 +36,21 @@ export class RotatingFileSinkError extends Schema.TaggedError<RotatingFileSinkEr
     return `Failed to ${this.operation} rotating log file ${this.filePath}`;
   }
 }
+
+/**
+ * Lets a finalizer wait for its last writes, but not for a disk that never answers. A sink's write cannot be
+ * interrupted, so it has to run in a detached fiber whose `Fiber.await` is passed here.
+ */
+export const awaitLastWrites = <E, R>(log: string, writes: Effect.Effect<unknown, E, R>) =>
+  writes.pipe(
+    Effect.timeoutOption("10 seconds"),
+    Effect.flatMap(
+      Option.match({
+        onNone: () => Effect.logWarning("Stopped without the last log lines", { log }),
+        onSome: () => Effect.void,
+      }),
+    ),
+  );
 
 export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
   options: RotatingFileSinkOptions,

@@ -78,6 +78,7 @@ export const readImplementationBudget = Config.String("T3CODE_MACHINE_IMPLEMENTA
 
 const PEER_PLACEMENT_PROBE_TIMEOUT = Duration.seconds(5);
 const BRANCH_PUBLISH_TIMEOUT = Duration.seconds(60);
+const LANDING_CHECKOUT_PROBE_TIMEOUT = Duration.seconds(10);
 class LandingCheckoutProbeError extends Schema.TaggedError<LandingCheckoutProbeError>()(
   "LandingCheckoutProbeError",
   { cause: Schema.Defect() },
@@ -749,9 +750,10 @@ export const readLocalCapacityWithUnits = Effect.fn("MachinePlacement.readLocalC
       });
     }
     const busyLandingCheckouts = Effect.tryPromise({
-      try: () => countBusyLandingCheckouts(landingCheckoutsRoot(home, env, platform)),
+      try: (signal) => countBusyLandingCheckouts(landingCheckoutsRoot(home, env, platform), signal),
       catch: (cause) => new LandingCheckoutProbeError({ cause }),
     }).pipe(
+      Effect.timeout(LANDING_CHECKOUT_PROBE_TIMEOUT),
       Effect.tapError((cause) =>
         Effect.logWarning("machine-placement.checkout-probe-failed", { cause }),
       ),

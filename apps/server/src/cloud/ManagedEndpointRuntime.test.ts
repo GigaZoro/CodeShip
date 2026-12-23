@@ -18,6 +18,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -837,6 +838,40 @@ describe("CloudManagedEndpointRuntime", () => {
       expect(yield* Fiber.join(restart)).toBe(false);
       expect(fixture.killed).toEqual([]);
     }),
+  );
+
+  it.effect("stops the server even when the disk never finishes a tunnel log line", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const writing = yield* Deferred.make<void>();
+      const fixture = yield* makeTransportSpawner();
+      const scope = yield* Scope.make();
+      const context = yield* Layer.build(
+        ManagedEndpointRuntime.layer.pipe(
+          Layer.provide(
+            Layer.succeed(FileSystem.FileSystem, {
+              ...fs,
+              writeFile: (path, ...rest) =>
+                path.endsWith(ManagedEndpointRuntime.RELAY_CLIENT_LOG_FILE)
+                  ? Deferred.succeed(writing, undefined).pipe(Effect.andThen(Effect.never))
+                  : fs.writeFile(path, ...rest),
+            }),
+          ),
+          Layer.provide(runtimeDependencies(fixture.spawner)),
+        ),
+      ).pipe(Scope.provide(scope));
+      const runtime = yield* Effect.service(
+        ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+      ).pipe(Effect.provide(context));
+      yield* runtime.applyConfig(tunnelConfig);
+      yield* Deferred.await(writing);
+
+      const stopping = yield* Scope.close(scope, Exit.void).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(stopping);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
   it.effect("keeps redacted connector logs bounded even when rotation fails", () =>

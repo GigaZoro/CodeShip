@@ -4393,7 +4393,9 @@ it.effect.each([
               }
             },
           } as unknown as Parameters<typeof codexWorkspaceFunding>[0];
-          return codexWorkspaceFunding(client, input, {});
+          return codexWorkspaceFunding(client, input, {}).pipe(
+            Effect.orElseSucceed(() => "unknown" as const),
+          );
         },
         observedWorkspaceFunding: () => Effect.succeed("included"),
       });

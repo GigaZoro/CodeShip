@@ -4,10 +4,11 @@ import * as NodePerfHooks from "node:perf_hooks";
 
 import type { ServerEventLoopStall } from "@t3tools/contracts/server";
 import { eventLoopBlocked } from "@t3tools/shared/AwakeTime";
-import { makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
+import { awaitLastWrites, makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Metric from "effect/Metric";
 import * as Path from "effect/Path";
@@ -145,7 +146,7 @@ export interface StallLogOptions {
   readonly maxBytes: number;
 }
 
-const layerWith = (
+export const layerWith = (
   makeSampler: Effect.Effect<Effect.Effect<EventLoopReadings>, never, Scope.Scope>,
   stallLog: StallLogOptions,
 ) =>
@@ -159,13 +160,18 @@ const layerWith = (
       const latestNoticeableStall = yield* Ref.make<
         { readonly stall: ServerEventLoopStall; readonly detectedAtMs: number } | undefined
       >(undefined);
-      const layerScope = yield* Effect.scope;
       const stallSink = yield* makeAsyncRotatingFileSink({ ...stallLog, maxFiles: 1 }).pipe(
         Effect.catch(() =>
           Effect.logWarning("event loop stall log unavailable", {
             filePath: stallLog.filePath,
           }).pipe(Effect.as(undefined)),
         ),
+      );
+      let lastStallWrite: Fiber.Fiber<void> | undefined;
+      yield* Effect.addFinalizer(() =>
+        lastStallWrite === undefined
+          ? Effect.void
+          : awaitLastWrites(stallLog.filePath, Fiber.await(lastStallWrite)),
       );
       const tick = Effect.gen(function* () {
         const readings = yield* sample;
@@ -203,15 +209,15 @@ const layerWith = (
         );
         if (stallSink !== undefined) {
           // Forked: a client that reconnects after a stall waits for this tick, not for the disk.
-          yield* encodeStallLine({ time: detectedAt, ...attributes }).pipe(
+          // The sink writes in order, so the last write ends after every earlier one.
+          lastStallWrite = yield* encodeStallLine({ time: detectedAt, ...attributes }).pipe(
             Effect.flatMap((line) => stallSink.write(`${line}\n`)),
             Effect.catch(() =>
               Effect.logWarning("event loop stall log write failed", {
                 filePath: stallLog.filePath,
               }),
             ),
-            Effect.uninterruptible,
-            Effect.forkIn(layerScope, { startImmediately: true }),
+            Effect.forkDetach({ startImmediately: true }),
           );
         }
       }).pipe(sampling.withPermits(1));

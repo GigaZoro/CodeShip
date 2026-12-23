@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- Injects faults into real files the recorder reads.
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -7,9 +8,13 @@ import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import * as Socket from "effect/socket/Socket";
+import { vi } from "vite-plus/test";
 
 import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as CrashRecorder from "./CrashRecorder.ts";
@@ -422,6 +427,38 @@ describe("CrashRecorder", () => {
       assert.deepEqual(calls, []);
       assert.lengthOf(yield* events(host, "ws_disconnect"), 1);
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
+  );
+
+  it.effect("stops the server even when the disk never finishes a record", () =>
+    Effect.gen(function* () {
+      const host = yield* makeHost;
+      const scope = yield* Scope.make();
+      const recorder = yield* start(host).pipe(Scope.provide(scope));
+      const append = yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const append = vi
+            .spyOn(NodeFS.promises, "appendFile")
+            .mockReturnValue(new Promise(() => {}));
+          NodeModule.syncBuiltinESMExports();
+          return append;
+        }),
+        (append) =>
+          Effect.sync(() => {
+            append.mockRestore();
+            NodeModule.syncBuiltinESMExports();
+          }),
+      );
+      yield* recorder.connectionOpened;
+      yield* recorder.connectionClosed({ endedBy: "socket-close", closeCode: 1006 });
+      yield* TestClock.adjust(CrashRecorder.DISCONNECT_WINDOW);
+      assert.strictEqual(append.mock.calls.length, 1);
+
+      const stopping = yield* Scope.close(scope, Exit.void).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(stopping);
+    }),
   );
 
   it.effect("records the available memory where there is no /proc", () =>

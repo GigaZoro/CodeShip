@@ -2,8 +2,10 @@
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
+import type * as NodeWorkerThreads from "node:worker_threads";
 
 import { assert, describe, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
@@ -45,6 +47,27 @@ import * as MachinePlacement from "./MachinePlacement.ts";
 import { machineCheckTestHome, withIsolatedMachineChecks } from "./MachinePlacement.testkit.ts";
 import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import { isCheckOrTestCommand } from "./ThreadIntent.ts";
+
+const lockProbe = vi.hoisted(() => ({
+  held: undefined as (() => void) | undefined,
+  stopped: 0,
+}));
+
+vi.mock("node:worker_threads", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeWorkerThreads>();
+  /** Stands in for a probe whose disk never answers while a test holds it. */
+  class HoldableWorker extends actual.Worker {
+    constructor(source: string | URL, options?: NodeWorkerThreads.WorkerOptions) {
+      super(lockProbe.held ? "setInterval(() => {}, 1e6)" : source, options);
+      lockProbe.held?.();
+    }
+    override terminate() {
+      lockProbe.stopped++;
+      return super.terminate();
+    }
+  }
+  return { ...actual, Worker: HoldableWorker };
+});
 
 const GIB = 1024 ** 3;
 const LOCAL_ENV_ID = EnvironmentId.make("env:local");
@@ -675,6 +698,55 @@ describe("MachinePlacement.readLocalCapacity", () => {
       assert.deepEqual(
         { calls, busy: capacity.activeLandingCommands, slots: capacity.checkSlots },
         { calls: [], busy: 1, slots: 4 },
+      );
+    }),
+  );
+
+  it.effect("counts every check slot as busy when the disk never answers the landing count", () =>
+    Effect.gen(function* () {
+      const { home, write } = yield* machineCheckTestHome;
+      yield* write("fleet.json", { machines: { Laptop: { os: "windows" } } });
+      const env = { XDG_CACHE_HOME: home, T3_LANDING_WARM_CHECKOUTS: "4" };
+      const clone = NodePath.join(
+        landingCheckoutsRoot(home, env, yield* HostProcess.Platform),
+        "0123456789abcdef",
+      );
+      NodeFS.mkdirSync(clone, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(clone, "0.lock"), "");
+      const probing = yield* Deferred.make<void>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          lockProbe.stopped = 0;
+          lockProbe.held = () => Deferred.doneUnsafe(probing, Effect.void);
+        }),
+        () =>
+          Effect.sync(() => {
+            lockProbe.held = undefined;
+          }),
+      );
+
+      const reading = yield* MachinePlacement.readLocalCapacity({
+        hostResources: Option.none(),
+        memoryAdmission: { shortage: Effect.succeed(null) },
+        projections: Option.none(),
+        projects: { getWithRepositoryIdentity: () => Effect.die("unused") },
+      }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Hostname, "laptop"),
+        Effect.provideService(HostProcess.Environment, env),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(probing);
+      yield* TestClock.adjust("10 seconds");
+
+      const capacity = yield* Fiber.join(reading);
+      assert.deepEqual(
+        {
+          busy: capacity.activeLandingCommands,
+          free: capacity.freeCheckSlots,
+          stopped: lockProbe.stopped,
+        },
+        { busy: 4, free: 0, stopped: 1 },
       );
     }),
   );

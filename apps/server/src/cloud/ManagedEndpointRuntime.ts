@@ -1,5 +1,5 @@
 import type { RelayManagedEndpointRuntimeConfig } from "@t3tools/contracts/relay";
-import { makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
+import { awaitLastWrites, makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as RelayClient from "@t3tools/shared/relayClient";
 import { redactJsonText, redactMessageParts } from "@t3tools/shared/redaction";
@@ -318,16 +318,21 @@ export const make = Effect.gen(function* () {
           { readonly line: string; readonly options: Logger.Options<unknown> },
           Cause.Done
         >({ capacity: RELAY_CLIENT_LOG_QUEUE_LINES, strategy: "dropping" });
-        const writer = yield* Queue.take(lines).pipe(
-          Effect.flatMap(({ line, options }) =>
-            sink.write(line).pipe(Effect.catch(() => Effect.sync(() => reportLogFailure(options)))),
+        yield* Effect.acquireRelease(
+          Queue.take(lines).pipe(
+            Effect.flatMap(({ line, options }) =>
+              sink
+                .write(line)
+                .pipe(Effect.catch(() => Effect.sync(() => reportLogFailure(options)))),
+            ),
+            Effect.forever,
+            Effect.forkDetach,
           ),
-          Effect.forever,
-          Effect.forkScoped,
-        );
-        // Runs after the connector stops, so its last lines reach the disk too.
-        yield* Effect.addFinalizer(() =>
-          Queue.end(lines).pipe(Effect.andThen(Fiber.await(writer))),
+          // Runs after the connector stops, so its last lines reach the disk too.
+          (writer) =>
+            Queue.end(lines).pipe(
+              Effect.andThen(awaitLastWrites(relayClientLogPath, Fiber.await(writer))),
+            ),
         );
         return Logger.make((options) => {
           try {
