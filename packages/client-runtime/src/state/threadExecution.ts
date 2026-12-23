@@ -984,7 +984,13 @@ export function presentPendingBackgroundWork(
     );
   const waiting = !context?.runIsLive && items.some((item) => item.held);
   const titled = waiting ? items.filter((item) => item.held) : items;
-  if (context && !waiting && items.some((row) => row.item?.status !== "running")) {
+  // The call that launched the work completes while the work runs on, so only an item that has yet
+  // to start says anything about the work itself.
+  if (
+    context &&
+    !waiting &&
+    items.some(({ item }) => item?.status === "pending" || item?.status === "waiting")
+  ) {
     return { title: resolve(msg("Background work")), items, waiting };
   }
   const [only] = titled;

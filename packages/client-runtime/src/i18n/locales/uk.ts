@@ -16272,7 +16272,6 @@ const catalog: MessageCatalog = {
   "Status colors": "Кольори статусів",
   "Status only": "Лише стан",
   "status pending": "стан очікує",
-  "Status unavailable": "Стан недоступний",
   "Status unknown": "Стан невідомий",
   "Stays signed in for a year with no renewals. Suits accounts that run scheduled tasks. Requires Pro, Max, Ultra, Team or Enterprise. Sessions on this account cannot use Remote Control or claude.ai connectors; MCP servers configured on this machine still work.":
     "Вхід діє протягом року без поновлень. Підходить для облікових записів, що виконують заплановані завдання. Потрібен план Pro, Max, Ultra, Team або Enterprise. Сеанси цього облікового запису не можуть використовувати Remote Control чи конектори claude.ai; налаштовані на цьому комп’ютері MCP-сервери й далі працюють.",

@@ -109,12 +109,11 @@ function taskPhase(row: PendingBackgroundWorkItem) {
   switch (row.item?.status) {
     case "pending":
       return t("Queued");
-    case "running":
-      return t("Running");
     case "waiting":
       return t("Waiting");
     default:
-      return t("Status unavailable");
+      // The launching call can be complete or not loaded while the work itself goes on.
+      return row.held ? t("Waiting") : t("Running");
   }
 }
 
