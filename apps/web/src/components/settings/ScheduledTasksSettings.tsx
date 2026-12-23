@@ -398,14 +398,14 @@ function WebhookFiltersField({
                   aria-label={t("Filter {number} test", { number: index + 1 })}
                 >
                   <SelectValue>
-                    {WEBHOOK_FILTER_OPS.find((option) => option.op === filter.op)?.label}
+                    {t(WEBHOOK_FILTER_OPS.find((option) => option.op === filter.op)!.label)}
                   </SelectValue>
                 </SelectTrigger>
               </div>
               <SelectPopup>
                 {WEBHOOK_FILTER_OPS.map((option) => (
                   <SelectItem key={option.op} value={option.op}>
-                    {option.label}
+                    {t(option.label)}
                   </SelectItem>
                 ))}
               </SelectPopup>
