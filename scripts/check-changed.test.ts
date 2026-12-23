@@ -5413,7 +5413,7 @@ it("isolates test TMPDIR without busting cache, removes leaked files on pass and
 
   project.write(
     "fixture.test.ts",
-    `import { readdirSync, writeFileSync } from "node:fs";
+    `import { chmodSync, readdirSync, statSync, writeFileSync } from "node:fs";
     import os from "node:os";
     import path from "node:path";
     import { it, expect } from "vite-plus/test";
@@ -5426,7 +5426,12 @@ it("isolates test TMPDIR without busting cache, removes leaked files on pass and
       expect(path.basename(dir)).toMatch(/^g-/);
       expect(path.basename(path.dirname(dir))).toMatch(/^t3-cct-/);
       expect(readdirSync(dir).filter((entry) => entry.startsWith("t3-git-trace-"))).toEqual([]);
-      writeFileSync(path.join(dir, "leaked.txt"), "left behind");
+      const leaked = path.join(dir, "leaked.txt");
+      writeFileSync(leaked, "left behind");
+      if (process.platform !== "win32") {
+        chmodSync(leaked, 0o2644);
+        expect(statSync(leaked).mode & 0o7777).toBe(0o2644);
+      }
       console.log("GROUP_TMP=" + dir);
     });`,
   );
