@@ -27,7 +27,9 @@ export interface TestSharedProject {
 
 /**
  * A task's runs once `count` of them have finished. Admission reads this machine's disk on the real
- * clock, so a run can still be starting when the clock move that made it due returns.
+ * clock, so a run can still be starting when the clock move that made it due returns. The scheduler
+ * skips its ticks while a pass still waits on such a read: before the next move, wait for every task
+ * that was due, or a retry due in that move never starts.
  */
 export const finishedRuns = (
   service: ScheduledTaskService["Service"],
