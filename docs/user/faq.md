@@ -77,7 +77,7 @@ No. Your code and prompts go from your machine to your provider (Anthropic, Open
 
 ## Worktrees are eating my disk. How do I clean them up?
 
-Open **Settings > Maintenance & about > Storage & cleanup** to turn on automatic worktree cleanup or use **Delete now**. Worktrees add up fast. One user cleared 500 GB. [Storage cleanup](./project-settings.md#storage-cleanup)
+Mostly, you don't have to. T3.CodeShip unloads idle worktrees by itself and restores them when you return to the chat. A worktree with uncommitted changes or private files stays on disk. To see what is kept, unload one yourself or use **Delete now**, open **Settings > Maintenance & about > Storage & cleanup**. Worktrees add up fast. One user cleared 500 GB. [Worktree queue](./project-settings.md#worktree-queue) and [Storage cleanup](./project-settings.md#storage-cleanup)
 
 ## Is there voice input?
 

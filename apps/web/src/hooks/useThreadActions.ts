@@ -740,8 +740,9 @@ export function useThreadActions() {
             displayWorktreePath ?? orphanedWorktreePath,
             "",
             t(
-              "CodeShip manages this checkout automatically and will keep it on disk because automatic deletion on thread delete is off. Delete the thread anyway?",
+              "The worktree is kept because deleting worktrees with their threads is off in Settings.",
             ),
+            t("Delete thread?"),
           ].join("\n"),
           { variant: "destructive" },
         ),
