@@ -24,6 +24,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { releaseIdleInstall } from "../../../../scripts/lib/install-worktree-dependencies.ts";
+import * as SetupProof from "../../../../scripts/lib/worktree-setup-proof.ts";
 import * as ServerConfig from "../config.ts";
 import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -68,6 +70,40 @@ const makeRepo = () => {
   git(root, "commit", "-q", "-m", "init");
   projects.set(projectId, { id: projectId, workspaceRoot: root } as unknown as Project);
   return root;
+};
+
+const gitAdmin = (worktree: string) => git(worktree, "rev-parse", "--absolute-git-dir");
+
+/** Archives the dependencies of `worktree`, as CodeShip does once the worktree is idle. */
+const archiveDependencies = async (root: string, worktree: string) => {
+  for (const [name, body] of [
+    [".gitignore", "node_modules/\n.t3/\n"],
+    ["package.json", "{}"],
+    ["pnpm-lock.yaml", "lockfileVersion: '9.0'\n"],
+    ["pnpm-workspace.yaml", "packages:\n  - apps/*\n"],
+  ] as const)
+    NodeFS.writeFileSync(NodePath.join(worktree, name), body);
+  git(worktree, "add", ".");
+  git(worktree, "commit", "-q", "-m", "add install inputs");
+  const marker = "3fde450a-8182-405c-aab1-551634a00014\n";
+  NodeFS.mkdirSync(NodePath.join(worktree, ".t3"));
+  NodeFS.writeFileSync(NodePath.join(worktree, ".t3/setup-done"), marker);
+  NodeFS.mkdirSync(NodePath.join(worktree, "node_modules"));
+  NodeFS.writeFileSync(NodePath.join(worktree, "node_modules/dep.js"), "dep".repeat(16_384));
+  const admin = gitAdmin(worktree);
+  const signal = AbortSignal.timeout(30_000);
+  await SetupProof.writeSetupProof(admin, NodePath.join(admin, "temporary"), {
+    root,
+    head: git(worktree, "rev-parse", "HEAD"),
+    marker,
+    links: [],
+    checkout: SetupProof.setupFileStamp(
+      NodeFS.lstatSync(NodePath.join(worktree, ".git"), { bigint: true }),
+    ),
+    ...(await SetupProof.sealSetupTrees(worktree, ["node_modules"], signal)),
+    markerMetadataV1: await SetupProof.sealSetupMarkers(worktree, "setup-done", signal),
+  });
+  assert.isTrue(await releaseIdleInstall(root, worktree, async () => true));
 };
 
 const commit = (cwd: string, message: string) => {
@@ -1851,14 +1887,8 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         const { worktreesDir } = yield* ServerConfig.ServerConfig;
         const worktreePath = NodePath.join(worktreesDir, "project", "term-restore");
         git(root, "worktree", "add", "-q", "-b", "feat/term-restore", worktreePath);
-        const admin = NodePath.resolve(
-          worktreePath,
-          NodeFS.readFileSync(NodePath.join(worktreePath, ".git"), "utf8")
-            .replace(/^gitdir:\s*/, "")
-            .trim(),
-        );
         // Corrupt the offline install folder's permissions so idleInstallBytes throws.
-        const idleDir = NodePath.join(admin, "t3-idle-install-v1");
+        const idleDir = NodePath.join(gitAdmin(worktreePath), "t3-idle-install-v1");
         NodeFS.mkdirSync(idleDir, { mode: 0o755 });
         NodeFS.chmodSync(idleDir, 0o755);
 
@@ -1870,6 +1900,28 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         const turnExit = yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
         assert.strictEqual(failureOf(turnExit)?._tag, "WorktreeRecreateError");
       }).pipe(Effect.provide(layerGuardWithStore)),
+  );
+
+  it.effect("names the folder that keeps the archived dependencies from coming back", () =>
+    Effect.gen(function* () {
+      const root = makeRepo();
+      const { worktreesDir } = yield* ServerConfig.ServerConfig;
+      const worktreePath = NodePath.join(worktreesDir, "project", "blocked-restore");
+      git(root, "worktree", "add", "-q", "-b", "feat/blocked-restore", worktreePath);
+      yield* Effect.promise(() => archiveDependencies(root, worktreePath));
+      const modules = NodePath.join(worktreePath, "node_modules");
+      NodeFS.mkdirSync(modules);
+      NodeFS.writeFileSync(NodePath.join(modules, "own.js"), "mine");
+      const guard = yield* WorkspaceGuard.WorkspaceGuard;
+      const thread = threadAt(worktreePath, "feat/blocked-restore");
+
+      const exit = yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+
+      const failure = failureOf(exit);
+      assert.strictEqual(failure?._tag, "WorktreeRecreateError");
+      assert.include(failure?.message, `back at ${modules}. Move away what is there now`);
+      assert.strictEqual(NodeFS.readFileSync(NodePath.join(modules, "own.js"), "utf8"), "mine");
+    }).pipe(Effect.provide(layerGuardWithStore)),
   );
 });
 
