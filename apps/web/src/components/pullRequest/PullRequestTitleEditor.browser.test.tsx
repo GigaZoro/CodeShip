@@ -11,6 +11,8 @@ import { act, render } from "../../../test/render";
 import { RightPanelSheet } from "../RightPanelSheet";
 import { PullRequestTitleEditor } from "./PullRequestTitleEditor";
 
+import "~/index.css";
+
 const detail: PullRequestDetail = {
   provider: SourceControlProviderKind.make("github"),
   projectId: ProjectId.make("project"),
@@ -83,4 +85,20 @@ it("Escape cancels the title edit without closing the right panel sheet", async 
 
   await userEvent.keyboard("{Escape}");
   expect(onCloseSheet).toHaveBeenCalledTimes(1);
+});
+
+it("shows a long title in full on a phone, where its tooltip cannot open", async () => {
+  await page.viewport(320, 720);
+  const title = "Keep right-to-left project action names in order when they are imported";
+  await using screen = await render(
+    <PullRequestTitleEditor
+      environmentId={EnvironmentId.make("environment")}
+      reference={{ projectId: detail.projectId, repository: "owner/repo", number: 1 }}
+      pullRequestKey="owner/repo#1"
+      detail={{ ...detail, title }}
+      canWriteSourceControl
+    />,
+  );
+  const heading = screen.getByRole("heading", { name: title }).element();
+  expect(heading.scrollWidth).toBeLessThanOrEqual(heading.clientWidth);
 });

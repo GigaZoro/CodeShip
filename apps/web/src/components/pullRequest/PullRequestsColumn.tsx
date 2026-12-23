@@ -260,8 +260,10 @@ function PullRequestRefreshControl({
       size={compact ? "icon-sm" : "icon"}
       variant={compact ? "ghost" : "outline"}
       aria-label={t("Refresh pull requests")}
-      onClick={onRefresh}
-      disabled={refreshing}
+      onClick={() => {
+        if (!refreshing) onRefresh();
+      }}
+      aria-disabled={refreshing}
     >
       <RefreshIcon size="md" refreshing={refreshing} />
     </Button>

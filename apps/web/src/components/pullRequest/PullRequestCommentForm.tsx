@@ -1,5 +1,6 @@
 import { t } from "~/i18n";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
+import { useCommentDraft } from "~/commentDraftStore";
 import { useAtomCommand } from "~/state/use-atom-command";
 import type { EnvironmentId, PullRequestDetailView, PullRequestRef } from "@t3tools/contracts";
 import { SendIcon } from "lucide-react";
@@ -46,7 +47,7 @@ export function PullRequestCommentForm({
   onCommented: () => void;
   onClose: () => void;
 }) {
-  const [body, setBody] = useState("");
+  const [body, setBody] = useCommentDraft(`pull-request:${pullRequestReviewKey(reference)}`);
   const [submitting, setSubmitting] = useState<"comment" | "close" | "reopen" | null>(null);
   const locked = submitting !== null || actionPending;
   const speech = useTextFieldSpeech({
@@ -119,8 +120,7 @@ export function PullRequestCommentForm({
         ref={textareaRef}
         completionScope={pullRequestCompletionScope(detail, environmentId, reference)}
         // Lock while posting because success clears the draft.
-        disabled={locked}
-        readOnly={speech.freezesEditor}
+        readOnly={locked || speech.freezesEditor}
         value={body}
         rows={3}
         placeholder={t("Leave a comment")}

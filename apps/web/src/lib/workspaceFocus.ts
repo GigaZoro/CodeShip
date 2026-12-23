@@ -98,6 +98,46 @@ function revealInScrollers(target: HTMLElement) {
   }
 }
 
+const canTakeFocus = (element: HTMLElement) =>
+  isWorkspaceElementVisible(element) && !element.matches(":disabled");
+
+/** The elements around a control, innermost first, up to and including `scope`. */
+function groupsAround(element: HTMLElement, scope: HTMLElement) {
+  const groups: HTMLElement[] = [];
+  for (let group = element.parentElement; group; group = group.parentElement) {
+    groups.push(group);
+    if (group === scope) break;
+  }
+  return groups;
+}
+
+/**
+ * Remembers a named button while it is still in the page. The returned function finds the button
+ * that took its place: the same name, in the smallest surviving group around it.
+ */
+function rememberReplaceable(button: HTMLElement): () => HTMLElement | undefined {
+  const scope =
+    button.closest<HTMLElement>(FOCUS_BOUNDARY_SELECTOR) ??
+    button.closest<HTMLElement>(AREA_SELECTOR);
+  const label = button.getAttribute("aria-label");
+  const text = button.textContent;
+  if (!scope || !button.matches("button") || !(label ?? text)) return () => undefined;
+  const groups = groupsAround(button, scope);
+  return () => {
+    for (const group of groups) {
+      if (!group.isConnected) continue;
+      const match = Array.from(group.querySelectorAll("button")).find(
+        (element) =>
+          element.getAttribute("aria-label") === label &&
+          (label !== null || element.textContent === text) &&
+          canTakeFocus(element),
+      );
+      if (match) return match;
+    }
+    return undefined;
+  };
+}
+
 /**
  * Remembers where a control sits while it is still in the page. The returned function finds what
  * is closest once the control is gone or disabled: the control before it, else after it, in the
@@ -113,11 +153,7 @@ function rememberNeighbours(lost: HTMLElement): () => HTMLElement | undefined {
       (element) => element.compareDocumentPosition(lost) & Node.DOCUMENT_POSITION_FOLLOWING,
     ),
   );
-  const groups: HTMLElement[] = [];
-  for (let group = lost.parentElement; group; group = group.parentElement) {
-    groups.push(group);
-    if (group === scope) break;
-  }
+  const groups = groupsAround(lost, scope);
   return () => {
     if (!isWorkspaceElementVisible(scope)) return undefined;
     if (!popup && scope.querySelector(AREA_DEFAULT_SELECTOR)) return undefined;
@@ -139,6 +175,8 @@ function rememberNeighbours(lost: HTMLElement): () => HTMLElement | undefined {
 /** Keeps area focus local, like VS Code's layout service focusPart/visible-neighbour actions. */
 export function createWorkspaceFocusController(doc: Document) {
   const lastFocused = new Map<string, HTMLElement>();
+  // The field an inline editor put in place of the button that opened it.
+  let editor: { field: Element; findButton: () => HTMLElement | undefined } | undefined;
   let lastArea: string | undefined;
   // An area that took focus itself from the keyboard, or the non-tabbable default (the
   // conversation's scroller) standing in for it. Chromium's :focus-visible also matches a
@@ -158,6 +196,7 @@ export function createWorkspaceFocusController(doc: Document) {
     target.setAttribute("data-workspace-keyboard-focus", "");
   };
   const remember = (event: FocusEvent) => {
+    if (!editor?.field.isConnected) editor = undefined;
     if (event.target !== keyboardArea) unmarkKeyboardArea();
     // Window activation refocuses the same element; only focus arriving from elsewhere counts.
     const arrived = event.target !== previousTarget;
@@ -317,7 +356,24 @@ export function createWorkspaceFocusController(doc: Document) {
   // Focus that drops to the body because its element was hidden, made inert, disabled, or removed
   // returns to a remounted control, else the nearest one, else its area. A finished timeline
   // prompt returns to the composer.
-  let nearestToOpener: (() => HTMLElement | undefined) | undefined;
+  let returnToOpener: (() => HTMLElement | undefined) | undefined;
+  const closedEditorButton = () =>
+    editor && !editor.field.isConnected ? editor.findButton() : undefined;
+  let stopWaiting = () => {};
+  /**
+   * A control that is off while its own work runs lends its focus to `stand`. It takes it back
+   * when it turns on, or its closed editor's button does, unless the user acted meanwhile.
+   */
+  const lendFocus = (lost: HTMLElement, stand: Element, scope: HTMLElement) => {
+    const waiting = new MutationObserver(() => {
+      if (doc.activeElement === stand && lost.isConnected && !canTakeFocus(lost)) return;
+      stopWaiting();
+      if (doc.activeElement !== stand) return;
+      (canTakeFocus(lost) ? lost : closedEditorButton())?.focus({ preventScroll: true });
+    });
+    stopWaiting = () => waiting.disconnect();
+    waiting.observe(scope, { attributeFilter: ["disabled"], childList: true, subtree: true });
+  };
   const recover = (event: FocusEvent) => {
     const lost = event.target;
     if (!(lost instanceof HTMLElement)) return;
@@ -328,8 +384,10 @@ export function createWorkspaceFocusController(doc: Document) {
         areaName &&
         event.relatedTarget instanceof HTMLElement &&
         event.relatedTarget.closest(FOCUS_BOUNDARY_SELECTOR)
-      )
-        nearestToOpener = rememberNeighbours(lost);
+      ) {
+        const nearest = rememberNeighbours(lost);
+        returnToOpener = () => (canTakeFocus(lost) ? lost : nearest());
+      }
       return;
     }
     const recoveryArea = areaName === "conversation" ? "composer" : areaName;
@@ -337,11 +395,14 @@ export function createWorkspaceFocusController(doc: Document) {
     const popup = lost.closest<HTMLElement>(FOCUS_BOUNDARY_SELECTOR);
     // It may be back on by the next frame, with focus already gone.
     const turnedOff = lost.matches(":disabled");
+    const findReplacement = rememberReplaceable(lost);
     // A window losing focus keeps its focused control, so there is nothing to look for.
     const nearest =
       areaName === "conversation" || !doc.hasFocus() ? undefined : rememberNeighbours(lost);
     const restoreFocus = () => {
       const parked = popup !== null && popup !== lost && doc.activeElement === popup;
+      if (!lost.isConnected && doc.activeElement?.matches("input, textarea"))
+        editor = { field: doc.activeElement, findButton: findReplacement };
       if (
         (doc.activeElement !== doc.body && !parked) ||
         !doc.hasFocus() ||
@@ -350,23 +411,30 @@ export function createWorkspaceFocusController(doc: Document) {
         (!turnedOff && isWorkspaceElementVisible(lost) && !lost.matches(":disabled"))
       )
         return;
-      const comesBack = (element: HTMLElement) =>
-        isWorkspaceElementVisible(element) && !element.matches(":disabled");
-      const remounted = comesBack(lost)
+      const remounted = canTakeFocus(lost)
         ? lost
         : Array.from(doc.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).find(
             (element) =>
               element.tagName === lost.tagName &&
               ((lost.id && element.id === lost.id) ||
                 (label && element.getAttribute("aria-label") === label)) &&
-              comesBack(element),
+              canTakeFocus(element),
           );
       const target =
-        remounted ?? nearest?.() ?? (popup && !parked ? nearestToOpener?.() : undefined);
+        remounted ??
+        closedEditorButton() ??
+        nearest?.() ??
+        (popup && !parked ? returnToOpener?.() : undefined);
       if (target) {
         target.focus({ preventScroll: true });
         if (!remounted) revealInScrollers(target);
       } else if (!parked && (!recoveryArea || !focus(recoveryArea))) focus("content");
+      const scope = popup ?? lost.closest<HTMLElement>(AREA_SELECTOR);
+      // Send turns off with the message input next to it, which is where typing goes on.
+      if (turnedOff && scope && doc.activeElement && recoveryArea !== "composer") {
+        stopWaiting();
+        lendFocus(lost, doc.activeElement, scope);
+      }
     };
     // Base UI parks focus on the popup when a control inside it is removed, and again on the next
     // frame, so the nearest control is chosen after that.
@@ -411,6 +479,7 @@ export function createWorkspaceFocusController(doc: Document) {
     schedule();
   };
   const onUserInput = () => {
+    stopWaiting();
     if (cancelOnInput) cancelRequest();
   };
   const onPointerDown = () => {
@@ -429,6 +498,7 @@ export function createWorkspaceFocusController(doc: Document) {
     request,
     dispose: () => {
       cancelRequest();
+      stopWaiting();
       unmarkKeyboardArea();
       doc.removeEventListener("focusin", remember);
       doc.removeEventListener("focusout", recover);
