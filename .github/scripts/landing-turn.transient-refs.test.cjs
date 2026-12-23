@@ -129,6 +129,7 @@ test("fetchMain starts no automatic maintenance", async () => {
   const traced = process.env.GIT_TRACE;
   try {
     const cwd = clone("maintained");
+    git(cwd, "config", "maintenance.auto", "true");
     const mover = clone("mover");
     commit(mover, "moved.txt");
     git(mover, "push", "-q", "origin", "HEAD:main");
