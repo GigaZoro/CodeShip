@@ -4046,6 +4046,7 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         "packages/shared/src/HostProcess.ts",
         "packages/shared/src/testing/providerEnv.ts",
         "packages/shared/src/testing/gitEnv.ts",
+        "packages/shared/src/testing/timeoutReport.ts",
       ],
     );
   });
