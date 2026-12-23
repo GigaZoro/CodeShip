@@ -47,6 +47,23 @@ function numberFormatter(kind: "currency" | "integer", locale: string): Intl.Num
   return formatter;
 }
 
+/** Writes a number that is already rounded, keeping its decimals, with the locale's separator. */
+function localizeDecimals(rounded: string, locale: string | undefined): string {
+  const resolved = displayLocale(locale);
+  const digits = rounded.split(".")[1]?.length ?? 0;
+  const key = `decimals${digits}:${resolved}`;
+  let formatter = numberFormatters.get(key);
+  if (formatter === undefined) {
+    formatter = new Intl.NumberFormat(resolved, {
+      minimumFractionDigits: digits,
+      maximumFractionDigits: digits,
+      useGrouping: false,
+    });
+    numberFormatters.set(key, formatter);
+  }
+  return formatter.format(Number(rounded));
+}
+
 /** The wording servers append to a source message; clients match on it, so it stays English. */
 export function formatMalformedUsageWarning(count: number): string {
   return `${count} malformed or inconsistent usage record(s) were skipped; usage may be incomplete.`;
@@ -138,7 +155,7 @@ export function formatTokens(value: number, locale?: string): string {
     scaled /= 1e3;
     unit += 1;
   }
-  return `${trim(scaled)}${TOKEN_SUFFIXES[unit]}`;
+  return `${localizeDecimals(trim(scaled), locale)}${TOKEN_SUFFIXES[unit]}`;
 }
 
 function trim(value: number): string {
@@ -147,11 +164,13 @@ function trim(value: number): string {
   return value.toFixed(digits).replace(/\.0+$/, "");
 }
 
-export function formatPercent(share: number, digits = 1): string {
+export function formatPercent(share: number, digits = 1, locale?: string): string {
   const percent = share * 100;
   const smallest = 10 ** -digits;
-  if (percent > 0 && percent < smallest) return `<${smallest.toFixed(digits)}%`;
-  return `${percent.toFixed(digits)}%`;
+  if (percent > 0 && percent < smallest) {
+    return `<${localizeDecimals(smallest.toFixed(digits), locale)}%`;
+  }
+  return `${localizeDecimals(percent.toFixed(digits), locale)}%`;
 }
 
 export function formatUsageContractMismatch(

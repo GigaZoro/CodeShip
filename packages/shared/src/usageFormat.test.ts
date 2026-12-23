@@ -8,6 +8,7 @@ import {
   formatDateTimeShort,
   formatHourShort,
   formatRelativeHourShort,
+  formatPercent,
   formatTokens,
   makeWindow,
   usageWindowLabel,
@@ -315,6 +316,22 @@ describe("token formatting", () => {
     expect(formatTokens(999_999)).toBe("1M");
     expect(formatTokens(999_999_999)).toBe("1B");
     expect(formatTokens(-999_999)).toBe("-1M");
+  });
+});
+
+describe("decimal separators", () => {
+  it("writes shares and token counts in the same locale as money", () => {
+    expect(formatPercent(0.599, 1, "uk")).toBe("59,9%");
+    expect(formatPercent(0.0004, 1, "uk")).toBe("<0,1%");
+    expect(formatTokens(1_380_000, "uk")).toBe("1,38M");
+    expect(formatTokens(1_500_000, "uk")).toBe("1,50M");
+  });
+
+  it("keeps the English form, trailing zeros included", () => {
+    expect(formatPercent(0.6, 1, "en")).toBe("60.0%");
+    expect(formatPercent(0.0004, 1, "en")).toBe("<0.1%");
+    expect(formatPercent(12.34, 1, "en")).toBe("1234.0%");
+    expect(formatTokens(1_500_000, "en")).toBe("1.50M");
   });
 });
 
