@@ -9,6 +9,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -63,9 +64,7 @@ const isOutgoing = (tag: string) => (event: EffectAcpProtocol.AcpProtocolLogEven
 
 // The methods the mock agent read, in order, keeping only the given ones.
 const readReceived = (requestLogPath: string, methods: ReadonlyArray<string>) =>
-  NodeFS.readFileSync(requestLogPath, "utf8")
-    .split("\n")
-    .filter((line) => line.length > 0)
+  readFinishedLines(requestLogPath)
     .map((line) => (JSON.parse(line) as { readonly method?: string }).method)
     .filter((method) => method !== undefined && methods.includes(method));
 
@@ -1594,11 +1593,9 @@ describe("AcpSessionRuntime", () => {
         expect(error.message).toContain("composer-2[fast=true]");
       }
 
-      const recordedRequests = NodeFS.readFileSync(requestLogPath, "utf8")
-        .trim()
-        .split("\n")
-        .filter((line) => line.length > 0)
-        .map((line) => JSON.parse(line) as { method?: string; params?: { value?: unknown } });
+      const recordedRequests = readFinishedLines(requestLogPath).map(
+        (line) => JSON.parse(line) as { method?: string; params?: { value?: unknown } },
+      );
       expect(
         recordedRequests.some(
           (message) =>
@@ -1638,10 +1635,7 @@ describe("AcpSessionRuntime", () => {
       const error = yield* runtime.setModel("unconfigured/model").pipe(Effect.flip);
       expect(error._tag).toBe("AcpRequestError");
 
-      const sentModels = NodeFS.readFileSync(requestLogPath, "utf8")
-        .trim()
-        .split("\n")
-        .filter((line) => line.length > 0)
+      const sentModels = readFinishedLines(requestLogPath)
         .map((line) => JSON.parse(line) as { method?: string; params?: { value?: unknown } })
         .filter((message) => message.method === "session/set_config_option")
         .map((message) => message.params?.value);

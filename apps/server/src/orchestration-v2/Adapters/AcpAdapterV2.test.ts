@@ -44,6 +44,7 @@ import { antigravityEditChunks } from "../../provider/acp/AntigravityEditLocatio
 import { assert, beforeAll, describe, it } from "@effect/vitest";
 import { GrokSettings } from "@t3tools/provider-grok/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 import { deriveBlockedOnThreadWait } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
@@ -1163,10 +1164,9 @@ const runFormElicitation = (input: {
         Stream.runHead,
       );
     }
-    const responses = (yield* fileSystem.readFileString(responseLog))
-      .split("\n")
-      .filter((line) => line.length > 0)
-      .map((line) => Option.getOrThrow(decodeUnknownJson(line)));
+    const responses = readFinishedLines(responseLog).map((line) =>
+      Option.getOrThrow(decodeUnknownJson(line)),
+    );
     assert.lengthOf(responses, 1);
     return { questions, response: responses[0] };
   });
@@ -7856,10 +7856,9 @@ describe("AcpAdapterV2", () => {
             ?.clientCapabilities,
           { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
         );
-        const outcomes = (yield* fileSystem.readFileString(probeLogPath))
-          .trim()
-          .split("\n")
-          .map((line) => Option.getOrThrow(decodeUnknownJson(line)));
+        const outcomes = readFinishedLines(probeLogPath).map((line) =>
+          Option.getOrThrow(decodeUnknownJson(line)),
+        );
         assert.deepEqual(outcomes, [
           { method: "fs/write_text_file", errorCode: -32601 },
           { method: "fs/read_text_file", errorCode: -32601 },

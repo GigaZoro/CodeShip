@@ -18,6 +18,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import { linkDirectory, symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import {
   compactDynamicToolOutput,
@@ -357,9 +358,7 @@ describe("AntigravityAdapterV2 compaction", () => {
           assert.instanceOf(error, ProviderAdapter.ProviderAdapterTurnStartError);
           assert.instanceOf(error.cause, ProviderAdapter.ProviderCompactionUnsupportedError);
         }
-        const prompts = (yield* fileSystem.readFileString(requestLog))
-          .trim()
-          .split("\n")
+        const prompts = readFinishedLines(requestLog)
           .map((line) => JSON.parse(line) as { method?: string; params?: { prompt?: unknown } })
           .filter((request) => request.method === "session/prompt")
           .map((request) => request.params?.prompt);
@@ -511,20 +510,17 @@ describe("AntigravityAdapterV2 client file system", () => {
         runtimePolicy,
       });
       yield* session.ensureThread({ threadId, modelSelection, runtimePolicy });
-      const requests = (yield* fileSystem.readFileString(requestLog))
-        .trim()
-        .split("\n")
-        .map(
-          (line) =>
-            JSON.parse(line) as {
-              method?: string;
-              params?: {
-                clientCapabilities?: { fs?: unknown };
-                clientInfo?: { name?: string };
-                additionalDirectories?: unknown;
-              };
-            },
-        );
+      const requests = readFinishedLines(requestLog).map(
+        (line) =>
+          JSON.parse(line) as {
+            method?: string;
+            params?: {
+              clientCapabilities?: { fs?: unknown };
+              clientInfo?: { name?: string };
+              additionalDirectories?: unknown;
+            };
+          },
+      );
       const initialize = requests.find((request) => request.method === "initialize");
       // agy runs shell commands from its lexicographically first root, so attachments
       // must reach it through client reads, never as an extra workspace root.
@@ -3388,9 +3384,7 @@ describe("AntigravityAdapterV2 session system prompt", () => {
           })
           .pipe(Effect.forkScoped);
         const sent = JSON.stringify((yield* Deferred.await(promptReceived)).prompt);
-        const sessionNew = (yield* fileSystem.readFileString(requestLog))
-          .trim()
-          .split("\n")
+        const sessionNew = readFinishedLines(requestLog)
           .map((line) => JSON.parse(line) as { method?: string; params?: { _meta?: unknown } })
           .find((request) => request.method === "session/new");
         const append = JSON.stringify(sessionNew?.params?._meta ?? null);
@@ -3766,22 +3760,19 @@ describe("AntigravityAdapterV2 update_steps checklist", () => {
           ANTIGRAVITY_PINNED_SYSTEM_INSTRUCTIONS,
         ]);
 
-        const requests = (yield* fileSystem.readFileString(requestLog))
-          .trim()
-          .split("\n")
-          .map(
-            (line) =>
-              JSON.parse(line) as {
-                readonly method?: string;
-                readonly params?: {
-                  readonly _meta?: {
-                    readonly antigravity?: {
-                      readonly systemPrompt?: { readonly append?: string };
-                    };
+        const requests = readFinishedLines(requestLog).map(
+          (line) =>
+            JSON.parse(line) as {
+              readonly method?: string;
+              readonly params?: {
+                readonly _meta?: {
+                  readonly antigravity?: {
+                    readonly systemPrompt?: { readonly append?: string };
                   };
                 };
-              },
-          );
+              };
+            },
+        );
         const appendOf = (request: (typeof requests)[number] | undefined) =>
           request?.params?._meta?.antigravity?.systemPrompt?.append;
         assert.deepEqual(
