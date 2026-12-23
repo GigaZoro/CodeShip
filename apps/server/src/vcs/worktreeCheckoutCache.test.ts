@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerConfig from "../config.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as CheckoutCloner from "./CheckoutCloner.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { makeGitVcsDriverCore } from "./GitVcsDriverCore.ts";
@@ -416,6 +417,29 @@ describe.skipIf(skipCacheTests)("worktree checkout cache", () => {
         yield* fixture.clear;
         assert.isFalse(NodeFS.existsSync(copy));
       }).pipe(Effect.provide(layerTest), Effect.scoped),
+  );
+
+  it.effect("sweeps and locks sessions without disk work on the server's thread", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup;
+      const dead = NodePath.join(fixture.cacheDir, "session-22222222-2222-4222-8222-222222222222");
+      NodeFS.mkdirSync(dead, { recursive: true });
+      const stock = yield* fixture.create("stock", "main", false);
+
+      const calls = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const recorded = yield* recordSyncDiskCalls(fixture.cacheDir);
+          yield* fixture.makeFreshCache();
+          yield* fixture.build(stock);
+          return [...recorded];
+        }),
+      );
+
+      assert.deepEqual(calls, []);
+      assert.isFalse(NodeFS.existsSync(dead));
+      assert.isFalse(NodeFS.existsSync(`${dead}.lock`));
+      assert.isTrue(NodeFS.existsSync(cacheEntry(fixture)));
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
   );
 
   it.effect("sweeps the other dead sessions when one session's lock is unreadable", () =>

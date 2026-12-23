@@ -1,10 +1,9 @@
-// @effect-diagnostics nodeBuiltinImport:off - Git index stat data needs bigint lstat and session locks use OS-released SQLite locks.
+// @effect-diagnostics nodeBuiltinImport:off - Git index stat data needs bigint lstat.
 import * as NodeCrypto from "node:crypto";
-import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
-import * as NodeSqlite from "node:sqlite";
 
 import { GitCommandError } from "@t3tools/contracts/git";
+import { tryLockFile, type FileLock } from "@t3tools/shared/fileLocks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -27,33 +26,31 @@ const SESSION_LOCK =
   /^session-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.lock$/;
 const LEGACY_BUCKET = /^[0-9a-f]{16}$/;
 const STALE_TEMP = /^\.(?:staging|trash)-/;
-const sessionLocks = new Map<string, NodeSqlite.DatabaseSync>();
+const sessionLocks = new Map<string, Promise<FileLock>>();
 const readers = new Map<string, number>();
 const retiring = new Set<string>();
 
-const tryLockSessionFile = (file: string): NodeSqlite.DatabaseSync | null => {
-  const db = new NodeSqlite.DatabaseSync(file, { timeout: 0 });
+const tryLockSessionFile = async (file: string) => {
+  const lock = await tryLockFile(file);
+  if (!lock) return null;
   try {
-    db.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
-    if (!NodeFS.existsSync(file)) {
-      db.close();
-      return null;
-    }
-    return db;
-  } catch (cause) {
-    db.close();
-    if (cause instanceof Error && "errcode" in cause && cause.errcode === 5) return null;
-    throw cause;
+    await NodeFSP.access(file);
+    return lock;
+  } catch (error) {
+    await lock.close();
+    // Its last holder removed the file between this open and this lock.
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
 };
 
-const removeSessionLockFile = (file: string, db: NodeSqlite.DatabaseSync) => {
-  try {
-    NodeFS.rmSync(file, { force: true });
-  } finally {
-    db.close();
-  }
-  NodeFS.rmSync(`${file}-journal`, { force: true });
+const lockSession = async (cacheDir: string, file: string) => {
+  await NodeFSP.mkdir(cacheDir, { recursive: true, mode: 0o700 });
+  const lock = await tryLockSessionFile(file);
+  if (lock) return lock;
+  throw new WorktreeCheckoutCacheError({
+    detail: `Could not lock the worktree checkout cache session ${file}`,
+  });
 };
 const REBUILD_AFTER_CHANGED_FILES = 500;
 const STAT_BATCH = 512;
@@ -152,15 +149,14 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
 
   const ensureSessionLock = Effect.tryPromise({
     try: async () => {
-      if (sessionLocks.has(sessionLockPath)) return;
-      await NodeFSP.mkdir(cacheDir, { recursive: true, mode: 0o700 });
-      const db = tryLockSessionFile(sessionLockPath);
-      if (!db) {
-        throw new WorktreeCheckoutCacheError({
-          detail: `Could not lock worktree checkout cache session ${sessionName}`,
-        });
+      const lock = sessionLocks.get(sessionLockPath) ?? lockSession(cacheDir, sessionLockPath);
+      sessionLocks.set(sessionLockPath, lock);
+      try {
+        await lock;
+      } catch (cause) {
+        if (sessionLocks.get(sessionLockPath) === lock) sessionLocks.delete(sessionLockPath);
+        throw cause;
       }
-      sessionLocks.set(sessionLockPath, db);
     },
     catch: (cause) =>
       isWorktreeCheckoutCacheError(cause)
@@ -202,15 +198,15 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
           const lockPath = path.join(cacheDir, `${foreign}.lock`);
           // One session that cannot be swept must not keep the others on disk.
           try {
-            const lock = tryLockSessionFile(lockPath);
+            const lock = await tryLockSessionFile(lockPath);
             if (!lock) continue;
             try {
               await NodeFSP.rm(path.join(cacheDir, foreign), { recursive: true, force: true });
-            } catch (cause) {
-              lock.close();
-              throw cause;
+              await NodeFSP.rm(lockPath, { force: true });
+            } finally {
+              await lock.close();
             }
-            removeSessionLockFile(lockPath, lock);
+            await NodeFSP.rm(`${lockPath}-journal`, { force: true });
           } catch (cause) {
             failures.push({ session: foreign, cause });
           }
