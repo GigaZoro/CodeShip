@@ -25,9 +25,10 @@ Rules for writing tests, and for asking for them in review.
   - Give a live test over real processes a few checks, not every case in one body. A stalled Windows runner takes seconds over each process start, so a test that starts hundreds reaches the ceiling while its neighbours pass. Share the setup in a helper and split by what is checked.
   - No `performance.now()` or `Date.now()` deltas. Assert on events and counts, not elapsed time.
   - Browser tests assert through `expect.element` or `vi.waitFor`, never `requestAnimationFrame` or `transitionend`.
+  - Browser tests on the fake environment (`apps/web/test/fakeEnvironment.ts`) reach an element with `await locator.findElement()`, never `.element()`, which throws when the control is not there yet. The session and each RPC answer separately, so a control gated on permissions can appear after the list it sits in.
   - `vi.mock` factories must not spread a real module that pulls in Shiki or the diff workers.
   - `it.skip` and friends need a tracking issue on the line above: `// quarantine: #1234 <why>`.
-  - Lint enforces this: `t3code/no-test-timeout-or-unreasoned-skip`, `t3code/no-frame-waits-in-browser-tests`, `t3code/no-wall-clock-in-tests`, `t3code/no-real-time-wait-in-tests`, `t3code/no-polling-loop-in-tests`, `t3code/no-platform-early-return-in-tests`.
+  - Lint enforces this: `t3code/no-test-timeout-or-unreasoned-skip`, `t3code/no-frame-waits-in-browser-tests`, `t3code/no-unwaited-element-in-fake-environment-tests`, `t3code/no-wall-clock-in-tests`, `t3code/no-real-time-wait-in-tests`, `t3code/no-polling-loop-in-tests`, `t3code/no-platform-early-return-in-tests`.
 
 ## Web browser tests
 

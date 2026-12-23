@@ -236,7 +236,7 @@ it("keeps a heading outline without skipped levels and no accessibility violatio
   await using _app = await openApp("/monitoring");
   await expect.element(page.getByText("Chats settled")).toBeVisible();
   await expect.element(page.getByRole("heading", { name: "Weak points" })).toBeVisible();
-  const main = page.getByRole("main").element();
+  const main = await page.getByRole("main").findElement();
   expect(headingOutlineProblems(main)).toEqual([]);
   expect(await axeViolations(main)).toEqual([]);
 
@@ -301,7 +301,8 @@ it("shows the chats of the first weak point without scrolling on a 1280 by 800 w
 
   await expect.element(chatRow("approval_wait")).not.toBeInTheDocument();
   await expect.element(chatRow("run_failures")).toBeInViewport({ ratio: 1 });
-  const table = page.getByRole("table", { name: "Settled chats" }).element().parentElement!;
+  const chats = page.getByRole("table", { name: "Settled chats" });
+  const table = (await chats.findElement()).parentElement!;
   expect(table.scrollWidth).toBeLessThanOrEqual(table.clientWidth);
 });
 
@@ -313,12 +314,12 @@ it.each([390, 1280])(
     await using _app = await openApp("/monitoring");
     await expect.element(chatRow("approval_wait")).toBeVisible();
     const chats = page.getByRole("table", { name: "Settled chats" });
-    const before = chats.element().getBoundingClientRect().top;
+    const before = (await chats.findElement()).getBoundingClientRect().top;
 
     await userEvent.click(weakPoint(/^Runs failed/));
     await expect.element(chatRow("approval_wait")).not.toBeInTheDocument();
 
-    expect(chats.element().getBoundingClientRect().top).toBe(before);
+    expect((await chats.findElement()).getBoundingClientRect().top).toBe(before);
   },
 );
 
@@ -329,19 +330,19 @@ it("starts the filters under the header and keeps the overview still as analysis
   await using _app = await openApp("/monitoring");
   const kpis = page.getByText("Chats settled");
   await expect.element(kpis).toBeVisible();
-  const header = page.getByRole("heading", { name: "Monitoring", level: 1 }).element();
+  const header = await page.getByRole("heading", { name: "Monitoring", level: 1 }).findElement();
   const headerBottom = header.closest(".border-b")!.getBoundingClientRect().bottom;
-  const filter = page.getByRole("combobox", { name: "Project" }).element();
+  const filter = await page.getByRole("combobox", { name: "Project" }).findElement();
   // Only the page's own top padding, no band reserved for notices that are not there.
   expect(filter.getBoundingClientRect().top - headerBottom).toBeLessThanOrEqual(32);
-  const kpisTop = kpis.element().getBoundingClientRect().top;
+  const kpisTop = (await kpis.findElement()).getBoundingClientRect().top;
 
   unanalyzed = [{ projectId: PROJECT_ID, pending: 2, failed: 1 }];
   await userEvent.click(page.getByRole("button", { name: "Refresh monitoring" }));
 
   await expect.element(page.getByText("2 settled chats are still being analyzed.")).toBeVisible();
   await expect.element(page.getByText("1 chat could not be analyzed.")).toBeVisible();
-  expect(kpis.element().getBoundingClientRect().top).toBe(kpisTop);
+  expect((await kpis.findElement()).getBoundingClientRect().top).toBe(kpisTop);
 });
 
 it("keeps the environment notices live region mounted from loading to the loaded overview", async () => {
@@ -372,9 +373,8 @@ it("keeps the environment notices live region mounted from loading to the loaded
 
   await expect.element(page.getByText("Chats settled")).toBeVisible();
   expect(region.isConnected).toBe(true);
-  expect(
-    region.nextElementSibling!.contains(page.getByRole("combobox", { name: "Project" }).element()),
-  ).toBe(true);
+  const filter = await page.getByRole("combobox", { name: "Project" }).findElement();
+  expect(region.nextElementSibling!.contains(filter)).toBe(true);
 });
 
 it("keeps Fleet navigation and period controls in reach on a 320px window", async () => {
@@ -383,14 +383,15 @@ it("keeps Fleet navigation and period controls in reach on a 320px window", asyn
   await using _app = await openApp("/monitoring");
   await expect.element(chatRow("approval_wait")).toBeVisible();
   for (const name of ["Fleet pages", "Refresh monitoring", "7 days", "30 days", "90 days"]) {
-    const rect = page.getByRole("button", { name, exact: true }).element().getBoundingClientRect();
+    const control = await page.getByRole("button", { name, exact: true }).findElement();
+    const rect = control.getBoundingClientRect();
     expect(rect.right, name).toBeLessThanOrEqual(320);
     expect(rect.left, name).toBeGreaterThanOrEqual(0);
   }
-  (page.getByRole("button", { name: "Fleet pages" }).element() as HTMLElement).focus();
+  (await page.getByRole("button", { name: "Fleet pages" }).findElement()).focus();
   await userEvent.tab();
   const period = page.getByRole("group", { name: "Monitoring period" });
-  expect(period.element().contains(document.activeElement)).toBe(true);
+  expect((await period.findElement()).contains(document.activeElement)).toBe(true);
 });
 
 it("keeps analysis notes on a 390 wide window without scrolling sideways", async () => {
@@ -402,7 +403,7 @@ it("keeps analysis notes on a 390 wide window without scrolling sideways", async
   await expect
     .element(page.getByText("1 chat could not be analyzed."))
     .toBeInViewport({ ratio: 1 });
-  const main = page.getByRole("main").element();
+  const main = await page.getByRole("main").findElement();
   expect(main.scrollWidth).toBeLessThanOrEqual(main.clientWidth);
 });
 
@@ -483,7 +484,7 @@ it("opens and closes a detail section the browser refuses to store", async () =>
   const steps = page.getByRole("button", { name: "Steps", exact: true });
   await expect.element(steps).toHaveAttribute("aria-expanded", "false");
 
-  steps.element().focus();
+  (await steps.findElement()).focus();
   await userEvent.keyboard("{Enter}");
   await expect.element(steps).toHaveAttribute("aria-expanded", "true");
   await userEvent.keyboard("{Enter}");
@@ -524,7 +525,7 @@ it("starts the detail sections closed and remembers the ones opened", async () =
         .toHaveAttribute("aria-expanded", "false");
     }
 
-    steps.element().focus();
+    (await steps.findElement()).focus();
     await userEvent.keyboard("{Enter}");
 
     await expect.element(steps).toHaveAttribute("aria-expanded", "true");

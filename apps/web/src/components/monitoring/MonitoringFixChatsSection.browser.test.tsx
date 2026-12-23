@@ -131,7 +131,7 @@ it("loads fix chats only when opened, shows deleted status, and round-trips Not 
 
   // Dismiss ("Not a fix") updates the count and shows Undo; Undo restores it.
   const notAFix = screen.getByRole("button", { name: "Not a fix" }).first();
-  (notAFix.element() as HTMLElement).focus();
+  (await notAFix.findElement()).focus();
   await userEvent.keyboard("{Enter}");
   await expect.element(notAFix, { timeout: 2_000 }).toHaveAttribute("aria-disabled", "true");
   await expect.element(notAFix, { timeout: 2_000 }).toHaveFocus();
@@ -237,7 +237,7 @@ it("renders honest verdicts for settled fix chats and lets Fix again link the pr
     .element(screen.getByText("Monitoring counts differently since this fix."))
     .toBeVisible();
 
-  (screen.getByRole("button", { name: "Fix again" }).element() as HTMLElement).focus();
+  (await screen.getByRole("button", { name: "Fix again" }).findElement()).focus();
   await userEvent.keyboard("{Enter}");
   const starting = screen.getByRole("button", { name: "Starting chat…" });
   await expect.element(starting, { timeout: 2_000 }).toBeVisible();

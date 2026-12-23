@@ -134,7 +134,7 @@ async function openManualSteps() {
 it("keeps a heading outline without skipped levels and no accessibility violations", async () => {
   await using _app = await openManualSteps();
   await expect.element(page.getByRole("heading", { name: "Laptop", level: 2 })).toBeVisible();
-  const main = page.getByRole("main").element();
+  const main = await page.getByRole("main").findElement();
   await expect.element(page.getByText(/1\/2 machines read · stale/)).toBeVisible();
   await expect.element(page.getByText(/ThreadPage refused the token/)).toBeVisible();
   await expect
@@ -160,7 +160,7 @@ it("gives each sign-in one tab stop, the Sign in button, and Enter on it opens t
 
   const signIn = page.getByRole("button", { name: "Sign in" }).first();
   await expect.element(signIn).toHaveAccessibleDescription(/Codex/);
-  (signIn.element() as HTMLElement).focus();
+  (await signIn.findElement()).focus();
   const before = app.router.history.length;
   await userEvent.keyboard("{Enter}");
   await vi.waitFor(() => expect(app.router.state.location.pathname).toBe("/settings/providers"));

@@ -41,6 +41,7 @@ import noDuplicateTestTitle from "./rules/no-duplicate-test-title.ts";
 import noTestInLoop from "./rules/no-test-in-loop.ts";
 import noTestTimeoutOrUnreasonedSkip from "./rules/no-test-timeout-or-unreasoned-skip.ts";
 import noRpcPermissionBypass from "./rules/no-rpc-permission-bypass.ts";
+import noUnwaitedElementInFakeEnvironmentTests from "./rules/no-unwaited-element-in-fake-environment-tests.ts";
 import noUnscopedHas from "./rules/no-unscoped-has.ts";
 import noWallClockDuration from "./rules/no-wall-clock-duration.ts";
 import noWallClockInTests from "./rules/no-wall-clock-in-tests.ts";
@@ -105,6 +106,7 @@ export default definePlugin({
     "no-test-in-loop": noTestInLoop,
     "no-test-timeout-or-unreasoned-skip": noTestTimeoutOrUnreasonedSkip,
     "no-rpc-permission-bypass": noRpcPermissionBypass,
+    "no-unwaited-element-in-fake-environment-tests": noUnwaitedElementInFakeEnvironmentTests,
     "no-unscoped-has": noUnscopedHas,
     "no-wall-clock-duration": noWallClockDuration,
     "no-wall-clock-in-tests": noWallClockInTests,

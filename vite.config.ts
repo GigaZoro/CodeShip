@@ -400,7 +400,10 @@ export default defineConfig({
       },
       {
         files: ["apps/web/src/**/*.browser.test.{ts,tsx}"],
-        rules: { "t3code/no-frame-waits-in-browser-tests": "error" },
+        rules: {
+          "t3code/no-frame-waits-in-browser-tests": "error",
+          "t3code/no-unwaited-element-in-fake-environment-tests": "error",
+        },
       },
       {
         files: ["apps/web/src/**"],

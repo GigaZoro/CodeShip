@@ -57,13 +57,14 @@ it("shows the titled preview inside and outside search results from a collapsed 
   const secondRow = page.getByTestId("sidebar-row-folder").filter({ hasText: second.title });
   await expect.element(secondRow).toBeInTheDocument();
   // The shift guard drops pointer presses on a row that appeared under 500ms ago; keys pass.
-  folder.element().focus();
+  (await folder.findElement()).focus();
   await userEvent.keyboard("{Enter}");
   await expect.element(secondRow).not.toBeInTheDocument();
   await userEvent.fill(page.getByRole("combobox", { name: "Search threads" }), "search-target");
   const result = page.getByRole("option", { name: /Thread search-target/ });
   await expect.element(result).toBeVisible();
-  const bounds = result.element().getBoundingClientRect();
+  const resultRow = await result.findElement();
+  const bounds = resultRow.getBoundingClientRect();
   const pointer = (type: string, x: number, y: number) =>
     new PointerEvent(type, {
       bubbles: true,
@@ -79,7 +80,7 @@ it("shows the titled preview inside and outside search results from a collapsed 
     [Symbol.dispose]: () => document.dispatchEvent(pointer("pointerup", -100, 100)),
   };
   await act(() => {
-    result.element().dispatchEvent(pointer("pointerdown", bounds.x + 10, bounds.y + 10));
+    resultRow.dispatchEvent(pointer("pointerdown", bounds.x + 10, bounds.y + 10));
     document.dispatchEvent(pointer("pointermove", bounds.x + 30, bounds.y + 10));
   });
   await vi.waitFor(() => {

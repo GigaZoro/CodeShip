@@ -271,13 +271,13 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
     name: `Issue ${issue.displayKey}: ${issue.title}, Open`,
   });
   await expect.element(badge).toBeVisible();
-  expect(badge.element().querySelector("span")).toHaveClass(/text-emerald-600/);
-  expect(badge.element()).toHaveTextContent("123");
-  expect(badge.element()).not.toHaveTextContent("#");
+  expect((await badge.findElement()).querySelector("span")).toHaveClass(/text-emerald-600/);
+  await expect.element(badge).toHaveTextContent("123");
+  await expect.element(badge).not.toHaveTextContent("#");
   const prBadge = page.getByRole("link", { name: "PR #124, status pending" });
   await expect.element(prBadge).toHaveTextContent("124");
   for (const control of [badge, prBadge]) {
-    expect(control.element().querySelector("span")).toHaveClass(
+    expect((await control.findElement()).querySelector("span")).toHaveClass(
       "contents",
       "text-xs",
       "tabular-nums",
@@ -293,7 +293,8 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
   await userEvent.hover(previewLink.getByText("sam", { exact: true }));
   await expect.element(previewLink).toBeVisible();
   const contextMenu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
-  await act(() => previewLink.element().dispatchEvent(contextMenu));
+  const previewCard = await previewLink.findElement();
+  await act(() => previewCard.dispatchEvent(contextMenu));
   expect(contextMenu.defaultPrevented).toBe(false);
   await userEvent.click(badge);
   const issueRow = page
@@ -501,9 +502,9 @@ it("a failed image-only first send of a new thread keeps the new draft", async (
   await userEvent.click(editor);
   const clipboardData = new DataTransfer();
   clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
-  editor
-    .element()
-    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  (await editor.findElement()).dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+  );
   await expect.element(page.getByRole("button", { name: "Preview shot.png" })).toBeEnabled();
   await userEvent.keyboard("{Enter}");
   await expect.element(page.getByRole("button", { name: "Submitting message" })).toBeDisabled();
@@ -571,11 +572,9 @@ it.each(["new", "existing"] as const)(
     await userEvent.click(editor);
     const clipboardData = new DataTransfer();
     clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
-    editor
-      .element()
-      .dispatchEvent(
-        new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
-      );
+    (await editor.findElement()).dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+    );
 
     // Enter arms the send and shows the banner plus a disabled spinner button.
     await userEvent.keyboard("check image{Enter}");
@@ -645,7 +644,7 @@ it("a file picked after the phone composer collapses still attaches", async () =
   expect(input).not.toBeNull();
 
   // Opening the native picker blurs the editor, which collapses the phone composer.
-  (editor.element() as HTMLElement).blur();
+  (await editor.findElement()).blur();
   await expect.element(page.getByRole("button", { name: "Attach files" })).not.toBeInTheDocument();
   const files = new DataTransfer();
   files.items.add(new File([PNG], "picked.png", { type: "image/png" }));
@@ -774,7 +773,7 @@ it("a stashed prompt ending in a file chip restores with the chip", async () => 
   await userEvent.keyboard("{ControlOrMeta>}s{/ControlOrMeta}");
 
   await vi.waitFor(() => expect(editor.element().textContent).toContain("Check"));
-  expect(editor.element().textContent).not.toContain("[package.json](package.json)");
+  expect((await editor.findElement()).textContent).not.toContain("[package.json](package.json)");
   await expect.element(chip).toBeVisible();
 });
 
@@ -844,7 +843,7 @@ it("shows an unconfirmed message after returning to its thread until dispatch se
   await rejectPendingCommand("Dispatch failed");
   await expect.element(pending).not.toBeInTheDocument();
   await expect.element(busy).not.toBeInTheDocument();
-  expect(editor.element().textContent).toContain("Next draft");
+  expect((await editor.findElement()).textContent).toContain("Next draft");
 });
 
 it.each([
@@ -864,16 +863,19 @@ it.each([
   await using _app = await openSendTest(working.id);
   const answer = page.getByText(`Working on ${working.id}…`);
   const remove = page.getByRole("button", { name: "Remove queued message" });
-  const tops = () => [answer, remove].map((row) => row.element().getBoundingClientRect().top);
+  const tops = async () => {
+    const rows = await Promise.all([answer, remove].map((row) => row.findElement()));
+    return rows.map((row) => row.getBoundingClientRect().top);
+  };
   const syncing = page.getByText("Syncing messages...");
 
   await expect.element(remove).toBeVisible();
-  const beforeLine = tops();
+  const beforeLine = await tops();
   await expect.element(syncing).toBeVisible();
-  const whileSyncing = tops();
+  const whileSyncing = await tops();
   await emitThreadSynchronized(working.id);
   await expect.element(syncing).not.toBeInTheDocument();
-  expect({ whileSyncing, synced: tops() }).toEqual({
+  expect({ whileSyncing, synced: await tops() }).toEqual({
     whileSyncing: beforeLine,
     synced: beforeLine,
   });
@@ -896,8 +898,8 @@ it("draws the sync line below an approval that has no row of its own", async () 
   await expect.element(approval).toBeVisible();
   await expect.element(syncing).toBeVisible();
 
-  expect(syncing.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(
-    approval.element().getBoundingClientRect().bottom,
+  expect((await syncing.findElement()).getBoundingClientRect().top).toBeGreaterThanOrEqual(
+    (await approval.findElement()).getBoundingClientRect().bottom,
   );
 });
 
@@ -955,7 +957,7 @@ it("does not restore a delivered message if the dispatch reply fails after the s
   await vi.waitFor(() => expect(sendInFlight.current).toBe(false));
   await expect.element(delivered).toBeVisible();
   expect(useComposerDraftStore.getState().getComposerDraft(ref)?.prompt ?? "").toBe("");
-  expect(editor.element().textContent).not.toContain("Delivered prompt");
+  expect((await editor.findElement()).textContent).not.toContain("Delivered prompt");
   await expect.element(page.getByText("Lost dispatch reply")).not.toBeInTheDocument();
 });
 
@@ -980,7 +982,7 @@ it("a rejected send leaves the timeline when a new draft was typed meanwhile", a
 
   await expect.element(page.getByText("Attachment 'sample.png' cannot be sent.")).toBeVisible();
   await expect.element(page.getByText("Failed prompt")).not.toBeInTheDocument();
-  expect(editor.element().textContent).toContain("Next draft");
+  expect((await editor.findElement()).textContent).toContain("Next draft");
 });
 
 it("Enter on an empty prompt resumes an interrupted thread", async () => {
@@ -1048,13 +1050,13 @@ it("opening a thread or returning to the window on a touch tablet does not focus
   await expect.element(page.getByText(`Answer 0 for ${second.id}.`)).toBeVisible();
   vi.advanceTimersToNextFrame();
   // Focusing the editor raises the on-screen keyboard, which shrinks the page on iPadOS.
-  expect(document.activeElement).not.toBe(composer.element());
+  await expect.element(composer).not.toHaveFocus();
 
   // ChatView waits two frames after window focus before refocusing the composer.
   window.dispatchEvent(new FocusEvent("focus"));
   vi.advanceTimersToNextFrame();
   vi.advanceTimersToNextFrame();
-  expect(document.activeElement).not.toBe(composer.element());
+  await expect.element(composer).not.toHaveFocus();
 });
 
 it("a mounted thread view lets go of the thread structures it has replaced", async () => {
@@ -1285,11 +1287,9 @@ it("/side sends the draft's attachments and context, and keeps them when it does
     await userEvent.click(editor);
     const clipboardData = new DataTransfer();
     clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
-    editor
-      .element()
-      .dispatchEvent(
-        new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
-      );
+    (await editor.findElement()).dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+    );
     await expect.element(image).toBeVisible();
     await insertText("/side what is this?");
     await userEvent.keyboard("{Enter}");
