@@ -2983,9 +2983,12 @@ async function removeCheckout(
   const target = fs.existsSync(parent)
     ? path.join(fs.realpathSync.native(parent), basename)
     : path.resolve(directory);
-  const registrations = await checkoutRegistrations(cwd, options);
+  const findRegistration = async () =>
+    (await checkoutRegistrations(cwd, options)).find(
+      (entry) => path.relative(target, entry.directory) === "",
+    );
+  let registered = await findRegistration();
   if (stopped()) return;
-  const registered = registrations.find((entry) => path.relative(target, entry.directory) === "");
   if (registered?.locked) throw new Error(`landing: ${target} is ${registered.locked}`);
   if (PRIVATE_SLOT_NAME.test(basename)) {
     const dirStat = fs.lstatSync(directory, { throwIfNoEntry: false });
@@ -3003,6 +3006,9 @@ async function removeCheckout(
       if (dirStat) await fs.promises.rm(directory, RM_OPTIONS);
       if (stopped()) return;
       await removeOverflowRegistration(cwd, directory, options);
+      if (stopped()) return;
+      // Git refuses to remove a checkout that is no longer registered.
+      registered = await findRegistration();
     }
   }
   // Git refuses to remove a checkout whose .git file vanished during an interrupted teardown.
