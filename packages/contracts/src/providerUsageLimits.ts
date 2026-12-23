@@ -199,9 +199,18 @@ export type ServerProviderUsageLimits = typeof ServerProviderUsageLimits.Type;
 
 // Local profile paths can coincide across machines. Only the setup-token hash is portable.
 const usageIdentityFormats: Readonly<
-  Record<string, { accountKey: "login" | "workspace"; portableProfile?: RegExp } | undefined>
+  Record<
+    string,
+    | {
+        accountKey: "login" | "workspace";
+        portableProfile?: RegExp;
+        /** The account can be ready before its first limits are read. */
+        limitsFollowReady?: true;
+      }
+    | undefined
+  >
 > = {
-  antigravity: { accountKey: "login" },
+  antigravity: { accountKey: "login", limitsFollowReady: true },
   claudeAgent: { accountKey: "login", portableProfile: /^oauth-token:[a-f0-9]{16}$/ },
   codex: { accountKey: "workspace" },
 };
@@ -225,20 +234,29 @@ export function usageLoginIdentity(
   };
 }
 
+/** Whether an account has no limits only because their first read is still running. */
+export function usageLimitsPending(
+  driver: ProviderDriverKind,
+  limits: ServerProviderUsageLimits | undefined,
+): boolean {
+  return limits === undefined && usageIdentityFormats[driver]?.limitsFollowReady === true;
+}
+
 /**
- * Whether a read gave limits but not the account the provider names on them, so the account may be
- * any login. A setup token never has a name, and a login without limits has none to give.
+ * Whether the account may be any login, because its limits are still being read or came without the
+ * account the provider names on them. A setup token never has a name, and a login whose limits are
+ * unsupported has one only when they identify its credential.
  */
 export function usageAccountUnnamed(
   driver: ProviderDriverKind,
   limits: ServerProviderUsageLimits | undefined,
   profileId: string | undefined,
 ): boolean {
+  if (limits === undefined) return usageLimitsPending(driver, limits);
   return (
     usageIdentityFormats[driver] !== undefined &&
-    limits !== undefined &&
-    limits.unavailable?.reason !== "unsupported" &&
     limits.accountKey === undefined &&
+    (limits.unavailable?.reason !== "unsupported" || limits.credentialFingerprint !== undefined) &&
     usageLoginIdentity(driver, limits, profileId).profileId === undefined
   );
 }

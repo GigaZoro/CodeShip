@@ -9,6 +9,8 @@ import type * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 // @effect-diagnostics-next-line nodeBuiltinImport:off - Claude Code's ownership and real-path checks need lstat and the native realpath, which FileSystem lacks.
 import * as NodeFSP from "node:fs/promises";
@@ -115,7 +117,7 @@ export const retryTimedOutClaudeWorker = <A, E, R>(read: Effect.Effect<A, E, R>)
 
 export class ClaudeProjectConfigRootError extends Schema.TaggedError<ClaudeProjectConfigRootError>()(
   "ClaudeProjectConfigRootError",
-  { path: Schema.String },
+  { path: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {
   override get message(): string {
     return `Claude's --project-config-root launch argument must be the absolute path of an existing folder you can list, not "${this.path}". Fix it in the Claude launch arguments, then send the message again.`;
@@ -394,7 +396,7 @@ const checkClaudeProjectConfigRoot = Effect.fn("ClaudeAdapterV2.checkProjectConf
       await (await NodeFSP.opendir(realRoot)).close();
       return realRoot;
     },
-    catch: () => new ClaudeProjectConfigRootError({ path: root }),
+    catch: (cause) => new ClaudeProjectConfigRootError({ path: root, cause }),
   });
 });
 
@@ -509,6 +511,8 @@ export interface ClaudeSettingsCascade {
    * organization's cache cannot be read, so Claude Code fetches what it holds.
    */
   readonly unreadablePolicy: string | undefined;
+  /** Set when `unreadablePolicy` is only a failed read of that cache, which may work next time. */
+  readonly policyReadError: PlatformError.PlatformError | undefined;
   /** Claude Code drops --settings whole for an invalid field, so `tiers` leaves it out. */
   readonly flagRejected: boolean;
 }
@@ -537,20 +541,20 @@ export const readClaudeSettingsCascade = Effect.fn("ClaudeSettingsCascade.read")
       .readFileString(path.join(input.homePath, "remote-settings.json"))
       .pipe(
         Effect.flatMap(decodeClaudeSettingsObject),
-        Effect.asSome,
-        Effect.catchReason("PlatformError", "NotFound", () => Effect.succeedSome({})),
-        Effect.catch((error) =>
-          Effect.logWarning(POLICY_CACHE_REASON, { reason: error.message }).pipe(
-            Effect.as(Option.none<Record<string, unknown>>()),
-          ),
+        Effect.catchReason("PlatformError", "NotFound", () =>
+          Effect.succeed<Readonly<Record<string, unknown>>>({}),
         ),
+        Effect.tapError((error) =>
+          Effect.logWarning(POLICY_CACHE_REASON, { reason: error.message }),
+        ),
+        Effect.result,
       );
     const policy = yield* Effect.tryPromise({
       try: () =>
         resolveClaudeSettings({
           settingSources: [],
           serverManagedSettings: claudeSdkShapedSettings(
-            Option.getOrElse(remote, () => ({})) as ClaudeSdkSettings,
+            Result.getOrElse(remote, () => ({})) as ClaudeSdkSettings,
           ),
         }),
       catch: (cause) =>
@@ -561,13 +565,16 @@ export const readClaudeSettingsCascade = Effect.fn("ClaudeSettingsCascade.read")
       ...(flag === undefined ? [] : [{ source: "flag" as const, settings: flag }]),
       { source: "policy", settings: policy.effective },
     ];
+    const helperApplies = claudePolicyHelperApplies(policy.effective, yield* HostProcess.Platform);
+    const cacheError = helperApplies || Result.isSuccess(remote) ? undefined : remote.failure;
     return {
       tiers,
-      unreadablePolicy: claudePolicyHelperApplies(policy.effective, yield* HostProcess.Platform)
+      unreadablePolicy: helperApplies
         ? POLICY_HELPER_REASON
-        : Option.isNone(remote)
-          ? POLICY_CACHE_REASON
-          : undefined,
+        : cacheError === undefined
+          ? undefined
+          : POLICY_CACHE_REASON,
+      policyReadError: PlatformError.isPlatformError(cacheError) ? cacheError : undefined,
       flagRejected: input.flagSettings !== undefined && flag === undefined,
     } satisfies ClaudeSettingsCascade;
   },
@@ -576,9 +583,32 @@ export const readClaudeSettingsCascade = Effect.fn("ClaudeSettingsCascade.read")
   ),
 );
 
+/** Whether settings went unread, rather than being absent or unusable. */
+const claudeSettingsUnread = (
+  error:
+    | ClaudeSettingsResolveError
+    | ClaudeSettingsLaunchArgError
+    | ClaudeProjectConfigRootError
+    | PlatformError.PlatformError,
+) => {
+  switch (error._tag) {
+    case "ClaudeSettingsResolveError":
+    case "PlatformError":
+      return true;
+    case "ClaudeSettingsLaunchArgError":
+      return PlatformError.isPlatformError(error.cause) && error.cause.reason._tag !== "NotFound";
+    case "ClaudeProjectConfigRootError":
+      return (
+        Predicate.hasProperty(error.cause, "code") &&
+        error.cause.code !== "ENOENT" &&
+        error.cause.code !== "ENOTDIR"
+      );
+  }
+};
+
 /**
  * The cascade's tiers under a provider's launch arguments, or None when they are not all Claude Code
- * applies (see `unreadablePolicy`) or an argument is unusable. Fails when they could not be resolved.
+ * applies (see `unreadablePolicy`) or an argument is unusable. Fails when they could not be read.
  * Without a folder, --settings is left out, since a relative one names a file in a folder.
  */
 export const confirmClaudeSettings = Effect.fn("ClaudeSettingsCascade.confirm")(function* (input: {
@@ -604,13 +634,17 @@ export const confirmClaudeSettings = Effect.fn("ClaudeSettingsCascade.confirm")(
           launchArgSettings === undefined ? undefined : claudeSdkShapedSettings(launchArgSettings),
       }),
     ),
-    Effect.map((cascade) =>
-      cascade.unreadablePolicy === undefined ? Option.some(cascade.tiers) : Option.none(),
+    Effect.flatMap((cascade) =>
+      cascade.policyReadError !== undefined
+        ? Effect.fail(cascade.policyReadError)
+        : Effect.succeed(
+            cascade.unreadablePolicy === undefined ? Option.some(cascade.tiers) : Option.none(),
+          ),
     ),
     Effect.catch((error) =>
       Effect.logWarning("Claude's settings could not be read.", { reason: error.message }).pipe(
         Effect.andThen(
-          error._tag === "ClaudeSettingsResolveError"
+          claudeSettingsUnread(error)
             ? Effect.fail(error)
             : Effect.succeed(Option.none<ReadonlyArray<ClaudeSettingsTier>>()),
         ),

@@ -182,6 +182,16 @@ it.effect("confirms a saved login only from a Keychain that answered", () =>
       assert.include(yield* Effect.flip(confirm({ spawnError: "PermissionDenied" })), {
         _tag: "PlatformError",
       });
+
+      // Claude keeps its login in the file when a locked Keychain refuses it.
+      const locked = { stdout: "", code: 36 };
+      assert.deepEqual(yield* confirm(locked), Option.some(saved));
+      yield* fileSystem.remove(path.join(configDir, ".credentials.json"));
+      assert.include(yield* Effect.flip(confirm(locked)), {
+        _tag: "ClaudeKeychainRefusedError",
+        exitCode: 36,
+      });
+      assert.isTrue(Option.isNone(yield* confirm({ stdout: "", code: 44 })));
     }),
   ).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
