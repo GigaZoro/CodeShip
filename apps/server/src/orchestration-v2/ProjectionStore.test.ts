@@ -320,6 +320,13 @@ const authRefreshFailure: OrchestrationV2ProviderFailure = {
   retryable: true,
 };
 
+const usageLimitFailure: OrchestrationV2ProviderFailure = {
+  class: "usage_limit",
+  message: "Usage limit reached.",
+  code: "usage_limit_reached",
+  retryable: true,
+};
+
 /** Appends failed runs to the thread, each an automatic continuation of the one before. */
 const applyFailedRunChain = Effect.fn("applyFailedRunChain")(function* (
   threadId: ThreadId,
@@ -12915,6 +12922,158 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     }),
   );
 
+  it.effect("keeps a scheduled run's saved fallbacks and work beyond the resume depth limit", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = yield* addRolledBackRecoveryCandidate("scheduled-deep");
+      const now = yield* DateTime.now;
+      const taskId = ScheduledTaskId.make("scheduled:deep");
+      yield* Effect.addFinalizer(() =>
+        Effect.all([
+          sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`,
+          sql`DELETE FROM scheduled_tasks WHERE task_id = ${taskId}`,
+        ]).pipe(Effect.orDie),
+      );
+      const selections: ReadonlyArray<ModelSelection> = [
+        { instanceId: ProviderInstanceId.make("claudeAgent"), model: "claude-opus-5-5" },
+      ];
+      const columns = yield* sql<{ readonly name: string }>`PRAGMA table_info(scheduled_tasks)`;
+      if (!columns.some((column) => column.name === "fallback_model_selections_json"))
+        yield* sql`ALTER TABLE scheduled_tasks ADD COLUMN fallback_model_selections_json TEXT`;
+      yield* sql`
+        INSERT INTO scheduled_tasks (
+          task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
+          model_selection_json, fallback_model_selections_json, runtime_mode, interaction_mode,
+          created_by, creation_source, created_at, updated_at, last_run_status, run_count
+        ) VALUES (
+          ${taskId}, 'Check', 'Run check', 1, '{"type":"interval","everyMs":1800000}',
+          ${ProjectId.make("project:test")}, '{"type":"project"}',
+          ${JSON.stringify({ instanceId: providerInstanceId, model: "gpt-5.4" })},
+          ${JSON.stringify(selections)}, 'full-access', 'default', 'user', 'web',
+          ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, 'idle', 0
+        )
+      `;
+      yield* applyFailedRunChain(threadId, [
+        {
+          key: "origin",
+          providerInstanceId,
+          scheduledTaskId: taskId,
+          failure: usageLimitFailure,
+        },
+        ...Array.from({ length: 14 }, (_, index) => ({
+          key: `resume-${index}`,
+          providerInstanceId,
+          failure: usageLimitFailure,
+        })),
+      ]);
+      const latestRunId = RunId.make(`run:${threadId}:resume-13`);
+      assert.deepEqual(yield* store.getScheduledRunFallbacks(threadId, latestRunId), {
+        selections,
+        workDone: false,
+      });
+
+      const originRunId = RunId.make(`run:${threadId}:origin`);
+      yield* store.apply({
+        id: EventId.make(`event:${threadId}:origin:work`),
+        type: "turn-item.updated",
+        threadId,
+        runId: originRunId,
+        driver,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make(`item:${threadId}:origin:work`),
+          type: "file_change",
+          threadId,
+          runId: originRunId,
+          nodeId: NodeId.make(`node:${threadId}:origin`),
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 5,
+          status: "completed",
+          title: "Edited file",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          fileName: "README.md",
+        },
+      });
+      assert.deepEqual(yield* store.getScheduledRunFallbacks(threadId, latestRunId), {
+        selections,
+        workDone: true,
+      });
+    }),
+  );
+
+  it.effect("tells recovery which limited chat is a restricted review", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = yield* addRolledBackRecoveryCandidate("limited-review");
+      yield* Effect.addFinalizer(() =>
+        sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`.pipe(
+          Effect.orDie,
+        ),
+      );
+      yield* applyFailedRunChain(threadId, [
+        { key: "limited", providerInstanceId, failure: usageLimitFailure },
+      ]);
+      const candidate = Effect.gen(function* () {
+        const now = yield* DateTime.now;
+        const candidates = yield* store.getLimitRecoveryCandidates({
+          now,
+          autoResume: true,
+          snooze: false,
+          waiting: true,
+        });
+        return candidates.find((row) => row.id === threadId);
+      });
+      const ordinary = yield* candidate;
+      assert.isDefined(ordinary);
+      assert.isUndefined(ordinary?.restrictedReview);
+
+      yield* sql`UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.reviewAssignment', json('{"handle":"review_limited"}'))
+        WHERE thread_id = ${threadId}`;
+      assert.isTrue((yield* candidate)?.restrictedReview);
+    }),
+  );
+
+  it.effect("reads the limited run of one chat among several", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadIds = yield* Effect.forEach(["limited-one", "limited-two"], (name) =>
+        addRolledBackRecoveryCandidate(name),
+      );
+      yield* Effect.addFinalizer(() =>
+        sql`DELETE FROM orchestration_v2_projection_turn_items WHERE ${sql.in("thread_id", threadIds)}`.pipe(
+          Effect.orDie,
+        ),
+      );
+      for (const threadId of threadIds)
+        yield* applyFailedRunChain(threadId, [
+          { key: "limited", providerInstanceId, failure: usageLimitFailure },
+        ]);
+      const now = yield* DateTime.now;
+      for (const threadId of threadIds) {
+        const candidates = yield* store.getLimitRecoveryCandidates({
+          now,
+          autoResume: true,
+          snooze: false,
+          waiting: true,
+          threadId,
+        });
+        assert.deepEqual(
+          candidates.map((candidate) => candidate.latestRunId),
+          [RunId.make(`run:${threadId}:limited`)],
+        );
+      }
+    }),
+  );
+
   it.effect("a limited Auto chat keeps the tier its own run, else its first run, asked for", () =>
     Effect.gen(function* () {
       const store = yield* ProjectionStore.ProjectionStoreV2;
@@ -13750,6 +13909,21 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           archivedAt === null,
         );
       }
+      yield* store.apply({
+        id: EventId.make("event:limit-shell:delegated"),
+        type: "thread.metadata-updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          ...limitThread,
+          lineage: { ...limitThread.lineage, relationshipToParent: "subagent" },
+        },
+      });
+      assert.isTrue(
+        (yield* store.getLimitRecoveryCandidates({ now, autoResume: true, snooze: false })).find(
+          (row) => row.id === threadId,
+        )?.delegated,
+      );
       yield* sql`UPDATE orchestration_v2_projection_threads
         SET payload_json = json_set(payload_json, '$.settledOverride', 'settled')
         WHERE thread_id = ${threadId}`;
@@ -18136,7 +18310,11 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.isUndefined(candidate?.observationOnly);
         assert.isNull(candidate?.usageLimitResetAt);
         assert.isFalse(candidate?.latestRunWorkDone);
-        assert.deepEqual(candidate?.scheduledTaskFallbackModelSelections, fallbacks);
+        assert.deepEqual(candidate?.scheduledFallbacks, { selections: fallbacks, workDone: false });
+        assert.deepEqual(yield* store.getScheduledRunFallbacks(threadId, run1Id), {
+          selections: fallbacks,
+          workDone: false,
+        });
 
         // A chained zero-work failover run still inherits the scheduled task's fallbackModelSelections.
         const later = DateTime.add(now, { seconds: 10 });
@@ -18210,9 +18388,9 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.isDefined(chained);
         assert.isUndefined(chained?.observationOnly);
         assert.isFalse(chained?.latestRunWorkDone);
-        assert.deepEqual(chained?.scheduledTaskFallbackModelSelections, fallbacks);
+        assert.deepEqual(chained?.scheduledFallbacks, { selections: fallbacks, workDone: false });
 
-        // Once an earlier run in the chain did real work, scheduledTaskFallbackModelSelections is omitted.
+        // Real work in an earlier run of the chain counts for its continuation too.
         yield* store.apply({
           id: EventId.make("event:null-reset:work1"),
           type: "turn-item.updated",
@@ -18247,7 +18425,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           snooze: false,
           waiting: true,
         })).find((row) => row.id === threadId);
-        assert.isUndefined(afterPriorWork?.scheduledTaskFallbackModelSelections);
+        const worked = { selections: fallbacks, workDone: true };
+        assert.deepEqual(afterPriorWork?.scheduledFallbacks, worked);
+        assert.deepEqual(yield* store.getScheduledRunFallbacks(threadId, run1Id), worked);
+        assert.deepEqual(yield* store.getScheduledRunFallbacks(threadId, run2Id), worked);
       }),
   );
 

@@ -211,17 +211,23 @@ T3.CodeShip in ChatGPT's usage settings. T3.CodeShip knows when either resets on
 that reads the account's limits, so choose **Read limits** for the account under
 **Usage → Limits** on each machine that runs its threads. With the reset known, choose
 **Switch to another account, else resume when the limit resets** under **Settings → Threads →
-When a thread hits a usage limit**. A stopped thread moves to an account with room or resumes
-at the reset.
+When a thread hits a usage limit**. A stopped thread moves to an account with room and continues,
+or resumes at the reset.
 
 An **Auto** thread normally stays with its current provider. New Auto chats
 and tasks start wherever the most allowance remains, so they start on another provider while no
 Codex account has room.
 
-Without automatic switching, pinned threads and delegates stay on the selected
-provider until you choose another. The composer shows the first reset and offers **Continue on**
-for accounts that can run now. Choosing one resumes the conversation and sends queued messages
-that followed the old selection to the new account. Messages queued with their own pick normally keep it.
+With that setting on, a thread you started on a Codex account moves too. It takes another Codex
+account with plan usage left first. When none has any, it continues on another provider's account
+with plan usage left, and a message you send meanwhile starts there. The model picker then shows the
+new account; pick a Codex account again whenever you want to go back. Delegated threads keep the
+provider they were given.
+
+When a thread does not move by itself, because switching is off or no account can take it, the
+composer shows the first reset and offers **Continue on** for accounts that can run now. Choosing
+one resumes the conversation and sends queued messages that followed the old selection to the new
+account. Messages queued with their own pick normally keep it.
 
 With **Switch to another account, else resume when the limit resets** enabled, CodeShip checks usage again before starting each queued
 message, including after a wait for a repository slot. If the selected account has reached a
@@ -235,10 +241,10 @@ turn on it, because that turn would spend your money. To allow it, enter how man
 spend under **Spend prepaid credits** for the account in **Settings → Providers & models**, on
 each machine that runs its threads. New work still goes first to an account whose plan has room,
 and runs on this account's credits only when none has. With **Switch to another account, else
-resume when the limit resets** on, that includes other providers: a new thread, and an **Auto**
-thread that has already run, move to another provider's account with plan usage left before they
-spend the credits. The credits are spent only when no provider has plan usage left, or for a thread
-pinned to this account.
+resume when the limit resets** on, that includes other providers: a new thread, and a thread that
+has already run, move to another provider's account with plan usage left before they spend the
+credits. The credits are spent only when no provider has plan usage left, or for a thread whose own
+account may spend them, which stays there unless it is an **Auto** thread.
 
 T3.CodeShip counts how far the account's balance falls from then on, from any use of the account,
 and starts no new turn on credits once it has fallen by the cap. Before a turn starts on the
@@ -252,9 +258,9 @@ shows under it in Settings, and on the account in the mobile app's provider sett
 
 A thread that may spend the credits and was stopped by the plan's usage limit continues on them,
 or moves to another account it may spend them on, without waiting for the reset, when stopped
-threads resume or switch accounts for you. An **Auto** thread moves to another provider's plan
-usage first, when one has it left (**Settings → Threads → When a thread hits a usage
-limit**).
+threads resume or switch accounts for you (**Settings → Threads → When a thread hits a usage
+limit**). An **Auto** thread moves to another provider's plan usage first, when one has it left.
+Any other thread does so only before it would spend another account's credits.
 
 To let only some threads spend the credits, add their ids to the account's `spendCredits` entry
 in `settings.json`, as `"spendCredits": { "capCredits": 3000, "threadIds": ["<thread id>"] }`.
