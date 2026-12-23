@@ -45,7 +45,7 @@ import { AutoStartAccountUnanswered } from "../../provider/ProviderRegistry.ts";
 import { CommandPolicyCapabilityUnsupportedError } from "../CommandPolicy.ts";
 import { runLiftsScope } from "../AccountRouting.ts";
 import { networkRecoveryPlans } from "../NetworkRecoveryPlan.ts";
-import { limitFailoverCommand } from "../UsageLimitRecoveryWorker.ts";
+import { limitFailoverCommand } from "../LimitRecoveryDecision.ts";
 import {
   ClaudeAgentSdkQueryRunnerError,
   ClaudeAppendSystemPromptFileError,
@@ -6162,7 +6162,7 @@ describe("orchestration v2 provider switching", () => {
           installed: true,
           version: null,
           status: "ready",
-          auth: { status: "authenticated", funding: "included" },
+          auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
           checkedAt: DateTime.formatIso(now),
           models: [
             {
@@ -6267,6 +6267,9 @@ describe("orchestration v2 provider switching", () => {
             thread: candidate,
             settings: { ...DEFAULT_SERVER_SETTINGS, failoverLimitedThreads: true },
             providers,
+            workspaceFundingByModel: new Map([
+              [CLAUDE_MODEL_SELECTION.instanceId, new Map([[opus, "included"]])],
+            ]),
             recordedLimits: yield* projections.getUsageLimitedProviderInstances(
               now,
               runLiftsScope(providers),

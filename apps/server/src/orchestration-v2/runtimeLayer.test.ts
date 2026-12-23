@@ -2587,8 +2587,12 @@ const queueReachInstances = {
   [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
 };
 const spentGemini = { instanceId: antigravityInstanceId, model: "gemini-4-neon" };
-const queueReachProviders = Effect.map(DateTime.now, (now) => {
-  const codex = recoveryProviders(now)[0]!;
+const queueReachProviders = Effect.map(DateTime.now, (now): ReadonlyArray<ServerProvider> => {
+  // What Codex and Claude report: only a check in the chat's folder shows whether the plan pays.
+  const codex: ServerProvider = {
+    ...recoveryProviders(now)[0]!,
+    auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+  };
   // Auto takes a model only where it offers this effort.
   const model = (slug: string) => ({
     slug,
@@ -2617,6 +2621,7 @@ const queueReachProviders = Effect.map(DateTime.now, (now) => {
       ...codex,
       instanceId: spentGemini.instanceId,
       driver: antigravityDriver,
+      auth: { status: "authenticated", funding: "included" },
       models: [model(spentGemini.model)],
     },
   ];
@@ -2697,6 +2702,7 @@ for (const { name, auto, delegated, restrictedReview, savedFallback, startsOn } 
         }).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: queueReachProviders,
+          observedWorkspaceFunding: () => Effect.succeed("included"),
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
           getAutoRoutingConstraints: () => Effect.undefined,
@@ -2852,7 +2858,7 @@ it.layer(layerTest)("a run its provider holds at a limit", (it) => {
         runtimeMode: "full-access",
         interactionMode: "default",
         branch: null,
-        worktreePath: null,
+        worktreePath: process.cwd(),
         createdBy: "agent",
         creationSource: "mcp",
       });
@@ -2930,6 +2936,9 @@ it.layer(layerTest)("a run its provider holds at a limit", (it) => {
         thread: candidate!,
         settings: { ...DEFAULT_SERVER_SETTINGS, ...switching },
         providers: yield* queueReachProviders,
+        workspaceFundingByModel: new Map([
+          [claudeInstanceId, new Map([["claude-opus-5-5", "included"]])],
+        ]),
         recordedLimits,
         mcpSignInsNeeded: new Map(),
         nowMs: DateTime.toEpochMillis(now),
@@ -2943,6 +2952,7 @@ it.layer(layerTest)("a run its provider holds at a limit", (it) => {
                 ServerSettings.layerTest(switching).pipe(Layer.orDie),
                 Layer.mock(ProviderRegistry.ProviderRegistry)({
                   getProviders: queueReachProviders,
+                  observedWorkspaceFunding: () => Effect.succeed("included"),
                 }),
                 Layer.succeed(ProjectionStore.ProjectionStoreV2, {
                   ...projections,
@@ -22942,6 +22952,23 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         return { failedRun, queuedRun, resetAt };
       });
 
+      /** The person cancels the stopped turn's resume, so nothing continues it by itself. */
+      const cancelResume = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        {
+          failedRun,
+          resetAt,
+        }: { readonly failedRun: { readonly id: RunId }; readonly resetAt: string },
+      ) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`${threadId}:decline`),
+          threadId,
+          limitRecovery: { runId: failedRun.id, resetAt, autoResume: false, snooze: false },
+        });
+      });
+
       const wakeUp = Effect.fnUntraced(function* (threadId: ThreadId) {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         yield* orchestrator.dispatch({
@@ -23104,7 +23131,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       );
 
       it.effect(
-        "routes queued user messages off an unrecoverable pinned Codex stop onto a free alternate provider and clears stale limitRecovery",
+        "moves a queued user message to another provider once the person cancelled the stopped turn's resume, and clears its recovery",
         () =>
           Effect.gen(function* () {
             codexAlternateHasRoom = false;
@@ -23112,20 +23139,17 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             recordedLimits.clear();
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const threadId = ThreadId.make("ab14880:queued-cross-provider");
-            const { queuedRun } = yield* setupLimitedThread(threadId, {
-              queueUserMessage: true,
-              snooze: true,
-            });
+            const stop = yield* setupLimitedThread(threadId, { queueUserMessage: true });
+            const { queuedRun } = stop;
             assert.isDefined(queuedRun);
+            yield* cancelResume(threadId, stop);
             const whileWaiting = yield* orchestrator.getThreadProjection(threadId);
             assert.equal(
               whileWaiting.runs.find((run) => run.id === queuedRun.id)?.status,
               "queued",
             );
             assert.isNotNull(whileWaiting.thread.limitRecovery);
-            assert.isNotNull(whileWaiting.thread.snoozedUntil);
 
-            // Once Claude has room, queued work moves off the unrecoverable Codex stop and clears stale recovery.
             claudeHasRoom = true;
             yield* orchestrator.resumeQueuedRuns;
             const after = yield* orchestrator.getThreadProjection(threadId);
@@ -23134,43 +23158,50 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             assert.equal(started?.providerInstanceId, claudeInstanceId);
             assert.equal(started?.crossProviderFailoverFrom, modelSelection.instanceId);
             assert.isNull(after.thread.limitRecovery);
-            assert.isNull(after.thread.snoozedUntil);
           }),
       );
 
-      it.effect(
-        "routes unattended command wake-ups on an idle usage-limited thread via queue admission: moves to a free provider when stopped run cannot recover now, holds behind an owed continuation when a same-driver sibling has room",
-        () =>
-          Effect.gen(function* () {
-            recordedLimits.clear();
-            const orchestrator = yield* Orchestrator.OrchestratorV2;
+      it.effect.each([
+        {
+          name: "starts on another provider once the person cancelled the stopped turn's resume",
+          id: "moves",
+          cancelled: true,
+          roomOn: claudeInstanceId,
+        },
+        {
+          name: "waits for the stopped turn, which another account of its provider continues",
+          id: "owed-sibling",
+          cancelled: false,
+          roomOn: alternateInstanceId,
+        },
+        {
+          name: "waits for the stopped turn, which another provider continues",
+          id: "owed-provider",
+          cancelled: false,
+          roomOn: claudeInstanceId,
+        },
+      ] as const)("a command's wake-up on a limited chat $name", ({ id, cancelled, roomOn }) =>
+        Effect.gen(function* () {
+          recordedLimits.clear();
+          codexAlternateHasRoom = roomOn === alternateInstanceId;
+          claudeHasRoom = roomOn === claudeInstanceId;
+          const threadId = ThreadId.make(`ab14880:wakeup-${id}`);
+          const stop = yield* setupLimitedThread(threadId);
+          if (cancelled) yield* cancelResume(threadId, stop);
 
-            // Case 1: both Codex accounts exhausted for 5 days, Claude free -> wake-up fails over to Claude.
-            codexAlternateHasRoom = false;
-            claudeHasRoom = true;
-            const failoverThreadId = ThreadId.make("ab14880:wakeup-failover");
-            yield* setupLimitedThread(failoverThreadId);
-            yield* wakeUp(failoverThreadId);
-            const afterFailover = yield* orchestrator.getThreadProjection(failoverThreadId);
-            const wakeRun = afterFailover.runs.find(
-              (run) => run.userMessageId === MessageId.make(`${failoverThreadId}:wake`),
-            );
-            assert.equal(wakeRun?.status, "starting");
-            assert.equal(wakeRun?.providerInstanceId, claudeInstanceId);
-            assert.isNull(afterFailover.thread.limitRecovery);
+          const wakeRun = yield* wakeUp(threadId);
 
-            // Case 2: same-driver Codex sibling has room -> wake-up waits behind the owed continuation instead of slamming into Codex.
-            codexAlternateHasRoom = true;
-            const owedThreadId = ThreadId.make("ab14880:wakeup-owed");
-            yield* setupLimitedThread(owedThreadId);
-            yield* wakeUp(owedThreadId);
-            const afterOwed = yield* orchestrator.getThreadProjection(owedThreadId);
-            const heldWake = afterOwed.runs.find(
-              (run) => run.userMessageId === MessageId.make(`${owedThreadId}:wake`),
-            );
-            assert.equal(heldWake?.status, "queued");
-            assert.isTrue(heldWake?.queueWaitingForQuota);
-          }),
+          assert.deepEqual(
+            {
+              status: wakeRun?.status,
+              account: wakeRun?.providerInstanceId,
+              waits: wakeRun?.queueWaitingForQuota === true,
+            },
+            cancelled
+              ? { status: "starting", account: claudeInstanceId, waits: false }
+              : { status: "queued", account: modelSelection.instanceId, waits: true },
+          );
+        }),
       );
 
       it.effect(
@@ -23182,7 +23213,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             claudeHasRoom = true;
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const threadId = ThreadId.make("ab14880:unread-funding");
-            yield* setupLimitedThread(threadId);
+            yield* cancelResume(threadId, yield* setupLimitedThread(threadId));
             fundingRead = false;
             fundingProbes.length = 0;
             yield* wakeUp(threadId);
@@ -23307,19 +23338,10 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             claudeHasRoom = scenario.id === "provider-wake";
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const threadId = ThreadId.make(`ab14880:own-room-${scenario.id}`);
-            const { failedRun, queuedRun, resetAt } = yield* setupLimitedThread(
-              threadId,
-              scenario.setup,
-            );
-            if (scenario.decline)
-              yield* orchestrator.dispatch({
-                type: "thread.metadata.update",
-                commandId: CommandId.make(`${threadId}:decline`),
-                threadId,
-                limitRecovery: { runId: failedRun.id, resetAt, autoResume: false, snooze: false },
-              });
+            const stop = yield* setupLimitedThread(threadId, scenario.setup);
+            if (scenario.decline) yield* cancelResume(threadId, stop);
 
-            const waiting = queuedRun ?? (yield* wakeUp(threadId));
+            const waiting = stop.queuedRun ?? (yield* wakeUp(threadId));
             assert.isDefined(waiting);
             const current = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
               runs.find((run) => run.id === waiting.id),
@@ -23352,7 +23374,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             const waiting = yield* wakeUp(threadId);
             assert.equal(waiting?.status, "queued");
             const [candidate] = yield* store.getLimitRecoveryCandidates({
-              failedThreadId: threadId,
+              threadId,
               now: yield* DateTime.now,
               autoResume: true,
               snooze: false,

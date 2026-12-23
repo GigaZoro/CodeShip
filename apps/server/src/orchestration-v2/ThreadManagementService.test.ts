@@ -154,6 +154,7 @@ const layerDispatchChokepointTest =
       readonly restrictedReview?: boolean;
       /** The run the started thread is working on; it is idle without one. */
       readonly activeRunId?: RunId;
+      readonly worktreePath?: string;
       readonly autoRouteOwnerRunId?: RunId;
       readonly latestRunModelSelection?: OrchestrationV2ThreadShell["modelSelection"];
       readonly quotaRouting?: Layer.Layer<AutoQuotaRouting.AutoQuotaRouting>;
@@ -184,6 +185,7 @@ const layerDispatchChokepointTest =
       ...(options.tailRunId === undefined ? {} : { tailRunId: options.tailRunId }),
       latestRunModelSelection: options.latestRunModelSelection,
       activeRunId: options.activeRunId ?? null,
+      worktreePath: options.worktreePath ?? null,
       lineage: {
         relationshipToParent: options.restrictedReview ? "subagent" : "root",
         parentThreadId: null,
@@ -506,7 +508,10 @@ function claudeAccounts() {
     model: "claude-sonnet-5-5",
     options: [{ id: "effort", value: "high" }],
   };
-  const routing = (providers: ReadonlyArray<ServerProvider>) =>
+  const routing = (
+    providers: ReadonlyArray<ServerProvider>,
+    fundingForWorkspace?: ProviderRegistry.ProviderRegistry["Service"]["fundingForWorkspace"],
+  ) =>
     AccountRouting.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -519,6 +524,7 @@ function claudeAccounts() {
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed(providers),
+            ...(fundingForWorkspace === undefined ? {} : { fundingForWorkspace }),
           }),
         ),
       ),
@@ -547,7 +553,8 @@ describe("a message to a started chat whose named provider is out of usage", () 
         ...plan,
         instanceId: codex,
         driver: ProviderDriverKind.make("codex"),
-        auth: { status: "authenticated", funding: "included" },
+        // Codex names no funding of its own: only a check in the chat's folder shows it.
+        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
         models: [
           {
             slug: "gpt-6.2-astra",
@@ -572,7 +579,10 @@ describe("a message to a started chat whose named provider is out of usage", () 
     const layer = layerDispatchChokepointTest(settingsLayer, {
       started: true,
       modelSelection,
-      accountRouting: routing(providers),
+      accountRouting: routing(providers, ({ cwd }) =>
+        Effect.succeed(cwd === "/repo/chat" ? "included" : "unknown"),
+      ),
+      worktreePath: "/repo/chat",
       ...options,
     })(dispatched);
     return Effect.gen(function* () {

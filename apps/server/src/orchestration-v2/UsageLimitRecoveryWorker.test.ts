@@ -9,6 +9,7 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
+import type { ServerProviderFunding } from "@t3tools/contracts/model";
 import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
@@ -376,7 +377,7 @@ describe("limitFailoverCommand", () => {
     });
 
     it("records the chosen account as eligible", () => {
-      const { evidence } = UsageLimitRecoveryWorker.limitFailoverDecision({
+      const { evidence } = limitFailoverDecision({
         settings: switching,
         thread,
         providers: [provider("claudeAgent"), codexAccount()],
@@ -1601,6 +1602,7 @@ it.effect("a waiting chat that names its provider wakes when another provider's 
             streamChanges: Stream.never,
           }),
           Layer.mock(AccountRouting.AccountRouting)({
+            workspaceFundingForThreads: () => Effect.succeed(new Map()),
             releaseAllowedHolds: Effect.succeed(false),
             creditAccess: () => Effect.succeed(NO_CREDIT_ACCESS),
           }),
@@ -3016,6 +3018,151 @@ it.effect(
       }).pipe(Effect.provide(layer));
     }),
 );
+
+// regression: AB#14935 the sweep never asked what another provider's plan pays for a named chat.
+describe("a named Codex chat whose other accounts must prove their funding", () => {
+  const codexDriver = ProviderDriverKind.make("codex");
+  const codexOwn = ProviderInstanceId.make("codex_own");
+  const codexSpare = ProviderInstanceId.make("codex_spare");
+  const claudeFree = ProviderInstanceId.make("claude_free");
+  const account = (instanceId: ProviderInstanceId, usedPercent: number) =>
+    provider(instanceId, {
+      ...(instanceId === claudeFree ? {} : { driver: codexDriver, models: [astra] }),
+      auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+      usageLimits: {
+        checkedAt: "2026-10-29T11:59:00.000Z",
+        windows: [
+          { id: "weekly", kind: "weekly", label: "Weekly", usedPercent, resetsAt: resetAt },
+        ],
+      },
+    });
+  const chat: ProjectionStore.ProjectionLimitRecoveryCandidate = {
+    ...thread,
+    providerInstanceId: codexOwn,
+    latestRunProviderInstanceId: codexOwn,
+    latestRunModel: astra.slug,
+    modelSelection: { instanceId: codexOwn, model: astra.slug },
+    limitRecovery: { runId, resetAt, autoResume: true },
+    worktreePath: "/repo/wt",
+  };
+
+  /** Runs the sweep with the real routing rules; `check` answers each funding check it makes. */
+  const sweep = <A, E>(
+    accounts: ReadonlyArray<ServerProvider>,
+    candidate: ProjectionStore.ProjectionLimitRecoveryCandidate,
+    check: (instanceId: ProviderInstanceId, atMs: number) => ServerProviderFunding,
+    observe: (seen: {
+      /** Each move: how long after the start it came, and the account it chose. */
+      readonly moves: Queue.Queue<readonly [number, ProviderInstanceId | undefined]>;
+      readonly checked: ReadonlyArray<ProviderInstanceId>;
+    }) => Effect.Effect<A, E>,
+  ) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(now);
+      const moves = yield* Queue.unbounded<readonly [number, ProviderInstanceId | undefined]>();
+      const checked: Array<ProviderInstanceId> = [];
+      const settingsLayer = ServerSettings.layerTest({
+        failoverLimitedThreads: true,
+        autoResumeLimitedThreads: true,
+        snoozeLimitedThreads: false,
+        redeemUsageResets: false,
+        providerInstances: Object.fromEntries(
+          accounts.map(({ instanceId, driver }) => [instanceId, { driver, enabled: true }]),
+        ),
+      }).pipe(Layer.orDie);
+      const services = Layer.mergeAll(
+        settingsLayer,
+        Layer.mock(ProviderMcp.ProviderMcp)({ listLoaded: () => Effect.succeedNone }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(accounts),
+          streamChanges: Stream.never,
+          fundingForWorkspace: ({ provider: { instanceId } }) =>
+            Effect.map(Clock.currentTimeMillis, (nowMs) => {
+              checked.push(instanceId);
+              return check(instanceId, nowMs - now);
+            }),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getSignedOutCandidates: () => Effect.succeed([]),
+          getLimitRecoveryCandidates: () => Effect.succeed([candidate]),
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+          getRunsUnderwayOn: () => Effect.succeed([]),
+          getLimitRecoveryWakeAt: () => Effect.succeed(null),
+        }),
+      );
+      const layer = UsageLimitRecoveryWorker.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            SqlitePersistence.layerMemory,
+            Scheduler.layer,
+            AccountRouting.layer.pipe(Layer.provide(services)),
+            services,
+            Layer.mock(ThreadManagement.ThreadManagementService)({
+              dispatch: (command: { readonly modelSelection?: ModelSelection }) =>
+                Effect.flatMap(Clock.currentTimeMillis, (nowMs) =>
+                  Queue.offer(moves, [nowMs - now, command.modelSelection?.instanceId]),
+                ).pipe(Effect.as({} as never)),
+            } as never),
+            Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+          ),
+        ),
+      );
+      return yield* observe({ moves, checked }).pipe(Effect.provide(layer));
+    });
+
+  it.effect(
+    "moves to another provider whose check passes, and checks no account at its limit",
+    () =>
+      sweep(
+        [account(codexOwn, 100), account(codexSpare, 100), account(claudeFree, 12)],
+        chat,
+        () => "included",
+        ({ moves, checked }) =>
+          Effect.gen(function* () {
+            assert.deepEqual(yield* Queue.take(moves), [0, claudeFree]);
+            assert.deepEqual([...new Set(checked)], [claudeFree]);
+          }),
+      ),
+  );
+
+  it.effect("passes over an account of its provider whose check fails", () =>
+    sweep(
+      [account(codexOwn, 100), account(codexSpare, 12), account(claudeFree, 12)],
+      chat,
+      (instanceId) => (instanceId === claudeFree ? "included" : "unknown"),
+      ({ moves }) =>
+        Effect.gen(function* () {
+          assert.deepEqual(yield* Queue.take(moves), [0, claudeFree]);
+        }),
+    ),
+  );
+
+  it.effect("asks again after a check that got no answer, with nothing else to wake it", () =>
+    sweep(
+      [account(codexOwn, 100), account(claudeFree, 12)],
+      chat,
+      (_, atMs) => (atMs === 0 ? "unknown" : "included"),
+      ({ moves }) =>
+        Effect.gen(function* () {
+          yield* TestClock.adjust("10 minutes");
+          assert.deepEqual(yield* Queue.take(moves), [6 * 60_000, claudeFree]);
+        }),
+    ),
+  );
+
+  it.effect("checks no other provider for a chat that keeps its own", () =>
+    sweep(
+      [account(codexOwn, 100), account(codexSpare, 12), account(claudeFree, 12)],
+      { ...chat, delegated: true },
+      () => "included",
+      ({ moves, checked }) =>
+        Effect.gen(function* () {
+          assert.deepEqual(yield* Queue.take(moves), [0, codexSpare]);
+          assert.deepEqual([...new Set(checked)], [codexSpare]);
+        }),
+    ),
+  );
+});
 
 // regression: AB#14880 queued work waited days behind stops that nothing would continue.
 describe("limitedRunRecoveryCommands", () => {

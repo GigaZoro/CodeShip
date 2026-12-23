@@ -1830,10 +1830,12 @@ const make = Effect.gen(function* () {
         const launch = yield* routing.failoverLaunch({
           selection,
           projectId,
+          cwd: thread.worktreePath,
           ...(background ? { background: true } : {}),
           discoverMcpSignIns: false,
+          probeFunding: true,
           requesterThreadId: input.threadId,
-          recheck: { threadLimited: false, runtimeMode, reach },
+          recheck: { threadLimited: false, staysOnAccount: false, runtimeMode, reach },
         });
         if (launch.failover !== null) return { ...command, modelSelection: launch.selection };
       }

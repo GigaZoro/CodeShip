@@ -916,6 +916,9 @@ whose task saves fallback models moves only to those, and once it has done work 
 provider. The model picker shows where the thread runs now; pick another account there to move it
 again.
 
+A thread moves by itself only to an account whose plan CodeShip can confirm for the thread's folder.
+When it cannot confirm one, the notice says so and offers **Continue on** for that account.
+
 If no account is free, the thread waits as above, and moves to the first
 account that gets usage back unless you stop it, snooze it or cancel its auto-resume; a thread
 hidden by **Hide limited threads until the limit resets** moves too, with or without
