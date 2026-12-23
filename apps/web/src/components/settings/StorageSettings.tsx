@@ -240,6 +240,7 @@ function RetentionControl({
                     input.value === new Intl.NumberFormat(getFormattingLocale()).format(draft);
                   if (enabling === "draft" && shown) commit(draft);
                   input.blur();
+                  input.focus();
                 } else if (event.key === "Escape" && (held || typeof enabling === "string")) {
                   // An unhandled Escape closes the settings page.
                   event.preventDefault();

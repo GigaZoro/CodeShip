@@ -389,6 +389,7 @@ it("saves a newly enabled retention rule only once its age is committed", async 
   await userEvent.keyboard("{Enter}");
   expect(saves()).toEqual([{ browserArtifactsAfterDays: 30 }]);
   await expect.element(ruleSwitch(screen)).toBeChecked();
+  await expect.element(daysInput(screen)).toHaveFocus();
 });
 
 it("discards a retention draft on Escape, on leaving it untouched, or when switched back off", async () => {

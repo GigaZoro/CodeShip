@@ -787,12 +787,19 @@ function ShowAllTasksIn() {
   const choose = async (placement: ScheduledTaskPlacement, label: string) => {
     const groups = movable(placement);
     const count = groups.reduce((total, group) => total + group.tasks.length, 0);
-    const message = tn(
-      count,
-      "Show {count} task in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.",
-      "Show {count} tasks in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.",
-      { label },
-    );
+    const message =
+      placement === "none"
+        ? tn(
+            count,
+            "Hide {count} task from the sidebar?\nEach task you can see on this page moves. You can change any task again from its menu.",
+            "Hide {count} tasks from the sidebar?\nEach task you can see on this page moves. You can change any task again from its menu.",
+          )
+        : tn(
+            count,
+            "Show {count} task in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.",
+            "Show {count} tasks in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.",
+            { label },
+          );
     if (!((await requestConfirmDialog(message)) ?? window.confirm(message))) return;
     await Promise.all(
       groups.map((group) => setPlacement(group.environmentId, group.tasks, placement)),
