@@ -77,8 +77,8 @@ import {
   capturePushWatch,
   isCancellablePureCheckCommand,
   isStrictAncestor,
-  PUSH_POLL_INTERVAL,
   pushedPast,
+  PushPollInterval,
   type SupersededHeadGit,
   supersededHeadReason,
 } from "../git/supersededHead.ts";
@@ -145,12 +145,6 @@ export const WatchInterval = Context.Reference<Duration.Duration>(
 export const KillGrace = Context.Reference<Duration.Duration>("t3/commandRunner/KillGrace", {
   defaultValue: () => Duration.seconds(5),
 });
-
-/** How often running checks' branches are read for a push past their HEAD; tests shorten it. */
-export const PushPollInterval = Context.Reference<Duration.Duration>(
-  "t3/commandRunner/PushPollInterval",
-  { defaultValue: () => PUSH_POLL_INTERVAL },
-);
 
 /** How long a shortage holds the queue before memory is read again; tests set their own. */
 export const ShortageRecheck = Context.Reference<Duration.Duration>(

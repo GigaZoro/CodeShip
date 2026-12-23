@@ -53,7 +53,13 @@ import * as SharedSettings from "../sharedSettings/SharedSettings.ts";
 import * as PeerLinkBack from "./PeerLinkBack.ts";
 import * as PeerLinkRequests from "./PeerLinkRequests.ts";
 import { SettlementRequests } from "./SettlementRequests.ts";
-import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
+import {
+  descriptorOf,
+  layerLinkingEnvironment,
+  layerNoPushPoll,
+  linkTo,
+  servePeer,
+} from "./PeerLinks.testkit.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
@@ -73,6 +79,8 @@ interface Seen {
   readonly clones: ReadonlyArray<SourceControlCloneRepositoryInput>;
   /** Commands dispatched and delegated-task stops, as `<type> <threadId>`. */
   readonly stops: ReadonlyArray<string>;
+  /** How often its push poll asked for running reviews. */
+  readonly reviewPolls: number;
 }
 const nothingSeen: Seen = {
   sends: [],
@@ -82,6 +90,7 @@ const nothingSeen: Seen = {
   projects: [],
   clones: [],
   stops: [],
+  reviewPolls: 0,
 };
 
 /** The box user's own thread, which no link started. */
@@ -146,6 +155,10 @@ const boxThreads = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) => {
     listProjectThreads: () => linked.pipe(Effect.map((shell) => [shell] as never)),
     getShellSnapshot: () => linked.pipe(Effect.map((shell) => ({ threads: [shell] }) as never)),
     listActiveShellIndex: () => Effect.succeed([]),
+    listActiveReviewTasks: () =>
+      Ref.update(seen, (current) => ({ ...current, reviewPolls: current.reviewPolls + 1 })).pipe(
+        Effect.as([]),
+      ),
     sendToThread: (input) =>
       Ref.update(seen, (current) => ({ ...current, sends: [...current.sends, input] })).pipe(
         Effect.as({ run: run("running"), delivery: "started" } as never),
@@ -341,6 +354,7 @@ const mcpClient = McpSchema.McpServerClient.of({
  * caller whose modes the test picks. Its local threads never matter here.
  */
 const makeLaptop = Effect.gen(function* () {
+  const reviewPolls = yield* Ref.make(0);
   const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
   const layerHere = Layer.mergeAll(
     McpHttpServer.layerOrchestratorToolkit,
@@ -349,6 +363,7 @@ const makeLaptop = Effect.gen(function* () {
   ).pipe(
     Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provide(layerNoPushPoll),
     Layer.provide(Layer.mock(ThreadSearch.ThreadSearch)({})),
     Layer.provide(Layer.mock(ThreadLaunch.ThreadLaunchService)({})),
     Layer.provide(Layer.mock(IncidentFixes.IncidentFixes)({})),
@@ -391,6 +406,8 @@ const makeLaptop = Effect.gen(function* () {
         );
         return Layer.mock(ThreadManagement.ThreadManagementService)({
           ...laptopThreadRecords,
+          listActiveReviewTasks: () =>
+            Ref.update(reviewPolls, (count) => count + 1).pipe(Effect.as([])),
           getProjectThreadRecords: ({ threadId }) =>
             Effect.succeed({
               thread: liveThreadShell(threadId, { runtimeMode: "full-access" }),
@@ -483,7 +500,7 @@ const makeLaptop = Effect.gen(function* () {
       }),
       Effect.provideService(McpSchema.McpServerClient, mcpClient),
     );
-  return { links: Context.get(linking, PeerLinks.PeerLinks), call, callAsClient };
+  return { links: Context.get(linking, PeerLinks.PeerLinks), call, callAsClient, reviewPolls };
 });
 
 const failureOf = (result: McpSchema.CallToolResult) => {
@@ -1065,6 +1082,9 @@ it.effect("refuses a launch there above the link's access, naming the link", () 
       // Once the link has expired, that is what the agent needs to hear.
       yield* TestClock.adjust(Duration.days(31));
       expect(failureOf(yield* launchAboveLink).message).toContain("expired");
+      // A 15 s poll left on would have run 178,560 times on each side.
+      expect((yield* Ref.get(seen)).reviewPolls).toBe(0);
+      expect(yield* Ref.get(a.reviewPolls)).toBe(0);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
