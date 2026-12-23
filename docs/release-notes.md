@@ -1,3 +1,8 @@
+## 2026-12-05 — An interval task whose runs find nothing waits longer
+
+- An interval scheduled task can set `idleBackoffMaxMs`. Each run that reports `foundNothing` in `report_scheduled_run` doubles the wait before the next run, up to that cap. A run that finds work, or a run-now, goes back to the normal interval. Without the field nothing changes.
+- Tasks that run on one machine of several keep their shared slots and do not back off.
+
 ## 2026-11-25 — A provider check that only ran out of time keeps the last result
 
 - When a provider's status check runs out of time, T3.CodeShip now keeps the provider's last result instead of marking it unable to run and holding new turns. A busy Mac can stall every program start for minutes. This covers the checks that have no remembered version to fall back on: the Codex app-server check, Cursor's model catalog, Antigravity's local health check, and a `--version` check of Claude, Grok, fx, Muse Code or Pi that has no version to use.

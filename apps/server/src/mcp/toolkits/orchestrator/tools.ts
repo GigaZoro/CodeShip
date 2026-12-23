@@ -228,7 +228,7 @@ const ClaimScheduledTaskOccurrenceTool = Tool.make("t3_claim_scheduled_task_occu
 
 const ReportScheduledRunTool = Tool.make("report_scheduled_run", {
   description:
-    "In a scheduled run: report how it ended, once, before your final answer. `incomplete` when a required step could not be done (the run shows as failed); `completed` when the work is done or verified to need none.",
+    "In a scheduled run: report how it ended, once, before your final answer. `incomplete` when a required step could not be done (the run shows as failed); `completed` when the work is done or verified to need none; add `foundNothing: true` when it found nothing to do, so a task with an idle backoff waits longer.",
   parameters: OrchestratorMcpReportScheduledRunInput,
   success: OrchestratorMcpReportScheduledRunResult,
   failure: OrchestratorMcpFailure,

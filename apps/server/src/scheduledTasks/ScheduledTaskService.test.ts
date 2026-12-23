@@ -3270,3 +3270,103 @@ it.effect("an agent's report decides its occurrence, once, and only for its own 
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
+
+it.effect(
+  "a run that reports finding nothing doubles an interval's wait up to its cap, and a run that finds work resets it",
+  () =>
+    Effect.gen(function* () {
+      const project = ProjectId.make("project:reported");
+      const layer = ScheduledTaskService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            ManagedPolicy.layerTest(),
+            ServerSettings.layerTest(),
+            MemoryAdmission.layerTest(),
+            Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+            Layer.mock(ThreadManagementService.ThreadManagementService)({
+              sendToThread: () => Effect.succeed({} as never),
+            }),
+            layerSharedTaskDependencies(),
+            Layer.mock(SecretRequests.SecretRequests)({}),
+            Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
+              namedProjectsRoot: "/projects",
+              isScratchProject: () => Effect.succeed(false),
+            }),
+            NodeCrypto.layer,
+            Scheduler.layer,
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const every = 60_000;
+        const make = (id: string, threadId: string, idleBackoffMaxMs?: number) =>
+          service.upsert(
+            {
+              id: ScheduledTaskId.make(id),
+              title: id,
+              prompt: "Check",
+              enabled: true,
+              schedule: {
+                type: "interval",
+                everyMs: every,
+                ...(idleBackoffMaxMs === undefined ? {} : { idleBackoffMaxMs }),
+              },
+              projectId: project,
+              threadId: ThreadId.make(threadId),
+              workspaceStrategy: { type: "root" },
+              modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+            },
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+        const sql = yield* SqlClient.SqlClient;
+        const waitMs = (id: string) =>
+          sql<{ readonly wait: number }>`
+          SELECT (julianday(next_run_at) - julianday(last_run_at)) * 86400000 AS wait
+          FROM scheduled_tasks WHERE task_id = ${id}
+        `.pipe(Effect.map(([row]) => Math.round(row?.wait ?? -1)));
+        const idle = (id: string, threadId: string, streak: number) =>
+          Effect.gen(function* () {
+            yield* service.runNow({ id: ScheduledTaskId.make(id) });
+            yield* sql`INSERT OR REPLACE INTO scheduled_task_idle_streak (task_id, streak) VALUES (${id}, ${streak})`;
+            yield* service.reportRunResult({
+              threadId: ThreadId.make(threadId),
+              outcome: "completed",
+              summary: "Nothing new",
+              foundNothing: true,
+            });
+            return yield* waitMs(id);
+          });
+        yield* make("task:capped", "thread:capped", 5 * every);
+        yield* make("task:capped2", "thread:capped2", 5 * every);
+        yield* make("task:capped3", "thread:capped3", 5 * every);
+        yield* make("task:plain", "thread:plain");
+        yield* make("task:worked", "thread:worked", 5 * every);
+        const afterOne = yield* idle("task:capped", "thread:capped", 0);
+        const afterTwo = yield* idle("task:capped2", "thread:capped2", 2);
+        const afterMany = yield* idle("task:capped3", "thread:capped3", 9);
+        const noCap = yield* idle("task:plain", "thread:plain", 3);
+        yield* service.runNow({ id: ScheduledTaskId.make("task:worked") });
+        yield* sql`INSERT OR REPLACE INTO scheduled_task_idle_streak (task_id, streak) VALUES ('task:worked', 3)`;
+        yield* service.reportRunResult({
+          threadId: ThreadId.make("thread:worked"),
+          outcome: "completed",
+          summary: "Merged one pull request",
+        });
+        const streakAfterWork =
+          yield* sql`SELECT 1 FROM scheduled_task_idle_streak WHERE task_id = 'task:worked'`;
+        assert.deepEqual(
+          { afterOne, afterTwo, afterMany, noCap, streakAfterWork: streakAfterWork.length },
+          {
+            afterOne: 2 * every,
+            afterTwo: 5 * every,
+            afterMany: 5 * every,
+            noCap: every,
+            streakAfterWork: 0,
+          },
+        );
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);

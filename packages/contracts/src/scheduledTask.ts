@@ -37,9 +37,17 @@ export const MIN_SCHEDULED_TASK_INTERVAL_MS = 60_000;
 
 const ScheduledTaskIntervalMs = Schema.Int.check(Schema.isGreaterThan(0));
 
+const ScheduledTaskIdleBackoffMaxMs = Schema.optional(
+  Schema.Int.check(Schema.isGreaterThan(0)).annotate({
+    description:
+      "Each run that reports `foundNothing` doubles the wait up to this cap; a run that finds work, or run-now, resets it. Absent: no backoff.",
+  }),
+);
+
 const ScheduledTaskIntervalSchedule = Schema.Struct({
   type: Schema.Literal("interval"),
   everyMs: ScheduledTaskIntervalMs,
+  idleBackoffMaxMs: ScheduledTaskIdleBackoffMaxMs,
 });
 
 const ScheduledTaskFixedTimeSchedule = Schema.Struct({
@@ -245,6 +253,7 @@ export const ScheduledTaskUpsertSchedule = Schema.Union([
     ).annotate({
       description: "Min 60000.",
     }),
+    idleBackoffMaxMs: ScheduledTaskIdleBackoffMaxMs,
   }),
   ScheduledTaskFixedTimeSchedule,
   ScheduledTaskOnceSchedule,

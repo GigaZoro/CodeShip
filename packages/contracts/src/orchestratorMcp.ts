@@ -93,7 +93,7 @@ const OrchestratorMcpSchedule = Schema.Union([
   OrchestratorMcpScheduleFromJsonString,
 ]).annotate({
   description:
-    "Trigger: {type:'interval',everyMs}, {type:'fixed_time',timeOfDay,weekdays?}, {type:'once',runAt}, or {type:'webhook'}.",
+    "Trigger: {type:'interval',everyMs,idleBackoffMaxMs?}, {type:'fixed_time',timeOfDay,weekdays?}, {type:'once',runAt}, or {type:'webhook'}.",
 });
 
 const OrchestratorMcpTargetOptionsFromRecord = Schema.Record(
@@ -1160,6 +1160,10 @@ export type OrchestratorMcpClaimScheduledTaskOccurrenceResult =
 export const OrchestratorMcpReportScheduledRunInput = Schema.Struct({
   outcome: Schema.Literals(["completed", "incomplete"]),
   summary: TrimmedNonEmptyString.check(Schema.isMaxLength(1000)),
+  foundNothing: Schema.optional(Schema.Boolean).annotate({
+    description:
+      "true when the run found nothing to do; a task with an idle backoff then waits longer before its next run.",
+  }),
 });
 export type OrchestratorMcpReportScheduledRunInput =
   typeof OrchestratorMcpReportScheduledRunInput.Type;

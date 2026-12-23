@@ -125,6 +125,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import {
   isMissedFixedTimeRun,
+  idleBackoffDelayMs,
   isSameSchedule,
   latestAlignedIntervalRunAt,
   latestMissedFixedTimeRun,
@@ -677,6 +678,8 @@ export class ScheduledTaskService extends Context.Service<
       readonly threadId: ThreadId;
       readonly outcome: "completed" | "incomplete";
       readonly summary: string;
+      /** The run found nothing to do: an interval with an idle backoff waits longer. */
+      readonly foundNothing?: boolean;
     }) => Effect.Effect<ScheduledTaskId, ScheduledTaskError>;
     /** Deletes only tasks that still target this thread, including their webhook deliveries. */
     readonly deleteForThread: (threadId: ThreadId) => Effect.Effect<void, ScheduledTaskError>;
@@ -1336,6 +1339,13 @@ export const layer = Layer.effect(
       CREATE TABLE IF NOT EXISTS scheduled_task_changed_by (
         task_id TEXT PRIMARY KEY,
         changed_by_json TEXT NOT NULL
+      )
+    `;
+    // Consecutive runs that reported finding nothing; drives an interval's idle backoff.
+    yield* sql`
+      CREATE TABLE IF NOT EXISTS scheduled_task_idle_streak (
+        task_id TEXT PRIMARY KEY,
+        streak INTEGER NOT NULL
       )
     `;
     const taskColumns = yield* sql<{ name: string }>`PRAGMA table_info(scheduled_tasks)`;
@@ -2105,6 +2115,7 @@ export const layer = Layer.effect(
         Effect.andThen(sql`DELETE FROM scheduled_task_delegate_providers WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_live_run_limit WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_changed_by WHERE task_id = ${id}`),
+        Effect.andThen(sql`DELETE FROM scheduled_task_idle_streak WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_runs WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_task_threads WHERE task_id = ${id}`),
         Effect.andThen(sql`DELETE FROM scheduled_tasks WHERE task_id = ${id}`),
@@ -2546,6 +2557,10 @@ export const layer = Layer.effect(
             return yield* taskError("Schedule task not found.", { taskId: task.id });
           }
           return { task, threadId: null, dispatchFailed: false };
+        }
+        // New work (run-now) or a manual start ends the wait the backoff built up.
+        if (trigger === "manual") {
+          yield* sql`DELETE FROM scheduled_task_idle_streak WHERE task_id = ${task.id}`;
         }
         if (
           webhook !== undefined &&
@@ -5982,6 +5997,60 @@ export const layer = Layer.effect(
         Effect.as({ id: input.id }),
       );
 
+    // Counts idle reports and, for an interval with a cap, pushes the next run out. One-machine
+    // intervals keep aligned slots every machine must agree on, so they never back off.
+    const applyIdleBackoff = Effect.fn("ScheduledTaskService.applyIdleBackoff")(function* (
+      taskId: ScheduledTaskId,
+      runId: string,
+      idle: boolean,
+    ) {
+      if (!idle) {
+        yield* sql`DELETE FROM scheduled_task_idle_streak WHERE task_id = ${taskId}`;
+        return;
+      }
+      const [row] = yield* sql<{
+        readonly schedule_json: string;
+        readonly enabled: number;
+        readonly last_run_id: string | null;
+        readonly last_run_at: string | null;
+        readonly next_run_at: string | null;
+        readonly run_on: string | null;
+      }>`
+        SELECT t.schedule_json, t.enabled, t.last_run_id, t.last_run_at, t.next_run_at, s.run_on
+        FROM scheduled_tasks t LEFT JOIN scheduled_task_shared s ON s.task_id = t.task_id
+        WHERE t.task_id = ${taskId}
+      `;
+      if (row === undefined) return;
+      const [prior] = yield* sql<{ readonly streak: number }>`
+        SELECT streak FROM scheduled_task_idle_streak WHERE task_id = ${taskId}
+      `;
+      const streak = (prior?.streak ?? 0) + 1;
+      yield* sql`
+        INSERT INTO scheduled_task_idle_streak (task_id, streak) VALUES (${taskId}, ${streak})
+        ON CONFLICT (task_id) DO UPDATE SET streak = excluded.streak
+      `;
+      const schedule = yield* decodeScheduleJson(row.schedule_json);
+      if (
+        schedule.type !== "interval" ||
+        schedule.idleBackoffMaxMs === undefined ||
+        row.run_on === "one" ||
+        row.enabled === 0 ||
+        row.last_run_id !== runId ||
+        row.last_run_at === null ||
+        row.next_run_at === null
+      ) {
+        return;
+      }
+      const delay = idleBackoffDelayMs(schedule.everyMs, schedule.idleBackoffMaxMs, streak);
+      const backedOff = iso(DateTime.makeUnsafe(Date.parse(row.last_run_at) + delay));
+      if (backedOff > row.next_run_at) {
+        yield* sql`
+          UPDATE scheduled_tasks SET next_run_at = ${backedOff}
+          WHERE task_id = ${taskId} AND last_run_id = ${runId} AND next_run_at = ${row.next_run_at}
+        `;
+      }
+    });
+
     const reportRunResult: ScheduledTaskService["Service"]["reportRunResult"] = Effect.fn(
       "ScheduledTaskService.reportRunResult",
     )(function* (input) {
@@ -6014,6 +6083,11 @@ export const layer = Layer.effect(
               });
             }
             const failed = input.outcome === "incomplete";
+            yield* applyIdleBackoff(
+              run.task_id,
+              run.run_id,
+              input.outcome === "completed" && input.foundNothing === true,
+            );
             yield* sql`
               UPDATE scheduled_task_runs
               SET reported_outcome = ${input.outcome},

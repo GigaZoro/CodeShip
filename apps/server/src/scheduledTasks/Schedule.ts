@@ -70,6 +70,12 @@ export function latestAlignedIntervalRunAt(
   return k >= 1 ? DateTime.makeUnsafe(anchorMs + k * step) : null;
 }
 
+/** The wait after `streak` idle runs in a row: doubled each time, never past the cap. */
+export function idleBackoffDelayMs(everyMs: number, capMs: number, streak: number): number {
+  const base = Math.max(everyMs, MIN_SCHEDULED_TASK_INTERVAL_MS);
+  return Math.min(base * 2 ** Math.min(streak, 30), Math.max(capMs, base));
+}
+
 function weekdayKey(weekdays: ReadonlyArray<number> | undefined): string {
   const unique = [...new Set(weekdays ?? [])].toSorted((x, y) => x - y);
   if (unique.length === 0 || unique.length === 7) return "daily";
@@ -78,7 +84,9 @@ function weekdayKey(weekdays: ReadonlyArray<number> | undefined): string {
 
 export function isSameSchedule(a: ScheduledTaskSchedule, b: ScheduledTaskSchedule): boolean {
   if (a.type === "interval") {
-    return b.type === "interval" && a.everyMs === b.everyMs;
+    return (
+      b.type === "interval" && a.everyMs === b.everyMs && a.idleBackoffMaxMs === b.idleBackoffMaxMs
+    );
   }
   if (a.type === "webhook") return b.type === "webhook";
   if (a.type === "once") return b.type === "once" && Date.parse(a.runAt) === Date.parse(b.runAt);
