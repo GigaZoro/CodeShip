@@ -1,10 +1,12 @@
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
   ThreadId,
   type ScopedThreadRef,
+  type ServerSettings,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -28,6 +30,7 @@ const state = vi.hoisted(() => ({
     shellThreadFamilies: false,
     environment: undefined as { capabilities?: { automaticWorktrees?: boolean } } | undefined,
     managedWorktreesRoots: undefined as string[] | undefined,
+    settings: undefined as ServerSettings | undefined,
   },
   familyLookupFails: false,
   scopes: new Map<string, Set<string>>(),
@@ -273,6 +276,7 @@ beforeEach(() => {
   state.serverConfig.shellThreadFamilies = false;
   state.serverConfig.environment = undefined;
   state.serverConfig.managedWorktreesRoots = undefined;
+  state.serverConfig.settings = undefined;
   state.familyLookupFails = false;
   state.familyThreads = [];
   state.scopes = new Map([
@@ -553,9 +557,17 @@ describe("thread action permissions", () => {
     expect(state.toasts).toEqual([]);
   });
 
-  it("still offers direct removal for external worktrees outside managedWorktreesRoots", async () => {
+  // Cleanup never touches a folder outside its own roots, whatever its setting says.
+  it.each([
+    ["off", false],
+    ["on", true],
+  ])("offers direct removal for external worktrees with cleanup %s", async (_state, enabled) => {
     state.serverConfig.environment = { capabilities: { automaticWorktrees: true } };
     state.serverConfig.managedWorktreesRoots = ["/managed-worktrees"];
+    state.serverConfig.settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      storageCleanup: { ...DEFAULT_SERVER_SETTINGS.storageCleanup, worktreeOnDelete: enabled },
+    };
     state.scopes
       .get(secondary)!
       .add(AuthOrchestrationOperateScope)
