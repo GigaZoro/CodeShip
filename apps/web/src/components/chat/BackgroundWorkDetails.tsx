@@ -104,7 +104,7 @@ function taskLabel(row: PendingBackgroundWorkItem) {
     : row.label;
 }
 
-function taskPhase(row: PendingBackgroundWorkItem) {
+function taskPhase(row: PendingBackgroundWorkItem, chatWaits: boolean) {
   if (isPullRequestWatchTask(row.task)) return t("Watching pull request");
   switch (row.item?.status) {
     case "pending":
@@ -113,7 +113,7 @@ function taskPhase(row: PendingBackgroundWorkItem) {
       return t("Waiting");
     default:
       // The launching call can be complete or not loaded while the work itself goes on.
-      return row.held ? t("Waiting") : t("Running");
+      return chatWaits ? t("Waiting") : t("Running");
   }
 }
 
@@ -141,7 +141,9 @@ export function useBackgroundWorkDetails(input: DetailsInput) {
   };
   const child = selected?.childThreadId;
   const multiple = rows.length > 1;
-  const phase = selected ? taskPhase(selected) : t("This work is no longer pending.");
+  // Whether the chat waits is the status line's decision: during a live run, held work just runs.
+  const chatWaits = background?.waiting === true && selected?.held === true;
+  const phase = selected ? taskPhase(selected, chatWaits) : t("This work is no longer pending.");
   const backgroundWorkDetails = (
     <>
       <span
@@ -204,9 +206,7 @@ export function useBackgroundWorkDetails(input: DetailsInput) {
               {selected?.item?.type === "subagent" && selected.item.progress ? (
                 <p className="whitespace-pre-wrap wrap-anywhere">{selected.item.progress}</p>
               ) : null}
-              {selected && background?.waiting && selected.held ? (
-                <p>{t("The chat is waiting for this work to finish.")}</p>
-              ) : null}
+              {chatWaits ? <p>{t("The chat is waiting for this work to finish.")}</p> : null}
               {selected &&
               (selected.kind === "command" || selected.kind === "monitor") &&
               !isPullRequestWatchTask(selected.task) ? (

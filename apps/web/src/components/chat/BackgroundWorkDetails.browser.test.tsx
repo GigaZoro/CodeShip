@@ -317,6 +317,26 @@ it("shows a command as running once the call that started it has completed", asy
   await expect.element(page.getByRole("dialog").getByRole("status")).toHaveTextContent("Running");
 });
 
+it.each([
+  { runIsLive: true, state: "Running" },
+  { runIsLive: false, state: "Waiting" },
+])("calls a subagent $state in the line and in Details", async ({ runIsLive, state }) => {
+  await using screen = await render(
+    <View
+      runIsLive={runIsLive}
+      tasks={[{ kind: "subagent", taskId: "review", description: "Review" }]}
+      turnItems={[]}
+    />,
+  );
+  await expect.element(page.getByText(`${state} · Review`)).toBeVisible();
+  await screen.getByRole("button", { name: "Details" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect.element(dialog.getByRole("status")).toHaveTextContent(state);
+  expect(dialog.getByText("The chat is waiting for this work to finish.").elements()).toHaveLength(
+    runIsLive ? 0 : 1,
+  );
+});
+
 it("does not borrow a parent command when a child source is unavailable", async () => {
   await using screen = await render(
     <View
