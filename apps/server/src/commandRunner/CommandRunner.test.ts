@@ -60,6 +60,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Statement from "effect/sql/Statement";
 
 import * as ServerConfig from "../config.ts";
+import { PushPollInterval } from "../git/supersededHead.ts";
 import { readThreadAnalysis } from "../monitoring/ThreadAnalysisReader.ts";
 import { analyzeThread } from "../monitoring/ThreadAnalyzer.ts";
 import type { McpThreadInvocationScope } from "../mcp/McpInvocationContext.ts";
@@ -288,7 +289,7 @@ const withServer = <A, E, R>(
     Effect.scoped,
     Effect.provide(Layer.fresh(CommandRunner.layer)),
     Effect.provideService(CommandRunner.WatchInterval, Duration.millis(50)),
-    Effect.provideService(CommandRunner.PushPollInterval, Duration.millis(100)),
+    Effect.provideService(PushPollInterval, Duration.millis(100)),
     Effect.provideService(CommandRunner.ShortageRecheck, shortageRecheck),
   );
 

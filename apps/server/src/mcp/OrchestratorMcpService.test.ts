@@ -116,7 +116,7 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
-import { PUSH_POLL_INTERVAL } from "../git/supersededHead.ts";
+import { PushPollInterval } from "../git/supersededHead.ts";
 import * as MachinePlacement from "../peer/MachinePlacement.ts";
 import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
@@ -13005,7 +13005,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           // Made and pushed from a shell: no server call, no newer review, no client watching.
           run(work, "commit", "-q", "--allow-empty", "-m", "second");
           run(work, "push", "-q", "origin", "cs/work");
-          yield* TestClock.adjust(PUSH_POLL_INTERVAL);
+          yield* TestClock.adjust(yield* PushPollInterval);
           yield* Deferred.await(stopped);
         }).pipe(Effect.provide(layer));
 

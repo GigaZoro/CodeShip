@@ -32,6 +32,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as CloudLink from "../cloud/CloudLink.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { PushPollInterval } from "../git/supersededHead.ts";
 import * as ServerHttp from "../http.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
@@ -81,6 +82,12 @@ export const layerEnvironmentAuth = (
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     Layer.fresh,
   );
+
+/**
+ * Turns off the poll for pushed reviews, which no peer test is about: a test that moves the clock
+ * on by weeks would run it hundreds of thousands of times.
+ */
+export const layerNoPushPoll = Layer.succeed(PushPollInterval, Duration.infinity);
 
 /**
  * The environment a link points at, as it runs: its descriptor, MCP OAuth,
@@ -203,7 +210,7 @@ export const servePeer = <E, R, E2 = never, R2 = never>(
         Layer.provide(ServerHttp.layerServerEnvironmentHttpApi),
         Layer.provide(AuthHttp.layerAuthenticatedAuth),
       ),
-      McpHttpServer.layerMcpTransport(tools).pipe(
+      McpHttpServer.layerMcpTransport(tools.pipe(Layer.provide(layerNoPushPoll))).pipe(
         Layer.provide(
           Layer.mock(McpSessionRegistry.McpSessionRegistry)({
             resolve: () => Effect.undefined,
