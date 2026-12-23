@@ -1902,6 +1902,46 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
       }).pipe(Effect.provide(layerGuardWithStore)),
   );
 
+  it.effect("starts a turn whose lockfile changed while its dependencies were archived", () =>
+    Effect.gen(function* () {
+      const root = makeRepo();
+      const { worktreesDir } = yield* ServerConfig.ServerConfig;
+      const worktreePath = NodePath.join(worktreesDir, "project", "pulled-restore");
+      git(root, "worktree", "add", "-q", "-b", "feat/pulled-restore", worktreePath);
+      yield* Effect.promise(() => archiveDependencies(root, worktreePath));
+      NodeFS.appendFileSync(NodePath.join(worktreePath, "pnpm-lock.yaml"), "# upstream\n");
+      git(worktreePath, "commit", "-qam", "upstream changed the dependencies");
+      const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+      const outcome = yield* guard.ensure(threadAt(worktreePath, "feat/pulled-restore"), {
+        entryPoint: "turn-start",
+      });
+
+      assert.strictEqual(outcome._tag, "live");
+      assert.deepEqual(NodeFS.readdirSync(NodePath.join(worktreePath, "node_modules")), ["dep.js"]);
+    }).pipe(Effect.provide(layerGuardWithStore)),
+  );
+
+  it.effect("starts a turn whose archived dependencies were damaged", () =>
+    Effect.gen(function* () {
+      const root = makeRepo();
+      const { worktreesDir } = yield* ServerConfig.ServerConfig;
+      const worktreePath = NodePath.join(worktreesDir, "project", "damaged-restore");
+      git(root, "worktree", "add", "-q", "-b", "feat/damaged-restore", worktreePath);
+      yield* Effect.promise(() => archiveDependencies(root, worktreePath));
+      const folder = NodePath.join(gitAdmin(worktreePath), "t3-idle-install-v1");
+      NodeFS.rmSync(NodePath.join(folder, "receipt.json"));
+      const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+      const outcome = yield* guard.ensure(threadAt(worktreePath, "feat/damaged-restore"), {
+        entryPoint: "turn-start",
+      });
+
+      assert.strictEqual(outcome._tag, "live");
+      assert.isFalse(NodeFS.existsSync(folder));
+    }).pipe(Effect.provide(layerGuardWithStore)),
+  );
+
   it.effect("names the folder that keeps the archived dependencies from coming back", () =>
     Effect.gen(function* () {
       const root = makeRepo();

@@ -168,24 +168,29 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       try: () => idleInstallBytes(projectRoot, worktreePath),
       catch: failed,
     });
-    if (peakBytes === null) return;
-    const shortage = yield* diskCheck([], worktreePath, { operation: "restore", peakBytes });
-    if (shortage)
-      return yield* failed(
-        new GitCommandError({
-          operation: "WorkspaceGuard.restoreDependencies",
-          command: "restore",
-          cwd: worktreePath,
-          reason: "disk_full",
-          freeBytes: shortage.freeBytes,
-          detail: HostResources.describeDiskShortage(shortage),
-        }),
-      );
+    if (peakBytes !== null) {
+      const shortage = yield* diskCheck([], worktreePath, { operation: "restore", peakBytes });
+      if (shortage)
+        return yield* failed(
+          new GitCommandError({
+            operation: "WorkspaceGuard.restoreDependencies",
+            command: "restore",
+            cwd: worktreePath,
+            reason: "disk_full",
+            freeBytes: shortage.freeBytes,
+            detail: HostResources.describeDiskShortage(shortage),
+          }),
+        );
+    }
     const restored = yield* Effect.tryPromise({
       try: () => restoreIdleInstall(projectRoot, worktreePath),
       catch: failed,
     }).pipe(Effect.uninterruptible);
-    if (!restored) return yield* failed("The offline installation changed during recovery.");
+    if (restored === false)
+      yield* Effect.logWarning(
+        "the archived dependencies were damaged and are gone; setup installs them again",
+        { worktreePath },
+      );
   }, HostResources.withWorkspaceDiskReservation);
 
   const ensureManaged = Effect.fn("WorkspaceGuard.ensureManaged")(function* (

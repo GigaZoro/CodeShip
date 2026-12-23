@@ -16,16 +16,16 @@ import { SETUP_STEP_LIMIT_MS, setupStep, setupStepSignal } from "./worktree-setu
 import {
   missingSetupPath,
   sealSetupTrees,
+  isSetupProof,
   readSetupProof,
-  writeSetupProof,
+  replaceSetupProof,
   inspectInstallCopy,
   sameSetupFile,
   setupProofName,
   setupLinkParent,
   matchesSetupProof,
-  matchesSetupFiles,
-  inspectSetupProof,
   isSetupCache,
+  type SetupProof,
 } from "./worktree-setup-proof.ts";
 
 const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
@@ -533,116 +533,91 @@ export const installWorktreeDependencies = async (
   }
 };
 
-// The archive lives beside the original proof so existing release checks keep
-// the Git registration until a tools consumer has taken the install back.
+// The archive stands in for the installed dependencies: a restore puts back what the checkout would
+// still hold had it never been archived, whatever changed around it since. Release and setup judge
+// whether that install still fits, as for any other. It lives beside the original proof so release
+// checks keep the Git registration until a tools consumer has taken the install back.
 const idleName = "t3-idle-install-v1";
 const idleStagePrefix = `${idleName}-stage-`;
 const archiveName = "dependencies.tar.gz";
-const receiptName = "receipt";
-const restoreJournalName = "restore-journal.json";
-const releaseJournalName = "release-journal.json";
+const receiptName = "receipt.json";
+const journalName = "journal.json";
 const trialName = "trial";
-type SetupProofRecord = NonNullable<Awaited<ReturnType<typeof readSetupProof>>>;
-type SealedSetupTrees = Awaited<ReturnType<typeof sealSetupTrees>>;
-interface RestoreJournal {
+const maxRecordBytes = 256 * 1024;
+
+interface IdleReceipt {
   readonly v: 1;
   readonly digest: string;
   readonly hash: string;
-  readonly names: readonly string[];
-  readonly next: SetupProofRecord;
-  readonly roots: Record<string, SealedSetupTrees>;
+  readonly peakBytes: number;
+  readonly proof: SetupProof;
 }
-interface ReleaseJournal {
-  readonly v: 1;
-  readonly phase: "moving" | "removing-original";
-  readonly names: readonly string[];
-}
+// Written before the first change of a phase that the next entry has to finish or undo.
+type IdleJournal =
+  | { readonly v: 1; readonly phase: "moving" | "removing-original"; readonly names: string[] }
+  | { readonly v: 1; readonly phase: "restoring"; readonly next: SetupProof };
 
-const isSafeInstallName = (name: unknown): name is string =>
+const readRecord = async (file: string): Promise<unknown> => {
+  const stat = await NodeFSP.lstat(file).catch(missingSetupPath);
+  if (!stat?.isFile() || stat.size > maxRecordBytes) return undefined;
+  const body = await NodeFSP.readFile(file, "utf8");
+  try {
+    return JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+};
+
+const isInstallPath = (name: unknown) =>
   typeof name === "string" &&
   name.length > 0 &&
   !NodePath.isAbsolute(name) &&
   !name.split(/[\\/]/).includes("..");
 
-const isReleaseJournal = (value: unknown): value is ReleaseJournal => {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Record<string, unknown>;
+const isIdleJournal = (value: unknown): value is IdleJournal => {
+  const journal = value as Partial<Record<"v" | "phase" | "names" | "next", unknown>> | null;
+  if (journal?.v !== 1) return false;
+  if (journal.phase === "restoring") return isSetupProof(journal.next);
   return (
-    candidate.v === 1 &&
-    (candidate.phase === "moving" || candidate.phase === "removing-original") &&
-    Array.isArray(candidate.names) &&
-    candidate.names.length > 0 &&
-    candidate.names.every(isSafeInstallName)
+    (journal.phase === "moving" || journal.phase === "removing-original") &&
+    Array.isArray(journal.names) &&
+    journal.names.length > 0 &&
+    journal.names.every(isInstallPath)
   );
 };
 
-const writeReleaseJournal = async (folder: string, journal: ReleaseJournal) => {
-  const temp = NodePath.join(folder, `${releaseJournalName}.tmp`);
-  const target = NodePath.join(folder, releaseJournalName);
-  await NodeFSP.writeFile(temp, JSON.stringify(journal), { mode: 0o600, flush: true });
-  await syncSetupPath(temp);
-  await NodeFSP.rename(temp, target);
+const writeIdleJournal = async (folder: string, journal: IdleJournal) => {
+  const temporary = NodePath.join(folder, `${journalName}.tmp`);
+  await NodeFSP.writeFile(temporary, JSON.stringify(journal), { mode: 0o600, flush: true });
+  await NodeFSP.rename(temporary, NodePath.join(folder, journalName));
   await syncSetupPath(folder);
 };
 
-const readReleaseJournal = async (folder: string): Promise<ReleaseJournal | null> => {
-  const file = NodePath.join(folder, releaseJournalName);
-  const stat = await NodeFSP.lstat(file).catch(missingSetupPath);
-  if (!stat) return null;
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 256 * 1024)
-    throw new Error("Unknown offline setup release journal");
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await NodeFSP.readFile(file, "utf8"));
-  } catch {
-    throw new Error("Unreadable offline setup release journal");
-  }
-  if (!isReleaseJournal(parsed)) throw new Error("Invalid offline setup release journal");
-  return parsed;
+const readIdleJournal = async (folder: string) => {
+  const file = NodePath.join(folder, journalName);
+  if (!(await hasSetupEntry(file))) return null;
+  const journal = await readRecord(file);
+  if (!isIdleJournal(journal)) throw new Error("Unknown offline setup journal");
+  return journal;
 };
 
-const isRestoreJournal = (value: unknown): value is RestoreJournal => {
-  if (!value || typeof value !== "object") return false;
-  const candidate = value as Record<string, unknown>;
-  return (
-    candidate.v === 1 &&
-    typeof candidate.digest === "string" &&
-    /^[a-f0-9]{64}$/.test(candidate.digest) &&
-    typeof candidate.hash === "string" &&
-    /^[a-f0-9]{64}$/.test(candidate.hash) &&
-    Array.isArray(candidate.names) &&
-    candidate.names.every((name) => typeof name === "string" && name.length > 0) &&
-    typeof candidate.next === "object" &&
-    candidate.next !== null &&
-    typeof candidate.roots === "object" &&
-    candidate.roots !== null
-  );
+/** Null when nothing usable is left of the receipt. */
+const readIdleReceipt = async (folder: string) => {
+  const receipt = (await readRecord(NodePath.join(folder, receiptName))) as
+    | Partial<IdleReceipt>
+    | null
+    | undefined;
+  return receipt?.v === 1 &&
+    [receipt.digest, receipt.hash].every(
+      (value) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value),
+    ) &&
+    Number.isSafeInteger(receipt.peakBytes) &&
+    receipt.peakBytes! > 0 &&
+    isSetupProof(receipt.proof)
+    ? (receipt as IdleReceipt)
+    : null;
 };
 
-const writeRestoreJournal = async (folder: string, journal: RestoreJournal) => {
-  const temp = NodePath.join(folder, `${restoreJournalName}.tmp`);
-  const target = NodePath.join(folder, restoreJournalName);
-  await NodeFSP.writeFile(temp, JSON.stringify(journal), { mode: 0o600, flush: true });
-  await syncSetupPath(temp);
-  await NodeFSP.rename(temp, target);
-  await syncSetupPath(folder);
-};
-
-const readRestoreJournal = async (folder: string): Promise<RestoreJournal | null> => {
-  const file = NodePath.join(folder, restoreJournalName);
-  const stat = await NodeFSP.lstat(file).catch(missingSetupPath);
-  if (!stat) return null;
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > 4 * 1024 * 1024)
-    throw new Error("Unknown offline setup restore journal");
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await NodeFSP.readFile(file, "utf8"));
-  } catch {
-    throw new Error("Unreadable offline setup restore journal");
-  }
-  if (!isRestoreJournal(parsed)) throw new Error("Invalid offline setup restore journal");
-  return parsed;
-};
 const signalForInstall = () => AbortSignal.timeout(SETUP_STEP_LIMIT_MS);
 const regularInput = async (cwd: string, name: string) => {
   const file = NodePath.join(cwd, name);
@@ -653,10 +628,10 @@ const offlineInputs = async (cwd: string, head: string) =>
   (await Promise.all(installManifests.map((name) => regularInput(cwd, name)))).every(Boolean) &&
   (await windowsInstallInputsUnchanged(cwd, head));
 
+/** Null when `file` is no archive this module could have written. */
 const archiveDigest = async (file: string) => {
-  const stat = await NodeFSP.lstat(file, { bigint: true });
-  if (!stat.isFile() || stat.nlink !== 1n || stat.size > 20n * 1024n ** 3n)
-    throw new Error("Unverified offline setup file");
+  const stat = await NodeFSP.lstat(file, { bigint: true }).catch(missingSetupPath);
+  if (!stat?.isFile() || stat.size > 20n * 1024n ** 3n) return null;
   const hash = NodeCrypto.createHash("sha256");
   const stream = NodeFS.createReadStream(file, { signal: signalForInstall() });
   for await (const chunk of stream) hash.update(chunk);
@@ -680,10 +655,7 @@ const unchanged = async (file: string, original: NodeFS.BigIntStats) => {
   return current?.isFile() === true && current.nlink === 1n && sameSetupFile(original, current);
 };
 
-const installedStatus = (
-  worktree: string,
-  proof: NonNullable<Awaited<ReturnType<typeof readSetupProof>>>,
-) =>
+const installedStatus = (worktree: string, proof: SetupProof) =>
   readSetupStatus(
     worktree,
     ...Object.keys(proof.modules),
@@ -756,17 +728,29 @@ export class IdleInstallBlockedError extends Error {
   constructor(paths: readonly string[]) {
     super(
       `CodeShip could not put the installed dependencies back at ${paths.join(", ")}. ` +
-        "Move away what is there now, or bring back its parent folder, then try again.",
+        "Move away what is there now, then try again.",
     );
   }
 }
 
+// Git removes a package folder with its last tracked file, which it could not have done with the
+// dependencies still inside.
+const makeSetupParent = async (root: string, name: string) => {
+  let parent = root;
+  for (const segment of name.split("/").slice(0, -1)) {
+    parent = NodePath.join(parent, segment);
+    const stat = await NodeFSP.lstat(parent).catch(missingSetupPath);
+    if (!stat) await NodeFSP.mkdir(parent);
+    else if (!stat.isDirectory()) return false;
+  }
+  return setupLinkParent(root, name, (await NodeFSP.lstat(root, { bigint: true })).dev);
+};
+
 // A tool still running in the folder can recreate its cache where the dependencies were.
 // Returns false, having deleted nothing else, when the destination holds anything more.
 const clearSetupTarget = async (root: string, name: string) => {
+  if (!(await makeSetupParent(root, name))) return false;
   const target = NodePath.join(root, name);
-  const { dev } = await NodeFSP.lstat(root, { bigint: true });
-  if (!(await setupLinkParent(root, name, dev))) return false;
   const stat = await NodeFSP.lstat(target).catch(missingSetupPath);
   if (!stat) return true;
   if (!stat.isDirectory()) return false;
@@ -785,39 +769,40 @@ const clearSetupTarget = async (root: string, name: string) => {
 };
 
 // The caller may delete `setAside` only once this returns: a folder that cannot go back stays there.
+// Safe to repeat: a folder that is no longer set aside went back on an earlier attempt.
 const putBackInstall = async (setAside: string, root: string, names: readonly string[]) => {
-  const { dev } = await NodeFSP.lstat(setAside, { bigint: true });
   const blocked: string[] = [];
-  for (const name of [...names].reverse()) {
+  for (const name of names) {
     const source = NodePath.join(setAside, name);
-    const stat = await NodeFSP.lstat(source).catch(missingSetupPath);
-    if (!stat) continue;
-    if (
-      stat.isDirectory() &&
-      (await setupLinkParent(setAside, name, dev)) &&
-      (await clearSetupTarget(root, name))
-    )
-      await NodeFSP.rename(source, NodePath.join(root, name));
+    if (!(await hasSetupEntry(source))) continue;
+    if (await clearSetupTarget(root, name)) await NodeFSP.rename(source, NodePath.join(root, name));
     else blocked.push(NodePath.join(root, name));
   }
   if (blocked.length > 0) throw new IdleInstallBlockedError(blocked);
 };
 
-// Finishes or undoes an interrupted release while holding `folder/operation`.
-// Returns "removed" when it put the dependencies back and `folder` is gone.
+// Finishes or undoes whatever was interrupted while holding `folder/operation`.
+// Returns "removed" when the dependencies are back in the checkout and `folder` is gone.
 const reconcileLockedIdleFolder = async (
   admin: string,
   worktree: string,
   folder: string,
 ): Promise<"removed" | "present"> => {
-  await NodeFSP.rm(NodePath.join(folder, trialName), { recursive: true, force: true });
-  const journal = await readReleaseJournal(folder);
+  const journal = await readIdleJournal(folder);
+  const trial = NodePath.join(folder, trialName);
+  if (journal?.phase === "restoring") {
+    await putBackInstall(trial, worktree, Object.keys(journal.next.modules));
+    await replaceSetupProof(admin, NodePath.join(folder, setupProofName), journal.next);
+    await syncSetupPath(admin);
+    await discardIdleFolder(admin, folder);
+    return "removed";
+  }
+  await NodeFSP.rm(trial, { recursive: true, force: true });
   if (!journal) return "present";
   const detached = NodePath.join(admin, `${idleName}-original`);
   if (journal.phase === "removing-original") {
     await NodeFSP.rm(detached, { recursive: true, force: true });
-    await NodeFSP.rm(NodePath.join(folder, `${releaseJournalName}.tmp`), { force: true });
-    await NodeFSP.rm(NodePath.join(folder, releaseJournalName), { force: true });
+    await NodeFSP.rm(NodePath.join(folder, journalName));
     await syncSetupPath(folder);
     return "present";
   }
@@ -861,10 +846,11 @@ export const reconcileIdleInstall = async (
   }
 };
 
+// Runs `use` on an archive that nothing was interrupted on, holding its lock. Null without one.
 const withIdleInstall = async <T>(
   projectRoot: string,
   worktree: string,
-  use: (receipt: Awaited<ReturnType<typeof readIdleReceipt>>) => T | Promise<T>,
+  use: (admin: string, folder: string) => Promise<T>,
 ): Promise<T | null> => {
   if (windowsSetupHost) return null;
   const gitFile = NodePath.join(worktree, ".git");
@@ -888,148 +874,34 @@ const withIdleInstall = async <T>(
   const lock = await lockOfflineInstall(folder);
   try {
     if ((await reconcileLockedIdleFolder(ctx.admin, worktree, folder)) === "removed") return null;
-    return await use(await readIdleReceipt(ctx.admin, projectRoot, worktree, folder));
+    return await use(ctx.admin, folder);
   } finally {
     lock.close();
   }
 };
 
-const readIdleReceipt = async (
-  admin: string,
-  projectRoot: string,
-  worktree: string,
-  folder: string,
-) => {
-  const proof = await readSetupProof(admin, projectRoot, worktree);
-  const journal = await readRestoreJournal(folder);
-  if (!journal && proof) {
-    const blocked: string[] = [];
-    for (const name of Object.keys(proof.modules))
-      if (!(await clearSetupTarget(worktree, name))) blocked.push(NodePath.join(worktree, name));
-    if (blocked.length > 0) throw new IdleInstallBlockedError(blocked);
-  }
-  const receipt = NodePath.join(folder, receiptName);
-  const receiptStat = await NodeFSP.lstat(receipt);
-  const folderEntries = (await NodeFSP.readdir(folder)).sort();
-  const baseEntries = [archiveName, receiptName, lockName];
-  const journalExtras = new Set([
-    ...baseEntries,
-    restoreJournalName,
-    `${restoreJournalName}.tmp`,
-    setupProofName,
-    "updated-proof",
-  ]);
-  const validFolderEntries = journal
-    ? baseEntries.every((name) => folderEntries.includes(name)) &&
-      folderEntries.every((name) => journalExtras.has(name))
-    : baseEntries.every((name) => folderEntries.includes(name)) &&
-      folderEntries.every(
-        (name) => baseEntries.includes(name) || name === `${restoreJournalName}.tmp`,
-      );
-  if (
-    !proof ||
-    proof.inPlace ||
-    !receiptStat.isFile() ||
-    receiptStat.size > 1024 ||
-    receiptStat.nlink !== 1 ||
-    !validFolderEntries
-  )
-    throw new Error("Incomplete offline setup");
-  const record = (await NodeFSP.readFile(receipt, "utf8")).split("\n");
-  const [marker, digest, hash, amount] = record;
-  const peakBytes = Number(amount);
-  if (
-    record.length !== 4 ||
-    marker !== proof.marker.trim() ||
-    !digest ||
-    !hash ||
-    ![digest, hash].every((x) => /^[a-f0-9]{64}$/.test(x)) ||
-    !Number.isSafeInteger(peakBytes) ||
-    peakBytes <= 0
-  )
-    throw new Error("Unknown offline setup receipt");
-  return {
-    proof,
-    journal,
-    folder,
-    archive: NodePath.join(folder, archiveName),
-    receipt,
-    admin,
-    digest,
-    hash,
-    peakBytes,
-  };
-};
-
+/** The free disk space a restore needs, or null when there is no install to restore. */
 export const idleInstallBytes = async (projectRoot: string, worktree: string) =>
-  withIdleInstall(projectRoot, worktree, (receipt) => receipt.peakBytes);
+  withIdleInstall(
+    projectRoot,
+    worktree,
+    async (_admin, folder) => (await readIdleReceipt(folder))?.peakBytes ?? null,
+  );
 
-const archiveStep = async (cwd: string, args: string[], signal: AbortSignal) => {
-  const { stderr } = await execFile("/usr/bin/tar", args, {
+// Whether the copy came out right is decided by its digest, not by what tar says.
+const archiveStep = (cwd: string, args: string[], signal: AbortSignal) =>
+  execFile("/usr/bin/tar", args, {
     cwd,
     signal,
     env: { PATH: "/usr/bin:/bin", COPYFILE_DISABLE: "1" },
     maxBuffer: GIT_OUTPUT_LIMIT,
   });
-  if (stderr) throw new Error("The offline setup copy could not be verified");
-};
-
-const moveInstall = async (
-  source: string,
-  target: string,
-  names: string[],
-  onAfterEachMove?: (name: string, index: number) => Promise<void> | void,
-) => {
-  const moved: string[] = [];
-  const { dev } = await NodeFSP.lstat(target, { bigint: true });
-  const rollback = () => putBackInstall(target, source, moved);
-  let hookError: unknown = null;
-  try {
-    for (const [index, name] of names.entries()) {
-      const from = NodePath.join(source, name);
-      const to = NodePath.join(target, name);
-      if (
-        !(await setupLinkParent(target, name, dev)) ||
-        !(await setupLinkParent(source, name, dev)) ||
-        (await hasSetupEntry(to)) ||
-        !(await NodeFSP.lstat(from)).isDirectory()
-      )
-        throw new Error("Setup target changed");
-      await NodeFSP.rename(from, to);
-      moved.push(name);
-      try {
-        await onAfterEachMove?.(name, index);
-      } catch (error) {
-        // A test-injected crash hook aborts without in-memory rollback to mirror a hard crash.
-        hookError = error;
-        throw error;
-      }
-    }
-    return rollback;
-  } catch (error) {
-    if (error !== hookError) await rollback();
-    throw error;
-  }
-};
-
-export interface ReleaseIdleInstallOptions {
-  /** Test-only hook for injecting hard-crash boundaries during release. */
-  readonly onStage?: (
-    stage:
-      | "after-archive"
-      | "after-publish"
-      | "after-first-move"
-      | "after-all-moves"
-      | "after-removing-original-journal",
-  ) => Promise<void> | void;
-}
 
 export const releaseIdleInstall = async (
   projectRoot: string,
   worktree: string,
   beforeRemove: () => Promise<boolean>,
   reserveCopy?: (bytes: number) => Promise<boolean>,
-  options?: ReleaseIdleInstallOptions,
 ) => {
   if (
     windowsSetupHost ||
@@ -1067,326 +939,120 @@ export const releaseIdleInstall = async (
   const { bavail, bsize } = await NodeFSP.statfs(ctx.admin);
   if (!(bavail * bsize >= needed) || (reserveCopy && !(await reserveCopy(needed)))) return false;
 
-  const detached = NodePath.join(ctx.admin, idleName + "-original");
+  const detached = NodePath.join(ctx.admin, `${idleName}-original`);
   if (await hasSetupEntry(detached)) return false;
   const staging = NodePath.join(ctx.admin, `${idleStagePrefix}${NodeCrypto.randomUUID()}`);
   const stagingArchive = NodePath.join(staging, archiveName);
   const stagingReceipt = NodePath.join(staging, receiptName);
   const trial = NodePath.join(staging, trialName);
   const archive = NodePath.join(folder, archiveName);
-  const receipt = NodePath.join(folder, receiptName);
   await NodeFSP.mkdir(staging, { mode: 0o700 });
   const lock = await lockOfflineInstall(staging, true);
   let published = false;
-  let retain = false;
-  let hookError: unknown = null;
-  let archiveStamp: NodeFS.BigIntStats | undefined;
-  let receiptStamp: NodeFS.BigIntStats | undefined;
-  const runHook = async (
-    stage: Parameters<NonNullable<ReleaseIdleInstallOptions["onStage"]>>[0],
-  ) => {
-    if (!options?.onStage) return;
-    try {
-      await options.onStage(stage);
-    } catch (error) {
-      // A test-injected crash hook aborts without in-memory rollback to mirror a hard SIGKILL.
-      hookError = error;
-      throw error;
-    }
-  };
   try {
     await archiveStep(worktree, ["-czf", stagingArchive, "--", ...names], signal);
-    archiveStamp = await syncSetupPath(stagingArchive);
+    const archiveStamp = await syncSetupPath(stagingArchive);
     if (Number(archiveStamp.blocks) * 512 + 4096 >= 0.8 * copy.uniqueBytes) return false;
-    await runHook("after-archive");
     const hash = await archiveDigest(stagingArchive);
+    if (hash === null) return false;
     await NodeFSP.mkdir(trial);
     await archiveStep(trial, ["-xpf", stagingArchive], signal);
     if ((await inspectInstallCopy(trial, proof, signal, false))?.digest !== copy.digest)
       return false;
     await NodeFSP.rm(trial, { recursive: true });
-    await NodeFSP.writeFile(
-      stagingReceipt,
-      [proof.marker.trim(), copy.digest, hash, copy.peakBytes].join("\n"),
-      { mode: 0o600, flag: "wx", flush: true },
-    );
-    receiptStamp = await syncSetupPath(stagingReceipt);
-    // Journal the move phase before publishing so any crash before verification rolls back cleanly.
-    await writeReleaseJournal(staging, { v: 1, phase: "moving", names });
-    await syncSetupPath(staging);
+    const receipt: IdleReceipt = {
+      v: 1,
+      digest: copy.digest,
+      hash,
+      peakBytes: copy.peakBytes,
+      proof,
+    };
+    await NodeFSP.writeFile(stagingReceipt, JSON.stringify(receipt), { mode: 0o600, flush: true });
+    const receiptStamp = await syncSetupPath(stagingReceipt);
+    const recordsIntact = async () =>
+      (await unchanged(NodePath.join(folder, receiptName), receiptStamp)) &&
+      (await unchanged(archive, archiveStamp));
+    // Journaled before it is published, so an entry after a crash puts back whatever was moved.
+    await writeIdleJournal(staging, { v: 1, phase: "moving", names });
     await NodeFSP.rename(staging, folder);
-    await syncSetupPath(ctx.admin);
     published = true;
-    await runHook("after-publish");
+    await syncSetupPath(ctx.admin);
     if (
       !(await inputsIntact()) ||
       !(await intact()) ||
       !(await beforeRemove()) ||
-      !(await unchanged(receipt, receiptStamp)) ||
-      !(await unchanged(archive, archiveStamp))
+      !(await recordsIntact())
     )
       return false;
-    // The journal owns recovery from here: a rollback that stops part way leaves it for the next entry.
-    retain = true;
     await NodeFSP.mkdir(detached, { mode: 0o700 });
-    for (const name of names)
+    const { dev } = await NodeFSP.lstat(detached, { bigint: true });
+    for (const name of names) {
+      const source = NodePath.join(worktree, name);
+      if (
+        !(await setupLinkParent(worktree, name, dev)) ||
+        !(await NodeFSP.lstat(source)).isDirectory()
+      )
+        return false;
       await NodeFSP.mkdir(NodePath.dirname(NodePath.join(detached, name)), { recursive: true });
-    const undo = await moveInstall(worktree, detached, names, async (_name, index) => {
-      if (index === 0 && names.length > 1) {
-        await runHook("after-first-move");
-      }
-    });
-    let verified = false;
-    let crashedAfterMove = false;
-    try {
-      await runHook("after-all-moves");
-      verified =
-        (await inspectInstallCopy(detached, proof, signal, "detached"))?.digest === copy.digest &&
-        (await archiveDigest(archive)) === hash &&
-        (await inputsIntact()) &&
-        (await beforeRemove()) &&
-        (await unchanged(receipt, receiptStamp)) &&
-        (await unchanged(archive, archiveStamp));
-    } catch (error) {
-      if (error === hookError) crashedAfterMove = true;
-      throw error;
-    } finally {
-      if (!verified && !crashedAfterMove) {
-        await undo();
-        await NodeFSP.rm(detached, { recursive: true });
-        retain = false;
-      }
+      await NodeFSP.rename(source, NodePath.join(detached, name));
     }
-    if (!verified) return false;
-    await writeReleaseJournal(folder, { v: 1, phase: "removing-original", names });
-    await runHook("after-removing-original-journal");
-    await NodeFSP.rm(detached, { recursive: true, force: true });
-    await NodeFSP.rm(NodePath.join(folder, `${releaseJournalName}.tmp`), { force: true });
-    await NodeFSP.rm(NodePath.join(folder, releaseJournalName), { force: true });
-    await syncSetupPath(folder);
+    if (
+      (await inspectInstallCopy(detached, proof, signal, "detached"))?.digest !== copy.digest ||
+      (await archiveDigest(archive)) !== hash ||
+      !(await inputsIntact()) ||
+      !(await beforeRemove()) ||
+      !(await recordsIntact())
+    )
+      return false;
+    await writeIdleJournal(folder, { v: 1, phase: "removing-original", names });
     return true;
   } finally {
     try {
-      if (!retain && hookError === null) {
-        if (published) await discardIdleFolder(ctx.admin, folder);
-        else await NodeFSP.rm(staging, { recursive: true, force: true });
-      }
+      // The journal says whether the release is finished here or undone.
+      if (published) await reconcileLockedIdleFolder(ctx.admin, worktree, folder);
+      else await NodeFSP.rm(staging, { recursive: true, force: true });
     } finally {
       lock.close();
     }
   }
 };
 
-export interface RestoreIdleInstallOptions {
-  /** Test-only hook for injecting hard-crash boundaries during restore reconciliation. */
-  readonly onStage?: (
-    stage: "after-journal" | "after-first-move" | "after-all-moves" | "after-proof-publish",
-  ) => Promise<void> | void;
-}
-
-const sealRootsIndividually = async (
-  root: string,
-  names: readonly string[],
-  signal: AbortSignal,
-): Promise<Record<string, SealedSetupTrees>> => {
-  const roots: Record<string, SealedSetupTrees> = {};
-  for (const name of names) {
-    roots[name] = await sealSetupTrees(root, [name], signal);
-  }
-  return roots;
-};
-
-export const restoreIdleInstall = async (
-  projectRoot: string,
-  worktree: string,
-  options?: RestoreIdleInstallOptions,
-) => {
-  return (
-    (await withIdleInstall(projectRoot, worktree, async (idle) => {
-      const { proof, journal, admin, archive, folder, digest, hash } = idle;
-      const signal = signalForInstall();
-      const names = Object.keys(proof.modules);
-      const inputsValid = async () =>
-        (await offlineInputs(worktree, proof.head)) &&
-        JSON.stringify(await readSetupProof(admin, projectRoot, worktree)) ===
-          JSON.stringify(proof);
-      if (!(await inputsValid()) || (await archiveDigest(archive)) !== hash)
-        throw new Error("The offline setup inputs have changed");
-
-      // Crash after proof publication but before deleting the idle folder: verify and finish cleanup.
-      if (
-        journal &&
-        journal.digest === digest &&
-        journal.hash === hash &&
-        JSON.stringify(journal.names) === JSON.stringify(names) &&
-        JSON.stringify(proof) === JSON.stringify(journal.next)
-      ) {
-        if (
-          !(await matchesSetupProof(
-            proof,
-            worktree,
-            await installedStatus(worktree, proof),
-            signal,
-          ))
-        )
-          throw new Error("Restored install changed during setup");
-        await discardIdleFolder(admin, folder);
-        return true;
-      }
-
-      const missing: string[] = [];
-      const keptRoots: Record<string, SealedSetupTrees> = {};
-      if (journal) {
-        if (
-          journal.digest !== digest ||
-          journal.hash !== hash ||
-          JSON.stringify(journal.names) !== JSON.stringify(names)
-        )
-          throw new Error("The offline setup restore journal does not match its receipt");
-        for (const name of names) {
-          const present = await hasSetupEntry(NodePath.join(worktree, name));
-          if (!present) {
-            missing.push(name);
-            continue;
-          }
-          const sealedRoot = journal.roots[name];
-          if (!sealedRoot) throw new Error("Restored install changed during setup");
-          const rootProof: SetupProofRecord = { ...proof, ...sealedRoot };
-          if (await matchesSetupFiles(rootProof, worktree, signal)) keptRoots[name] = sealedRoot;
-          else if (await clearSetupTarget(worktree, name)) missing.push(name);
-          else throw new Error("Restored install changed during setup");
-        }
-      } else {
-        const stillAbsent =
-          (await inspectSetupProof(
-            proof,
-            worktree,
-            await installedStatus(worktree, proof),
-            signal,
-            "release",
-          )) === "absent";
-        if (!stillAbsent) throw new Error("The offline setup inputs have changed");
-        missing.push(...names);
-      }
-
-      let next: SetupProofRecord;
-      const trial = NodePath.join(folder, trialName);
-      await NodeFSP.mkdir(trial);
-      try {
-        if (missing.length > 0) {
-          await archiveStep(trial, ["-xpf", archive], signal);
-          if ((await inspectInstallCopy(trial, proof, signal, false))?.digest !== digest)
-            throw new Error("The offline setup no longer matches its proof");
-          const trialSealed = await sealSetupTrees(trial, missing, signal);
-          if (!trialSealed.posixMetadataV1)
-            throw new Error("The offline setup no longer matches its proof");
-          const missingRoots = await sealRootsIndividually(trial, missing, signal);
-          const mergedModules: Record<string, string> = {};
-          const mergedCacheSlots: Record<string, number> = {};
-          for (const name of names) {
-            const source = keptRoots[name] ?? missingRoots[name];
-            if (!source) throw new Error("The offline setup no longer matches its proof");
-            mergedModules[name] = source.modules[name]!;
-            if (source.cacheSlots?.[name] !== undefined) {
-              mergedCacheSlots[name] = source.cacheSlots[name]!;
-            }
-          }
-          const mergedNext: SetupProofRecord =
-            missing.length === names.length
-              ? { ...proof, ...trialSealed }
-              : {
-                  ...proof,
-                  modules: mergedModules,
-                  cacheSlots: mergedCacheSlots,
-                  posixMetadataV1: undefined,
-                };
-          const mergedRoots = { ...keptRoots, ...missingRoots };
-          if (
-            (await archiveDigest(archive)) !== hash ||
-            !(await inputsValid()) ||
-            (await Promise.all(missing.map((n) => hasSetupEntry(NodePath.join(worktree, n))))).some(
-              Boolean,
-            )
-          )
-            throw new Error("The offline setup no longer matches its proof");
-          await writeRestoreJournal(folder, {
-            v: 1,
-            digest,
-            hash,
-            names,
-            next: mergedNext,
-            roots: mergedRoots,
-          });
-          await options?.onStage?.("after-journal");
-          await moveInstall(trial, worktree, missing, async (_name, index) => {
-            if (index === 0 && missing.length > 1) {
-              await options?.onStage?.("after-first-move");
-            }
-          });
-          await options?.onStage?.("after-all-moves");
-          // Verify every already-kept and newly moved root against its sealed identity before sealing combined metadata.
-          for (const name of names) {
-            const expectedRoot: SetupProofRecord = { ...proof, ...mergedRoots[name]! };
-            if (!(await matchesSetupFiles(expectedRoot, worktree, signal)))
-              throw new Error("Restored install changed during setup");
-          }
-          next =
-            missing.length === names.length
-              ? mergedNext
-              : { ...proof, ...(await sealSetupTrees(worktree, names, signal)) };
-          if (!next.posixMetadataV1) throw new Error("Restored install changed during setup");
-          if (missing.length !== names.length) {
-            await writeRestoreJournal(folder, {
-              v: 1,
-              digest,
-              hash,
-              names,
-              next,
-              roots: mergedRoots,
-            });
-          }
-        } else {
-          // Every root was moved before the prior crash and matched its journal identity.
-          const candidateNext = journal!.next;
-          next = candidateNext.posixMetadataV1
-            ? candidateNext
-            : { ...proof, ...(await sealSetupTrees(worktree, names, signal)) };
-          if (!next.posixMetadataV1) throw new Error("Restored install changed during setup");
-          if (next !== candidateNext) {
-            await writeRestoreJournal(folder, {
-              v: 1,
-              digest,
-              hash,
-              names,
-              next,
-              roots: journal!.roots,
-            });
-          }
-        }
-        if (
-          !(await matchesSetupFiles(next, worktree, signal)) ||
-          (await inspectInstallCopy(worktree, next, signal, true))?.digest !== digest
-        )
-          throw new Error("Restored install changed during setup");
-        const temporary = NodePath.join(folder, "updated-proof");
-        await writeSetupProof(folder, temporary, next);
-        await syncSetupPath(NodePath.join(folder, setupProofName));
-        if (
-          JSON.stringify(await readSetupProof(admin, projectRoot, worktree)) !==
-          JSON.stringify(proof)
-        )
-          throw new Error("The setup proof changed during recovery");
-        await NodeFSP.rename(
-          NodePath.join(folder, setupProofName),
-          NodePath.join(admin, setupProofName),
-        );
-        await syncSetupPath(admin);
-        await options?.onStage?.("after-proof-publish");
-      } finally {
-        await NodeFSP.rm(trial, { recursive: true, force: true });
-      }
+/**
+ * Null when nothing is archived. False when the archive was damaged: it is gone, and setup installs
+ * the dependencies again as if they had been deleted.
+ */
+export const restoreIdleInstall = async (projectRoot: string, worktree: string) =>
+  withIdleInstall(projectRoot, worktree, async (admin, folder) => {
+    const signal = signalForInstall();
+    const receipt = await readIdleReceipt(folder);
+    const archive = NodePath.join(folder, archiveName);
+    if (!receipt || (await archiveDigest(archive)) !== receipt.hash) {
       await discardIdleFolder(admin, folder);
-      return true;
-    })) ?? false
-  );
-};
+      return false;
+    }
+    const { proof } = receipt;
+    const names = Object.keys(proof.modules);
+    const blocked: string[] = [];
+    for (const name of names)
+      if (!(await clearSetupTarget(worktree, name))) blocked.push(NodePath.join(worktree, name));
+    if (blocked.length > 0) throw new IdleInstallBlockedError(blocked);
+
+    const trial = NodePath.join(folder, trialName);
+    try {
+      await NodeFSP.mkdir(trial);
+      await archiveStep(trial, ["-xpf", archive], signal);
+      if ((await inspectInstallCopy(trial, proof, signal, false))?.digest !== receipt.digest) {
+        await discardIdleFolder(admin, folder);
+        return false;
+      }
+      const next = { ...proof, ...(await sealSetupTrees(trial, names, signal)) };
+      await writeIdleJournal(folder, { v: 1, phase: "restoring", next });
+    } catch (error) {
+      // Once journaled, the unpacked copy is the install. Before that it only takes up the disk.
+      if (!(await hasSetupEntry(NodePath.join(folder, journalName))))
+        await NodeFSP.rm(trial, { recursive: true, force: true });
+      throw error;
+    }
+    await reconcileLockedIdleFolder(admin, worktree, folder);
+    return true;
+  });
