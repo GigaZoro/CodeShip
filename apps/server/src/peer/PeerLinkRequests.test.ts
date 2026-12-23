@@ -69,6 +69,7 @@ import * as PeerLinks from "./PeerLinks.ts";
 import {
   descriptorOf,
   layerLinkingEnvironment,
+  layerNoPushPoll,
   linkTo,
   retryProbesAtOnce,
   servePeer,
@@ -209,6 +210,7 @@ const makeLaptopWith = (
     );
     const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(layerNoPushPoll),
       Layer.provideMerge(PeerLinkRequests.layer),
       Layer.provide(layerLinkBack),
       Layer.provide(MemoryAdmission.layerTest()),

@@ -1,3 +1,4 @@
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { tokenizeShellList } from "../process/shellList.ts";
@@ -22,8 +23,13 @@ export interface PushWatch {
   readonly baselineTip: string | null;
 }
 
-/** How often the server asks whether a running check's or review's branch was pushed past it. */
-export const PUSH_POLL_INTERVAL = Duration.seconds(15);
+/**
+ * How often the server asks whether a running check's or review's branch was pushed past it; tests
+ * set their own.
+ */
+export const PushPollInterval = Context.Reference<Duration.Duration>("t3/git/PushPollInterval", {
+  defaultValue: () => Duration.seconds(15),
+});
 
 const SHA = /^[0-9a-f]{40,64}$/;
 const DEFAULT_BRANCH_NAMES = new Set(["main", "master"]);
