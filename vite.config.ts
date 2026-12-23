@@ -412,6 +412,7 @@ export default defineConfig({
         rules: {
           "t3code/no-frame-waits-in-browser-tests": "error",
           "t3code/no-unwaited-element-in-fake-environment-tests": "error",
+          "t3code/require-settled-editor-focus": "error",
         },
       },
       {

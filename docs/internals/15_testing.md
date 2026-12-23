@@ -30,7 +30,7 @@ Rules for writing tests, and for asking for them in review.
   - Browser tests on the fake environment (`apps/web/test/fakeEnvironment.ts`) reach an element with `await locator.findElement()`, never `.element()`, which throws when the control is not there yet. The session and each RPC answer separately, so a control gated on permissions can appear after the list it sits in.
   - `vi.mock` factories must not spread a real module that pulls in Shiki or the diff workers.
   - `it.skip` and friends, a scenario's `test.skip` included, need a tracking issue on the line above: `// quarantine: #1234 <why>`.
-  - Lint enforces this: `t3code/no-test-timeout-or-unreasoned-skip`, `t3code/no-frame-waits-in-browser-tests`, `t3code/no-unwaited-element-in-fake-environment-tests`, `t3code/no-wall-clock-in-tests`, `t3code/no-real-time-wait-in-tests`, `t3code/no-polling-loop-in-tests`, `t3code/no-platform-early-return-in-tests`.
+  - Lint enforces this: `t3code/no-test-timeout-or-unreasoned-skip`, `t3code/no-frame-waits-in-browser-tests`, `t3code/no-unwaited-element-in-fake-environment-tests`, `t3code/require-settled-editor-focus`, `t3code/no-wall-clock-in-tests`, `t3code/no-real-time-wait-in-tests`, `t3code/no-polling-loop-in-tests`, `t3code/no-platform-early-return-in-tests`.
 
 ## Web browser tests
 
