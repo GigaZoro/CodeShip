@@ -51,38 +51,44 @@ it("ignores composing keys in the search", async () => {
 });
 
 it("Esc clears a search of spaces and a held Esc stays in the search field", async () => {
-  await using _screen = await render(
-    <SettingsTestWorkspace>
-      <SidebarProvider defaultOpen>
-        <SettingsSidebarNav pathname="/settings/general" />
-      </SidebarProvider>
-    </SettingsTestWorkspace>,
-    { router: "/settings/general" },
-  );
-  const settings = page.getByRole("region", { name: "Settings content" });
-  const search = page.getByRole("combobox", { name: "Search settings" });
-  await expect.element(settings).toHaveFocus();
-
-  for (const text of ["theme", "   "]) {
-    await search.fill(text);
-    await userEvent.keyboard("{Escape}");
-    await expect.element(search).toHaveValue("");
-    await expect.element(search).toHaveFocus();
-    await act(() =>
-      search.element().dispatchEvent(
-        new KeyboardEvent("keydown", {
-          key: "Escape",
-          repeat: true,
-          bubbles: true,
-          cancelable: true,
-        }),
-      ),
+  const previous = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(1280, 800);
+  try {
+    await using _screen = await render(
+      <SettingsTestWorkspace>
+        <SidebarProvider defaultOpen>
+          <SettingsSidebarNav pathname="/settings/general" />
+        </SidebarProvider>
+      </SettingsTestWorkspace>,
+      { router: "/settings/general" },
     );
-    await expect.element(settings).not.toHaveAttribute("data-unhandled-escape");
-  }
+    const settings = page.getByRole("region", { name: "Settings content" });
+    const search = page.getByRole("combobox", { name: "Search settings" });
+    await expect.element(settings).toHaveFocus();
 
-  await userEvent.keyboard("{Escape}");
-  await expect.element(settings).toHaveAttribute("data-unhandled-escape", "true");
+    for (const text of ["theme", "   "]) {
+      await search.fill(text);
+      await userEvent.keyboard("{Escape}");
+      await expect.element(search).toHaveValue("");
+      await expect.element(search).toHaveFocus();
+      await act(() =>
+        search.element().dispatchEvent(
+          new KeyboardEvent("keydown", {
+            key: "Escape",
+            repeat: true,
+            bubbles: true,
+            cancelable: true,
+          }),
+        ),
+      );
+      await expect.element(settings).not.toHaveAttribute("data-unhandled-escape");
+    }
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(settings).toHaveAttribute("data-unhandled-escape", "true");
+  } finally {
+    await page.viewport(previous.width, previous.height);
+  }
 });
 
 function renderNav() {
@@ -183,4 +189,32 @@ it("shows the app version and opens its row in Maintenance", async () => {
     expect(screen.router?.state.location.pathname).toBe("/settings/maintenance");
     expect(screen.router?.state.location.hash).toBe("app-version");
   });
+});
+
+it("Esc closes the narrow search before Settings and returns to its button", async () => {
+  const previous = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(390, 800);
+  try {
+    await using _screen = await render(
+      <SettingsTestWorkspace>
+        <SidebarProvider defaultOpen>
+          <SettingsSidebarNav pathname="/settings/general" />
+        </SidebarProvider>
+      </SettingsTestWorkspace>,
+      { router: "/settings/general" },
+    );
+    const settings = page.getByRole("region", { name: "Settings content" });
+    const open = page.getByRole("button", { name: "Search settings" });
+    await open.click();
+    await expect.element(page.getByRole("combobox", { name: "Search settings" })).toHaveFocus();
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(open).toHaveFocus();
+    await expect.element(settings).not.toHaveAttribute("data-unhandled-escape");
+
+    await userEvent.keyboard("{Escape}");
+    await expect.element(settings).toHaveAttribute("data-unhandled-escape", "true");
+  } finally {
+    await page.viewport(previous.width, previous.height);
+  }
 });

@@ -1,6 +1,6 @@
 import { t } from "~/i18n";
 import type { ReactNode } from "react";
-import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState, useSyncExternalStore } from "react";
 import {
   DEFAULT_UNIFIED_SETTINGS,
   MAX_CODE_FONT_SIZE,
@@ -441,6 +441,7 @@ function FontFamilySettingsRow({
   };
   const draftTrimmed = draft.trim();
   const draftPending = draftSettled && draftTrimmed.length > 0 && draftTrimmed !== trimmed;
+  const refusalId = useId();
   const resetToDefault = () => {
     cancelPendingCommit();
     setDraft(defaultValue);
@@ -456,7 +457,7 @@ function FontFamilySettingsRow({
   const familyControl =
     fontEnumeration.status === "granted" ? (
       <FontFamilyPicker
-        ariaLabel={`${title} family`}
+        ariaLabel={t("{title} family", { title })}
         defaultFamily={defaultFamily}
         selectedFamily={trimmed}
         requireMonospace={requireMonospace}
@@ -467,6 +468,7 @@ function FontFamilySettingsRow({
       <Input
         size="sm"
         aria-label={t("{title} family", { title })}
+        aria-describedby={draftPending ? refusalId : undefined}
         aria-invalid={draftPending || undefined}
         autoCapitalize="off"
         autoComplete="off"
@@ -514,31 +516,40 @@ function FontFamilySettingsRow({
       />
     );
   const control = (
-    <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto @min-[32rem]/settings-row:flex-nowrap">
-      <div className="min-w-36 flex-1 sm:w-44 sm:flex-none">{familyControl}</div>
-      <Select
-        value={String(size.value)}
-        onValueChange={(next) => {
-          if (typeof next !== "string") return;
-          const parsed = Number(next);
-          if (Number.isInteger(parsed) && parsed >= size.min && parsed <= size.max) {
-            size.onChange(parsed);
-          }
-        }}
-      >
-        <SelectTrigger size="sm" className="w-22 shrink-0" aria-label={size.label}>
-          <SelectValue>{t("{value} px", { value: size.value })}</SelectValue>
-        </SelectTrigger>
-        <SelectPopup align="end" alignItemWithTrigger={false}>
-          {Array.from({ length: size.max - size.min + 1 }, (_, index) => size.min + index).map(
-            (px) => (
-              <SelectItem hideIndicator key={px} value={String(px)}>
-                {t("{value} px", { value: px })}
-              </SelectItem>
-            ),
-          )}
-        </SelectPopup>
-      </Select>
+    <div className="flex w-full flex-col gap-1 sm:w-auto">
+      <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto @min-[32rem]/settings-row:flex-nowrap">
+        <div className="min-w-36 flex-1 sm:w-44 sm:flex-none">{familyControl}</div>
+        <Select
+          value={String(size.value)}
+          onValueChange={(next) => {
+            if (typeof next !== "string") return;
+            const parsed = Number(next);
+            if (Number.isInteger(parsed) && parsed >= size.min && parsed <= size.max) {
+              size.onChange(parsed);
+            }
+          }}
+        >
+          <SelectTrigger size="sm" className="w-22 shrink-0" aria-label={size.label}>
+            <SelectValue>{t("{value} px", { value: size.value })}</SelectValue>
+          </SelectTrigger>
+          <SelectPopup align="end" alignItemWithTrigger={false}>
+            {Array.from({ length: size.max - size.min + 1 }, (_, index) => size.min + index).map(
+              (px) => (
+                <SelectItem hideIndicator key={px} value={String(px)}>
+                  {t("{value} px", { value: px })}
+                </SelectItem>
+              ),
+            )}
+          </SelectPopup>
+        </Select>
+      </div>
+      {draftPending ? (
+        <p className="w-0 min-w-full text-xs text-destructive-foreground" id={refusalId}>
+          {isFontFamilyAvailable(draftTrimmed)
+            ? t("This font is not monospace, so it was not applied.")
+            : t("This font is not installed on this device, so it was not applied.")}
+        </p>
+      ) : null}
     </div>
   );
   return (

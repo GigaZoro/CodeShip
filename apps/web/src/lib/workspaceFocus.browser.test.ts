@@ -375,6 +375,17 @@ describe("workspace area focus", () => {
     );
   });
 
+  it("stays near a removed control when the page also holds editable text", async () => {
+    using fixture = setup();
+    const settings = fixture.area("settings", 1);
+    const removed = document.createElement("button");
+    settings.element.append(removed);
+    settings.element.insertAdjacentHTML("beforeend", '<div contenteditable="true">Preview</div>');
+    removed.focus();
+    removed.remove();
+    await expect.poll(() => document.activeElement).toBe(settings.button);
+  });
+
   it("falls back to the main content when the whole area disappears", async () => {
     using fixture = setup();
     const composer = fixture.area("composer", 2);
