@@ -18,12 +18,15 @@ const REMOTE_RUN_DIR_ENV = "T3_LANDING_REMOTE_RUN_DIR";
 const ORPHAN_GRACE_MS = 5 * 60_000;
 const GIT_TIMEOUT_MS = 15_000;
 const LOCK_WAIT_MS = 15_000;
-// Another worktree packing refs holds this lock; a delete that gives up at once strands the run.
+// Deleting any ref, a worktree's own included, locks the packed-refs file all worktrees share. Git waits one second
+// for it by default, and a fetch, gc or branch deletion in another worktree can hold it longer.
 const PACKED_REFS_WAIT_MS = 30_000;
 const SQLITE_BUSY = 5;
 const EXIT_OK = 0;
 const EXIT_FAILED = 1;
 const EXIT_PRESERVED = 2;
+// Written once a run's own cleanup has removed its checkout and refs.
+const CLEANED_FILE = "cleaned";
 const RUN_FILES = new Set([
   "pid",
   "pid.launch.tmp",
@@ -36,6 +39,7 @@ const RUN_FILES = new Set([
   "exit.tmp",
   "rebased",
   "rebased.tmp",
+  CLEANED_FILE,
 ]);
 
 function isRemoteLandingWorktree(worktree) {
@@ -197,6 +201,10 @@ function running(pid) {
   }
 }
 
+function pastLogWindow(lastWrite, now) {
+  return now - lastWrite > REMOTE_RUN_KEEP_MS;
+}
+
 function runState(runDir, now) {
   const dir = stat(runDir);
   if (!dir) return { expired: true };
@@ -206,15 +214,14 @@ function runState(runDir, now) {
   const latest = Math.max(dir.mtimeMs, ...logs.map((log) => log?.mtimeMs ?? 0));
   if (!logs[0]) {
     if (pid !== null) {
-      if (running(Number(pid))) return { live: true, wrapper: true };
+      if (running(Number(pid))) return { live: true, wrapper: true, pid: pid.trim(), latest };
     } else {
       // An old mktemp run has no PID or logs. A new wrapper writes its PID just after mkdir.
       const grace = logs.some(Boolean) ? REMOTE_RUN_STARTUP_GRACE_MS : TURN_MAX_MS;
-      if (now - latest < grace) return { live: true };
+      if (now - latest < grace) return { live: true, latest };
     }
   }
-  const old = now - latest > REMOTE_RUN_KEEP_MS;
-  return { expired: !logs.some(Boolean) || old, old };
+  return { expired: !logs.some(Boolean) || pastLogWindow(latest, now), latest };
 }
 
 // Another local account can create a lookalike folder in a shared /tmp: only this user's own folder speaks for a run.
@@ -359,6 +366,8 @@ function oldInitialization(entry, now) {
   );
 }
 
+const UNFINISHED_REGISTRATION = "Git did not finish registering its checkout";
+
 function removePartial(entry, now) {
   // A normal lock (including an empty one) on a completed checkout belongs to the user.
   const lock = readFile(path.join(entry, "locked"));
@@ -380,19 +389,23 @@ function checkoutBusy(entry, now) {
   return lock !== null && (lock.trimEnd() !== "initializing" || !oldInitialization(entry, now));
 }
 
+// Removes a run's own unchanged checkout and returns null, or returns why it stays.
 function removeCheckout(ctx, wt, branch, oid) {
   const entry = ctx.registrations.byPath.get(wt);
   const known = ctx.worktrees.byWtPath.get(wt);
-  if (!entry || known?.branch !== branch || known.oid !== oid || !oid || wt === ctx.self)
-    return false;
-  if (checkoutBusy(entry, ctx.now)) return false;
+  if (!entry || !known) return "its checkout is not registered in this clone";
+  if (known.branch !== branch) return `its checkout is no longer on ${branch}`;
+  if (!oid || known.oid !== oid) return "its branch was deleted or moved away from its checkout";
+  if (wt === ctx.self) return "this process runs in its checkout";
+  if (checkoutBusy(entry, ctx.now)) return "its checkout is locked or in use";
   const present = stat(wt);
   if (present) {
-    if (!present.isDirectory()) return false;
+    const replaced = "its checkout is not the one this clone registered";
+    if (!present.isDirectory()) return replaced;
     const pointer = path.join(wt, ".git");
-    if (!stat(pointer)?.isFile()) return false;
+    if (!stat(pointer)?.isFile()) return replaced;
     const target = /^gitdir: (.+)$/.exec(readFile(pointer).trimEnd());
-    if (!target || path.resolve(wt, target[1]) !== entry) return false;
+    if (!target || path.resolve(wt, target[1]) !== entry) return replaced;
     const status = checkedGit(
       ctx.execGit,
       wt,
@@ -404,14 +417,15 @@ function removeCheckout(ctx, wt, branch, oid) {
       ],
       "inspect remote checkout",
     );
-    if (status) return false;
+    if (status) return "its checkout has changes or files its landing did not commit";
   }
   // Re-read both sides after the status check. A different checkout can reuse an admin name.
+  const changed = "its checkout changed during the cleanup";
   const back = readFile(path.join(entry, "gitdir"));
-  if (!back || path.resolve(entry, back.trimEnd()) !== path.join(wt, ".git")) return false;
+  if (!back || path.resolve(entry, back.trimEnd()) !== path.join(wt, ".git")) return changed;
   const current = listWorktreesPorcelain(ctx.repo, ctx).byWtPath.get(wt);
   if (current?.branch !== branch || current.oid !== oid || checkoutBusy(entry, ctx.now))
-    return false;
+    return changed;
   if (readFile(path.join(entry, "locked")) !== null) {
     checkedGit(
       ctx.execGit,
@@ -428,7 +442,7 @@ function removeCheckout(ctx, wt, branch, oid) {
     `remove remote checkout ${wt}`,
   );
   ctx.holders = undefined;
-  return true;
+  return null;
 }
 
 function collectRuns(ctx, bases) {
@@ -446,6 +460,15 @@ function collectRuns(ctx, bases) {
   return runs;
 }
 
+// A sweep names each run of this clone it keeps past the log window, so a person reclaims it.
+function warnKept(ctx, run, why, lastWrite) {
+  if (ctx.direct || !pastLogWindow(lastWrite, ctx.now)) return;
+  const days = REMOTE_RUN_KEEP_MS / 86_400_000;
+  ctx.warn(
+    `clean remote run ${run}: ${why}; kept for over ${days} days, inspect it and remove it by hand`,
+  );
+}
+
 function cleanRun(ctx, runDir, { branch: requested, tmpRef, tip, removeRunDir } = {}) {
   const name = path.basename(runDir);
   const derived = name.slice("t3-".length);
@@ -454,66 +477,83 @@ function cleanRun(ctx, runDir, { branch: requested, tmpRef, tip, removeRunDir } 
   const branch = OLD_RUN.test(name) && legacy ? legacy.branch : derived;
   ctx.protected.add(derived);
   if (legacy?.branch) ctx.protected.add(legacy.branch);
+  if (name === ctx.selfRunName) return EXIT_PRESERVED;
+
+  const { byPath, partial: partials } = ctx.registrations;
+  const entry = byPath.get(path.join(runDir, derived)) ?? byPath.get(legacyWt);
+  const dirInfo = stat(runDir);
+  // Every way to keep the run goes through `keep`, so none is silent. A folder that nothing in this clone or its own
+  // record ties to this clone is another clone's to report.
+  let ours = Boolean(entry) && (UUID_BRANCH.test(derived) || OLD_RUN.test(name));
+  let lastWrite = (dirInfo ?? (entry && stat(entry)))?.mtimeMs;
+  const keep = (why) => {
+    if (ours) warnKept(ctx, runDir, why, lastWrite);
+    return EXIT_PRESERVED;
+  };
   if (
     !branch ||
     (!UUID_BRANCH.test(branch) && !requested) ||
     (requested && requested !== branch) ||
     (tmpRef && tmpRef !== `refs/tmp/${branch}`)
   )
-    return EXIT_PRESERVED;
-  if (name === ctx.selfRunName) return EXIT_PRESERVED;
+    return keep("its checkout is not on a remote landing branch");
   // Ownership comes before any read inside the folder: another account's files must not fail or steer the sweep.
-  const dirInfo = stat(runDir);
-  if (dirInfo && (!dirInfo.isDirectory() || !ownedRunDir(dirInfo))) return EXIT_PRESERVED;
+  if (dirInfo && (!dirInfo.isDirectory() || !ownedRunDir(dirInfo)))
+    return keep("its folder is not one only this account can write");
+  const headRef = `refs/heads/${branch}`;
+  const stagedRef = `refs/tmp/${branch}`;
+  const partial = partials.get(branch);
+  ours ||= ctx.refs.has(headRef) || ctx.refs.has(stagedRef) || Boolean(partial);
   const state = runState(runDir, ctx.now);
-  if (state.live && (!ctx.direct || (!ctx.finishing && state.wrapper))) return EXIT_PRESERVED;
+  lastWrite = state.latest ?? lastWrite;
+  if (state.live && (!ctx.direct || (!ctx.finishing && state.wrapper)))
+    return keep(`process ${state.pid} from its pid file still runs`);
   const meta = readRunMeta(runDir, ctx.common, branch);
-  if (meta === false || (tip && meta?.tip && tip !== meta.tip)) return EXIT_PRESERVED;
+  ours ||= Boolean(meta);
+  if (meta === false || (tip && meta?.tip && tip !== meta.tip))
+    return keep("its meta.json does not describe this run");
 
   const wt = path.join(runDir, branch);
-  const registered = ctx.registrations.byPath.has(wt);
+  const registered = byPath.has(wt);
   const known = registered || stat(wt);
-  const old = ctx.registrations.byPath.has(legacyWt) || stat(legacyWt);
-  if ((old && (known || meta)) || (legacy && legacy.branch !== branch)) return EXIT_PRESERVED;
-  const partial = ctx.registrations.partial.get(branch);
-  const head = ctx.refs.get(`refs/heads/${branch}`);
-  const tmp = ctx.refs.get(`refs/tmp/${branch}`);
+  const old = byPath.has(legacyWt) || stat(legacyWt);
+  if (legacy && legacy.branch !== branch) return keep("its checkout is on another branch");
+  if (old && (known || meta)) return keep("it holds checkouts of two layouts");
+  const head = ctx.refs.get(headRef);
+  const tmp = ctx.refs.get(stagedRef);
   const expected = tip ?? meta?.tip ?? tmp;
-  if (head === null || tmp === null || (tmp && expected !== tmp)) return EXIT_PRESERVED;
+  if (head === null || tmp === null || (tmp && expected !== tmp))
+    return keep("its refs do not match the commit it was given");
   // Git itself must back the record with the run's registered checkout or staging ref; a folder alone never authorizes a delete.
   const rebased = (tip || meta?.tip) && (tmp || registered) ? readRebasedHead(runDir) : null;
-  // A sweep reports a run of this clone it keeps past the log window, so a person reclaims it.
-  const keepForPerson = (why) => {
-    if (!ctx.direct && state.old) {
-      const days = REMOTE_RUN_KEEP_MS / 86_400_000;
-      ctx.warn(
-        `clean remote run ${runDir}: ${why}; kept for over ${days} days, inspect it and remove it by hand`,
-      );
-    }
-    return EXIT_PRESERVED;
-  };
-  if (rebased === false) return keepForPerson("its rebased-head record is malformed");
+  if (rebased === false) return keep("its rebased-head record is malformed");
   // The branch may hold the submitted tip or the run's own rebase of it; any other commit not on main is someone's work.
   if (head && head !== expected && head !== rebased && !onMain(ctx, head)) {
-    return keepForPerson(`its branch holds ${head}, a commit the run did not record`);
+    return keep(`its branch holds ${head}, a commit the run did not record`);
   }
   if (partial) {
-    if (known || old || !removePartial(partial, ctx.now)) return EXIT_PRESERVED;
-    ctx.registrations.partial.delete(branch);
+    if (known || old || !removePartial(partial, ctx.now)) return keep(UNFINISHED_REGISTRATION);
+    partials.delete(branch);
   }
+  const unrecorded = "nothing records the commit it was given";
   if (known || old) {
-    if (!removeCheckout(ctx, old ? legacyWt : wt, branch, head)) return EXIT_PRESERVED;
+    const refused = removeCheckout(ctx, old ? legacyWt : wt, branch, head);
+    if (refused) return keep(refused);
   } else if (!meta && !requested) {
     // Unclaimed log-only folders include a stop that arrived before its launch.
     if (!state.expired || !ctx.sweepOldLogs || head || tmp || !stat(path.join(runDir, "exit"))) {
-      return EXIT_PRESERVED;
+      return keep(unrecorded);
     }
     return removeRunDirSafe(runDir);
   }
-  if ((head || tmp) && !known && !old && !tip && !meta?.tip) return EXIT_PRESERVED;
-  const result = dropRefs(ctx, branch);
-  if (result !== EXIT_OK) return result;
-  return (ctx.direct ? removeRunDir : state.expired) ? removeRunDirSafe(runDir) : EXIT_OK;
+  if ((head || tmp) && !known && !old && !tip && !meta?.tip) return keep(unrecorded);
+  if (dropRefs(ctx, branch) !== EXIT_OK)
+    return keep("another worktree holds its branch, or its refs just changed");
+  if (ctx.finishing && dirInfo) fs.writeFileSync(path.join(runDir, CLEANED_FILE), "");
+  if (!(ctx.direct ? removeRunDir : state.expired)) return EXIT_OK;
+  return removeRunDirSafe(runDir) === EXIT_OK
+    ? EXIT_OK
+    : keep("its folder holds files no landing writes");
 }
 
 function sweepOrphans(ctx) {
@@ -552,7 +592,9 @@ function sweep(ctx, tmpDirs) {
     }
   }
   for (const [branch, entry] of ctx.registrations.partial) {
-    if (!ctx.protected.has(branch) && !removePartial(entry, ctx.now)) ctx.protected.add(branch);
+    if (ctx.protected.has(branch) || removePartial(entry, ctx.now)) continue;
+    ctx.protected.add(branch);
+    warnKept(ctx, entry, UNFINISHED_REGISTRATION, stat(entry)?.mtimeMs);
   }
   sweepOrphans(ctx);
   return result;
@@ -611,7 +653,12 @@ function cleanup(options) {
 
 function cli([mode, remoteDir, runDir, branch, tmpRef, tip]) {
   try {
-    if (mode === "remove-dir") return removeRunDirSafe(runDir);
+    if (mode === "remove-dir") {
+      // A run whose own cleanup did not finish left a checkout or refs: a later sweep needs its records to remove them.
+      const unfinished =
+        stat(path.join(runDir, "meta.json")) && !stat(path.join(runDir, CLEANED_FILE));
+      return unfinished ? EXIT_PRESERVED : removeRunDirSafe(runDir);
+    }
     if (mode === "init") {
       writeRunMeta({ remoteDir, runDir, branch, tmpRef, tip });
       return cleanup({
@@ -643,6 +690,7 @@ module.exports = {
   EXIT_FAILED,
   EXIT_OK,
   EXIT_PRESERVED,
+  PACKED_REFS_WAIT_MS,
   REMOTE_RUN_DIR_ENV,
   REMOTE_RUN_NAME_RE,
   REMOTE_RUN_PREFIX,
