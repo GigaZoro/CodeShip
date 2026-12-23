@@ -170,8 +170,10 @@ then discounts the remaining room as the reading ages. When age alone uses up a 
 the account becomes partial, not drained: only another turn can renew it. When the week itself has
 reset since the last reading, Auto also no longer knows the next deadline, and other accounts with
 known room would keep the work until that week was lost. So the account gets the next job, ahead of
-other accounts and providers, but only while nothing else runs on it and at most once an hour: a
-login whose turns fail never gets a reading and would otherwise take all new work. Save the
+other accounts and providers except one in the last day of its week, but only while nothing else runs
+on it and at most once an hour: a login whose turns fail never gets a reading and would otherwise
+take all new work. Such an account has no turn cost yet. A missing cost means unknown, so it must
+never rank an account below one whose cost is known. Save the
 provider's original measurement in quota history. Repeated events for a different meter must never
 extend a reset or hold.
 

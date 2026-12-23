@@ -65,7 +65,10 @@ type AutoQuotaReason =
 
 const HOUR = 3_600_000;
 
-/** Room after the forecast charge and the pending workflow must survive in every intersecting pool. */
+/**
+ * When allowance that a turn can still use is lost: the plan's own final day, else a refill.
+ * Room after the forecast charge and the pending workflow must survive in every intersecting pool.
+ */
 function usefulAutoQuotaReset(candidate: QuotaRow, time: AutoQuotaPolicyTime): number | null {
   const windows = candidate.budgets;
   const reset = candidate.planResetMs;
@@ -125,7 +128,7 @@ function usefulAutoQuotaReset(candidate: QuotaRow, time: AutoQuotaPolicyTime): n
         }),
       );
     const served = room(1);
-    if (served >= 1 && Math.abs(served - room(0)) <= 1e-8) return deadline;
+    if (served >= 1 && Math.abs(served - room(0)) <= 1e-8) return weekly ?? deadline;
   }
   // The provider can report a weekly reset before we have observed a refill.
   // Keep the charge-time check above and leave all reserved and fixed work room.
@@ -266,30 +269,27 @@ export function rankQuota(input: QuotaRanking) {
   const eligible = routes;
   const expiry = new Map<QuotaRow, number | null>();
   const leastProspective = Math.min(...routes.map((r) => r.prospective ?? Infinity));
-  // One turn reads the new week, and other work goes on in the usual order meanwhile. Without
-  // it nothing would learn when that week ends, and all of it could be lost. A turn that fails
-  // reads nothing, so one job an hour keeps a broken login from taking all the work.
-  const unread = uncertain
-    ? []
-    : routes.filter(
-        (r) =>
-          r.unreadWeek &&
-          r.settled &&
-          r.starts === 0 &&
-          !r.draining &&
-          r.prospective === leastProspective,
-      );
+  // No reset moves work onto a draining route or one that costs a future workflow more.
+  // An unknown cost is not a higher one: an unread week never has a cost, and only a turn
+  // can read it.
+  const givesWay = (r: QuotaRow) =>
+    r.draining || (r.prospective !== null && r.prospective > leastProspective);
+  const finalDay = (r: QuotaRow) =>
+    r.planResetMs !== null && expiry.get(r) === r.planResetMs ? r.planResetMs : Infinity;
+  let weekDecided = uncertain;
   if (!uncertain) {
-    // Final-day plan allowance that would otherwise expire unused comes first,
-    // but never for a draining route or one that costs a future workflow more.
     for (const route of routes)
-      expiry.set(
-        route,
-        route.draining || route.prospective !== leastProspective
-          ? null
-          : usefulAutoQuotaReset(route, input),
-      );
+      expiry.set(route, givesWay(route) ? null : usefulAutoQuotaReset(route, input));
+    // Final-day plan allowance that would otherwise expire unused comes first.
+    narrow(minimum(routes, finalDay), "upcoming_reset");
+    // One turn reads the new week, and other work goes on in the usual order meanwhile. Without
+    // it nothing would learn when that week ends, and all of it could be lost. A turn that fails
+    // reads nothing, so one job an hour keeps a broken login from taking all the work.
+    const unread = routes.filter(
+      (r) => r.unreadWeek && r.settled && r.starts === 0 && !givesWay(r),
+    );
     if (unread.length) narrow(unread, "available_capacity");
+    weekDecided = unread.length > 0 || routes.some((r) => finalDay(r) < Infinity);
     narrow(
       minimum(routes, (r) => expiry.get(r) ?? Infinity),
       "upcoming_reset",
@@ -317,26 +317,29 @@ export function rankQuota(input: QuotaRanking) {
   };
   // Compare providers by all their accounts together, used-up ones included. The
   // order in which one spends its accounts must not change its share of the work.
-  const { paid, signIn, tierDistance } = eligible[0]!;
-  const usedUp = input.rows.flatMap((r) =>
-    r.usedUp && r.paid === paid && r.signIn === signIn && r.tierDistance === tierDistance
+  const { signIn, tierDistance } = eligible[0]!;
+  const spent = input.rows.flatMap((r) =>
+    // An account on credits has used up its plan too.
+    (r.usedUp || r.paid) &&
+    !eligible.includes(r) &&
+    r.signIn === signIn &&
+    r.tierDistance === tierDistance
       ? [{ ...r, room: 0, budgets: r.budgets?.map((b) => ({ ...b, remaining: 0 })) ?? null }]
       : [],
   );
-  const siblings = [...eligible, ...usedUp].filter(
+  const siblings = [...eligible, ...spent].filter(
     (r) => r.room !== null && !routes.some((route) => route.pool === r.pool),
   );
   choose((r) => r.provider, [...routes, ...onePerPool(siblings)]);
-  if (!uncertain && !unread.length && routes.every((r) => (expiry.get(r) ?? null) === null)) {
-    // Another account of this provider can do the same work later, so spend first
-    // the one whose unused allowance is lost first.
+  if (!weekDecided) {
+    // Another account of this provider can do the same work later, so spend first the one
+    // whose unused week is lost first, even if a session of another refills sooner.
     const provider = routes[0]!.provider;
     const due = onePerPool(
       eligible.filter(
         (r) =>
           r.provider === provider &&
-          !r.draining &&
-          r.prospective === leastProspective &&
+          !givesWay(r) &&
           r.planResetMs !== null &&
           r.planResetMs > input.nowMs &&
           (r.room === null ? r.settled : r.room > 0),

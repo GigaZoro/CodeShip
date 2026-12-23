@@ -1726,6 +1726,68 @@ it.effect("gives a Claude account the next job once its week has reset unread", 
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
+it.effect("keeps the reset order when only another provider's turn costs are known", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const codex = (usedPercent: number, resetHours: number): ServerProvider => ({
+      ...provider("a"),
+      usageLimits: {
+        checkedAt: time(0),
+        accountKey: "a",
+        windows: [
+          {
+            id: "week",
+            label: "Weekly",
+            kind: "weekly",
+            scope: "account",
+            windowDurationMins: 10_080,
+            refillKind: "renew",
+            usedPercent,
+            resetsAt: time(resetHours * 60),
+          },
+        ],
+      },
+    });
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','a','full-access','default','today','today','{}')`;
+    yield* seedRouteCosts(contextOf([codex(40, 100)]));
+    const pick = Effect.fn(function* (
+      other: ServerProvider,
+      readings: Record<string, ClaudeReading>,
+    ) {
+      const accounts = [other, ...(yield* streamedClaudeAccounts(readings))];
+      const chosen = yield* chooseQuotaDestination(contextOf(accounts), "interactive");
+      if (chosen.kind !== "selected") return expect.fail("nothing selected");
+      const { selection, reason, resetsAt } = chosen.decision;
+      return { account: selection.instanceId, reason, resetsAt };
+    });
+    const unread = { used: 60, resetHours: -2, readAt: -30 * 60 };
+    expect(yield* pick(codex(40, 100), { unread })).toEqual({
+      account: "unread",
+      reason: "available_capacity",
+      resetsAt: null,
+    });
+    // One job can wait for allowance that is lost today.
+    expect(yield* pick(codex(50, 2), { unread })).toEqual({
+      account: "a",
+      reason: "upcoming_reset",
+      resetsAt: time(2 * 60),
+    });
+    expect(
+      yield* pick(codex(98, 100), {
+        later: { used: 20, resetHours: 150 },
+        soon: { used: 20, resetHours: 60 },
+      }),
+    ).toEqual({ account: "soon", reason: "upcoming_reset", resetsAt: time(60 * 60) });
+    expect(yield* pick(codex(10, 100), { today: { used: 60, resetHours: 20 } })).toEqual({
+      account: "today",
+      reason: "upcoming_reset",
+      resetsAt: time(20 * 60),
+    });
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
 it.effect("counts a provider's used-up accounts when it compares providers", () =>
   Effect.gen(function* () {
     yield* runMigrations();

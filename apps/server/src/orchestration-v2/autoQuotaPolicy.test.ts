@@ -475,6 +475,57 @@ describe("Auto quota routing", () => {
     expect(chooseAutoQuotaRoute(routes.slice(0, 1), time)).toBeNull();
   });
 
+  it("counts nothing for an account that has moved on to credits", () => {
+    const first = { ...time, flexibleArrivalsPerHour: null };
+    const room = (driver: string, id: string, jobs: number, credits = false) =>
+      candidate(driver, [{ jobs }], { account: id, known: false, credits });
+    const single = room("one", "single", 50);
+    const pick = (spent: AutoQuotaCandidate) =>
+      chooseAutoQuotaRoute([room("many", "fresh", 60), spent, single], first)!.winner;
+    const limited = room("many", "spent", 0);
+    expect(
+      pick({ ...limited, route: { ...limited.route, recovery: { kind: "unknown" as const } } }),
+    ).toBe(single);
+    // Allowing credits past the plan adds no plan allowance.
+    expect(pick(room("many", "spent", 0, true))).toBe(single);
+  });
+
+  it("does not let a session refill outrank a week that ends sooner or one nobody has read", () => {
+    const day = { ...time, expiryHorizonMs: 24 * hour };
+    const account = (driver: string, id: string, sessionMinutes: number, weekHours: number) => {
+      const c = candidate(
+        driver,
+        [
+          { jobs: 8, full: 10, resetMinutes: sessionMinutes },
+          { jobs: 60, resetMinutes: weekHours * 60 },
+        ],
+        { account: id },
+      );
+      return { ...c, route: { ...c.route, planResetMs: now + weekHours * hour } };
+    };
+    const far = account("many", "far", 60, 5 * 24);
+    const pick = (...routes: AutoQuotaCandidate[]) => {
+      const { winner, reason, effectiveResetAtMs } = chooseAutoQuotaRoute(routes, day)!;
+      return [winner.entitlement.key, reason, effectiveResetAtMs];
+    };
+    expect(pick(far, account("many", "near", 180, 36))).toEqual([
+      "near",
+      "upcoming_reset",
+      now + 36 * hour,
+    ]);
+    for (const driver of ["many", "one"])
+      expect(pick(far, account(driver, "today", 180, 20))).toEqual([
+        "today",
+        "upcoming_reset",
+        now + 20 * hour,
+      ]);
+    const idle = candidate("one", [], { account: "idle" });
+    const unread = { ...idle, route: { ...idle.route, unreadWeek: true as const } };
+    expect(pick(far, unread)).toEqual(["idle", "available_capacity", null]);
+    // Between providers a session refill still decides when no week is at stake.
+    expect(pick(far, idle)).toEqual(["far", "upcoming_reset", now + hour]);
+  });
+
   it("ignores a provider's reset order when it cannot tell what is left or what a turn costs others", () => {
     const account = (
       id: string,

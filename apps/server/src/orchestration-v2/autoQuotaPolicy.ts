@@ -190,8 +190,6 @@ export function quotaRanking(
       unreadWeek: route.unreadWeek === true,
       settled:
         facts.knownChargePath &&
-        facts.acceptedContributionsLost === 0 &&
-        facts.prospectiveContributionsLost === 0 &&
         [...facts.pools.values()].every(
           (pool) => pool.outstandingTurns === 0 && pool.protectedTurns === 0,
         ),
