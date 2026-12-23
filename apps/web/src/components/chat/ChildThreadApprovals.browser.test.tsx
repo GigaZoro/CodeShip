@@ -114,7 +114,9 @@ it("keeps each command, hook and decision together while paging across environme
   await screen.getByRole("button", { name: "Previous approval" }).click();
   await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
   await screen.getByRole("button", { name: "Next approval" }).click();
+  await expect.element(screen.getByRole("alert")).toHaveTextContent("Child environment offline");
   await screen.getByRole("button", { name: "Approve", exact: true }).click();
+  await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
   await screen.rerender(<ChildThreadApprovals approvals={entries.filter((_, i) => i !== 1)} />);
   expect(screen.container.textContent).toContain("Build 3");
   expect(screen.container.textContent).toContain("2 of 2");

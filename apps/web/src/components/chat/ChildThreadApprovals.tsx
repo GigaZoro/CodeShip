@@ -31,17 +31,17 @@ function approvalKey({ thread, approval }: ChildThreadApproval) {
 function ChildApproval({
   entry,
   responding,
+  error,
   onAnswer,
 }: {
   entry: ChildThreadApproval;
   responding: boolean;
-  onAnswer: (state: "sending" | "sent" | "failed") => void;
+  error: string | undefined;
+  onAnswer: (state: "sending" | "sent" | "failed", error?: string) => void;
 }) {
   const canRespond = useEnvironmentScope(entry.thread.environmentId, AuthOrchestrationOperateScope);
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
   const interrupt = useAtomCommand(threadEnvironment.interruptTurn);
-
-  const [error, setError] = useState<string | null>(null);
   const { approval } = entry;
   return (
     <section
@@ -89,7 +89,6 @@ function ChildApproval({
           onRespondToApproval={async (requestId, decision) => {
             if (!canRespond || responding) return;
             onAnswer("sending");
-            setError(null);
             const result = await respond({
               environmentId: entry.thread.environmentId,
               input: { threadId: entry.thread.threadId, requestId, decision },
@@ -98,20 +97,20 @@ function ChildApproval({
               onAnswer("sent");
               return result;
             }
-            if (!isAtomCommandInterrupted(result)) {
-              const failure = squashAtomCommandFailure(result);
-              setError(
-                failure instanceof Error
-                  ? failure.message
-                  : t("Failed to submit approval decision."),
-              );
+            if (isAtomCommandInterrupted(result)) {
+              onAnswer("failed");
+              return result;
             }
-            onAnswer("failed");
+            const failure = squashAtomCommandFailure(result);
+            onAnswer(
+              "failed",
+              failure instanceof Error ? failure.message : t("Failed to submit approval decision."),
+            );
             return result;
           }}
         />
       </div>
-      {error !== null ? (
+      {error !== undefined ? (
         <p role="alert" className="mt-2 text-destructive-foreground">
           {error}
         </p>
@@ -125,6 +124,8 @@ export function ChildThreadApprovals({ approvals }: { approvals: readonly ChildT
   const [pendingKey, setPendingKey] = useState<string | null>(null);
   // An answered card stays locked, and is shown until the thread drops the request.
   const [answeredKeys, setAnsweredKeys] = useState<readonly string[]>([]);
+  // Paging remounts the card, so a failed answer is remembered here until it is sent again.
+  const [errors, setErrors] = useState<ReadonlyMap<string, string>>(new Map());
   const found = approvals.findIndex((entry) => approvalKey(entry) === selected?.key);
   const index = found >= 0 ? found : Math.min(selected?.index ?? 0, approvals.length - 1);
   const entry = approvals[index];
@@ -176,11 +177,18 @@ export function ChildThreadApprovals({ approvals }: { approvals: readonly ChildT
             <ChildApproval
               entry={entry}
               responding={pending || answeredKeys.includes(key)}
-              onAnswer={(state) => {
+              error={errors.get(key)}
+              onAnswer={(state, error) => {
                 setPendingKey((current) =>
                   state === "sending" ? key : current === key ? null : current,
                 );
                 if (state === "sent") setAnsweredKeys((keys) => [...keys, key]);
+                setErrors((current) => {
+                  const next = new Map(current);
+                  if (error === undefined) next.delete(key);
+                  else next.set(key, error);
+                  return next;
+                });
               }}
             />
           </ComposerBanner.Scroll>
