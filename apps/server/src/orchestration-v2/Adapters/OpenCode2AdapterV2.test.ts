@@ -1307,6 +1307,7 @@ it.layer(McpProviderSessions.layer)("OpenCode2 adapter", (it) => {
       const projected = item.at(0);
       const stopped = item.at(-1);
       if (stopped?.type === "turn_item.updated" && stopped.turnItem.type === "command_execution") {
+        assert.equal(stopped.turnItem.cwd, WORK);
         assert.equal(
           stopped.turnItem.status,
           discovery === "settled" || discovery === "exited" ? "completed" : "interrupted",

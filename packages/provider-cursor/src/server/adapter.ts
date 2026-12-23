@@ -32,6 +32,7 @@ import type {
   SettingSource,
   ToolCall,
 } from "@cursor/sdk";
+import { extractCommandCwd } from "@t3tools/shared/commandLine";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivity";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as DateTime from "effect/DateTime";
@@ -794,11 +795,15 @@ export function nestedToolCallFromEnvelope(
           : typeof permissionDenied?.command === "string"
             ? permissionDenied.command
             : "<unknown command>";
+      const workingDirectory = extractCommandCwd(args);
       return {
         callId: nestedCallId,
         toolCall: {
           type: "shell",
-          args: { command },
+          args: {
+            command,
+            ...(workingDirectory === undefined ? {} : { workingDirectory }),
+          },
           result: nestedToolResult(call.result, (value) => ({
             stdout: typeof value.stdout === "string" ? value.stdout : "",
             stderr: typeof value.stderr === "string" ? value.stderr : "",
@@ -1604,17 +1609,20 @@ export const makeCursorAdapterV2 = Effect.fn("makeCursorAdapterV2")(function* (
             active.streamedOutput.slice(-MAX_CURSOR_STREAMED_OUTPUT_CHARS);
           let turnItem: OrchestrationV2TurnItem;
           switch (toolCall.type) {
-            case "shell":
+            case "shell": {
+              const shellCwd = extractCommandCwd(toolCall.args);
               turnItem = {
                 ...base,
                 type: "command_execution",
                 input: toolCall.args.command,
+                ...(shellCwd === undefined ? {} : { cwd: shellCwd }),
                 ...(outputText.length === 0 ? {} : { output: outputText }),
                 ...(toolCall.result?.status === "success"
                   ? { exitCode: toolCall.result.value.exitCode }
                   : {}),
               };
               break;
+            }
             case "write":
             case "delete":
             case "edit":

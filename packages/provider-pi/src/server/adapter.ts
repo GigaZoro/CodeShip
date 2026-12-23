@@ -22,6 +22,7 @@ import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { extractCommandCwd } from "@t3tools/shared/commandLine";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
@@ -1461,6 +1462,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const exitCode =
             recordNumber(recordField(resultRecord, "structuredContent"), "exit_code") ??
             recordNumber(recordField(resultRecord, "details"), "exitCode");
+          const cwd = extractCommandCwd(args);
           yield* emit({
             type: "turn_item.updated",
             driver: PI_PROVIDER,
@@ -1469,6 +1471,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               title: toolName,
               type: "command_execution",
               input: recordString(args, "command") ?? "",
+              ...(cwd === undefined ? {} : { cwd }),
               ...(outputText.length > 0 ? { output: outputText } : {}),
               ...(exitCode === undefined ? {} : { exitCode }),
             },

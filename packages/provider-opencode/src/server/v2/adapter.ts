@@ -24,6 +24,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderApprovalDecision } from "@t3tools/contracts/providerPolicy";
+import { normalizeCommandCwd } from "@t3tools/shared/commandLine";
 import * as Path from "effect/Path";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Option from "effect/Option";
@@ -1977,6 +1978,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
       if (shell === undefined) return;
       if (shell.turn === undefined || shell.toolId === undefined || shell.tool === undefined) {
         const updatedAt = yield* DateTime.now;
+        const shellCwd = normalizeCommandCwd(shell.state.directory);
         yield* emit({
           type: "turn_item.updated",
           driver,
@@ -1998,6 +2000,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (instanceId: Pr
             updatedAt,
             type: "command_execution",
             input: shell.command,
+            ...(shellCwd === undefined ? {} : { cwd: shellCwd }),
             output: shell.output,
             ...(exit === undefined ? {} : { exitCode: exit }),
           },

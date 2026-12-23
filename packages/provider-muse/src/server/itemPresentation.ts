@@ -2,6 +2,7 @@ import type {
   OrchestrationV2TurnItem,
   OrchestrationV2TurnItemStatus,
 } from "@t3tools/contracts/orchestrationV2";
+import { extractCommandCwd } from "@t3tools/shared/commandLine";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -90,10 +91,12 @@ export function museToolPresentation(
   const output = detail ? [detail, text].filter(Boolean).join("\n") : text;
 
   if (item.kind === "userShell" || /shell|bash|exec_command/i.test(item.tool ?? "")) {
+    const cwd = extractCommandCwd(args);
     return {
       ...shared,
       type: "command_execution",
       input: item.commandText ?? stringArg("command", "cmd") ?? item.args ?? "",
+      ...(cwd === undefined ? {} : { cwd }),
       output,
       ...(item.exitCode === undefined ? {} : { exitCode: item.exitCode }),
     };

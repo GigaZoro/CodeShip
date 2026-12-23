@@ -58,3 +58,23 @@ export function joinCommandLine(words: ReadonlyArray<string>): string {
     })
     .join(" ");
 }
+
+const COMMAND_CWD_KEYS = ["cwd", "workdir", "working_directory", "workingDirectory"] as const;
+
+/** Normalizes a provider-supplied command working directory, dropping blank values. */
+export function normalizeCommandCwd(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
+/** Extracts the first non-blank working directory string from a tool input record. */
+export function extractCommandCwd(record: unknown): string | undefined {
+  if (typeof record !== "object" || record === null || Array.isArray(record)) return undefined;
+  const obj = record as Readonly<Record<string, unknown>>;
+  for (const key of COMMAND_CWD_KEYS) {
+    const cwd = normalizeCommandCwd(obj[key]);
+    if (cwd !== undefined) return cwd;
+  }
+  return undefined;
+}

@@ -21,6 +21,8 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import { ScheduledTask, ScheduledTaskError } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Real Git processes verify settle-gate checks against temporary repositories.
+import * as NodeChildProcess from "node:child_process";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -32,6 +34,7 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import * as Layer from "effect/Layer";
 import * as Predicate from "effect/Predicate";
@@ -40,6 +43,11 @@ import { McpAttachmentInput } from "./attachment/input.ts";
 import { McpSchema, McpServer, Tool } from "effect/ai";
 import { FetchHttpClient } from "effect/http";
 
+import {
+  GIT_CALL_LIMITS,
+  GIT_OUTPUT_MAX_BYTES,
+} from "../../../../../.github/scripts/git-history.cjs";
+import { makeFixtureDirectory } from "../../testUtils/fixtureDirectory.ts";
 import {
   OrchestratorCommandRejectedError,
   OrchestratorDispatchError,
@@ -65,6 +73,10 @@ import { originalDemandId } from "../../orchestration-v2/demandId.ts";
 import * as ThreadSearch from "../../orchestration-v2/ThreadSearch.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
+import * as ProjectStore from "../../orchestration-v2/ProjectStore.ts";
+import * as GitManager from "../../git/GitManager.ts";
+import * as VcsDriverRegistry from "../../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../../vcs/VcsProcess.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
@@ -1721,6 +1733,312 @@ it.effect(
       );
       expect(result.isError === true, JSON.stringify(result.content)).toBe(false);
     }),
+);
+
+const runRealGit = (args: ReadonlyArray<string>, cwd: string) =>
+  NodeChildProcess.execFileSync("git", args, {
+    cwd,
+    env: {
+      ...process.env,
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_AUTHOR_NAME: "Test",
+      GIT_AUTHOR_EMAIL: "test@example.test",
+      GIT_COMMITTER_NAME: "Test",
+      GIT_COMMITTER_EMAIL: "test@example.test",
+    },
+    ...GIT_CALL_LIMITS,
+    maxBuffer: GIT_OUTPUT_MAX_BYTES,
+    encoding: "utf8",
+    windowsHide: true,
+    stdio: "pipe",
+  }).trim();
+
+it.effect(
+  "settle gate real-git truth table across temporary repositories and scratch folders (AB#14818)",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tmp = yield* fs.realPath(
+        yield* makeFixtureDirectory({ prefix: "t3-settle-truth-table-" }),
+      );
+      const originBare = path.join(tmp, "origin.git");
+      const seedRepo = path.join(tmp, "seed");
+      const checkoutRepo = path.join(tmp, "checkout");
+      const scratchFolder = path.join(tmp, "scratch", "chat-1");
+      yield* fs.makeDirectory(originBare, { recursive: true });
+      yield* fs.makeDirectory(seedRepo, { recursive: true });
+      yield* fs.makeDirectory(scratchFolder, { recursive: true });
+
+      runRealGit(["init", "--bare", "-b", "main"], originBare);
+      runRealGit(["init", "-b", "main"], seedRepo);
+      yield* fs.writeFileString(path.join(seedRepo, "index.ts"), "export const v = 1;\n");
+      runRealGit(["add", "index.ts"], seedRepo);
+      runRealGit(["commit", "-m", "initial"], seedRepo);
+      runRealGit(["remote", "add", "origin", originBare], seedRepo);
+      runRealGit(["push", "-u", "origin", "main"], seedRepo);
+      runRealGit(["clone", originBare, checkoutRepo], tmp);
+      runRealGit(["switch", "-c", "t3/feature"], checkoutRepo);
+
+      const layerRealCheckpoint = CheckpointStore.layer.pipe(
+        Layer.provideMerge(
+          VcsDriverRegistry.layer.pipe(
+            Layer.provide(
+              VcsProcess.layer.pipe(
+                Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+              ),
+            ),
+          ),
+        ),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+
+      const layerRealGitWorkflow = GitWorkflowService.layer.pipe(
+        Layer.provide(VcsDriverRegistry.layer),
+        Layer.provide(
+          Layer.unwrap(
+            GitVcsDriver.GitVcsDriver.pipe(
+              Effect.map((driver) =>
+                Layer.mock(GitManager.GitManager)({
+                  branchPullRequest: () => Effect.succeed(null),
+                  createWorktree: driver.createWorktree,
+                }),
+              ),
+            ),
+          ),
+        ),
+        Layer.provide(
+          Layer.merge(
+            Layer.mock(ProjectionStore.ProjectionStoreV2)({
+              getActiveTurnWorkspaces: () => Effect.succeed([]),
+            }),
+            Layer.mock(ProjectStore.ProjectStoreV2)({
+              get: () =>
+                Effect.succeedSome({
+                  workspaceRoot: checkoutRepo,
+                } as ProjectStore.ProjectRow),
+            }),
+          ),
+        ),
+        Layer.provideMerge(GitVcsDriver.layer),
+        Layer.provideMerge(VcsProcess.layer),
+        Layer.provideMerge(
+          ServerConfig.layerTest(tmp, { prefix: "t3-settle-wf-" }).pipe(
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        ),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+
+      const runSettleRow = (options: {
+        readonly folder: string;
+        readonly tags?: ReadonlyArray<string>;
+        readonly receipts?: ReadonlyArray<{ readonly command: string; readonly exitCode: number }>;
+      }) =>
+        Effect.gen(function* () {
+          let organized = 0;
+          const targetThreadId = ThreadId.make("thread:settle:truth-row");
+          const callerScope: McpInvocationContext.McpInvocationScope = {
+            ...scope,
+            thread: { ...scope.thread!, threadId: targetThreadId },
+          };
+          const baseShell = McpToolAccessTestkit.liveThreadShell(targetThreadId);
+          const shell: OrchestrationV2ThreadShell = {
+            ...baseShell,
+            worktreePath: options.folder,
+            ...(options.tags === undefined ? {} : { tags: options.tags }),
+          };
+          const projection = McpToolAccessTestkit.idleThreadProjection(shell);
+          const rowLayer = layerThreadToolkit.pipe(
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(NodeCrypto.layer),
+            Layer.provide(NodeServices.layer),
+            Layer.provide(layerRealCheckpoint),
+            Layer.provide(layerRealGitWorkflow),
+            Layer.provide(
+              Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                getCheckpointContext: () =>
+                  Effect.succeed({ checkpointScopes: [], checkpoints: [] } as never),
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(CommandRunner.CommandRunner)({
+                receipts: () =>
+                  Effect.succeed(
+                    (options.receipts ?? []).map((receipt) => ({
+                      ...receipt,
+                      worktree: options.folder,
+                      status: "exited" as const,
+                    })) as never,
+                  ),
+              }),
+            ),
+            Layer.provide(
+              Layer.mock(ThreadManagement.ThreadManagementService)({
+                getThreadShell: () => Effect.succeed(shell),
+                getProjectThreadRecords: () => Effect.succeed(projection),
+                listActiveShellIndex: () => Effect.succeed([]),
+                getShellSnapshot: () => Effect.succeed({ threads: [] } as never),
+                organizeThread: () =>
+                  Effect.sync(() => {
+                    organized += 1;
+                    return { sequence: 1 };
+                  }),
+              }),
+            ),
+          );
+          const result = yield* Effect.gen(function* () {
+            const server = yield* McpServer.McpServer;
+            return yield* server
+              .callTool({ name: "t3_thread_organize", arguments: { action: "settle" } })
+              .pipe(
+                Effect.provideService(McpInvocationContext.McpInvocationContext, callerScope),
+                Effect.provideService(McpSchema.McpServerClient, client),
+              );
+          }).pipe(Effect.provide(rowLayer));
+          return {
+            allowed: result.isError !== true,
+            organized,
+            text: JSON.stringify(result.content),
+          };
+        });
+
+      const passingTestReceipt = [{ command: "vp test run", exitCode: 0 }];
+
+      // 1. Clean git checkout without start snapshot or check receipt -> refused.
+      const cleanNoReceipt = yield* runSettleRow({ folder: checkoutRepo });
+      expect(cleanNoReceipt).toMatchObject({ allowed: false, organized: 0 });
+      expect(cleanNoReceipt.text).toContain("no check or test ran through t3_command_run");
+
+      // 2. Clean git checkout with passing check receipt -> settles.
+      expect(
+        yield* runSettleRow({ folder: checkoutRepo, receipts: passingTestReceipt }),
+      ).toMatchObject({ allowed: true, organized: 1 });
+
+      // 3. Research-intent thread on clean git checkout needs no check receipt -> settles.
+      expect(yield* runSettleRow({ folder: checkoutRepo, tags: ["research"] })).toMatchObject({
+        allowed: true,
+        organized: 1,
+      });
+
+      // 4. Dirty git checkout with uncommitted edit -> refused even with passing receipt.
+      yield* fs.writeFileString(path.join(checkoutRepo, "index.ts"), "export const v = 2;\n");
+      const dirtyWithReceipt = yield* runSettleRow({
+        folder: checkoutRepo,
+        receipts: passingTestReceipt,
+      });
+      expect(dirtyWithReceipt).toMatchObject({ allowed: false, organized: 0 });
+      expect(dirtyWithReceipt.text).toContain("1 file(s) are uncommitted");
+
+      // 5. Unmerged commit and published feature branch must not count as landing on main.
+      const seededMain = runRealGit(["rev-parse", "refs/heads/main"], originBare);
+      runRealGit(["add", "index.ts"], checkoutRepo);
+      runRealGit(["commit", "-m", "unpushed"], checkoutRepo);
+      const featureTip = runRealGit(["rev-parse", "HEAD"], checkoutRepo);
+      expect(runRealGit(["symbolic-ref", "HEAD"], checkoutRepo)).toBe("refs/heads/t3/feature");
+      expect(runRealGit(["rev-parse", "refs/heads/main"], checkoutRepo)).toBe(seededMain);
+      expect(runRealGit(["rev-list", "--count", "origin/main..HEAD"], checkoutRepo)).toBe("1");
+      const featureRow = { folder: checkoutRepo, receipts: passingTestReceipt };
+      const unmergedWithReceipt = yield* runSettleRow(featureRow);
+      expect(unmergedWithReceipt).toMatchObject({ allowed: false, organized: 0 });
+      expect(unmergedWithReceipt.text).toContain("1 commit(s) are not on the default branch");
+
+      runRealGit(["push", "origin", "HEAD:refs/heads/t3/feature"], checkoutRepo);
+      expect(runRealGit(["rev-parse", "refs/heads/t3/feature"], originBare)).toBe(featureTip);
+      expect(runRealGit(["rev-parse", "refs/heads/main"], originBare)).toBe(seededMain);
+      const published = yield* runSettleRow(featureRow);
+      expect(published).toMatchObject({ allowed: false, organized: 0 });
+      expect(published.text).toContain("1 commit(s) are not on the default branch");
+
+      // 6. Fast-forward push to origin/main + passing receipt -> settles.
+      runRealGit(["push", "origin", "HEAD:main"], checkoutRepo);
+      expect(runRealGit(["rev-parse", "refs/heads/main"], originBare)).toBe(featureTip);
+      expect(yield* runSettleRow(featureRow)).toMatchObject({ allowed: true, organized: 1 });
+
+      // 7. Non-git scratch folder with passing receipt -> settles; without receipt -> refused until AB#14477.
+      expect(
+        yield* runSettleRow({ folder: scratchFolder, receipts: passingTestReceipt }),
+      ).toMatchObject({ allowed: true, organized: 1 });
+      expect(yield* runSettleRow({ folder: scratchFolder })).toMatchObject({
+        allowed: false,
+        organized: 0,
+      });
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("every provider command_execution emitter records supplied cwd", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const repoRoot = path.resolve(import.meta.dirname, "../../../../..");
+    const walkTsFiles = (dir: string): Effect.Effect<Array<string>> =>
+      Effect.gen(function* () {
+        const entries = yield* fs.readDirectory(dir).pipe(Effect.orDie);
+        const found: Array<string> = [];
+        for (const entry of entries) {
+          const full = path.join(dir, entry);
+          const stat = yield* fs.stat(full).pipe(Effect.orDie);
+          if (stat.type === "Directory") {
+            found.push(...(yield* walkTsFiles(full)));
+          } else if (
+            entry.endsWith(".ts") &&
+            !entry.endsWith(".test.ts") &&
+            !entry.endsWith(".spec.ts")
+          ) {
+            found.push(full);
+          }
+        }
+        return found;
+      });
+    const scanRoots = [path.join(repoRoot, "apps/server/src/orchestration-v2/Adapters")];
+    for (const entry of yield* fs.readDirectory(path.join(repoRoot, "packages"))) {
+      if (!entry.startsWith("provider-")) continue;
+      const srcDir = path.join(repoRoot, "packages", entry, "src");
+      if (yield* fs.exists(srcDir)) scanRoots.push(srcDir);
+    }
+    const candidateFiles: Array<string> = [];
+    for (const root of scanRoots) {
+      candidateFiles.push(...(yield* walkTsFiles(root)));
+    }
+    const extractEnclosingObjectLiteral = (source: string, matchIndex: number): string => {
+      let depth = 0;
+      let start = -1;
+      for (let i = matchIndex; i >= 0; i -= 1) {
+        const ch = source[i]!;
+        if (ch === "}") depth += 1;
+        else if (ch === "{") {
+          if (depth === 0) {
+            start = i;
+            break;
+          }
+          depth -= 1;
+        }
+      }
+      expect(start, `enclosing object start at ${matchIndex}`).toBeGreaterThanOrEqual(0);
+      let outDepth = 0;
+      for (let i = start; i < source.length; i += 1) {
+        const ch = source[i]!;
+        if (ch === "{") outDepth += 1;
+        else if (ch === "}") {
+          outDepth -= 1;
+          if (outDepth === 0) return source.slice(start, i + 1);
+        }
+      }
+      return source.slice(start);
+    };
+    let checkedLiterals = 0;
+    for (const file of candidateFiles) {
+      const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
+      const content = yield* fs.readFileString(file);
+      for (const match of content.matchAll(/type:\s*"command_execution",/gu)) {
+        const literal = extractEnclosingObjectLiteral(content, match.index);
+        expect(literal, `${rel}@${match.index}`).toMatch(/\bcwd\b/u);
+        checkedLiterals += 1;
+      }
+    }
+    expect(checkedLiterals).toBeGreaterThanOrEqual(10);
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.effect("keeps unexpected handler defects private through the production registration", () =>

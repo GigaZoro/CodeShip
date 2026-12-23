@@ -58,6 +58,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
@@ -961,6 +962,8 @@ interface HarnessOptions {
   readonly onHeadRead?: Effect.Effect<void>;
   /** The git commits and pushes the threads' commands recorded. */
   readonly gitWrites?: ReadonlyArray<{ readonly input: string; readonly output: string }>;
+  /** True when the thread's git-write history was truncated or held malformed rows. */
+  readonly gitWritesCapped?: boolean;
 }
 
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
@@ -1243,7 +1246,11 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
           ),
         ),
       getThreadGitWrites: () =>
-        Effect.succeed({ commands: options.gitWrites ?? [], commandTaskFolders: [] }),
+        Effect.succeed({
+          commands: options.gitWrites ?? [],
+          commandTaskFolders: [],
+          capped: options.gitWritesCapped ?? false,
+        }),
       getThreadWorktreeBaseRef: (threadId) =>
         Effect.succeed(options.worktreeBaseRefs?.[threadId] ?? null),
       ...options.projections,
@@ -2729,6 +2736,80 @@ describe("ThreadSettlementServiceV2 worker", () => {
         }),
     );
 
+    it.effect("holds settlement when getThreadGitWrites reports capped history", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = makeThread("elsewhere-capped", clean);
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: automaticRules.inactivity!.settings,
+          existingWorktreePaths: [clean.worktreePath],
+          gitWrites: [],
+          gitWritesCapped: true,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          expect(yield* settledReasons(fixture)).toEqual([]);
+          expect(
+            (yield* service.recentDecisions).map((decision) => ({
+              reason: decision.reason,
+              detail: decision.detail,
+            })),
+          ).toContainEqual({
+            reason: "unlanded-branch",
+            detail: "git write history was truncated or malformed",
+          });
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+
+    it.effect(
+      "settles normally when a thread records provider-valid empty-command items (ACP/Pi/Muse)",
+      () =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const thread = makeThread("empty-command-normal", clean);
+          const { gitWrites, scratchActivity } = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const store = yield* ProjectionStore.ProjectionStoreV2;
+            for (const [id, payload] of [
+              ["item:acp-no-cmd", { input: "", title: "Run command" }],
+              ["item:pi-no-cmd", { input: "", title: "bash" }],
+              ["item:muse-no-cmd", { input: "", title: "shell" }],
+            ] as const) {
+              yield* sql`
+                INSERT INTO orchestration_v2_projection_turn_items (
+                  turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
+                ) VALUES (
+                  ${id}, ${thread.id}, 'run:1', 'node:1', 1, 'command_execution', 'completed', ${NOW}, ${JSON.stringify(payload)}
+                )
+              `;
+            }
+            return {
+              gitWrites: yield* store.getThreadGitWrites(thread.id),
+              scratchActivity: yield* store.getThreadScratchActivity(thread.id),
+            };
+          }).pipe(Effect.provide(projectionStoreSql));
+
+          expect(gitWrites.capped).toBe(false);
+          expect(scratchActivity.capped).toBe(true);
+
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([thread]),
+            settings: automaticRules.inactivity!.settings,
+            existingWorktreePaths: [clean.worktreePath],
+            gitWrites: gitWrites.commands,
+            gitWritesCapped: gitWrites.capped,
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(yield* settledReasons(fixture)).toEqual(["inactivity"]);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+    );
+
     it.effect("holds without a finding while a repository cannot be listed", () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(NOW));
@@ -3111,6 +3192,19 @@ describe("ThreadSettlementServiceV2 worker", () => {
           },
         ],
         repository: { unmergedByFolder: { "/repos/other": { "fix/other": "other-tip" } } },
+      });
+      expect(outcome.parks).toBe(0);
+      expect(outcome.settled).toEqual([]);
+      expect(outcome.decisions).toContain("park-held-unlanded-branch");
+    }),
+  );
+
+  it.effect("does not park a chat whose git write history is capped", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-capped"), {
+        gitWrites: [],
+        gitWritesCapped: true,
       });
       expect(outcome.parks).toBe(0);
       expect(outcome.settled).toEqual([]);
