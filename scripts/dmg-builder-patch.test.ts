@@ -43,6 +43,9 @@ describe.skipIf(isWindowsHost)("patched dmg-builder", () => {
         mode: 0o755,
       });
       vi.stubEnv("CUSTOM_DMGBUILD_PATH", dmgbuild);
+      // electron-builder locks a file in the temp folder it loads with. In the shared one, this test
+      // would wait for any packaging run on the machine.
+      vi.stubEnv("TMPDIR", root);
       const settings = NodePath.join(root, "settings.json");
       const artifactPath = NodePath.join(root, "T3.CodeShip.dmg");
 
