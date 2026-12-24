@@ -72,6 +72,37 @@ it.effect("leaves relay client records alone on Windows without process identity
   ),
 );
 
+it.live.runIf(hostPlatform === "linux")(
+  "stops a client a dead server recorded before Linux showed its command line",
+  () =>
+    runOn("linux")(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-relay-ledger-" });
+        const deadOwner = yield* spawnSleep;
+        const orphan = yield* spawnSleep;
+        let looks = 0;
+        const dead = yield* RelayClientLedger.make({ stateDir, ownerPid: deadOwner.pid }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: (file, encoding) =>
+              file === `/proc/${orphan.pid}/cmdline` && ++looks < 3
+                ? Effect.succeed("")
+                : fs.readFileString(file, encoding),
+          }),
+        );
+        yield* Effect.asVoid(dead.track(orphan.pid));
+        yield* deadOwner.kill;
+
+        const restarted = yield* RelayClientLedger.make({ stateDir });
+        yield* restarted.reapOrphans;
+
+        expect(isProcessAlive(orphan.pid)).toBe(false);
+        expect(yield* entryNames(stateDir)).toEqual([]);
+      }),
+    ),
+);
+
 describePosix.each(observedPlatforms)("RelayClientLedger observing as %s", (platform) => {
   const run = runOn(platform);
 
