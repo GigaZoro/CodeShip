@@ -699,6 +699,30 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
       }).pipe(Effect.provide(Layer.mergeAll(layerGuard, guardDependencies))),
     );
 
+    it.effect.each(["ordinary", "reserved"] as const)(
+      "terminal opens a present %s checkout it cannot verify only when no release holds it",
+      (kind) =>
+        Effect.gen(function* () {
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const worktreePath = NodePath.join(worktreesDir, "project", `unverified-${kind}`);
+          git(makeRepo(), "worktree", "add", "-q", "-b", `feat/${kind}`, worktreePath);
+          const thread = {
+            ...threadAt(worktreePath, `feat/${kind}`),
+            projectId: ProjectId.make("project-removed"),
+          };
+          if (kind === "reserved") yield* releaseRecord(worktreePath);
+          const prepare = yield* WorkspaceGuard.makePrepareTerminalLaunch(() =>
+            Effect.succeed(thread),
+          );
+
+          const exit = yield* Effect.exit(prepare({ threadId: thread.id, cwd: worktreePath }));
+
+          if (kind === "reserved")
+            assert.strictEqual(failureOf(exit)?._tag, "TerminalCwdStatError");
+          else assert.isTrue(Exit.isSuccess(exit));
+        }).pipe(Effect.provide(Layer.mergeAll(layerGuardWithStore, guardDependencies))),
+    );
+
     it.effect("session verify reports a broken checkout and never recreates it", () =>
       Effect.gen(function* () {
         const { worktreePath, thread } = yield* missingWorktree("feat/session");
