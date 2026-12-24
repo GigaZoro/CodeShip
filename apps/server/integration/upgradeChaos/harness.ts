@@ -286,6 +286,8 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
     NodePath.join(stateDir, "settings.json"),
     JSON.stringify(
       {
+        // A host short of memory would hold the child tasks and resumed turns these tests wait for.
+        automatedStartMemoryGuard: { enabled: false },
         providerInstances: {
           // The default instances would probe the real CLIs on every start.
           codex: { driver: "codex", enabled: false },
