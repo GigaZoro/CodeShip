@@ -103,6 +103,11 @@ describe("changedWebScenarios", () => {
       '<MenuItem onClick={send} aria-disabled={busy}><MenuItemLabel>{t("Send")}</MenuItemLabel></MenuItem>',
     ],
     [
+      "its name is in a plain element",
+      '<Link to={a}><div>{t("Send")}</div></Link>',
+      '<Link to={b}><div>{t("Send")}</div></Link>',
+    ],
+    [
       "the label around it names it",
       '<label><span>{t("Send")}</span>{ready && <Switch checked={a} />}</label>',
       '<label><span>{t("Send")}</span>{ready && <Switch checked={b} />}</label>',
@@ -111,6 +116,11 @@ describe("changedWebScenarios", () => {
       "only a comma differs",
       '<Button onClick={() => go(a, -b)}>{t("Send")}</Button>',
       '<Button onClick={() => go(a - b)}>{t("Send")}</Button>',
+    ],
+    [
+      "only parentheses that change the result differ",
+      '<Button tabIndex={(a + b) * c}>{t("Send")}</Button>',
+      '<Button tabIndex={a + b * c}>{t("Send")}</Button>',
     ],
   ])("runs the scenario that names a control whose props the change edits, when %s", (_, a, b) => {
     const page = (control: string) => `export const View = () => <div>${control}</div>;\n`;
@@ -216,6 +226,41 @@ export const boot = () => run({ command });
         [SETTINGS]:
           '<Field label={t("Send")} iconClassName="b" end={/** why */ (\n<b className="b">\n{/* why */}\nOr{" "}\n<i>so</i>\n</b>\n)} />;',
       },
+    ],
+    [
+      "a class name in an object a control's prop takes",
+      {
+        [SETTINGS]: '<Field label={t("Send")} inputProps={{ id, className: "a" }} />;',
+      },
+      {
+        [SETTINGS]: '<Field label={t("Send")} inputProps={{ id, className: "b" }} />;',
+      },
+    ],
+    [
+      "code in a control's prop that the formatter lays out again",
+      {
+        [SETTINGS]:
+          '<Button onClick={() => (a ? b(c as { d: 1; e: 2 } | 3) : () => { return f && g; })}>{t("Send")}</Button>;',
+      },
+      {
+        [SETTINGS]:
+          '<Button onClick={() =>\na ? b(\nc as\n| {\nd: 1;\ne: 2;\n}\n| 3,\n) : () => {\nreturn (\nf &&\ng\n);\n}}>{t("Send")}</Button>;',
+      },
+    ],
+    [
+      "an element that only holds the one with the text",
+      { [SETTINGS]: '<div ref={a}><div><span>{t("Send")}</span></div></div>;' },
+      { [SETTINGS]: '<div ref={b}><div><span>{t("Send")}</span></div></div>;' },
+    ],
+    [
+      "the text in a label",
+      { [SETTINGS]: '<label><span id={a}>Or</span>{t("Send")}</label>;' },
+      { [SETTINGS]: '<label><span id={b}>Or</span>{t("Send")}</label>;' },
+    ],
+    [
+      "a form or panel around a text component",
+      { [SETTINGS]: '<form onSubmit={a}><SendLabel>{t("Send")}</SendLabel></form>;' },
+      { [SETTINGS]: '<form onSubmit={b}><SendLabel>{t("Send")}</SendLabel></form>;' },
     ],
     [
       "a control the change removes",
