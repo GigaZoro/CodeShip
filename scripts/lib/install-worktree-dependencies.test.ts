@@ -167,11 +167,12 @@ const twoRootInstall = async () => {
   await NodeFSP.writeFile(NodePath.join(cwd, ".t3/setup-done"), marker);
   const rootModules = NodePath.join(cwd, "node_modules");
   const webModules = NodePath.join(cwd, "apps/web/node_modules");
-  const reinstall = async () => {
+  const reinstall = async (beforeSeal?: () => Promise<unknown>) => {
     await NodeFSP.mkdir(rootModules, { recursive: true });
     await NodeFSP.mkdir(webModules, { recursive: true });
     await NodeFSP.writeFile(NodePath.join(rootModules, "pkg.js"), "root-dep".repeat(16_384));
     await NodeFSP.writeFile(NodePath.join(webModules, "web.js"), "web-dep".repeat(16_384));
+    await beforeSeal?.();
     const signal = AbortSignal.timeout(30_000);
     await NodeFSP.rm(NodePath.join(admin, setup.setupProofName), { force: true });
     await setup.writeSetupProof(admin, NodePath.join(admin, "temporary"), {
@@ -613,5 +614,133 @@ it.skipIf(isWindowsHost)(
     await NodeFSP.unlink(NodePath.dirname(webModules));
     expect(await install.restoreIdleInstall(project, cwd)).toBe(true);
     await install.expectInstalled();
+  },
+);
+
+/** A folder with a file in it that its owner has no permission to delete. */
+const lockedFolder = async (folder: string) => {
+  await NodeFSP.mkdir(folder, { recursive: true });
+  await NodeFSP.writeFile(NodePath.join(folder, "index.js"), "locked");
+  await NodeFSP.chmod(folder, 0o555);
+  onTestFinished(async () => {
+    if (NodeFS.existsSync(folder)) await NodeFSP.chmod(folder, 0o755);
+  });
+};
+
+it.skipIf(isWindowsHost)("never archives a folder that nothing can be deleted from", async () => {
+  const install = await twoRootInstall();
+  const { project, cwd, rootModules } = install;
+  const locked = NodePath.join(rootModules, "pkg");
+  await install.reinstall(() => lockedFolder(locked));
+
+  expect(await install.releaseIdleInstall(project, cwd, async () => true)).toBe(false);
+
+  expect(await install.idleEntries()).toEqual([]);
+  expect(await install.restoreIdleInstall(project, cwd)).toBeNull();
+  expect(await NodeFSP.readdir(locked)).toEqual(["index.js"]);
+});
+
+it.skipIf(isWindowsHost)("deletes a leftover copy whose folders are read-only", async () => {
+  const { idleEntries, idleInstallBytes, project, cwd, admin } = await twoRootInstall();
+  // One package folder is named like the lock file of a stage.
+  const stage = NodePath.join(admin, "t3-idle-install-v1-stage-left");
+  await NodeFSP.mkdir(stage, { mode: 0o700 });
+  await lockedFolder(NodePath.join(stage, "operation/node_modules/pkg"));
+
+  expect(await idleInstallBytes(project, cwd)).toBeNull();
+
+  expect(await idleEntries()).toEqual([]);
+});
+
+/** Runs `step` while the system refuses to delete any copy of the dependencies `refuses` picks. */
+const whileUndeletable = async <T>(refuses: () => boolean, step: () => Promise<T>) => {
+  const { rm } = NodeFS.promises;
+  NodeFS.promises.rm = async (target, options) => {
+    if (refuses() && String(target).includes("t3-idle-install-v1") && options?.recursive)
+      throw Object.assign(new Error("not permitted"), { code: "EPERM" });
+    return rm(target, options);
+  };
+  NodeModule.syncBuiltinESMExports();
+  try {
+    return await step();
+  } finally {
+    NodeFS.promises.rm = rm;
+    NodeModule.syncBuiltinESMExports();
+  }
+};
+
+it.skipIf(isWindowsHost)(
+  "goes on without a leftover copy that cannot be deleted, and makes no second one",
+  async () => {
+    const install = await twoRootInstall();
+    const { project, cwd } = install;
+    const release = () => install.releaseIdleInstall(project, cwd, async () => true);
+    await whileUndeletable(
+      () => true,
+      async () => {
+        // The trial copy shows it before anything is moved out of the checkout.
+        await expect(release()).rejects.toThrow("not permitted");
+        await install.expectInstalled();
+        expect(await install.idleEntries()).toHaveLength(1);
+        expect(await install.idleInstallBytes(project, cwd)).toBeNull();
+        expect(await install.restoreIdleInstall(project, cwd)).toBeNull();
+        expect(await install.reconcileIdleInstall(project, cwd)).toBe(false);
+        expect(await release()).toBe(false);
+        expect(await install.idleEntries()).toHaveLength(1);
+      },
+    );
+
+    // The set-aside originals, once the archive is confirmed, and then the used archive.
+    let visits = 0;
+    expect(
+      await whileUndeletable(
+        () => visits === 2,
+        () =>
+          install.releaseIdleInstall(project, cwd, async () => {
+            visits++;
+            return true;
+          }),
+      ),
+    ).toBe(true);
+    expect(await install.idleEntries()).toHaveLength(2);
+    await whileUndeletable(
+      () => true,
+      async () => {
+        expect(await install.idleInstallBytes(project, cwd)).toBeGreaterThan(0);
+        expect(await install.restoreIdleInstall(project, cwd)).toBe(true);
+        await install.expectInstalled();
+        expect(await install.restoreIdleInstall(project, cwd)).toBeNull();
+      },
+    );
+
+    expect(await install.reconcileIdleInstall(project, cwd)).toBe(false);
+    expect(await install.idleEntries()).toEqual([]);
+    await install.expectInstalled();
+    expect(await release()).toBe(true);
+  },
+);
+
+it.skipIf(isWindowsHost)(
+  "names a locked dependency folder in the checkout and leaves what its cache links to alone",
+  async () => {
+    const install = await twoRootInstall();
+    const { project, cwd, rootModules } = install;
+    expect(await install.releaseIdleInstall(project, cwd, async () => true)).toBe(true);
+    const outside = NodePath.join(cwd, "../shared-cache");
+    await lockedFolder(outside);
+    await NodeFSP.mkdir(rootModules);
+    await NodeFSP.symlink(outside, NodePath.join(rootModules, ".cache"));
+    await NodeFSP.chmod(rootModules, 0o555);
+    onTestFinished(() => NodeFSP.chmod(rootModules, 0o755));
+
+    await expect(install.restoreIdleInstall(project, cwd)).rejects.toThrow(
+      new RegExp(`put .* back at ${RegExp.escape(rootModules)}\\.`),
+    );
+
+    expect((await NodeFSP.stat(outside)).mode & 0o777).toBe(0o555);
+    await NodeFSP.chmod(rootModules, 0o755);
+    expect(await install.restoreIdleInstall(project, cwd)).toBe(true);
+    await install.expectInstalled();
+    expect(await NodeFSP.readdir(outside)).toEqual(["index.js"]);
   },
 );
