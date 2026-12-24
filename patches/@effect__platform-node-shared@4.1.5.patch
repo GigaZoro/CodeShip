@@ -207,10 +207,18 @@ index 1e1123a7e7f4df662d656d2128cb9f70349a467f..5e336866c93cab77cf79d6b7a45776c1
   * Flattens a `Command` into an array of `StandardCommand`s along with pipe
   * options for each connection.
 diff --git a/dist/NodeFileSystem.js b/dist/NodeFileSystem.js
-index 7682ee5849d2bb1f8e6917325d51c9fd99958e57..65340becaa715c48b02d03466a55e80a4aaff01f 100644
+index 7682ee5849d2bb1f8e6917325d51c9fd99958e57..a43a65a0a9a2166da57efb479a1e853d8080f1e9 100644
 --- a/dist/NodeFileSystem.js
 +++ b/dist/NodeFileSystem.js
-@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer";
+@@ -13,6 +13,7 @@
+ import * as BI from "effect/BigInt";
+ import * as ByteSize from "effect/ByteSize";
+ import * as Cause from "effect/Cause";
++import * as Clock from "effect/Clock";
+ import * as Effect from "effect/Effect";
+ import { effectify } from "effect/Effect";
+ import * as FileSystem from "effect/FileSystem";
+@@ -21,6 +22,7 @@ import * as Layer from "effect/Layer";
  import * as Option from "effect/Option";
  import * as Error from "effect/PlatformError";
  import * as Queue from "effect/Queue";
@@ -218,12 +226,14 @@ index 7682ee5849d2bb1f8e6917325d51c9fd99958e57..65340becaa715c48b02d03466a55e80a
  import * as Stream from "effect/Stream";
  import * as Crypto from "node:crypto";
  import * as NFS from "node:fs";
-@@ -119,14 +120,27 @@ const removeFactory = method => {
+@@ -119,14 +121,29 @@ const removeFactory = method => {
    });
  };
  const remove = /*#__PURE__*/removeFactory("remove");
-+// Windows briefly refuses to remove a folder an exiting process or a virus scan still holds.
++// A folder an exiting process or a virus scan still holds is briefly refused. It is let go in real
++// time, so the retry waits on the real clock: a test's clock stands still while its scope closes.
 +// One budget covers the whole removal: Node's own maxRetries restarts for every nested folder.
++const wallClock = /*#__PURE__*/Clock.Clock.defaultValue();
 +const transientRemovalCodes = /*#__PURE__*/new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
 +const scopedRemoveFactory = method => {
 +  const nodeRm = effectify(
@@ -236,7 +246,7 @@ index 7682ee5849d2bb1f8e6917325d51c9fd99958e57..65340becaa715c48b02d03466a55e80a
 +    schedule: Schedule.exponential("50 millis"),
 +    times: 7,
 +    while: error => transientRemovalCodes.has(error.cause?.code ?? "")
-+  }), Effect.orDie);
++  }), Effect.provideService(Clock.Clock, wallClock), Effect.orDie);
 +};
  // == makeTempDirectoryScoped
  const makeTempDirectoryScoped = /*#__PURE__*/(() => {
@@ -251,7 +261,7 @@ index 7682ee5849d2bb1f8e6917325d51c9fd99958e57..65340becaa715c48b02d03466a55e80a
  })();
  // == open
  const openFlagBits = flag => {
-@@ -348,11 +362,8 @@ const makeTempFile = /*#__PURE__*/makeTempFileFactory("makeTempFile");
+@@ -348,11 +365,8 @@ const makeTempFile = /*#__PURE__*/makeTempFileFactory("makeTempFile");
  // == makeTempFileScoped
  const makeTempFileScoped = /*#__PURE__*/(() => {
    const makeFile = /*#__PURE__*/makeTempFileFactory("makeTempFileScoped");
@@ -600,10 +610,18 @@ index 12b2f8146785f3e613289dd9edf94d65f3a59950..d5f31205fe2e05b7d8ddd09e27823475
  // =============================================================================
  // Internal Helpers
 diff --git a/src/NodeFileSystem.ts b/src/NodeFileSystem.ts
-index 1eb9cc5f78e64b54336a16d039a4453f2d545482..b82b9e6baa6a9756413c77bf92e55d137e4fa513 100644
+index 1eb9cc5f78e64b54336a16d039a4453f2d545482..ae6ed256033443951a2f1a6db267f3d11cf04148 100644
 --- a/src/NodeFileSystem.ts
 +++ b/src/NodeFileSystem.ts
-@@ -21,6 +21,7 @@ import * as Layer from "effect/Layer"
+@@ -13,6 +13,7 @@
+ import * as BI from "effect/BigInt"
+ import * as ByteSize from "effect/ByteSize"
+ import * as Cause from "effect/Cause"
++import * as Clock from "effect/Clock"
+ import * as Effect from "effect/Effect"
+ import { effectify } from "effect/Effect"
+ import * as FileSystem from "effect/FileSystem"
+@@ -21,6 +22,7 @@ import * as Layer from "effect/Layer"
  import * as Option from "effect/Option"
  import * as Error from "effect/PlatformError"
  import * as Queue from "effect/Queue"
@@ -611,12 +629,14 @@ index 1eb9cc5f78e64b54336a16d039a4453f2d545482..b82b9e6baa6a9756413c77bf92e55d13
  import * as Stream from "effect/Stream"
  import * as Crypto from "node:crypto"
  import * as NFS from "node:fs"
-@@ -191,15 +192,36 @@ const removeFactory = (method: string): FileSystem.FileSystem["remove"] => {
+@@ -191,15 +193,39 @@ const removeFactory = (method: string): FileSystem.FileSystem["remove"] => {
  }
  const remove = removeFactory("remove")
  
-+// Windows briefly refuses to remove a folder an exiting process or a virus scan still holds.
++// A folder an exiting process or a virus scan still holds is briefly refused. It is let go in real
++// time, so the retry waits on the real clock: a test's clock stands still while its scope closes.
 +// One budget covers the whole removal: Node's own maxRetries restarts for every nested folder.
++const wallClock = Clock.Clock.defaultValue()
 +const transientRemovalCodes = new Set(["EBUSY", "EPERM", "ENOTEMPTY"])
 +const scopedRemoveFactory = (method: string) => {
 +  const nodeRm = effectify(
@@ -632,6 +652,7 @@ index 1eb9cc5f78e64b54336a16d039a4453f2d545482..b82b9e6baa6a9756413c77bf92e55d13
 +        times: 7,
 +        while: (error) => transientRemovalCodes.has((error.cause as NodeJS.ErrnoException | undefined)?.code ?? "")
 +      }),
++      Effect.provideService(Clock.Clock, wallClock),
 +      Effect.orDie
 +    )
 +}
@@ -650,7 +671,7 @@ index 1eb9cc5f78e64b54336a16d039a4453f2d545482..b82b9e6baa6a9756413c77bf92e55d13
      )
  })()
  
-@@ -499,11 +521,11 @@ const makeTempFile = makeTempFileFactory("makeTempFile")
+@@ -499,11 +525,11 @@ const makeTempFile = makeTempFileFactory("makeTempFile")
  
  const makeTempFileScoped = ((): FileSystem.FileSystem["makeTempFileScoped"] => {
    const makeFile = makeTempFileFactory("makeTempFileScoped")

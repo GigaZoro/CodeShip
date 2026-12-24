@@ -9,7 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
-import * as TestClock from "effect/testing/TestClock";
+import { vi } from "vite-plus/test";
 
 // Pins the patched @effect/platform-node-shared cleanup (patches/@effect__platform-node-shared@4.1.5.patch).
 const refuseRemovals = (refusals: number) =>
@@ -19,7 +19,7 @@ const refuseRemovals = (refusals: number) =>
       const rm = fs.rm;
       const calls: Array<string> = [];
       const firstRefusal = Deferred.makeUnsafe<void>();
-      // Refusing synchronously puts each retry to sleep before the test can move the clock.
+      // Refusing synchronously puts each retry to sleep before the test can move the timers.
       fs.rm = ((path: string, options: NodeFS.RmOptions, callback: NodeFS.NoParamCallback) => {
         calls.push(path);
         if (calls.length > refusals) return rm(path, options, callback);
@@ -42,7 +42,9 @@ const refuseRemovals = (refusals: number) =>
       }),
   );
 
-it.live("a scoped temp folder Windows briefly refuses to remove is removed on a retry", () =>
+// A folder is released by the process or scan that holds it, in real time. Nobody advances a test's
+// clock while a scope closes, so a retry that waited on that clock would hang the test's teardown.
+it.effect("a scoped temp folder that is briefly held is removed on a retry in real time", () =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const refused = yield* refuseRemovals(2);
@@ -63,13 +65,17 @@ it.effect("a scoped temp folder that stays locked fails after one bounded retry 
     const result = yield* Effect.scoped(
       Effect.gen(function* () {
         const refused = yield* refuseRemovals(Number.POSITIVE_INFINITY);
+        yield* Effect.acquireRelease(
+          Effect.sync(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] })),
+          () => Effect.sync(() => vi.useRealTimers()),
+        );
         const cleanup = yield* Effect.scoped(
           fileSystem
             .makeTempDirectoryScoped({ prefix: "t3-scoped-" })
             .pipe(Effect.tap((directory) => Effect.sync(() => (folder = directory)))),
         ).pipe(Effect.exit, Effect.forkChild);
         yield* refused.firstRefusal;
-        yield* TestClock.adjust("1 minute");
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(60_000));
         return { exit: yield* Fiber.join(cleanup), calls: refused.calls.length };
       }),
     );
