@@ -2106,7 +2106,7 @@ describe("a person's message in an Auto chat", () => {
   /** Sends `command` to a started chat on `current`, whose raise is `raisedConstraints`. */
   const followUp = (input: {
     readonly current: ModelSelection;
-    /** What the last queued message runs on, when that is not `current`. */
+    /** What the chat's latest run used, when that is not `current`. */
     readonly latest?: ModelSelection;
     readonly queuedRun?: Partial<OrchestrationV2Run> & Pick<OrchestrationV2Run, "id">;
     readonly queuedMessage?: Partial<OrchestrationV2ConversationMessage>;
@@ -2175,7 +2175,6 @@ describe("a person's message in an Auto chat", () => {
   it.effect.each<{
     readonly name: string;
     readonly current: ModelSelection;
-    readonly latest?: ModelSelection;
     readonly sent: ModelSelection;
   }>([
     {
@@ -2187,12 +2186,6 @@ describe("a person's message in an Auto chat", () => {
       name: "with nothing but an untouched Fast toggle",
       current: opus,
       sent: { ...opus, options: [fastOff] },
-    },
-    {
-      name: "while a stronger message waits in the queue",
-      current: { ...sonnet, options: [highEffort] },
-      latest: { ...opus, options: [highEffort] },
-      sent: { ...sonnet, options: [highEffort] },
     },
   ])("raises a chat when the app sends back the selection it shows, $name", (test) =>
     Effect.gen(function* () {
@@ -2241,12 +2234,21 @@ describe("a person's message in an Auto chat", () => {
     readonly name: string;
     readonly queued?: Partial<OrchestrationV2Run>;
     readonly sender: Partial<OrchestrationV2ConversationMessage>;
+    /** The chat's selection, which the app sends back with the message. */
+    readonly shown?: ModelSelection;
     readonly turn: unknown;
   }>([
     {
       name: "against the raise that waits before it",
       queued: { autoRoute: { selection: opus } as OrchestrationV2Run["autoRoute"] },
       sender: byPerson,
+      turn: { ownerRunId, queuedRunId, tier: "frontier" },
+    },
+    {
+      name: "against that raise when the app sends back what the chat still shows",
+      queued: { autoRoute: { selection: opus } as OrchestrationV2Run["autoRoute"] },
+      sender: byPerson,
+      shown: { ...sonnet, options: [highEffort] },
       turn: { ownerRunId, queuedRunId, tier: "frontier" },
     },
     { name: "never past a model picked before it", sender: byPerson, turn: undefined },
@@ -2260,11 +2262,11 @@ describe("a person's message in an Auto chat", () => {
       sender: wakeSender,
       turn: { ownerRunId, tier: "frontier" },
     },
-  ])("raises a message that waits in a queue: $name", ({ queued, sender, turn }) =>
+  ])("raises a message that waits in a queue: $name", ({ queued, sender, shown, turn }) =>
     Effect.gen(function* () {
       const waiting = MessageId.make("message:waiting");
       const result = yield* followUp({
-        current: opus,
+        current: shown ?? opus,
         queuedRun: {
           id: queuedRunId,
           userMessageId: waiting,
@@ -2275,7 +2277,11 @@ describe("a person's message in an Auto chat", () => {
         },
         queuedMessage: { id: waiting, ...sender },
         runnable: [opus],
-        command: { ...message("behind-queue", hard), dispatchMode: { type: "queue_after_active" } },
+        command: {
+          ...message("behind-queue", hard),
+          dispatchMode: { type: "queue_after_active" },
+          ...(shown && { modelSelection: { ...shown, quotaAwareAuto: true } }),
+        },
         activeRunId: RunId.make("run:thread-management:active"),
       });
       expect(result.turns).toEqual([turn]);
