@@ -9783,8 +9783,9 @@ describe("UsageService", () => {
         const settingsService = yield* ServerSettings.ServerSettingsService;
         const service = yield* UsageService.make;
         const before = yield* settingsService.getSettings;
+        const { [codex]: _codex, ...grantedOthers } = before.providerInstances;
         const after = yield* settingsService.updateSettings({
-          providerInstances: withToken("sk-second-token"),
+          providerInstances: { ...withToken("sk-second-token"), ...grantedOthers },
         });
         assert.deepEqual(
           ServerSettings.redactServerSettingsForClient(after, { secretReferences: false }),
