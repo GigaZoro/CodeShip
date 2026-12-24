@@ -1,0 +1,46 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "@effect/vitest";
+import { codexSubscription } from "./codexSubscription.ts";
+import { writeFakeAppServer } from "./fakeCodexAppServer.ts";
+
+const HOME = "/homes/eval-login";
+let directory: string;
+beforeEach(() => {
+  directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eval-subscription-"));
+  vi.stubEnv("CODEX_HOME", HOME);
+  vi.stubEnv("CODEX_BIN", process.execPath);
+});
+afterEach(() => {
+  vi.unstubAllEnvs();
+  NodeFS.rmSync(directory, { recursive: true, force: true });
+});
+const connect = () =>
+  codexSubscription(directory, { client: { name: "test", title: "Test" }, flags: [] });
+
+it("names a signed-out home", async () => {
+  writeFakeAppServer(directory, { authMethod: null, authToken: null });
+  await expect(connect()).rejects.toThrow(
+    `The Codex login in ${HOME} cannot be used: it is signed out.`,
+  );
+});
+
+it("names a home that signs in with an API key", async () => {
+  writeFakeAppServer(directory, {
+    authMethod: "apikey",
+    authToken: "secret-key",
+    account: { type: "apiKey" },
+  });
+  await expect(connect()).rejects.toThrow(
+    `The Codex login in ${HOME} cannot be used: it is not a ChatGPT subscription login.`,
+  );
+});
+
+it("says that codex was not found", async () => {
+  vi.stubEnv("CODEX_BIN", NodePath.join(directory, "codex"));
+  await expect(connect()).rejects.toThrow(
+    `The Codex login in ${HOME} cannot be used: codex was not found.`,
+  );
+});

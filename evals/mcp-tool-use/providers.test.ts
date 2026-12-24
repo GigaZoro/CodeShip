@@ -1,5 +1,23 @@
-import { assert, it } from "@effect/vitest";
-import { codexUsageBlock, selectEvalProvider, publicResponsesRequest } from "./providers.ts";
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { afterEach, assert, describe, it } from "@effect/vitest";
+import * as Cause from "effect/Cause";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as TestClock from "effect/testing/TestClock";
+import {
+  codexUsageBlock,
+  resolveEvalProvider,
+  selectEvalProvider,
+  publicResponsesRequest,
+} from "./providers.ts";
+import { writeFakeAppServer } from "../shared/fakeCodexAppServer.ts";
 import { openAiConnection } from "../shared/openAiConnection.ts";
 
 it("uses the sole available provider and requires a choice when both are available", () => {
@@ -105,5 +123,107 @@ it("stops a Codex login whose usage is exhausted or not allowed, naming the rese
       ordinaryUsageAllowed: null,
       rateLimits: { primary: { windowDurationMins: 300, usedPercent: 99, resetsAt: 1794899379 } },
     }),
+  );
+});
+
+describe("a Codex login that cannot be used", () => {
+  const HOME = "/homes/eval-login";
+  const directories: Array<string> = [];
+  afterEach(() => {
+    for (const directory of directories.splice(0))
+      NodeFS.rmSync(directory, { recursive: true, force: true });
+  });
+  const temporaryDirectory = () => {
+    const directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eval-login-"));
+    directories.push(directory);
+    return directory;
+  };
+  const withEnvironment = (env: Record<string, string>) =>
+    Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })));
+  /** What the run prints when it stops, with OpenAI asked for and with no provider left. */
+  const stops = (codexBin = "codex") =>
+    Effect.forEach([{ requested: "openai" as const }, {}], (choice) =>
+      resolveEvalProvider({ ...choice, anthropic: false }).pipe(
+        withEnvironment({ CODEX_HOME: HOME, CODEX_BIN: codexBin }),
+        Effect.exit,
+        Effect.map((exit) => {
+          assert.isTrue(Exit.isFailure(exit));
+          return Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "";
+        }),
+      ),
+    );
+  /** Starts the fake app-server in place of codex. */
+  const signedInAs = (login: Parameters<typeof writeFakeAppServer>[1]) =>
+    Effect.provideServiceEffect(
+      ChildProcessSpawner.ChildProcessSpawner,
+      Effect.map(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
+        ChildProcessSpawner.make(() =>
+          spawner.spawn(
+            ChildProcess.make(process.execPath, [writeFakeAppServer(temporaryDirectory(), login)]),
+          ),
+        ),
+      ),
+    );
+  const expectReason = (messages: ReadonlyArray<string>, reason: string) => {
+    const [asked, none] = messages;
+    assert.include(asked, "The selected openai provider is not available.");
+    assert.include(none, "No eval provider is available.");
+    for (const message of messages) {
+      assert.include(message, `The Codex login in ${HOME} cannot be used: ${reason}`);
+    }
+  };
+
+  it.live("names a signed-out home and the command that signs it in", () =>
+    Effect.gen(function* () {
+      const messages = yield* stops();
+      expectReason(messages, `it is signed out. Run codex login with CODEX_HOME set to ${HOME}`);
+    }).pipe(signedInAs({ authMethod: null, authToken: null }), Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("says that codex was not found", () =>
+    Effect.gen(function* () {
+      const messages = yield* stops(NodePath.join(temporaryDirectory(), "codex"));
+      expectReason(messages, "codex was not found. Put it on your PATH, or set CODEX_BIN to it");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("says that codex did not answer in time", () =>
+    Effect.gen(function* () {
+      const run = yield* Effect.forkChild(stops());
+      yield* TestClock.adjust("20 seconds");
+      yield* TestClock.adjust("20 seconds");
+      expectReason(yield* Fiber.join(run), "codex did not answer within 20 seconds");
+    }).pipe(
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() => Effect.never),
+      ),
+    ),
+  );
+
+  it.live("keeps a token that cannot be read out of the message", () =>
+    Effect.gen(function* () {
+      const messages = yield* stops();
+      expectReason(messages, "its token names no ChatGPT account");
+      for (const message of messages) assert.notInclude(message, "secret");
+    }).pipe(
+      signedInAs({
+        authMethod: "chatgpt",
+        authToken: `header.${Buffer.from("secret-claims").toString("base64url")}.secret-signature`,
+      }),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
+  it.live("does not stop a run that can use Anthropic", () =>
+    Effect.gen(function* () {
+      const { provider, connection } = yield* resolveEvalProvider({ anthropic: true });
+      assert.equal(provider, "anthropic");
+      assert.isUndefined(connection);
+    }).pipe(
+      withEnvironment({ CODEX_HOME: HOME }),
+      signedInAs({ authMethod: null, authToken: null }),
+      Effect.provide(NodeServices.layer),
+    ),
   );
 });
