@@ -31,7 +31,6 @@ interface LocalRow {
   config: string | null;
   ingested_at: string;
   advertised: "true" | "false" | null;
-  cause_id: string;
   recovered: string | null;
 }
 
@@ -41,9 +40,10 @@ const TOOL_ITEMS = new Set([
   "file_change",
   "file_search",
   "web_search",
-  "mcp_tool_call",
   "subagent",
 ]);
+// The command itself ended these. A lost, unstarted or unrecorded run is a fault of CodeShip's runner.
+const COMMAND_OUTCOMES = new Set(["exited", "timed_out"]);
 
 function category(row: LocalRow, effortRefusal: boolean) {
   if (row.recovered) return row.recovered === "usage_limit" ? "rotation" : row.class;
@@ -51,7 +51,7 @@ function category(row: LocalRow, effortRefusal: boolean) {
   // An unexplained tool call or background command belongs to the chat that saw it. Exported as a cause, each
   // attempt would be its own.
   if (
-    row.class === "command_failed" ||
+    (row.class === "command_failed" && COMMAND_OUTCOMES.has(row.code ?? "")) ||
     (row.class === "turn_failed" &&
       TOOL_ITEMS.has(row.stage) &&
       row.code == null &&
@@ -115,7 +115,6 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       coalesce(p.producer,e.producer) producer,
       CASE WHEN p.seq IS NULL THEN e.code ELSE p.code END AS code,
       coalesce(p.masked_template,e.masked_template) masked_template,e.occurred_at,
-      coalesce(p.attempt_id,CASE WHEN e.class IN ('heal','success','rotation') THEN e.retry_of END,e.attempt_id) AS cause_id,
       coalesce(p.class, CASE WHEN e.class IN ('heal','success','rotation') THEN e.class END) AS recovered,
       json_extract(coalesce(p.facets,e.facets),'$.catalogVerdict') AS advertised,
       json_extract(coalesce(p.evidence,e.evidence),'$.threadId') AS thread,
@@ -152,7 +151,7 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       evidence: row.attempt_id,
     };
     // A failure with no code or usable text is one cause per component, operation and class, never per attempt.
-    // A recovery keys on the class of the failure it recovered, so it shares that failure's cause.
+    // A recovery whose failure is still recorded keys on that failure's class, so it shares its cause.
     const exported =
       exportFailure(
         input,

@@ -75,7 +75,7 @@ it("exports matched reproductions separately from unexpected passes and other co
     VALUES(?,'codeship','command_run',?,?,?,'{"threadId":"private-thread"}')`);
   insert.run("command:private-reproduction", "expected_red", "assertion_matched", at);
   insert.run("command:private-pass", "contract_violation", "unexpected_pass", at);
-  insert.run("command:private-failure", "command_failed", "exit_1", at);
+  insert.run("command:private-failure", "command_failed", "exited", at);
   const { receipts } = receiptPage(db, 0);
   expect(receipts.map((r) => r.kind)).toEqual(["metric", "contract", "metric"]);
   expect(JSON.stringify(receipts)).not.toContain("private-");
@@ -86,13 +86,24 @@ it("exports uncoded failed tool calls and background commands as metrics, not on
   db.exec(`INSERT INTO orchestration_v2_projection_turn_items VALUES
       ('shell1','chat','run','${at}','failed','command_execution','{}'),
       ('shell2','chat','run','${at}','failed','command_execution','{}'),
-      ('shell3','chat','run','${at}','failed','command_execution','{}');
+      ('shell3','chat','run','${at}','failed','command_execution','{}'),
+      ('provider','chat','run','${at}','failed','error','{}');
     INSERT INTO command_runs VALUES
       ('one','chat','running',NULL,'${at}',NULL,NULL),
-      ('two','chat','running',NULL,'${at}',NULL,NULL);
-    UPDATE command_runs SET status='exited',exit_code=1`);
+      ('two','chat','running',NULL,'${at}',NULL,NULL),
+      ('runner','chat','running',NULL,'${at}',NULL,NULL);
+    UPDATE command_runs SET status='exited',exit_code=1 WHERE task_id<>'runner';
+    UPDATE command_runs SET status='unstarted' WHERE task_id='runner'`);
   const { receipts } = receiptPage(db, 0);
-  expect(receipts.map((r) => r.kind)).toEqual(["metric", "metric", "metric", "metric", "metric"]);
+  expect(receipts.map((r) => r.kind)).toEqual([
+    "metric",
+    "metric",
+    "metric",
+    "runtime",
+    "metric",
+    "metric",
+    "runtime",
+  ]);
 });
 
 it("groups uncoded failures of one kind under one cause and keeps coded causes unchanged", () => {
@@ -942,12 +953,8 @@ it.effect(
         expect(repaired.receipts.slice(2)).toEqual(tail.receipts.slice(2));
         expect(repaired.receipts.slice(0, 2)).toMatchObject([
           { seq: 257, kind: "metric" },
-          { seq: 258, kind: "metric" },
+          { seq: 258, kind: "runtime" },
         ]);
-        expect(
-          db.prepare("SELECT class FROM failure_events WHERE attempt_id='turn:delegate'").get()
-            ?.class,
-        ).toBe("turn_failed");
         expect(
           db
             .prepare(
