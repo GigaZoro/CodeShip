@@ -216,8 +216,10 @@ export const windowsProcessTreeRunningArgs = (root: WindowsProcessTreeRoot): Arr
     `$from = ${from} - ${WINDOWS_PROCESS_CLOCK_SKEW_MS}`,
     `$to = ${to} + ${WINDOWS_PROCESS_CLOCK_SKEW_MS}`,
     `$ended = ${ended} + ${WINDOWS_PROCESS_CLOCK_SKEW_MS}`,
+    // PowerShell reads a bare `[double]::PositiveInfinity` argument as text, so it goes in a variable.
+    `$later = ${later}`,
     "$all = @(Get-CimInstance Win32_Process -ErrorAction Stop)",
-    `$targets = Get-T3ProcessTree $all ${root.pid} $since $from $to $ended $false ${later}`,
+    `$targets = Get-T3ProcessTree $all ${root.pid} $since $from $to $ended $false $later`,
     "if ($targets -and $targets.Count -gt 0) { Write-Output 'running' } else { Write-Output 'stopped' }",
   ].join("\n");
   return ["-NoProfile", "-NonInteractive", "-Command", script];
