@@ -37,6 +37,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 import { readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -2166,9 +2167,11 @@ const UNSELECTED_SCENARIOS = /^\d+ file not selected by a positional argument$/u
 /**
  * Whether e2e ran nothing only because each selected scenario is skipped on this system, as one that
  * needs Linux is on a Mac. `--pass-with-no-tests` would also pass a path that names no scenario.
+ * In a terminal the output has colors between the words.
  */
 const allSkippedHere = (output: string) => {
-  const reasons = NOTHING_RUNNABLE.exec(output)?.[1]?.split(", ") ?? [];
+  const reasons =
+    NOTHING_RUNNABLE.exec(NodeUtil.stripVTControlCharacters(output))?.[1]?.split(", ") ?? [];
   return (
     reasons.some((reason) => SKIPPED_SCENARIOS.test(reason)) &&
     reasons.every((reason) => SKIPPED_SCENARIOS.test(reason) || UNSELECTED_SCENARIOS.test(reason))
@@ -2228,7 +2231,7 @@ export const webScenarioSteps = (
                     ok: true,
                     note: [
                       ...note,
-                      `no selected scenario runs on ${platform}; the daily run on Linux covers them`,
+                      `nothing ran: every selected scenario is skipped on ${platform}`,
                     ],
                   }
                 : { ...result, note },

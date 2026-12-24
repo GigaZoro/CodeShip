@@ -178,10 +178,13 @@ const holdSharedWriteLock = (database: string) =>
   });
 
 // A fixture's whole check:changed run starts node, git and Vite+ several times over and can take 30 s on a
-// loaded machine. Each run is killed past the project's test timeout, and since a run blocks the worker,
-// which checks a test's timeout only after it returns, the file's timeout covers the most runs a case makes.
-const CHECK_RUN_MS = isWindowsHost ? 180_000 : 60_000;
+// loaded machine. The limit that kills a run only catches a hang, so it stays far above that: a Mac that
+// stalled for minutes took two runs past 60 s. Since a run blocks the worker, which checks a test's timeout
+// only after it returns, the file's timeout covers the most runs a case makes.
+const CHECK_RUN_MS = 180_000;
 const MAX_CHECK_RUNS = 4;
+// The root vite.config.ts's testTimeout, which cases that make no whole run keep.
+const PROJECT_TEST_MS = isWindowsHost ? 180_000 : 60_000;
 // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Cases run whole check:changed processes to completion one after another, not a hidden wait.
 vi.setConfig({ testTimeout: MAX_CHECK_RUNS * CHECK_RUN_MS });
 let caseTimeoutMs = 0;
@@ -220,7 +223,7 @@ it("countCheckRun_moreRunsThanTheTimeoutCovers_failsBeforeTheRun", () => {
 });
 
 // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Restores the project's limit for the cases here, which make no whole check run.
-describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
+describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
   it.each([
     ["apps/web/src/components/chat/TimelineWorkGroupRows.tsx", true],
     ["apps/web/src/components/sidebar/SidebarThreadRow.tsx", true],
@@ -2762,8 +2765,17 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
       assert.isTrue(passed.ok);
       assert.deepStrictEqual(passed.note, [
         `${file}: changed`,
-        "no selected scenario runs on darwin; the daily run on Linux covers them",
+        "nothing ran: every selected scenario is skipped on darwin",
       ]);
+      // In a terminal the step asks for colors, and e2e puts them between the words it is matched by.
+      const colored = skipped
+        .replace(
+          "NO_TESTS (collection)\n",
+          "NO_TESTS\x1b[22m\x1b[2m (collection)\x1b[22m\n\x1b[31m",
+        )
+        .replace(" to allow this\n", " to allow this\x1b[39m\n");
+      assert.notEqual(colored, skipped);
+      assert.isTrue((yield* result("darwin", colored)).ok);
       const skippedFirst = collected(
         "1 skipped with test.skip, 153 file not selected by a positional argument",
       );
