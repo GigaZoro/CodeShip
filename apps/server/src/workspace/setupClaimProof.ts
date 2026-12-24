@@ -12,12 +12,14 @@ import {
   processStartTimeCommand,
 } from "@t3tools/shared/processStartTime";
 import { windowsProcessTreeRunningArgs } from "@t3tools/shared/windowsProcessTreeScript";
+import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { hasWindowsEnvMarkerProcess } from "../process/windowsFolderHolders.ts";
+import { releaseDigest } from "./WorktreeOwnershipStore.ts";
 
 const SETUP_RUNNING_PREFIX = "running:";
 const SETUP_SETTLED_PREFIX = "settled:";
@@ -27,6 +29,7 @@ const SetupProcessProofSchema = Schema.Struct({
   v: Schema.Literal(1),
   token: Schema.String.check(Schema.isMinLength(1)),
   host: Schema.String.check(Schema.isMinLength(1)),
+  machine: Schema.optional(Schema.NullOr(Schema.String.check(Schema.isMinLength(1)))),
   pid: Schema.NullOr(
     Schema.Int.check(Schema.isBetween({ minimum: 1, maximum: Number.MAX_SAFE_INTEGER })),
   ),
@@ -203,6 +206,54 @@ const PROC_SCAN_TIMEOUT = "10 seconds";
 
 // Null where the entry is gone or closed to this user, as many processes are.
 const orNull = <A>(read: Promise<A>) => read.catch(() => null);
+
+const MACHINE_ID_TIMEOUT_MS = 5_000;
+
+const readToolOutput = (command: string, args: ReadonlyArray<string>, env: NodeJS.ProcessEnv) =>
+  Effect.callback<string>((resume) => {
+    const child = NodeChildProcess.execFile(
+      command,
+      args,
+      { env, timeout: MACHINE_ID_TIMEOUT_MS, windowsHide: true, maxBuffer: 256 * 1024 },
+      (error, stdout) => resume(Effect.succeed(error ? "" : stdout)),
+    );
+    return Effect.sync(() => {
+      child.kill();
+    });
+  });
+
+/**
+ * A digest of the id the OS keeps for this machine, or null where it has none. A rename or another network changes the
+ * hostname while a setup runs, so the hostname alone would hold its claim for good.
+ */
+const readMachineId = Effect.gen(function* () {
+  const platform = yield* HostProcess.Platform;
+  const env = yield* HostProcess.Environment;
+  let id: string | undefined;
+  if (platform === "linux") {
+    const files = ["/etc/machine-id", "/var/lib/dbus/machine-id"];
+    const [systemd, dbus] = yield* Effect.promise(() =>
+      Promise.all(files.map((file) => orNull(NodeFSP.readFile(file, "utf8")))),
+    );
+    id = systemd?.trim() || dbus?.trim();
+  } else if (platform === "darwin") {
+    const args = ["-rd1", "-c", "IOPlatformExpertDevice"];
+    const device = yield* readToolOutput("/usr/sbin/ioreg", args, env);
+    id = /"IOPlatformUUID" = "([^"]+)"/.exec(device)?.[1];
+  } else if (platform === "win32") {
+    const key = String.raw`HKLM\SOFTWARE\Microsoft\Cryptography`;
+    const args = ["query", key, "/v", "MachineGuid", "/reg:64"];
+    const value = yield* readToolOutput(windowsSystem32Path(env, "reg.exe"), args, env);
+    id = /MachineGuid\s+REG_SZ\s+(\S+)/.exec(value)?.[1];
+  }
+  return id ? releaseDigest(`setup-claim-machine\0${id}`) : null;
+});
+
+/** Without an id on both sides only the hostname tells machines apart. */
+const recordedOnThisMachine = Effect.fnUntraced(function* (proof: SetupProcessProof) {
+  const machine = proof.machine ? yield* readMachineId : null;
+  return machine === null ? proof.host === NodeOS.hostname() : proof.machine === machine;
+});
 
 /** Whether `matches` finds a process, or "unknown" when the processes cannot be listed in time. */
 const findLinuxProcess = (matches: (pid: string) => Promise<boolean>) =>
@@ -476,12 +527,14 @@ const checkMacosWorktreeHolders = Effect.fnUntraced(function* (
 
 export interface SetupProcessProbeShape {
   readonly hostname: () => string;
+  readonly machineId: Effect.Effect<string | null>;
   readonly captureStartTime: (pid: number) => Effect.Effect<string | null>;
   readonly checkStopped: (proof: SetupProcessProof) => Effect.Effect<SetupProcessCheckResult>;
 }
 
 const defaultSetupProcessProbe: SetupProcessProbeShape = {
   hostname: () => NodeOS.hostname(),
+  machineId: readMachineId,
   captureStartTime: Effect.fn("SetupProcessProbe.captureStartTime")(function* (pid: number) {
     const platform = yield* HostProcess.Platform;
     const hostEnv = yield* HostProcess.Environment;
@@ -494,7 +547,7 @@ const defaultSetupProcessProbe: SetupProcessProbeShape = {
     return result.status === "ok" ? result.startTime : null;
   }),
   checkStopped: Effect.fn("SetupProcessProbe.checkStopped")(function* (proof: SetupProcessProof) {
-    if (proof.host !== NodeOS.hostname()) return "unknown";
+    if (!(yield* recordedOnThisMachine(proof))) return "unknown";
     if (proof.pid === null || !Number.isSafeInteger(proof.pid) || proof.pid <= 1) {
       return "unknown";
     }
