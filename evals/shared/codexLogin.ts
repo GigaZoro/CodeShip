@@ -10,14 +10,19 @@ import * as Schema from "effect/Schema";
 import { type ChildProcess, ChildProcessSpawner } from "effect/process";
 import { openAiConnection } from "./openAiConnection.ts";
 
-const DEFAULT_HOME = "~/.codex";
+/** The Codex home whose login the evals use. */
+export interface CodexLoginHome {
+  /** How messages name it. */
+  readonly name: string;
+  readonly directory: string;
+}
 
-/** The Codex home whose login the evals use, as their messages name it. */
-export const codexLoginHome = (codexHome: string | undefined) => codexHome || DEFAULT_HOME;
-
-/** The folder of a home from `codexLoginHome`. */
-export const codexHomeDirectory = (home: string) =>
-  home === DEFAULT_HOME ? NodePath.join(NodeOS.homedir(), ".codex") : home;
+/** The home that codex uses for this `CODEX_HOME`. Codex does not expand a `~`, so the full path shows one that is left. */
+export const codexLoginHome = (codexHome: string | undefined): CodexLoginHome => {
+  if (!codexHome) return { name: "~/.codex", directory: NodePath.join(NodeOS.homedir(), ".codex") };
+  const directory = NodePath.resolve(codexHome);
+  return { name: directory, directory };
+};
 
 /** A start error that Node threw, by its code: the spawner's own error holds only those Node reports. */
 class CodexStartError extends Schema.TaggedError<CodexStartError>()("CodexStartError", {
@@ -56,29 +61,30 @@ export class CodexLoginError extends Schema.TaggedError<CodexLoginError>()("Code
 }
 
 /** Codex reports no account in `home`. A model provider that takes no OpenAI sign-in hides one that is there. */
-export const noAccount = (home: string, requiresOpenaiAuth: boolean | null) =>
+export const noAccount = (home: CodexLoginHome, requiresOpenaiAuth: boolean | null) =>
   new CodexLoginError({
-    home,
+    home: home.name,
     reason:
       requiresOpenaiAuth === false
         ? "the model_provider in its config.toml takes no OpenAI sign-in. Set CODEX_HOME to a home without it"
-        : `it is signed out. Run codex login with CODEX_HOME set to ${home}`,
+        : `it is signed out. Run codex login with CODEX_HOME set to ${home.name}`,
   });
 
 /** The connection that the login in `home` gives, from its answer to `getAuthStatus`. */
 export const codexLoginConnection = Effect.fn("evals.codexLoginConnection")(function* (
-  home: string,
+  home: CodexLoginHome,
   auth: Parameters<typeof openAiConnection>[0] & { readonly requiresOpenaiAuth: boolean | null },
 ) {
   if (!auth.authToken) return yield* noAccount(home, auth.requiresOpenaiAuth);
   const connection = yield* Effect.try({
     try: () => openAiConnection(auth),
     // The parser's error quotes the token, so it is dropped.
-    catch: () => new CodexLoginError({ home, reason: "its token names no ChatGPT account" }),
+    catch: () =>
+      new CodexLoginError({ home: home.name, reason: "its token names no ChatGPT account" }),
   });
   if (connection) return connection;
   return yield* new CodexLoginError({
-    home,
+    home: home.name,
     reason: `the evals do not support its sign-in method, ${String(auth.authMethod)}`,
   });
 });
@@ -89,7 +95,7 @@ const isCodexStartError = Schema.is(CodexStartError);
 const notStarted = (why: string) =>
   `codex could not be started (${why}). Check CODEX_BIN, or the codex on your PATH`;
 
-const reasonOf = (home: string, error: unknown): string => {
+const reasonOf = (home: CodexLoginHome, error: unknown): string => {
   if (Cause.isTimeoutError(error)) return "codex did not answer within 20 seconds";
   if (error instanceof PlatformError.PlatformError)
     return error.reason._tag === "NotFound"
@@ -97,7 +103,7 @@ const reasonOf = (home: string, error: unknown): string => {
       : notStarted(error.reason._tag);
   if (isCodexStartError(error)) return notStarted(error.code);
   // Codex refuses a home that does not exist, except its default one.
-  if (!NodeFS.existsSync(codexHomeDirectory(home)))
+  if (!NodeFS.existsSync(home.directory))
     return "that folder does not exist. Create it, then run codex login with CODEX_HOME set to it";
   // The tag alone: the text of these errors can hold what codex printed or answered.
   const tag = error instanceof Error ? error.name : "unknown error";
@@ -105,13 +111,13 @@ const reasonOf = (home: string, error: unknown): string => {
 };
 
 /** Runs `read` on the Codex login in `home`. Every failure names that home and the reason. */
-export const readCodexLogin = <A, E, R>(home: string, read: Effect.Effect<A, E, R>) =>
+export const readCodexLogin = <A, E, R>(home: CodexLoginHome, read: Effect.Effect<A, E, R>) =>
   read.pipe(
     // Sign-in's 15 seconds plus the usage read's own 5, so a slow read cannot cost the sign-in.
     Effect.timeout("20 seconds"),
     Effect.mapError((error) =>
       isCodexLoginError(error)
         ? error
-        : new CodexLoginError({ home, reason: reasonOf(home, error) }),
+        : new CodexLoginError({ home: home.name, reason: reasonOf(home, error) }),
     ),
   );

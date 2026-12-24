@@ -9,6 +9,7 @@ import {
 } from "../../apps/server/src/provider/codexUsageLimits.ts";
 import {
   codexLoginConnection,
+  type CodexLoginHome,
   codexLoginHome,
   readCodexLogin,
   startCodexAppServer,
@@ -62,7 +63,7 @@ export function selectEvalProvider(input: {
 }
 
 const readCodexConnection = Effect.fn("evals.readCodexConnection")(
-  function* (login: string) {
+  function* (login: CodexLoginHome) {
     const child = yield* startCodexAppServer(
       yield* Config.String("CODEX_BIN").pipe(Config.withDefault("codex")),
       [],
@@ -96,10 +97,10 @@ const readCodexConnection = Effect.fn("evals.readCodexConnection")(
       if (blocked)
         return yield* Effect.die(
           new Error(
-            `The Codex login in ${login} is ${blocked}. Set CODEX_HOME to a Codex home whose login has usage left.`,
+            `The Codex login in ${login.name} is ${blocked}. Set CODEX_HOME to a Codex home whose login has usage left.`,
           ),
         );
-      return { ...connection, login };
+      return { ...connection, login: login.name };
     }).pipe(Effect.provide(CodexClient.layerChildProcess(child)));
   },
   Effect.scoped,

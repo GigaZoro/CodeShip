@@ -7,7 +7,7 @@ import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { codexSubscription } from "./codexSubscription.ts";
 import { writeFakeAppServer } from "./fakeCodexAppServer.ts";
 
-const HOME = "/homes/eval-login";
+const HOME = NodePath.resolve("/homes/eval-login");
 let directory: string;
 beforeEach(() => {
   directory = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "eval-subscription-"));
@@ -52,6 +52,19 @@ it("uses codex's default home when CODEX_HOME is empty", async () => {
   await expect(connect()).rejects.toThrow(
     "The Codex login in ~/.codex cannot be used: it is signed out.",
   );
+});
+
+it("gives codex the folder it names when no shell expanded the ~ in CODEX_HOME", async () => {
+  vi.stubEnv("CODEX_HOME", "~/.codex");
+  NodeFS.writeFileSync(
+    NodePath.join(directory, "app-server"),
+    'require("node:fs").writeFileSync("home", process.env.CODEX_HOME);',
+  );
+  const home = NodePath.resolve("~/.codex");
+  await expect(connect()).rejects.toThrow(
+    `The Codex login in ${home} cannot be used: that folder does not exist.`,
+  );
+  expect(NodeFS.readFileSync(NodePath.join(directory, "home"), "utf8")).toBe(home);
 });
 
 it.skipIf(isWindowsHost)("points at CODEX_BIN when it names a file as a folder", async () => {

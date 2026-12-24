@@ -135,7 +135,7 @@ it("stops a Codex login whose usage is exhausted or not allowed, naming the rese
 });
 
 describe("a Codex login that cannot be used", () => {
-  const HOME = "/homes/eval-login";
+  const HOME = NodePath.resolve("/homes/eval-login");
   const directories: Array<string> = [];
   afterEach(() => {
     for (const directory of directories.splice(0))
@@ -225,6 +225,18 @@ describe("a Codex login that cannot be used", () => {
     ),
   );
 
+  it.live.each(["~/.codex", "homes/eval-login"])(
+    "names the folder that codex reads for CODEX_HOME=%s, which no shell expanded",
+    (home) =>
+      Effect.gen(function* () {
+        const messages = yield* stops("codex", home);
+        expectReason(messages, "that folder does not exist.", NodePath.resolve(home));
+      }).pipe(
+        running((directory) => writeExitingAppServer(directory, "secret stderr")),
+        Effect.provide(NodeServices.layer),
+      ),
+  );
+
   it.live.each([
     ["exits", writeExitingAppServer, "CodexAppServerProcessExitedError"],
     ["answers with an error", writeRefusingAppServer, "CodexAppServerRequestError"],
@@ -240,15 +252,26 @@ describe("a Codex login that cannot be used", () => {
     ),
   );
 
-  it.live("points at CODEX_BIN when codex cannot be started", () =>
+  it.effect("points at CODEX_BIN when codex cannot be started", () =>
     Effect.gen(function* () {
-      const messages = yield* stops(temporaryDirectory());
-      for (const message of messages)
-        assert.match(
-          message,
-          /cannot be used: codex could not be started \(\w+\)\. Check CODEX_BIN/,
-        );
-    }).pipe(Effect.provide(NodeServices.layer)),
+      expectReason(
+        yield* stops(),
+        "codex could not be started (PermissionDenied). Check CODEX_BIN, or the codex on your PATH",
+      );
+    }).pipe(
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() =>
+          Effect.fail(
+            PlatformError.systemError({
+              _tag: "PermissionDenied",
+              module: "test",
+              method: "spawn",
+            }),
+          ),
+        ),
+      ),
+    ),
   );
 
   it.effect("points at CODEX_BIN when Node throws the start error", () =>

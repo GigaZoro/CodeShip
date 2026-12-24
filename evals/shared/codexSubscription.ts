@@ -4,7 +4,6 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
 import * as Codex from "../../packages/effect-codex-app-server/src/client.ts";
 import {
-  codexHomeDirectory,
   codexLoginConnection,
   CodexLoginError,
   codexLoginHome,
@@ -58,7 +57,7 @@ function withCodex<A, E>(
 export async function codexSubscription(cwd: string, options: CodexEvalOptions) {
   const loginHome = codexLoginHome(process.env.CODEX_HOME);
   const notSubscription = new CodexLoginError({
-    home: loginHome,
+    home: loginHome.name,
     reason: "it is not a ChatGPT subscription login",
   });
   const source = Effect.gen(function* () {
@@ -82,7 +81,7 @@ export async function codexSubscription(cwd: string, options: CodexEvalOptions) 
     };
   });
   const credentials = await Effect.runPromise(
-    readCodexLogin(loginHome, withCodex(options, codexHomeDirectory(loginHome), cwd, source)),
+    readCodexLogin(loginHome, withCodex(options, loginHome.directory, cwd, source)),
   );
 
   return {
