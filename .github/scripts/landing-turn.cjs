@@ -2633,11 +2633,15 @@ async function reserveLanding(cwd, claims, statfs = fs.statfsSync) {
       rollbackBytes: (other?.rollbackBytes ?? 0) + estimate.rollbackBytes,
     });
   };
+  // A partial clone lacks some file versions, and Git before 2.36 the format. Neither is worth a fetch or a refusal.
   const tree = git(cwd, ["ls-tree", "-r", "--format=%(objectsize)", "HEAD"], {
     timeoutMs: LEASE_CALL_MS,
+    allowFailure: true,
     env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
   });
-  const checkout = estimateCheckoutBytes(tree.stdout);
+  const checkout = tree.ok
+    ? estimateCheckoutBytes(tree.stdout)
+    : workspaceDemand("checkout").peakBytes;
   add(common, workspaceDemand("metadata"));
   add(cwd, workspaceDemand("restore", 1, checkout, checkout));
   const install = fs.existsSync(path.join(cwd, LOCKFILE))
