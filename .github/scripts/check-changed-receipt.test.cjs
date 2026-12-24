@@ -458,6 +458,7 @@ test("sweeps stale check-changed temp entries older than 24h while sparing fresh
       "t3-check-changed-index-old",
       "t3-check-changed-tests-old",
       "t3-check-changed-objects-old",
+      "t3-check-promotion-old",
       "t3-patch-check-old",
       "t3-cct-old",
       "t3-ccs-old",

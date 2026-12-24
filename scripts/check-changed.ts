@@ -194,6 +194,14 @@ export const defaultConcurrency = (cores: number, availableBytes: number) =>
 const SLOT_POLL_INTERVAL = "1 second";
 const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
 const CHECK_FAIL_FAST_ENV = "CHECK_CHANGED_FAIL_FAST";
+const CHECK_PROMOTION_FILE_ENV = "CHECK_CHANGED_PROMOTION_FILE";
+// Every variable that is this run's own, in upper case.
+const RUN_SCOPED_ENV: ReadonlyArray<string> = [
+  CHECK_METRICS_FILE_ENV,
+  CHECK_FAIL_FAST_ENV,
+  CHECK_PROMOTION_FILE_ENV,
+  "T3_WINDOWS_CHECK_PART",
+];
 const CHECK_METRICS_SCHEMA = 1;
 
 // Unsets run-scoped control vars (in any case variant) in spawned child environments so per-run
@@ -204,14 +212,10 @@ const clearMetricsEnv = (
   const env: Record<string, string | undefined> = {
     [CHECK_METRICS_FILE_ENV]: undefined,
     [CHECK_FAIL_FAST_ENV]: undefined,
+    [CHECK_PROMOTION_FILE_ENV]: undefined,
   };
   for (const key of Object.keys(source)) {
-    if (
-      [CHECK_METRICS_FILE_ENV, CHECK_FAIL_FAST_ENV, "T3_WINDOWS_CHECK_PART"].includes(
-        key.toUpperCase(),
-      )
-    )
-      env[key] = undefined;
+    if (RUN_SCOPED_ENV.includes(key.toUpperCase())) env[key] = undefined;
   }
   return env;
 };
@@ -247,26 +251,30 @@ const compareWaiterMarker = (left: WaiterMarkerKey, right: WaiterMarkerKey) =>
   left.sequence - right.sequence ||
   (left.name < right.name ? -1 : left.name > right.name ? 1 : 0);
 
+const monotonicMs = Clock.monotonicTimeNanos.pipe(Effect.map((nanos) => Number(nanos) / 1e6));
+
 // Every run sharing `directory` draws from this budget. A slot is an open exclusive
 // transaction on its file, which the OS releases when the process exits, killed or not.
 // Open the files only through SQLite: closing any other handle drops this process's lock.
 const sharedBudget = (
   directory: string,
   size: number,
-  landing: boolean,
+  startsUnderTurn: boolean,
   platform: NodeJS.Platform,
 ) => {
+  let landing = startsUnderTurn;
   const files = Array.from({ length: size }, (_, index) =>
     NodePath.join(directory, `slot-${index}.sqlite`),
   );
   let holding = 0;
   let announced = false;
   let totalSlotWaitMs = 0;
+  let turnSlotWaitMs = 0;
   let waitStartedAt: number | undefined;
   // Completed when this run frees slots, so its next step starts without waiting for a poll.
   let freed = Deferred.makeUnsafe<void>();
 
-  const startWait = Clock.currentTimeMillis.pipe(
+  const startWait = monotonicMs.pipe(
     Effect.map((now) => {
       if (holding === 0 && waitStartedAt === undefined) {
         waitStartedAt = now;
@@ -274,12 +282,16 @@ const sharedBudget = (
     }),
   );
 
-  const flushWait = Clock.currentTimeMillis.pipe(
+  const countWait = (now: number) => {
+    if (waitStartedAt === undefined) return;
+    const elapsed = now - waitStartedAt;
+    totalSlotWaitMs += elapsed;
+    if (landing) turnSlotWaitMs += elapsed;
+  };
+  const flushWait = monotonicMs.pipe(
     Effect.map((now) => {
-      if (waitStartedAt === undefined) return;
-      const elapsed = now - waitStartedAt;
+      countWait(now);
       waitStartedAt = undefined;
-      if (elapsed > 0) totalSlotWaitMs += elapsed;
     }),
   );
 
@@ -537,6 +549,17 @@ const sharedBudget = (
       }
     }).pipe(Effect.ensuring(flushWait.pipe(Effect.andThen(Effect.sync(unmarkWaiter)))));
   });
+  /** The landing turn reached this running check: its steps now wait for no other run, and no other run starts one. */
+  const promote = Effect.gen(function* () {
+    const now = yield* monotonicMs;
+    countWait(now);
+    if (waitStartedAt !== undefined) waitStartedAt = now;
+    landing = true;
+    // Marked here, not at the next step: every step may hold its slots already.
+    while (!(yield* Effect.try({ try: markLanding, catch: String }))) {
+      yield* Effect.sleep(SLOT_POLL_INTERVAL);
+    }
+  });
   const close = () => {
     try {
       unmarkLanding();
@@ -544,7 +567,15 @@ const sharedBudget = (
       unmarkWaiter();
     }
   };
-  return { take, close, flushWait, slotWaitMs: () => totalSlotWaitMs };
+  return {
+    take,
+    promote,
+    close,
+    flushWait,
+    slotWaitMs: () => totalSlotWaitMs,
+    /** The part of `slotWaitMs` waited under the landing turn; undefined for a run the turn never reached. */
+    turnSlotWaitMs: () => (landing ? turnSlotWaitMs : undefined),
+  };
 };
 
 export type Outcome = "pass" | "FAIL" | "TIMEOUT" | "STOPPED";
@@ -716,11 +747,15 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     // Set for the run that holds main's landing turn: other runs start no step until it ends,
     // and its first failing step stops the rest.
     readonly landing?: boolean;
+    // The landing command creates this file when its turn reaches a check that already runs. From then on
+    // the run takes slots as `landing` does; how it stops after a failure stays as it started.
+    readonly promotionFile?: string | undefined;
     // Stops remaining slowTest steps on the first slowTest FAIL or TIMEOUT without claiming
     // landing-turn slot priority or interrupting static checks.
     readonly failFast?: boolean;
-    // Called once when the run ends with cumulative milliseconds waited while holding zero slots.
-    readonly onSlotWaitMs?: (ms: number) => void;
+    // Called once when the run ends with cumulative milliseconds waited while holding zero slots, and
+    // how many of them passed under the landing turn when the run had it.
+    readonly onSlotWaitMs?: (ms: number, underTurnMs: number | undefined) => void;
   },
 ) {
   const stopped = yield* Deferred.make<void>();
@@ -743,7 +778,16 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   const slowTestCount = steps.filter((candidate) => candidate.slowTest).length;
   const stopSignalFor = (step: Step<R>) =>
     options.landing ? stopped : step.slowTest ? slowStopped : undefined;
-  return yield* Effect.forEach(
+  const { promotionFile } = options;
+  const promotion =
+    promotionFile === undefined
+      ? Effect.never
+      : Effect.gen(function* () {
+          while (!NodeFS.existsSync(promotionFile)) yield* Effect.sleep(SLOT_POLL_INTERVAL);
+          yield* budget.promote;
+          return yield* Effect.never;
+        });
+  const run = Effect.forEach(
     steps,
     (step) => {
       const stopSignal = stopSignalFor(step);
@@ -869,7 +913,8 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
       );
     },
     { concurrency: "unbounded" },
-  ).pipe(
+  );
+  return yield* Effect.raceFirst(run, promotion).pipe(
     Effect.ensuring(
       budget.flushWait.pipe(
         Effect.andThen(
@@ -877,7 +922,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
             try {
               budget.close();
             } finally {
-              options.onSlotWaitMs?.(budget.slotWaitMs());
+              options.onSlotWaitMs?.(budget.slotWaitMs(), budget.turnSlotWaitMs());
             }
           }),
         ),
@@ -914,6 +959,7 @@ const encodeCheckMetrics = Schema.encodeEffect(
     Schema.Struct({
       schema: Schema.Number,
       slotWaitMs: Schema.Number,
+      turnSlotWaitMs: Schema.optional(Schema.Number),
       failedSteps: Schema.Array(FailedStep),
       checkMode: CheckMode,
       testCache: Schema.optional(TestCacheMetrics),
@@ -2476,7 +2522,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     readonly suites: ReadonlyArray<string>;
   },
   metrics: {
-    readonly onSlotWaitMs: (ms: number) => void;
+    readonly onSlotWaitMs: (ms: number, underTurnMs: number | undefined) => void;
     readonly slotWaitMs: () => number;
     readonly onFailedSteps: (steps: ReadonlyArray<FailedStep>) => void;
     readonly onCheckMode: (mode: CheckMode) => void;
@@ -2519,6 +2565,9 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     Option.getOrElse(yield* Config.option(Config.String(CHECK_FAIL_FAST_ENV)), () => "").trim() ===
       "1";
   metrics.onCheckMode(failFast ? "fail-fast" : "full");
+  const promotionFile = Option.getOrUndefined(
+    yield* Config.option(Config.String(CHECK_PROMOTION_FILE_ENV)),
+  );
   const concurrency = Option.getOrElse(
     yield* override("concurrency", input.concurrency, "CHECK_CHANGED_CONCURRENCY"),
     () =>
@@ -2580,6 +2629,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         timeoutSeconds: testStepMaxSeconds,
         slotDirectory: yield* hostBudgetDirectory(),
         landing,
+        promotionFile,
         failFast,
         onSlotWaitMs: metrics.onSlotWaitMs,
       },
@@ -3381,6 +3431,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     timeoutSeconds,
     slotDirectory,
     landing,
+    promotionFile,
     failFast,
     onSlotWaitMs: metrics.onSlotWaitMs,
   });
@@ -3502,11 +3553,13 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
     (value) => value.trim().length > 0,
   );
   let totalSlotWaitMs = 0;
+  let turnSlotWaitMs: number | undefined;
   let failedSteps: ReadonlyArray<FailedStep> = [];
   let checkMode: CheckMode = "full";
   let testCache: TestCacheMetrics | undefined;
-  const recordSlotWaitMs = (ms: number) => {
+  const recordSlotWaitMs = (ms: number, underTurnMs: number | undefined) => {
     if (Number.isFinite(ms) && ms > 0) totalSlotWaitMs += ms;
+    if (underTurnMs !== undefined) turnSlotWaitMs = (turnSlotWaitMs ?? 0) + underTurnMs;
   };
   const writeMetrics = Option.match(metricsFile, {
     onNone: () => Effect.void,
@@ -3517,6 +3570,7 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
         const payload = yield* encodeCheckMetrics({
           schema: CHECK_METRICS_SCHEMA,
           slotWaitMs: Math.round(totalSlotWaitMs),
+          ...(turnSlotWaitMs === undefined ? {} : { turnSlotWaitMs: Math.round(turnSlotWaitMs) }),
           failedSteps,
           checkMode,
           ...(testCache === undefined ? {} : { testCache }),

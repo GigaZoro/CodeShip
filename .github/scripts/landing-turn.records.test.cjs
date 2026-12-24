@@ -692,7 +692,7 @@ test("startLandingRecord.add accumulates positive phase durations, ignores inval
   );
 });
 
-test("land() accumulates inner check:changed slotWaitMs across preWaitCheck and underTurnCheck into landings.jsonl", async () => {
+test("land() accumulates inner check:changed slotWaitMs across preWaitCheck and underTurnCheck into landings.jsonl, and the part waited under the turn", async () => {
   const { root, origin, git, clone, commit } = setup();
   try {
     const dir = clone("lander");
@@ -703,7 +703,7 @@ test("land() accumulates inner check:changed slotWaitMs across preWaitCheck and 
       [
         'const fs = require("node:fs");',
         `const metricsPath = process.env[${JSON.stringify(CHECK_METRICS_FILE_ENV)}];`,
-        "if (metricsPath) fs.writeFileSync(metricsPath, JSON.stringify({ schema: 1, slotWaitMs: Number(process.argv[2]) }));",
+        "if (metricsPath) fs.writeFileSync(metricsPath, JSON.stringify({ schema: 1, slotWaitMs: Number(process.argv[2]), ...(process.env.T3_LANDING_TURN ? { turnSlotWaitMs: 300 } : {}) }));",
       ].join("\n"),
     );
     const noopInstall = `"${process.execPath}" -e "process.exit(0)"`;
@@ -731,6 +731,7 @@ test("land() accumulates inner check:changed slotWaitMs across preWaitCheck and 
     assert.equal(checkCalls, 2);
     const [landRecord] = recordsOf(dir);
     assert.equal(landRecord.phases.checkSlotWait, 2000);
+    assert.equal(landRecord.phases.turnSlotWait, 300);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

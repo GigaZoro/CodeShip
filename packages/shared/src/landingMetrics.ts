@@ -12,6 +12,7 @@ export const REPORTED_PHASES = [
   "leaseHold",
   "localSlotWait",
   "checkSlotWait",
+  "turnSlotWait",
   "testCachePublish",
   "rebase",
   "preWaitWindowsCheck",

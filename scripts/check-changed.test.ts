@@ -1324,6 +1324,154 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
       }),
   );
 
+  // A landing's speculative check started before its turn: it waits its place in line until the turn comes.
+  it.effect.each([
+    {
+      turn: "comes while it waits",
+      promoteAfterSeconds: 1,
+      order: ["holder", "speculative", "earlier"],
+      waited: { ms: 3000, underTurnMs: 1000 },
+    },
+    {
+      turn: "came before it started",
+      promoteAfterSeconds: 0,
+      order: ["holder", "speculative", "earlier"],
+      waited: { ms: 3000, underTurnMs: 3000 },
+    },
+    {
+      turn: "never comes",
+      promoteAfterSeconds: undefined,
+      order: ["holder", "earlier", "speculative"],
+      waited: { ms: 4000, underTurnMs: undefined },
+    },
+  ])(
+    "starts a speculative check's step in turn order when the landing turn $turn",
+    ({ promoteAfterSeconds, order, waited }) =>
+      Effect.gen(function* () {
+        const started: Array<string> = [];
+        const reported: Array<{ ms: number; underTurnMs: number | undefined }> = [];
+        const step = (name: string, seconds: number): Step<never> => ({
+          name,
+          run: () =>
+            Effect.gen(function* () {
+              started.push(name);
+              yield* Effect.sleep(`${seconds} seconds`);
+              return { ok: true, output: "" };
+            }),
+        });
+        const directory = yield* slotDirectory;
+        const promotionFile = NodePath.join(yield* slotDirectory, "turn");
+        const options = { concurrency: 1, timeoutSeconds: 60, slotDirectory: directory };
+        const holder = yield* runSteps([step("holder", 3)], options).pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        const earlier = yield* runSteps([step("earlier", 1)], options).pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        if (promoteAfterSeconds === 0) NodeFS.writeFileSync(promotionFile, "");
+        const speculative = yield* runSteps([step("speculative", 1)], {
+          ...options,
+          promotionFile,
+          onSlotWaitMs: (ms, underTurnMs) => reported.push({ ms, underTurnMs }),
+        }).pipe(Effect.forkChild);
+        for (let second = 0; second < 10; second++) {
+          yield* TestClock.adjust("1 second");
+          if (second + 1 === promoteAfterSeconds) NodeFS.writeFileSync(promotionFile, "");
+        }
+        yield* Effect.all([Fiber.join(holder), Fiber.join(earlier), Fiber.join(speculative)]);
+
+        assert.deepStrictEqual(started, order);
+        assert.deepStrictEqual(reported, [waited]);
+      }),
+  );
+
+  it.effect(
+    "starts no other run's step once the landing turn reaches a check whose steps already run",
+    () =>
+      Effect.gen(function* () {
+        const speculativeStarted = yield* Deferred.make<void>();
+        const finishSpeculative = yield* Deferred.make<void>();
+        const started: Array<string> = [];
+        const directory = yield* slotDirectory;
+        const promotionFile = NodePath.join(yield* slotDirectory, "turn");
+        const options = { concurrency: 2, timeoutSeconds: 60, slotDirectory: directory };
+        const speculative = yield* runSteps(
+          [
+            {
+              name: "speculative",
+              run: () =>
+                Deferred.succeed(speculativeStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(finishSpeculative)),
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          { ...options, promotionFile },
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(speculativeStarted);
+        // Another run's stale-marker check holds the marker as the turn comes, so the check asks again.
+        const checker = yield* Effect.acquireRelease(
+          Effect.sync(
+            () =>
+              new NodeSqlite.DatabaseSync(
+                NodePath.join(directory, `landing-wait-${process.pid}.sqlite`),
+              ),
+          ),
+          (db) => Effect.sync(() => db.isOpen && db.close()),
+        );
+        checker.exec("BEGIN EXCLUSIVE;");
+        NodeFS.writeFileSync(promotionFile, "");
+        yield* TestClock.adjust("1 second");
+        checker.close();
+        yield* TestClock.adjust("1 second");
+
+        const other = yield* runSteps(
+          [
+            {
+              name: "other",
+              run: () =>
+                Effect.sync(() => started.push("other")).pipe(Effect.as({ ok: true, output: "" })),
+            },
+          ],
+          options,
+        ).pipe(Effect.forkChild);
+        // A slot is free all along; the promoted check's marker alone keeps the other run waiting.
+        for (let second = 0; second < 5; second++) yield* TestClock.adjust("1 second");
+        assert.deepStrictEqual(started, []);
+
+        yield* Deferred.succeed(finishSpeculative, undefined);
+        yield* Fiber.join(speculative);
+        yield* TestClock.adjust("1 second");
+        yield* Fiber.join(other);
+        assert.deepStrictEqual(started, ["other"]);
+      }),
+  );
+
+  it.effect("leaves no marker behind when a check the landing turn reached is interrupted", () =>
+    Effect.gen(function* () {
+      const directory = yield* slotDirectory;
+      const promotionFile = NodePath.join(yield* slotDirectory, "turn");
+      const markers = () =>
+        NodeFS.readdirSync(directory)
+          .filter((name) => /^(?:landing-wait|waiter)-.*\.sqlite$/.test(name))
+          .map((name) => name.replace(/-.*/, ""));
+      const holder = yield* Effect.acquireRelease(
+        Effect.sync(() => new NodeSqlite.DatabaseSync(NodePath.join(directory, "slot-0.sqlite"))),
+        (db) => Effect.sync(() => db.close()),
+      );
+      holder.exec("BEGIN EXCLUSIVE;");
+      const speculative = yield* runSteps(
+        [{ name: "speculative", run: () => Effect.succeed({ ok: true, output: "" }) }],
+        { concurrency: 1, timeoutSeconds: 60, slotDirectory: directory, promotionFile },
+      ).pipe(Effect.forkChild);
+      yield* TestClock.adjust("100 millis");
+      NodeFS.writeFileSync(promotionFile, "");
+      yield* TestClock.adjust("1 second");
+      assert.include(markers(), "landing");
+
+      yield* Fiber.interrupt(speculative);
+      assert.deepStrictEqual(markers(), []);
+    }),
+  );
+
   it.effect("starts no other run's step until the run holding the landing turn ends", () =>
     Effect.gen(function* () {
       const landingStarted = yield* Deferred.make<void>();
@@ -3133,6 +3281,7 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
                 ![
                   "CHECK_CHANGED_METRICS_FILE",
                   "CHECK_CHANGED_FAIL_FAST",
+                  "CHECK_CHANGED_PROMOTION_FILE",
                   "T3_WINDOWS_CHECK_PART",
                 ].includes(key.toUpperCase()),
             ),
@@ -5288,23 +5437,27 @@ it("reports the failing node:test case in check metrics", () => {
   ]);
 });
 
-it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANGED_FAIL_FAST=1 while keeping it out of step environments and recording checkMode", () => {
+it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANGED_FAIL_FAST=1, takes the landing turn from CHECK_CHANGED_PROMOTION_FILE, keeps both out of step environments and records checkMode", () => {
   using project = launcherFixture();
   const metricsFile = NodePath.join(project.root, ".git", "fail-fast-metrics.json");
+  const promotionFile = NodePath.join(project.root, ".git", "turn");
+  NodeFS.writeFileSync(promotionFile, "");
   project.write(project.source, "export const value = 2;\n");
   project.write(
     "packages/example/example.test.ts",
     `import { expect, it } from "vite-plus/test";
-     it("never sees CHECK_CHANGED_FAIL_FAST", () => {
+     it("never sees the landing's variables", () => {
        expect(process.env.CHECK_CHANGED_FAIL_FAST).toBeUndefined();
+       expect(process.env.CHECK_CHANGED_PROMOTION_FILE).toBeUndefined();
      });`,
   );
   project.write(
     ".github/scripts/passing.test.cjs",
     `const { test } = require("node:test");
      const assert = require("node:assert/strict");
-     test("strips fail-fast env", () => {
+     test("strips the landing's env", () => {
        assert.equal(process.env.CHECK_CHANGED_FAIL_FAST, undefined);
+       assert.equal(process.env.CHECK_CHANGED_PROMOTION_FILE, undefined);
      });`,
   );
 
@@ -5312,6 +5465,7 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
   const passing = project.run("", "", project.source, ["--concurrency", "1"], {
     CHECK_CHANGED_FAIL_FAST: "1",
     CHECK_CHANGED_METRICS_FILE: metricsFile,
+    CHECK_CHANGED_PROMOTION_FILE: promotionFile,
     RUN_NODE_TESTS: "1",
   });
   expect(passing.status, passing.stdout + passing.stderr).toBe(0);
@@ -5319,12 +5473,18 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
   const vitestFinishedAt = passing.stdout.indexOf("> vp test (1 files)");
   expect(nodeFinishedAt).toBeGreaterThanOrEqual(0);
   expect(vitestFinishedAt).toBeGreaterThan(nodeFinishedAt);
-  expect(project.settings().every((settings) => !("CHECK_CHANGED_FAIL_FAST" in settings))).toBe(
-    true,
-  );
+  expect(
+    project
+      .settings()
+      .filter(
+        (settings) =>
+          "CHECK_CHANGED_FAIL_FAST" in settings || "CHECK_CHANGED_PROMOTION_FILE" in settings,
+      ),
+  ).toEqual([]);
   expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8"))).toEqual({
     schema: 1,
     slotWaitMs: 0,
+    turnSlotWaitMs: 0,
     failedSteps: [],
     checkMode: "fail-fast",
     testCache: { hits: 0, misses: 1, publishMs: expect.any(Number) },
