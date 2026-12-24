@@ -4,7 +4,7 @@ import { expect } from "e2e";
 import { test, WEB } from "./t3.ts";
 
 test(
-  "Edit from here keeps every dialog button inside the dialog in Portuguese (Brazil)",
+  "Edit from here keeps every dialog button inside the dialog in Ukrainian",
   WEB,
   async ({ t3, app, browser, screen }) => {
     const project = await t3.project("demo");
@@ -12,8 +12,8 @@ test(
 
     await t3.open("/settings/general");
     await screen.getByLabel("Language", { exact: true }).tap();
-    await screen.getByText("Português (Brasil)", { exact: true }).tap();
-    await screen.getByLabel("Idioma", { exact: true }).waitFor();
+    await screen.getByText("Українська", { exact: true }).tap();
+    await screen.getByLabel("Мова", { exact: true }).waitFor();
 
     await t3.open(thread);
     const composer = screen.getByRole("textbox");
@@ -21,11 +21,11 @@ test(
     await browser.keyboard.press("Enter");
 
     // The seeded message came from the CLI, so only the message sent here offers Edit from here.
-    const editFromHere = screen.getByRole("button", "Editar a partir daqui");
+    const editFromHere = screen.getByRole("button", "Редагувати звідси");
     await expect(editFromHere).toHaveCount(1, { timeout: 60_000 });
     await expect(editFromHere).toBeEnabled({ timeout: 60_000 });
     await editFromHere.tap();
-    await screen.getByText("Editar a partir daqui?", { exact: true }).waitFor();
+    await screen.getByText("Редагувати звідси?", { exact: true }).waitFor();
     // Measure and capture the settled dialog, not its entrance animation.
     await browser.evaluate(() => {
       const popup = document.querySelector('[data-slot="alert-dialog-popup"]');
@@ -52,11 +52,11 @@ test(
           .map((button) => button.textContent?.trim() ?? ""),
       };
     });
-    await app.screenshot("edit-from-here-dialog-in-portuguese");
+    await app.screenshot("edit-from-here-dialog-in-ukrainian");
     expect(footer?.labels, "The footer holds the three revert choices").toEqual([
-      "Cancelar",
-      "Reverter arquivos também",
-      "Reverter e manter as alterações",
+      "Скасувати",
+      "Редагувати й скасувати зміни файлів",
+      "Редагувати, зберегти файли",
     ]);
     expect(footer?.outside, "Every footer button sits inside the dialog").toEqual([]);
   },

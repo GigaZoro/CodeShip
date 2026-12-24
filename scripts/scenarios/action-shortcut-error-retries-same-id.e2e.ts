@@ -43,7 +43,15 @@ test(
 
     await browser.setViewport({ width: 1920, height: 1000 });
     await t3.open(thread);
-    await screen.getByRole("button", "Add project script", { exact: true }).tap();
+    const detailsToggle = screen.getByRole("button", "Toggle thread details panel");
+    await detailsToggle.waitFor({ timeout: 60_000 });
+    await detailsToggle.tap();
+    // Project scripts is off by default in T3.CodeShip's Essentials thread details preset.
+    await screen.getByRole("region", "Agent status").secondaryTap();
+    await screen.getByRole("menuitemcheckbox", "Project scripts").tap();
+    await browser.keyboard.press("Escape");
+    await screen.getByRole("button", /^Workspace and Git controls/).tap();
+    await screen.getByRole("button", "Add action", { exact: true }).tap();
     await browser.locator("#script-name").fill("Run smoke checks");
     await browser.locator("#script-command").fill("echo checks");
     await browser.locator("#script-keybinding").press("ControlOrMeta+Shift+7");
@@ -65,7 +73,7 @@ test(
     const actionId = firstActions[0]!.id;
     await save.tap();
     await editor.waitFor({ state: "hidden" });
-    await screen.getByRole("button", "Script actions", { exact: true }).tap();
+    await screen.getByRole("button", "More project actions", { exact: true }).tap();
     await screen
       .getByRole("menuitem", /^Run smoke checks/)
       .first()
