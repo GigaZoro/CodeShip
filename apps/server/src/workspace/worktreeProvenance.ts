@@ -62,23 +62,22 @@ const checkPublication = Effect.fn("WorktreeProvenance.checkPublication")(
       ...previous.stdout.split(/\r?\n/).filter(Boolean),
     ]);
     if (!remote) return tips.size === 0 ? { urlDigest: null } : null;
-    if (!/^[\w][\w.-]*$/.test(remote) || ![...tips].every((tip) => gitObjectIdPattern.test(tip)))
-      return null;
-
-    // A tracking ref can outlive the remote branch. Inspect the one destination that will
-    // receive the push, rejecting multiple push URLs or a separate fetch endpoint.
-    const fetch = yield* read(["remote", "get-url", "--", remote]);
+    if (![...tips].every((tip) => gitObjectIdPattern.test(tip))) return null;
     const push = yield* read(["remote", "get-url", "--push", "--all", "--", remote]);
+    if (!complete(push) || !push.stdout.trim()) return null;
+    const verified = { urlDigest: releaseDigest(push.stdout) };
+    if (!tips.size) return verified;
+
+    // A tracking ref can outlive the remote branch, so saved work is looked up at the one destination
+    // that will receive the push. ls-remote reads the fetch URL, so that must be the same one.
+    const fetch = yield* read(["remote", "get-url", "--", remote]);
     if (
       !complete(fetch) ||
-      !complete(push) ||
       !/^[^\r\n]+\r?\n$/.test(fetch.stdout) ||
-      fetch.stdout !== push.stdout
+      fetch.stdout !== push.stdout ||
+      !git.executeRemote
     )
       return null;
-    const verified = { urlDigest: releaseDigest(fetch.stdout) };
-    if (!tips.size) return verified;
-    if (!git.executeRemote) return null;
     const live = yield* git.executeRemote({
       operation: "WorktreeProvenance.checkDestination",
       cwd,
