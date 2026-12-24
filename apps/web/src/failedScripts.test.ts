@@ -51,8 +51,17 @@ const answers = {
 
 export default {
   cacheDir: "./cache",
-  // Only vite-plus finds vitest from here. Without this the page loads two copies of it.
-  optimizeDeps: { include: ["vite-plus > vitest", "vite-plus > vitest/internal/browser"] },
+  // Without these the page loads two copies of vitest.
+  optimizeDeps: {
+    include: [
+      // Only vite-plus finds vitest from here.
+      "vite-plus > vitest",
+      "vite-plus > vitest/internal/browser",
+      // What the setup files import. Vite's scan finds no file on another Windows drive.
+      "vite-plus/test",
+      "vite-plus/test/browser",
+    ],
+  },
   // The setup files are outside this folder.
   server: { fs: { strict: false } },
   plugins: [{
