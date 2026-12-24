@@ -1138,3 +1138,55 @@ export const calleeName = (sourceCode: SourceCode, callee: unknown) =>
       ? resolvePropertyName(sourceCode, expression.property)
       : getPropertyName(expression),
   );
+
+const MAX_PATH_DEPTH = 8;
+
+/** Which argument of a call names the path it returns: the last segment of a joined path, or the path it converts. */
+const PATH_ARGUMENT = new Map([
+  ["join", -1],
+  ["resolve", -1],
+  ["fileURLToPath", 0],
+  ["realpathSync", 0],
+  ["URL", 0],
+]);
+
+/** Whether a path expression, followed through `const` names, ends in text that `ending` matches. */
+export const pathEndsIn = (
+  sourceCode: SourceCode,
+  node: unknown,
+  ending: RegExp,
+  depth = 0,
+): boolean => {
+  if (depth > MAX_PATH_DEPTH) return false;
+  const resolved = resolveConstValue(sourceCode, node);
+  if (Option.isNone(resolved)) return false;
+  const expression = resolved.value;
+  switch (expression.type) {
+    case "Literal":
+      return typeof expression.value === "string" && ending.test(expression.value);
+    case "TemplateLiteral": {
+      const tail = expression.quasis.at(-1)?.value.cooked ?? "";
+      const last = expression.expressions.at(-1);
+      return tail === "" && last !== undefined
+        ? pathEndsIn(sourceCode, last, ending, depth + 1)
+        : ending.test(tail);
+    }
+    case "BinaryExpression":
+      return (
+        expression.operator === "+" && pathEndsIn(sourceCode, expression.right, ending, depth + 1)
+      );
+    case "CallExpression":
+    case "NewExpression": {
+      const at = Option.map(calleeName(sourceCode, expression.callee), (name) =>
+        PATH_ARGUMENT.get(name),
+      );
+      return (
+        Option.isSome(at) &&
+        at.value !== undefined &&
+        pathEndsIn(sourceCode, expression.arguments.at(at.value), ending, depth + 1)
+      );
+    }
+    default:
+      return false;
+  }
+};

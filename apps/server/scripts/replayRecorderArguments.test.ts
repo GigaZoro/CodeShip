@@ -156,7 +156,7 @@ describe("replay recorder arguments", () => {
               `@echo off\r\n"${NodePath.join(serverModules, ".bin", "bun.cmd")}" %*\r\n`,
             );
           } else {
-            NodeFS.symlinkSync(serverModules, NodePath.join(sandbox, "node_modules"), "junction");
+            NodeFS.symlinkSync(serverModules, NodePath.join(sandbox, "node_modules"));
           }
           for (const [entry, expected] of entries) {
             const result = dryRun(entry);

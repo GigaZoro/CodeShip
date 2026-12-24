@@ -1,13 +1,12 @@
 import { defineRule, type ESTree, type SourceCode } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
-import { calleeName, getPropertyName, resolveConstValue } from "../utils.ts";
+import { calleeName, getPropertyName, pathEndsIn, resolveConstValue } from "../utils.ts";
 
 const message =
   "Write a PowerShell script with writePowerShellScript from apps/server/src/process/powerShellScript.ts, which starts it with the UTF-8 BOM. Windows PowerShell 5.1 reads a script without one in the ANSI code page, so a folder or command text outside that page becomes another one.";
 
 const POWERSHELL_SCRIPT = /\.ps1$/i;
-const MAX_PATH_DEPTH = 8;
 
 /**
  * Where each call names the file it writes: a write's first argument, a rename's or copy's second,
@@ -30,45 +29,6 @@ const WRITTEN_FILE = new Map<string, number | string>([
   ["cpSync", 1],
   ["writeFileStringAtomically", "filePath"],
 ]);
-
-/** `path.join(...)` and `path.resolve(...)` name the file their last segment names. */
-const PATH_BUILDERS = new Set(["join", "resolve"]);
-
-/** Whether a path expression, followed through `const` names, ends in a `.ps1` file name. */
-const namesPowerShellScript = (sourceCode: SourceCode, node: unknown, depth = 0): boolean => {
-  if (depth > MAX_PATH_DEPTH) return false;
-  const resolved = resolveConstValue(sourceCode, node);
-  if (Option.isNone(resolved)) return false;
-  const expression = resolved.value;
-  switch (expression.type) {
-    case "Literal":
-      return typeof expression.value === "string" && POWERSHELL_SCRIPT.test(expression.value);
-    case "TemplateLiteral": {
-      const tail = expression.quasis.at(-1)?.value.cooked ?? "";
-      const last = expression.expressions.at(-1);
-      return tail === "" && last !== undefined
-        ? namesPowerShellScript(sourceCode, last, depth + 1)
-        : POWERSHELL_SCRIPT.test(tail);
-    }
-    case "BinaryExpression":
-      return (
-        expression.operator === "+" &&
-        namesPowerShellScript(sourceCode, expression.right, depth + 1)
-      );
-    case "CallExpression": {
-      const last = expression.arguments.at(-1);
-      return (
-        Option.exists(calleeName(sourceCode, expression.callee), (name) =>
-          PATH_BUILDERS.has(name),
-        ) &&
-        last !== undefined &&
-        namesPowerShellScript(sourceCode, last, depth + 1)
-      );
-    }
-    default:
-      return false;
-  }
-};
 
 const writtenFile = (sourceCode: SourceCode, call: ESTree.CallExpression, at: number | string) => {
   if (typeof at === "number") return call.arguments[at];
@@ -97,7 +57,7 @@ export default defineRule({
         const at = Option.isSome(name) ? WRITTEN_FILE.get(name.value) : undefined;
         if (at === undefined) return;
         const written = writtenFile(context.sourceCode, node, at);
-        if (written !== undefined && namesPowerShellScript(context.sourceCode, written)) {
+        if (written !== undefined && pathEndsIn(context.sourceCode, written, POWERSHELL_SCRIPT)) {
           context.report({ node: written, message });
         }
       },

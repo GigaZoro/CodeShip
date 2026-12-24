@@ -49,6 +49,7 @@ import noWallClockDuration from "./rules/no-wall-clock-duration.ts";
 import noWallClockInTests from "./rules/no-wall-clock-in-tests.ts";
 import noWildcardListenInTests from "./rules/no-wildcard-listen-in-tests.ts";
 import noWow64BinaryPath from "./rules/no-wow64-binary-path.ts";
+import noNodeModulesJunction from "./rules/no-node-modules-junction.ts";
 import noNodeFlagsForExecPath from "./rules/no-node-flags-for-exec-path.ts";
 import noCheckoutTempDirInTests from "./rules/no-checkout-temp-dir-in-tests.ts";
 import noDynamicCmd from "./rules/no-dynamic-cmd.ts";
@@ -116,6 +117,7 @@ export default definePlugin({
     "no-wall-clock-in-tests": noWallClockInTests,
     "no-wildcard-listen-in-tests": noWildcardListenInTests,
     "no-wow64-binary-path": noWow64BinaryPath,
+    "no-node-modules-junction": noNodeModulesJunction,
     "no-node-flags-for-exec-path": noNodeFlagsForExecPath,
     "no-checkout-temp-dir-in-tests": noCheckoutTempDirInTests,
     "no-dynamic-cmd": noDynamicCmd,
