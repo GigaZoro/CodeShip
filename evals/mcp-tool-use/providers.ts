@@ -1,7 +1,6 @@
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import { ChildProcessSpawner } from "effect/process";
 import * as CodexClient from "../../packages/effect-codex-app-server/src/client.ts";
 import {
   type CodexRateLimitSnapshot,
@@ -9,10 +8,10 @@ import {
   codexUsageLimitResetAt,
 } from "../../apps/server/src/provider/codexUsageLimits.ts";
 import {
-  codexAppServer,
   codexLoginConnection,
   codexLoginHome,
   readCodexLogin,
+  startCodexAppServer,
 } from "../shared/codexLogin.ts";
 import type { OpenAiConnection } from "../shared/openAiConnection.ts";
 
@@ -64,13 +63,10 @@ export function selectEvalProvider(input: {
 
 const readCodexConnection = Effect.fn("evals.readCodexConnection")(
   function* (login: string) {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const child = yield* spawner.spawn(
-      yield* codexAppServer(
-        yield* Config.String("CODEX_BIN").pipe(Config.withDefault("codex")),
-        [],
-        {},
-      ),
+    const child = yield* startCodexAppServer(
+      yield* Config.String("CODEX_BIN").pipe(Config.withDefault("codex")),
+      [],
+      {},
     );
     return yield* Effect.gen(function* () {
       const client = yield* CodexClient.CodexAppServerClient;

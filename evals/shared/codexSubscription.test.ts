@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "@effect/vitest";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { codexSubscription } from "./codexSubscription.ts";
 import { writeFakeAppServer } from "./fakeCodexAppServer.ts";
 
@@ -50,6 +51,15 @@ it("uses codex's default home when CODEX_HOME is empty", async () => {
   writeFakeAppServer(directory, { authMethod: null, authToken: null });
   await expect(connect()).rejects.toThrow(
     "The Codex login in ~/.codex cannot be used: it is signed out.",
+  );
+});
+
+it.skipIf(isWindowsHost)("points at CODEX_BIN when it names a file as a folder", async () => {
+  const file = NodePath.join(directory, "file");
+  NodeFS.writeFileSync(file, "");
+  vi.stubEnv("CODEX_BIN", NodePath.join(file, "codex"));
+  await expect(connect()).rejects.toThrow(
+    `The Codex login in ${HOME} cannot be used: codex could not be started (ENOTDIR). Check CODEX_BIN`,
   );
 });
 

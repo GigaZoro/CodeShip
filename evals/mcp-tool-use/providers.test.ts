@@ -251,6 +251,26 @@ describe("a Codex login that cannot be used", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("points at CODEX_BIN when Node throws the start error", () =>
+    Effect.gen(function* () {
+      const messages = yield* stops();
+      expectReason(
+        messages,
+        "codex could not be started (ENOTDIR). Check CODEX_BIN, or the codex on your PATH",
+      );
+      for (const message of messages) assert.notInclude(message, "secret");
+    }).pipe(
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make(() =>
+          Effect.callback(() => {
+            throw Object.assign(new Error("spawn secret ENOTDIR"), { code: "ENOTDIR" });
+          }),
+        ),
+      ),
+    ),
+  );
+
   it.live("says that codex was not found", () =>
     Effect.gen(function* () {
       const messages = yield* stops(NodePath.join(temporaryDirectory(), "codex"));

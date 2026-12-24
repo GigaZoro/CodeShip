@@ -2,16 +2,15 @@
 import * as NodeFS from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
-import { ChildProcessSpawner } from "effect/process";
 import * as Codex from "../../packages/effect-codex-app-server/src/client.ts";
 import {
-  codexAppServer,
   codexHomeDirectory,
   codexLoginConnection,
   CodexLoginError,
   codexLoginHome,
   noAccount,
   readCodexLogin,
+  startCodexAppServer,
 } from "./codexLogin.ts";
 
 export interface CodexEvalOptions {
@@ -29,19 +28,16 @@ function withCodex<A, E>(
 ) {
   const executable = process.env.CODEX_BIN ?? "codex";
   const operation = Effect.gen(function* () {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const env = Object.fromEntries(
       ["PATH", "HOME", "USERPROFILE", "SystemRoot", "TMPDIR", "TEMP", "LANG"]
         .map((key) => [key, process.env[key]] as const)
         .filter((entry): entry is readonly [string, string] => entry[1] !== undefined),
     );
-    const child = yield* spawner.spawn(
-      yield* codexAppServer(executable, ["--stdio", ...flags], {
-        cwd,
-        env: { ...env, CODEX_HOME: home },
-        extendEnv: false,
-      }),
-    );
+    const child = yield* startCodexAppServer(executable, ["--stdio", ...flags], {
+      cwd,
+      env: { ...env, CODEX_HOME: home },
+      extendEnv: false,
+    });
     return yield* Effect.gen(function* () {
       const client = yield* Codex.CodexAppServerClient;
       yield* client.request("initialize", {

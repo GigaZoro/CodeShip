@@ -7,7 +7,7 @@ import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
-import type { ChildProcess } from "effect/process";
+import { type ChildProcess, ChildProcessSpawner } from "effect/process";
 import { openAiConnection } from "./openAiConnection.ts";
 
 const DEFAULT_HOME = "~/.codex";
@@ -19,14 +19,30 @@ export const codexLoginHome = (codexHome: string | undefined) => codexHome || DE
 export const codexHomeDirectory = (home: string) =>
   home === DEFAULT_HOME ? NodePath.join(NodeOS.homedir(), ".codex") : home;
 
-/** The command that starts `codex app-server`, also where npm installed codex as a Windows batch file. */
-export const codexAppServer = Effect.fn("evals.codexAppServer")(function* (
+/** A start error that Node threw, by its code: the spawner's own error holds only those Node reports. */
+class CodexStartError extends Schema.TaggedError<CodexStartError>()("CodexStartError", {
+  code: Schema.String,
+}) {}
+
+const thrownCode = (cause: unknown) => {
+  if (!(cause instanceof Error)) return "unknown error";
+  return "code" in cause && typeof cause.code === "string" ? cause.code : cause.name;
+};
+
+/** Starts `codex app-server`, also where npm installed codex as a Windows batch file. */
+export const startCodexAppServer = Effect.fn("evals.startCodexAppServer")(function* (
   codex: string,
   flags: ReadonlyArray<string>,
   options: ChildProcess.CommandOptions,
 ) {
+  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const launch = yield* resolveSpawnCommand(codex, ["app-server", ...flags]);
-  return makeResolvedCommand(launch, { forceKillAfter: "1 second", ...options });
+  return yield* spawner
+    .spawn(makeResolvedCommand(launch, { forceKillAfter: "1 second", ...options }))
+    .pipe(
+      // Node throws some start errors, such as ENOTDIR, and they arrive as defects.
+      Effect.catchDefect((cause) => Effect.fail(new CodexStartError({ code: thrownCode(cause) }))),
+    );
 });
 
 /** Why the evals cannot use the Codex login in `home`. */
@@ -68,13 +84,18 @@ export const codexLoginConnection = Effect.fn("evals.codexLoginConnection")(func
 });
 
 const isCodexLoginError = Schema.is(CodexLoginError);
+const isCodexStartError = Schema.is(CodexStartError);
+
+const notStarted = (why: string) =>
+  `codex could not be started (${why}). Check CODEX_BIN, or the codex on your PATH`;
 
 const reasonOf = (home: string, error: unknown): string => {
   if (Cause.isTimeoutError(error)) return "codex did not answer within 20 seconds";
   if (error instanceof PlatformError.PlatformError)
     return error.reason._tag === "NotFound"
       ? "codex was not found. Put it on your PATH, or set CODEX_BIN to it"
-      : `codex could not be started (${error.reason._tag}). Check CODEX_BIN, or the codex on your PATH`;
+      : notStarted(error.reason._tag);
+  if (isCodexStartError(error)) return notStarted(error.code);
   // Codex refuses a home that does not exist, except its default one.
   if (!NodeFS.existsSync(codexHomeDirectory(home)))
     return "that folder does not exist. Create it, then run codex login with CODEX_HOME set to it";
