@@ -30,7 +30,9 @@ export const recordSyncDiskCalls = (prefix: string) =>
     Effect.sync(() => {
       const calls: string[] = [];
       // SQLite names a database by its real path, which the prefix does not match behind a link.
-      const spellings = [prefix, realPath(prefix)];
+      // Both spellings keep a closing separator, which leaves out a sibling with a longer name.
+      const closing = prefix.endsWith(NodePath.sep) ? NodePath.sep : "";
+      const spellings = [prefix, NodePath.join(realPath(prefix), closing)];
       const record = (name: string, target: unknown) => {
         const path = String(target);
         const spelling = spellings.find((start) => path.startsWith(start));
