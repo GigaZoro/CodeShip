@@ -633,7 +633,7 @@ describe("UsageLimitsPooled table", () => {
     }
   });
 
-  it("keeps all account windows and reset credits reachable at 360px", async () => {
+  it("shows a card per account and never a table at 360px", async () => {
     await page.viewport(360, 800);
     const container = document.createElement("div");
     const tableMounts: Element[] = [];
@@ -657,8 +657,20 @@ describe("UsageLimitsPooled table", () => {
     for (const box of screen.container.querySelectorAll("[data-slot='table-container']")) {
       expect(box.scrollWidth).toBeLessThanOrEqual(box.clientWidth);
     }
+    const session = screen
+      .getByRole("article", { name: "Alpha codex" })
+      .getByRole("button", { name: /^5-hour / });
+    await session.click();
+    await expect.element(page.getByRole("dialog", { name: "Alpha codex, 5-hour" })).toBeVisible();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(360);
+  });
 
-    for (const driver of MATRIX_DRIVERS) {
+  // One provider per case: all twelve accounts in one body outlast the time limit on a slow Windows runner.
+  it.each(MATRIX_DRIVERS)(
+    "keeps every %s account window and reset credit reachable at 360px",
+    async (driver) => {
+      await page.viewport(360, 800);
+      await using screen = await render(<MatrixLimits />);
       for (const name of MATRIX_NAMES) {
         const account = screen.getByRole("article", { name: `${name} ${driver}` });
         for (const window of MATRIX_WINDOWS) {
@@ -688,14 +700,8 @@ describe("UsageLimitsPooled table", () => {
         }
         await credits.click();
       }
-    }
-    const session = screen
-      .getByRole("article", { name: "Alpha codex" })
-      .getByRole("button", { name: /^5-hour / });
-    await session.click();
-    await expect.element(page.getByRole("dialog", { name: "Alpha codex, 5-hour" })).toBeVisible();
-    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(360);
-  });
+    },
+  );
 
   it.each(["light", "dark"])("has accessible narrow cards in the %s theme", async (theme) => {
     await page.viewport(360, 800);
