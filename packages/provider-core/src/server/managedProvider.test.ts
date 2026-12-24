@@ -1566,7 +1566,13 @@ describe("makeManagedServerProvider", () => {
           assert.strictEqual(yield* Ref.get(providerChecks), 1);
           assert.strictEqual(yield* Ref.get(usageChecks), 1);
           const sameAccount = yield* provider.getSnapshot;
-          assert.deepStrictEqual(sameAccount.usageLimits, updatedLimits);
+          assert.deepStrictEqual(sameAccount.usageLimits, {
+            ...updatedLimits,
+            windows: updatedLimits.windows.map((window) => ({
+              ...window,
+              observedAt: updatedLimits.checkedAt,
+            })),
+          });
           assert.strictEqual(sameAccount.auth.label, "Pro");
           yield* provider.refreshUsage!;
           const switched = yield* provider.getSnapshot;

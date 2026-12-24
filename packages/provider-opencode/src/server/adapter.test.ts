@@ -1400,6 +1400,7 @@ describe("OpenCodeAdapterV2", () => {
               get: async ({ sessionID }: { sessionID: string }) => ({
                 data: {
                   id: sessionID,
+                  directory: "/workspace",
                   time: { created: 1, updated: 1 },
                   ...(sessionID === "child" && foundChild ? { parentID: "root" } : {}),
                 },
