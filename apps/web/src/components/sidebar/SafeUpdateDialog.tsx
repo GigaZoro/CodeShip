@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { useAtomValue } from "@effect/atom-react";
 import type {
   OrchestrationV2RestartHoldCommand,
@@ -242,7 +243,7 @@ function ThreadGroup({
       {...(note !== undefined ? { note } : {})}
       entries={threads.map(({ environmentId, thread }) => ({
         key: `${environmentId}:${thread.id}`,
-        content: thread.title,
+        content: threadDisplayTitle(thread),
       }))}
     />
   );

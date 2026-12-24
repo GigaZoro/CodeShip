@@ -1,5 +1,6 @@
 import { recordFixClaim } from "../failures/contracts.ts";
 import { freezeTurnIdentities } from "../failures/turnIdentity.ts";
+import { peerReceivedResult } from "../peer/DelegateResultReceipt.ts";
 import { threadWork } from "@t3tools/contracts/orchestrationV2";
 import { AgentSessionSource } from "@t3tools/contracts/agentSessions";
 import { CODEX_WORKSPACE_ROUTING_FAILURE_CODE } from "../provider/CodexWorkspaceRouting.ts";
@@ -32,6 +33,7 @@ import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   AUTHENTICATION_FAILED_FAILURE_CODE,
   countOlderSettledFolders,
+  currentParkedWork,
   IDLE_COMPACTION_TEXT,
   idleCompactionOf,
   isQueuedProviderThreadPlaceholder,
@@ -88,7 +90,7 @@ import {
   type OrchestrationV2UndeliveredResultSummary,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
+import { ScheduledTaskCapExemption, ScheduledTaskSchedule } from "@t3tools/contracts/scheduledTask";
 import { threadFolderKeyOf } from "@t3tools/contracts/threadFolders";
 import {
   isPullRequestReadyToLand,
@@ -282,6 +284,7 @@ export type ProjectionSignedOutCandidate = Pick<
   /** The run started a fresh session, which a resend keeps. */
   readonly freshContext?: true;
   readonly runtimeMode?: OrchestrationV2ThreadShell["runtimeMode"];
+  readonly worktreePath?: string | null;
   readonly message: Pick<
     OrchestrationV2ConversationMessage,
     "text" | "context" | "attachments" | "scheduledTaskId"
@@ -317,6 +320,7 @@ export type ProjectionLimitRecoveryCandidate = Pick<
   | "snoozedUntil"
 > & {
   readonly observationOnly?: true;
+  readonly worktreePath?: string | null;
   /** The thread's runtime mode, used to filter cross-provider Auto failover targets. */
   readonly runtimeMode?: OrchestrationV2ThreadShell["runtimeMode"];
   /** The account the limited run used; the thread may point elsewhere since. */
@@ -372,6 +376,8 @@ export interface ProjectionThreadGitWrites {
   readonly commands: ReadonlyArray<{ readonly input: string; readonly output: string }>;
   /** Where the thread's command tasks ran, whose own output stays in their log files. */
   readonly commandTaskFolders: ReadonlyArray<string>;
+  /** True when the command list hit GIT_WRITE_COMMANDS_LIMIT or any candidate row was malformed. */
+  readonly capped: boolean;
 }
 
 /**
@@ -449,6 +455,12 @@ export type ProjectionSettlementCandidate = Pick<
     readonly parentResultAt: DateTime.Utc | null;
     /** The parent is deleted, archived or settled, so a subagent settles with it. */
     readonly parentDone: boolean;
+    /** No chat up a subagent's delegation chain can still take its work. True for any other chat. */
+    readonly delegatorsDone: boolean;
+    /** The parent currently has an active run (or unreadable row), so parking waits. */
+    readonly parentActive: boolean;
+    /** The launching peer cryptographically confirmed this completed remote run's result. */
+    readonly peerResultConfirmed: boolean;
     /** Names that result by task and content, since a result can change under the same completedAt. */
     readonly parentResultKey: string | null;
     /** Latest user or MCP agent message; automatic server and provider wakes are excluded. */
@@ -1208,6 +1220,14 @@ export interface ProjectionStoreV2Shape {
   readonly hasDrainSender: (
     threadIds: ReadonlyArray<ThreadId>,
   ) => Effect.Effect<boolean, ProjectionStoreSetupError>;
+  /**
+   * How the schedule this chat works for is exempt from the repository cap: the one that sent the
+   * chat's latest started prompt from a person or a schedule. Null when a person sent it, or the
+   * schedule is not exempt.
+   */
+  readonly getScheduledCapExemption: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ScheduledTaskCapExemption | null, ProjectionStoreSetupError>;
   readonly getOpenCommandTasks: Effect.Effect<
     ReadonlyArray<ProjectionOpenCommandTask>,
     ProjectionStoreV2Error
@@ -1220,9 +1240,24 @@ export interface ProjectionStoreV2Shape {
   readonly getTurnCommandCheckouts: (
     threadId?: ThreadId,
   ) => Effect.Effect<ReadonlyArray<ProjectionTurnCommandCheckout>, ProjectionStoreV2Error>;
+  /**
+   * Where a thread between turns goes on working: the folders its newest finished run that started
+   * a command ran them in, and those a command was refused in since. Empty while a run is active.
+   */
+  readonly getThreadResumeCheckouts: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ReadonlyArray<string>, ProjectionStoreV2Error>;
   readonly getThreadGitWrites: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionThreadGitWrites, ProjectionStoreV2Error>;
+  /** The paths the thread's file changes wrote, moved-from paths included; sets `capped` on truncation or malformed rows. */
+  readonly getThreadEditedFiles: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ProjectionThreadEditedFiles, ProjectionStoreV2Error>;
+  /** The commands, command tasks and tool calls a thread recorded; sets `capped` on truncation or a row it cannot read. */
+  readonly getThreadScratchActivity: (
+    threadId: ThreadId,
+  ) => Effect.Effect<ProjectionScratchActivity, ProjectionStoreV2Error>;
   /** The revision the thread's latest worktree run started its worktree from, as the run named it. */
   readonly getThreadWorktreeBaseRef: (
     threadId: ThreadId,
@@ -1408,7 +1443,7 @@ export interface ProjectionStoreV2Shape {
   readonly canStartQueuedRun: (
     threadId: ThreadId,
   ) => Effect.Effect<boolean, ProjectionStoreV2Error>;
-  /** The thread's held queued runs a later completed run may release; not the repo-cap queue's. */
+  /** The thread's held queued runs, which a later completed run may release. */
   readonly getHeldQueuedRuns: (
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
@@ -2058,6 +2093,7 @@ type ShellThreadRow = {
   readonly forked_from_run_source_thread_id: string | null;
   readonly worktree_path: string | null;
   readonly latest_run_id: string | null;
+  readonly tail_run_id: string | null;
   readonly latest_run_status: string | null;
   readonly latest_run_requested_at: string | null;
   readonly latest_run_started_at: string | null;
@@ -2128,6 +2164,8 @@ type SettlementThreadRow = Pick<
   readonly parent_worktree_path: string | null;
   readonly parent_result_at: string | null;
   readonly parent_done: number;
+  readonly delegators_done: number;
+  readonly parent_active: number;
   readonly parent_result_task_id: string | null;
   readonly parent_result_text: string | null;
 };
@@ -2338,6 +2376,7 @@ const decodeContextHandoffPayload = Schema.decodeUnknownEffect(
 const decodeContextTransferPayload = Schema.decodeUnknownEffect(
   Schema.fromJsonString(OrchestrationV2ContextTransferJsonSchema),
 );
+const decodeCapExemption = Schema.decodeUnknownOption(ScheduledTaskCapExemption);
 const decodeFallbackModelSelectionsOption = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Array(ModelSelection)),
 );
@@ -2378,14 +2417,37 @@ function booleanInt(value: boolean): 0 | 1 {
 
 // A machine has a few dozen chats; the queue is read a page at a time and only its head starts.
 const MEMORY_ADMISSION_QUEUE_LIMIT = 200;
+export const EDITED_FILES_LIMIT = 500;
+export const SCRATCH_ACTIVITY_ITEMS_LIMIT = 500;
+export const ACTIVITY_TEXT_CHARS_MAX = 65_536;
+
+export interface ProjectionThreadEditedFiles {
+  readonly paths: ReadonlyArray<string>;
+  readonly capped: boolean;
+}
+
+export interface ProjectionScratchActivity {
+  readonly capped: boolean;
+  readonly commandExecutions: ReadonlyArray<{
+    readonly command: string;
+    readonly cwd: string | null;
+  }>;
+  readonly dynamicTools: ReadonlyArray<{
+    readonly toolName: string | null;
+    readonly inputJson: string;
+  }>;
+}
 // More turns than a machine runs at once.
 const RUNS_UNDERWAY_LIMIT = 200;
 
 /** Deep enough that the recovery backoff has reached its cap. */
 const RESUME_DEPTH_LIMIT = 12;
 
-// Busy chats record a few hundred git commits and pushes; older ones are rarely still unlanded.
-const GIT_WRITE_COMMANDS_LIMIT = 500;
+// Busy chats record a few hundred git commits and pushes. A chat with more is no longer settled or
+// parked by itself, because an older one that was cut may still be unlanded.
+export const GIT_WRITE_COMMANDS_LIMIT = 500;
+/** Each one is a disk check and a repository to admit against at every wake. */
+const RESUME_CHECKOUTS_LIMIT = 50;
 const GIT_WRITE_OUTPUT_EDGE_CHARS = 16 * 1024;
 
 // Server-emitted workspace setup uses command_execution without a provider turn; it is not agent work.
@@ -2905,6 +2967,9 @@ export function threadShellFromProjection(
       ? {}
       : { launchedFrom: projection.thread.launchedFrom }),
     latestRunId: latestRun?.id ?? null,
+    ...((projection.runs.at(-1)?.id ?? null) !== (latestRun?.id ?? null)
+      ? { tailRunId: projection.runs.at(-1)?.id ?? null }
+      : {}),
     latestRunRequestedAt: latestRun?.requestedAt ?? null,
     latestRunStartedAt: latestRun?.startedAt ?? null,
     latestRunCompletedAt: latestRun?.completedAt ?? null,
@@ -2963,6 +3028,7 @@ export function threadShellFromProjection(
     settledOverride: projection.thread.settledOverride,
     settledAt: projection.thread.settledAt,
     settledReason: projection.thread.settledReason ?? null,
+    parkedWork: currentParkedWork(projection.thread),
     unsettledAt: projection.thread.unsettledAt ?? null,
     snoozedUntil: projection.thread.snoozedUntil ?? null,
     snoozedAt: projection.thread.snoozedAt ?? null,
@@ -3067,6 +3133,7 @@ type ShellThreadState = {
   readonly lastRunReadOnly: boolean;
   readonly scheduledTaskId: ScheduledTaskId | null;
   readonly latestRunId: RunId | null;
+  readonly tailRunId: RunId | null;
   readonly latestRunStatus: OrchestrationV2ShellThreadStatus;
   readonly latestRunRequestedAt: DateTime.Utc | null;
   readonly latestRunStartedAt: DateTime.Utc | null;
@@ -3261,6 +3328,9 @@ function shellFromState(input: {
       ? {}
       : { scheduledTaskId: input.state.scheduledTaskId }),
     latestRunId: input.state.latestRunId,
+    ...(input.state.tailRunId !== input.state.latestRunId
+      ? { tailRunId: input.state.tailRunId }
+      : {}),
     latestRunRequestedAt: input.state.latestRunRequestedAt,
     latestRunStartedAt: input.state.latestRunStartedAt,
     latestRunCompletedAt: input.state.latestRunCompletedAt,
@@ -3300,6 +3370,7 @@ function shellFromState(input: {
     settledOverride: input.state.thread.settledOverride,
     settledAt: input.state.thread.settledAt,
     settledReason: input.state.thread.settledReason ?? null,
+    parkedWork: currentParkedWork(input.state.thread),
     unsettledAt: input.state.thread.unsettledAt ?? null,
     snoozedUntil: input.state.thread.snoozedUntil ?? null,
     snoozedAt: input.state.thread.snoozedAt ?? null,
@@ -6617,6 +6688,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ? { autoRouteOwnerRunId: thread.autoRouteOwnerRunId }
             : {}),
           runtimeMode: thread.runtimeMode,
+          ...(thread.worktreePath !== null ? { worktreePath: thread.worktreePath } : {}),
           latestRunProviderInstanceId:
             row.provider_instance_id === null
               ? null
@@ -6854,6 +6926,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             settledOverride: thread.settledOverride,
             snoozedUntil: thread.snoozedUntil ?? null,
             runtimeMode: thread.runtimeMode,
+            ...(thread.worktreePath !== null ? { worktreePath: thread.worktreePath } : {}),
             latestRunId: RunId.make(row.run_id),
             latestRunProviderInstanceId:
               row.provider_instance_id === null
@@ -9139,7 +9212,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         SELECT payload_json FROM orchestration_v2_projection_runs
         WHERE thread_id = ${threadId} AND status = 'queued'
           AND json_extract(payload_json, '$.queueHeld') IS 1
-          AND json_extract(payload_json, '$.queueHeldByRepoCap') IS NOT 1
         ORDER BY ordinal ASC
       `.pipe(
         Effect.flatMap(decodeRows(decodeRunPayload, threadId)),
@@ -11171,6 +11243,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               END AS forked_from_run_source_thread_id,
               json_extract(t.payload_json, '$.worktreePath') AS worktree_path,
               presented.run_id AS latest_run_id,
+              (
+                SELECT tail.run_id
+                FROM orchestration_v2_projection_runs tail
+                WHERE tail.thread_id = t.thread_id
+                ORDER BY tail.ordinal DESC, tail.run_id DESC
+                LIMIT 1
+              ) AS tail_run_id,
               presented.status AS latest_run_status,
               presented.requested_at AS latest_run_requested_at,
               json_extract(presented.payload_json, '$.startedAt') AS latest_run_started_at,
@@ -11550,7 +11629,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       -- cohort has a delivery reserved. Without an owning instance it holds completion, not
       -- caller access.
       UNION ALL
-      SELECT i.thread_id, json_set(i.payload_json, '$.status', 'waiting') AS payload_json,
+      SELECT i.thread_id, json_set(${sql.literal(turnItemPayloadSql("i"))}, '$.status', 'waiting') AS payload_json,
         NULL AS owning_provider_instance_id
       -- Pinned: without stats the planner walks every turn item of the thread instead.
       FROM orchestration_v2_projection_subagents task
@@ -11848,8 +11927,45 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           Effect.gen(function* () {
             const parentDone = sql`(
               parent.thread_id IS NULL OR parent.deleted_at IS NOT NULL
-              OR json_extract(parent.payload_json, '$.archivedAt') IS NOT NULL
-              OR json_extract(parent.payload_json, '$.settledOverride') IS 'settled'
+              OR ${threadPayloadField("parent", "$.archivedAt")} IS NOT NULL
+              OR ${threadPayloadField("parent", "$.settledOverride")} IS 'settled'
+            )`;
+            // A parent settles once its own delegator holds its result, so one link proves nothing
+            // about the chats above it. A chain that cannot be read to its top counts as unfinished.
+            const delegatorsDone = sql`(
+              json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NOT 'subagent'
+              OR NOT EXISTS (
+                WITH RECURSIVE link(child_id, parent_id, depth) AS (
+                  SELECT t.thread_id, json_extract(t.payload_json, '$.lineage.parentThreadId'), 1
+                  UNION ALL
+                  SELECT up.thread_id, ${threadPayloadField("up", "$.lineage.parentThreadId")}, link.depth + 1
+                  FROM link
+                  JOIN orchestration_v2_projection_threads up ON up.thread_id = link.parent_id
+                  WHERE link.depth <= ${LANDING_UNIT_MAX_DEPTH}
+                    AND ${threadPayloadField("up", "$.lineage.relationshipToParent")} IS 'subagent'
+                )
+                SELECT 1 FROM link
+                LEFT JOIN orchestration_v2_projection_threads delegator
+                  ON delegator.thread_id = link.parent_id
+                WHERE link.depth > ${LANDING_UNIT_MAX_DEPTH}
+                  OR json_valid(delegator.payload_json) IS NOT 1
+                  -- Another machine's delegator cannot be seen from here.
+                  OR ${threadPayloadField("delegator", "$.delegatedFrom")} IS NOT NULL
+                  OR NOT (
+                    delegator.deleted_at IS NOT NULL
+                    OR ${threadPayloadField("delegator", "$.archivedAt")} IS NOT NULL
+                    OR (
+                      ${threadPayloadField("delegator", "$.settledOverride")} IS 'settled'
+                      -- A result on its way reopens a settled chat, but not an archived or deleted one.
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_subagents returning_task
+                        WHERE returning_task.child_thread_id = link.child_id
+                          AND returning_task.thread_id = link.parent_id
+                          AND returning_task.completion_delivery_state IN ('pending', 'claimed')
+                      )
+                    )
+                  )
+              )
             )`;
             const parentHoldsResult = sql`(
               task.status = 'completed'
@@ -11932,9 +12048,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   AND wake.status IN ('completed', 'failed', 'cancelled', 'interrupted')
                   AND wake.completion_delivery_state IN ('pending', 'claimed')
               ) AS pending_task_result_at,
-              json_extract(parent.payload_json, '$.worktreePath') AS parent_worktree_path,
+              ${threadPayloadField("parent", "$.worktreePath")} AS parent_worktree_path,
               CASE WHEN ${parentHoldsResult} THEN task.completed_at END AS parent_result_at,
               ${parentDone} AS parent_done,
+              ${delegatorsDone} AS delegators_done,
+              (
+                (parent.thread_id IS NOT NULL AND json_valid(parent.payload_json) IS NOT 1)
+                OR EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs parent_run
+                  WHERE parent_run.thread_id = parent.thread_id
+                    AND parent_run.status IN ('preparing', 'starting', 'running', 'waiting')
+                )
+              ) AS parent_active,
               CASE
                 WHEN task.status = 'completed'
                   AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent'
@@ -12108,6 +12233,12 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       : DateTime.makeUnsafe(row.pending_task_result_at),
                   parentWorktreePath: row.parent_worktree_path,
                   parentDone: row.parent_done === 1,
+                  delegatorsDone: row.delegators_done === 1,
+                  parentActive: row.parent_active === 1,
+                  peerResultConfirmed:
+                    thread.delegatedFrom != null && latestRunId !== null
+                      ? yield* peerReceivedResult(sql, thread, latestRunId)
+                      : false,
                   parentResultAt:
                     row.parent_result_at === null
                       ? null
@@ -12673,6 +12804,38 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         Effect.map((states) => states.inFlight.has(threadId)),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
+    // What thread `t` works on: its latest prompt from a person or a schedule that reached a turn.
+    // One still queued, or removed from the queue, changes nothing.
+    const workExemption = sql`(
+      SELECT exemption.exemption FROM scheduled_task_cap_exemption AS exemption
+      WHERE exemption.task_id = (
+        SELECT json_extract(message.payload_json, '$.scheduledTaskId')
+        FROM orchestration_v2_projection_messages AS message
+        WHERE message.thread_id = t.thread_id AND message.role = 'user'
+          AND (
+            json_extract(message.payload_json, '$.createdBy') = 'user'
+            OR json_extract(message.payload_json, '$.scheduledTaskId') IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_runs AS unstarted
+            WHERE unstarted.run_id = json_extract(message.payload_json, '$.runId')
+              AND json_extract(unstarted.payload_json, '$.startedAt') IS NULL
+          )
+        ORDER BY message.created_at DESC, message.message_id DESC
+        LIMIT 1
+      )
+    )`;
+    const getScheduledCapExemption: ProjectionStoreV2Shape["getScheduledCapExemption"] = (
+      threadId,
+    ) =>
+      sql<{ readonly exemption: string | null }>`
+        SELECT ${workExemption} AS exemption
+        FROM orchestration_v2_projection_threads AS t
+        WHERE t.thread_id = ${threadId}
+      `.pipe(
+        Effect.map((rows) => Option.getOrNull(decodeCapExemption(rows[0]?.exemption))),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
     const hasDrainSender: ProjectionStoreV2Shape["hasDrainSender"] = (threadIds) =>
       threadIds.length === 0
         ? Effect.succeed(false)
@@ -12685,27 +12848,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   SELECT 1 FROM json_each(t.payload_json, '$.tags') AS tag
                   WHERE lower(trim(tag.value)) = 'review'
                 )
-                OR (
-                  -- What the chat works on: its latest prompt from a person or a schedule that
-                  -- reached a turn. One still queued, or removed from the queue, changes nothing.
-                  SELECT exemption.exemption FROM scheduled_task_cap_exemption AS exemption
-                  WHERE exemption.task_id = (
-                    SELECT json_extract(message.payload_json, '$.scheduledTaskId')
-                    FROM orchestration_v2_projection_messages AS message
-                    WHERE message.thread_id = t.thread_id AND message.role = 'user'
-                      AND (
-                        json_extract(message.payload_json, '$.createdBy') = 'user'
-                        OR json_extract(message.payload_json, '$.scheduledTaskId') IS NOT NULL
-                      )
-                      AND NOT EXISTS (
-                        SELECT 1 FROM orchestration_v2_projection_runs AS unstarted
-                        WHERE unstarted.run_id = json_extract(message.payload_json, '$.runId')
-                          AND json_extract(unstarted.payload_json, '$.startedAt') IS NULL
-                      )
-                    ORDER BY message.created_at DESC, message.message_id DESC
-                    LIMIT 1
-                  )
-                ) = 'drain'
+                OR ${workExemption} = 'drain'
               )
             LIMIT 1
           `.pipe(
@@ -12800,45 +12943,284 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       active: new Set<string>(),
       includeArchived: new Set<string>(),
     };
+    const getThreadResumeCheckouts: ProjectionStoreV2Shape["getThreadResumeCheckouts"] = (
+      threadId,
+    ) => {
+      const isFinished = sql`run.status IN ('completed', 'interrupted', 'failed', 'cancelled')`;
+      const isCommandOfRun = sql`task.thread_id = run.thread_id AND task.run_id = run.run_id
+        AND task.origin = 'app_owned'
+        AND task.child_thread_id IS NULL
+        AND json_type(task.payload_json, '$.command') = 'object'`;
+      return sql<{ readonly cwd: string }>`
+        WITH latest AS (
+          SELECT run.thread_id, run.run_id, run.ordinal
+          FROM orchestration_v2_projection_runs AS run
+          WHERE run.thread_id = ${threadId} AND ${isFinished}
+            AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_subagents AS task WHERE ${isCommandOfRun}
+            )
+          ORDER BY run.ordinal DESC
+          LIMIT 1
+        ),
+        checkouts AS (
+          SELECT json_extract(task.payload_json, '$.command.cwd') AS cwd
+          FROM latest AS run
+          CROSS JOIN orchestration_v2_projection_subagents AS task ON ${isCommandOfRun}
+          UNION
+          SELECT refusal.checkout_path AS cwd
+          FROM command_slot_refusals AS refusal
+          JOIN orchestration_v2_projection_runs AS run
+            ON run.thread_id = refusal.thread_id AND run.run_id = refusal.run_id
+          WHERE refusal.thread_id = ${threadId} AND ${isFinished}
+            AND run.ordinal >= COALESCE((SELECT ordinal FROM latest), 0)
+        )
+        SELECT cwd FROM checkouts
+        WHERE NOT EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_runs
+          WHERE thread_id = ${threadId}
+            AND status IN ('preparing', 'starting', 'running', 'waiting')
+        )
+        ORDER BY cwd
+        LIMIT ${RESUME_CHECKOUTS_LIMIT}
+      `.pipe(
+        Effect.map((rows) => rows.map((row) => row.cwd)),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+    };
+
+    const payloadJson = sql`payload_json`;
+
+    // The text these reads can rely on. A missing, blank, over-long or non-text value is NULL, and
+    // so is every value of a row that is not JSON.
+    const readableText = (path: string, json: Statement.Fragment = payloadJson) => {
+      const value = sql`json_extract(${json}, ${path})`;
+      return sql`CASE
+        WHEN NOT json_valid(${json}) THEN NULL
+        WHEN json_type(${json}, ${path}) = 'text'
+          AND length(${value}) <= ${ACTIVITY_TEXT_CHARS_MAX}
+          AND length(trim(${value}, ${JAVASCRIPT_TRIM_WHITESPACE})) > 0
+        THEN ${value}
+      END`;
+    };
+
+    // Optional text may be missing. Text that is there and cannot be read must not pass for missing.
+    const hasUnreadableText = (path: string, json: Statement.Fragment = payloadJson) => sql`CASE
+      WHEN NOT json_valid(${json}) THEN 1
+      WHEN COALESCE(json_type(${json}, ${path}), 'null') = 'null' THEN 0
+      ELSE ${readableText(path, json)} IS NULL
+    END`;
+
+    // Delegated chats are app-owned tasks too, without a command. A row that is not JSON may be either.
+    const mayBeCommandTask = sql`CASE
+      WHEN json_valid(payload_json) THEN COALESCE(json_type(payload_json, '$.command'), 'null') != 'null'
+      ELSE 1
+    END`;
+
+    // Empty input is valid here: ACP, Pi and Muse store it when a command sends none.
+    // getThreadScratchActivity still treats blank input as unknown.
+    const malformedCommandRow = sql`CASE
+      WHEN NOT json_valid(payload_json) THEN 1
+      WHEN COALESCE(json_type(payload_json, '$.input'), '') != 'text' THEN 1
+      WHEN COALESCE(json_type(payload_json, '$.output'), 'null') NOT IN ('text', 'null') THEN 1
+      ELSE 0
+    END`;
+
     // Every command a long chat ran can hold megabytes of output; git prints the branches it
-    // committed to or pushed near an output's start or end, after any hook output.
+    // committed to or pushed near an output's start or end, after any hook output. The inner query
+    // walks the thread's ordinal index newest first, so it stops at the limit without sorting.
+    const readNewestGitWrites = (threadId: ThreadId) =>
+      sql<{ readonly input: string; readonly output: string }>`
+        SELECT
+          input,
+          CASE
+            WHEN length(output) <= ${GIT_WRITE_OUTPUT_EDGE_CHARS * 2} THEN output
+            ELSE substr(output, 1, ${GIT_WRITE_OUTPUT_EDGE_CHARS}) || char(10)
+              || substr(output, ${-GIT_WRITE_OUTPUT_EDGE_CHARS})
+          END AS output
+        FROM (
+          SELECT
+            json_extract(payload_json, '$.input') AS input,
+            COALESCE(json_extract(payload_json, '$.output'), '') AS output
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND type = 'command_execution'
+            AND CASE
+              WHEN ${malformedCommandRow} THEN 0
+              ELSE json_extract(payload_json, '$.input') LIKE '%git%'
+                AND (
+                  json_extract(payload_json, '$.input') LIKE '%commit%'
+                  OR json_extract(payload_json, '$.input') LIKE '%push%'
+                  OR json_extract(payload_json, '$.input') LIKE '%cherry-pick%'
+                  OR json_extract(payload_json, '$.input') LIKE '%revert%'
+                )
+            END
+          ORDER BY ordinal DESC, turn_item_id DESC
+          LIMIT ${GIT_WRITE_COMMANDS_LIMIT + 1}
+        )
+      `;
+
+    const hasMalformedCommand = (threadId: ThreadId) =>
+      sql<{ readonly found: number }>`
+        SELECT 1 AS found
+        FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
+          AND type = 'command_execution'
+          AND ${malformedCommandRow}
+        LIMIT 1
+      `.pipe(Effect.map((rows) => rows.length > 0));
+
+    // Malformed rows or results past GIT_WRITE_COMMANDS_LIMIT set `capped: true` so callers can
+    // fail closed.
     const getThreadGitWrites: ProjectionStoreV2Shape["getThreadGitWrites"] = (threadId) =>
       Effect.all({
-        commands: sql<{ readonly input: string; readonly output: string }>`
-          SELECT input, CASE WHEN length(output) <= ${GIT_WRITE_OUTPUT_EDGE_CHARS * 2} THEN output
-            ELSE substr(output, 1, ${GIT_WRITE_OUTPUT_EDGE_CHARS}) || char(10)
-              || substr(output, ${-GIT_WRITE_OUTPUT_EDGE_CHARS}) END AS output
-          FROM (
-            SELECT json_extract(payload_json, '$.input') AS input,
-              COALESCE(json_extract(payload_json, '$.output'), '') AS output
-            FROM orchestration_v2_projection_turn_items
-            WHERE thread_id = ${threadId}
-              AND type = 'command_execution'
-              AND json_valid(payload_json)
-              AND json_extract(payload_json, '$.input') LIKE '%git%'
-              AND (
-                json_extract(payload_json, '$.input') LIKE '%commit%'
-                OR json_extract(payload_json, '$.input') LIKE '%push%'
-                OR json_extract(payload_json, '$.input') LIKE '%cherry-pick%'
-                OR json_extract(payload_json, '$.input') LIKE '%revert%'
-              )
-            ORDER BY ordinal DESC, turn_item_id DESC
-            LIMIT ${GIT_WRITE_COMMANDS_LIMIT}
-          )
-        `,
-        commandTaskFolders: sql<{ readonly cwd: string }>`
-          SELECT DISTINCT json_extract(payload_json, '$.command.cwd') AS cwd
+        writes: Effect.gen(function* () {
+          const newest = yield* readNewestGitWrites(threadId);
+          const exceeded = newest.length > GIT_WRITE_COMMANDS_LIMIT;
+          return {
+            commands: exceeded ? newest.slice(0, GIT_WRITE_COMMANDS_LIMIT) : newest,
+            capped: exceeded || (yield* hasMalformedCommand(threadId)),
+          };
+        }),
+        commandTasks: sql<{ readonly cwd: string | null }>`
+          SELECT DISTINCT ${readableText("$.command.cwd")} AS cwd
           FROM orchestration_v2_projection_subagents
           WHERE thread_id = ${threadId}
             AND origin = 'app_owned'
-            AND json_valid(payload_json)
-            AND json_type(payload_json, '$.command.cwd') = 'text'
+            AND ${mayBeCommandTask}
         `,
       }).pipe(
-        Effect.map(({ commands, commandTaskFolders }) => ({
-          commands,
-          commandTaskFolders: commandTaskFolders.map((row) => row.cwd),
+        Effect.map(({ writes, commandTasks }) => ({
+          commands: writes.commands,
+          commandTaskFolders: commandTasks.flatMap(({ cwd }) => (cwd === null ? [] : [cwd])),
+          capped: writes.capped || commandTasks.some(({ cwd }) => cwd === null),
         })),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
+    // Codex lists every file of a change in `changes`, and `fileName` names only the first. Malformed
+    // rows or results past EDITED_FILES_LIMIT set `capped: true` so callers fail closed.
+    const getThreadEditedFiles: ProjectionStoreV2Shape["getThreadEditedFiles"] = (threadId) =>
+      Effect.all({
+        paths: sql<{ readonly path: string }>`
+          WITH change_items AS (
+            SELECT payload_json FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ${threadId} AND type = 'file_change' AND json_valid(payload_json)
+          ),
+          changes AS (
+            SELECT change.value FROM change_items,
+              json_each(change_items.payload_json, '$.changes') AS change
+          )
+          SELECT path FROM (
+            SELECT ${readableText("$.fileName")} AS path FROM change_items
+            UNION
+            SELECT ${readableText("$.path", sql`value`)} FROM changes
+            UNION
+            SELECT ${readableText("$.oldPath", sql`value`)} FROM changes
+          )
+          WHERE path IS NOT NULL
+          LIMIT ${EDITED_FILES_LIMIT + 1}
+        `,
+        invalidRows: sql<{ readonly found: number }>`
+          SELECT 1 AS found
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND type = 'file_change'
+            AND CASE
+              WHEN ${readableText("$.fileName")} IS NULL THEN 1
+              WHEN COALESCE(json_type(payload_json, '$.changes'), 'null') = 'null' THEN 0
+              WHEN json_type(payload_json, '$.changes') != 'array' THEN 1
+              ELSE EXISTS (
+                SELECT 1
+                FROM json_each(payload_json, '$.changes') AS change
+                WHERE ${readableText("$.path", sql`change.value`)} IS NULL
+                  OR ${hasUnreadableText("$.oldPath", sql`change.value`)}
+              )
+            END
+          LIMIT 1
+        `,
+      }).pipe(
+        Effect.map(({ paths, invalidRows }): ProjectionThreadEditedFiles => {
+          const exceeded = paths.length > EDITED_FILES_LIMIT;
+          return {
+            paths: (exceeded ? paths.slice(0, EDITED_FILES_LIMIT) : paths).map((row) => row.path),
+            capped: exceeded || invalidRows.length > 0,
+          };
+        }),
+        Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
+      );
+
+    const getThreadScratchActivity: ProjectionStoreV2Shape["getThreadScratchActivity"] = (
+      threadId,
+    ) =>
+      Effect.all({
+        turnItems: sql<{
+          readonly unreadable: number;
+          readonly command: string | null;
+          readonly cwd: string | null;
+          readonly toolName: string | null;
+          readonly toolInputJson: string | null;
+        }>`
+          SELECT
+            CASE type
+              WHEN 'command_execution' THEN ${hasUnreadableText("$.cwd")}
+              ELSE ${hasUnreadableText("$.toolName")}
+            END AS unreadable,
+            CASE type WHEN 'command_execution' THEN ${readableText("$.input")} END AS command,
+            CASE type WHEN 'command_execution' THEN ${readableText("$.cwd")} END AS cwd,
+            CASE type WHEN 'dynamic_tool' THEN ${readableText("$.toolName")} END AS toolName,
+            CASE
+              WHEN type != 'dynamic_tool' OR NOT json_valid(payload_json) THEN NULL
+              WHEN length(COALESCE(payload_json -> '$.input', 'null')) <= ${ACTIVITY_TEXT_CHARS_MAX}
+                THEN COALESCE(payload_json -> '$.input', 'null')
+            END AS toolInputJson
+          FROM orchestration_v2_projection_turn_items
+          WHERE thread_id = ${threadId}
+            AND type IN ('command_execution', 'dynamic_tool')
+          LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}
+        `,
+        commandTasks: sql<{ readonly command: string | null; readonly cwd: string | null }>`
+          SELECT
+            ${readableText("$.command.command")} AS command,
+            ${readableText("$.command.cwd")} AS cwd
+          FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ${threadId}
+            AND origin = 'app_owned'
+            AND ${mayBeCommandTask}
+          LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}
+        `,
+      }).pipe(
+        Effect.map(({ turnItems, commandTasks }): ProjectionScratchActivity => {
+          let capped =
+            turnItems.length > SCRATCH_ACTIVITY_ITEMS_LIMIT ||
+            commandTasks.length > SCRATCH_ACTIVITY_ITEMS_LIMIT;
+          const commandExecutions: Array<{
+            readonly command: string;
+            readonly cwd: string | null;
+          }> = [];
+          const dynamicTools: Array<{
+            readonly toolName: string | null;
+            readonly inputJson: string;
+          }> = [];
+          for (const item of turnItems.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)) {
+            if (item.unreadable === 1) {
+              capped = true;
+            } else if (item.command !== null) {
+              commandExecutions.push({ command: item.command, cwd: item.cwd });
+            } else if (item.toolInputJson !== null) {
+              dynamicTools.push({ toolName: item.toolName, inputJson: item.toolInputJson });
+            } else {
+              capped = true;
+            }
+          }
+          for (const { command, cwd } of commandTasks.slice(0, SCRATCH_ACTIVITY_ITEMS_LIMIT)) {
+            if (command === null || cwd === null) {
+              capped = true;
+            } else {
+              commandExecutions.push({ command, cwd });
+            }
+          }
+          return { capped, commandExecutions, dynamicTools };
+        }),
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
@@ -13273,6 +13655,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ? null
             : yield* decodeTurnItemPayload(row.terminal_failure_payload_json);
         let latestRunId = row.latest_run_id === null ? null : RunId.make(row.latest_run_id);
+        const tailRunId = row.tail_run_id === null ? null : RunId.make(row.tail_run_id);
         let latestRunStatus = shellStatusFromStoredRunStatus(row.latest_run_status);
         let latestRunRequestedAt =
           row.latest_run_requested_at === null
@@ -13331,6 +13714,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         return {
           thread,
           latestRunId,
+          tailRunId,
           latestRunStatus,
           latestRunRequestedAt,
           latestRunStartedAt,
@@ -14304,12 +14688,18 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getThreadsAwaitingLanding: getThreadsAwaitingLanding.pipe(NodeSqliteClient.readOnly),
       hasChangeInFlight: (threadId) => hasChangeInFlight(threadId).pipe(NodeSqliteClient.readOnly),
       hasDrainSender: (threadIds) => hasDrainSender(threadIds).pipe(NodeSqliteClient.readOnly),
+      getScheduledCapExemption: (threadId) =>
+        getScheduledCapExemption(threadId).pipe(NodeSqliteClient.readOnly),
       getOpenCommandTasks: readOpenCommandTasks(undefined).pipe(NodeSqliteClient.readOnly),
       getThreadOpenCommandTasks: (threadId) =>
         readOpenCommandTasks(threadId).pipe(NodeSqliteClient.readOnly),
       getTurnCommandCheckouts: (threadId) =>
         getTurnCommandCheckouts(threadId).pipe(NodeSqliteClient.readOnly),
+      getThreadResumeCheckouts: (threadId) =>
+        getThreadResumeCheckouts(threadId).pipe(NodeSqliteClient.readOnly),
       getThreadGitWrites: readOnReader(getThreadGitWrites),
+      getThreadEditedFiles: readOnReader(getThreadEditedFiles),
+      getThreadScratchActivity: readOnReader(getThreadScratchActivity),
       getThreadWorktreeBaseRef: readOnReader(getThreadWorktreeBaseRef),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),

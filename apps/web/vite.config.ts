@@ -409,10 +409,9 @@ export default defineConfig(({ command }) => {
       strictPort: true,
       allowedHosts,
       // Warm the module graph before first request to avoid serial import transforms over tailnet.
-      // Bundled dev ignores this; warmBundledDevPlugin handles it there.
-      warmup: {
-        clientFiles: ["./src/main.tsx"],
-      },
+      // Bundled dev ignores this; warmBundledDevPlugin handles it there. Vitest starts this server
+      // too; warming it there would compile the whole app and make it an input of every test group.
+      ...(process.env.VITEST ? {} : { warmup: { clientFiles: ["./src/main.tsx"] } }),
       watch: { exclude: rolldownWatchExclude },
       ...(devProxyTarget
         ? {

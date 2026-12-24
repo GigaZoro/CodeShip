@@ -375,6 +375,63 @@ describe("interrupt turn", () => {
   );
 });
 
+describe("approval answers", () => {
+  const answer = (
+    h: Effect.Success<ReturnType<typeof makeHarness>>,
+    decision: "accept" | "decline",
+    feedback?: string,
+  ) =>
+    Effect.forkChild(
+      Effect.exit(
+        h.commands.respondToApproval.run(h.registry, {
+          environmentId: ENVIRONMENT_ID,
+          input: {
+            threadId: THREAD_ID,
+            requestId: APPROVAL.id,
+            decision,
+            ...(feedback === undefined ? {} : { feedback }),
+          },
+        }),
+      ),
+      { startImmediately: true },
+    );
+
+  it.effect("reports a later answer as sent only when it repeats the one the server took", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const first = yield* answer(h, "accept");
+      yield* Deferred.succeed((yield* Queue.take(h.requests)).reply, { sequence: 1 });
+      expect((yield* Fiber.join(first))._tag).toBe("Success");
+
+      const refused = Effect.fn(function* (decision: "accept" | "decline", feedback?: string) {
+        const later = yield* answer(h, decision, feedback);
+        const sent = yield* Queue.take(h.requests);
+        expect(sent.command).toMatchObject({ requestId: APPROVAL.id, decision });
+        yield* Deferred.fail(sent.reply, new Error("No longer waiting"));
+        return (yield* Fiber.join(later))._tag;
+      });
+      expect(yield* refused("accept")).toBe("Success");
+      expect(yield* refused("decline")).toBe("Failure");
+      expect(yield* refused("accept", "Use the other branch")).toBe("Failure");
+    }),
+  );
+
+  it.effect("sends a new answer after one failed", () =>
+    Effect.gen(function* () {
+      const h = yield* makeHarness();
+      const failed = yield* answer(h, "accept");
+      yield* Deferred.fail((yield* Queue.take(h.requests)).reply, new Error("Offline"));
+      expect((yield* Fiber.join(failed))._tag).toBe("Failure");
+
+      const retry = yield* answer(h, "decline");
+      const sent = yield* Queue.take(h.requests);
+      expect(sent.command).toMatchObject({ decision: "decline" });
+      yield* Deferred.succeed(sent.reply, { sequence: 1 });
+      expect((yield* Fiber.join(retry))._tag).toBe("Success");
+    }),
+  );
+});
+
 describe("title regeneration", () => {
   it.effect("resolves with the outcome recorded for its own request", () =>
     Effect.gen(function* () {

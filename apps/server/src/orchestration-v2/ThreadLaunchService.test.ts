@@ -2900,6 +2900,7 @@ it.effect.each([
       assert.include(failure?.message ?? "", detail);
       assert.include(failure?.message ?? "", diagnostics);
       assert.equal(failure?.class, failureClass);
+      assert.isUndefined(failure?.cancelledByPerson);
       assert.equal(harness.createWorktree.mock.calls.length, 0);
       assert.equal(harness.runSetup.mock.calls.length, 0);
     }).pipe(Effect.provide(harness.layer));
@@ -4481,6 +4482,12 @@ it.effect("cancels tracked setup before provider work is released", () =>
       assert.equal((yield* tracker.get(launched.threadId))?.phase, "cancelled");
       const projection = yield* threads.getThreadProjection(launched.threadId);
       assert.equal(projection.runs[0]?.status, "failed");
+      assert.deepEqual(
+        projection.turnItems.flatMap((item) =>
+          item.type === "error" ? [item.failure.cancelledByPerson] : [],
+        ),
+        [true],
+      );
       assert.isNull(projection.thread.worktreePath);
       assert.deepEqual(harness.deleteLocalBranch.mock.calls[0]?.[0], {
         cwd: "/repo",
@@ -4488,6 +4495,48 @@ it.effect("cancels tracked setup before provider work is released", () =>
         force: true,
       });
       assert.isEmpty(yield* outbox.listByCommandId(CommandId.make(`${input.commandId}:release`)));
+    }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+it.effect("remembers a person's cancel when removing the worktree outlasts the setup card", () =>
+  Effect.gen(function* () {
+    const settingUp = yield* Deferred.make<void>();
+    const removing = yield* Deferred.make<void>();
+    const harness = makeHarness({
+      runSetup: () => Deferred.succeed(settingUp, undefined).pipe(Effect.andThen(Effect.never)),
+      git: {
+        removeWorktree: () =>
+          Deferred.succeed(removing, undefined).pipe(Effect.andThen(Effect.sleep("2 minutes"))),
+      },
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const { threadId } = yield* launches.launch(
+        launchInput({
+          command: "launch:slow-rollback",
+          thread: "thread:slow-rollback",
+          message: "Start",
+          workspace: { type: "worktree", baseRef: "main" },
+        }),
+      );
+      yield* Deferred.await(settingUp);
+      const cancelling = yield* Effect.forkChild(tracker.cancel(threadId));
+      yield* Deferred.await(removing);
+
+      yield* TestClock.adjust("2 minutes");
+      yield* Fiber.join(cancelling);
+
+      assert.isNull(yield* tracker.get(threadId));
+      const { turnItems } = yield* threads.getThreadProjection(threadId);
+      assert.deepEqual(
+        turnItems.flatMap((item) =>
+          item.type === "error" ? [item.failure.cancelledByPerson] : [],
+        ),
+        [true],
+      );
     }).pipe(Effect.provide(harness.layer));
   }),
 );

@@ -5,7 +5,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { T3_HOME } from "../e2e.config.ts";
-import { makeState, runPromise, test, WEB } from "./t3.ts";
+import { sendAsPerson } from "./app-steps.ts";
+import { runPromise, test, WEB } from "./t3.ts";
 
 const SettingsJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 const decodeSettings = Schema.decodeEffect(SettingsJson);
@@ -40,7 +41,7 @@ test("/compact sent while the agent works waits for the turn", WEB, async ({ t3,
   await composer.tap();
   await composer.pressSequentially("Show me again");
   await composer.press("Enter");
-  await expect(screen.getByRole("button", "Stop generation")).toBeVisible();
+  await expect(screen.getByRole("button", "Stop agent")).toBeVisible();
 
   // The trailing space closes the slash menu so Enter sends instead of picking a command.
   await composer.pressSequentially("/compact ");
@@ -58,9 +59,19 @@ test("/compact sent while the agent works waits for the turn", WEB, async ({ t3,
       messages: ["Change the file"],
       model: "approval",
     });
-    await runPromise(makeState(T3_HOME).cli(["thread", "send", waiting.threadId, "/compact"]));
+    // Not from the composer: a message sent there declines the waiting approval.
+    await runPromise(
+      sendAsPerson(app.baseUrl ?? "", {
+        threadId: waiting.threadId,
+        text: "/compact",
+        mode: "queue_after_active",
+      }),
+    );
     await t3.open(waiting);
-    await screen.getByRole("button", "Send now").hover();
+    await screen.getByRole("button", "Approve").waitFor();
+    const sendNow = screen.getByRole("button", "Send now");
+    await sendNow.waitFor();
+    await sendNow.hover();
     await expect(
       screen.getByText("Move this command to the front of the queue", { exact: false }),
     ).toBeVisible();

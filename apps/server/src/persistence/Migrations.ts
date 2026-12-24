@@ -241,6 +241,12 @@ import CodeShipMigration0100 from "./CodeShipMigrations/100_ApiCreditBillingProt
 import CodeShipMigration0101 from "./CodeShipMigrations/101_LandingFailureReceipts.ts";
 import CodeShipMigration0102 from "./CodeShipMigrations/102_CommandAssertions.ts";
 import CodeShipMigration0103 from "./CodeShipMigrations/103_UndeliveredSubagentsIndex.ts";
+import CodeShipMigration0104 from "./CodeShipMigrations/104_SubagentsDropInheritedIssues.ts";
+import CodeShipMigration0105 from "./CodeShipMigrations/105_RepoSlotReservations.ts";
+import CodeShipMigration0106 from "./CodeShipMigrations/106_IncidentFixAttempts.ts";
+import CodeShipMigration0107 from "./CodeShipMigrations/107_ToolNonExecutionReceipts.ts";
+import CodeShipMigration0108 from "./CodeShipMigrations/108_CommandShell.ts";
+import CodeShipMigration0109 from "./CodeShipMigrations/109_CommandSlotRefusals.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -469,6 +475,12 @@ const codeShipMigrationEntries = [
   [101, "LandingFailureReceipts", CodeShipMigration0101],
   [102, "CommandAssertions", CodeShipMigration0102],
   [103, "UndeliveredSubagentsIndex", CodeShipMigration0103],
+  [104, "SubagentsDropInheritedIssues", CodeShipMigration0104],
+  [105, "RepoSlotReservations", CodeShipMigration0105],
+  [106, "IncidentFixAttempts", CodeShipMigration0106],
+  [107, "ToolNonExecutionReceipts", CodeShipMigration0107],
+  [108, "CommandShell", CodeShipMigration0108],
+  [109, "CommandSlotRefusals", CodeShipMigration0109],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(

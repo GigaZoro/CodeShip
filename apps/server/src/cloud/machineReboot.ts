@@ -38,7 +38,7 @@ export const REBOOT_STOP_LIMIT = Duration.minutes(5);
 /**
  * Left by the drained update for the server it installs, which reboots before it activates.
  * `bootId` is the boot that handed off: a request read on another boot was answered by that boot.
- * `helper` is how far a server on that boot got, since the launcher may replace it mid-run, and
+ * `helper` is how far a server on that boot got, since the launcher replaces it, and
  * `waitUntilMillis` ends the one wait for the reboot that every later start on that boot shares.
  */
 const RebootAfterUpdate = Schema.fromJsonString(
@@ -144,7 +144,11 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
     ),
   );
 
-  /** The helper's exit code, or `undefined` when it could not run. */
+  /**
+   * The helper's exit code, or `undefined` when it could not run. Stopping this server waits for
+   * the answer: on Linux the launcher stops the one that installed an update moments after it
+   * starts the helper, and a helper killed then leaves the machine without its reboot.
+   */
   const runHelper = Effect.fn("cloud.machine_reboot.run_helper")(function* () {
     yield* encodeHelperRun({ atMillis: yield* Clock.currentTimeMillis }).pipe(
       Effect.flatMap((contents) => writeRuntimeFile(helperRunPath, contents)),
@@ -190,7 +194,7 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
         });
     }
     return code;
-  });
+  }, Effect.uninterruptible);
 
   const helperAnswer = helperInstalled.pipe(
     Effect.flatMap((installed) => (installed ? runHelper() : Effect.undefined)),
@@ -273,6 +277,8 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
     return left > 0 && left <= stopLimitMillis ? Duration.millis(left) : undefined;
   });
 
+  // Uninterruptible: a stop between the helper's start and its recorded answer would leave the
+  // next server waiting for a reboot nobody issued.
   const rebootAfterInstall = Effect.fn("cloud.machine_reboot.reboot_after_install")(function* (
     outcome: ServerSelfUpdateOutcome | undefined,
   ) {
@@ -284,7 +290,7 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
       yield* cancelRebootAfterUpdate;
       return undefined;
     }
-    // A start the launcher replaced may have issued the reboot before the helper answered, so the
+    // A start killed before it recorded the helper's answer may have issued the reboot, so the
     // helper runs at most once per request and later starts only wait out what is left.
     if (request.helper !== undefined) {
       const wait = yield* remainingWait(request.waitUntilMillis);
@@ -311,7 +317,7 @@ export const make = Effect.fn("cloud.machine_reboot.make")(function* (
     }
     yield* cancelRebootAfterUpdate;
     return undefined;
-  });
+  }, Effect.uninterruptible);
 
   return MachineReboot.of({
     required,

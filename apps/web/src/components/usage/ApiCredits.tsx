@@ -115,7 +115,14 @@ export function ApiCreditRows({
           ) : undefined
         }
         aside={
-          <Button variant="outline" size="sm" disabled={loading} onClick={onRefresh}>
+          // A disabled button drops keyboard focus, so loading only marks it.
+          <Button
+            variant="outline"
+            size="sm"
+            aria-busy={loading}
+            aria-disabled={loading}
+            onClick={loading ? undefined : onRefresh}
+          >
             {t("Refresh credits")}
           </Button>
         }

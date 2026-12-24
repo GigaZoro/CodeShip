@@ -7,7 +7,11 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 import * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
-import { inspectPosixMetadata } from "../../../../scripts/lib/posix-worktree-metadata.ts";
+import { checkError } from "../../../../scripts/lib/check-error.ts";
+import {
+  inspectPosixMetadata,
+  type InspectedEntry,
+} from "../../../../scripts/lib/posix-worktree-metadata.ts";
 import { sameSetupFile } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import {
   checkWindowsWorktreeFiles,
@@ -15,9 +19,50 @@ import {
 } from "../../../../scripts/lib/windows-worktree-files.ts";
 
 const runFile = NodeUtil.promisify(NodeChildProcess.execFile);
+
+/** A failed backup step, the checkout-relative path of its entry, and which copy of it failed. */
+export class WorktreeEntryError extends Schema.TaggedError<WorktreeEntryError>()(
+  "WorktreeEntryError",
+  {
+    relativePath: Schema.String,
+    onSavedCopy: Schema.optional(Schema.Boolean),
+    cause: Schema.Defect(),
+  },
+) {
+  override get message() {
+    return "A worktree entry could not be backed up or verified.";
+  }
+}
+export const isWorktreeEntryError = Schema.is(WorktreeEntryError);
+
+type AtEntry = (relativePath: string, side?: "saved") => void;
+
+/** Runs steps on one entry after another, so a failure in any of them carries its entry's path. */
+export async function namingEntry<A>(first: string, run: (at: AtEntry) => Promise<A>): Promise<A> {
+  let relativePath = first;
+  let onSavedCopy = false;
+  try {
+    return await run((next, side) => {
+      relativePath = next;
+      onSavedCopy = side === "saved";
+    });
+  } catch (cause) {
+    throw isWorktreeEntryError(cause)
+      ? cause
+      : new WorktreeEntryError({ relativePath, onSavedCopy, cause });
+  }
+}
+
+/** Waits for every task, then reports the failure of the first one in the list, not of the fastest. */
+export async function allCompleted<T extends readonly unknown[] | []>(tasks: T) {
+  await Promise.allSettled(tasks);
+  return Promise.all(tasks);
+}
+
 export const BackupLinks = Context.Reference<{
   limit: (cwd: string, signal: AbortSignal) => Promise<bigint>;
   link: typeof NodeFSP.link;
+  lstat?: typeof NodeFSP.lstat;
 }>("t3/workspace/BackupLinks", {
   defaultValue: () => ({
     limit: async (cwd, signal) => {
@@ -27,7 +72,7 @@ export const BackupLinks = Context.Reference<{
         signal,
         timeout: 5000,
       });
-      if (!/^[1-9]\d*$/.test(stdout.trim())) throw new Error("Indeterminate hard-link limit");
+      if (!/^[1-9]\d*$/.test(stdout.trim())) throw checkError("Indeterminate hard-link limit");
       return BigInt(stdout.trim());
     },
     link: NodeFSP.link,
@@ -40,8 +85,7 @@ const backupName = Schema.NonEmptyString.check(
     (name) =>
       !NodePath.isAbsolute(name) &&
       !name.includes("\0") &&
-      !name.includes("\\") &&
-      !(windowsSetupHost && name.includes(":")) &&
+      !(windowsSetupHost && (name.includes("\\") || name.includes(":"))) &&
       !name
         .split("/")
         .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git"),
@@ -64,13 +108,13 @@ const stamp = (st: NodeFS.BigIntStats) =>
 
 const checkParent = async (file: string) => {
   const parent = NodePath.dirname(file);
-  if ((await NodeFSP.realpath(parent)) !== parent) throw new Error("Redirected backup directory");
+  if ((await NodeFSP.realpath(parent)) !== parent) throw checkError("Redirected backup directory");
 };
 
 const regular = async (file: string) => {
   await checkParent(file);
   const st = await NodeFSP.lstat(file, { bigint: true });
-  if (!st.isFile() || !st.ino) throw new Error("Expected an ordinary backup file");
+  if (!st.isFile() || !st.ino) throw checkError("Expected an ordinary backup file");
   return st;
 };
 
@@ -80,7 +124,7 @@ export async function verifySavedPair(
   copy?: SavedCopy,
   expectedLinks?: number,
 ) {
-  const [a, b] = await Promise.all([
+  const [a, b] = await allCompleted([
     NodeFSP.lstat(source, { bigint: true }),
     NodeFSP.lstat(target, { bigint: true }),
   ]);
@@ -96,7 +140,7 @@ export async function verifySavedPair(
       stamp(b) !== copy.saved ||
       b.nlink !== BigInt(expectedLinks ?? copy.names.length)
     )
-      throw new Error("Independent backup identity changed");
+      throw checkError("Independent backup identity changed");
   } else if (
     !((a.isFile() && b.isFile()) || (a.isSymbolicLink() && b.isSymbolicLink())) ||
     !a.ino ||
@@ -105,7 +149,7 @@ export async function verifySavedPair(
     a.nlink < 2n ||
     b.nlink < 2n
   )
-    throw new Error("Ignored file has no matching retained link");
+    throw checkError("Ignored file has no matching retained link");
 }
 
 const fileDigest = async (file: string, before: NodeFS.BigIntStats, signal: AbortSignal) => {
@@ -117,7 +161,7 @@ const fileDigest = async (file: string, before: NodeFS.BigIntStats, signal: Abor
   );
   try {
     if (!sameSetupFile(before, await handle.stat({ bigint: true })))
-      throw new Error("Backup file changed before inspection");
+      throw checkError("Backup file changed before inspection");
     const digest = NodeCrypto.createHash("sha256");
     const buffer = Buffer.allocUnsafe(128 * 1024);
     let remaining = before.size;
@@ -129,7 +173,7 @@ const fileDigest = async (file: string, before: NodeFS.BigIntStats, signal: Abor
         Math.min(Number(remaining), buffer.length),
         null,
       );
-      if (!bytesRead) throw new Error("Incomplete independent backup");
+      if (!bytesRead) throw checkError("Incomplete independent backup");
       digest.update(buffer.subarray(0, bytesRead));
       remaining -= BigInt(bytesRead);
     }
@@ -137,7 +181,7 @@ const fileDigest = async (file: string, before: NodeFS.BigIntStats, signal: Abor
       !sameSetupFile(before, await handle.stat({ bigint: true })) ||
       !sameSetupFile(before, await regular(file))
     )
-      throw new Error("Backup file changed during inspection");
+      throw checkError("Backup file changed during inspection");
     return digest.digest("hex");
   } finally {
     await handle.close();
@@ -152,19 +196,33 @@ const verifyContents = async (
 ) => {
   const st = await regular(file);
   if (stamp(st) !== expected || (await fileDigest(file, st, signal)) !== copy.digest)
-    throw new Error("Independent backup contents changed");
+    throw checkError("Independent backup contents changed");
 };
+
+/** Names the entry that an inspection refused. One that never ran blames no entry. */
+const inspected = <A>(inspection: Promise<A>, side?: "saved") =>
+  inspection.catch((cause: Error & InspectedEntry) => {
+    if (cause.entryPath === undefined) throw cause;
+    throw new WorktreeEntryError({
+      relativePath: cause.entryPath,
+      onSavedCopy: side === "saved" || cause.onSavedCopy === true,
+      cause,
+    });
+  });
 
 const checkMetadata = async (
   root: string,
   provenance: ReadonlyMap<string, string | undefined>,
   signal: AbortSignal,
+  side?: "saved",
 ) => {
   const names = [...provenance.keys()];
-  if (windowsSetupHost)
-    return checkWindowsWorktreeFiles(root, { targets: names, noWriters: true, signal });
-  if (!(await inspectPosixMetadata(root, { files: names, provenance }, signal)))
-    throw new Error("Independent backup metadata cannot be verified");
+  await inspected<unknown>(
+    windowsSetupHost
+      ? checkWindowsWorktreeFiles(root, { targets: names, noWriters: true, signal })
+      : inspectPosixMetadata(root, { files: names, provenance }, signal),
+    side,
+  );
 };
 
 export async function verifyCopies(
@@ -182,27 +240,37 @@ export async function verifyCopies(
     retained.set(first, copy.provenance);
     const live = copy.names.find(sourcePresent);
     if (live) originals.set(live, copy.provenance);
-    for (const name of copy.names) {
-      signal.throwIfAborted();
-      if (seen.has(name)) throw new Error("Duplicate independent backup name");
-      seen.add(name);
-      const source = NodePath.join(cwd, name);
-      const target = NodePath.join(saved, name);
-      if (sourcePresent(name)) {
-        await checkParent(source);
-        await checkParent(target);
-        await verifySavedPair(source, target, copy);
-      } else {
-        const st = await regular(target);
-        if (stamp(st) !== copy.saved || st.nlink !== BigInt(copy.names.length))
-          throw new Error("Missing retained backup alias");
+    await namingEntry(first, async (at) => {
+      for (const name of copy.names) {
+        signal.throwIfAborted();
+        at(name);
+        if (seen.has(name)) throw checkError("Duplicate independent backup name");
+        seen.add(name);
+        const source = NodePath.join(cwd, name);
+        const target = NodePath.join(saved, name);
+        if (sourcePresent(name)) {
+          await checkParent(source);
+          at(name, "saved");
+          await checkParent(target);
+          at(name);
+          await verifySavedPair(source, target, copy);
+        } else {
+          at(name, "saved");
+          const st = await regular(target);
+          if (stamp(st) !== copy.saved || st.nlink !== BigInt(copy.names.length))
+            throw checkError("Missing retained backup alias");
+        }
       }
-    }
-    if (live) await verifyContents(NodePath.join(cwd, live), copy.source, copy, signal);
-    await verifyContents(NodePath.join(saved, first), copy.saved, copy, signal);
+      if (live) {
+        at(live);
+        await verifyContents(NodePath.join(cwd, live), copy.source, copy, signal);
+      }
+      at(first, "saved");
+      await verifyContents(NodePath.join(saved, first), copy.saved, copy, signal);
+    });
   }
   if (originals.size) await checkMetadata(cwd, originals, signal);
-  if (retained.size) await checkMetadata(saved, retained, signal);
+  if (retained.size) await checkMetadata(saved, retained, signal, "saved");
 }
 
 export type BackupGroup = {
@@ -211,6 +279,20 @@ export type BackupGroup = {
 };
 
 export const inodeKey = (st: NodeFS.BigIntStats) => `${st.dev}/${st.ino}`;
+
+export function createEntryBudget(maxEntries: number) {
+  let total = 0;
+  return {
+    seed(initialCount: number): boolean {
+      total = initialCount;
+      return total > maxEntries;
+    },
+    add(childCount: number): boolean {
+      total += childCount;
+      return total > maxEntries;
+    },
+  };
+}
 
 // A failed publication can leave the backup as the only surviving version. Verify both
 // versions before removing even one alias, then account for each unlink in the group.
@@ -223,19 +305,22 @@ export async function discardCopies(
   for (const copy of copies) {
     await verifyCopies(cwd, saved, [copy], signal);
     let remaining = copy.names.length;
-    for (const name of copy.names) {
-      const source = NodePath.join(cwd, name);
-      const target = NodePath.join(saved, name);
-      await checkParent(source);
-      await checkParent(target);
-      await verifySavedPair(source, target, copy, remaining);
-      if (remaining === 1) {
-        await verifyContents(source, copy.source, copy, signal);
-        await verifyContents(target, copy.saved, copy, signal);
+    await namingEntry(copy.names[0], async (at) => {
+      for (const name of copy.names) {
+        at(name);
+        const source = NodePath.join(cwd, name);
+        const target = NodePath.join(saved, name);
+        await checkParent(source);
+        await checkParent(target);
+        await verifySavedPair(source, target, copy, remaining);
+        if (remaining === 1) {
+          await verifyContents(source, copy.source, copy, signal);
+          await verifyContents(target, copy.saved, copy, signal);
+        }
+        await NodeFSP.unlink(target);
+        remaining--;
       }
-      await NodeFSP.unlink(target);
-      remaining--;
-    }
+    });
   }
 }
 
@@ -245,24 +330,30 @@ const copyGroup = async (
   group: BackupGroup,
   copies: SavedCopy[],
   signal: AbortSignal,
+  at: AtEntry,
 ) => {
   const { names } = group;
+  at(names[0], "saved");
   const source = NodePath.join(cwd, names[0]);
   const target = NodePath.join(saved, names[0]);
-  const stat = await regular(source);
-  if (inodeKey(stat) !== group.inode) throw new Error("File changed before independent backup");
   await checkParent(target);
+  at(names[0]);
+  const stat = await regular(source);
+  if (inodeKey(stat) !== group.inode) throw checkError("File changed before independent backup");
   const digest = await fileDigest(source, stat, signal);
   let provenance: string | undefined;
   if (windowsSetupHost) {
     await NodeFSP.copyFile(source, target, NodeFS.constants.COPYFILE_EXCL);
   } else {
-    provenance = await inspectPosixMetadata(cwd, { files: [names[0]], copyTo: saved }, signal);
-    if (!provenance) throw new Error("Independent file backup could not preserve metadata");
+    provenance = await inspected(
+      inspectPosixMetadata(cwd, { files: [names[0]], copyTo: saved }, signal),
+    );
   }
+  at(names[0], "saved");
   const retained = await regular(target);
+  at(names[0]);
+  if (retained.dev !== stat.dev) throw checkError("on another filesystem", { code: "EXDEV" });
   if (
-    retained.dev !== stat.dev ||
     retained.ino === stat.ino ||
     retained.nlink !== 1n ||
     retained.uid !== stat.uid ||
@@ -271,7 +362,7 @@ const copyGroup = async (
     retained.size !== stat.size ||
     retained.mtimeNs !== stat.mtimeNs
   )
-    throw new Error("Independent file backup lost metadata");
+    throw checkError("Independent file backup differs from its original");
   // Keep the rollback inventory current even if creating a later alias fails.
   const placed: [string, ...string[]] = [names[0]];
   copies.push({
@@ -283,6 +374,7 @@ const copyGroup = async (
   });
   for (const name of names.slice(1)) {
     signal.throwIfAborted();
+    at(name, "saved");
     const alias = NodePath.join(saved, name);
     await checkParent(alias);
     await NodeFSP.link(target, alias);
@@ -299,41 +391,46 @@ export async function preserveGroup(
   copies: SavedCopy[],
   signal: AbortSignal,
 ) {
-  const { names } = group;
-  const original = await regular(NodePath.join(cwd, names[0]));
-  if (inodeKey(original) !== group.inode) throw new Error("File changed before backup");
-  // libc may report only the POSIX minimum (musl) or a generic bound (glibc).
-  // On these mounts let the kernel decide and handle EMLINK as for a concurrent install.
-  if (
-    links.limit === 8n ||
-    links.limit === 127n ||
-    original.nlink + BigInt(names.length) < links.limit
-  ) {
-    let linked = 0;
-    for (const name of names) {
-      signal.throwIfAborted();
-      const source = NodePath.join(cwd, name);
-      const target = NodePath.join(saved, name);
-      await checkParent(target);
-      if (linked && inodeKey(await regular(source)) !== group.inode)
-        throw new Error("File alias changed before backup");
-      try {
-        await links.link(source, target);
-      } catch (error) {
-        if (error instanceof Error && "code" in error && error.code === "EMLINK") break;
-        throw error;
+  return namingEntry(group.names[0], async (at) => {
+    const { names } = group;
+    const original = await regular(NodePath.join(cwd, names[0]));
+    if (inodeKey(original) !== group.inode) throw checkError("File changed before backup");
+    // libc may report only the POSIX minimum (musl) or a generic bound (glibc).
+    // On these mounts let the kernel decide and handle EMLINK as for a concurrent install.
+    if (
+      links.limit === 8n ||
+      links.limit === 127n ||
+      original.nlink + BigInt(names.length) < links.limit
+    ) {
+      let linked = 0;
+      for (const name of names) {
+        signal.throwIfAborted();
+        const source = NodePath.join(cwd, name);
+        const target = NodePath.join(saved, name);
+        at(name, "saved");
+        await checkParent(target);
+        at(name);
+        if (linked && inodeKey(await regular(source)) !== group.inode)
+          throw checkError("File alias changed before backup");
+        try {
+          await links.link(source, target);
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "EMLINK") break;
+          throw error;
+        }
+        await verifySavedPair(source, target);
+        linked++;
       }
-      await verifySavedPair(source, target);
-      linked++;
+      if (linked === names.length) return Number(original.blocks * 512n);
+      // A competing install spent the available links. Never mix live links and a snapshot.
+      for (const name of names.slice(0, linked)) {
+        at(name);
+        const target = NodePath.join(saved, name);
+        await checkParent(target);
+        await verifySavedPair(NodePath.join(cwd, name), target);
+        await NodeFSP.unlink(target);
+      }
     }
-    if (linked === names.length) return Number(original.blocks * 512n);
-    // A competing install spent the available links. Never mix live links and a snapshot.
-    for (const name of names.slice(0, linked)) {
-      const target = NodePath.join(saved, name);
-      await checkParent(target);
-      await verifySavedPair(NodePath.join(cwd, name), target);
-      await NodeFSP.unlink(target);
-    }
-  }
-  return copyGroup(cwd, saved, group, copies, signal);
+    return copyGroup(cwd, saved, group, copies, signal, at);
+  });
 }

@@ -44,6 +44,33 @@ export function useThreadLimitStand(
   return { limited: stand.data?.limited ?? null, refresh: stand.refresh };
 }
 
+export function ContinueOnButtons({
+  alternatives,
+  providers,
+  onContinueOn,
+}: {
+  readonly alternatives: ReadonlyArray<ProviderLimitAlternative>;
+  readonly providers: ReadonlyArray<ServerProvider>;
+  readonly onContinueOn: (alternative: ProviderLimitAlternative) => Promise<void>;
+}) {
+  if (alternatives.length === 0) return null;
+  const label = (alternative: ProviderLimitAlternative) => {
+    const account = providers.find((entry) => entry.instanceId === alternative.instanceId);
+    return account ? resolveProviderInstanceDisplayName(account) : alternative.instanceId;
+  };
+  return (
+    <>
+      {alternatives.map((alternative) => (
+        <ContinueOnButton
+          key={alternative.instanceId}
+          label={label(alternative)}
+          onContinue={() => onContinueOn(alternative)}
+        />
+      ))}
+    </>
+  );
+}
+
 export function providerLimitBannerItem(props: {
   readonly threadId: ThreadId;
   readonly limited: NonNullable<ProviderThreadLimitStandResult["limited"]>;
@@ -53,10 +80,6 @@ export function providerLimitBannerItem(props: {
 }): ThreadNotice {
   const { threadId, limited, providers, timestampFormat, onContinueOn } = props;
   const provider = providerDriverDisplayName(limited.driver);
-  const label = (alternative: ProviderLimitAlternative) => {
-    const account = providers.find((entry) => entry.instanceId === alternative.instanceId);
-    return account ? resolveProviderInstanceDisplayName(account) : alternative.instanceId;
-  };
   const { title, description } = describeLimitStand(limited, provider, (isoDate) =>
     formatUpcomingTimestamp(isoDate, timestampFormat),
   );
@@ -68,15 +91,11 @@ export function providerLimitBannerItem(props: {
     title,
     description,
     actions: (
-      <>
-        {limited.alternatives.map((alternative) => (
-          <ContinueOnButton
-            key={alternative.instanceId}
-            label={label(alternative)}
-            onContinue={() => onContinueOn(alternative)}
-          />
-        ))}
-      </>
+      <ContinueOnButtons
+        alternatives={limited.alternatives}
+        providers={providers}
+        onContinueOn={onContinueOn}
+      />
     ),
   };
 }

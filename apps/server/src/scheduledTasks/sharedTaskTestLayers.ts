@@ -1,14 +1,16 @@
-import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId, type ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import * as PromptFileReader from "./PromptFileReader.ts";
+import type { ScheduledTaskService } from "./ScheduledTaskService.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 
 export const HERE_ENVIRONMENT_ID = EnvironmentId.make("environment-here");
@@ -22,6 +24,23 @@ export interface TestSharedProject {
   /** A fork's own remote, when `canonicalKey` is its upstream's. */
   readonly originKey?: string;
 }
+
+/**
+ * A task's runs once `count` of them have finished. Admission reads this machine's disk on the real
+ * clock, so a run can still be starting when the clock move that made it due returns.
+ */
+export const finishedRuns = (
+  service: ScheduledTaskService["Service"],
+  id: ScheduledTaskId,
+  count = 1,
+) =>
+  service.subscribeList().pipe(
+    Stream.mapEffect(() => service.listRuns({ id })),
+    Stream.map(({ runs }) => runs),
+    Stream.filter((runs) => runs.filter((run) => run.outcome !== "running").length >= count),
+    Stream.runHead,
+    Effect.map(Option.getOrThrow),
+  );
 
 /** Peers that have not run anything, so a one-machine task runs here. */
 const layerNoPeersRan = Layer.mock(SharedTaskPeerCheck.SharedTaskPeerCheck)({

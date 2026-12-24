@@ -62,13 +62,16 @@ import {
   nodeTestSteps,
   runTestGroups,
   selectTestTempBase,
+  shouldCheckTranslations,
   SLOW_TEST_MARKER,
   spawnVp,
   spawnVpIsolated,
   splitTests,
   suiteSteps,
+  webScenarioSteps,
   tempDirEnv,
   testStepTimeoutSeconds,
+  translationsStepArgs,
   type Step,
   invalidUncachedTests,
   parseTreeEntries,
@@ -175,10 +178,13 @@ const holdSharedWriteLock = (database: string) =>
   });
 
 // A fixture's whole check:changed run starts node, git and Vite+ several times over and can take 30 s on a
-// loaded machine. Each run is killed past the project's test timeout, and since a run blocks the worker,
-// which checks a test's timeout only after it returns, the file's timeout covers the most runs a case makes.
-const CHECK_RUN_MS = isWindowsHost ? 180_000 : 60_000;
+// loaded machine. The limit that kills a run only catches a hang, so it stays far above that: a Mac that
+// stalled for minutes took two runs past 60 s. Since a run blocks the worker, which checks a test's timeout
+// only after it returns, the file's timeout covers the most runs a case makes.
+const CHECK_RUN_MS = 180_000;
 const MAX_CHECK_RUNS = 4;
+// The root vite.config.ts's testTimeout, which cases that make no whole run keep.
+const PROJECT_TEST_MS = isWindowsHost ? 180_000 : 60_000;
 // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Cases run whole check:changed processes to completion one after another, not a hidden wait.
 vi.setConfig({ testTimeout: MAX_CHECK_RUNS * CHECK_RUN_MS });
 let caseTimeoutMs = 0;
@@ -217,7 +223,7 @@ it("countCheckRun_moreRunsThanTheTimeoutCovers_failsBeforeTheRun", () => {
 });
 
 // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Restores the project's limit for the cases here, which make no whole check run.
-describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
+describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
   it.each([
     ["apps/web/src/components/chat/TimelineWorkGroupRows.tsx", true],
     ["apps/web/src/components/sidebar/SidebarThreadRow.tsx", true],
@@ -2696,6 +2702,101 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
     );
   });
 
+  it.effect("runs web scenarios one step at a time, stops them early, and says which it left", () =>
+    Effect.gen(function* () {
+      const file = (index: number) => `scripts/scenarios/case-${index}.e2e.ts`;
+      const selected = {
+        run: [{ file: file(0), reason: "changed" }],
+        left: Array.from({ length: 12 }, (_, index) => file(index + 1)),
+      };
+      const calls: Array<ReadonlyArray<string>> = [];
+      const plan = (platform: string, scenarios = selected) =>
+        webScenarioSteps(scenarios, platform, 4300, (args) => {
+          calls.push(args);
+          return Effect.succeed({ ok: true, output: "" });
+        });
+
+      const { steps, skipped } = plan("linux");
+      assert.deepStrictEqual(skipped, []);
+      assert.deepStrictEqual(
+        steps.map(({ name, serial, slowTest, timeoutSeconds }) => ({
+          name,
+          serial,
+          slowTest,
+          timeoutSeconds,
+        })),
+        [{ name: "web scenarios (1 files)", serial: true, slowTest: true, timeoutSeconds: 4300 }],
+      );
+      const listed = selected.left.slice(0, 10).join(", ");
+      const result = yield* steps[0]!.run(1, () => {});
+      assert.deepStrictEqual(result.note, [
+        `${file(0)}: changed`,
+        `left to the daily run, past the limit: ${listed} and 2 more`,
+      ]);
+      assert.deepStrictEqual(
+        calls.map((args) => args.at(-1)),
+        ["scenarios/case-0.e2e.ts"],
+      );
+
+      assert.deepStrictEqual(plan("win32", { ...selected, left: [file(1)] }), {
+        steps: [],
+        skipped: [`web scenarios skipped on Windows: ${file(0)}, ${file(1)}`],
+      });
+      assert.deepStrictEqual(plan("win32", { run: [], left: [] }), { steps: [], skipped: [] });
+    }),
+  );
+
+  it.effect("passes scenarios this system skips, and no other run without a test", () =>
+    Effect.gen(function* () {
+      const file = "scripts/scenarios/linux-only.e2e.ts";
+      const noTests = (reason: string) =>
+        ` ERROR  configuration error NO_TESTS (collection)\n${reason}; pass --pass-with-no-tests to allow this\n`;
+      const collected = (reasons: string) =>
+        noTests(`154 tests were collected but none is runnable: ${reasons}`);
+      const skipped = collected(
+        "153 file not selected by a positional argument, 1 skipped with test.skip",
+      );
+      const result = (platform: string, output: string) =>
+        webScenarioSteps({ run: [{ file, reason: "changed" }], left: [] }, platform, 4300, () =>
+          Effect.succeed({ ok: false, output }),
+        ).steps[0]!.run(1, () => {});
+
+      const passed = yield* result("darwin", skipped);
+      assert.isTrue(passed.ok);
+      assert.deepStrictEqual(passed.note, [
+        `${file}: changed`,
+        "nothing ran: every selected scenario is skipped on darwin",
+      ]);
+      // In a terminal the step asks for colors, and e2e puts them between the words it is matched by.
+      const colored = skipped
+        .replace(
+          "NO_TESTS (collection)\n",
+          "NO_TESTS\x1b[22m\x1b[2m (collection)\x1b[22m\n\x1b[31m",
+        )
+        .replace(" to allow this\n", " to allow this\x1b[39m\n");
+      assert.notEqual(colored, skipped);
+      assert.isTrue((yield* result("darwin", colored)).ok);
+      const skippedFirst = collected(
+        "1 skipped with test.skip, 153 file not selected by a positional argument",
+      );
+      assert.isTrue((yield* result("darwin", skippedFirst)).ok);
+
+      // Linux runs every scenario, so one skipped there is a mistake.
+      assert.isFalse((yield* result("linux", skipped)).ok);
+      for (const output of [
+        noTests("no test file matched scenarios/linux-only.e2e.ts"),
+        collected("154 file not selected by a positional argument"),
+        collected(
+          "153 file not selected by a positional argument, 1 declare platforms other than web",
+        ),
+        skipped.replaceAll("NO_TESTS", "OTHER"),
+        "1 failed",
+      ]) {
+        assert.isFalse((yield* result("darwin", output)).ok, output);
+      }
+    }),
+  );
+
   it("splits a path list into steps whose arguments fit a Windows command line", () => {
     assert.deepStrictEqual(argumentBatches([], 10), []);
     assert.deepStrictEqual(argumentBatches(["aaaa", "bbbb", "cc", "dddddddddddd", "e"], 10), [
@@ -2937,6 +3038,25 @@ describe("check:changed", { timeout: CHECK_RUN_MS }, () => {
           }
         }
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.skipIf(isWindowsHost)("lets a file in a temp dir under /tmp keep a setgid bit", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const platform = isLinuxHost ? "linux" : "darwin";
+      const file = NodePath.join(
+        yield* makeScopedTempDir(fs, "t3-ccs-", platform, "/tmp"),
+        "group-file",
+      );
+      NodeFS.writeFileSync(file, "");
+
+      NodeFS.chmodSync(file, 0o2644);
+
+      const { gid, mode } = NodeFS.statSync(file);
+      assert.strictEqual(mode & 0o7777, 0o2644);
+      // An account that is in /tmp's group keeps the bit even in a folder of that group.
+      assert.strictEqual(gid, NodeOS.userInfo().gid);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
   it.effect.each([0, 1])(
@@ -3802,10 +3922,11 @@ const fixtureConfig = {
   "user.name": "Fixture",
   "user.email": "fixture@example.invalid",
 };
-// The run under test reads none of the settings of the check:changed run or landing turn running
-// these tests, such as a landing's test step limit, so its steps run the same for whoever runs
-// them. Windows reads environment names in any case, so they are left out whatever their case.
-const CALLER_SETTINGS = /^(?:CHECK_CHANGED_|T3_LANDING_TURN)/iu;
+// The run under test reads none of the settings of the check:changed run, landing turn or Windows
+// job running these tests, such as a landing's test step limit, so its steps run the same for
+// whoever runs them and never write into that job's reports. Windows reads environment names in any
+// case, so they are left out whatever their case.
+const CALLER_SETTINGS = /^(?:CHECK_CHANGED_|T3_CI_|T3_LANDING_TURN)/iu;
 const withoutCallerSettings = (from: Readonly<Record<string, string>>) =>
   Object.fromEntries(Object.entries(from).filter(([name]) => !CALLER_SETTINGS.test(name)));
 
@@ -4558,11 +4679,17 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     "scripts/lib/staged-test-cache.ts",
     "scripts/lib/erased-type-edit.ts",
     "scripts/lib/import-targets.ts",
+    "scripts/lib/changed-scenarios.ts",
+    "scripts/lib/scenario-labels.ts",
+    "scripts/lib/scenario-steps.ts",
+    "scripts/lib/scenario-target.ts",
+    "scripts/lib/i18n-messages.ts",
     ".github/scripts/ci-changes.cjs",
     ".github/scripts/check-node-runtime.cjs",
     ".github/scripts/check-changed-receipt.cjs",
     ".github/scripts/landing-turn.cjs",
     ".github/scripts/awake-clock.cjs",
+    ".github/scripts/remote-landing-cleanup.cjs",
     ".github/scripts/landing-record.cjs",
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/windows-check.cjs",
@@ -4646,6 +4773,9 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     }
     console.log('fixture stdout: ' + args[0]);
     console.error('fixture stderr: ' + args[0]);
+    if (process.env.HANG_STEP && args.join(' ').startsWith(process.env.HANG_STEP)) {
+      await new Promise((resolve) => setTimeout(resolve, 600_000));
+    }
     const failing = process.env.FAIL_STEP !== '' && args.join(' ').startsWith(process.env.FAIL_STEP);
     process.exit(failing ? 23 : 0);
   `,
@@ -5340,7 +5470,7 @@ it("isolates test TMPDIR without busting cache, removes leaked files on pass and
 
   project.write(
     "fixture.test.ts",
-    `import { readdirSync, writeFileSync } from "node:fs";
+    `import { chmodSync, readdirSync, statSync, writeFileSync } from "node:fs";
     import os from "node:os";
     import path from "node:path";
     import { it, expect } from "vite-plus/test";
@@ -5353,7 +5483,13 @@ it("isolates test TMPDIR without busting cache, removes leaked files on pass and
       expect(path.basename(dir)).toMatch(/^g-/);
       expect(path.basename(path.dirname(dir))).toMatch(/^t3-cct-/);
       expect(readdirSync(dir).filter((entry) => entry.startsWith("t3-git-trace-"))).toEqual([]);
-      writeFileSync(path.join(dir, "leaked.txt"), "left behind");
+      const leaked = path.join(dir, "leaked.txt");
+      writeFileSync(leaked, "left behind");
+      if (process.platform !== "win32") {
+        chmodSync(leaked, 0o2644);
+        expect(statSync(leaked).mode & 0o7777).toBe(0o2644);
+        expect(statSync(leaked).gid).toBe(os.userInfo().gid);
+      }
       console.log("GROUP_TMP=" + dir);
     });`,
   );
@@ -5946,6 +6082,26 @@ describe.skipIf(isWindowsHost)("checkoutState", () => {
     ([kind, mode, fileMode, name]) => stateChangesWithMode(kind, mode, fileMode, name),
   );
 
+  it.effect("leaves out the .t3 home, where a running dev server's agents write programs", () =>
+    Effect.gen(function* () {
+      isolateGit();
+      const project = yield* Effect.acquireDisposable(Effect.sync(() => fixture({})));
+      const { git, root, write } = project;
+      write(".gitignore", ".t3\n");
+      git("add", ".gitignore");
+      git("commit", "-m", "ignore");
+      const objects = NodePath.join(root, ".git", "checked-objects");
+      NodeFS.mkdirSync(objects);
+      const state = Effect.suspend(() =>
+        checkoutState({ root, objects, tree: workingTree(root, objects) }),
+      ).pipe(Effect.provide(NodeServices.layer));
+      const before = yield* state;
+      write(".t3/provider-homes/codex/tmp/tool.sh", "#!/bin/sh\n");
+      NodeFS.chmodSync(NodePath.join(root, ".t3/provider-homes/codex/tmp/tool.sh"), 0o755);
+      expect(yield* state).toBe(before);
+    }),
+  );
+
   // A runner in the file's group may run it though its owner may not.
   it.effect(
     "keys the checkout state on a file only its group may run changing from mode 654 to 644",
@@ -6471,6 +6627,71 @@ it.each([
   );
 });
 
+const scriptsPlaywright = "scripts/node_modules/playwright-core/cli.js";
+const scenario = (body: string) => `import { test, WEB } from "./t3.ts";\n${body}\n`;
+const scenarioCalls = (project: ReturnType<typeof launcherFixture>) =>
+  project
+    .calls()
+    .map(({ args }) => args)
+    .filter((args) => args.includes("scenarios") || args.includes(scriptsPlaywright));
+
+// Web scenarios run on macOS and Linux only.
+describe.skipIf(isWindowsHost)("web scenarios", () => {
+  it("runs a web scenario the change edits and fails with its name when it fails", () => {
+    using project = launcherFixture();
+    project.write("scripts/scenarios/rename.e2e.ts", scenario("await screen.reload();"));
+    const result = project.run("run --filter @t3tools/scripts scenarios");
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toContain("FAIL  web scenarios (1 files)");
+    expect(result.stdout).toContain("scripts/scenarios/rename.e2e.ts: changed");
+    const calls = scenarioCalls(project);
+    expect(calls.map((args) => args.join(" ")).toSorted()).toEqual([
+      `exec node ${scriptsPlaywright} install --only-shell chromium`,
+      "run --filter @t3tools/scripts scenarios --target=web --retries=1 --video=retain-on-failure --trace=retain-on-failure scenarios/rename.e2e.ts",
+    ]);
+  });
+
+  it("ends a hung web scenario at the limit a landing gives its test steps", () => {
+    using project = launcherFixture();
+    project.write("scripts/scenarios/rename.e2e.ts", scenario("await screen.reload();"));
+    const result = project.run("", "", project.source, [], {
+      CHECK_CHANGED_TEST_STEP_MAX: "1",
+      HANG_STEP: "run --filter @t3tools/scripts scenarios",
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(1);
+    expect(result.stdout).toContain("vp web scenarios (1 files)  TIMEOUT  killed after 1s");
+  });
+
+  it("runs the scenario that names a label the change adds, and none for another edit", () => {
+    using project = launcherFixture();
+    const copy = "packages/shared/src/uiCopy.ts";
+    project.write(
+      "scripts/scenarios/rename.e2e.ts",
+      scenario('await screen.getByLabel("Display name").fill("x");'),
+    );
+    project.write(copy, 'export const field = "Display name";\n');
+    project.commit("a scenario and the label it names");
+
+    project.write(copy, 'export const field = "Display name";\nexport const id = "a";\n');
+    const other = project.run();
+    expect(other.status, other.stdout + other.stderr).toBe(0);
+    expect(other.stdout).not.toContain("web scenarios");
+    expect(scenarioCalls(project)).toEqual([]);
+
+    project.write(
+      copy,
+      'export const field = "Display name";\nexport const heading = "Display name";\n',
+    );
+    const repeated = project.run();
+    expect(repeated.status, repeated.stdout + repeated.stderr).toBe(0);
+    expect(repeated.stdout).toContain("pass  web scenarios (1 files)");
+    expect(repeated.stdout).toContain(
+      'scripts/scenarios/rename.e2e.ts: names "Display name", which the change adds to the UI',
+    );
+    expect(scenarioCalls(project)).toHaveLength(2);
+  });
+});
+
 it.each([
   ["unused patches", "install --lockfile-only"],
   ["third-party licenses", "run licenses:check"],
@@ -6891,4 +7112,49 @@ it("refuses to run when an uncached test entry is missing, replaced by a directo
   expect(ignored.status, ignored.stdout + ignored.stderr).toBe(1);
   expect(ignored.stdout + ignored.stderr).toContain(missingEntry);
   expect(project.calls()).toEqual([]);
+});
+
+it("wires translations check with --check-scenario-labels for UI edits and deletion-only UI changes", () => {
+  expect(shouldCheckTranslations(["apps/web/src/components/RemovedView.tsx"])).toBe(true);
+  expect(shouldCheckTranslations(["packages/shared/src/removedLabels.ts"])).toBe(true);
+  expect(shouldCheckTranslations(["packages/client-runtime/src/i18n/locales/uk.ts"])).toBe(true);
+  expect(shouldCheckTranslations(["scripts/scenarios/nested/sub.e2e.ts"])).toBe(false);
+  expect(shouldCheckTranslations(["apps/server/src/index.ts"])).toBe(false);
+  expect(translationsStepArgs("origin/main")).toEqual([
+    "exec",
+    "node",
+    "scripts/i18n-catalog.ts",
+    "check",
+    "--check-scenario-labels",
+    "origin/main",
+  ]);
+
+  using project = launcherFixture();
+  const base = String(project.git("rev-parse", "HEAD")).trim();
+  project.write("packages/shared/src/uiCopy.ts", 'export const label = "Edit";\n');
+  project.git("add", "packages/shared/src/uiCopy.ts");
+  project.git("commit", "-m", "add shared ui copy");
+  const baseWithUi = String(project.git("rev-parse", "HEAD")).trim();
+  project.git("update-ref", "refs/remotes/origin/main", baseWithUi);
+  NodeFS.rmSync(NodePath.join(project.root, "packages/shared/src/uiCopy.ts"));
+
+  const failed = project.run("exec node scripts/i18n-catalog.ts");
+  expect(failed.status, failed.stdout + failed.stderr).toBe(1);
+  expect(failed.stdout).toContain("FAIL  translations");
+  const translationsCall = project
+    .calls()
+    .find(({ args }) => args[2] === "scripts/i18n-catalog.ts");
+  expect(translationsCall?.args, failed.stdout + failed.stderr).toEqual([
+    "exec",
+    "node",
+    "scripts/i18n-catalog.ts",
+    "check",
+    "--check-scenario-labels",
+    baseWithUi,
+  ]);
+  expect(baseWithUi).not.toBe(base);
+
+  const passed = project.run();
+  expect(passed.status, passed.stdout + passed.stderr).toBe(0);
+  expect(passed.stdout).toContain("pass  translations");
 });

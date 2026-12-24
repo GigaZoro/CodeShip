@@ -1,5 +1,6 @@
 import { t } from "../../lib/i18n";
 import { useAtomValue } from "@effect/atom-react";
+import { isBackgroundCommand, taskGroupKind } from "@t3tools/client-runtime/state/subagent-display";
 import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
@@ -29,7 +30,11 @@ import { useVisibleSecondClock } from "./use-visible-second-clock";
 import { SubagentStopButton } from "./SubagentStopButton";
 import { ThreadWorkflowGroup } from "./ThreadWorkflowGroup";
 import { ScreenContent } from "../../components/ui/ScreenContent";
-import { subagentThreadTarget, type SubagentThreadTarget } from "./threadAgentsPresentation";
+import {
+  subagentThreadTarget,
+  TASK_GROUP_COPY,
+  type SubagentThreadTarget,
+} from "./threadAgentsPresentation";
 import { useLinkedThreadReach } from "../../state/linkedThread";
 
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
@@ -135,7 +140,10 @@ export function ThreadAgentsSheet({ route }: StaticScreenProps<AgentsTarget>) {
 
   return (
     <View collapsable={false} className="flex-1 bg-sheet">
-      <SheetHeader title={t("Agents")} onClose={() => navigation.goBack()} />
+      <SheetHeader
+        title={t(TASK_GROUP_COPY[taskGroupKind(subagents)].title)}
+        onClose={() => navigation.goBack()}
+      />
       <ScreenContent>{content}</ScreenContent>
     </View>
   );
@@ -173,11 +181,13 @@ function AgentRow(props: {
         accessible
         className="min-w-0 flex-1"
         accessibilityHint={
-          subagent.remoteChild === undefined
-            ? t("Provider-managed agent. Its work appears in the transcript.")
-            : t("Runs on {machine}. Connect to it to open its thread.", {
-                machine: subagent.remoteChild.label,
-              })
+          isBackgroundCommand(subagent)
+            ? undefined
+            : subagent.remoteChild === undefined
+              ? t("Provider-managed agent. Its work appears in the transcript.")
+              : t("Runs on {machine}. Connect to it to open its thread.", {
+                  machine: subagent.remoteChild.label,
+                })
         }
       >
         {row}

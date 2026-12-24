@@ -219,7 +219,9 @@ off **Auto-settle finished threads an agent started** under **Settings → Threa
 
 CodeShip parks a chat with its own worktree that is still open after 12 hours (configurable) of
 inactivity: it saves a pointer to the branch's latest commit in that repository, then settles the
-chat so it stops holding a repository slot. Nothing is copied or published. The worktree stays on
+chat so it stops holding a repository slot. It does so only when a branch of one of the repository's
+remotes already holds that commit, or your tracker command took the work over, because the pointer
+alone would be lost with the disk. CodeShip never pushes the commit for you. The worktree stays on
 disk with its uncommitted, untracked and ignored files and staged changes: storage cleanup keeps it
 and the project's settle script does not run. Un-settle a parked chat to continue where it stopped.
 Storage cleanup also keeps the worktree of an un-settled chat until the chat runs again.
@@ -228,13 +230,24 @@ Chats with an existing worktree whose latest turn is running, queued, failed, in
 cancelled, or rolled back, or with a failed rollback, queued or scheduled work, an open command, a
 pending result or a launched chat that is still active are never parked (a chat whose worktree
 folder was already removed still follows the other settlement rules). An open command counts even
-in a terminal set
-to stop when the chat settles. Neither are chats that share a worktree with another active chat, or
-with a side chat or subagent that is still working or running a command there. A chat stays active
-when the pointer cannot be saved or the handoff command fails, or when something else uses the
-worktree while parking is under way, such as terminal input, a branch switch or a turn. Parking leaves the chat's idle
-terminals open. Chats that span several repositories are not parked yet. Change the delay, or turn
-parking off, under **Settings → Threads → Auto-settle**.
+in a terminal set to stop when the chat settles. Parking also waits while another active chat shares
+the worktree or a side chat or subagent is still working or running a command there.
+
+A delegated task with its own worktree can be parked once the chat that delegated it is settled,
+archived or deleted (along with every chat above that one that passed the work down), or once its
+completed result is delivered to an idle open parent. It waits for any result still on its way to a
+settled chat. Work delegated from another machine can be parked only after its launching environment
+confirmed receipt of that completed run's result, and a subagent or side chat in its parent's
+worktree is not parked separately. Parking records the verified private Git ref and commit SHA on
+the thread and reports them to the parent in `task_status` and `t3_thread_read` until the thread is
+resumed or unsettled.
+
+A chat whose latest commit exists only on this machine stays active and keeps its repository slot.
+Push the branch, under any name, and the next hourly check parks it. The chat also stays active when
+a remote cannot be read, the pointer cannot be saved or the handoff command fails, or when something
+else uses the worktree while parking is under way, such as terminal input, a branch switch or a
+turn. Parking leaves the chat's idle terminals open. Chats that span several repositories are not
+parked yet. Change the delay, or turn parking off, under **Settings → Threads → Auto-settle**.
 
 If you configure a tracker command with `sidebarAutoParkHandoffCommand`, use
 `T3_PARK_IDEMPOTENCY_KEY` to find or create one tracker item per handoff. CodeShip
@@ -663,9 +676,10 @@ When a worktree folder disappears, CodeShip checks the thread's recorded commit,
 saved pointers, and local and remote branch tips. Deleting a branch does not prove
 delivery. Each tip must have reached the project's current default branch, either
 directly or through a merged pull request for that exact commit and target in
-the same repository. If CodeShip can preserve one outstanding commit, it saves a
-pointer and marks the thread **Parked**. This protects committed work only.
-When CodeShip can't identify or save the work, the thread stays active.
+the same repository. If one outstanding commit is left, CodeShip saves a pointer to
+it, and marks the thread **Parked** once a branch of a remote holds that commit.
+This protects committed work only. When CodeShip can't identify or save the work, or
+the commit exists only on this machine, the thread stays active.
 After several failed checks, CodeShip logs the problem and waits for the thread
 to change. A checkout that lost its Git metadata also stays active.
 
@@ -687,9 +701,11 @@ it decides how that work lands. Once you write in it from the app, it is treated
 like any thread you wrote in. Messages T3.CodeShip sends for you, such as the
 automatic "continue" after a network or usage-limit stop, do not count. A
 subagent or side chat working in its parent's worktree leaves that work to the
-parent and settles without this check. A delegated task with its own worktree stays
-active while that work is unmerged, also after its parent is settled, archived or
-deleted, or when the parent is on another machine. One started on a given commit, as a
+parent. It settles without this check and holds no extra repository slot for that work while
+idle. It keeps its slot while the parent is an open plan, review, research, design or brainstorm
+chat, which holds none. A delegated task with its own unmerged work stays active until idle parking
+applies to it; parking pins the tip as a private Git ref, keeps the worktree intact, and reports
+the ref and SHA in `task_status`. A task started on a given commit, as a
 review is, settles once it hands its result back while its branch is still at that commit with
 no changed files, since that commit is its parent's work. A thread whose message is waiting
 for a repository slot or for an update to finish does not settle by itself.

@@ -26,7 +26,7 @@ const readLines = (file: string) =>
   );
 
 test(
-  "Ctrl+click on a bare compiler filename in the terminal opens that file at its line and column",
+  "Ctrl or Cmd+click on a bare compiler filename in the terminal opens that file at its line and column",
   WEB,
   async ({ t3, app, browser, screen }) => {
     await runPromise(
@@ -59,11 +59,11 @@ test(
     });
     if (!canvas) throw new Error("The terminal canvas is not on the page.");
     await browser.mouse.move(canvas.x + 16, canvas.y + canvas.height / 2);
-    await browser.keyboard.down("Control");
+    await browser.keyboard.down("ControlOrMeta");
     await browser.mouse.down();
     await browser.mouse.up();
-    await browser.keyboard.up("Control");
-    await app.screenshot("after-ctrl-click");
+    await browser.keyboard.up("ControlOrMeta");
+    await app.screenshot("after-link-click");
 
     await expect
       .poll(() => readLines(EDITOR_ARGS), { timeout: 15_000 })

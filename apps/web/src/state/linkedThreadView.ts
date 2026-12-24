@@ -113,9 +113,12 @@ const tabViewAtom = Atom.family((key: string) => {
   return Atom.readable(
     (get) => {
       const live = get(view);
-      const title = AsyncResult.getOrElse(live, () => null)?.thread.projection?.thread.title;
-      if (title && panelRef !== null) {
-        useRightPanelStore.getState().setLinkedThreadTitle(panelRef, surfaceId, title);
+      const thread = AsyncResult.getOrElse(live, () => null)?.thread.projection?.thread;
+      if (thread?.title && panelRef !== null) {
+        useRightPanelStore.getState().setLinkedThreadTitle(panelRef, surfaceId, {
+          title: thread.title,
+          sideChat: thread.lineage.sideChat === true,
+        });
       }
       return live;
     },

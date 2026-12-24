@@ -1,6 +1,7 @@
 import { msg, t, tn } from "@t3tools/shared/i18n";
 import type {
   ModelSelection,
+  OrchestrationV2Subagent,
   OrchestrationV2TurnItemStatus,
   OrchestrationV2ThreadShell,
   OrchestrationProjectShell,
@@ -9,19 +10,62 @@ import type {
 import { formatModelSlugName, resolveSelectableModel } from "@t3tools/shared/model";
 import { fileDisplayName } from "@t3tools/shared/path";
 import { resolveModelShortName } from "../providerClients.ts";
-import { isTerminalSubagentStatus } from "./subagentRuntime.ts";
+import {
+  isActiveSubagentStatus,
+  isTerminalSubagentStatus,
+  promptTitle,
+} from "./subagentRuntime.ts";
+
+type TaskIdentity = Pick<OrchestrationV2Subagent, "childThreadId" | "remoteChild" | "command"> & {
+  readonly origin?: OrchestrationV2Subagent["origin"];
+};
+
+export function isBackgroundCommand(task: TaskIdentity) {
+  return (
+    task.origin === "app_owned" &&
+    task.command !== undefined &&
+    task.childThreadId === null &&
+    task.remoteChild === undefined
+  );
+}
+
+export type TaskGroupKind = "agents" | "commands" | "tasks";
+
+/** What these tasks are called together: a background command is not an agent. */
+export function taskGroupKind(tasks: ReadonlyArray<TaskIdentity>): TaskGroupKind {
+  const commands = tasks.filter(isBackgroundCommand).length;
+  if (commands === 0) return "agents";
+  return commands === tasks.length ? "commands" : "tasks";
+}
+
+function taskGroupLabel(tasks: ReadonlyArray<TaskIdentity>): string {
+  switch (taskGroupKind(tasks)) {
+    case "agents":
+      return tn(tasks.length, "{count} subagent", "{count} subagents");
+    case "commands":
+      return tn(tasks.length, "{count} command", "{count} commands");
+    case "tasks":
+      return tn(tasks.length, "{count} task", "{count} tasks");
+  }
+}
+
+export function waitingOnTasksLabel(tasks: ReadonlyArray<TaskIdentity>): string {
+  switch (taskGroupKind(tasks)) {
+    case "agents":
+      return tn(tasks.length, "Waiting on a subagent", "Waiting on {count} subagents");
+    case "commands":
+      return tn(tasks.length, "Waiting on a command", "Waiting on {count} commands");
+    case "tasks":
+      return tn(tasks.length, "Waiting on a task", "Waiting on {count} tasks");
+  }
+}
 
 export function subagentGroupSummary(
-  members: ReadonlyArray<{ readonly status: OrchestrationV2TurnItemStatus }>,
+  members: ReadonlyArray<TaskIdentity & { readonly status: OrchestrationV2TurnItemStatus }>,
 ) {
-  const active = members.some(
-    ({ status }) => status === "pending" || status === "running" || status === "waiting",
-  );
   return {
-    label: active
-      ? tn(members.length, "Kicked off {count} subagent", "Kicked off {count} subagents")
-      : tn(members.length, "Ran {count} subagent", "Ran {count} subagents"),
-    active,
+    label: taskGroupLabel(members),
+    active: members.some(({ status }) => isActiveSubagentStatus(status)),
     failed: members.some(({ status }) => status === "failed"),
   };
 }
@@ -59,6 +103,17 @@ export function formatSubagentDisplayTitle(title: string): string {
 
   const name = path[1]!.replace(/[_\s]+/gu, " ").trim();
   return name.replace(/(^|\s)\S/gu, (letter) => letter.toUpperCase()) || displayTitle;
+}
+
+/** A task without a title of its own is named by what it was asked to do. */
+export function subagentTitle(
+  task: Pick<OrchestrationV2Subagent, "title" | "prompt">,
+  resolve: typeof t = t,
+): string {
+  const title = task.title?.trim();
+  if (title) return formatSubagentDisplayTitle(title);
+  const prompt = task.prompt.trim();
+  return prompt === "" ? resolve(msg("Subagent")) : promptTitle(prompt);
 }
 
 export function resolveSubagentMetadata(

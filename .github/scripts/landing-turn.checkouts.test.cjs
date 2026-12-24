@@ -427,7 +427,7 @@ test("a kept checkout left dirty by a SIGKILLed holder rebuilds cleanly instead 
     let used;
     try {
       used = await holder.directory;
-      assert.equal(countBusyLandingCheckouts(path.dirname(path.dirname(used))), 1);
+      assert.equal(await countBusyLandingCheckouts(path.dirname(path.dirname(used))), 1);
       // The holder died in a checkout: index half-updated, file half-written, git lock left, node_modules potentially poisoned.
       fs.mkdirSync(path.join(used, "node_modules"));
       fs.writeFileSync(path.join(used, "node_modules/marker"), "");
@@ -439,7 +439,7 @@ test("a kept checkout left dirty by a SIGKILLed holder rebuilds cleanly instead 
       holder.child.kill("SIGKILL");
       await holder.exited;
     }
-    assert.equal(countBusyLandingCheckouts(path.dirname(path.dirname(used))), 0);
+    assert.equal(await countBusyLandingCheckouts(path.dirname(path.dirname(used))), 0);
 
     const check = () =>
       withPrivateCheckout({ cwd: dir, commit: second, warmLimit: 1 }, (directory, context) => {
@@ -626,6 +626,13 @@ test("SQLITE_BUSY/win32 SQLITE_CANTOPEN, boot host & process start parsing, mach
   assert.equal(landingCheckout("/cache/t3-landing-checkouts/not-hex-folder!!/0"), false);
   assert.equal(landingCheckout("/cache/t3-landing-checkouts/0123456789abcdef/feature"), false);
   assert.equal(landingCheckout(`/tmp/t3-landing-${randomUUID()}`), true);
+  const remoteId = randomUUID();
+  assert.equal(landingCheckout(`/tmp/t3-remote-land-${remoteId}/remote-land-${remoteId}`), true);
+  assert.equal(landingCheckout(`/tmp/t3-remote-land-${remoteId}/worktree`), true);
+  assert.equal(landingCheckout("/tmp/t3-remote-land-aB3_xZ/worktree"), true);
+  assert.equal(landingCheckout(`/tmp/t3-remote-land-${remoteId}/other`), false);
+  assert.equal(landingCheckout(`/tmp/t3-remote-land-${remoteId}/remote-land-other`), false);
+  assert.equal(landingCheckout("/tmp/not-remote-land/worktree"), false);
   assert.equal(landingCheckout("/home/user/worktrees/my-branch"), false);
 });
 

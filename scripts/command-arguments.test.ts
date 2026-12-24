@@ -122,12 +122,13 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
   ],
   "../.github/scripts/fork-release.cjs": [
     [["public-config", ".env.example", UNREAD], 1, "Usage: fork-release.cjs public-config"],
-    [
-      ["carry-macos-feed", "v1", "latest-mac.yml", UNREAD],
-      1,
-      "Usage: fork-release.cjs public-config",
-    ],
-    [["macos-runners", "auto", "auto", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["read", "repos/o/r/releases", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["published", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["carry-macos-feed", "latest-mac.yml", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["start-macos", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["build-macos", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["macos-stage", "2026.1113.13", UNREAD], 1, "Usage: fork-release.cjs public-config"],
+    [["cancel-macos-builds", UNREAD], 1, "Usage: fork-release.cjs public-config"],
   ],
   "../.github/scripts/landing-turn.cjs": [
     [["land", UNREAD], 2, landingUsage],
@@ -142,9 +143,8 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["--ref-transaction", UNREAD], 2, "usage: worktree-lock.cjs [--ref-transaction]"],
   ],
   "../.github/scripts/process-tree.cjs": [
-    [["anchor", "{}", UNREAD], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
-    [["stop", "4194304", UNREAD], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
-    [["stop", "group"], 2, "usage: process-tree.cjs anchor <spec> | stop <group>"],
+    [["anchor", "{}", UNREAD], 2, "usage: process-tree.cjs anchor <spec>"],
+    [["anchor"], 2, "usage: process-tree.cjs anchor <spec>"],
   ],
   "../.github/scripts/release-notes.cjs": [
     [["compile", "HEAD", UNREAD], 1, "Usage: node .github/scripts/release-notes.cjs check|render"],
@@ -288,7 +288,7 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [
       [UNREAD],
       2,
-      "Usage: node scripts/lint-baseline.ts <require-toast-source | no-provider-driver-branching | no-wall-clock-duration>",
+      "Usage: node scripts/lint-baseline.ts <require-toast-source | no-provider-driver-branching | no-wall-clock-duration | no-sync-disk-io-in-server>",
     ],
   ],
   "./mobile-behavior/fake-fx.ts": [

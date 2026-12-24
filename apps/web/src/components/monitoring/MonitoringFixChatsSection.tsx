@@ -239,7 +239,7 @@ function FixChatListRow({
               type="button"
               size="xs"
               variant="ghost"
-              disabled={pending}
+              aria-disabled={pending}
               onClick={() => {
                 void dismiss.toggle(row.threadId, !row.dismissed);
               }}
@@ -285,7 +285,7 @@ function FixChatVerdict({ row }: { readonly row: MonitoringFixChatRow }) {
             type="button"
             size="xs"
             variant="outline"
-            disabled={fixAgain.pending}
+            aria-disabled={fixAgain.pending}
             onClick={fixAgain.start}
           >
             {fixAgain.pending ? t("Starting chat…") : t("Fix again")}

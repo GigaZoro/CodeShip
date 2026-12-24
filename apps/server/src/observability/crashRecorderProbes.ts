@@ -50,10 +50,15 @@ export interface MemoryEvidence {
 
 type Read = (file: string) => string | undefined;
 
-export function readHostMemory(roots: ProbeRoots, from: Read = read) {
-  const host = parseCounters(from(NodePath.join(roots.proc, "meminfo")));
+/** Without `/proc` only the available memory is known, which Node reads without opening a file. */
+export function readHostMemory(
+  roots: ProbeRoots | undefined,
+  from: Read = read,
+  availableBytes: number | null = process.availableMemory(),
+) {
+  const host = roots === undefined ? {} : parseCounters(from(NodePath.join(roots.proc, "meminfo")));
   return {
-    memAvailableBytes: host.MemAvailable ?? null,
+    memAvailableBytes: roots === undefined ? availableBytes : (host.MemAvailable ?? null),
     anonPagesBytes: host.AnonPages ?? null,
     cachedBytes: host.Cached ?? null,
     sReclaimableBytes: host.SReclaimable ?? null,
@@ -83,9 +88,11 @@ export function readGroup(directory: string, from: Read = read) {
 export type GroupReading = ReturnType<typeof readGroup>;
 
 /** The server's own cgroup, and the slice that holds every agent and command scope. */
-export function findCgroups(roots: ProbeRoots) {
+export function findCgroups(roots: ProbeRoots | undefined) {
+  const none = { server: undefined, scopes: undefined, isService: false };
+  if (roots === undefined) return none;
   const match = /^0::(\/.*)$/m.exec(read(NodePath.join(roots.proc, "self", "cgroup")) ?? "");
-  if (match === null) return { server: undefined, scopes: undefined, isService: false };
+  if (match === null) return none;
   const server = match[1]!;
   const appSlice = /^.*\/app\.slice(?=\/|$)/.exec(server)?.[0];
   return {
@@ -127,12 +134,13 @@ export function buildMemoryEvidence(
 
 /** The split for an incident: the server's cgroup where there is one, else the whole host. */
 export function readEvidence(
-  roots: ProbeRoots,
+  roots: ProbeRoots | undefined,
   group: string | undefined,
   capturedAt: string,
-  from: Read = read,
+  from?: Read,
+  availableBytes?: number | null,
 ): MemoryEvidence {
-  const host = readHostMemory(roots, from);
+  const host = readHostMemory(roots, from, availableBytes);
   const reading = group === undefined ? undefined : readGroup(group, from);
   return buildMemoryEvidence(host, reading, capturedAt);
 }
@@ -190,13 +198,14 @@ export function listMembers(roots: ProbeRoots, group: string): CgroupMember[] {
   return members;
 }
 
-export function readBootId(roots: ProbeRoots): string | undefined {
+export function readBootId(roots: ProbeRoots | undefined): string | undefined {
+  if (roots === undefined) return undefined;
   return read(NodePath.join(roots.proc, "sys", "kernel", "random", "boot_id"))?.trim();
 }
 
 /** What {@link readEvidence} reads, for a thread to collect while the main one is blocked. */
-export const evidenceFiles = (roots: ProbeRoots, group: string | undefined) => [
-  NodePath.join(roots.proc, "meminfo"),
+export const evidenceFiles = (roots: ProbeRoots | undefined, group: string | undefined) => [
+  ...(roots === undefined ? [] : [NodePath.join(roots.proc, "meminfo")]),
   ...(group === undefined ? [] : [NodePath.join(group, "memory.stat")]),
 ];
 
@@ -224,8 +233,7 @@ setInterval(() => {
   if (stalled !== undefined) {
     if (lastBeat > stalled.beatAt) {
       parentPort.postMessage({
-        detectedAtMs: stalled.detectedAtMs,
-        files: stalled.files,
+        ...stalled.evidence,
         durationMs: Math.max(0, Math.round(lastBeat - stalled.beatAt)),
       });
       stalled = undefined;
@@ -234,11 +242,14 @@ setInterval(() => {
   } else if (now - lastBeat >= workerData.thresholdMs) {
     stalled = {
       beatAt: lastBeat,
-      detectedAtMs: Date.now(),
-      files: Object.fromEntries(workerData.files.map((file) => [file, read(file)])),
+      evidence: {
+        detectedAtMs: Date.now(),
+        availableBytes: process.availableMemory(),
+        files: Object.fromEntries(workerData.files.map((file) => [file, read(file)])),
+      },
     };
     // Outlives a kill during the stall, so the next start can say the server was stuck.
-    try { fs.writeFileSync(workerData.markerFile, JSON.stringify({ detectedAtMs: stalled.detectedAtMs, files: stalled.files }), { mode: 0o600 }); } catch {}
+    try { fs.writeFileSync(workerData.markerFile, JSON.stringify(stalled.evidence), { mode: 0o600 }); } catch {}
   }
 }, workerData.heartbeatMs);
 `;
@@ -246,6 +257,7 @@ setInterval(() => {
 export interface Stall {
   readonly detectedAtMs: number;
   readonly durationMs: number;
+  readonly availableBytes: number;
   /** Raw text of the files read while the main thread was blocked. */
   readonly files: Readonly<Record<string, string | undefined>>;
 }

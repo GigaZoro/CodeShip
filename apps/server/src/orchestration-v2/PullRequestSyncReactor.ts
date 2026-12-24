@@ -1,5 +1,5 @@
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
-import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, type ProjectId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
   type OrchestrationV2TurnItem,
@@ -13,6 +13,7 @@ import type {
   ThreadPullRequestStack,
 } from "@t3tools/contracts/threadPullRequest";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   threadPullRequestKeyOf,
@@ -42,6 +43,7 @@ import { PullRequestProviderError } from "@t3tools/source-control-core/server/Pu
 import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { changeRequestCandidates, isPushCommand, openedAmong } from "./changeRequestCommands.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -56,214 +58,10 @@ export const QUIET_SYNC_INTERVAL_MS = 5 * 60 * 1_000;
 const CLOSED_FINAL_AFTER_MS = 24 * 60 * 60 * 1_000;
 // A link whose host read failed waits a sweep, then twice as long after each further failure.
 const FAILED_READ_BACKOFF_MS = 60 * 1_000;
-
-// Where a shell starts a command, past `NAME=value` assignments and wrappers like `timeout 60`.
-// A create command anywhere else, as in `echo "gh pr create"`, is text, not a command that runs.
-const COMMAND_START =
-  "(?:^|[;&|({`\\n]|\\b(?:do|then|else)\\s)\\s*(?:(?:\\w+=\\S*|env|time|nohup|timeout\\s+\\S+)\\s+)*";
-const CREATE_COMMANDS = sourceControlDefinitions.definitions.flatMap(
-  ({ kind, changeRequestCreateCommand: command }) =>
-    command === undefined
-      ? []
-      : // The subcommand must end its shell word: `gh pr create#x` runs another one.
-        [
-          {
-            kind,
-            command,
-            run: new RegExp(`${COMMAND_START}${command.source}(?=$|[\\s;&|)])`, "gu"),
-          },
-        ],
-);
-const createCommandCount = (code: string) =>
-  CREATE_COMMANDS.reduce((count, { run }) => count + [...code.matchAll(run)].length, 0);
-// A push, directly or through a stack tool, that can start checks on a linked pull request.
-const PUSH_COMMAND = new RegExp(
-  `${COMMAND_START}(?:git(?:\\s+-[cC]\\s+\\S+)*\\s+push|gh\\s+stack\\s+(?:push|submit)|cafe\\s+stack\\s+submit|jj\\s+git\\s+push)(?=$|[\\s;&|)])`,
-  "u",
-);
-
-// Codex runs each command as `/bin/zsh -lc <script>`, quoting the script in pieces such as
-// `"a "'`b`'" c"`.
-const SHELL_WRAPPER = /^\s*(?:\S*\/)?(?:ba|z|da|k)?sh\s+-l?c\s+(?=["'])([\s\S]*)$/u;
-const SHELL_WORD_PIECE = /"((?:\\[\s\S]|[^"\\])*)"|'([^']*)'|\\([\s\S])|(\S)/gu;
-const HEREDOC_OPENER = /<<-?[ \t]*(['"]?)(\w+)\1/uy;
-const COMMAND_SEPARATOR = /&&|\|\||[;|\n]/u;
-const COMMAND_SEPARATORS = new RegExp(COMMAND_SEPARATOR, "gu");
-// Commands that print other change requests' URLs, so output beside them proves nothing.
-const LISTS_CHANGE_REQUESTS =
-  /\b(?:gh\s+(?:pr\s+(?:list|status)|search\s+prs|api)|glab\s+(?:mr\s+list|api))\b/u;
-const URL_LINE = /^[ \t]*(https?:\/\/\S+)[ \t]*$/gmu;
-
-/** The script a shell input runs, unwrapped from Codex's `sh -lc`. */
-function shellScript(input: string): string {
-  const [, wrapped] = SHELL_WRAPPER.exec(input) ?? [];
-  return wrapped === undefined
-    ? input
-    : Array.from(
-        wrapped.matchAll(SHELL_WORD_PIECE),
-        ([, double, single, escaped, bare]) =>
-          double?.replace(/\\(["\\$`])/gu, "$1") ?? single ?? escaped ?? bare,
-      ).join("");
-}
-
-/** Where a heredoc opened at `at` ends: after its terminator line, or at the end of the script. */
-function heredocEnd(script: string, at: number): number | undefined {
-  HEREDOC_OPENER.lastIndex = at;
-  const [opener, , tag] = HEREDOC_OPENER.exec(script) ?? [];
-  if (opener === undefined || tag === undefined) return undefined;
-  let lineStart = script.indexOf("\n", at + opener.length);
-  if (lineStart === -1) return undefined;
-  while (lineStart !== -1) {
-    const lineEnd = script.indexOf("\n", lineStart + 1);
-    const end = lineEnd === -1 ? script.length : lineEnd;
-    if (script.slice(lineStart + 1, end).trim() === tag) return end;
-    lineStart = lineEnd;
-  }
-  return script.length;
-}
-
-/** Where a double-quoted string opened at `at` ends. A heredoc that `$(` opens inside it is read first. */
-function doubleQuoteEnd(script: string, at: number): number {
-  let index = at + 1;
-  while (index < script.length) {
-    const char = script[index];
-    if (char === '"') return index + 1;
-    if (char === "\\") {
-      index += 2;
-      continue;
-    }
-    if (script.startsWith("$(", index)) {
-      let opener = index + 2;
-      while (opener < script.length && !'"()'.includes(script[opener] ?? "")) {
-        if (script.startsWith("<<", opener)) break;
-        opener++;
-      }
-      const end = heredocEnd(script, opener);
-      index = end ?? index + 2;
-      continue;
-    }
-    index++;
-  }
-  return script.length;
-}
-
-type CarriedText = {
-  readonly start: number;
-  readonly end: number;
-  readonly kind: "escape" | "text" | "heredoc";
-};
-
-/**
- * The text a script carries rather than runs: escapes, quoted strings, comments and heredoc
- * bodies, read in one left-to-right scan as the shell does. A `#` opens a comment only where an
- * unquoted, unescaped separator comes before it. An unclosed quote carries the rest of the script.
- */
-function carriedText(script: string): ReadonlyArray<CarriedText> {
-  const pieces: Array<CarriedText> = [];
-  let wordStart = true;
-  let index = 0;
-  const carry = (end: number, kind: CarriedText["kind"]) => {
-    pieces.push({ start: index, end: Math.min(end, script.length), kind });
-    index = end;
-    wordStart = false;
-  };
-  while (index < script.length) {
-    const char = script[index] ?? "";
-    if (char === "\\") carry(index + 2, "escape");
-    else if (script.startsWith("$'", index)) {
-      let end = index + 2;
-      while (end < script.length && script[end] !== "'") end += script[end] === "\\" ? 2 : 1;
-      carry(end + 1, "text");
-    } else if (char === "'") {
-      const close = script.indexOf("'", index + 1);
-      carry(close === -1 ? script.length : close + 1, "text");
-    } else if (char === '"') carry(doubleQuoteEnd(script, index), "text");
-    else if (char === "#" && wordStart) {
-      const lineEnd = script.indexOf("\n", index);
-      carry(lineEnd === -1 ? script.length : lineEnd, "text");
-    } else {
-      const end = char === "<" ? heredocEnd(script, index) : undefined;
-      if (end !== undefined) carry(end, "heredoc");
-      else {
-        wordStart = /[\s;&|(]/u.test(char);
-        index++;
-      }
-    }
-  }
-  return pieces;
-}
-
-/** The script with each piece of text it carries replaced. */
-function replaceCarriedText(script: string, replace: (piece: CarriedText) => string): string {
-  let result = "";
-  let index = 0;
-  for (const piece of carriedText(script)) {
-    result += script.slice(index, piece.start) + replace(piece);
-    index = piece.end;
-  }
-  return result + script.slice(index);
-}
-
-/** The commands a script runs, without the text it carries. */
-const shellCode = (script: string) =>
-  replaceCarriedText(script, ({ start, end, kind }) =>
-    kind === "escape" ? script.slice(start, end) : kind === "heredoc" ? "<<" : "''",
-  );
-
-/** A script split at the command separators in its code, leaving carried text intact. */
-function shellSegments(script: string): ReadonlyArray<string> {
-  const masked = replaceCarriedText(script, ({ start, end }) => "_".repeat(end - start));
-  const segments: Array<string> = [];
-  let start = 0;
-  for (const separator of masked.matchAll(COMMAND_SEPARATORS)) {
-    segments.push(script.slice(start, separator.index));
-    start = separator.index + separator[0].length;
-  }
-  segments.push(script.slice(start));
-  return segments;
-}
-
-const isPushCommand = (input: string) => PUSH_COMMAND.test(shellCode(shellScript(input)));
+// How far this machine's clock may run ahead of a host's when a creation time is compared.
+const HOST_CLOCK_SKEW_MS = 5 * 60 * 1_000;
 
 type CommandExecution = Extract<OrchestrationV2TurnItem, { readonly type: "command_execution" }>;
-
-/**
- * The change requests a shell command opened: URLs on lines of their own in the output of a
- * command that runs a host's create command. One the command also names, as `gh pr view 12`
- * does, existed before it ran. More URLs than create commands means something else printed
- * some, such as `gh pr list`, so none are taken.
- */
-export function changeRequestsCreatedBy(input: string, output: string) {
-  if (!CREATE_COMMANDS.some(({ command }) => command.test(input))) return [];
-  const script = shellScript(input);
-  const code = shellCode(script);
-  const creates = createCommandCount(code);
-  if (creates === 0) return [];
-  const otherCommands = code
-    .split(COMMAND_SEPARATOR)
-    .filter((part) => createCommandCount(part) === 0)
-    .join("\n");
-  if (LISTS_CHANGE_REQUESTS.test(otherCommands)) return [];
-  const otherScript = shellSegments(script)
-    .filter((segment) => createCommandCount(shellCode(segment)) === 0)
-    .join("\n");
-  const creators = new Set(
-    CREATE_COMMANDS.filter(({ run }) => code.match(run) !== null).map(({ kind }) => kind),
-  );
-  const created = new Map<string, ThreadPullRequestKey & { readonly url: string }>();
-  for (const [, url = ""] of output.matchAll(URL_LINE)) {
-    const parsed = sourceControlDefinitions.parseChangeRequestUrl(url);
-    // Only the host whose create command ran can have printed a new change request.
-    if (parsed === null || !creators.has(parsed.definition.kind)) continue;
-    const { link } = parsed;
-    const named = new RegExp(`(?:^|(?<=[\\s#/=("']))${link.number}(?=$|[\\s);&|/"'])`, "u");
-    // Quoted text in the other commands counts, as in `printf '.../pull/12'`.
-    if (named.test(otherScript)) continue;
-    const key = normalizeThreadPullRequestKey(link);
-    created.set(threadPullRequestKeyOf(key), { ...key, url });
-  }
-  return created.size > creates ? [] : [...created.values()];
-}
 
 const isPullRequestProviderError = Schema.is(PullRequestProviderError);
 
@@ -443,6 +241,7 @@ export const make = Effect.gen(function* () {
   const pullRequests = yield* PullRequestService.PullRequestService;
   const git = yield* GitManager.GitManager;
   const random = yield* SecureRandom.SecureRandom;
+  const powerShell = yield* HostProcess.isWindows;
 
   const lastSyncedAt = new Map<string, number>();
   const requested = new Set<string>();
@@ -844,13 +643,45 @@ export const make = Effect.gen(function* () {
     Effect.catchCause(logSkipped("pull request refresh after link update skipped", {})),
   );
 
+  /** Whether the host created `link` after `startedAt`; undefined when it gives no answer. */
+  const createdSince = (
+    projectId: ProjectId,
+    link: ThreadPullRequestKey,
+    startedAt: DateTime.Utc,
+  ) =>
+    pullRequests
+      .preview({ projectId, host: link.host, repository: link.repository, number: link.number })
+      .pipe(
+        Effect.map(({ createdAt }) => {
+          const created = Date.parse(createdAt);
+          if (Number.isNaN(created)) return undefined;
+          return created >= DateTime.toEpochMillis(startedAt) - HOST_CLOCK_SKEW_MS;
+        }),
+        Effect.catchCause((cause) =>
+          Effect.as(
+            logSkipped("dating a pull request a command printed failed", { projectId })(cause),
+            undefined,
+          ),
+        ),
+      );
+
   // An agent that opens a pull request from a shell gets it linked as link_pull_request would.
   const linkCreatedChangeRequests = Effect.fn("PullRequestSyncReactor.linkCreatedChangeRequests")(
     function* (threadId: ThreadId, item: CommandExecution) {
-      if (isOrchestrationV2WorkActive(item.status)) return;
+      const candidates = changeRequestCandidates(item.input, item.output ?? "", { powerShell });
+      if (candidates.length === 0) return;
+      const thread = yield* projections.getThreadShell(threadId);
+      if (thread === null) return;
+      const { startedAt } = item;
+      const dated = yield* Effect.forEach(candidates, (link) =>
+        (startedAt === null
+          ? Effect.undefined
+          : createdSince(thread.projectId, link, startedAt)
+        ).pipe(Effect.map((isNew) => ({ link, isNew }))),
+      );
       yield* Effect.forEach(
-        changeRequestsCreatedBy(item.input, item.output ?? ""),
-        (created) =>
+        openedAmong(dated),
+        ({ link: created }) =>
           engine
             .dispatch({
               type: "thread.pull-request.link",
@@ -870,6 +701,12 @@ export const make = Effect.gen(function* () {
         { discard: true },
       );
     },
+    (effect, threadId) =>
+      effect.pipe(
+        Effect.catchCause(
+          logSkipped("linking the pull requests a command created failed", { threadId }),
+        ),
+      ),
   );
 
   // A push can start new checks, so the thread's watches forget whether checks were running and
@@ -877,7 +714,7 @@ export const make = Effect.gen(function* () {
   // thread never shows as done in between.
   const reopenWatchedChecks = Effect.fn("PullRequestSyncReactor.reopenWatchedChecks")(
     function* (threadId: ThreadId, item: CommandExecution) {
-      if (isOrchestrationV2WorkActive(item.status) || !isPushCommand(item.input)) return;
+      if (!isPushCommand(item.input, { powerShell })) return;
       const threads = yield* projections.getThreadsWithPullRequests(threadId);
       const answered = threads.some((thread) =>
         (thread.pullRequests ?? []).some((link) => link.watch?.checksPending !== undefined),
@@ -902,19 +739,25 @@ export const make = Effect.gen(function* () {
     "PullRequestSyncReactor.start",
   )(function* () {
     const events = engine.streamDomainEvents;
-    // Linking and reopening dispatch under the thread's lock, so a busy thread delays only its
-    // own reactions. Refreshes queue with them, so each thread's reactions keep event order.
-    const threadReactions = yield* KeyedLock.makeRunner<ThreadId>();
-    const inThreadOrder = <E>(threadId: ThreadId, reaction: Effect.Effect<void, E>) =>
-      threadReactions.run(
-        threadId,
-        // The reactions log their own failures, so this sees only defects and shutdown.
-        Effect.catchCause(reaction, (cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : Effect.logWarning("pull request sync reaction failed", { threadId, cause }),
-        ),
-      );
+    // Reopening dispatches under the thread's lock, so a busy thread delays only its own
+    // reactions. Refreshes queue with it, so each thread's reactions keep event order. Linking
+    // waits for a host, which must not delay them, and a new link starts its own refresh.
+    const makeThreadOrder = Effect.map(
+      KeyedLock.makeRunner<ThreadId>(),
+      ({ run }) =>
+        <E>(threadId: ThreadId, reaction: Effect.Effect<void, E>) =>
+          run(
+            threadId,
+            // The reactions log their own failures, so this sees only defects and shutdown.
+            Effect.catchCause(reaction, (cause) =>
+              Cause.hasInterruptsOnly(cause)
+                ? Effect.interrupt
+                : Effect.logWarning("pull request sync reaction failed", { threadId, cause }),
+            ),
+          ),
+    );
+    const inThreadOrder = yield* makeThreadOrder;
+    const linkInThreadOrder = yield* makeThreadOrder;
     const stateChanges = Stream.merge(
       yield* pullRequests.subscribeStateChanges,
       yield* git.subscribePullRequestStateChanges,
@@ -941,10 +784,7 @@ export const make = Effect.gen(function* () {
           case "turn-item.updated": {
             const item = event.payload;
             if (item.type !== "command_execution") return Effect.void;
-            let reaction = Effect.andThen(
-              linkCreatedChangeRequests(event.threadId, item),
-              reopenWatchedChecks(event.threadId, item),
-            );
+            let reaction = reopenWatchedChecks(event.threadId, item);
             const active = isOrchestrationV2WorkActive(item.status);
             if (isChangeRequestCloseCommand(item.input)) {
               const ended = closeCommands.get(event.threadId) ?? new Set<string>();
@@ -954,8 +794,16 @@ export const make = Effect.gen(function* () {
                 reaction = Effect.andThen(reaction, refreshUnmergedLinks(event.threadId));
               }
             }
-            // Every reaction skips a running command, so only an ended one forks.
-            return active ? Effect.void : inThreadOrder(event.threadId, reaction);
+            // A running command may not have opened or pushed anything yet.
+            return active
+              ? Effect.void
+              : Effect.andThen(
+                  linkInThreadOrder(
+                    event.threadId,
+                    linkCreatedChangeRequests(event.threadId, item),
+                  ),
+                  inThreadOrder(event.threadId, reaction),
+                );
           }
           // Settled threads are not swept, so read their links once to settle with fresh status.
           case "thread.settled":

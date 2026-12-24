@@ -29,6 +29,7 @@ import type {
   ThreadId,
 } from "@t3tools/contracts";
 import { getTerminalLabel } from "@t3tools/shared/terminalLabelsCopy";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import {
   closestCenter,
@@ -647,6 +648,7 @@ function surfaceTitle(
       return linkedThreadTitle(
         surface,
         resolve(msg("Thread on {label}"), { label: surface.label }),
+        resolve,
       );
     case "preview": {
       const snapshot = surface.resourceId ? sessions[surface.resourceId] : null;
@@ -1057,11 +1059,13 @@ function RightPanelTab(
   );
   const title =
     surface.kind === "workspace-thread"
-      ? (embedded.thread?.title ?? props.title)
+      ? embedded.thread
+        ? threadDisplayTitle(embedded.thread)
+        : props.title
       : sideChatShell === null
         ? props.title
         : sideChatShell.lineage.sideChat === true
-          ? sideChatShell.title
+          ? threadDisplayTitle(sideChatShell)
           : formatSubagentDisplayTitle(sideChatShell.title);
   const sideChatState = surface.kind === "thread" ? sideChatTabState(sideChatShell) : null;
   const content = (
@@ -1087,7 +1091,7 @@ function RightPanelTab(
           render={
             <button
               type="button"
-              className="cursor-pointer flex size-4 shrink-0 items-center justify-center rounded-sm hover:bg-muted"
+              className="relative hit-area mr-0.5 ml-1 flex size-4 shrink-0 cursor-pointer items-center justify-center rounded-sm hover:bg-muted"
               aria-label={
                 audio === "muted" ? t("Unmute {title}", { title }) : t("Mute {title}", { title })
               }
@@ -1138,7 +1142,7 @@ function RightPanelTab(
                   onStartRename(surface.id);
                 }
               }}
-              className="cursor-pointer flex min-w-0 items-center"
+              className="cursor-pointer flex min-w-0 items-center self-stretch"
               aria-pressed={props.active || props.selected}
               aria-label={
                 sideChatState === null
@@ -1183,7 +1187,7 @@ function RightPanelTab(
       ref={setNodeRef}
       style={{ transform: translation, transition }}
       className={cn(
-        "cursor-pointer group/tab flex h-6 max-w-36 shrink-0 items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+        "cursor-pointer group/tab flex h-6 max-w-36 shrink-0 items-center gap-1 rounded-md pr-2 pl-1.5 text-xs",
         props.ownsDesktopTitleBar && "[-webkit-app-region:no-drag]",
         props.active
           ? "bg-accent text-foreground"

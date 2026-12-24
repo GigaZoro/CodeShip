@@ -175,7 +175,9 @@ const cleanDependencyStage = async (
       ? BigInt(match[3])
       : NodeFS.lstatSync(stageReceipt, { bigint: true }).mtimeNs;
     setupStep("Removing the dependency stage");
-    await removeWindowsDependencyStage(staging, stage.ino, finished);
+    await removeWindowsDependencyStage(staging, stage.ino, finished, {
+      expectedVolumeSerial: stage.dev,
+    });
     process.stderr.write(`Removed dependency stage at ${staging}.\n`);
     if (readMarker(stageReceipt, 128) === receipt) NodeFS.unlinkSync(stageReceipt);
   } catch (error) {

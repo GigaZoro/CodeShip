@@ -128,6 +128,7 @@ import * as SharedSettingsPull from "./sharedSettings/SharedSettingsPull.ts";
 import * as LaunchJournal from "./scheduledTasks/LaunchJournal.ts";
 import * as LinkedScheduledTasks from "./scheduledTasks/LinkedScheduledTasks.ts";
 import * as MonitoringFixChats from "./monitoring/MonitoringFixChats.ts";
+import * as IncidentFixes from "./monitoring/IncidentFixes.ts";
 import * as MonitoringService from "./monitoring/MonitoringService.ts";
 import * as ScheduledTaskStats from "./scheduledTasks/ScheduledTaskStats.ts";
 import * as PeerMcpClient from "./peer/PeerMcpClient.ts";
@@ -276,6 +277,7 @@ import * as MemoryAdmission from "./resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "./peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "./peer/RepoConcurrencyAdmission.ts";
 import * as AdmissionJournal from "./peer/AdmissionJournal.ts";
+import * as RepoSlotReservations from "./peer/RepoSlotReservations.ts";
 import * as RepoWorktreeCapacity from "./peer/RepoWorktreeCapacity.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
 import * as TraceDiagnostics from "./diagnostics/TraceDiagnostics.ts";
@@ -563,7 +565,9 @@ const layerSessionHost = SessionHostService.layer.pipe(
   Layer.provide(ProcessRunner.layer),
 );
 
-const layerAccountRouting = AccountRouting.layer.pipe(Layer.provide(ProjectionStoreV2.layer));
+const layerAccountRouting = AccountRouting.layer.pipe(
+  Layer.provide(Layer.merge(ProjectionStoreV2.layer, ProjectStore.layer)),
+);
 
 const layerVcsDriverRegistry = VcsDriverRegistry.layer.pipe(Layer.provide(VcsProjectConfig.layer));
 
@@ -799,6 +803,7 @@ const layerPeerMcpClient = PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks
 
 const layerRepoConcurrencyAdmission = RepoConcurrencyAdmission.layer.pipe(
   Layer.provideMerge(RepoCapTuner.layer),
+  Layer.provideMerge(RepoSlotReservations.layer),
   Layer.provideMerge(RepoWorktreeCapacity.layer.pipe(Layer.provide(layerGitWorkflow))),
   Layer.provide(RuntimeLayer.layerProjectService),
   Layer.provide(ProjectionStoreV2.layer),
@@ -1258,6 +1263,7 @@ const layerMakeRoutes = Layer.mergeAll(
     Layer.provide(layerPullRequestService),
     Layer.provide(layerThreadIssueService),
     Layer.provide(layerIssueService),
+    Layer.provide(IncidentFixes.layerStarted.pipe(Layer.provide(RuntimeLayer.layerEventSink))),
     // The same activity instance RunExecutionService reports to, by layer memoization.
     Layer.provide(
       ServerBrowser.layer.pipe(

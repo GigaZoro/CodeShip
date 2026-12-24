@@ -2371,14 +2371,9 @@ const program = Effect.gen(function* () {
               if (typeof event.payload !== "string") {
                 return Effect.void;
               }
+              // One stdin chunk, which can end inside a message; the client ends each message's line.
               const payload = event.payload;
-              return Effect.sync(() => {
-                NodeFS.appendFileSync(
-                  requestLogPath,
-                  payload.endsWith("\n") ? payload : `${payload}\n`,
-                  "utf8",
-                );
-              });
+              return Effect.sync(() => NodeFS.appendFileSync(requestLogPath, payload, "utf8"));
             },
           }
         : {},

@@ -4,6 +4,7 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import type * as GitManager from "../git/GitManager.ts";
@@ -66,7 +67,12 @@ const project = Effect.gen(function* () {
   yield* git(["switch", "-c", "feature"]);
   const tip = yield* commit("feature work").pipe(Effect.andThen(git(["rev-parse", "HEAD"])));
   yield* git(["switch", "main"]);
-  const check = (branchPullRequest = noPullRequest, branch = "feature", recordedTip?: string) =>
+  const check = (
+    branchPullRequest = noPullRequest,
+    branch = "feature",
+    recordedTip?: string,
+    asked = driver,
+  ) =>
     checkMissingWorktreeBranch(
       {
         repositoryPath: cwd,
@@ -75,9 +81,9 @@ const project = Effect.gen(function* () {
         threadId: "thread:missing",
         recordedTip: recordedTip ?? null,
       },
-      { driver, branchPullRequest },
+      { driver: asked, branchPullRequest },
     );
-  return { cwd, git, tip, check };
+  return { cwd, origin, driver, git, tip, check };
 });
 
 it.layer(layer)("checkMissingWorktreeBranch", (it) => {
@@ -174,6 +180,30 @@ it.layer(layer)("checkMissingWorktreeBranch", (it) => {
         assert.equal((yield* check()).status, "unknown");
       }),
     ),
+  );
+
+  it.effect.each(["listing the branches", "fetching the default branch"] as const)(
+    "leaves a remote alone for ten minutes that it could not connect to while %s",
+    (step) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { driver, git, origin, check } = yield* project;
+          yield* git(["merge", "--ff-only", "feature"]);
+          yield* git(["push", "origin", "main"]);
+          const cutOff = git(["remote", "set-url", "origin", "https://127.0.0.1:1/repo.git"]);
+          if (step === "listing the branches") yield* cutOff;
+          const first = yield* check(noPullRequest, "feature", undefined, {
+            ...driver,
+            fetchRemoteTrackingBranch: (input) =>
+              cutOff.pipe(Effect.andThen(driver.fetchRemoteTrackingBranch(input))),
+          });
+          assert.equal(first.status, "unknown");
+          yield* git(["remote", "set-url", "origin", origin]);
+          assert.equal((yield* check()).status, "unknown");
+          yield* TestClock.adjust("10 minutes");
+          assert.deepEqual(yield* check(), { status: "landed" });
+        }),
+      ),
   );
 
   it.effect("reports a landed branch only on origin as landed", () =>

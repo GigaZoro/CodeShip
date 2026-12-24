@@ -17,7 +17,7 @@ test(
       await route.continue();
     });
 
-    await t3.open("/settings/access");
+    await t3.open("/settings/connections");
     const authorizedClients = browser.locator("#authorized-clients");
     const open = authorizedClients.getByRole("button", "Create link", { exact: true });
     const dialog = screen.getByRole("dialog", "Create pairing link", { exact: true });

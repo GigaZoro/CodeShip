@@ -87,7 +87,7 @@ export function ComposerCodeBlockLanguagePicker(props: {
           <span className="max-w-40 truncate">{codeLanguageLabel(props.language, t)}</span>
           <ChevronDownIcon className="opacity-60" />
         </ComboboxTrigger>
-        <ComboboxPopup align="start" className="w-56">
+        <ComboboxPopup aria-label={t("Search languages")} align="start" className="w-56">
           <ComboboxSearchInput
             aria-label={t("Search languages")}
             placeholder={t("Search languages")}

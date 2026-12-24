@@ -57,6 +57,7 @@ const fixture = (root) => {
     ".github/scripts/check-changed-receipt.cjs",
     ".github/scripts/landing-turn.cjs",
     ".github/scripts/awake-clock.cjs",
+    ".github/scripts/remote-landing-cleanup.cjs",
     ".github/scripts/landing-record.cjs",
     ".github/scripts/check-test-failures.cjs",
     ".github/scripts/windows-check.cjs",
@@ -123,7 +124,8 @@ const withRoot = (run) => {
   try {
     run(root);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    // Windows refuses to delete a folder another program still holds, as a virus scan does for a moment.
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 };
 

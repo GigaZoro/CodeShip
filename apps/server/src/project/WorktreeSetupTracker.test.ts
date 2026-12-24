@@ -111,12 +111,23 @@ describe("WorktreeSetupTracker", () => {
     Effect.gen(function* () {
       const tracker = yield* WorktreeSetupTracker.make;
       const started = yield* Deferred.make<void>();
+      const steps: Array<string> = [];
       const fiber = yield* Deferred.succeed(started, undefined).pipe(
         Effect.andThen(Effect.never),
+        Effect.onInterrupt(() => Effect.sync(() => steps.push("interrupted"))),
         Effect.forkChild,
       );
       yield* Deferred.await(started);
-      yield* tracker.begin({ threadId, branch: null, baseRef: null, stages: ["agent"], fiber });
+      yield* tracker.begin({
+        threadId,
+        branch: null,
+        baseRef: null,
+        stages: ["agent"],
+        fiber,
+        onCancel: Effect.sync(() => {
+          steps.push("cancelled by a person");
+        }),
+      });
 
       expect(yield* tracker.cancel(threadId)).toBe(true);
       const exit = yield* Fiber.await(fiber);
@@ -125,6 +136,7 @@ describe("WorktreeSetupTracker", () => {
       yield* tracker.finish(threadId, "cancelled");
       expect(yield* tracker.cancel(threadId)).toBe(false);
       expect(yield* tracker.cancel(ThreadId.make("unknown"))).toBe(false);
+      expect(steps).toEqual(["cancelled by a person", "interrupted"]);
     }),
   );
 

@@ -60,7 +60,7 @@ test(
         .getByRole("button", "Automation Held recurring task")
         .waitFor({ timeout: 100_000 });
       // Stopping the active turn holds the queued scheduled occurrence.
-      await screen.getByRole("button", "Stop generation").tap();
+      await screen.getByRole("button", "Stop agent").tap();
       await screen.getByRole("button", "Resume thread").waitFor();
       await screen.getByRole("button", "Edit queued message").waitFor();
 

@@ -1,4 +1,5 @@
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { clearSearchOnEscape } from "~/lib/clearSearchOnEscape";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
@@ -444,9 +445,9 @@ export function ArtifactsPage(props: {
                 listRef.current?.querySelector<HTMLElement>("button")?.focus();
                 return;
               }
-              if (event.key !== "Escape" || query.length === 0) return;
-              event.preventDefault();
-              setQuery("");
+              clearSearchOnEscape(event, query, () => {
+                setQuery("");
+              });
             }}
           />
         </InputGroup>

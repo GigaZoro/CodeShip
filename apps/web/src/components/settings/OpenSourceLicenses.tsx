@@ -206,7 +206,8 @@ function LicenseHeaderAction({
           }}
           onChange={(event) => onQueryChange(event.currentTarget.value)}
           onKeyDown={(event) => {
-            if (event.key !== "Escape") return;
+            if (event.key !== "Escape" || event.nativeEvent.isComposing || event.keyCode === 229)
+              return;
             event.preventDefault();
             event.stopPropagation();
             // Unmounting the focused input can move focus to a control whose
@@ -225,7 +226,15 @@ function LicenseHeaderAction({
   );
 }
 
-function LicenseManifestError({ message, onRetry }: { message: string; onRetry: () => void }) {
+function LicenseManifestError({
+  message,
+  isRetrying,
+  onRetry,
+}: {
+  message: string;
+  isRetrying: boolean;
+  onRetry: () => void;
+}) {
   return (
     <div className="flex flex-col items-start gap-3 px-3 py-5 sm:px-4">
       <div className="flex flex-col gap-1">
@@ -236,7 +245,15 @@ function LicenseManifestError({ message, onRetry }: { message: string; onRetry: 
           {message}
         </p>
       </div>
-      <Button type="button" size="xs" variant="outline" onClick={onRetry}>
+      <Button
+        type="button"
+        size="xs"
+        variant="outline"
+        aria-disabled={isRetrying}
+        onClick={() => {
+          if (!isRetrying) onRetry();
+        }}
+      >
         {t("Try again")}
       </Button>
     </div>
@@ -253,7 +270,7 @@ export function OpenSourceLicensesPanel() {
   const entries = manifest?.entries ?? [];
   const filteredEntries = filterThirdPartyLicenseEntries(entries, query);
   const errorMessage =
-    result._tag === "Failure" && !result.waiting
+    result._tag === "Failure"
       ? Option.match(Cause.findErrorOption(result.cause), {
           onNone: () => t("The license manifest could not load."),
           onSome: (error) => error.message,
@@ -298,7 +315,11 @@ export function OpenSourceLicensesPanel() {
             )}
           </div>
         ) : errorMessage !== null ? (
-          <LicenseManifestError message={errorMessage} onRetry={retry} />
+          <LicenseManifestError
+            message={errorMessage}
+            isRetrying={result.waiting}
+            onRetry={retry}
+          />
         ) : (
           <p className="px-3 py-5 text-sm/6 text-muted-foreground sm:px-4">
             {t("Loading open-source notices…")}

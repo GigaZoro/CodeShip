@@ -18,6 +18,7 @@ import noCanonicalKeyComparison from "./rules/no-canonical-key-comparison.ts";
 import noMobilePullRequestGlyphLiterals from "./rules/no-mobile-pull-request-glyph-literals.ts";
 import noNativeTitleTooltip from "./rules/no-native-title-tooltip.ts";
 import noSparklesIcon from "./rules/no-sparkles-icon.ts";
+import noStoredThreadTitle from "./rules/no-stored-thread-title.ts";
 import noUnreasonedStateSync from "./rules/no-unreasoned-state-sync.ts";
 import noUntranslatedText from "./rules/no-untranslated-text.ts";
 import requireFormattingLocale from "./rules/require-formatting-locale.ts";
@@ -27,6 +28,7 @@ import noOutsetStateIndicators from "./rules/no-outset-state-indicators.ts";
 import noPlatformEarlyReturnInTests from "./rules/no-platform-early-return-in-tests.ts";
 import noPollingLoopInTests from "./rules/no-polling-loop-in-tests.ts";
 import noLayoutCommandApprovalWrites from "./rules/no-layout-command-approval-writes.ts";
+import noControlOnlyShortcut from "./rules/no-control-only-shortcut.ts";
 import noRawMcpRegistration from "./rules/no-raw-mcp-registration.ts";
 import noRawProcessGroupSignal from "./rules/no-raw-process-group-signal.ts";
 import noRawPowerShellScriptWrite from "./rules/no-raw-powershell-script-write.ts";
@@ -37,9 +39,11 @@ import noRemoteGitThroughExecute from "./rules/no-remote-git-through-execute.ts"
 import noRawResizeObserver from "./rules/no-raw-resize-observer.ts";
 import noRealTimeWaitInTests from "./rules/no-real-time-wait-in-tests.ts";
 import noDuplicateTestTitle from "./rules/no-duplicate-test-title.ts";
+import noSyncDiskIoInServer from "./rules/no-sync-disk-io-in-server.ts";
 import noTestInLoop from "./rules/no-test-in-loop.ts";
 import noTestTimeoutOrUnreasonedSkip from "./rules/no-test-timeout-or-unreasoned-skip.ts";
 import noRpcPermissionBypass from "./rules/no-rpc-permission-bypass.ts";
+import noUnwaitedElementInFakeEnvironmentTests from "./rules/no-unwaited-element-in-fake-environment-tests.ts";
 import noUnscopedHas from "./rules/no-unscoped-has.ts";
 import noWallClockDuration from "./rules/no-wall-clock-duration.ts";
 import noWallClockInTests from "./rules/no-wall-clock-in-tests.ts";
@@ -81,6 +85,7 @@ export default definePlugin({
     "no-mobile-pull-request-glyph-literals": noMobilePullRequestGlyphLiterals,
     "no-native-title-tooltip": noNativeTitleTooltip,
     "no-sparkles-icon": noSparklesIcon,
+    "no-stored-thread-title": noStoredThreadTitle,
     "no-unreasoned-state-sync": noUnreasonedStateSync,
     "no-untranslated-text": noUntranslatedText,
     "require-formatting-locale": requireFormattingLocale,
@@ -90,6 +95,7 @@ export default definePlugin({
     "no-platform-early-return-in-tests": noPlatformEarlyReturnInTests,
     "no-polling-loop-in-tests": noPollingLoopInTests,
     "no-layout-command-approval-writes": noLayoutCommandApprovalWrites,
+    "no-control-only-shortcut": noControlOnlyShortcut,
     "no-raw-mcp-registration": noRawMcpRegistration,
     "no-raw-process-group-signal": noRawProcessGroupSignal,
     "no-raw-powershell-script-write": noRawPowerShellScriptWrite,
@@ -103,7 +109,9 @@ export default definePlugin({
     "no-test-in-loop": noTestInLoop,
     "no-test-timeout-or-unreasoned-skip": noTestTimeoutOrUnreasonedSkip,
     "no-rpc-permission-bypass": noRpcPermissionBypass,
+    "no-unwaited-element-in-fake-environment-tests": noUnwaitedElementInFakeEnvironmentTests,
     "no-unscoped-has": noUnscopedHas,
+    "no-sync-disk-io-in-server": noSyncDiskIoInServer,
     "no-wall-clock-duration": noWallClockDuration,
     "no-wall-clock-in-tests": noWallClockInTests,
     "no-wildcard-listen-in-tests": noWildcardListenInTests,

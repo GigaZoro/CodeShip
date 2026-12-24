@@ -1,17 +1,21 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
 import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
+import { gitSubcommand } from "@t3tools/shared/git";
+import { tokenizeShellList } from "../process/shellList.ts";
 
 // A package-runner prefix (`pnpm exec`, `npx`) still runs the same check; missing it let the
 // settle gate skip a passing `pnpm exec vp test` and judge an older failed run instead.
 const CHECK_OR_TEST_COMMAND_PATTERN =
   /^(?:\w+=\S+\s+)*(?:timeout\s+\d+[smh]?\s+)?(?:(?:pnpm|npm|yarn|bun)\s+exec\s+|(?:npx|bunx|pnpm)\s+)?(?:vp\s+(?:run\s+(?:--filter(?:=|\s+)\S+\s+)?)?(?:(?:build|test|typecheck)(?::\S+)?|check(?::changed)?)|node\s+(?:--test|(?:\S*\/)?check-changed\.ts)|vitest|(?:pnpm|dotnet)\s+test)(?=\s|$)/i;
 
-export function isCheckOrTestCommand(command: string): boolean {
-  return someShellStep(command, (tokens) =>
-    CHECK_OR_TEST_COMMAND_PATTERN.test(
-      tokens.map((token) => unquoteWord(token).replace(/\s/g, "\0")).join(" "),
-    ),
+function isCheckOrTestStep(words: ReadonlyArray<string>): boolean {
+  return CHECK_OR_TEST_COMMAND_PATTERN.test(
+    words.map((word) => word.replace(/\s/g, "\0")).join(" "),
   );
+}
+
+export function isCheckOrTestCommand(command: string): boolean {
+  return someShellStep(command, (tokens) => isCheckOrTestStep(tokens.map(unquoteWord)));
 }
 
 // Keep quoted and escaped separators inside their word. A command in a printf argument or a
@@ -256,6 +260,167 @@ export function isLandingOrCheckStep(words: ReadonlyArray<string>, landingOnly =
 
 export function isLandingOrCheckRun(command: string): boolean {
   return someShellStep(command, (tokens) => isLandingOrCheckStep(tokens.map(unquoteWord)));
+}
+
+// The agents' test-slot launcher exits with the status of the command after its `--`.
+const TEST_SLOT_LAUNCHER =
+  /^(?:\w+=\S*\s+)*node(?:\.exe)?\s+(?:\S*[/\\])?test-slots\.mjs\s+run\s+(?:--(?:role|slots|notice-ms)\s+\S+\s+)*--\s+/;
+
+const WINDOWS_RUNNER = /(?<=(?:^| )(?:vpr?|pnpm|npm|npx|yarn))\.cmd(?= )/g;
+// These choose where, or with which loader, a task runs. The exit status is still the task's.
+// pnpm keeps its options: with a filter it exits 0 when no package has the script.
+const RUNNER_SELECTION =
+  /(?<=^| )(?:(vp)r?(?: (?:run|-[rw]|--(?:no-)?cache|(?:-F|-C|--filter)[ =]\S+))*|(pnpm) run|(node)(?: (?:-r|--require|--import) \S+)+)(?= )/;
+const TASK_PACKAGE = /(?<=(?:^| )vp )[^ #-][^ #]*#(?=[^ ])/;
+
+function isVerificationStep(words: ReadonlyArray<string>): boolean {
+  const step = words
+    .map((word) => word.replace(/\s/g, "\0"))
+    .join(" ")
+    .replace(TEST_SLOT_LAUNCHER, "")
+    .replace(WINDOWS_RUNNER, "")
+    .replace(RUNNER_SELECTION, "$1$2$3")
+    .replace(TASK_PACKAGE, "")
+    .split(" ");
+  return isCheckOrTestStep(step) || isLandingOrCheckStep(step);
+}
+
+const STEP_PREFIX = /^(?:!|if|then|elif|else|while|until|do|\w+=.*)$/s;
+const TEXT_PROGRAM = /^(?:rg|echo|printf|which|pgrep|pkill|killall)$/i;
+const TEXT_GIT_COMMANDS: ReadonlySet<string | undefined> = new Set(["commit", "grep", "log"]);
+
+/** Whether a step only prints, searches or stores its words. */
+function isTextStep(words: ReadonlyArray<string>): boolean {
+  const [program = "", ...args] = words.slice(words.findIndex((word) => !STEP_PREFIX.test(word)));
+  return (
+    FILE_READERS.test(program) ||
+    TEXT_PROGRAM.test(program) ||
+    (/^git$/i.test(program) && TEXT_GIT_COMMANDS.has(gitSubcommand(args)))
+  );
+}
+
+/** The steps that may run their words. Text piped to a command can be what that command runs. */
+function stepsThatRun(steps: NonNullable<ReturnType<typeof tokenizeShellList>>) {
+  let runs = false;
+  return steps.toReversed().filter(({ words, separator }) => {
+    runs = !isTextStep(words) || (separator === "|" && runs);
+    return runs;
+  });
+}
+
+const program = (names: string) => new RegExp(`(?:^|/)(?:${names})(?:\\.(?:cmd|exe|ps1))?$`, "i");
+const VITEST = /^(?:.*bin\/|\/)?vitest(?:\.(?:cmd|exe|ps1))?$|\/vitest\.mjs$/i;
+const RUNNER_CHECKS: ReadonlyArray<readonly [runner: RegExp, check: RegExp]> = [
+  [program("vpr?"), /^(?:(?:build|test|typecheck)(?::.*)?|check(?::(?:changed)?)?)$/i],
+  [program("pnpm|dotnet"), /^test$/i],
+  [program("pnpm|npm|yarn|bun"), /^check:(?:changed)?$/i],
+  [program("node"), /^--test$|(?:check-changed|upstream-sync)\.ts$|landing-turn\.cjs$/i],
+];
+
+/** Whether the text names a runner and one of its checks, also inside quoted words. */
+function namesCheck(text: string, { inOrder }: { readonly inOrder: boolean }): boolean {
+  // A backslash separates the parts of a Windows path, or writes a line break in a script.
+  return [text.replace(/\\(?=[\w.])/g, "/"), text.replace(/\\[nrt]/g, " ")].some((reading) => {
+    // Cut an expansion off the text around it: "test:$KIND", "${TASK:-test}", "$BIN/vitest".
+    const words = reading.replace(/\$\{?(\w+)(?::?[-=+?])?/g, " $1 ").split(/[^\w:./-]+/);
+    if (words.some((word) => VITEST.test(word))) return true;
+    return RUNNER_CHECKS.some(([runner, check]) => {
+      const at = words.findIndex((word) => runner.test(word));
+      return at >= 0 && words.slice(inOrder ? at + 1 : 0).some((word) => check.test(word));
+    });
+  });
+}
+
+/**
+ * Whether a command may run a check, so that its receipt is the newest attempt at one. Missing an
+ * attempt hides a failed check behind an older pass, while counting one too many only asks for a
+ * plain rerun. So a launcher or an option needs no entry here, and only plain steps that handle
+ * text are left out.
+ */
+export function isVerificationCommand(command: string): boolean {
+  if (
+    isCheckOrTestCommand(command) ||
+    isLandingOrCheckRun(command) ||
+    provesCheckPassed(command, { pipefail: true })
+  ) {
+    return true;
+  }
+  // The words keep the backslashes of a Windows path, which the shell would drop.
+  const steps = tokenizeShellList(command.replace(/\\(?=[\w.])/g, "\\\\"), { redirections: true });
+  // An expansion or nested syntax can run any word of the command.
+  if (!steps || /\$[\w{@*]/.test(command)) return namesCheck(command, { inOrder: false });
+  return stepsThatRun(steps).some(({ words }) => namesCheck(words.join(" "), { inOrder: true }));
+}
+
+const SHELL_CONTROL =
+  /^(?:!|if|then|elif|else|fi|for|while|until|do|done|case|esac|select|repeat|function|exit|return|exec|eval|source|\.|trap|setopt|unsetopt|shopt|builtin|command|enable|disable|alias|emulate|hash|break|continue|bye|logout|coproc|time|noglob|nocorrect|-)$/;
+// zsh loses a command's exit when a descriptor is redirected twice, and a pipe counts as one.
+// It reads `2>&log` as both output descriptors.
+const KEEPS_EXIT_BEFORE_PIPE = /^2>(?:[^&]|&[ \t]*[\d-]$)/;
+const SET_FLAGS = /^([-+])([eux]*)(o?)$/;
+const SET_OPTIONS = /^(?:pipefail|errexit|nounset|xtrace)$/;
+
+/** Pipefail after `set` changes only options that cannot hide a check's exit, or null for any other `set`. */
+function pipefailAfterSet(args: ReadonlyArray<string>, pipefail: boolean): boolean | null {
+  if (args.length === 0) return null;
+  for (let index = 0; index < args.length; index += 1) {
+    const [, sign, flags, named] = SET_FLAGS.exec(args[index]!) ?? [];
+    if (sign === undefined || (flags === "" && named === "")) return null;
+    if (named === "") continue;
+    index += 1;
+    const option = args[index];
+    if (option === undefined || !SET_OPTIONS.test(option)) return null;
+    if (option === "pipefail") pipefail = sign === "-";
+  }
+  return pipefail;
+}
+
+/** Whether a zero exit from this shell list establishes success of every check in it. */
+export function provesCheckPassed(
+  command: string,
+  options: { readonly pipefail?: boolean } = {},
+): boolean {
+  // The shell keeps a carriage return as part of a word, so `pipefail\r` is no option.
+  if (command.includes("\r")) return false;
+  const steps = tokenizeShellList(command, { redirections: true });
+  if (!steps) return false;
+  const lastSequence = steps.findLastIndex((step) => step.separator === ";");
+  const running = new Set(stepsThatRun(steps));
+  let pipefail = options.pipefail ?? false;
+  let checked = false;
+  for (const [index, step] of steps.entries()) {
+    const { words, separator, redirects } = step;
+    if (separator === "||" || separator === "&") return false;
+    const program = words.find((word) => !/^\w+\+?=/.test(word)) ?? "";
+    // An expanded program name can be any builtin, exit and set included.
+    if (SHELL_CONTROL.test(program) || program.includes("$")) return false;
+    // zsh changes its options through `options[name]`, and `[[ a && b ]]` is one command.
+    if (words.some((word) => /^\w+\[/.test(word))) return false;
+    if (program === "[[" && !words.includes("]]")) return false;
+    if (program === "set") {
+      // A pipeline can run set in a child. A later semicolon can mask a skipped && step.
+      const previous = steps[index - 1]?.separator;
+      if (previous === "|" || separator === "|" || (previous === "&&" && index <= lastSequence))
+        return false;
+      // A redirection that fails, such as one into a missing folder, leaves the option unset.
+      const plain = words[0] === "set" && redirects.length === 0;
+      const next = plain ? pipefailAfterSet(words.slice(1), pipefail) : null;
+      if (next === null) return false;
+      pipefail = next;
+    }
+    const check = isVerificationStep(words);
+    if (
+      check &&
+      separator === "|" &&
+      (redirects.length > 1 || !redirects.every((text) => KEEPS_EXIT_BEFORE_PIPE.test(text)))
+    )
+      return false;
+    // A launcher's exit status need not be that of the check it runs.
+    if (!check && running.has(step) && namesCheck(words.join(" "), { inOrder: true })) return false;
+    checked ||= check;
+    if (checked && (separator === ";" || (separator === "|" && !pipefail))) return false;
+  }
+  return checked;
 }
 
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */

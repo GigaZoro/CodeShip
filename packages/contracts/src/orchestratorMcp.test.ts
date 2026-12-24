@@ -107,6 +107,32 @@ describe("orchestrator MCP contracts", () => {
     expect(result.providers[0]?.models[0]?.options?.[0]?.role).toBe("reasoning");
   });
 
+  it.each([true, undefined])(
+    "keeps a peer's rebase review support when it says %s (AB#15105)",
+    (postCapRebaseReview) => {
+      const result = decodeCapabilitiesResult({
+        parentThreadId: null,
+        inheritedProviderInstanceId: null,
+        inheritedModel: null,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        providers: [],
+        features: {
+          appOwnedSubagents: true,
+          asyncPolling: true,
+          cancellation: true,
+          batchThreadCreation: true,
+          threadManagement: true,
+          incrementalThreadRead: true,
+          scheduledTasks: true,
+          maxBatchThreads: 20,
+          ...(postCapRebaseReview === undefined ? {} : { postCapRebaseReview }),
+        },
+      });
+      expect(result.features.postCapRebaseReview).toBe(postCapRebaseReview);
+    },
+  );
+
   it("names the first field of a workflow target that a route fails", () => {
     const selection = {
       instanceId: ProviderInstanceId.make("local-account"),

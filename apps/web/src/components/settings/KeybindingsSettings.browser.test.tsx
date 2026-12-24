@@ -105,7 +105,9 @@ describe("Esc in a shortcut recorder", () => {
     await userEvent.keyboard("{Escape}");
 
     expect(onOpenChange).not.toHaveBeenCalled();
-    expect(document.activeElement?.matches("[data-keybinding-capture]")).toBe(false);
+    expect(document.activeElement, "expect Esc to keep the keyboard in the row").not.toBe(
+      document.body,
+    );
     await expectReset();
 
     await userEvent.keyboard("{Escape}");

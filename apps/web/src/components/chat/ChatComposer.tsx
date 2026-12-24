@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import { copySnapshot } from "./copySnapshot";
 import { VoiceInputSetup } from "./VoiceInputSetup";
@@ -483,7 +484,7 @@ export interface ChatComposerProps {
   onHeldRequestIdsChange: (requestIds: ReadonlySet<string>) => void;
   pendingUserInputs: PendingUserInput[];
   activePendingIsResponding: boolean;
-  respondingRequestIds: RuntimeRequestId[];
+  respondingRequestIds: ReadonlyArray<RuntimeRequestId>;
 
   runtimeMode: RuntimeMode;
   defaultRuntimeMode?: RuntimeMode;
@@ -2111,7 +2112,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     projectName,
     ownerKey: questionAttachmentTarget ?? composerDraftTargetKey,
     disabled: dictationDisabled,
-    label: activeThread?.title ?? null,
+    label: activeThread ? threadDisplayTitle(activeThread) : null,
     presented: !hiddenThread,
     // A question's answer lives only in this composer, so only the thread draft outlives it.
     persistentDraft: questionAttachmentTarget
@@ -4227,7 +4228,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     // Switching threads lands focus here, so the label names the thread.
                     ariaLabel={
                       activeThread
-                        ? t("Message {title}", { title: activeThread.title })
+                        ? t("Message {title}", { title: threadDisplayTitle(activeThread) })
                         : t("Message")
                     }
                     suggestionListId={composerSuggestionListId}

@@ -5,6 +5,7 @@ import * as Cause from "effect/Cause";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it, vi } from "vite-plus/test";
 
+import { inUkrainian } from "../../../test/language";
 import { act, render } from "../../../test/render";
 import { isMacPlatform } from "../../lib/utils";
 import { linkedThreadSurface } from "../../linkedThreadSurface";
@@ -233,7 +234,12 @@ it("reads through the link when a disconnected machine's thread is only cached h
   const { registry } = setup();
   using _registry = { [Symbol.dispose]: () => registry.dispose() };
   state.linked = new Map([["saved-vm", "fs-17"]]);
-  state.cached = { id: ThreadId.make("there"), title: "Cached title", projectId: null };
+  state.cached = {
+    id: ThreadId.make("there"),
+    title: "Cached title",
+    projectId: null,
+    lineage: {},
+  };
   const environmentId = EnvironmentId.make("environment");
   const link = { environmentId: EnvironmentId.make("saved-vm"), threadId: ThreadId.make("there") };
   await using screen = await render(
@@ -250,6 +256,35 @@ it("reads through the link when a disconnected machine's thread is only cached h
       title: "Cached title",
     }),
   ]);
+});
+
+it("names a cached side chat of a disconnected machine in the UI language", async () => {
+  const { registry } = setup();
+  using _registry = { [Symbol.dispose]: () => registry.dispose() };
+  using _ukrainian = inUkrainian({
+    "Side chat": "Бічний чат",
+    "Thread, {title}": "Чат, {title}",
+  });
+  state.linked = new Map([["saved-vm", "fs-17"]]);
+  state.cached = {
+    id: ThreadId.make("there"),
+    title: "Side chat",
+    projectId: null,
+    lineage: { sideChat: true },
+  };
+  await using screen = await render(
+    <RegistryContext value={registry}>
+      <MarkdownThreadLink
+        environmentId={EnvironmentId.make("environment")}
+        threadRef={HERE}
+        link={{ environmentId: EnvironmentId.make("saved-vm"), threadId: ThreadId.make("there") }}
+        label={null}
+      />
+    </RegistryContext>,
+  );
+  await screen.getByRole("button", { name: "Чат, Бічний чат" }).click();
+  // The tab is saved, so it keeps the stored name and is translated when shown.
+  expect(panel().surfaces).toMatchObject([{ title: "Side chat", sideChat: true }]);
 });
 
 it("opens a linked machine's thread directly once this client is connected to it", async () => {

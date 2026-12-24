@@ -332,6 +332,30 @@ function asRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
+/** A settled approval request's outcome; null while it waits and for any other item. */
+export function approvalRequestLabel(
+  item: OrchestrationV2TurnItem | undefined,
+  resolve: typeof t = t,
+): string | null {
+  if (item?.type !== "approval_request" || isOrchestrationV2WorkActive(item.status)) return null;
+  const title = (item.prompt?.trim() || item.title?.trim())?.replace(/\s+/gu, " ");
+  if (item.decision === "decline" || item.decision === "cancel") {
+    return title ? resolve(msg("Declined: {title}"), { title }) : resolve(msg("Declined"));
+  }
+  if (item.decision !== undefined) {
+    return title ? resolve(msg("Approved: {title}"), { title }) : resolve(msg("Approved"));
+  }
+  // Without a recorded decision the status does not say whether the action was allowed.
+  if (item.status === "completed") {
+    return title
+      ? resolve(msg("Request answered: {title}"), { title })
+      : resolve(msg("Request answered"));
+  }
+  return title
+    ? resolve(msg("Request closed: {title}"), { title })
+    : resolve(msg("Request closed"));
+}
+
 export function workLogEntryIsToolLike(entry: WorkLogPresentationEntry): boolean {
   if (entry.tone === "tool" || entry.tone === "thinking" || entry.tone === "error") return true;
   if (entry.command !== undefined && entry.command.trim().length > 0) return true;
@@ -641,6 +665,11 @@ function toolGroupEntryFiles(
   );
 }
 
+/** False for an edit that failed, was refused or was stopped: its files stayed as they were. */
+export function workEntryChangedItsFiles(entry: WorkLogPresentationEntry): boolean {
+  return entry.toolLifecycleStatus !== "stopped" && !workEntryDisplayIndicatesToolFailure(entry);
+}
+
 function toolGroupActionCount(
   action: ToolGroupAction,
   entries: ReadonlyArray<WorkLogPresentationEntry>,
@@ -657,6 +686,20 @@ function toolGroupActionCount(
     }
   }
   return files.size + entriesWithoutFiles;
+}
+
+function editGroupLabel(
+  entries: ReadonlyArray<WorkLogPresentationEntry>,
+  resolve: typeof t,
+): string {
+  const applied = entries.filter(workEntryChangedItsFiles);
+  return applied.length > 0
+    ? toolGroupActionLabel("edit", toolGroupActionCount("edit", applied), resolve)
+    : tn(
+        toolGroupActionCount("edit", entries),
+        "Couldn't change {count} file",
+        "Couldn't change {count} files",
+      );
 }
 
 function toolGroupActionLabel(action: ToolGroupAction, count: number, resolve: typeof t): string {
@@ -766,6 +809,7 @@ function summaryActionPriority(action: ToolGroupAction | T3McpToolSummaryAction)
     case "attachment-prepare":
     case "attachment-discard":
     case "attachment-send":
+    case "incident-record":
       return 0;
     case "other":
     case "update":
@@ -832,11 +876,14 @@ export function summarizeToolGroup(
     ...(group.t3Action
       ? summarizeT3ToolCalls(group.t3Action, group.entries.map(t3ToolSummaryCall), resolve)
       : {
-          label: toolGroupActionLabel(
-            group.action,
-            toolGroupActionCount(group.action, group.entries),
-            resolve,
-          ),
+          label:
+            group.action === "edit"
+              ? editGroupLabel(group.entries, resolve)
+              : toolGroupActionLabel(
+                  group.action,
+                  toolGroupActionCount(group.action, group.entries),
+                  resolve,
+                ),
           failedCount: group.entries.filter(workEntryDisplayIndicatesToolFailure).length,
         }),
   }));

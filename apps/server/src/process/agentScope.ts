@@ -14,6 +14,7 @@ import {
 import { CHECK_CPU_WEIGHTS } from "@t3tools/shared/machineCheckPolicy";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -119,9 +120,16 @@ function parseCgroupCounter(text: string, key: string): number | undefined {
 const parseBytes = (value: string | undefined) =>
   value !== undefined && /^\d+$/.test(value.trim()) ? Number(value.trim()) : undefined;
 
-// systemd's default 90 s stop timeout would outlast our leftover-agent wait.
+/**
+ * How long systemd gives a scope's processes to stop before it kills what is left. Its default
+ * 90 s would outlast our leftover-agent wait.
+ */
+export const SCOPE_STOP_TIMEOUT = Duration.seconds(10);
 // Delegation lets rootless containers (Podman, kind) manage their own cgroups.
-const SCOPE_OPTIONS = ["--property=TimeoutStopSec=10s", "--property=Delegate=yes"];
+const SCOPE_OPTIONS = [
+  `--property=TimeoutStopSec=${Duration.toSeconds(SCOPE_STOP_TIMEOUT)}s`,
+  "--property=Delegate=yes",
+];
 const STOPPING_POLL_INTERVAL = "100 millis";
 const STOPPING_POLL_ATTEMPTS = 20;
 const CLEAR_FAILED_INTERVAL = "1 second";
@@ -545,7 +553,7 @@ export const make = Effect.gen(function* () {
     const systemctl = yield* resolve("systemctl", hostEnvironment);
     if (systemctl === null) return false;
     // A failed scope has stopped like an inactive one; reset-failed releases its name.
-    const isEmpty = Effect.fn("AgentScope.stopCommand.isEmpty")(function* (
+    const emptied = Effect.fn("AgentScope.stopCommand.emptied")(function* (
       state: ScopeState | undefined,
     ) {
       if (state === undefined) return false;
@@ -553,7 +561,7 @@ export const make = Effect.gen(function* () {
       if (state.populated !== false && state.controlGroup !== "") return false;
       if (state.activeState === "failed") {
         yield* clearFailed(systemctl, unit);
-        return true;
+        return state.result === "timeout" ? ("killed" as const) : true;
       }
       return (
         state.loadState === "not-found" ||
@@ -562,11 +570,12 @@ export const make = Effect.gen(function* () {
       );
     });
     const before = yield* readScope(systemctl, unit);
-    if (yield* isEmpty(before)) return true;
+    const already = yield* emptied(before);
+    if (already !== false) return already;
     if (before === undefined || before.loadState !== "loaded") return false;
     const stopped = yield* run(systemctl, ["--user", "stop", "--no-block", unit]);
     if (stopped._tag === "None" || stopped.value.code !== 0) return false;
-    return yield* isEmpty(yield* readScope(systemctl, unit));
+    return yield* emptied(yield* readScope(systemctl, unit));
   });
 
   const cpuSeconds: AgentScopeShape["cpuSeconds"] = Effect.fn("AgentScope.cpuSeconds")(

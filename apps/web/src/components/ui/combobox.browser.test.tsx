@@ -11,7 +11,15 @@ import {
   AutocompleteList,
   AutocompletePopup,
 } from "./autocomplete";
-import { Combobox, ComboboxInput, ComboboxItem, ComboboxList, ComboboxPopup } from "./combobox";
+import {
+  Combobox,
+  ComboboxInput,
+  ComboboxItem,
+  ComboboxList,
+  ComboboxPopup,
+  ComboboxSearchInput,
+  ComboboxTrigger,
+} from "./combobox";
 
 const items = [
   ...Array.from({ length: 40 }, (_, index) => `option-${index}`),
@@ -22,7 +30,7 @@ const pickers = {
   combobox: (
     <Combobox defaultOpen items={items}>
       <ComboboxInput aria-label="Search options" />
-      <ComboboxPopup>
+      <ComboboxPopup aria-label={null}>
         <ComboboxList scrollAreaClassName="max-h-72">
           {(item: string) => (
             <ComboboxItem key={item} value={item}>
@@ -79,3 +87,16 @@ it.each(["combobox", "autocomplete"] as const)(
     await vi.waitFor(() => expect(thumbHeight()).toBeGreaterThan(unfilteredThumbHeight * 2));
   },
 );
+
+it("names the dialog of a picker that searches inside its popup", async () => {
+  await using _screen = await render(
+    <Combobox defaultOpen items={items}>
+      <ComboboxTrigger>Branch</ComboboxTrigger>
+      <ComboboxPopup aria-label="Search refs">
+        <ComboboxSearchInput placeholder="Search refs..." />
+      </ComboboxPopup>
+    </Combobox>,
+    { router: false /* opening a picker does not involve routing */ },
+  );
+  await expect.element(page.getByRole("dialog", { name: "Search refs" })).toBeVisible();
+});

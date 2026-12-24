@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { AutoRoutingConstraints, ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  currentParkedWork,
   idleCompactionOf,
   isDecidedDelegatedTaskDelivery,
   isOrchestrationV2TerminalRunStatus,
@@ -184,9 +185,11 @@ import {
 import { runningTaskForScopeKey } from "../orchestration-v2/DelegatedWorkKey.ts";
 import * as ApiCreditUsage from "../provider/ApiCreditUsage.ts";
 import * as UsageResetRedeemer from "../usage/UsageResetRedeemer.ts";
+import { isDrainingOrResumingRef, UpdateDrain } from "../cloud/updateDrain.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as RepoCapTuner from "../peer/RepoCapTuner.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import * as RepoWorktreeCapacity from "../peer/RepoWorktreeCapacity.ts";
 import { isUserRequestedLaunch, withRepoSlotOrUserRequest } from "../peer/RepoCapUserRequest.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -288,8 +291,8 @@ import { rebaseReviewProblem } from "./reviewRebaseCheck.ts";
 import {
   captureCheckoutPushWatch,
   isStrictAncestor,
-  PUSH_POLL_INTERVAL,
   pushedPast,
+  PushPollInterval,
   type PushWatch,
   type SupersededHeadGit,
   supersededHeadReason,
@@ -599,7 +602,7 @@ function scheduledTaskSummary(
   mayRun: boolean,
   lastRun: OrchestratorMcpScheduledTask["lastRun"],
   /** Null for a task its live-run limit does not apply to, or when they could not be counted. */
-  liveRuns: number | null,
+  liveRuns: ScheduledTaskService.ScheduledTaskLiveRuns | null,
   machineOrders: ReadonlyArray<ScheduledTaskProjectMachineOrder>,
   includePrompt: boolean,
 ): OrchestratorMcpScheduledTask {
@@ -671,7 +674,11 @@ function scheduledTaskSummary(
     ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
     ...(liveRuns === null
       ? {}
-      : { maxLiveRuns: task.maxLiveRuns ?? DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS, liveRuns }),
+      : {
+          maxLiveRuns: task.maxLiveRuns ?? DEFAULT_SCHEDULED_TASK_MAX_LIVE_RUNS,
+          liveRuns: liveRuns.live,
+          heldRuns: liveRuns.held,
+        }),
     lastRun,
   };
 }
@@ -1480,13 +1487,18 @@ function threadTitle(input: {
 }
 
 function threadSettlement(
-  thread: Pick<OrchestrationV2ThreadShell, "settledOverride" | "settledAt" | "settledReason">,
-): Pick<OrchestratorMcpThreadDetail, "settled" | "settledAt" | "settledReason"> {
+  thread: Pick<
+    OrchestrationV2ThreadShell,
+    "settledOverride" | "settledAt" | "settledReason" | "parkedWork"
+  >,
+): Pick<OrchestratorMcpThreadDetail, "settled" | "settledAt" | "settledReason" | "parkedWork"> {
   const settled = thread.settledOverride === "settled";
+  const parkedWork = currentParkedWork(thread);
   return {
     settled,
     settledAt: settled && thread.settledAt !== null ? DateTime.formatIso(thread.settledAt) : null,
     settledReason: settled ? (thread.settledReason ?? null) : null,
+    ...(parkedWork === null ? {} : { parkedWork }),
   };
 }
 
@@ -1968,6 +1980,7 @@ function timelineItemsWithinBudget(
 const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const updateDrain = yield* UpdateDrain;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   // Optional so test runtimes without provider state refuse no launch on a usage limit.
   const accountRouting = yield* Effect.serviceOption(AccountRouting.AccountRouting);
@@ -2020,6 +2033,9 @@ const make = Effect.gen(function* () {
     RepoConcurrencyAdmission.RepoConcurrencyAdmission,
   );
   const repoCapTuner = yield* Effect.serviceOption(RepoCapTuner.RepoCapTuner);
+  const slotReservations = Option.getOrUndefined(
+    yield* Effect.serviceOption(RepoSlotReservations.RepoSlotReservations),
+  );
   const worktreeCapacity = Option.getOrUndefined(
     yield* Effect.serviceOption(RepoWorktreeCapacity.RepoWorktreeCapacity),
   );
@@ -2027,8 +2043,8 @@ const make = Effect.gen(function* () {
     yield* Effect.serviceOption(ProjectEnrichmentService.ProjectEnrichmentService),
   )?.readRepositoryIdentity;
 
-  const readCapacity = () =>
-    MachinePlacement.readLocalCapacity({
+  const readCapacityWithUnits = () =>
+    MachinePlacement.readPublishedLocalCapacityWithUnits({
       hostResources,
       memoryAdmission,
       projections,
@@ -2038,6 +2054,8 @@ const make = Effect.gen(function* () {
       repoCap: Option.getOrUndefined(repoCapTuner)?.capFor,
       worktreeCapacity,
     });
+
+  const readCapacity = () => readCapacityWithUnits().pipe(Effect.map(({ capacity }) => capacity));
 
   /** Everything a restricted review needs that the request alone can show, checked before any reuse or forwarding. */
   const requireRestrictableReview = Effect.fn("OrchestratorMcpService.requireRestrictableReview")(
@@ -3051,7 +3069,15 @@ const make = Effect.gen(function* () {
     if (task.childThreadId === null) {
       const result = yield* readRecordedTask(scope, task, waitTimedOut);
       yield* observeIfTerminal(task, result);
-      return result;
+      // Asking the linked environment can be slow, so only an explicit status read does it, and
+      // only once the result counts as delivered.
+      const parkedWork =
+        delivery === "task-status" &&
+        task.remoteChild !== undefined &&
+        isTerminalTaskStatus(result.status)
+          ? yield* remoteDelegation.parkedWork(scope, task)
+          : undefined;
+      return parkedWork === undefined ? result : { ...result, parkedWork };
     }
     const childControls = yield* threadManagement
       .getThreadRecords(
@@ -3196,12 +3222,14 @@ const make = Effect.gen(function* () {
       childControls.thread.reviewAssignment === undefined || Option.isNone(reviewAssignments)
         ? undefined
         : yield* reviewAssignments.value.evidence(task.childThreadId);
+    const parkedWork = currentParkedWork(childControls.thread);
     const result = {
       ...mcpAutoRouteEvidence(childRun?.autoRoute),
       taskId: task.id,
       childThreadId: task.childThreadId,
       ...reviewStatus(task),
       ...(reviewEvidence === undefined ? {} : { reviewEvidence }),
+      ...(parkedWork === null ? {} : { parkedWork }),
       link: formatThreadLink(
         { environmentId: scope.environmentId, threadId: task.childThreadId },
         childControls.thread.title,
@@ -3661,11 +3689,13 @@ const make = Effect.gen(function* () {
       records !== undefined &&
       (yield* ThreadManagementService.threadStillWorking(threadManagement, records))
     ) {
-      // A stalled chat holds no other machine back; the one it runs on stops it.
+      // A stalled chat holds no other machine back; the one it runs on stops it. One that machine
+      // only holds back still does this occurrence, so no other machine may start it again.
       const stalled = yield* ThreadManagementService.stalledWork(
         threadManagement,
         records,
         yield* DateTime.now,
+        yield* isDrainingOrResumingRef(updateDrain),
       ).pipe(
         Effect.catchCause((cause) =>
           Effect.logWarning("Could not check whether a scheduled task's last run stalled", {
@@ -3675,7 +3705,7 @@ const make = Effect.gen(function* () {
           }).pipe(Effect.as(undefined)),
         ),
       );
-      if (stalled === undefined) return { ...run, outcome: "working" as const };
+      if (stalled === undefined || stalled.held) return { ...run, outcome: "working" as const };
     }
     if (latest.status === "completed") return { ...run, outcome: "completed" as const };
     // A Stop from the user or an agent leaves an interrupt request; other machines leave it stopped.
@@ -4645,7 +4675,7 @@ const make = Effect.gen(function* () {
           accountSpend,
           publishedAtMs,
         },
-        capacity,
+        capacityRead,
       ] = yield* Effect.all(
         [
           Effect.gen(function* () {
@@ -4713,11 +4743,11 @@ const make = Effect.gen(function* () {
               publishedAtMs,
             };
           }),
-          readCapacity().pipe(
-            Effect.map((capacity) => {
-              if (scope.thread === undefined) return capacity;
-              const { implementationSlotHoldersByRepo: _holders, ...rest } = capacity;
-              return rest;
+          readCapacityWithUnits().pipe(
+            Effect.map((read) => {
+              if (scope.thread === undefined) return read;
+              const { implementationSlotHoldersByRepo: _holders, ...rest } = read.capacity;
+              return { ...read, capacity: rest };
             }),
           ),
         ],
@@ -4839,7 +4869,7 @@ const make = Effect.gen(function* () {
             }
           : {}),
         capacity: {
-          ...capacity,
+          ...capacityRead.capacity,
           bootId: ServerEnvironment.bootId,
           ...(scope.client?.linked !== true &&
           Option.isSome(repoConcurrencyAdmission) &&
@@ -4862,6 +4892,42 @@ const make = Effect.gen(function* () {
                 recentAdmissionDecisions: yield* repoConcurrencyAdmission.value.recentDecisions,
               }
             : {}),
+          // Linked machines read these too: their ordinary starts leave room for them.
+          ...(yield* Effect.gen(function* () {
+            if (slotReservations === undefined) return {};
+            const nowMs = yield* Clock.currentTimeMillis;
+            const waiting = (yield* slotReservations.list).filter((place) =>
+              RepoSlotReservations.isLive(place, nowMs),
+            );
+            if (waiting.length === 0) return {};
+            const seenWakeSlots = new Set<string>();
+            const published = yield* Effect.forEach(waiting, (place) =>
+              MachinePlacement.readRequesterWakeDelta({
+                requesterThreadId: place.requesterThreadId,
+                targetKeys: place.repositoryKeys,
+                unitsByHead: capacityRead.unitsByHead,
+                runningUnitsByHead: capacityRead.runningUnitsByHead,
+                projections,
+                projects,
+                readRepositoryIdentity,
+              }).pipe(
+                Effect.map((wake) => {
+                  const alreadyCounted = place.repositoryKeys.some((key) =>
+                    seenWakeSlots.has(`${place.requesterThreadId}\0${key}`),
+                  );
+                  let extraSlots = 0;
+                  if (wake.slots > 0 && !alreadyCounted) {
+                    extraSlots = wake.slots;
+                    for (const key of place.repositoryKeys) {
+                      seenWakeSlots.add(`${place.requesterThreadId}\0${key}`);
+                    }
+                  }
+                  return RepoSlotReservations.toWire(place, place.slots + extraSlots);
+                }),
+              ),
+            );
+            return { slotReservations: published };
+          })),
         },
         features: {
           appOwnedSubagents: true,
@@ -4872,6 +4938,7 @@ const make = Effect.gen(function* () {
           incrementalThreadRead: true,
           scheduledTasks: true,
           maxBatchThreads: 20,
+          postCapRebaseReview: true,
         },
       };
     }),
@@ -4884,6 +4951,7 @@ const make = Effect.gen(function* () {
           );
         }
         const title = firstLineTitle(input.title);
+        const priorityFields = yield* RepoConcurrencyAdmission.requireBlockerLaunchIdentity(input);
         yield* requireCapability(callerScope);
         const scope = yield* requireThreadScope(callerScope, "delegate_task");
         const reviewTarget = input.reviewTarget;
@@ -5932,6 +6000,8 @@ const make = Effect.gen(function* () {
             explicitEnvironmentId !== undefined ||
             input.target?.environmentId !== undefined ||
             input.isolation !== "worktree" ||
+            // A blocker launch holds or claims its place on the parent's own machine.
+            input.capPriority === "blocker" ||
             Option.isNone(peerForwarding)
           ) {
             return undefined;
@@ -6019,6 +6089,8 @@ const make = Effect.gen(function* () {
                     admission: repoConcurrencyAdmission,
                     projectId: input.target?.projectId ?? parent.thread.projectId,
                     exempt: true,
+                    requesterThreadId: parent.thread.id,
+                    ...priorityFields,
                     use: () => dispatchDelegation(input.capExemption, nonGitWorktree),
                   })
                 : yield* withRepoSlotOrUserRequest({
@@ -6032,6 +6104,7 @@ const make = Effect.gen(function* () {
                     ...(foreignProjectId === undefined && input.isolation !== "worktree"
                       ? { checkoutPath: parent.thread.worktreePath }
                       : {}),
+                    ...priorityFields,
                     caller: parent.thread,
                     runId: parentRun.id,
                     use: (bypass) => dispatchDelegation(bypass, nonGitWorktree),
@@ -6327,6 +6400,7 @@ const make = Effect.gen(function* () {
             `Thread ${nullTargetIndex + 1}: invalid argument "target": must be an object or omitted, not null. Omit "target" to inherit the parent model or use Auto.`,
           );
         }
+        const priorityFields = yield* RepoConcurrencyAdmission.requireBlockerLaunchIdentity(input);
         const { scope, parent } = yield* loadThreadCaller(callerScope, "create_threads");
         const parentRun = ThreadManagementService.latestActiveRun(parent);
         if (
@@ -6679,6 +6753,8 @@ const make = Effect.gen(function* () {
                   projectId: parent.thread.projectId,
                   requestedCount: requestedImplementationCount,
                   exempt: true,
+                  requesterThreadId: parent.thread.id,
+                  ...priorityFields,
                   use: () => createBatch(input.capExemption),
                 })
               : yield* withRepoSlotOrUserRequest({
@@ -6688,6 +6764,7 @@ const make = Effect.gen(function* () {
                   requestedCount: requestedImplementationCount,
                   // The new threads share the parent's checkout, so its repository is the one checked.
                   checkoutPath: parent.thread.worktreePath,
+                  ...priorityFields,
                   caller: parent.thread,
                   runId: parentRun.id,
                   use: createBatch,
@@ -7420,10 +7497,11 @@ const make = Effect.gen(function* () {
       { concurrency: 4, discard: true },
     );
   });
+  const pushPollInterval = yield* PushPollInterval;
   yield* Effect.forkScoped(
     cancelPushedPastReviews.pipe(
       Effect.ignoreCause({ log: true }),
-      Effect.delay(PUSH_POLL_INTERVAL),
+      Effect.delay(pushPollInterval),
       Effect.forever,
     ),
   );

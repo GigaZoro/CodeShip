@@ -16,6 +16,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import { collectLimitAccounts } from "@t3tools/shared/usageLimits";
 import { markWindowsJobSpawner } from "@t3tools/shared/windowsJobSpawner";
 import type * as Cause from "effect/Cause";
@@ -320,10 +321,7 @@ const makeHarness = Effect.fn("makeAntigravityDriverHarness")(function* (
   if (!refresh) return yield* Effect.die("Antigravity does not expose model refresh.");
   const readRequests = Effect.gen(function* () {
     if (!(yield* fs.exists(requestLog))) return [];
-    const text = yield* fs.readFileString(requestLog);
-    return yield* Effect.forEach(text.split(/\r?\n/u).filter(Boolean), (line) =>
-      decodeRequest(line),
-    );
+    return yield* Effect.forEach(readFinishedLines(requestLog), (line) => decodeRequest(line));
   });
   const assertClosed = Effect.gen(function* () {
     for (const launch of launches) {

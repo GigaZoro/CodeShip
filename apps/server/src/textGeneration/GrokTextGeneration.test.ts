@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import { createModelSelection } from "@t3tools/shared/model";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import { expect } from "vite-plus/test";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { GrokSettings } from "@t3tools/provider-grok/settings";
@@ -63,14 +64,10 @@ function readJsonRpcRequests(filePath: string): ReadonlyArray<{
   readonly method?: string;
   readonly params?: Record<string, unknown>;
 }> {
-  return NodeFS.readFileSync(filePath, "utf8")
-    .trim()
-    .split("\n")
-    .filter((line) => line.length > 0)
-    .map(
-      (line) =>
-        JSON.parse(line) as { id?: unknown; method?: string; params?: Record<string, unknown> },
-    );
+  return readFinishedLines(filePath).map(
+    (line) =>
+      JSON.parse(line) as { id?: unknown; method?: string; params?: Record<string, unknown> },
+  );
 }
 
 it.layer(layerGrokTextGenerationTest)("GrokTextGeneration", (it) => {

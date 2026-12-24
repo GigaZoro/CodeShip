@@ -23,6 +23,7 @@ import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../../../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
+import { layerLiftedProcessDeadlines } from "../../../testUtils/liftedProcessDeadlines.ts";
 import * as VcsStatusBroadcaster from "../../../vcs/VcsStatusBroadcaster.ts";
 import * as TaskFolders from "../../../workspace/TaskFolders.ts";
 import {
@@ -97,7 +98,9 @@ const handoffFrom = <A, E>(
   const setupScriptRuns: Array<string> = [];
   const git = GitVcsDriver.layer.pipe(
     Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-handoff-" })),
-    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provideMerge(
+      Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerLiftedProcessDeadlines),
+    ),
   );
   const service = WorktreeMcpService.layer.pipe(
     Layer.provide(

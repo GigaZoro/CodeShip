@@ -4,6 +4,7 @@ import * as DateTime from "effect/DateTime";
 import type { OrchestrationV2Subagent, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 
+import { taskGroupKind, type TaskGroupKind } from "./subagentDisplay.ts";
 import { isActiveSubagentStatus, isTerminalSubagentStatus } from "./subagentRuntime.ts";
 import { resolveActiveThreadRun } from "./threadWorkflows.ts";
 
@@ -22,6 +23,7 @@ export interface ThreadTurnSubagents {
 }
 
 export interface SubagentPillSegment {
+  readonly kind: TaskGroupKind;
   readonly label: string;
   readonly accessibilityLabel: string;
 }
@@ -92,6 +94,34 @@ export function deriveThreadTurnSubagents(
   };
 }
 
+function workingLabel(kind: TaskGroupKind, live: number, total: number): string {
+  switch (kind) {
+    case "agents":
+      return tn(total, "{live} of {count} agent working", "{live} of {count} agents working", {
+        live,
+      });
+    case "commands":
+      return tn(total, "{live} of {count} command running", "{live} of {count} commands running", {
+        live,
+      });
+    case "tasks":
+      return tn(total, "{live} of {count} task running", "{live} of {count} tasks running", {
+        live,
+      });
+  }
+}
+
+function settledLabel(kind: TaskGroupKind, count: number): string {
+  switch (kind) {
+    case "agents":
+      return tn(count, "{count} agent done", "{count} agents done");
+    case "commands":
+      return tn(count, "{count} command done", "{count} commands done");
+    case "tasks":
+      return tn(count, "{count} task done", "{count} tasks done");
+  }
+}
+
 export function resolveSubagentPillSegment(
   turn: ThreadTurnSubagents | null,
   resolve: typeof t = t,
@@ -106,20 +136,18 @@ export function resolveSubagentPillSegment(
   ) {
     return null;
   }
+  const kind = taskGroupKind(turn.subagents);
   const total = turn.subagents.length;
   if (turn.liveCount > 0) {
     return {
+      kind,
       label: `${turn.liveCount}/${total}`,
-      accessibilityLabel: tn(
-        total,
-        "{live} of {count} agent working",
-        "{live} of {count} agents working",
-        { live: turn.liveCount },
-      ),
+      accessibilityLabel: workingLabel(kind, turn.liveCount, total),
     };
   }
   return {
+    kind,
     label: resolve(msg("{count} done"), { count: turn.settledCount }),
-    accessibilityLabel: tn(turn.settledCount, "{count} agent done", "{count} agents done"),
+    accessibilityLabel: settledLabel(kind, turn.settledCount),
   };
 }

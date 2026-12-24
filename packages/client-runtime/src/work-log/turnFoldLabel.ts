@@ -4,6 +4,7 @@ import { formatDuration } from "@t3tools/shared/orchestrationTiming";
 import { commandReceipt } from "./commandReceipt.ts";
 
 import {
+  workEntryChangedItsFiles,
   workEntryDisplayIndicatesToolFailure,
   workLogEntryIsToolLike,
   type WorkLogPresentationEntry,
@@ -74,7 +75,8 @@ export function tallyTurnFoldWork(entries: Iterable<WorkLogPresentationEntry>): 
     if (contribution.tool) tools += 1;
     if (contribution.failed) failed += 1;
     commandMs += contribution.commandMs;
-    for (const path of entry.changedFiles ?? []) files.add(path);
+    if (!entry.changedFiles || !workEntryChangedItsFiles(entry)) continue;
+    for (const path of entry.changedFiles) files.add(path);
   }
   return { tools, files: files.size, failed, commandMs };
 }

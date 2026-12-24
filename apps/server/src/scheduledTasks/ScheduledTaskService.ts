@@ -24,6 +24,7 @@ import {
   ModelSelection,
 } from "@t3tools/contracts/modelSelection";
 import {
+  isCompactionCommandMessage,
   isOrchestrationV2TerminalRunStatus,
   type OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
@@ -145,12 +146,14 @@ import * as NetworkRecoveryWorker from "../orchestration-v2/NetworkRecoveryWorke
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
+import { typedByPersonInClient } from "../orchestration-v2/CommandPolicy.ts";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as PromptFileReader from "./PromptFileReader.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
+import type { ProjectionRecords } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as Metrics from "../observability/Metrics.ts";
@@ -164,7 +167,13 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { resolveScheduledTaskDefaultModelSelection } from "@t3tools/shared/projectSettings";
 import * as DueHint from "../scheduling/DueHint.ts";
-import { isDraining as isUpdateDraining, tryAdmitStart } from "../cloud/updateDrain.ts";
+import {
+  isDraining as isUpdateDraining,
+  isDrainingOrResumingRef,
+  isDrainingRef,
+  tryAdmitStart,
+  UpdateDrain,
+} from "../cloud/updateDrain.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { readScheduledRunHealth } from "./ScheduledRunHealth.ts";
@@ -318,9 +327,70 @@ const DRAIN_WAIT_WARNING = 3;
 // The newest run chats a live-run count reads: room for a full limit plus as many Run now runs.
 // An older chat that works again does not hold runs back.
 const LIVE_RUN_CHECK_LIMIT = 2 * MAX_SCHEDULED_TASK_MAX_LIVE_RUNS;
+const STALLED_CHECK_DURING_UPDATE_MS = 5 * MINUTE_MS;
 type StalledWork = NonNullable<
   Effect.Success<ReturnType<typeof ThreadManagementService.stalledWork>>
 >;
+/**
+ * Only the task's own turns tell how its work ended. Once it completed, a request a person makes in
+ * the chat is their own and must not hold the task back. Until then it may go on with that work, so
+ * it counts, whatever the person asked. Turns that name nobody's request belong to the one before.
+ */
+const workForTask = (
+  chat: ProjectionRecords<"runs" | "subagents" | "providerThreads">,
+  messages: ProjectionRecords<"messages">["messages"],
+): typeof chat => {
+  const [first, ...later] = chat.runs.toSorted((left, right) => left.ordinal - right.ordinal);
+  if (first === undefined) return chat;
+  const messagesById = new Map(messages.map((message) => [message.id, message]));
+  const theirDemands = new Set<string>();
+  const own = [first];
+  let forTask = true;
+  let completed = first.status === "completed";
+  let demandShared = false;
+  for (const run of later) {
+    const message = messagesById.get(run.userMessageId);
+    if (message !== undefined && isCompactionCommandMessage(message)) {
+      // It only makes room for the next turn, so its end says nothing about the work.
+      if (!completed) own.push(run);
+      continue;
+    }
+    // Resume goes on with the run it names, whoever pressed it.
+    const byPerson =
+      message !== undefined &&
+      (typedByPersonInClient(message) || message.context?.guest !== undefined) &&
+      run.manualContinuationOfRunId === undefined;
+    const hasTaskDemand = first.demandId != null && run.demandId === first.demandId;
+    if (hasTaskDemand) {
+      forTask = true;
+      // A message sent as the run was stopping: from here on the demand no longer tells them apart.
+      if (byPerson) demandShared = true;
+    } else if (byPerson) {
+      forTask = false;
+      if (run.demandId != null) theirDemands.add(run.demandId);
+    } else if (run.demandId != null && theirDemands.has(run.demandId)) {
+      forTask = false;
+    }
+    if (forTask || !completed) own.push(run);
+    if (!forTask || byPerson) continue;
+    if (run.status === "completed") completed = completed || !demandShared;
+    else if (hasTaskDemand && run.startedAt !== null && run.status !== "rolled_back") {
+      completed = false;
+    }
+  }
+  if (own.length === chat.runs.length) return chat;
+  const ownIds = new Set(own.map((run) => run.id));
+  return {
+    ...chat,
+    runs: own,
+    subagents: chat.subagents.filter((task) => task.runId === null || ownIds.has(task.runId)),
+    // Background work names no run, so it goes with the latest one.
+    providerThreads:
+      forTask || !completed
+        ? chat.providerThreads
+        : chat.providerThreads.map((thread) => ({ ...thread, pendingBackgroundTasks: [] })),
+  };
+};
 // Runs (not skips) this recent stay beyond the newest 50, so usage can count a group's runs over
 // 90 days. Daily counts are kept as long.
 const RUN_HISTORY_WINDOW_MS = 90 * 24 * 60 * MINUTE_MS;
@@ -382,6 +452,13 @@ class WebhookDeliverySkipped extends Schema.TaggedError<WebhookDeliverySkipped>(
   "WebhookDeliverySkipped",
   { reason: Schema.String },
 ) {}
+
+/** A task's runs on this machine that still work, delegated tasks included. */
+export interface ScheduledTaskLiveRuns {
+  readonly live: number;
+  /** Those of `live` that only wait for this machine, such as for its update. */
+  readonly held: number;
+}
 
 interface RateWindow {
   readonly accepted: ReadonlyArray<{ readonly at: number }>;
@@ -520,12 +597,14 @@ const RunUnresolvedFallbacksJson = Schema.fromJsonString(
 );
 const decodeRunUnresolvedFallbacksJson = Schema.decodeUnknownOption(RunUnresolvedFallbacksJson);
 const encodeRunUnresolvedFallbacksJson = Schema.encodeSync(RunUnresolvedFallbacksJson);
-// A one-time task keeps its only occurrence and tries again this much later.
-const ONCE_MEMORY_RETRY = Duration.minutes(5);
+// Memory often stays short for a while, so ask less often than for a seat.
+const MEMORY_RETRY = Duration.minutes(5);
+// The run already waited minutes for the network, and each new try is one more failed run.
+const LOST_CONNECTION_RETRY = Duration.minutes(15);
 // Long enough that a brief spike, which the next occurrence outlasts, raises no notice.
 const MEMORY_STARVATION_AFTER_MS = 60 * MINUTE_MS;
 const MEMORY_STARVATION_REREAD_NANOS = BigInt(5 * MINUTE_MS) * 1_000_000n;
-// One moment of refusals (a sparse task, or tasks due on the same tick) is not a streak, however
+// One moment of refusals (tasks refused on the same tick, then paused) is not a streak, however
 // long ago it was.
 const MEMORY_STARVATION_MIN_REFUSALS = 2;
 const decodeCapExemption = Schema.decodeUnknownOption(ScheduledTaskCapExemption);
@@ -895,10 +974,12 @@ export class ScheduledTaskService extends Context.Service<
       ScheduledTaskError
     >;
     /**
-     * How many of the task's runs here still work, delegated tasks included. Null for a task its
-     * live-run limit does not apply to: one bound to a thread, run once or by a webhook.
+     * The task's runs here that still work. Null for a task its live-run limit does not apply to:
+     * one bound to a thread, run once or by a webhook.
      */
-    readonly liveRuns: (task: ScheduledTask) => Effect.Effect<number | null, ScheduledTaskError>;
+    readonly liveRuns: (
+      task: ScheduledTask,
+    ) => Effect.Effect<ScheduledTaskLiveRuns | null, ScheduledTaskError>;
     /** The task's recent runs, newest first, including fires that failed or were skipped. */
     readonly listRuns: (
       input: ScheduledTaskListRunsInput,
@@ -1036,6 +1117,21 @@ function oneMachineOccurrenceMs(task: NextRunTask, due: DateTime.DateTime): numb
         ? DateTime.make(task.schedule.runAt).pipe(Option.getOrNull)
         : (latestMissedFixedTimeRun(task.schedule, due)?.at ?? null);
   return latest === null ? dueMs : Math.min(dueMs, DateTime.toEpochMillis(latest));
+}
+
+/**
+ * When a scheduled run that ended before any chat could start tries again: after `delay`, or at
+ * the task's next time when that is sooner. A daily task must not lose its day to a brief shortage.
+ */
+function retryRunAt(
+  task: NextRunTask,
+  now: DateTime.DateTime,
+  delay: Duration.Duration,
+): string | null {
+  if (!task.enabled) return null;
+  const retry = iso(DateTime.addDuration(now, delay));
+  const following = task.schedule.type === "once" ? null : nextRunAt(task, now);
+  return following !== null && Date.parse(following) <= Date.parse(retry) ? following : retry;
 }
 
 /**
@@ -1411,6 +1507,9 @@ export const layer = Layer.effect(
     const changesPubSub = yield* PubSub.sliding<void>(1);
     const dueTasks = DueHint.make();
     const launchesHeld = yield* Ref.make(false);
+    // Callers outside the scheduler, such as a linked machine's list request, bring no drain along.
+    const updateDrain = yield* UpdateDrain;
+    const stalledCheckedAt = yield* Ref.make<number | null>(null);
     // When the oldest fleet pause holding this machine began; null while none does. It mirrors
     // scheduled_task_fleet_holds, which only holdFleetPause writes, under fleetHoldLock.
     const fleetHeldSince = yield* Ref.make<string | null>(null);
@@ -1504,9 +1603,16 @@ export const layer = Layer.effect(
         occurrence_at TEXT NOT NULL,
         holder_environment_id TEXT NOT NULL,
         claimed_at TEXT NOT NULL,
+        offered_at TEXT,
         PRIMARY KEY (task_id, occurrence_at)
       )
     `;
+    const claimColumns = (yield* sql<{
+      name: string;
+    }>`PRAGMA table_info(scheduled_task_occurrence_claims)`).map((column) => column.name);
+    if (!claimColumns.includes("offered_at")) {
+      yield* sql`ALTER TABLE scheduled_task_occurrence_claims ADD COLUMN offered_at TEXT`;
+    }
     // The latest time a fixed-time run came due while an update drained; it holds the occurrence at
     // or before then. The install restarts the server, so the hold outlives the drain and the run
     // starts after it however late. It lasts while the task's next_run_at is next_run_at: a check a
@@ -3462,6 +3568,15 @@ export const layer = Layer.effect(
         // A pause can land while a prompt file or account is fetched.
         const heldSinceCheck = yield* heldByFleetPause;
         if (heldSinceCheck !== undefined) return heldSinceCheck;
+        // The fetch can wait minutes for the network, and memory can go short meanwhile.
+        if (
+          fire !== undefined &&
+          prefetched !== undefined &&
+          Result.isSuccess(prefetched) &&
+          (yield* skippedForMemory(active, fire))
+        ) {
+          return { task: active, threadId: null, dispatchFailed: false };
+        }
         const scheduledFor =
           trigger === "scheduled" ? (fire?.scheduledFor ?? active.nextRunAt) : null;
         const started = {
@@ -3598,23 +3713,9 @@ export const layer = Layer.effect(
               ? originalDemandId("scheduled-task", hereEnvironmentId, active.id, fireKey)
               : originalDemandId("scheduled-task", active.id, "one", fire.oneMachineSlot)),
         };
-        const read = prefetched ?? (yield* readPrompt);
-        // A scheduled read can wait minutes for the network, so check memory again afterwards.
-        const shortAfterRead =
-          trigger === "scheduled" && active.promptFile != null && Result.isSuccess(read)
-            ? yield* memoryAdmission.shortage
-            : null;
-        const prompt: typeof read =
-          shortAfterRead === null
-            ? Result.map(read, (text) =>
-                RunConditionCheck.promptWithRunCondition(text, fire?.check),
-              )
-            : Result.fail(
-                taskError(
-                  `This machine's memory was short when the prompt file arrived (${MemoryAdmission.describeMemoryShortage(shortAfterRead)}), so the chat did not start.`,
-                  { taskId: active.id },
-                ),
-              );
+        const prompt = Result.map(prefetched ?? (yield* readPrompt), (text) =>
+          RunConditionCheck.promptWithRunCondition(text, fire?.check),
+        );
         const threadMode = scheduledTaskThreadMode(active);
 
         yield* milestone("prompt_ready", Result.isSuccess(prompt) ? "read" : "failed");
@@ -3777,6 +3878,7 @@ export const layer = Layer.effect(
                   last_run_error = ${active.lastRunError}
               WHERE task_id = ${task.id} AND last_run_id = ${runRecordId} AND last_run_status = 'running'
             `;
+              yield* offerFiredOccurrence(task.id, fire, completedAt);
             }),
           );
           yield* milestone("skipped", "auto_route_unavailable");
@@ -3812,11 +3914,17 @@ export const layer = Layer.effect(
             ...scheduleSource,
             updatedAt: iso(completedAt),
             lastRunAt: startedAtIso,
-            // A manual run that starts before a one-time run must not use it up.
-            nextRunAt: nextRunAt(
-              scheduleSource,
-              scheduleSource.schedule.type === "once" ? startedAt : completedAt,
-            ),
+            nextRunAt:
+              trigger === "scheduled" &&
+              Result.isFailure(prompt) &&
+              isLostPromptFileRead(prompt.failure) &&
+              isSameSchedule(scheduleSource.schedule, active.schedule)
+                ? retryRunAt(scheduleSource, completedAt, LOST_CONNECTION_RETRY)
+                : // A manual run that starts before a one-time run must not use it up.
+                  nextRunAt(
+                    scheduleSource,
+                    scheduleSource.schedule.type === "once" ? startedAt : completedAt,
+                  ),
             lastRunStatus: status,
             lastRunError: error,
             runCount: scheduleSource.runCount + 1,
@@ -3826,6 +3934,8 @@ export const layer = Layer.effect(
           if (threadId !== null) {
             yield* recordRunThread(task.id, threadId, startedAtIso);
           }
+          // Without a prompt no chat can have started, so another machine may take the occurrence.
+          if (Result.isFailure(prompt)) yield* offerFiredOccurrence(task.id, fire, completedAt);
           yield* finishRunRecord(task.id, runRecordId, {
             completedAt: completed.updatedAt,
             outcome: lastRunStatus,
@@ -4052,15 +4162,43 @@ export const layer = Layer.effect(
             details: { startedAt: checked.startedAt, check: checked.check },
           };
 
-    // Nothing ran, so the run columns stay. Other machines learn of the skip from its record,
-    // so the schedule moves on only together with it, and only while `unmoved` still holds.
+    // For a run that ended before any chat could start: another machine may take the occurrence over
+    // until this one claims it again. The claim stays, since a deleted one would let a machine win
+    // while its own copy, which every takeover trusts, still names this machine.
+    const offerFiredOccurrence = (
+      taskId: ScheduledTaskId,
+      fire: ScheduledFire | undefined,
+      now: DateTime.DateTime,
+    ) =>
+      fire?.oneMachineSlot === undefined
+        ? Effect.void
+        : sql`
+            UPDATE scheduled_task_occurrence_claims SET offered_at = ${iso(now)}
+            WHERE task_id = ${taskId}
+              AND occurrence_at = ${iso(DateTime.makeUnsafe(Date.parse(fire.oneMachineSlot)))}
+              AND holder_environment_id = ${hereEnvironmentId}
+          `.pipe(
+            Effect.mapError((cause) =>
+              taskError("Could not offer the scheduled task run to other machines.", {
+                taskId,
+                cause,
+              }),
+            ),
+          );
+
+    // Nothing ran, so the run columns stay. The skip's record, its claim and the schedule change
+    // together, and only while `unmoved` still holds.
     const recordQuietSkip = Effect.fnUntraced(function* (
       task: ScheduledTask,
       fire: ScheduledFire,
       unmoved: ReturnType<typeof occurrenceUnmoved>,
       skip: {
         readonly reason: (typeof QUIET_SKIP_REASONS)[number];
-        readonly repoWaitKey?: string | null;
+        /**
+         * Set when the occurrence itself is tried again at `next`: it keeps its place in the due
+         * order. The key names the repository whose seat it waits for, null for memory or disk.
+         */
+        readonly wait?: { readonly repoKey: string | null };
         readonly usageHold?: string;
         readonly next: string | null;
         readonly now: DateTime.DateTime;
@@ -4074,34 +4212,28 @@ export const layer = Layer.effect(
         readonly unresolvedFallbacks?: ReadonlyArray<ScheduledTaskRunUnresolvedFallback>;
       },
     ) {
-      const {
-        reason,
-        next,
-        now,
-        startedAt = now,
-        usageHold,
-        repoWaitKey = null,
-        ...details
-      } = skip;
+      const { reason, next, now, startedAt = now, usageHold, wait, ...details } = skip;
+      const waitKey = wait?.repoKey ?? null;
       const scheduledFor = fire.scheduledFor ?? task.nextRunAt;
-      // Local yields only move the timer. A shared holder needs durable evidence that it
-      // gave up the occurrence before another machine can safely take over.
+      // Local yields only move the timer. A one-machine yield says why its claim was given up.
       const silentYield = reason === "older_retry" && fire.oneMachineSlot === undefined;
       const skipped = yield* sql.withTransaction(
         Effect.gen(function* () {
           const moved = yield* sql`
             UPDATE scheduled_tasks SET next_run_at = ${next}, updated_at = ${iso(now)}, usage_hold_json = ${usageHold ?? null},
-              repo_wait_key = ${repoWaitKey},
-              repo_retry_at = ${repoWaitKey === null ? null : next},
+              repo_wait_key = ${waitKey},
+              repo_retry_at = ${wait === undefined ? null : next},
               repo_wait_since = CASE
-                WHEN ${repoWaitKey} IS NULL THEN NULL
-                WHEN repo_wait_key = ${repoWaitKey} THEN repo_wait_since
-                ELSE next_run_at
+                WHEN ${wait === undefined ? 1 : 0} THEN NULL
+                WHEN repo_wait_key <> ${waitKey} THEN next_run_at
+                ELSE COALESCE(repo_wait_since, next_run_at)
               END
             WHERE ${unmoved}
             RETURNING task_id
           `;
           if (moved.length === 0) return false;
+          // A check that found no work answers for every machine.
+          if (reason !== "no_work") yield* offerFiredOccurrence(task.id, fire, now);
           if (silentYield) return true;
           yield* writeRunRecord({
             id: `${task.id}:${scheduledFor}:${reason}`,
@@ -4113,6 +4245,7 @@ export const layer = Layer.effect(
             outcome: "skipped",
             skipReason: reason,
             failover: null,
+            check: fire.check,
             ...details,
           });
           return true;
@@ -4162,9 +4295,8 @@ export const layer = Layer.effect(
     });
 
     /**
-     * Skips an occurrence while this machine's memory reads short, so an automated run cannot
-     * push it into a kernel panic. Nothing ran, so the run columns stay. A one-time task tries
-     * again shortly instead of losing its only occurrence.
+     * Holds an occurrence back while this machine's memory reads short, so an automated run cannot
+     * push it into a kernel panic. Nothing ran, so the run columns stay, and it tries again shortly.
      */
     const skippedForMemory = Effect.fn("ScheduledTaskService.skippedForMemory")(function* (
       task: ScheduledTask,
@@ -4178,10 +4310,8 @@ export const layer = Layer.effect(
       const { unmoved, details } = gateSkip(task, checked);
       const skipped = yield* recordQuietSkip(task, fire, unmoved, {
         reason: "memory",
-        next:
-          task.schedule.type === "once"
-            ? iso(DateTime.addDuration(now, ONCE_MEMORY_RETRY))
-            : nextRunAt(task, now),
+        wait: { repoKey: null },
+        next: retryRunAt(task, now, MEMORY_RETRY),
         now,
         memory: shortage,
         ...details,
@@ -4203,6 +4333,22 @@ export const layer = Layer.effect(
       }
       // A moved occurrence is someone else's now; the next poll judges it afresh.
       return true;
+    });
+
+    /**
+     * `skippedForMemory` for an occurrence whose check has not run. A check is one short process
+     * and may be what frees the machine, so only critical pressure holds it back; the chat it
+     * calls for is judged after it.
+     */
+    const skippedForMemoryBeforeCheck = Effect.fn(
+      "ScheduledTaskService.skippedForMemoryBeforeCheck",
+    )(function* (task: ScheduledTask, fire: ScheduledFire) {
+      const shortage = yield* memoryAdmission.shortage;
+      if (shortage === null) return false;
+      const critical = shortage.kind !== "available" && shortage.pressure === "critical";
+      // Due rows come without the run condition, so read the task afresh.
+      if (!critical && (yield* findTask(task.id))?.runCondition != null) return false;
+      return yield* skippedForMemory(task, fire, undefined, shortage);
     });
 
     const capExemptionOf = (taskId: ScheduledTaskId) =>
@@ -4264,7 +4410,11 @@ export const layer = Layer.effect(
         ) {
           return false;
         }
-        const spare = decision.limit - decision.activeCount - decision.requestedCount;
+        const spare =
+          decision.limit -
+          decision.activeCount -
+          decision.requestedCount -
+          (decision.reservedAhead ?? 0);
         const inProgress = [
           ...(yield* Ref.get(runChecks)).keys(),
           ...(yield* Ref.get(backgroundRuns)),
@@ -4296,14 +4446,7 @@ export const layer = Layer.effect(
           return yield* skippedForMemory(task, fire, checked, decision.memoryShortage);
         }
         const now = yield* localNow;
-        const retryAt = iso(DateTime.addDuration(now, RepoConcurrencyAdmission.CAPACITY_RETRY));
-        const following = nextRunAt(task, now);
-        const next =
-          task.schedule.type === "once" ||
-          following === null ||
-          Date.parse(retryAt) < Date.parse(following)
-            ? retryAt
-            : following;
+        const next = retryRunAt(task, now, RepoConcurrencyAdmission.CAPACITY_RETRY);
         const { unmoved, details } = gateSkip(task, checked);
         const disk = decision.diskShortage;
         const reason = disk
@@ -4315,9 +4458,12 @@ export const layer = Layer.effect(
               : (decision.gateFailure ?? "repo_capacity");
         const skipped = yield* recordQuietSkip(task, fire, unmoved, {
           reason,
-          ...(disk
-            ? { error: RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision).message }
-            : { repoWaitKey: task.capExemption === "drain" ? null : decision.repoKey }),
+          ...(disk && {
+            error: RepoConcurrencyAdmission.formatRepoConcurrencyFailure(decision).message,
+          }),
+          ...(task.capExemption !== "drain" && {
+            wait: { repoKey: disk ? null : decision.repoKey },
+          }),
           next,
           now,
           ...details,
@@ -4421,7 +4567,7 @@ export const layer = Layer.effect(
           : yield* repoAdmissionInput(task);
         if (Option.isNone(repoConcurrencyAdmission) || input === null) {
           yield* run();
-          return "ran" as const;
+          return;
         }
         const admission = repoConcurrencyAdmission.value;
         const outcome = yield* admission
@@ -4445,10 +4591,10 @@ export const layer = Layer.effect(
           );
         if (outcome === null) {
           yield* run();
-          return "ran" as const;
+          return;
         }
         if (!outcome.admitted) {
-          yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
+          return yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
             Effect.catchCauseIf(
               (cause) => !Cause.hasInterruptsOnly(cause),
               (cause) =>
@@ -4460,13 +4606,12 @@ export const layer = Layer.effect(
                   },
                 ),
             ),
+            Effect.asVoid,
           );
-          return "skipped" as const;
         }
         if (outcome.value._tag === "Failure") {
           return yield* Effect.failCause(outcome.value.cause);
         }
-        return "ran" as const;
       },
     );
 
@@ -4695,9 +4840,9 @@ export const layer = Layer.effect(
     );
 
     /**
-     * The chats of the task's newest runs here that still work, delegated tasks included, and
-     * whether each stalled. Every count reads them again, since an ended chat can resume; one that
-     * could not be read does not count.
+     * The chats of the task's newest runs here that still work for the task, delegated tasks
+     * included, and whether each stalled. Every count reads them again, since an ended chat can
+     * resume; one that could not be read does not count.
      */
     const liveRunThreads = Effect.fn("ScheduledTaskService.liveRunThreads")(function* (
       taskId: ScheduledTaskId,
@@ -4710,13 +4855,21 @@ export const layer = Layer.effect(
         LIMIT ${LIVE_RUN_CHECK_LIMIT}
       `.pipe(NodeSqliteClient.readOnly);
       const now = yield* localNow;
+      const updating = yield* isDrainingOrResumingRef(updateDrain);
       const checkThread = Effect.fnUntraced(function* (threadId: ThreadId) {
-        const records = yield* threadManagement.getThreadRecords(threadId, [
+        const chat = yield* threadManagement.getThreadRecords(threadId, [
           "runs",
           "subagents",
           "providerThreads",
         ]);
-        if (records.thread.deletedAt !== null) return [];
+        if (chat.thread.deletedAt !== null) return [];
+        const messages =
+          chat.runs.length < 2
+            ? []
+            : (yield* threadManagement.getThreadRecords(threadId, ["messages"], {
+                messageIds: chat.runs.map((run) => run.userMessageId),
+              })).messages;
+        const records = workForTask(chat, messages);
         if (!(yield* ThreadManagementService.threadStillWorking(threadManagement, records))) {
           return [];
         }
@@ -4724,6 +4877,7 @@ export const layer = Layer.effect(
           threadManagement,
           records,
           now,
+          updating,
         ).pipe(
           // Unknown counts as working, so a failed check never starts a run beside it.
           Effect.catchCause((cause) =>
@@ -4734,13 +4888,14 @@ export const layer = Layer.effect(
             }).pipe(Effect.as(undefined)),
           ),
         );
+        // From the whole chat: a stop would also end a turn someone else asked for.
         const runId = stalled?.stoppable
           ? (
-              ThreadManagementService.latestActiveRun(records) ??
-              ThreadManagementService.latestRun(records)
+              ThreadManagementService.latestActiveRun(chat) ??
+              ThreadManagementService.latestRun(chat)
             )?.id
           : undefined;
-        return [{ threadId, stalled, runId }];
+        return [{ threadId, stalled, runId, records }];
       });
       const live = yield* Effect.forEach(
         rows,
@@ -4821,7 +4976,8 @@ export const layer = Layer.effect(
 
     /**
      * Count a stalled chat as busy if we cannot prove the task owns its current run.
-     * A held queue has nothing to stop and does not count as a working run.
+     * One that a person holds has nothing to stop and does not count as working. One this machine
+     * holds goes on by itself, so a run started beside it would work at the same time.
      */
     const workingRunsHere = Effect.fnUntraced(function* (taskId: ScheduledTaskId) {
       const live = yield* liveRunThreads(taskId);
@@ -4829,6 +4985,7 @@ export const layer = Layer.effect(
       for (const { threadId, stalled, runId } of live) {
         if (
           stalled === undefined ||
+          stalled.held ||
           (stalled.stoppable && !(yield* stopStalledRun(taskId, threadId, stalled, runId)))
         )
           working.push(threadId);
@@ -4849,7 +5006,7 @@ export const layer = Layer.effect(
 
     /** A machine that waits its turn may never take the occurrence, so it stops its stalled runs now. */
     const stopStalledRunsHere = Effect.fn("ScheduledTaskService.stopStalledRunsHere")(
-      function* (task: ScheduledTask) {
+      function* (task: Pick<ScheduledTask, "id" | "threadId" | "schedule">) {
         if (limitsLiveRuns(task)) yield* workingRunsHere(task.id);
       },
       (effect, task) =>
@@ -4913,18 +5070,87 @@ export const layer = Layer.effect(
         ),
     );
 
-    const liveRuns: ScheduledTaskService["Service"]["liveRuns"] = (task) =>
-      limitsLiveRuns(task)
-        ? liveRunThreads(task.id).pipe(
-            // Read only: the machine the chat runs on stops it at its next occurrence.
-            Effect.map((threads) => threads.filter(({ stalled }) => stalled === undefined).length),
-            Effect.mapError((cause) =>
-              taskError("Could not count the task's live runs.", { taskId: task.id, cause }),
-            ),
+    /**
+     * A due start waits for the update, and with it the check that stops a stalled run. That run
+     * would keep the update waiting too, so its check goes on meanwhile.
+     */
+    const stopStalledRunsDuringUpdate = Effect.fn(
+      "ScheduledTaskService.stopStalledRunsDuringUpdate",
+    )(
+      function* (nowMs: number) {
+        const checkedAt = yield* Ref.get(stalledCheckedAt);
+        if (checkedAt !== null && nowMs - checkedAt < STALLED_CHECK_DURING_UPDATE_MS) return;
+        yield* Ref.set(stalledCheckedAt, nowMs);
+        const rows = yield* sql<{ readonly task_id: ScheduledTaskId }>`
+          SELECT DISTINCT run.task_id FROM scheduled_task_runs AS run
+          JOIN scheduled_tasks AS task ON task.task_id = run.task_id
+          WHERE run.thread_id IN (
+            SELECT thread_id FROM orchestration_v2_projection_runs
+            WHERE status IN ${sql.in(ThreadManagementService.ACTIVE_RUN_STATUSES)}
+            UNION
+            SELECT thread_id FROM orchestration_v2_projection_subagents
+            WHERE status IN ('pending', 'running', 'waiting')
+            UNION
+            SELECT thread_id FROM orchestration_v2_projection_provider_threads
+            WHERE CASE WHEN json_valid(payload_json)
+              THEN json_array_length(payload_json, '$.pendingBackgroundTasks') > 0
+              ELSE 0 END
           )
-        : Effect.succeed(null);
+        `.pipe(NodeSqliteClient.readOnly);
+        yield* Effect.forEach(
+          rows,
+          ({ task_id: taskId }) =>
+            findTask(taskId).pipe(
+              // Someone may delete a task meanwhile, which leaves the others to check.
+              Effect.flatMap((task) => (task === null ? Effect.void : stopStalledRunsHere(task))),
+            ),
+          { discard: true },
+        );
+      },
+      NodeSqliteClient.inBackground,
+      Effect.catchCause((cause) =>
+        Effect.logWarning("Could not check for stalled scheduled runs during an update", { cause }),
+      ),
+    );
 
-    /** "ran" when the answer started a chat, which tells lists itself. */
+    const liveRuns: ScheduledTaskService["Service"]["liveRuns"] = Effect.fn(
+      "ScheduledTaskService.liveRuns",
+    )(
+      function* (task) {
+        if (!limitsLiveRuns(task)) return null;
+        // Read only: the machine the chat runs on stops it at its next occurrence.
+        const live = (yield* liveRunThreads(task.id)).filter(
+          ({ stalled }) => stalled === undefined || stalled.held,
+        );
+        const draining = yield* isDrainingRef(updateDrain);
+        const held = yield* Effect.filter(live, ({ threadId, stalled, records }) =>
+          stalled !== undefined
+            ? Effect.succeed(true)
+            : ThreadManagementService.waitsForMachine(threadManagement, records, {
+                update: draining,
+                // Without an update, a start that waits for memory soon gets its turn.
+                memory: draining,
+              }).pipe(
+                // Unknown counts as working, so a failed check never starts a run beside it.
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Could not check whether a scheduled task run is held", {
+                    taskId: task.id,
+                    threadId,
+                    cause,
+                  }).pipe(Effect.as(false)),
+                ),
+              ),
+        );
+        return { live: live.length, held: held.length };
+      },
+      (effect, task) =>
+        effect.pipe(
+          Effect.mapError((cause) =>
+            taskError("Could not count the task's live runs.", { taskId: task.id, cause }),
+          ),
+        ),
+    );
+
     const checkThenRun = Effect.fn("ScheduledTaskService.checkThenRun")(function* (
       task: ScheduledTask,
       fire: ScheduledFire,
@@ -4950,11 +5176,9 @@ export const layer = Layer.effect(
               cwd: project.workspaceRoot,
             });
       // A pause that landed during the check leaves the occurrence due, judged afresh after it.
-      if (yield* isFleetHeld) return "stale" as const;
+      if (yield* isFleetHeld) return;
       if (check.outcome === "skip") {
-        if (yield* recordNoWorkSkip(task, fire, condition, check, checkStartedAt)) {
-          return "skipped" as const;
-        }
+        if (yield* recordNoWorkSkip(task, fire, condition, check, checkStartedAt)) return;
       } else {
         const unchanged = yield* sql`
           SELECT 1 FROM scheduled_tasks WHERE ${occurrenceAsChecked(task, condition)}
@@ -4968,8 +5192,8 @@ export const layer = Layer.effect(
           const checked = { condition, check, startedAt: checkStartedAt };
           // A check can take minutes. Recheck memory, then judge usage and capacity for the
           // first time. A check that found no work needed neither a model nor a chat seat.
-          if (yield* skippedForMemory(task, fire, checked)) return "skipped" as const;
-          if (yield* skippedForUsage(task, fire, checked)) return "skipped" as const;
+          if (yield* skippedForMemory(task, fire, checked)) return;
+          if (yield* skippedForUsage(task, fire, checked)) return;
           return yield* runWithRepoCapacitySlot(
             task,
             fire,
@@ -4984,7 +5208,6 @@ export const layer = Layer.effect(
         scheduledFor: fire.scheduledFor ?? task.nextRunAt,
         outcome: check.outcome,
       });
-      return "stale" as const;
     });
 
     /**
@@ -5009,7 +5232,7 @@ export const layer = Layer.effect(
       if (condition === undefined) {
         const run = runWithRepoCapacitySlot(task, fire, () =>
           runTask(task, "scheduled", undefined, fire),
-        ).pipe(Effect.asVoid);
+        );
         const readsFile = yield* sql`
           SELECT 1 FROM scheduled_task_prompt_files WHERE task_id = ${task.id}
         `.pipe(
@@ -5067,9 +5290,7 @@ export const layer = Layer.effect(
       if (!claimed) return;
       yield* checkThenRun(task, fire, condition, checkStartedAt).pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("Scheduled task run condition failed", { taskId: task.id, cause }).pipe(
-            Effect.as("failed" as const),
-          ),
+          Effect.logWarning("Scheduled task run condition failed", { taskId: task.id, cause }),
         ),
         Effect.ensuring(
           finishDrainCheck(task.id).pipe(
@@ -5082,8 +5303,8 @@ export const layer = Layer.effect(
             ),
           ),
         ),
-        // A started chat has told lists; anything else tells them once the check is off the list.
-        Effect.flatMap((ended) => (ended === "ran" ? Effect.void : notifyChanged)),
+        // Anything told while the check ran still showed it as checking.
+        Effect.andThen(notifyChanged),
         Effect.forkIn(serviceScope),
       );
     });
@@ -5321,9 +5542,9 @@ export const layer = Layer.effect(
       `;
 
     // A takeover changes the holder's own copy first, so every other copy may trust it; that copy
-    // agrees only once this machine gave the occurrence up, skipped it after claiming, or its run
-    // failed after reaching a chat. Age never counts: a run being claimed or started looks idle to
-    // watchers, and one cut off while starting may have started its chat.
+    // agrees only while this machine offers the occurrence, once it left it to others, or once its
+    // run failed after reaching a chat. Age never counts: a run being claimed or started looks idle
+    // to watchers, and one cut off while starting may have started its chat.
     const claimOccurrence: ScheduledTaskService["Service"]["claimOccurrence"] = Effect.fn(
       "ScheduledTaskService.claimOccurrence",
     )(function* (input) {
@@ -5346,22 +5567,14 @@ export const layer = Layer.effect(
         : sql<{ readonly gave_up: number; readonly failed_in_chat: number }>`
             SELECT
               EXISTS (
+                SELECT 1 FROM scheduled_task_occurrence_claims
+                WHERE task_id = ${input.taskId} AND occurrence_at = ${occurrence}
+                  AND holder_environment_id = ${hereEnvironmentId} AND offered_at IS NOT NULL
+              ) OR EXISTS (
                 SELECT 1 FROM scheduled_task_runs r
                 WHERE r.task_id = ${input.taskId} AND r.scheduled_for = ${occurrence}
                   AND r.outcome = 'skipped'
-                  AND (
-                    r.skip_reason IN ('unconfirmed', 'ran_elsewhere', 'other_version')
-                    -- A check that found work runs before these gates, so they can skip a held occurrence.
-                    OR (
-                      r.skip_reason IN ('memory', 'disk_full', 'usage_limited', 'auto_route_unavailable',
-                                        'repo_capacity', 'machine_full', 'drain_priority', 'older_retry', 'main_red')
-                      AND r.started_at >= (
-                        SELECT c.claimed_at FROM scheduled_task_occurrence_claims c
-                        WHERE c.task_id = r.task_id AND c.occurrence_at = ${occurrence}
-                          AND c.holder_environment_id = ${hereEnvironmentId}
-                      )
-                    )
-                  )
+                  AND r.skip_reason IN ('unconfirmed', 'ran_elsewhere', 'other_version')
               ) AS gave_up,
               COALESCE((
                 SELECT scheduled_for = ${occurrence} AND thread_id IS NOT NULL
@@ -5383,7 +5596,8 @@ export const layer = Layer.effect(
               handingOn
                 ? sql`
                 UPDATE scheduled_task_occurrence_claims
-                SET holder_environment_id = ${input.holder}, claimed_at = ${iso(now)}
+                SET holder_environment_id = ${input.holder}, claimed_at = ${iso(now)},
+                  offered_at = NULL
                 WHERE task_id = ${input.taskId} AND occurrence_at = ${occurrence}
                   AND holder_environment_id = ${input.by}
               `
@@ -5393,10 +5607,10 @@ export const layer = Layer.effect(
                 VALUES (${input.taskId}, ${occurrence}, ${input.holder}, ${iso(now)})
                 ON CONFLICT (task_id, occurrence_at) DO UPDATE SET
                   holder_environment_id = excluded.holder_environment_id,
-                  claimed_at = excluded.claimed_at
-                WHERE holder_environment_id <> excluded.holder_environment_id
-                  AND holder_environment_id = ${input.replaces}
-                  AND ${agreed ? 1 : 0} = 1
+                  claimed_at = excluded.claimed_at,
+                  offered_at = NULL
+                WHERE holder_environment_id = excluded.holder_environment_id
+                  OR (holder_environment_id = ${input.replaces} AND ${agreed ? 1 : 0} = 1)
               `,
             ),
             Effect.andThen(sql`
@@ -5544,8 +5758,13 @@ export const layer = Layer.effect(
           yield* sql
             .withTransaction(
               Effect.gen(function* () {
+                // Waiting its turn keeps the task's place in line; leaving the occurrence to the
+                // machine that has it ends the wait.
                 const moved = yield* sql`
-                  UPDATE scheduled_tasks SET next_run_at = ${deferredTo}, updated_at = ${iso(now)}
+                  UPDATE scheduled_tasks SET next_run_at = ${deferredTo}, updated_at = ${iso(now)},
+                    repo_retry_at = CASE
+                      WHEN ${watching === null ? 1 : 0} AND repo_wait_since IS NOT NULL THEN ${deferredTo}
+                    END
                   WHERE task_id = ${task.id} AND next_run_at = ${task.nextRunAt}
                   RETURNING task_id
                 `;
@@ -5695,9 +5914,9 @@ export const layer = Layer.effect(
           // The limit counts the task's runs that still work on every machine.
           // With its sharing, so the skip lands on the slot every copy runs.
           if (yield* skippedAtLiveRunLimit(shared, fire, liveRunsElsewhere)) return;
-          // Only the holder runs the check. It needs memory but no model or implementation seat.
-          if (yield* skippedForMemory(task, fire)) return;
-          if (yield* skippedForUsage(task, fire)) return;
+          // Only the holder runs the check, which needs no model or implementation seat.
+          if (yield* skippedForMemoryBeforeCheck(shared, fire)) return;
+          if (yield* skippedForUsage(shared, fire)) return;
           if (shared.runCondition == null && (yield* skippedForRepoCapacity(shared, fire))) return;
           const claim = yield* claimOneMachineOccurrence(task.id, slot, plan, replaces);
           yield* logUnchecked(claim.unchecked);
@@ -5816,7 +6035,7 @@ export const layer = Layer.effect(
             : {}),
         };
         if (yield* skippedAtLiveRunLimit(task, fire, [])) return;
-        if (yield* skippedForMemory(task, fire)) return;
+        if (yield* skippedForMemoryBeforeCheck(task, fire)) return;
         if (yield* skippedForUsage(task, fire)) return;
         return yield* startScheduledRun(task, fire);
       },
@@ -5980,6 +6199,7 @@ export const layer = Layer.effect(
         if ((yield* Ref.get(launchesHeld)) || (yield* isFleetHeld)) return;
         const now = yield* localNow;
         const nowMs = DateTime.toEpochMillis(now);
+        if (yield* isUpdateDraining()) yield* stopStalledRunsDuringUpdate(nowMs);
         if (yield* dueTasks.isIdle(nowMs)) return;
         const readVersion = yield* dueTasks.version;
         const [next] = yield* sql<{ next_run_at: string | null }>`

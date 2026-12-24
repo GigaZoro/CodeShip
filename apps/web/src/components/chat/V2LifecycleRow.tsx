@@ -23,6 +23,8 @@ import {
 } from "@t3tools/client-runtime/handoff";
 import {
   formatSubagentDisplayTitle,
+  subagentTitle,
+  isBackgroundCommand,
   subagentCardDetail,
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
@@ -50,6 +52,7 @@ import {
   EraserIcon,
   GitForkIcon,
   MessageSquareIcon,
+  TerminalIcon,
 } from "lucide-react";
 
 import { Tooltip, TooltipTrigger } from "../ui/tooltip";
@@ -165,9 +168,10 @@ export function V2LifecycleRow(props: {
         subagentId={item.subagentId}
         providerInstanceId={item.providerInstanceId}
         origin={item.origin}
+        command={item.command}
         status={item.status}
         driver={item.driver}
-        title={formatSubagentDisplayTitle(item.title ?? t("Subagent"))}
+        title={subagentTitle(item)}
         result={item.result}
         progress={item.progress}
         startedAt={item.startedAt}
@@ -215,6 +219,7 @@ export function SubagentElapsed({ agent }: { agent: Parameters<typeof AgentElaps
 }
 
 function SubagentAvatar({
+  isCommand,
   driver,
   displayName,
   iconUrl,
@@ -224,6 +229,7 @@ function SubagentAvatar({
   status,
   className,
 }: {
+  isCommand?: boolean;
   driver?: ProviderDriverKind | undefined;
   displayName?: string | undefined;
   iconUrl?: string | undefined;
@@ -241,7 +247,9 @@ function SubagentAvatar({
         className,
       )}
     >
-      {driver ? (
+      {isCommand ? (
+        <TerminalIcon className="size-3.5 text-muted-foreground" />
+      ) : driver ? (
         <ProviderInstanceIcon
           driverKind={driver}
           displayName={displayName ?? driver}
@@ -276,6 +284,7 @@ export function EnvironmentSubagentAvatar({
   remote,
   ...props
 }: {
+  isCommand?: boolean;
   environmentId: EnvironmentId;
   providerInstanceId: ProviderInstanceId;
   driver?: ProviderDriverKind | undefined;
@@ -386,7 +395,7 @@ export function SubagentNotificationLink(props: {
       origin={agent.origin}
       status={agent.status}
       driver={agent.driver}
-      title={formatSubagentDisplayTitle(agent.title ?? t("Subagent"))}
+      title={subagentTitle(agent)}
       result={agent.result}
       progress={agent.progress}
       startedAt={agent.startedAt}
@@ -411,6 +420,7 @@ function SubagentTimelineLink(props: {
   readonly subagentId: NodeId;
   readonly providerInstanceId: ProviderInstanceId;
   readonly origin: OrchestrationV2Subagent["origin"];
+  readonly command?: OrchestrationV2Subagent["command"];
   readonly driver: ProviderDriverKind;
   readonly title: string;
   readonly result: string | null;
@@ -452,7 +462,17 @@ function SubagentTimelineLink(props: {
   const panel = threadId !== null || remoteOpener?.mode === "linked";
   const liveStatus = agent?.status ?? props.status;
   const status = props.event ? props.event.status : liveStatus;
-  const statusLabel = props.event?.label ?? t(subagentStatusVisual(liveStatus).label);
+  const isCommand = isBackgroundCommand({
+    origin: props.origin,
+    command: agent?.command ?? props.command,
+    childThreadId: threadId,
+    remoteChild: remote,
+  });
+  const statusLabel =
+    props.event?.label ??
+    (isCommand && liveStatus === "failed"
+      ? t("Command failed")
+      : t(subagentStatusVisual(liveStatus).label));
   const result = (agent?.result ?? props.result)?.trim();
   const progress = (agent?.progress ?? props.progress)?.trim();
   const settled = SETTLED_SUBAGENT_STATUSES.has(status ?? liveStatus);
@@ -467,6 +487,7 @@ function SubagentTimelineLink(props: {
   const content = (
     <>
       <EnvironmentSubagentAvatar
+        isCommand={isCommand}
         environmentId={props.parentRef.environmentId}
         providerInstanceId={props.providerInstanceId}
         driver={props.driver}
@@ -551,6 +572,7 @@ function SubagentTimelineLink(props: {
       <ThreadHoverCardPopup>
         <SubagentTimelineTooltip
           {...props}
+          isCommand={isCommand}
           elapsed={agent ? <AgentElapsed agent={projectedSubagentsToRuntime([agent])[0]!} /> : null}
           model={agent?.model ?? null}
           modelSelection={agent?.modelSelection}
@@ -565,6 +587,7 @@ function SubagentTimelineLink(props: {
 
 function SubagentTimelineTooltip(
   props: Parameters<typeof SubagentTimelineLink>[0] & {
+    isCommand: boolean;
     model: string | null;
     modelSelection: OrchestrationV2Subagent["modelSelection"];
     elapsed: ReactNode;
@@ -584,6 +607,7 @@ function SubagentTimelineTooltip(
   const childProject = useProject(child ? scopeProjectRef(environmentId, child.projectId) : null);
   return (
     <SubagentTooltipContent
+      isCommand={props.isCommand}
       title={formatSubagentDisplayTitle(child?.title ?? props.title)}
       model={props.model}
       providerInstanceId={props.providerInstanceId}

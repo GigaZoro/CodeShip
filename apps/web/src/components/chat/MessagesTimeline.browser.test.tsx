@@ -27,7 +27,8 @@ import {
   type ReactElement,
 } from "react";
 import * as DateTime from "effect/DateTime";
-import { Atom, AsyncResult } from "effect/reactivity";
+import { RegistryContext } from "@effect/atom-react";
+import { Atom, AsyncResult, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 
@@ -40,6 +41,7 @@ import { MessagesTimeline } from "./MessagesTimeline";
 import { stepTimelineFailure } from "./timelineOutlineStore";
 import { createWorkspaceFocusController, workspaceAreaProps } from "../../lib/workspaceFocus";
 import { resolveTimelineIsAtEnd } from "./MessagesTimeline.logic";
+import { SubagentTooltipContent } from "./SubagentTooltipContent";
 import { makeStreamingTimelineFixture } from "../../test-fixtures";
 import {
   type PendingApproval,
@@ -469,6 +471,182 @@ describe("MessagesTimeline work rows", () => {
     await vi.waitFor(() => expect(distanceFromEnd()).toBeLessThan(2));
   });
 
+  it("identifies failed commands in the timeline without reporting failed agents", async () => {
+    setup();
+    const entries = ["ownership", "cleanup"].map((id) => ({
+      kind: "event" as const,
+      id,
+      createdAt: CREATED_AT,
+      projectedItem: v2Item("subagent", {
+        id,
+        subagentId: NodeId.make(id),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: null,
+        title: `Reproducing ${id}`,
+        command: { command: "vp test run", cwd: "/repo", logPath: "/logs/test", timeoutMinutes: 5 },
+        status: "failed",
+        result: "Exited with code 1 after 55s.",
+      }),
+    }));
+    await using screen = await renderTimeline(entries, { foldFinishedWork: "never" });
+    await vi.waitFor(() =>
+      expect(screen.button("2 commands").getAttribute("aria-description")).toBe("2 failed"),
+    );
+    await click(screen.button("2 commands"));
+    await vi.waitFor(() => {
+      expect(screen.button("2 commands").getAttribute("aria-expanded")).toBe("true");
+      expect(screen.text()).toContain("Command failed");
+      expect(screen.text()).toContain("Exited with code 1 after 55s.");
+      const rows = [...screen.container.querySelectorAll('[aria-description="Command failed"]')];
+      expect(rows).toHaveLength(2);
+      expect(rows.every((row) => row.querySelector(".lucide-terminal"))).toBe(true);
+      expect(screen.button("2 commands").querySelector(".lucide-terminal")).not.toBeNull();
+    });
+  });
+
+  it("names a command without a label by what it ran", async () => {
+    setup();
+    await using screen = await renderTimeline(
+      [
+        {
+          kind: "event",
+          id: "unlabeled-command",
+          createdAt: CREATED_AT,
+          projectedItem: v2Item("subagent", {
+            subagentId: NodeId.make("unlabeled-command"),
+            origin: "app_owned",
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            status: "failed",
+            prompt: "vp test run",
+            result: null,
+            command: {
+              command: "vp test run",
+              cwd: "/repo",
+              logPath: "/logs/test",
+              timeoutMinutes: 5,
+            },
+          }),
+        },
+      ],
+      { foldFinishedWork: "never" },
+    );
+    expect(screen.text()).toContain("vp test run");
+    expect(screen.text()).not.toContain("Subagent");
+  });
+
+  it("keeps a failed delegate a delegate when it reports a command's exit", async () => {
+    setup();
+    const entry: Entry = {
+      kind: "event",
+      id: "delegate",
+      createdAt: CREATED_AT,
+      projectedItem: v2Item("subagent", {
+        id: "delegate",
+        subagentId: NodeId.make("delegate"),
+        origin: "app_owned",
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: ProviderInstanceId.make("codex"),
+        childThreadId: ThreadId.make("delegate-thread"),
+        title: "Reproducing ownership",
+        status: "failed",
+        result: "Exited with code 1 after 55s.",
+      }),
+    };
+    await using screen = await renderTimeline([entry], { foldFinishedWork: "never" });
+    await vi.waitFor(() => {
+      const row = screen.container.querySelector('[data-v2-item-type="subagent"]');
+      expect(row?.getAttribute("aria-description")).toBe("Failed");
+      expect(row?.textContent).toContain("Exited with code 1 after 55s.");
+      expect(row?.querySelector(".lucide-terminal")).toBeNull();
+      expect(screen.text()).not.toContain("Command failed");
+    });
+  });
+
+  it.each([
+    { isCommand: true, shown: ["Background command", "Command failed"], hidden: "Not reported" },
+    { isCommand: false, shown: ["Not reported", "failed"], hidden: "ommand" },
+  ])("names the work in the hover card when isCommand is $isCommand", async (expected) => {
+    await using screen = await renderElement(
+      <SubagentTooltipContent
+        isCommand={expected.isCommand}
+        title="Reproducing ownership"
+        model={null}
+        origin="app_owned"
+        driver={ProviderDriverKind.make("codex")}
+        providerInstanceId={ProviderInstanceId.make("codex")}
+        status="failed"
+      />,
+    );
+    for (const text of expected.shown) expect(screen.text()).toContain(text);
+    expect(screen.text()).not.toContain(expected.hidden);
+  });
+
+  it("uses live command metadata when the original card has no command", async () => {
+    setup();
+    const registry = AtomRegistry.make();
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const id = NodeId.make("live-command");
+    const task = {
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: null,
+      title: "Reproducing release receipt replacement",
+      status: "running",
+      result: null,
+      startedAt: null,
+      completedAt: null,
+      updatedAt: DateTime.makeUnsafe(CREATED_AT),
+    } as const;
+    const projection = (status: "running" | "failed") => ({
+      projection: {
+        subagents: [
+          {
+            ...task,
+            id,
+            status,
+            command: {
+              command: "vp test run",
+              cwd: "/repo",
+              logPath: "/logs/test",
+              timeoutMinutes: 5,
+            },
+            result: status === "failed" ? "Exited with code 1 after 55s." : null,
+          },
+        ],
+        turnItems: [],
+        visibleTurnItems: [],
+      },
+    });
+    const thread = Atom.make(projection("running"));
+    using _threadAtom = vi
+      .spyOn(environmentThreadDetails, "threadAtom")
+      .mockReturnValue(thread as never);
+    const entry: Entry = {
+      kind: "event",
+      id,
+      createdAt: CREATED_AT,
+      projectedItem: v2Item("subagent", { ...task, subagentId: id }),
+    };
+    await using screen = await renderElement(
+      <RegistryContext value={registry}>
+        <MessagesTimeline {...baseProps()} timelineEntries={[entry]} foldFinishedWork="never" />
+      </RegistryContext>,
+    );
+    await vi.waitFor(() => expect(screen.text()).toContain("Running"));
+    await act(() => registry.set(thread, projection("failed")));
+    await vi.waitFor(() => {
+      expect(screen.text()).toContain("Command failed");
+      expect(screen.text()).toContain("Exited with code 1 after 55s.");
+      const row = screen.container.querySelector('[aria-description="Command failed"]');
+      expect(row?.querySelector(".lucide-terminal")).not.toBeNull();
+    });
+  });
+
   it.each(["delegated", "legacy", "missing"] as const)(
     "uses the reported task for %s completion notifications",
     async (source) => {
@@ -851,13 +1029,48 @@ describe("MessagesTimeline messages", () => {
     }
   });
 
-  it("disables the minimap's next turn button at the bottom of the thread", async () => {
-    setup();
-    const props = baseProps();
-    const entries = Array.from({ length: 16 }, (_, index) => [
+  const sixteenTurns = () =>
+    Array.from({ length: 16 }, (_, index) => [
       message(`Question ${index}`, {}, `user-${index}`),
       message(`Answer ${index}`, { role: "assistant" }, `assistant-${index}`),
     ]).flat();
+
+  /** On a slow machine the list can still owe a follow; held here, it cannot take the step back. */
+  const stepUpTurnsOn = async (viewport: HTMLElement, next: HTMLElement) => {
+    using _follow = vi.spyOn(viewport, "scrollTo").mockImplementation(() => {});
+    viewport.scrollTop -= 30;
+    await vi.waitFor(() => expect(next).not.toBeDisabled());
+  };
+
+  /** Sixteen turns, the last one streaming, with the list settled on its end. */
+  const renderStreamingTurn = async () => {
+    setup();
+    const props = { ...baseProps(), isWorking: true };
+    const history = sixteenTurns().slice(0, -1);
+    const streamed = (paragraphs: number) => [
+      ...history,
+      message("Streamed reply\n\n".repeat(paragraphs), { role: "assistant" }, "streamed"),
+    ];
+    await using stack = new AsyncDisposableStack();
+    const screen = stack.use(await renderTimeline(streamed(1), props));
+    const viewport = props.listRef.current!.getScrollableNode()!;
+    const distanceFromEnd = () =>
+      viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop;
+    await vi.waitFor(() => {
+      expect(viewport.scrollTop).toBeGreaterThan(0);
+      expect(distanceFromEnd()).toBeLessThan(2);
+      expect(props.listRef.current!.getState().isFollowingEnd).toBe(true);
+      expect(screen.button("Previous turn")).not.toBeDisabled();
+      expect(screen.button("Next turn")).toBeDisabled();
+    });
+    stack.move();
+    return Object.assign(screen, { props, streamed, viewport, distanceFromEnd });
+  };
+
+  it("disables the minimap's next turn button at the bottom of the thread", async () => {
+    setup();
+    const props = baseProps();
+    const entries = sixteenTurns();
     await using screen = await renderTimeline(entries, props);
     const viewport = props.listRef.current!.getScrollableNode()!;
     const strips = () => [
@@ -878,8 +1091,7 @@ describe("MessagesTimeline messages", () => {
 
     expect(screen.button("Next turn")).toBeDisabled();
 
-    viewport.scrollTop -= 30;
-    await vi.waitFor(() => expect(screen.button("Next turn")).not.toBeDisabled());
+    await stepUpTurnsOn(viewport, screen.button("Next turn"));
     // Legend keeps its initial end anchor until a scroll leaves the end, and re-pins on resize.
     viewport.scrollTop = 0;
     await vi.waitFor(() => expect(strips()[0]?.dataset.inView).toBe("true"));
@@ -898,23 +1110,127 @@ describe("MessagesTimeline messages", () => {
       expect(screen.button("Next turn")).not.toBeDisabled();
     });
 
-    // So does a footer that grows below a detached bottom.
-    viewport.scrollTop = viewport.scrollHeight;
-    await vi.waitFor(() => expect(screen.button("Next turn")).toBeDisabled());
-    await screen.rerender(
-      <MessagesTimeline
-        {...props}
-        timelineEntries={entries}
-        liveFollowEnabled={false}
-        footer={<div style={{ height: 400 }} />}
-      />,
-    );
-    await vi.waitFor(() => {
-      expect(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop).toBeGreaterThan(
-        300,
+    // So does a footer that grows below the bottom, also while the list follows its rows.
+    for (const liveFollowEnabled of [true, false]) {
+      const timeline = (footerHeight: number) => (
+        <MessagesTimeline
+          {...props}
+          timelineEntries={entries}
+          liveFollowEnabled={liveFollowEnabled}
+          footer={<div style={{ height: footerHeight }} />}
+        />
       );
-      expect(screen.button("Next turn")).not.toBeDisabled();
+      await screen.rerender(timeline(0));
+      viewport.scrollTop = viewport.scrollHeight;
+      await vi.waitFor(() => {
+        expect(screen.button("Next turn")).toBeDisabled();
+        if (liveFollowEnabled) {
+          expect(props.listRef.current!.getState().isFollowingEnd).toBe(true);
+        }
+      });
+      await screen.rerender(timeline(400));
+      await vi.waitFor(() => {
+        expect(viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop).toBeGreaterThan(
+          300,
+        );
+        expect(screen.button("Next turn")).not.toBeDisabled();
+      });
+    }
+  });
+
+  it("keeps the minimap's next turn button off while the list follows a streaming turn", async () => {
+    await using screen = await renderStreamingTurn();
+    const { props, streamed, viewport, distanceFromEnd } = screen;
+
+    // A slow browser finishes a smooth scroll within one frame, so nothing reads the list while it
+    // is behind. This follow stops short for two: one for the scroll event, one for the minimap.
+    let frame = 0;
+    using _follow = vi.spyOn(viewport, "scrollTo").mockImplementation(((to: ScrollToOptions) => {
+      cancelAnimationFrame(frame);
+      if (distanceFromEnd() < 2) return;
+      viewport.scrollTop = to.top! - 20;
+      frame = requestAnimationFrame(() => {
+        frame = requestAnimationFrame(() => {
+          viewport.scrollTop = to.top!;
+        });
+      });
+    }) as typeof viewport.scrollTo);
+
+    let furthest = 0;
+    viewport.addEventListener("scroll", () => {
+      furthest = Math.max(furthest, distanceFromEnd());
     });
+    let enabled = 0;
+    const next = screen.button("Next turn");
+    const watch = new MutationObserver(() => {
+      if (!next.hasAttribute("disabled")) enabled++;
+    });
+    watch.observe(next, { attributeFilter: ["disabled"] });
+    using _watch = { [Symbol.dispose]: () => watch.disconnect() };
+    for (const paragraphs of [4, 7, 10, 13]) {
+      const height = viewport.scrollHeight;
+      await screen.rerender(<MessagesTimeline {...props} timelineEntries={streamed(paragraphs)} />);
+      await vi.waitFor(() => {
+        expect(viewport.scrollHeight).toBeGreaterThan(height);
+        expect(distanceFromEnd()).toBeLessThan(2);
+      });
+    }
+    // The follow was behind the new text, or this test proves nothing.
+    expect(furthest).toBeGreaterThan(2);
+    expect(enabled).toBe(0);
+    expect(screen.button("Next turn")).toBe(next);
+
+    await stepUpTurnsOn(viewport, next);
+  });
+
+  // Find and a click in the timeline cancel the scroll.
+  it.each(["live follow switched off", "scroll cancelled"] as const)(
+    "turns the minimap's next turn button on when a follow stops before it moved: %s",
+    async (stop) => {
+      await using screen = await renderStreamingTurn();
+      const { props, streamed, viewport, distanceFromEnd } = screen;
+      const next = screen.button("Next turn");
+
+      // Held here, the follow sends no scroll event.
+      using follow = vi.spyOn(viewport, "scrollTo").mockImplementation(() => {});
+      const grown = streamed(40);
+      await screen.rerender(<MessagesTimeline {...props} timelineEntries={grown} />);
+      await vi.waitFor(() => expect(follow).toHaveBeenCalled());
+      // A refresh the growth still owes would read the stop and hide a missing one.
+      let height = 0;
+      await vi.waitFor(() => {
+        const previous = height;
+        height = viewport.scrollHeight;
+        expect(height).toBe(previous);
+      });
+      expect(distanceFromEnd()).toBeGreaterThan(2);
+      expect(next).toBeDisabled();
+
+      if (stop === "scroll cancelled") props.listRef.current!.cancelScroll();
+      else {
+        await screen.rerender(
+          <MessagesTimeline {...props} timelineEntries={grown} liveFollowEnabled={false} />,
+        );
+      }
+      await vi.waitFor(() => expect(next).not.toBeDisabled());
+    },
+  );
+
+  it("turns the minimap's next turn button on when text arrives while the follow is stopped", async () => {
+    await using screen = await renderStreamingTurn();
+    const { props, streamed } = screen;
+    const list = props.listRef.current!;
+    const next = screen.button("Next turn");
+
+    // The list takes its follow up again half a second after a click stopped it.
+    using _timers = fakeTimers();
+    list.cancelScroll();
+    vi.advanceTimersByTime(100);
+    expect(list.getState().isFollowingEnd).toBe(false);
+    expect(next).toBeDisabled();
+
+    await screen.rerender(<MessagesTimeline {...props} timelineEntries={streamed(40)} />);
+    await vi.waitFor(() => expect(next).not.toBeDisabled());
   });
 
   it("keeps minimap marks apart in a thread with many user messages", async () => {
@@ -3195,6 +3511,7 @@ it("keeps concurrent approvals actionable outside collapsed work and restores se
             id: TurnItemId.make(`approval-${index}`),
             type: "approval_request" as const,
             status: completed ? ("completed" as const) : ("waiting" as const),
+            ...(completed && index === 0 ? { decision: "accept" as const } : {}),
             requestId: approval.requestId,
             requestKind: approval.requestKind,
             prompt: approval.detail,
@@ -3308,10 +3625,14 @@ it("keeps concurrent approvals actionable outside collapsed work and restores se
   await vi.waitFor(() => expect(screen.text()).not.toContain("Waiting for approval"));
   await screen.getByRole("button", { expanded: false }).click();
   await expect
-    .element(screen.getByRole("button", { name: approvals[0]!.detail!, exact: true }))
+    .element(
+      screen.getByRole("button", { name: `Approved: ${approvals[0]!.detail!}`, exact: true }),
+    )
     .toBeVisible();
   await expect
-    .element(screen.getByRole("button", { name: "Open the current tab", exact: true }))
+    .element(
+      screen.getByRole("button", { name: "Request answered: Open the current tab", exact: true }),
+    )
     .toBeVisible();
 });
 

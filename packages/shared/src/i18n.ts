@@ -198,9 +198,20 @@ function pseudoize(text: string): string {
   return `⟦${body}${"·".repeat(Math.ceil(text.length * 0.3))}⟧`;
 }
 
-function displayed(translated: string | PluralForms | undefined, message: string): string {
-  const text = typeof translated === "string" ? translated : message;
-  return pseudoActive ? pseudoize(text) : text;
+function pluralForm(forms: PluralForms, count: number): string | undefined {
+  return forms[pluralCategory(activeLanguage, count)] ?? forms.other;
+}
+
+/** One key can serve both `t` and `tn`, so either shape of catalog entry translates in both. */
+function displayed(message: string, count: unknown): string {
+  const translated = activeCatalog[message];
+  const text =
+    typeof translated === "object"
+      ? count === undefined
+        ? translated.other
+        : pluralForm(translated, Number(count))
+      : translated;
+  return pseudoActive ? pseudoize(text ?? message) : (text ?? message);
 }
 
 export function interpolateMessage(text: string, values: MessageValues | undefined): string {
@@ -212,7 +223,7 @@ export function interpolateMessage(text: string, values: MessageValues | undefin
 
 /** Translates English source text. `{name}` placeholders take `values`. */
 export function t<M extends string>(message: MessageKey<M>, values?: MessageValues): string {
-  return interpolateMessage(displayed(activeCatalog[message], message), values);
+  return interpolateMessage(displayed(message, values?.count), values);
 }
 
 /**
@@ -223,11 +234,8 @@ export function t<M extends string>(message: MessageKey<M>, values?: MessageValu
 export function tn(count: number, one: string, other: string, values?: MessageValues): string {
   const translated = activeCatalog[other];
   const text =
-    translated !== undefined && typeof translated !== "string"
-      ? (translated[pluralCategory(activeLanguage, count)] ?? translated.other ?? other)
-      : pluralCategory("en", count) === "one"
-        ? one
-        : other;
+    (typeof translated === "object" ? pluralForm(translated, count) : translated) ??
+    (translated === undefined && pluralCategory("en", count) === "one" ? one : other);
   return interpolateMessage(pseudoActive ? pseudoize(text) : text, {
     count: activeCountFormat.format(count),
     ...values,
@@ -247,7 +255,7 @@ export function translateToParts<M extends string, T>(
   message: MessageKey<M>,
   values: Readonly<Record<string, T>>,
 ): Array<string | T> {
-  const text = displayed(activeCatalog[message], message);
+  const text = displayed(message, values.count);
   const parts: Array<string | T> = [];
   let cursor = 0;
   for (const match of text.matchAll(PLACEHOLDER)) {

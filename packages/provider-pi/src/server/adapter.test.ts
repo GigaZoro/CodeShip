@@ -5484,7 +5484,7 @@ describe("PiAdapterV2", () => {
           type: "tool_execution_start",
           toolCallId: "shell-call",
           toolName,
-          args: { command: "echo hello" },
+          args: { command: "echo hello", cwd: "/tmp/pi-cwd" },
         });
         const running = yield* takeEvent(
           (event) =>
@@ -5494,7 +5494,8 @@ describe("PiAdapterV2", () => {
           running.type === "turn_item.updated" &&
             running.turnItem.type === "command_execution" &&
             running.turnItem.status === "running" &&
-            running.turnItem.input === "echo hello",
+            running.turnItem.input === "echo hello" &&
+            running.turnItem.cwd === "/tmp/pi-cwd",
         );
         // Pi resends the whole output so far every 100 ms; each snapshot item is a stored row.
         // Past its limit Pi sends only the tail, with the running total in details.truncation.
@@ -5541,9 +5542,27 @@ describe("PiAdapterV2", () => {
             completed.turnItem.type === "command_execution" &&
             completed.turnItem.title === toolName &&
             completed.turnItem.input === "echo hello" &&
+            completed.turnItem.cwd === "/tmp/pi-cwd" &&
             completed.turnItem.output === "hello" &&
             completed.turnItem.exitCode === exitCode &&
             completed.turnItem.status === (exitCode === 0 ? "completed" : "failed"),
+        );
+        yield* fake.emit({
+          type: "tool_execution_start",
+          toolCallId: "shell-blank-cwd",
+          toolName,
+          args: { command: "pwd", cwd: "  \t " },
+        });
+        const blankRunning = yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "command_execution" &&
+            event.turnItem.input === "pwd",
+        );
+        assert.isTrue(
+          blankRunning.type === "turn_item.updated" &&
+            blankRunning.turnItem.type === "command_execution" &&
+            blankRunning.turnItem.cwd === undefined,
         );
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
@@ -5574,6 +5593,49 @@ describe("PiAdapterV2", () => {
       const uiResponse = yield* fake.takeRequest("extension_ui_response");
       assert.equal(uiResponse["id"], "ui-trust");
       assert.equal(uiResponse["confirmed"], true);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect.each([
+    ["accept", "completed"],
+    ["decline", "cancelled"],
+  ] as const)("records the decision on an answered dialog: %s", ([decision, status]) =>
+    Effect.gen(function* () {
+      const fake = yield* makeFakePi;
+      const { runtime, takeEvent } = yield* openRuntime(fake);
+      yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      yield* fake.emit({
+        type: "extension_ui_request",
+        id: "ui-decision",
+        method: "confirm",
+        title: "Run project extensions?",
+      });
+      const pending = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status === "pending",
+      );
+      if (pending.type !== "runtime_request.updated") return assert.fail("No pending request");
+      yield* runtime.respondToRuntimeRequest({ requestId: pending.runtimeRequest.id, decision });
+      const resolved = yield* takeEvent(
+        (event) =>
+          event.type === "runtime_request.updated" && event.runtimeRequest.status !== "pending",
+      );
+      assert.isTrue(resolved.type === "runtime_request.updated");
+      if (resolved.type !== "runtime_request.updated") return;
+      assert.deepInclude(resolved.runtimeRequest, { status: "resolved", decision });
+      const answered = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "approval_request" &&
+          event.turnItem.completedAt !== null,
+      );
+      assert.isTrue(answered.type === "turn_item.updated");
+      if (answered.type !== "turn_item.updated") return;
+      assert.deepInclude(answered.turnItem, { status, decision });
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 

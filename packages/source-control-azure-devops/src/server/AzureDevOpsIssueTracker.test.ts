@@ -427,6 +427,37 @@ describe("AzureDevOpsIssueTracker", () => {
     }),
   );
 
+  it.effect("names a work item for a link in one bounded read of the scope's own project", () =>
+    Effect.gen(function* () {
+      const reads: Array<{ readonly args: string; readonly totalTimeoutMs: number | undefined }> =
+        [];
+      const api = yield* AzureDevOpsIssueTracker.make.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeFileSystem.layer,
+            Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({
+              execute: ({ args, totalTimeoutMs }) => {
+                reads.push({ args: args.join(" "), totalTimeoutMs });
+                return Effect.succeed(TestSourceControlHost.processOutput(answer(args)));
+              },
+            }),
+          ),
+        ),
+      );
+      const target = { cwd: "/w", host: "dev.azure.com", scope: "acme/web app", key: "7" };
+      expect(yield* api.getIssueLink!(target)).toEqual({
+        title: "Composer loses focus",
+        url: "https://dev.azure.com/acme/Web%20App/_workitems/edit/7",
+        displayKey: "#7",
+      });
+      expect(reads).toHaveLength(1);
+      expect(reads[0]?.args).toContain("--id 7 --expand none");
+      expect(reads[0]?.totalTimeoutMs).toBeLessThan(20_000);
+      const elsewhere = yield* Effect.flip(api.getIssueLink!({ ...target, scope: "acme/Other" }));
+      expect(elsewhere.reason).toBe("not-found");
+    }),
+  );
+
   it.effect("refuses a write Azure cannot carry out as asked, without writing", () =>
     Effect.gen(function* () {
       const writes: string[][] = [];

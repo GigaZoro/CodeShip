@@ -219,6 +219,17 @@ export const ThreadSettledReason = Schema.Literals([
   ...ThreadAutoSettledReason.literals,
 ]);
 export type ThreadSettledReason = typeof ThreadSettledReason.Type;
+
+export const DelegatedWorktreeCommit = Schema.String.check(
+  Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
+);
+
+/** The verified private Git ref and commit SHA recorded when a thread was parked. */
+export const ThreadParkedWork = Schema.Struct({
+  ref: TrimmedNonEmptyString.check(Schema.isPattern(/^refs\/t3\/parked\/[^\0\r\n\s~^:?*[\]\\]+$/)),
+  sha: DelegatedWorktreeCommit,
+});
+export type ThreadParkedWork = typeof ThreadParkedWork.Type;
 export type OrchestrationV2LaunchedFrom = typeof OrchestrationV2LaunchedFrom.Type;
 
 /** Related work may run in parallel. Only scopeKey can reuse or replace another launch. */
@@ -666,6 +677,7 @@ export const OrchestrationV2AppThread = Schema.Struct({
   createdAt: Schema.DateTimeUtc,
   updatedAt: Schema.DateTimeUtc,
   archivedAt: Schema.NullOr(Schema.DateTimeUtc),
+  incidentFixRetired: Schema.optionalKey(Schema.Literal(true)),
   settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
@@ -674,6 +686,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   ),
   /** Absent on threads settled before reasons were recorded. */
   settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
+  /** Verified private Git ref and commit SHA pinned while settled as parked. */
+  parkedWork: Schema.optional(Schema.NullOr(ThreadParkedWork)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -758,6 +772,16 @@ export const isDelegatedAppThread = (
 ): boolean =>
   // MCP-launched threads store `delegatedFrom: null` at runtime, so check both absent shapes.
   thread.lineage.relationshipToParent === "subagent" || thread.delegatedFrom != null;
+
+/** What the thread's park pinned, or null once it is active again or settled for another reason. */
+export const currentParkedWork = (thread: {
+  readonly settledOverride?: OrchestrationV2AppThread["settledOverride"] | undefined;
+  readonly settledReason?: OrchestrationV2AppThread["settledReason"] | undefined;
+  readonly parkedWork?: OrchestrationV2AppThread["parkedWork"] | undefined;
+}): ThreadParkedWork | null =>
+  thread.settledOverride === "settled" && thread.settledReason === "parked"
+    ? (thread.parkedWork ?? null)
+    : null;
 
 /** Provider-native children cannot receive messages; T3 delegate_task children can. */
 export function isProviderNativeSubagentThread(
@@ -1535,6 +1559,8 @@ export type OrchestrationV2RemoteTaskChild = typeof OrchestrationV2RemoteTaskChi
  */
 export const OrchestrationV2TaskCommand = Schema.Struct({
   command: TrimmedNonEmptyString,
+  /** The shell asked for, null for the default. Absent on tasks recorded before it was kept. */
+  shell: Schema.optional(Schema.NullOr(Schema.Literal("bash"))),
   cwd: TrimmedNonEmptyString,
   logPath: TrimmedNonEmptyString,
   timeoutMinutes: PositiveInt,
@@ -1677,9 +1703,6 @@ export const OrchestrationV2SubagentReview = Schema.Struct({
 });
 export type OrchestrationV2SubagentReview = typeof OrchestrationV2SubagentReview.Type;
 
-export const DelegatedWorktreeCommit = Schema.String.check(
-  Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/),
-);
 export const DelegatedWorktreeTarget = Schema.Struct({
   commit: DelegatedWorktreeCommit,
   projectId: Schema.optional(ProjectId),
@@ -2513,6 +2536,8 @@ export const OrchestrationV2ProviderFailure = Schema.Struct({
   /** The cause's error tags with their codes, statuses and exit status, when `message` is generic. No message text. */
   detail: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(1_024))),
   verificationUrl: Schema.optionalKey(GoogleAccountVerificationUrl),
+  /** A person cancelled this worktree setup, so only a person starts it again. */
+  cancelledByPerson: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchestrationV2ProviderFailure = typeof OrchestrationV2ProviderFailure.Type;
 
@@ -2772,6 +2797,7 @@ export const OrchestrationV2TurnItem = Schema.Union([
     ...OrchestrationV2TurnItemBaseFields,
     type: Schema.Literal("command_execution"),
     input: Schema.String,
+    cwd: Schema.optional(Schema.String),
     output: Schema.optional(Schema.String),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
@@ -2808,6 +2834,8 @@ export const OrchestrationV2TurnItem = Schema.Union([
     appName: Schema.optional(Schema.String),
     pushHooks: Schema.optional(ProviderApprovalPushHooks),
     options: Schema.optional(Schema.Array(ProviderApprovalOption)),
+    /** Absent when nobody answered: the provider withdrew the request or its session ended. */
+    decision: Schema.optional(ProviderApprovalDecision),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemBaseFields,
@@ -3255,6 +3283,8 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   /** The scheduled task whose prompt opened this chat; absent for a chat a person or another chat started. */
   scheduledTaskId: Schema.optional(ScheduledTaskId),
   latestRunId: Schema.NullOr(RunId),
+  /** Highest-ordinal run on the thread when `latestRunId` presents an earlier run (e.g. a usage-limit failure ahead of queued runs, or a silent idle compaction). Omitted when equal to `latestRunId`. */
+  tailRunId: Schema.optional(Schema.NullOr(RunId)),
   latestRunRequestedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   latestRunCompletedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3306,6 +3336,7 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   settledOverride: Schema.NullOr(Schema.Literals(["settled", "active"])),
   settledAt: Schema.NullOr(Schema.DateTimeUtc),
   settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
+  parkedWork: Schema.optional(Schema.NullOr(ThreadParkedWork)),
   unsettledAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedUntil: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   snoozedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
@@ -3794,6 +3825,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     ...OrchestrationV2TurnItemJsonBaseFields,
     type: Schema.Literal("command_execution"),
     input: Schema.String,
+    cwd: Schema.optional(Schema.String),
     output: Schema.optional(Schema.String),
     /** Set on the wire when output was withheld; fetch it with getTurnItem. */
     outputOmitted: Schema.optional(Schema.Boolean),
@@ -3830,6 +3862,7 @@ export const OrchestrationV2TurnItemJson = Schema.Union([
     appName: Schema.optional(Schema.String),
     pushHooks: Schema.optional(ProviderApprovalPushHooks),
     options: Schema.optional(Schema.Array(ProviderApprovalOption)),
+    decision: Schema.optional(ProviderApprovalDecision),
   }),
   Schema.Struct({
     ...OrchestrationV2TurnItemJsonBaseFields,
@@ -4326,6 +4359,9 @@ export const OrchestrationV2Command = Schema.Union([
     type: Schema.Literal("thread.archive"),
     commandId: CommandId,
     threadId: ThreadId,
+    /** Retire only if the shell still shows this run and all raw runs are terminal. */
+    expectedLatestRunId: Schema.optional(Schema.NullOr(RunId)),
+    retireIncidentFix: Schema.optional(Schema.Literal(true)),
     /** Refuse while a message someone sent waits in the queue, as settle does, instead of cancelling it. */
     onlyIfNoQueuedMessage: Schema.optional(Schema.Boolean),
   }),
@@ -4373,6 +4409,8 @@ export const OrchestrationV2Command = Schema.Union([
     parentResultKey: Schema.optional(Schema.String),
     /** `agent_started_complete` also rejects once the chat an agent started no longer finished cleanly. */
     settledReason: ThreadAutoSettledReason,
+    /** Verified private Git ref and commit SHA recorded when `settledReason` is `parked`. */
+    parkedWork: Schema.optional(ThreadParkedWork),
     /** Leaves this worktree's unmerged work to another live chat there, so it rejects once none is. */
     sharedWorktree: Schema.optional(OrchestrationV2SharedWorktreeSettlement),
     /** A `parked` settle of a chat whose worktree folder is gone, so no other chat can be using it. */
@@ -5367,6 +5405,8 @@ export type OrchestrationV2ServerCommand =
   | (QueueResumeCommand & {
       /** Server-only: an agent must not clear a repository-cap hold by resuming the queue. */
       readonly respectRepoCapHold?: true;
+      /** Server-only: the agent's caller holds a repository slot, which a failed setup needs to start again. */
+      readonly repoSlotAdmitted?: true;
       /** Server admission chose this route for one queued selection in this workspace. */
       readonly queuedAutoRoute?: {
         readonly runId: RunId;

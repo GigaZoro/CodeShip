@@ -834,6 +834,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId | null,
     releaseWorkspace: Effect.Effect<void>,
+    onCancel: Effect.Effect<void>,
   ) {
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError(mapError(input, "resolve-project", threadId)),
@@ -872,6 +873,7 @@ const make = Effect.gen(function* () {
         baseRef: input.workspaceStrategy.baseRef,
         stages: ["fetch", "checkout", "submodules", "setup-script", "agent"],
         fiber: yield* Effect.fiber,
+        onCancel,
       });
     } else if (reused !== undefined) {
       yield* setupTracker.begin({
@@ -880,6 +882,7 @@ const make = Effect.gen(function* () {
         baseRef: reused.baseRef,
         stages: ["setup-script", "agent"],
         fiber: yield* Effect.fiber,
+        onCancel,
       });
     }
     const projectCommandsNow = projectCommandsFor(input, threadId);
@@ -1686,7 +1689,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId | null,
     cause: unknown,
-    retryPersistence = true,
+    options: { readonly retryPersistence?: boolean; readonly cancelledByPerson?: boolean } = {},
   ) => {
     if (runId === null) {
       return Effect.logWarning("Thread workspace preparation failed", {
@@ -1700,12 +1703,15 @@ const make = Effect.gen(function* () {
       commandId: CommandId.make(`${input.commandId}:fail`),
       threadId,
       runId,
-      failure: makeProviderFailure({
-        cause,
-        message: failureDetail(cause),
-        class: lostConnection(cause) ? "transport_error" : "validation_error",
-        retryable: false,
-      }),
+      failure: {
+        ...makeProviderFailure({
+          cause,
+          message: failureDetail(cause),
+          class: lostConnection(cause) ? "transport_error" : "validation_error",
+          retryable: false,
+        }),
+        ...(options.cancelledByPerson === true ? { cancelledByPerson: true } : {}),
+      },
     });
     const runIsPreparing = threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] }).pipe(
       Effect.map((current) =>
@@ -1724,7 +1730,7 @@ const make = Effect.gen(function* () {
             persistCause,
           });
           if (
-            !retryPersistence ||
+            options.retryPersistence === false ||
             Cause.hasInterruptsOnly(persistCause) ||
             !(yield* runIsPreparing)
           )
@@ -1795,10 +1801,19 @@ const make = Effect.gen(function* () {
       input.workspaceStrategy.type === "worktree"
         ? yield* setupTracker.holdWorkspace(threadId)
         : Effect.void;
+    let cancelledByPerson = false;
     const preparation = Effect.gen(function* () {
       // Take the disk reservation immediately, then let launch return its original projection.
       yield* Effect.yieldNow;
-      const prepare = prepareInBackground(input, threadId, runId, releaseWorkspace);
+      const prepare = prepareInBackground(
+        input,
+        threadId,
+        runId,
+        releaseWorkspace,
+        Effect.sync(() => {
+          cancelledByPerson = true;
+        }),
+      );
       if (
         runId === null ||
         (input.workspaceStrategy.type !== "worktree" && input.reusedWorktree === undefined)
@@ -1830,6 +1845,7 @@ const make = Effect.gen(function* () {
           threadId,
           runId,
           Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+          { cancelledByPerson },
         ),
       ),
       Effect.ignoreCause,
@@ -2238,13 +2254,9 @@ const make = Effect.gen(function* () {
   ) {
     const scheduled = yield* startRunPreparation(input, takesOver).pipe(Effect.exit);
     if (Exit.isFailure(scheduled)) {
-      yield* failPreparedRun(
-        input,
-        input.threadId,
-        input.runId,
-        Cause.squash(scheduled.cause),
-        false,
-      );
+      yield* failPreparedRun(input, input.threadId, input.runId, Cause.squash(scheduled.cause), {
+        retryPersistence: false,
+      });
     }
   });
 

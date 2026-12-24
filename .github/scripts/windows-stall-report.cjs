@@ -51,7 +51,7 @@ function publishOutliers(outliers, summary) {
 function main(env) {
   const directory = path.join(env.RUNNER_TEMP, "windows-stall");
   if (fs.existsSync(directory)) fs.writeFileSync(path.join(directory, "stop"), "");
-  const started = Number(env.T3_TEST_WINDOWS_JOB_START);
+  const started = Number(env.T3_CI_WINDOWS_JOB_START);
   if (!Number.isFinite(started)) {
     console.log("Windows diagnostics did not receive a job start timestamp.");
     return;

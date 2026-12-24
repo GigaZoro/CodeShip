@@ -15,6 +15,27 @@ export const WORKTREE_BRANCH_PREFIX = "t3";
 /** Remove the line ending Git emits without changing whitespace in a ref or path. */
 export const gitOutputLine = (stdout: string): string => stdout.replace(/\r?\n$/, "");
 
+/** Git's global options that take the next word as their value. */
+const GIT_VALUE_OPTIONS: ReadonlySet<string> = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--config-env",
+  "--attr-source",
+]);
+
+/** The subcommand in the words after `git`, past global options such as `-C repo`. */
+export function gitSubcommand(args: ReadonlyArray<string>): string | undefined {
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (GIT_VALUE_OPTIONS.has(arg)) index += 1;
+    else if (!arg.startsWith("-")) return arg;
+  }
+  return undefined;
+}
+
 /** Give Git before 2.36 the same record separators as worktree list --porcelain -z. */
 export const normalizeLegacyWorktreeList = (stdout: string): string =>
   stdout.replace(/\r?\n/g, "\0");

@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import { useAtomValue } from "@effect/atom-react";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
@@ -30,11 +31,11 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
   const { approval } = entry;
   return (
     <section
-      aria-label={t("Approval from {title}", { title: entry.title })}
+      aria-label={t("Approval from {title}", { title: threadDisplayTitle(entry) })}
       className="rounded-lg border border-border bg-background p-3 text-xs"
     >
       <p className="mb-2 font-medium">
-        {t("Approval needed from {title}", { title: entry.title })}
+        {t("Approval needed from {title}", { title: threadDisplayTitle(entry) })}
       </p>
       {approval.pushHooks ? (
         <>
@@ -82,7 +83,9 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
               environmentId: entry.thread.environmentId,
               input: { threadId: entry.thread.threadId, requestId, decision },
             });
-            if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+            // Stays locked after a success: the card is shown until the thread drops the request.
+            if (result._tag === "Success") return result;
+            if (!isAtomCommandInterrupted(result)) {
               const failure = squashAtomCommandFailure(result);
               setError(
                 failure instanceof Error

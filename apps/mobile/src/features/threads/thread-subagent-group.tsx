@@ -1,4 +1,4 @@
-import { t, tn } from "../../lib/i18n";
+import { t } from "../../lib/i18n";
 import { useAtomValue } from "@effect/atom-react";
 import { StackActions, useNavigation } from "@react-navigation/native";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -6,14 +6,16 @@ import {
   resolveProviderInstanceDisplayName,
   shouldShowInstanceBadge,
 } from "@t3tools/client-runtime/state/provider-instance-display";
-import { summarizeSubagentStatuses } from "@t3tools/client-runtime/state/subagent-display";
-import { isActiveSubagentStatus } from "@t3tools/client-runtime/state/subagentRuntime";
-import type {
-  EnvironmentId,
-  OrchestrationV2Subagent,
-  OrchestrationV2TurnItem,
-  ServerConfig,
-} from "@t3tools/contracts";
+import {
+  isBackgroundCommand,
+  subagentGroupSummary,
+  summarizeSubagentStatuses,
+} from "@t3tools/client-runtime/state/subagent-display";
+import {
+  isActiveSubagentStatus,
+  type SubagentTurnItem,
+} from "@t3tools/client-runtime/state/subagentRuntime";
+import type { EnvironmentId, OrchestrationV2Subagent, ServerConfig } from "@t3tools/contracts";
 import { Pressable, View, type ColorValue } from "react-native";
 
 import { AppText as Text } from "../../components/ui/AppText";
@@ -34,7 +36,6 @@ import { WorkLogBlock } from "./work-log-layout";
 import { useOpenThreadInspector } from "./thread-inspector-navigation";
 import { useOpenLinkedThreadRead } from "./useOpenLinkedThread";
 
-type SubagentItem = Extract<OrchestrationV2TurnItem, { type: "subagent" }>;
 type AgentTiming = Pick<OrchestrationV2Subagent, "status" | "startedAt" | "completedAt">;
 
 function SubagentElapsed({ agents }: { readonly agents: ReadonlyArray<AgentTiming> }) {
@@ -47,7 +48,8 @@ function SubagentElapsed({ agents }: { readonly agents: ReadonlyArray<AgentTimin
 }
 
 function SubagentAvatar(props: {
-  readonly item: SubagentItem;
+  readonly isCommand: boolean;
+  readonly item: SubagentTurnItem;
   readonly config: ServerConfig | null | undefined;
 }) {
   const providers = props.config?.providers ?? [];
@@ -82,7 +84,9 @@ function SubagentAvatar(props: {
       accessible={false}
       className="h-7 w-7 shrink-0 items-center justify-center rounded-full border border-border bg-card"
     >
-      {showBadge ? (
+      {props.isCommand ? (
+        <SymbolView name="terminal" size={13} tintColorClassName="accent-icon-muted" />
+      ) : showBadge ? (
         <ProviderInstanceIcon
           provider={provider.driver}
           iconUrl={provider.iconUrl}
@@ -124,6 +128,7 @@ export function ThreadSubagentGroup(props: {
     return {
       ...item,
       item,
+      command: live?.command ?? item.command,
       status: live?.status ?? item.status,
       startedAt: live?.startedAt ?? item.startedAt,
       completedAt: live?.completedAt ?? item.completedAt,
@@ -135,12 +140,12 @@ export function ThreadSubagentGroup(props: {
   });
   const reach = useLinkedThreadReach(props.environmentId, agents);
   const grouped = agents.length > 1;
-  const label = tn(agents.length, "{count} subagent", "{count} subagents");
+  const { label, active, failed } = subagentGroupSummary(agents);
   const summary = summarizeSubagentStatuses(agents.map((agent) => agent.status));
   const expanded = props.expandedRows[props.anchorKey] ?? false;
   const serverConfigs = useServerConfigs();
   // A task in a linked environment runs a provider instance of that environment.
-  const configOf = (item: SubagentItem) =>
+  const configOf = (item: SubagentTurnItem) =>
     item.remoteChild === undefined ? config : serverConfigs.get(item.remoteChild.environmentId);
   return (
     <WorkLogBlock>
@@ -155,7 +160,11 @@ export function ThreadSubagentGroup(props: {
           <View className="flex-row items-center">
             {agents.slice(0, 3).map((agent, index) => (
               <View key={agent.item.id} style={{ marginLeft: index === 0 ? 0 : -7 }}>
-                <SubagentAvatar item={agent.item} config={configOf(agent.item)} />
+                <SubagentAvatar
+                  isCommand={isBackgroundCommand(agent)}
+                  item={agent.item}
+                  config={configOf(agent.item)}
+                />
               </View>
             ))}
             {agents.length > 3 ? (
@@ -172,10 +181,7 @@ export function ThreadSubagentGroup(props: {
               numberOfLines={1}
               className={cn(
                 "text-2xs text-foreground-muted",
-                agents.some((agent) => isActiveSubagentStatus(agent.status))
-                  ? "text-adaptive-sky-600-400"
-                  : agents.some((agent) => agent.status === "failed") &&
-                      "text-adaptive-rose-600-400",
+                active ? "text-adaptive-sky-600-400" : failed && "text-adaptive-rose-600-400",
               )}
             >
               {summary}
@@ -205,13 +211,15 @@ export function ThreadSubagentGroup(props: {
                 accessible
                 accessibilityRole={target === null ? undefined : "link"}
                 accessibilityHint={
-                  target === null
-                    ? t("Provider-managed agent")
-                    : target.linked === undefined
-                      ? t("Opens this agent's thread")
-                      : t("Opens a read-only view of this agent's thread on {label}", {
-                          label: target.linked.label,
-                        })
+                  isBackgroundCommand(agent)
+                    ? undefined
+                    : target === null
+                      ? t("Provider-managed agent")
+                      : target.linked === undefined
+                        ? t("Opens this agent's thread")
+                        : t("Opens a read-only view of this agent's thread on {label}", {
+                            label: target.linked.label,
+                          })
                 }
                 disabled={target === null}
                 onPress={() => {

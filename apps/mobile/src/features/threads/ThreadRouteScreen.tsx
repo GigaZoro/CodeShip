@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import * as Dialog from "../../components/ui/Dialog";
 import { errorDisplayMessage } from "@t3tools/client-runtime/errors";
 import { useRememberThreadProject } from "./useRememberThreadProject";
@@ -296,7 +297,7 @@ function LiveThreadRouteController(props: ThreadRouteScreenProps) {
     props.inspectorPresentation ? (
       <InspectorHeaderShownContext value>
         <ThreadInspectorHeader
-          title={selectedThread?.title ?? t("Thread")}
+          title={selectedThread ? threadDisplayTitle(selectedThread) : t("Thread")}
           {...props.inspectorPresentation}
         />
         {content}
@@ -413,7 +414,7 @@ function ThreadRouteContent(
     // A preview beside its host names its thread, so the two threads' statuses can't be confused.
     subject:
       props.inspectorPresentation !== undefined && "onMaximize" in props.inspectorPresentation
-        ? (selectedThread?.title ?? null)
+        ? selectedThread && threadDisplayTitle(selectedThread)
         : null,
     approvalRequestId: requests.activePendingApproval?.requestId ?? null,
     userInputRequestId: requests.activePendingUserInput?.requestId ?? null,
@@ -583,7 +584,11 @@ function ThreadRouteContent(
     selectedEnvironmentConnection?.environmentLabel ?? null,
     // A linked environment's delegated task names its parent; other linked work its origin.
     delegatedFrom !== null
-      ? t("Subagent of {title}", { title: delegatedFromThread?.title ?? delegatedFrom.title })
+      ? t("Subagent of {title}", {
+          title: delegatedFromThread
+            ? threadDisplayTitle(delegatedFromThread)
+            : delegatedFrom.title,
+        })
       : selectedThread?.linkOrigin
         ? t("From {label}", { label: selectedThread.linkOrigin.label })
         : chatOrigin.text,
@@ -1126,7 +1131,7 @@ function ThreadRouteContent(
   );
   const inspectorHeader = props.inspectorPresentation ? (
     <ThreadInspectorHeader
-      title={selectedThread?.title ?? t("Thread")}
+      title={selectedThread ? threadDisplayTitle(selectedThread) : t("Thread")}
       subtitle={threadStatusLabel ?? undefined}
       {...props.inspectorPresentation}
     />
@@ -1180,7 +1185,7 @@ function ThreadRouteContent(
           props.inspectorPresentation ? null : (
             <ThreadHeader
               thread={selectedThread}
-              title={selectedThread.title}
+              title={threadDisplayTitle(selectedThread)}
               subtitle={threadStatusLabel ?? headerSubtitle}
               gitControls={threadGitControlProps}
               hasThreadCwd={selectedThreadCwd !== null}

@@ -12,6 +12,7 @@ import {
   OrchestrationV2DispatchCommandError,
   ORCHESTRATION_PROTOCOL_VERSION,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2ThreadBoundedSnapshot,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -34,6 +35,7 @@ import {
   type OrchestrationV2ProviderSession,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2Run,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
@@ -115,6 +117,7 @@ export const CLAUDE_PROVIDER = {
 };
 
 const decodeServerConfig = Schema.decodeUnknownSync(ServerConfig);
+const encodeBoundedSnapshot = Schema.encodeSync(OrchestrationV2ThreadBoundedSnapshot);
 const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
   capabilities: {
@@ -406,10 +409,29 @@ export function threadWithHistory(
   return { id, title: `Thread ${name}`, modelSelection, runs, items };
 }
 
+/** A request the agent waits on. Without a timeline item of its own, an approval has no row. */
+export function pendingRequest(
+  name: string,
+  kind: OrchestrationV2RuntimeRequest["kind"],
+  responseCapability: OrchestrationV2RuntimeRequest["responseCapability"],
+): OrchestrationV2RuntimeRequest {
+  return {
+    id: RuntimeRequestId.make(`${name}-request`),
+    nodeId: NodeId.make(`${name}-node`),
+    providerTurnId: null,
+    nativeRequestRef: null,
+    kind,
+    status: "pending",
+    responseCapability,
+    createdAt: AT,
+    resolvedAt: null,
+  };
+}
+
 /** A one-turn thread whose agent waits on an answer to one question. */
 export function threadWithQuestion(name: string, question: string): FakeThread {
   const thread = threadWithHistory(name, 1);
-  const requestId = RuntimeRequestId.make(`${name}-request`);
+  const request = pendingRequest(name, "user_input", { type: "message" });
   return {
     ...thread,
     items: [
@@ -417,7 +439,7 @@ export function threadWithQuestion(name: string, question: string): FakeThread {
       {
         ...base(thread.id, RunId.make(`${name}-run-0`), `${name}-question`, 2),
         type: "user_input_request",
-        requestId,
+        requestId: request.id,
         responseMode: "message",
         questions: [
           {
@@ -431,19 +453,7 @@ export function threadWithQuestion(name: string, question: string): FakeThread {
         ],
       },
     ],
-    runtimeRequests: [
-      {
-        id: requestId,
-        nodeId: NodeId.make(`${name}-node`),
-        providerTurnId: null,
-        nativeRequestRef: null,
-        kind: "user_input",
-        status: "pending",
-        responseCapability: { type: "message" },
-        createdAt: AT,
-        resolvedAt: null,
-      },
-    ],
+    runtimeRequests: [request],
   };
 }
 
@@ -669,6 +679,7 @@ let dispatched: OrchestrationV2Command[] = [];
 let acceptCommands = false;
 let projects: ReadonlyArray<OrchestrationProjectShell> = [project];
 let holdCommand: (command: OrchestrationV2Command) => boolean = () => false;
+let holdThreadSync = false;
 let pendingDispatches: Array<{
   readonly command: OrchestrationV2Command;
   readonly reply: Deferred.Deferred<never, OrchestrationV2DispatchCommandError>;
@@ -809,10 +820,12 @@ const handlers: Record<string, (input: never) => unknown> = {
     const thread = threads.find((candidate) => candidate.id === input.threadId);
     if (!thread) return Stream.never;
     return subscribe<OrchestrationV2ThreadStreamItem>(
-      [
-        { kind: "snapshot", snapshotSequence: sequence, projection: projectionOf(thread) },
-        { kind: "synchronized" },
-      ],
+      holdThreadSync
+        ? []
+        : [
+            { kind: "snapshot", snapshotSequence: sequence, projection: projectionOf(thread) },
+            { kind: "synchronized" },
+          ],
       (queue) => {
         threadSubscribers.set(thread.id, queue);
 
@@ -923,12 +936,15 @@ export function installFakeEnvironment(
     readonly providers?: ReadonlyArray<unknown>;
     /** Advertises Monitoring; a test answers its RPCs with `answerRpc`. */
     readonly monitoring?: boolean;
+    /** Threads show their messages but stay syncing until `emitThreadSynchronized`. */
+    readonly holdThreadSync?: boolean;
     /** Delivered immediately when the app subscribes to VCS status. */
     readonly vcsSnapshot?: VcsStatusStreamEvent;
   },
 ): Disposable {
   threads = fixtures;
   initialVcsSnapshot = options?.vcsSnapshot ?? null;
+  holdThreadSync = options?.holdThreadSync === true;
   baseServerConfig = {
     ...makeServerConfig(options?.providers ?? [CODEX_PROVIDER], {
       issues: fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
@@ -937,6 +953,8 @@ export function installFakeEnvironment(
       monitoringFixChatHistory: options?.monitoring === true,
     }),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
+    // The client holds a socket snapshot back until the sync ends, but shows an HTTP one at once.
+    threadSnapshotPagination: !holdThreadSync,
   };
   pushServerConfigSnapshot();
   dispatched = [];
@@ -989,6 +1007,20 @@ export function installFakeEnvironment(
         expiresAt: "2099-01-01T00:00:00.000Z",
       });
     }
+    const heldThread = holdThreadSync
+      ? threads.find(({ id }) => url.pathname === `/api/orchestration/threads/${id}/bounded`)
+      : undefined;
+    if (heldThread) {
+      return json(
+        encodeBoundedSnapshot({
+          snapshotSequence: sequence,
+          projection: projectionOf(heldThread),
+          historyCursor: null,
+          hasMoreHistory: false,
+          latestLocalTurnOrdinal: null,
+        }),
+      );
+    }
     // Snapshot endpoints fall back to the socket, which serves the same fixtures.
     if (/^\/(api|oauth|\.well-known)\//.test(url.pathname)) return json({}, 404);
     return realFetch(input, init);
@@ -1010,6 +1042,7 @@ export function installFakeEnvironment(
       acceptCommands = false;
       projects = [project];
       holdCommand = () => false;
+      holdThreadSync = false;
       pendingDispatches = [];
       pendingAssetUrls = [];
     },
@@ -1081,6 +1114,13 @@ export async function emitThreadEvent(
       event: { ...event, id: EventId.make(`event-${sequence}`), threadId, occurredAt: AT },
     } as OrchestrationV2ThreadStreamItem),
   );
+}
+
+/** Ends the sync `holdThreadSync` held open. */
+export async function emitThreadSynchronized(threadId: ThreadId): Promise<void> {
+  const queue = threadSubscribers.get(threadId);
+  if (!queue) throw new Error(`No live subscription for ${threadId}`);
+  await Effect.runPromise(Queue.offer(queue, { kind: "synchronized" }));
 }
 
 export async function emitTerminalMetadata(event: TerminalMetadataStreamEvent): Promise<void> {

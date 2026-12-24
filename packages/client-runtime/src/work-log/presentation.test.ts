@@ -1,16 +1,23 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+import {
+  RuntimeRequestId,
+  ThreadId,
+  TurnItemId,
+  type OrchestrationV2TurnItem,
+} from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { compactT3McpToolOutput } from "@t3tools/shared/toolOutput";
 
 import {
+  approvalRequestLabel,
   resolveViewedImageAsset,
   resolveWorkEntryToolPresentation,
   summarizeToolGroup,
   toolGroupSummaryKind,
   toolItemForDisplay,
   type WorkLogPresentationEntry,
+  type WorkLogToolLifecycleStatus,
   workEntryIndicatesToolFailure,
   workEntryDisplayIndicatesToolFailure,
   workEntryFailureSummary,
@@ -457,6 +464,55 @@ describe("summarizeToolGroup read counts", () => {
   });
 });
 
+describe("summarizeToolGroup edits", () => {
+  const edit = (
+    file: string,
+    toolLifecycleStatus: WorkLogToolLifecycleStatus,
+  ): WorkLogPresentationEntry => ({
+    id: file,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    label: "Changed files",
+    tone: "tool",
+    itemType: "file_change",
+    toolLifecycleStatus,
+    changedFiles: [file],
+  });
+
+  it.each([
+    ["one refused edit", [edit("a.ts", "failed")], "Couldn't change 1 file"],
+    [
+      "only refused edits",
+      [edit("a.ts", "failed"), edit("b.ts", "declined")],
+      "Couldn't change 2 files",
+    ],
+    [
+      "a refused edit beside an applied one",
+      [edit("a.ts", "failed"), edit("b.ts", "completed")],
+      "Changed 1 file",
+    ],
+    [
+      "a file changed on the second try",
+      [edit("a.ts", "failed"), edit("a.ts", "completed")],
+      "Changed 1 file",
+    ],
+  ])("counts only applied edits as changed: %s", (_case, entries, summary) => {
+    expect(summarizeToolGroup(entries)).toEqual({ summary, hasFailure: true });
+  });
+
+  // Codex stores a declined edit as cancelled, which the clients show as stopped.
+  it.each([
+    ["a stopped edit", [edit("a.ts", "stopped")], "Couldn't change 1 file"],
+    [
+      "a stopped edit beside an applied one",
+      [edit("a.ts", "stopped"), edit("b.ts", "completed")],
+      "Changed 1 file",
+    ],
+    ["a running edit", [edit("a.ts", "inProgress")], "Changed 1 file"],
+  ])("does not count a stopped edit as changed: %s", (_case, entries, summary) => {
+    expect(summarizeToolGroup(entries)).toEqual({ summary, hasFailure: false });
+  });
+});
+
 describe("summarizeToolGroup approvals", () => {
   const command: WorkLogPresentationEntry = {
     id: "command",
@@ -484,5 +540,58 @@ describe("summarizeToolGroup approvals", () => {
 
   it("still summarizes a group that only holds an approval", () => {
     expect(summarizeToolGroup([approval]).summary).toBe("Used 1 tool");
+  });
+
+  const entry = (itemType: "approval_request" | "command_execution"): WorkLogPresentationEntry => ({
+    id: itemType,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    label: "pnpm test",
+    tone: "tool",
+    itemType,
+    toolLifecycleStatus: "completed",
+  });
+
+  it("leaves an approval out of the count of the work it allowed", () => {
+    const command = entry("command_execution");
+    expect(summarizeToolGroup([entry("approval_request"), command])).toEqual(
+      summarizeToolGroup([command]),
+    );
+    expect(summarizeToolGroup([entry("approval_request")]).summary).not.toBe("");
+  });
+});
+
+describe("approvalRequestLabel", () => {
+  const { input: _input, ...common } = commandItem() as Extract<
+    OrchestrationV2TurnItem,
+    { type: "command_execution" }
+  >;
+  const approval = (
+    fields: Partial<Extract<OrchestrationV2TurnItem, { type: "approval_request" }>>,
+  ): OrchestrationV2TurnItem => ({
+    ...common,
+    type: "approval_request",
+    requestId: RuntimeRequestId.make("request"),
+    requestKind: "file-change",
+    prompt: "Changed\n  files",
+    ...fields,
+  });
+
+  it.each([
+    [{ status: "completed", decision: "accept" }, "Approved: Changed files"],
+    [{ status: "completed", decision: "acceptForSession" }, "Approved: Changed files"],
+    [{ status: "cancelled", decision: "decline" }, "Declined: Changed files"],
+    [{ status: "cancelled", decision: "cancel" }, "Declined: Changed files"],
+    [{ status: "cancelled", decision: "decline", prompt: " " }, "Declined"],
+    // Withdrawn, answered by a hook, or stored before the decision was recorded.
+    [{ status: "cancelled" }, "Request closed: Changed files"],
+    [{ status: "completed" }, "Request answered: Changed files"],
+    [{ status: "waiting" }, null],
+  ] as const)("names the recorded outcome of %j", (fields, label) => {
+    expect(approvalRequestLabel(approval(fields))).toBe(label);
+  });
+
+  it("ignores other items", () => {
+    expect(approvalRequestLabel(commandItem())).toBeNull();
+    expect(approvalRequestLabel(undefined)).toBeNull();
   });
 });

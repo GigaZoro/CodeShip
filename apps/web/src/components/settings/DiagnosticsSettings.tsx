@@ -796,7 +796,7 @@ function DiagnosticsSettingsBody() {
 
   const openLogsDirectory = () => {
     const logsDirectoryPath = observability?.logsDirectoryPath ?? null;
-    if (!logsDirectoryPath) return;
+    if (!logsDirectoryPath || isOpeningLogsDirectory) return;
 
     if (
       environmentId === null ||
@@ -1116,11 +1116,8 @@ function DiagnosticsSettingsBody() {
                 <Button
                   size="icon-xs"
                   variant="ghost-muted"
-                  disabled={
-                    !canOpenHostEditor ||
-                    !observability?.logsDirectoryPath ||
-                    isOpeningLogsDirectory
-                  }
+                  disabled={!canOpenHostEditor || !observability?.logsDirectoryPath}
+                  aria-disabled={isOpeningLogsDirectory}
                   onClick={openLogsDirectory}
                   aria-label={t("Open logs folder")}
                 >

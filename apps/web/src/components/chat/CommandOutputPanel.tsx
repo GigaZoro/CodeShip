@@ -329,6 +329,7 @@ export function CommandOutputPanel(props: {
     if (element) element.scrollTop = element.scrollHeight;
   };
   const onFindKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter") {
       event.preventDefault();
       stepMatch(event.shiftKey ? -1 : 1);

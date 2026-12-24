@@ -27,7 +27,7 @@ import {
 } from "./baseSchemas.ts";
 import { MemoryStarvation } from "./hostMemory.ts";
 import { ServerProviderApiCredit } from "./provider.ts";
-import { RepoCapExemption, ThreadIntent } from "./repoCap.ts";
+import { RepoCapExemption, RepoCapPriority, ThreadIntent } from "./repoCap.ts";
 import {
   RUN_CONDITION_FAILING_STREAK,
   ScheduledTaskCapExemption,
@@ -82,6 +82,7 @@ import {
   DelegatedWorktreeCommit,
   OrchestrationV2ReviewVerdict,
   SpawnScopeKey,
+  ThreadParkedWork,
   ThreadWork,
   ThreadSettledReason,
   OrchestrationV2RunAbort,
@@ -398,6 +399,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   ),
   interactionMode: Schema.optional(OrchestratorMcpInteractionMode),
   capExemption: Schema.optional(RepoCapExemption),
+  capPriority: Schema.optional(RepoCapPriority),
 });
 export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTaskInput.Type;
 
@@ -512,6 +514,8 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
       receipts: Schema.Array(ReviewMaterialReceipt),
     }),
   ),
+  /** Present while the child thread is settled as parked: its verified private Git ref and commit SHA. */
+  parkedWork: Schema.optional(ThreadParkedWork),
 });
 export type OrchestratorMcpDelegateTaskResult = typeof OrchestratorMcpDelegateTaskResult.Type;
 
@@ -600,14 +604,27 @@ export type OrchestratorMcpRunCommandInput = typeof OrchestratorMcpRunCommandInp
 
 export const ORCHESTRATOR_MCP_COMMAND_SHELLS = ["powershell", "bash", "zsh", "sh"] as const;
 
+export const ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS = { success: 1536, failure: 4096 } as const;
+
+const commandShellFields = {
+  shell: Schema.NullOr(Schema.Literals(ORCHESTRATOR_MCP_COMMAND_SHELLS)).annotate({
+    description: "Effective shell, null until known.",
+  }),
+  pipefail: Schema.NullOr(Schema.Boolean).annotate({
+    description:
+      "With pipefail any failing step fails the pipeline. Child scripts like bash script.sh need their own setting.",
+  }),
+};
+
 export const OrchestratorMcpRunCommandResult = Schema.Struct({
   taskId: NodeId,
-  shell: Schema.Literals(ORCHESTRATOR_MCP_COMMAND_SHELLS).annotate({
-    description: "The shell that runs the command.",
+  ...commandShellFields,
+  logPath: Schema.String.annotate({
+    description: `Full log unless marked trimmed. Results show up to ${ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS.success} characters on success, ${ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS.failure} on failure.`,
   }),
-  logPath: Schema.String,
   timeoutMinutes: PositiveInt,
-  next: OrchestratorMcpRunningTaskNext,
+  next: Schema.optional(OrchestratorMcpRunningTaskNext),
+  result: Schema.optional(Schema.String),
 });
 export type OrchestratorMcpRunCommandResult = typeof OrchestratorMcpRunCommandResult.Type;
 
@@ -625,6 +642,7 @@ export type OrchestratorMcpCommandRunStatus = typeof OrchestratorMcpCommandRunSt
 /** What the server itself recorded about one `t3_command_run` command, not what an agent said. */
 export const OrchestratorMcpCommandReceipt = Schema.Struct({
   taskId: NodeId,
+  ...commandShellFields,
   label: Schema.NullOr(Schema.String),
   command: Schema.String,
   cwd: Schema.String,
@@ -645,7 +663,7 @@ export const OrchestratorMcpCommandReceipt = Schema.Struct({
   endedAt: Schema.NullOr(IsoDateTime),
   outputTailSha256: Schema.NullOr(Schema.String).annotate({
     description:
-      "SHA-256 of the UTF-8 last output its end reported; null until that report. A quoted tail that hashes otherwise was changed.",
+      "SHA-256 of the reported UTF-8 output tail, null before reporting or if unreadable.",
   }),
   cpuSeconds: Schema.NullOr(Schema.Number).annotate({
     description:
@@ -736,7 +754,9 @@ export const OrchestratorMcpCreateThreadsInput = Schema.Struct({
     Schema.isMaxLength(20),
   ),
   clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  scopeKey: Schema.optional(SpawnScopeKey),
   capExemption: Schema.optional(RepoCapExemption),
+  capPriority: Schema.optional(RepoCapPriority),
 });
 export type OrchestratorMcpCreateThreadsInput = typeof OrchestratorMcpCreateThreadsInput.Type;
 
@@ -856,6 +876,7 @@ export const OrchestratorMcpThreadListItem = Schema.Struct({
   settled: Schema.optional(Schema.Boolean),
   settledAt: Schema.optional(Schema.NullOr(IsoDateTime)),
   settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
+  parkedWork: Schema.optional(ThreadParkedWork),
   snoozed: Schema.optional(Schema.Boolean),
   snoozedUntil: Schema.optional(Schema.NullOr(IsoDateTime)),
   relationshipToParent: Schema.optional(Schema.NullOr(Schema.Literals(["fork", "subagent"]))),
@@ -936,6 +957,8 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   settledAt: Schema.NullOr(IsoDateTime),
   /** Why it settled; null while active or when settled before reasons were recorded. Optional so older linked environments' replies decode. */
   settledReason: Schema.optional(Schema.NullOr(ThreadSettledReason)),
+  /** Present while settled as parked: its verified private Git ref and commit SHA. */
+  parkedWork: Schema.optional(ThreadParkedWork),
   snoozed: Schema.Boolean,
   snoozedUntil: Schema.NullOr(IsoDateTime),
   /** Absent from linked environments that predate it. */
@@ -1385,6 +1408,21 @@ export const OrchestratorMcpImplementationSlotHolder = Schema.Struct({
 export type OrchestratorMcpImplementationSlotHolder =
   typeof OrchestratorMcpImplementationSlotHolder.Type;
 
+/** A refused blocker launch holding its repository's next free slot for the chat that asked. */
+export const OrchestratorMcpSlotReservation = Schema.Struct({
+  threadId: ThreadId,
+  repositoryKeys: Schema.Array(Schema.String),
+  /** Repository slots held across the fleet; 0 when a unit-joining delegate waits only for a local machine seat. */
+  slots: NonNegativeInt,
+  scopeKey: Schema.optional(Schema.String),
+  /** Its place in line: older reservations go first. */
+  since: IsoDateTime,
+  expiresAt: IsoDateTime,
+  /** When a slot was offered to the chat, which then has until `expiresAt` to take it. */
+  offeredAt: Schema.optional(IsoDateTime),
+});
+export type OrchestratorMcpSlotReservation = typeof OrchestratorMcpSlotReservation.Type;
+
 export const OrchestratorMcpMachineCapacity = Schema.Struct({
   bootId: Schema.optionalKey(TrimmedNonEmptyString),
   loadAverage1m: Schema.Finite,
@@ -1425,6 +1463,8 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
   recentAdmissionDecisions: Schema.optional(
     Schema.Array(Schema.Record(Schema.String, Schema.Json)),
   ),
+  /** Refused blocker launches on this machine, oldest first; ordinary starts leave room for them. */
+  slotReservations: Schema.optional(Schema.Array(OrchestratorMcpSlotReservation)),
   occupiedImplementationSeats: Schema.optional(NonNegativeInt),
   finishedChangesByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
   activeImplementationThreadsByRepo: Schema.optional(Schema.Record(Schema.String, NonNegativeInt)),
@@ -1480,6 +1520,8 @@ export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
     incrementalThreadRead: Schema.Boolean,
     scheduledTasks: Schema.Boolean,
     maxBatchThreads: Schema.Number,
+    /** Whether this server admits the one rebase review after an approved round 3. An older linked server sends nothing: read it as no. */
+    postCapRebaseReview: Schema.optional(Schema.Boolean),
   }),
 });
 export type OrchestratorMcpCapabilitiesResult = typeof OrchestratorMcpCapabilitiesResult.Type;
@@ -1703,6 +1745,10 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   liveRuns: Schema.optional(NonNegativeInt).annotate({
     description:
       "New-thread repeating task: its runs here that still work, delegated tasks included.",
+  }),
+  heldRuns: Schema.optional(NonNegativeInt).annotate({
+    description:
+      "Those of `liveRuns` that only wait for this machine, such as for its update, a repository slot or account usage. They leave the live-run limit to its other machines.",
   }),
   lastRun: Schema.optional(
     Schema.NullOr(

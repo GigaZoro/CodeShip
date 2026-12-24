@@ -99,6 +99,8 @@ describe("embeddedScripts", () => {
     [`sh --rcfile /dev/null -c 'echo SCRIPT'`, "shellscript", "echo SCRIPT"],
     [`fish -c -e "python3 -c 'print(1)'"`, "fish", "-e"],
     [`python3 -c 'print(1)'`, "python", "print(1)"],
+    [`x=$(python3 -c 'print(1)')`, "python", "print(1)"],
+    [`timeout 60 python3 -c 'print(1)'`, "python", "print(1)"],
     [`py -3 -c 'print(1)'`, "python", "print(1)"],
     [`"C:\\Program Files\\Python312\\python.exe" -c 'print(1)'`, "python", "print(1)"],
     [`node --eval "process.exit(0)"`, "javascript", "process.exit(0)"],
@@ -161,6 +163,8 @@ describe("embeddedScripts", () => {
     [`psql app <<'EOF'\nselect 1;\nEOF`, "sql", "select 1;\n"],
     [`echo "$(node -e 'console.log(1)')"`, "javascript", "console.log(1)"],
     [`python3 <<< 'print(1)'`, "python", "print(1)"],
+    [`eval 'git status'`, "shellscript", "git status"],
+    [`bash <<-EOF\n\techo \\$HOME\n\tEOF`, "shellscript", "echo $HOME\n"],
   ])("finds the inline script in %s", (command, language, script) => {
     expect(scriptsOf(command)).toEqual([[language, script, expect.any(String)]]);
   });
@@ -251,6 +255,7 @@ describe("embeddedScripts", () => {
       "a shell with a GNU long option after -c",
       `bash -c --rcfile /dev/null "python3 -c 'print(1)'"`,
     ],
+    ["a heredoc whose place an escape in backticks hides", "echo `sh <<E\necho \\$HOME\nE\n`"],
     ["a heredoc `cat` sends to stdout while stderr goes to a file", `cat 2>log.ts <<'EOF'\nx\nEOF`],
   ])("finds nothing for %s", (_case, command) => {
     expect(scriptsOf(command)).toEqual([]);

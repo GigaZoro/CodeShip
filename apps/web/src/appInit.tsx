@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import { startThreadOutboxDelivery } from "./threadOutboxDelivery";
 import {
@@ -206,7 +207,7 @@ function startDocumentTitle(router: AppRouter): void {
           appAtomRegistry.get(primaryServerConfigAtom)?.environment.serverVersion ?? null,
       }),
       projectTitle: project?.title ?? null,
-      threadTitle: thread?.title ?? null,
+      threadTitle: thread ? threadDisplayTitle(thread) : null,
       needsYouCount: appAtomRegistry.get(environmentThreadShells.needsYouThreadsAtom).threads
         .length,
       ...(getClientSettings().screenReaderWindowTitle && {

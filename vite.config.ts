@@ -60,6 +60,11 @@ const RESTRICTED_IMPORT_PATHS = [
     message:
       "Use RefreshControl from src/components/ui/RefreshControl: Android bottom sheets own the pull at the top, so it steps aside there.",
   },
+  {
+    name: "unbash",
+    message:
+      "Read shell commands through @t3tools/shared/shellScript. The parser's lazy fields and separate error lists make a second reader miss commands.",
+  },
 ];
 
 const RESTRICTED_UI_VARIANT_PATTERNS = [
@@ -390,12 +395,20 @@ export default defineConfig({
         rules: { "t3code/no-sparkles-icon": "error" },
       },
       {
+        files: ["apps/web/src/**", "apps/mobile/src/**", "packages/client-runtime/src/**"],
+        excludeFiles: ["**/*.test.{ts,tsx}"],
+        rules: { "t3code/no-stored-thread-title": "error" },
+      },
+      {
         files: ["apps/web/**/*.test.{ts,tsx}"],
         rules: { "t3code/require-disposable-render": "error" },
       },
       {
         files: ["apps/web/src/**/*.browser.test.{ts,tsx}"],
-        rules: { "t3code/no-frame-waits-in-browser-tests": "error" },
+        rules: {
+          "t3code/no-frame-waits-in-browser-tests": "error",
+          "t3code/no-unwaited-element-in-fake-environment-tests": "error",
+        },
       },
       {
         files: ["apps/web/src/**"],
@@ -426,6 +439,18 @@ export default defineConfig({
         // The rule skips provider code and tests itself; see its PROVIDER_CODE_PATH.
         files: ["apps/{server,web,mobile,desktop}/src/**", "packages/**/src/**"],
         rules: { "t3code/no-provider-driver-branching": "error" },
+      },
+      {
+        // A t3 command under cli/ runs in a process of its own, where a slow disk holds up nobody else.
+        files: ["apps/server/src/**", "packages/**/src/**"],
+        excludeFiles: [
+          "apps/server/src/cli/**",
+          "packages/provider-testing/**",
+          "**/*.{test,spec,testkit}.{ts,tsx}",
+          "**/{test,tests,testkit,testing,testUtils,testFixtures,fixtures}/**",
+          "**/*TestHarness.ts",
+        ],
+        rules: { "t3code/no-sync-disk-io-in-server": "error" },
       },
       {
         files: ["packages/client-runtime/src/state/**", "apps/{web,mobile,desktop}/src/**"],
@@ -628,6 +653,11 @@ export default defineConfig({
         },
       },
       {
+        // The one reader of shell commands, and the test that compares it with the parser's nodes.
+        files: ["packages/shared/src/shellScript.ts", "packages/shared/src/shellScript.test.ts"],
+        rules: { "eslint/no-restricted-imports": "off" },
+      },
+      {
         files: ["apps/mobile/src/**"],
         rules: {
           "t3code/no-mobile-uniwind-theme-escape-hatches": "error",
@@ -656,6 +686,11 @@ export default defineConfig({
           "**/*.{test,spec}.{ts,tsx,js,jsx,mts,cts,mjs,cjs}",
         ],
         rules: { "t3code/no-raw-resize-observer": "error" },
+      },
+      {
+        // These run the whole app with its default shortcuts, on Macs and on Linux. Tests in src set their own.
+        files: ["scripts/scenarios/**", "apps/web/test/**"],
+        rules: { "t3code/no-control-only-shortcut": "error" },
       },
       {
         files: ["apps/web/src/**"],

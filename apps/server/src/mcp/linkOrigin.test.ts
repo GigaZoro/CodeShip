@@ -32,7 +32,7 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import * as ServerConfig from "../config.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import { layerEnvironmentAuth } from "../peer/PeerLinks.testkit.ts";
+import { layerEnvironmentAuth, layerNoPushPoll } from "../peer/PeerLinks.testkit.ts";
 import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -58,6 +58,7 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
+import * as IncidentFixes from "../monitoring/IncidentFixes.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as ThreadSearch from "../orchestration-v2/ThreadSearch.ts";
@@ -135,6 +136,22 @@ const layerLaunches = Layer.effect(
 
 let linksEnabled = true;
 
+let reviewPolls = 0;
+/** The real threads, counting how often the push poll asks for running reviews. */
+const layerCountedThreads = Layer.effect(
+  ThreadManagement.ThreadManagementService,
+  ThreadManagement.ThreadManagementService.pipe(
+    Effect.map((threads) => ({
+      ...threads,
+      listActiveReviewTasks: () =>
+        Effect.suspend(() => {
+          reviewPolls += 1;
+          return threads.listActiveReviewTasks();
+        }),
+    })),
+  ),
+);
+
 const layerTools = Layer.mergeAll(
   McpHttpServer.layerOrchestratorToolkit,
   McpHttpServer.layerThreadToolkit,
@@ -143,6 +160,9 @@ const layerTools = Layer.mergeAll(
   Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
   Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
   Layer.provide(layerLaunches),
+  Layer.provide(layerCountedThreads),
+  Layer.provide(layerNoPushPoll),
+  Layer.provide(Layer.mock(IncidentFixes.IncidentFixes)({})),
   Layer.provideMerge(SettlementRequests.layer),
   Layer.provideMerge(AuthSessions.layer),
   Layer.provide(NodeCrypto.layer),
@@ -624,6 +644,8 @@ it.layer(Layer.provideMerge(layerTools, layerOrchestration))("work a link starts
         assert.equal(result.isError, false);
         assert.equal((yield* projections.getThreadShell(thread))?.title, title);
       }
+      // A 15 s poll left on would have run 120,960 times in these three weeks.
+      assert.equal(reviewPolls, 0);
     }).pipe(Effect.provide(layerEnvironmentAuth("t3-link-origin-renewal-"))),
   );
 

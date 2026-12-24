@@ -200,6 +200,7 @@ export function decideGuestShareCommand(input: {
             settledOverride: null,
             settledAt: null,
             settledReason: null,
+            parkedWork: null,
             unsettledAt: now,
             updatedAt: now,
           })

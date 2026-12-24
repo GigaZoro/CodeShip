@@ -12,6 +12,7 @@ import {
   isCancellablePureCheckCommand,
   isStrictAncestor,
   pushedPast,
+  strictAncestorStatus,
   type SupersededHeadGit,
 } from "./supersededHead.ts";
 
@@ -395,6 +396,24 @@ describe("isStrictAncestor", () => {
         assert.isFalse(yield* isStrictAncestor(checkout.read, second, first));
         assert.isFalse(yield* isStrictAncestor(checkout.read, first, first));
         assert.isFalse(yield* isStrictAncestor(checkout.read, first, diverged));
+
+        assert.strictEqual(yield* strictAncestorStatus(checkout.read, first, second), "ancestor");
+        assert.strictEqual(
+          yield* strictAncestorStatus(checkout.read, first, diverged),
+          "not-ancestor",
+        );
+        assert.strictEqual(
+          yield* strictAncestorStatus(() => Effect.succeed(null), "1".repeat(40), "2".repeat(40)),
+          "error",
+        );
+        assert.strictEqual(
+          yield* strictAncestorStatus(
+            () => Effect.succeed({ exitCode: 128, stdout: "" }),
+            "1".repeat(40),
+            "2".repeat(40),
+          ),
+          "error",
+        );
       }),
   );
 });
@@ -448,6 +467,7 @@ describe("isCancellablePureCheckCommand", () => {
     "$(echo vp) test",
     'vp test "$(git push)"',
     "vp test\ngit push",
+    String.raw`vp test $'\'' && git push #\'`,
     "vp run dev",
     "vp fmt",
   ])("rejects non-pure, compound, mutating, or wrapped command: %s", (command) => {

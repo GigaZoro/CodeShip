@@ -4,6 +4,11 @@ import {
   type ScopedSettingsPatch,
 } from "./scopedSettings";
 import type { ProjectScopedServerSettingKey } from "@t3tools/contracts";
+import {
+  isDefaultThreadDetailsVisibility,
+  resolveThreadDetailsVisibility,
+  RESET_THREAD_DETAILS_ITEMS,
+} from "../chat/threadDetailsItems";
 import type { SettingsPath } from "./settingsSearch";
 import type {
   BackgroundActivityProfile,
@@ -15,11 +20,7 @@ import type {
   SidebarProjectGroupingMode,
   UnifiedSettings,
 } from "@t3tools/contracts";
-import {
-  DEFAULT_UNIFIED_SETTINGS,
-  MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
-  MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS,
-} from "@t3tools/contracts/settings";
+import { DEFAULT_UNIFIED_SETTINGS, globalIdleCompaction } from "@t3tools/contracts/settings";
 import {
   getBackgroundActivityBaseProfile,
   getBackgroundActivityPresetSettings,
@@ -366,8 +367,13 @@ const BROWSER_DEFAULT_KEYS = [
   "browserAutoShowFloatingPreview",
 ] as const satisfies ReadonlyArray<RestorableKey>;
 
-/** Every setting a reset restores, by the page that shows it. Theme lives in local storage and is handled apart. */
-const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
+const DEFAULT_IDLE_COMPACTION = globalIdleCompaction(DEFAULT_UNIFIED_SETTINGS);
+
+/**
+ * Every setting a reset restores, by the page that shows it. Theme lives in local storage and is handled apart.
+ * Rules for what is deleted and when a chat settles or parks stay out: Undo cannot bring back what they end.
+ */
+export const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/appearance", msg("Contrast"), ["appearanceContrast"]),
   restorable("/settings/appearance", msg("Glass opacity"), ["glassOpacity"]),
   restorable("/settings/chat", msg("Diff colors"), ["diffColorScheme"]),
@@ -412,7 +418,6 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
     "confirmTerminalClose",
   ]),
   restorable("/settings/maintenance", msg("Workflows"), ["workflowsEnabled"]),
-  restorable("/settings/maintenance", msg("Skipped runs kept"), ["workflowSkippedRunsKept"]),
   restorable("/settings/maintenance", msg("Agent feedback"), ["agentFeedback"]),
   restorable("/settings/keybindings", msg("Quit shortcut"), ["confirmQuit"]),
   restorable("/settings/keybindings", msg("Keep running in the tray"), ["closeWindowToTray"]),
@@ -426,23 +431,6 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   restorable("/settings/chat", msg("Show skills in slash menu"), ["showSkillsInSlashMenu"]),
   restorable("/settings/chat", msg("Rich text composer"), ["composerRichTextEnabled"]),
   restorable("/settings/chat", msg("Follow-up behavior"), ["followUpBehavior"]),
-  restorable("/settings/threads", msg("Auto-settle inactive threads"), [
-    "sidebarAutoSettleAfterDays",
-  ]),
-  restorable("/settings/threads", msg("Auto-settle finished threads whose work landed"), [
-    "sidebarAutoSettleIdleLandedHours",
-  ]),
-  restorable("/settings/threads", msg("Park idle worktree threads"), ["sidebarAutoParkIdleHours"]),
-  restorable("/settings/threads", msg("Keep threads with a PR"), [
-    "sidebarAutoSettleKeepPullRequests",
-  ]),
-  restorable("/settings/threads", msg("Open a PR for unmerged work"), [
-    "sidebarAutoSettleOpensPullRequests",
-  ]),
-  restorable("/settings/threads", msg("Auto-settle finished threads an agent started"), [
-    "sidebarAutoSettleScheduledThreads",
-  ]),
-  restorable("/settings/threads", msg("Auto-settle merged threads"), ["sidebarAutoSettleOnMerge"]),
   restorable("/settings/threads", msg("When a thread hits a usage limit"), [
     "autoResumeLimitedThreads",
     "snoozeLimitedThreads",
@@ -507,6 +495,120 @@ const RESTORABLE_SETTINGS: ReadonlyArray<RestorableSettings> = [
   },
   restorable("/settings/browser", msg("Agent browser access"), ["enableAgentBrowserAccess"]),
   restorable("/settings/browser", msg("Agent terminal access"), ["agentTerminalAccess"]),
+  restorable("/settings/general", msg("Language"), ["language"]),
+  {
+    page: "/settings/general",
+    label: msg("Group threads"),
+    keys: ["sidebarGroupByProject"],
+    changedLabels: (settings) =>
+      settings.sidebarGroupByProject === true ? [t("Group threads")] : [],
+    patch: () => ({ sidebarGroupByProject: false }),
+  },
+  restorable("/settings/general", msg("Group threads by machine"), ["sidebarGroupByMachine"]),
+  restorable("/settings/general", msg("Two-line folder rows"), ["boringSidebarMultilineRows"]),
+  restorable("/settings/general", msg("Show new scheduled tasks in"), [
+    "scheduledTaskDefaultPlacement",
+  ]),
+  restorable("/settings/appearance", msg("Font smoothing"), ["fontSmoothing"]),
+  restorable("/settings/chat", msg("Tool calls in chat"), ["toolCallVisibility"]),
+  {
+    page: "/settings/chat",
+    label: msg("Thread details"),
+    keys: ["threadDetailsItems"],
+    changedLabels: (settings) =>
+      isDefaultThreadDetailsVisibility(resolveThreadDetailsVisibility(settings))
+        ? []
+        : [t("Thread details")],
+    patch: () => RESET_THREAD_DETAILS_ITEMS,
+  },
+  restorable("/settings/chat", msg("Screen reader announcements"), ["screenReaderAnnouncements"]),
+  restorable("/settings/chat", msg("Screen reader window title"), ["screenReaderWindowTitle"]),
+  restorable("/settings/chat", msg("Suggest next prompt"), ["promptSuggestionsEnabled"]),
+  restorable("/settings/chat", msg("Window capture"), [
+    "snapShotEnabled",
+    "snapShotIncludeAccessibility",
+    "snapShotShortcut",
+    "snapShotPlaySound",
+    "snapShotSound",
+    "snapShotFlash",
+    "snapShotAnimations",
+  ]),
+  restorable("/settings/threads", msg("Permissions"), ["defaultRuntimeMode"]),
+  restorable("/settings/threads", msg("Mark stalled threads"), ["stalledThreadAfterMinutes"]),
+  {
+    page: "/settings/threads",
+    keys: ["idleCompaction", "compactIdleThreads"],
+    label: msg("Compact idle threads"),
+    changedLabels: (settings) =>
+      globalIdleCompaction(settings) === DEFAULT_IDLE_COMPACTION
+        ? []
+        : [t(msg("Compact idle threads"))],
+    // Each server gets the field it reads when the patch is planned.
+    patch: () => ({ idleCompaction: DEFAULT_IDLE_COMPACTION }),
+  },
+  restorable("/settings/maintenance", msg("Keep awake while agents work"), [
+    "keepAwakeWhileAgentsWork",
+  ]),
+  restorable("/settings/maintenance", msg("Memory limits for automated starts"), [
+    "automatedStartMemoryGuard",
+  ]),
+  restorable("/settings/source-control", msg("Worktree location"), ["worktreesDirectory"]),
+  restorable("/settings/source-control", msg("Fast worktree checkout"), ["fastWorktreeCheckout"]),
+  restorable("/settings/source-control", msg("Submodules"), ["worktreeSubmodules"]),
+  restorable("/settings/source-control", msg("Automatically pull"), ["defaultAutoPull"]),
+  restorable("/settings/source-control", msg("Worktree branch naming"), [
+    "branchNamingMode",
+    "branchNamePrefix",
+    "branchNameInstructions",
+  ]),
+  restorable("/settings/source-control", msg("Remove agent credits when merging"), [
+    "removeAgentCreditsOnMerge",
+  ]),
+  restorable("/settings/source-control", msg("Default merge method"), ["pullRequestMergeMethod"]),
+  restorable("/settings/source-control", msg("Commit and pull request writing"), [
+    "sourceControlWritingStyle",
+  ]),
+  restorable("/settings/source-control", msg("Review guides (beta)"), ["reviewGuidesEnabled"]),
+  restorable("/settings/source-control", msg("Review guide instructions"), [
+    "reviewGuideInstructions",
+  ]),
+  {
+    page: "/settings/providers",
+    label: msg("Delegated tasks"),
+    keys: ["delegatedTaskModelSelections"],
+    changedLabels: (settings) =>
+      Object.values(settings.delegatedTaskModelSelections).some((selection) => selection !== null)
+        ? [t("Delegated tasks")]
+        : [],
+    // Each role clears by name: the server merges this record, so an empty one changes nothing.
+    patch: (settings) => ({
+      delegatedTaskModelSelections: Object.fromEntries(
+        Object.keys(settings.delegatedTaskModelSelections).map((role) => [role, null]),
+      ),
+    }),
+  },
+  restorable("/settings/browser", msg("Use devices"), ["enableDeviceSupport"]),
+  restorable("/settings/browser", msg("Agents can use devices"), ["enableAgentDeviceAccess"]),
+  restorable("/settings/browser", msg("Simlock device hosts (alpha)"), [
+    "simlockDeviceHostsEnabled",
+  ]),
+  restorable("/settings/voice", msg("Dictation shortcut"), ["voiceShortcutMode"]),
+  restorable("/settings/voice", msg("Transcription language"), [
+    "speechLanguage",
+    "speechTranslateToEnglish",
+  ]),
+  restorable("/settings/voice", msg("Silence filtering"), ["speechSilenceFiltering"]),
+  restorable("/settings/voice", msg("Remove filler words"), ["speechRemoveFillerWords"]),
+  restorable("/settings/voice", msg("Streaming transcription"), ["speechStreaming"]),
+  restorable("/settings/voice", msg("Transcription hardware and model unloading"), [
+    "speechAcceleration",
+    "speechModelUnloadTimeout",
+  ]),
+  restorable("/settings/voice", msg("Clean up transcripts"), [
+    "speechPostProcessingPrompt",
+    "speechPostProcessingModelSelection",
+  ]),
+  restorable("/settings/voice", msg("Correction cue"), ["speechCorrectionWord"]),
 ];
 
 /**
@@ -589,74 +691,4 @@ export function projectScopedRestorePlan(
     ...deviceEntries.map((entry) => entryPatch(entry, settings)),
   ) as ScopedSettingsPatch;
   return { labels, clearKeys, devicePatch };
-}
-
-/**
- * Saving a shorter age settles threads at once, so typing stays in `draft` until the edit is
- * finished. `pending` is the submission in flight; `saved` is the only value a draft falls back to.
- */
-export interface AutoSettleDaysField {
-  readonly saved: number;
-  readonly draft: string;
-  readonly dirty: boolean;
-  readonly pending: number | null;
-  readonly revision: number;
-}
-
-export function autoSettleDaysField(saved: number): AutoSettleDaysField {
-  return { saved, draft: String(saved), dirty: false, pending: null, revision: 0 };
-}
-
-export function syncAutoSettleDaysField(
-  field: AutoSettleDaysField,
-  saved: number,
-): AutoSettleDaysField {
-  // An earlier save can be confirmed while a later one is still in flight.
-  const pending = field.pending === saved ? null : field.pending;
-  if (field.saved === saved && pending === field.pending) return field;
-  return {
-    ...field,
-    saved,
-    pending,
-    draft: field.dirty ? field.draft : String(pending ?? saved),
-  };
-}
-
-export function editAutoSettleDaysField(
-  field: AutoSettleDaysField,
-  draft: string,
-): AutoSettleDaysField {
-  return { ...field, draft, dirty: true };
-}
-
-export function cancelAutoSettleDaysField(field: AutoSettleDaysField): AutoSettleDaysField {
-  return { ...field, draft: String(field.pending ?? field.saved), dirty: false };
-}
-
-export function commitAutoSettleDaysField(field: AutoSettleDaysField): {
-  readonly field: AutoSettleDaysField;
-  readonly submit: number | null;
-} {
-  const current = field.pending ?? field.saved;
-  const days = field.draft.trim() === "" ? Number.NaN : Number(field.draft);
-  if (
-    !Number.isInteger(days) ||
-    days < MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS ||
-    days > MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS
-  ) {
-    return { field: { ...field, draft: String(current), dirty: false }, submit: null };
-  }
-  const settled = { ...field, draft: String(days), dirty: false };
-  // An edit ending on the saved value is sent again: a save can land on the shown environment
-  // and fail on another, and retyping the number is how it is retried.
-  if (!field.dirty || days === field.pending) return { field: settled, submit: null };
-  return { field: { ...settled, pending: days, revision: field.revision + 1 }, submit: days };
-}
-
-export function failAutoSettleDaysField(
-  field: AutoSettleDaysField,
-  revision: number,
-): AutoSettleDaysField {
-  if (field.revision !== revision) return field;
-  return { ...field, pending: null, draft: field.dirty ? field.draft : String(field.saved) };
 }

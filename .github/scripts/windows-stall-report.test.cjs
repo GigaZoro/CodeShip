@@ -58,7 +58,7 @@ test("the report publishes bounded diagnostics from the default and outlier wind
         ...process.env,
         RUNNER_TEMP: root,
         GITHUB_STEP_SUMMARY: summary,
-        T3_TEST_WINDOWS_JOB_START: String(started),
+        T3_CI_WINDOWS_JOB_START: String(started),
         T3_WINDOWS_DIAGNOSTICS_CLOCK: "fixture clock",
       },
       encoding: "utf8",

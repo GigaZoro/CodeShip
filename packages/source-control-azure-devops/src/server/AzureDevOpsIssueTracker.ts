@@ -70,6 +70,8 @@ const VIEWER_PERMISSIONS: IssueViewerPermissions = {
 
 const REST_API_VERSION = "7.1";
 const PAGE_SIZE = 100;
+/** Queue wait included; under the service's link deadline, so the failure names Azure DevOps. */
+const LINK_TIMEOUT_MS = 15_000;
 const CLOSED_STATES_TTL = Duration.minutes(10);
 /** Updates are read a page per `az` process, oldest first, so a long history is bounded. */
 const UPDATE_PAGE_LIMIT = 5;
@@ -196,6 +198,8 @@ function reasonFor(error: AzureDevOpsCli.AzureDevOpsCliError): IssueTrackerError
       return "unauthenticated";
     case "AzureDevOpsCliRateLimitError":
       return "rate-limited";
+    case "AzureDevOpsCliTimeoutError":
+      return "timed-out";
     case "AzureDevOpsPullRequestNotFoundError":
       return "not-found";
     default:
@@ -258,12 +262,14 @@ export const make: Effect.Effect<
     readonly operation: string;
     readonly args: ReadonlyArray<string>;
     readonly stdin?: string | undefined;
+    readonly totalTimeoutMs?: number | undefined;
   }) =>
     azure
       .execute({
         cwd: input.cwd,
         args: [...input.args, "--only-show-errors", "--output", "json"],
         ...(input.stdin === undefined ? {} : { stdin: input.stdin }),
+        ...(input.totalTimeoutMs === undefined ? {} : { totalTimeoutMs: input.totalTimeoutMs }),
       })
       .pipe(
         Effect.map((result) => result.stdout.trim()),
@@ -275,6 +281,7 @@ export const make: Effect.Effect<
     readonly operation: string;
     readonly args: ReadonlyArray<string>;
     readonly stdin?: string | undefined;
+    readonly totalTimeoutMs?: number | undefined;
     readonly decode: (raw: string) => Result.Result<A, unknown>;
   }): Effect.Effect<A, IssueTrackerError> =>
     run(input).pipe(
@@ -385,6 +392,8 @@ export const make: Effect.Effect<
     readonly project: string;
     readonly number: number;
     readonly closed: ClosedStates;
+    readonly expand?: "relations" | "none";
+    readonly totalTimeoutMs?: number;
   }): Effect.Effect<AzureDevOpsWorkItem, IssueTrackerError> =>
     read({
       cwd: input.cwd,
@@ -400,8 +409,9 @@ export const make: Effect.Effect<
         "--id",
         String(input.number),
         "--expand",
-        "relations",
+        input.expand ?? "relations",
       ],
+      totalTimeoutMs: input.totalTimeoutMs,
       decode: (raw) => decodeWorkItemJson(raw, input.closed),
     }).pipe(
       Effect.filterOrFail(
@@ -728,6 +738,22 @@ export const make: Effect.Effect<
             ),
           ),
         ),
+      ),
+
+    getIssueLink: (input) =>
+      target("getIssueLink", input).pipe(
+        Effect.flatMap((scope) =>
+          workItem({
+            ...scope,
+            cwd: input.cwd,
+            operation: "getIssueLink",
+            // Only the state category needs the project's closed states, and a link has none.
+            closed: new Set(),
+            expand: "none",
+            totalTimeoutMs: LINK_TIMEOUT_MS,
+          }),
+        ),
+        Effect.map(({ title, url, displayKey }) => ({ title, url, displayKey })),
       ),
 
     getComments: (input) =>

@@ -51,7 +51,11 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import { vi } from "vite-plus/test";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
-import { HERE_ENVIRONMENT_ID, layerSharedTaskDependencies } from "./sharedTaskTestLayers.ts";
+import {
+  HERE_ENVIRONMENT_ID,
+  layerSharedTaskDependencies,
+  finishedRuns,
+} from "./sharedTaskTestLayers.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
@@ -1771,38 +1775,93 @@ it.effect.each([
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+const FOUND_NO_WORK = {
+  outcome: "skip",
+  failure: null,
+  exitCode: 10,
+  detail: "Nothing new",
+} as const;
+const FOUND_WORK = { outcome: "run", failure: null, exitCode: 0, detail: null } as const;
+
+/** Lets a daily task with a check come due once, on a machine short of accounts or memory. */
+const checkedTaskComesDue = (
+  check: typeof FOUND_NO_WORK | typeof FOUND_WORK,
+  short: {
+    readonly accounts?: Layer.Layer<never>;
+    readonly memory?: Layer.Layer<MemoryAdmission.MemoryAdmission>;
+  },
+) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(
+      DateTime.toEpochMillis(
+        DateTime.makeZonedUnsafe(
+          { year: 2026, month: 11, day: 10, hour: 6, minute: 59, second: 0, millisecond: 0 },
+          { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+        ),
+      ),
+    );
+    const launched = yield* Ref.make(0);
+    const checks = yield* Ref.make(0);
+    const layer = runHistoryLayer(
+      () =>
+        Ref.update(launched, (count) => count + 1).pipe(
+          Effect.as({ threadId: ThreadId.make("thread-checked"), resumed: false } as never),
+        ),
+      short.accounts,
+      short.memory,
+      layerSharedTaskDependencies(
+        [
+          {
+            id: "project-run-history",
+            title: "Run history",
+            workspaceRoot: "/work/run-history",
+            canonicalKey: null,
+          },
+        ],
+        undefined,
+        Layer.mock(RunConditionCheck.RunConditionCheck)({
+          run: () => Ref.update(checks, (count) => count + 1).pipe(Effect.as(check)),
+        }),
+      ),
+    );
+    return yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Checked", { runCondition: { command: "node ~/check.mjs" } }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const movedOn = yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) =>
+          tasks.some(
+            (entry) =>
+              entry.id === task.id &&
+              entry.nextRunAt !== task.nextRunAt &&
+              entry.runCheckStartedAt == null,
+          ),
+        ),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("90 seconds");
+      yield* Fiber.join(movedOn);
+      return {
+        runs: (yield* service.listRuns({ id: task.id })).runs,
+        checks: yield* Ref.get(checks),
+        launched: yield* Ref.get(launched),
+      };
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory));
+
 // The check needs no model, so a task out of usage still answers it and is judged by it.
 it.effect.each([
-  {
-    answer: "found no work",
-    check: { outcome: "skip", failure: null, exitCode: 10, detail: "Nothing new" },
-    skipReason: "no_work",
-  },
-  {
-    answer: "found work",
-    check: { outcome: "run", failure: null, exitCode: 0, detail: null },
-    skipReason: "usage_limited",
-  },
+  { answer: "found no work", check: FOUND_NO_WORK, skipReason: "no_work" },
+  { answer: "found work", check: FOUND_WORK, skipReason: "usage_limited" },
 ] as const)(
   "a task out of usage still runs its check and records the check that $answer",
   ({ check, skipReason }) =>
     Effect.gen(function* () {
-      yield* TestClock.setTime(
-        DateTime.toEpochMillis(
-          DateTime.makeZonedUnsafe(
-            { year: 2026, month: 11, day: 10, hour: 6, minute: 59, second: 0, millisecond: 0 },
-            { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
-          ),
-        ),
-      );
-      const launched = yield* Ref.make(0);
-      const checks = yield* Ref.make(0);
-      const layer = runHistoryLayer(
-        () =>
-          Ref.update(launched, (count) => count + 1).pipe(
-            Effect.as({ threadId: ThreadId.make("thread-checked"), resumed: false } as never),
-          ),
-        Layer.mock(AccountRouting.AccountRouting)({
+      const { runs, checks, launched } = yield* checkedTaskComesDue(check, {
+        accounts: Layer.mock(AccountRouting.AccountRouting)({
           scheduledRunBlock: () =>
             Effect.succeed({
               driver: ProviderDriverKind.make("claude"),
@@ -1811,48 +1870,62 @@ it.effect.each([
             }),
           failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
         }),
-        MemoryAdmission.layerTest(),
-        layerSharedTaskDependencies(
-          [
-            {
-              id: "project-run-history",
-              title: "Run history",
-              workspaceRoot: "/work/run-history",
-              canonicalKey: null,
-            },
-          ],
-          undefined,
-          Layer.mock(RunConditionCheck.RunConditionCheck)({
-            run: () => Ref.update(checks, (count) => count + 1).pipe(Effect.as(check)),
-          }),
-        ),
-      );
-      yield* Effect.gen(function* () {
-        const service = yield* ScheduledTaskService.ScheduledTaskService;
-        const { task } = yield* service.upsert(
-          yield* historyTask("Checked", { runCondition: { command: "node ~/check.mjs" } }),
-          ScheduledTaskService.CHANGED_IN_APP,
-        );
-        const movedOn = yield* service.subscribeList().pipe(
-          Stream.filter(({ tasks }) =>
-            tasks.some(
-              (entry) =>
-                entry.id === task.id &&
-                entry.nextRunAt !== task.nextRunAt &&
-                entry.runCheckStartedAt == null,
-            ),
-          ),
-          Stream.runHead,
-          Effect.forkChild,
-        );
-        yield* TestClock.adjust("90 seconds");
-        yield* Fiber.join(movedOn);
-        expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
-          { outcome: "skipped", skipReason, check },
-        ]);
-        expect([yield* Ref.get(checks), yield* Ref.get(launched)]).toEqual([1, 0]);
-      }).pipe(Effect.provide(layer));
-    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+      });
+      expect(runs).toMatchObject([{ outcome: "skipped", skipReason, check }]);
+      expect([checks, launched]).toEqual([1, 0]);
+    }),
+);
+
+const macMemory = (pressure: "warn" | "critical") =>
+  ({ kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure }) as const;
+const fullCompressor = (pressure: "normal" | "critical") =>
+  ({
+    kind: "compressor",
+    totalBytes: 24 * 1024 ** 3,
+    compressorBytes: 10 * 1024 ** 3,
+    compressorShareLimit: 0.35,
+    pressure,
+  }) as const;
+const linuxMemory = {
+  kind: "available",
+  totalBytes: 8 * 1024 ** 3,
+  availableBytes: 1024 ** 3,
+  reserveBytes: 2 * 1024 ** 3,
+} as const;
+
+// The check may be what frees the machine, as Machine health's is, so only the chat waits.
+it.effect.each([
+  { reading: "a pressure warning", memory: macMemory("warn") },
+  { reading: "a full compressor", memory: fullCompressor("normal") },
+  { reading: "little available memory", memory: linuxMemory },
+])("a task still runs its check under $reading, and only its chat is refused", ({ memory }) =>
+  Effect.gen(function* () {
+    const short = { memory: MemoryAdmission.layerTest(memory) };
+    const idle = yield* checkedTaskComesDue(FOUND_NO_WORK, short);
+    expect(idle.runs).toMatchObject([
+      { outcome: "skipped", skipReason: "no_work", check: FOUND_NO_WORK },
+    ]);
+    expect([idle.checks, idle.launched]).toEqual([1, 0]);
+
+    const needed = yield* checkedTaskComesDue(FOUND_WORK, short);
+    expect(needed.runs).toMatchObject([
+      { outcome: "skipped", skipReason: "memory", check: FOUND_WORK, memory },
+    ]);
+    expect([needed.checks, needed.launched]).toEqual([1, 0]);
+  }),
+);
+
+it.effect.each([
+  { reading: "pressure alone", memory: macMemory("critical") },
+  { reading: "a full compressor", memory: fullCompressor("critical") },
+])("critical memory pressure, read as $reading, holds the check back too", ({ memory }) =>
+  Effect.gen(function* () {
+    const { runs, checks, launched } = yield* checkedTaskComesDue(FOUND_WORK, {
+      memory: MemoryAdmission.layerTest(memory),
+    });
+    expect(runs).toMatchObject([{ outcome: "skipped", skipReason: "memory", check: null, memory }]);
+    expect([checks, launched]).toEqual([0, 0]);
+  }),
 );
 
 it.effect.each([
@@ -2438,6 +2511,156 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect.each(["memory", "disk_full"] as const)(
+  "a daily run refused a seat and then for %s starts the same day, in its first place",
+  (second) =>
+    Effect.gen(function* () {
+      const due = DateTime.makeZonedUnsafe(
+        { year: 2026, month: 11, day: 10, hour: 7, minute: 0, second: 0, millisecond: 0 },
+        { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+      );
+      yield* TestClock.setTime(DateTime.toEpochMillis(due) - 60_000);
+      const refusal = yield* Ref.make<"repo_capacity" | "memory" | "disk_full" | null>(
+        "repo_capacity",
+      );
+      const launched = yield* Ref.make<ReadonlyArray<string>>([]);
+      const layer = runHistoryLayer(
+        (input) =>
+          Ref.update(launched, (titles) => [...titles, input.title]).pipe(
+            Effect.as({ threadId: ThreadId.make("thread-seat"), resumed: false } as never),
+          ),
+        Layer.empty,
+        Layer.mock(MemoryAdmission.MemoryAdmission)({
+          shortage: Ref.get(refusal).pipe(
+            Effect.map((reason) =>
+              reason === "memory"
+                ? ({ kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" } as const)
+                : null,
+            ),
+          ),
+          largestHolder: Effect.succeed(null),
+        }),
+        layerSharedTaskDependencies(),
+        Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+        RepoConcurrencyAdmission.layerTest(({ projectId }) =>
+          Ref.get(refusal).pipe(
+            Effect.map((reason) => ({
+              allowed: reason === null,
+              activeCount: 0,
+              requestedCount: 1,
+              limit: 1,
+              repoKey: projectId,
+              breakdown: [],
+              ...(reason === "disk_full" && {
+                diskShortage: { volume: "worktree" as const, freeBytes: 1234 },
+              }),
+            })),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const sql = yield* SqlClient.SqlClient;
+        const {
+          task: { id },
+        } = yield* service.upsert(
+          yield* historyTask("Daily", { threadMode: "new_thread" }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const wait = sql`SELECT repo_wait_since, repo_wait_key FROM scheduled_tasks WHERE task_id = ${id}`;
+
+        yield* TestClock.adjust("65 seconds");
+        expect((yield* service.listRuns({ id })).runs[0]?.skipReason).toBe("repo_capacity");
+        yield* Ref.set(refusal, second);
+        yield* TestClock.adjust("125 seconds");
+        expect((yield* service.listRuns({ id })).runs[0]?.skipReason).toBe(second);
+        // It keeps its place in line, but holds no seat it could not use.
+        expect(yield* wait).toEqual([
+          { repo_wait_since: DateTime.formatIso(DateTime.toUtc(due)), repo_wait_key: null },
+        ]);
+
+        yield* Ref.set(refusal, null);
+        yield* service.upsert(
+          yield* historyTask("Newer", {
+            schedule: { type: "interval", everyMs: 60_000 },
+            threadMode: "new_thread",
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* TestClock.adjust("70 seconds");
+        expect(yield* Ref.get(launched)).toContain("Newer");
+
+        yield* TestClock.adjust("5 minutes");
+        expect((yield* Ref.get(launched)).filter((title) => title === "Daily")).toEqual(["Daily"]);
+        expect(yield* wait).toEqual([{ repo_wait_since: null, repo_wait_key: null }]);
+        expect((yield* service.list()).tasks.find((task) => task.id === id)?.nextRunAt).toBe(
+          DateTime.formatIso(DateTime.toUtc(DateTime.add(due, { days: 1 }))),
+        );
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each([
+  {
+    name: "a daily task",
+    schedule: { type: "fixed_time", timeOfDay: "07:00" },
+    retryMs: 5 * 60_000,
+  },
+  {
+    name: "a 3-hour interval",
+    schedule: { type: "interval", everyMs: 3 * 60 * 60_000 },
+    retryMs: 5 * 60_000,
+  },
+  {
+    name: "a 1-minute interval",
+    schedule: { type: "interval", everyMs: 60_000 },
+    retryMs: 60_000,
+  },
+])("$name refused for memory tries again at the sooner of a retry and its next time", (example) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-12-07T12:00:00.000Z"));
+    const shortage = yield* Ref.make<MemoryShortage | null>({
+      kind: "pressure",
+      totalBytes: 24 * 1024 ** 3,
+      pressure: "warn",
+    });
+    const launched = yield* Ref.make(0);
+    const layer = runHistoryLayer(
+      () =>
+        Ref.update(launched, (count) => count + 1).pipe(
+          Effect.as({ threadId: ThreadId.make("thread-retried"), resumed: false } as never),
+        ),
+      Layer.empty,
+      Layer.mock(MemoryAdmission.MemoryAdmission)({
+        shortage: Ref.get(shortage),
+        largestHolder: Effect.succeed(null),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* historyTask("Refused", { schedule: example.schedule }),
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      const current = Effect.map(service.list(), ({ tasks }) =>
+        tasks.find((entry) => entry.id === task.id),
+      );
+      yield* TestClock.setTime(Date.parse(task.nextRunAt!));
+      yield* TestClock.adjust("5 seconds");
+      const [refused] = (yield* service.listRuns({ id: task.id })).runs;
+      expect(refused).toMatchObject({ outcome: "skipped", skipReason: "memory" });
+      const retry = (yield* current)!.nextRunAt!;
+      expect(Date.parse(retry) - Date.parse(refused!.startedAt)).toBe(example.retryMs);
+
+      yield* Ref.set(shortage, null);
+      yield* TestClock.setTime(Date.parse(retry));
+      yield* TestClock.adjust("5 seconds");
+      expect(yield* Ref.get(launched)).toBe(1);
+      expect(yield* current).toMatchObject({ lastRunStatus: "succeeded", runCount: 1 });
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect(
   "an hour of memory-refused runs raises a notice naming the largest holder, until a run starts",
   () =>
@@ -2511,7 +2734,7 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("one refusal of a task that runs every few hours raises no memory notice", () =>
+it.effect("a task refused once and then paused raises no memory notice", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-12-07T12:00:00.000Z"));
     const short = { kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure: "warn" } as const;
@@ -2538,11 +2761,19 @@ it.effect("one refusal of a task that runs every few hours raises no memory noti
       yield* TestClock.adjust("3 hours");
       const [only] = yield* refusals;
       expect(only).toMatchObject({ outcome: "skipped", skipReason: "memory" });
+      yield* service.setEnabled(
+        { id: task.id, enabled: false },
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
       yield* TestClock.adjust("2 hours");
+      expect(yield* refusals).toHaveLength(1);
       expect(yield* service.memoryStarvation).toBeNull();
 
-      yield* TestClock.adjust("1 hour");
-      expect(yield* refusals).toHaveLength(2);
+      yield* service.setEnabled(
+        { id: task.id, enabled: true },
+        ScheduledTaskService.CHANGED_IN_APP,
+      );
+      yield* TestClock.adjust("3 hours");
       expect(yield* service.memoryStarvation).toMatchObject({ since: only!.startedAt });
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -2580,10 +2811,16 @@ it.effect("two tasks refused on the same tick are one refusal, not a streak", ()
       yield* TestClock.adjust("3 hours");
       const [first, second] = yield* refusalTimes;
       expect(second).toBe(first);
+      const setAllEnabled = (enabled: boolean) =>
+        Effect.forEach(tasks, ({ task }) =>
+          service.setEnabled({ id: task.id, enabled }, ScheduledTaskService.CHANGED_IN_APP),
+        );
+      yield* setAllEnabled(false);
       yield* TestClock.adjust("2 hours");
       expect(yield* service.memoryStarvation).toBeNull();
 
-      yield* TestClock.adjust("1 hour");
+      yield* setAllEnabled(true);
+      yield* TestClock.adjust("3 hours");
       expect(yield* service.memoryStarvation).toMatchObject({ since: first });
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -2607,7 +2844,7 @@ it.effect("the server warns once per memory streak, even when memory was free at
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       yield* service.upsert(
         yield* historyTask("Machine health", {
-          schedule: { type: "interval", everyMs: 7 * 60_000 },
+          schedule: { type: "interval", everyMs: 4.5 * 60_000 },
         }),
         ScheduledTaskService.CHANGED_IN_APP,
       );
@@ -2618,10 +2855,10 @@ it.effect("the server warns once per memory streak, even when memory was free at
             message[0] === "Memory has refused every scheduled run here for an hour",
         );
 
-      // Nine refusals, the first 56 minutes ago; then memory frees before any run starts.
+      // Fourteen refusals, the first 58.5 minutes ago; then memory frees before any run starts.
       yield* TestClock.adjust("63 minutes");
       yield* Ref.set(shortage, null);
-      yield* TestClock.adjust("5 minutes");
+      yield* TestClock.adjust("3 minutes");
       expect(yield* service.memoryStarvation).toBeNull();
 
       yield* Ref.set(shortage, short);
@@ -3499,7 +3736,7 @@ it.effect.each([
           );
           expect((yield* admission.check({ projectId })).allowed).toBe(true);
         }
-        expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
+        expect(yield* finishedRuns(service, reviewer.id)).toMatchObject([
           {
             outcome: reviewOutcome,
             skipReason: reviewSkip,
@@ -3512,7 +3749,7 @@ it.effect.each([
         ]);
         // Only a drain that already found work protects a seat across a recheck.
         if (implementation !== null)
-          expect((yield* service.listRuns({ id: implementation.id })).runs).toMatchObject([
+          expect(yield* finishedRuns(service, implementation.id)).toMatchObject([
             seats === 0 || slowCheck
               ? { outcome: "skipped", skipReason: slowCheck ? "drain_priority" : "machine_full" }
               : { outcome: "succeeded", skipReason: null },
@@ -3527,7 +3764,7 @@ it.effect.each([
           // Each retry is timed from its own admission decision, on a five-second scheduler tick.
           for (const count of [2, 3, 4]) {
             yield* TestClock.adjust("130 seconds");
-            const reasons = (yield* service.listRuns({ id: reviewer.id })).runs.map(
+            const reasons = (yield* finishedRuns(service, reviewer.id, count)).map(
               (run) => run.skipReason,
             );
             expect(reasons).toEqual(Array.from({ length: count }, () => "machine_full"));
@@ -3663,7 +3900,7 @@ it.effect.each(["shadow", "enforce"] as const)(
           ScheduledTaskService.CHANGED_IN_APP,
         );
         yield* TestClock.adjust("125 seconds");
-        expect((yield* service.listRuns({ id: reviewer.id })).runs).toMatchObject([
+        expect(yield* finishedRuns(service, reviewer.id)).toMatchObject([
           { outcome: "skipped", skipReason: "machine_full", check: { outcome: "run" } },
         ]);
         // The checkout keeps the only repository slot after its turn frees the machine seat.
@@ -3671,13 +3908,15 @@ it.effect.each(["shadow", "enforce"] as const)(
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
         expect((yield* admission.check({ projectId })).breakdown).toMatchObject([{ count: 1 }]);
         yield* TestClock.adjust("60 seconds");
-        expect((yield* service.listRuns({ id: writer.id })).runs).toMatchObject([
+        expect(yield* finishedRuns(service, writer.id)).toMatchObject([
           { outcome: "skipped", skipReason: "drain_priority" },
         ]);
         expect(launched).toEqual([]);
         yield* TestClock.adjust("65 seconds");
+        yield* finishedRuns(service, reviewer.id, 2);
         expect(launched).toEqual(["Reviewer"]);
         yield* TestClock.adjust("65 seconds");
+        yield* finishedRuns(service, writer.id, 2);
         expect(launched).toEqual(["Reviewer", "Writer"]);
       }).pipe(Effect.provide(Layer.merge(layer, repoAdmission)));
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
@@ -3766,6 +4005,12 @@ it.effect(
 
       const liveAdmissionLayer = RepoConcurrencyAdmission.layerLive().pipe(
         Layer.provide(admissionDeps),
+        Layer.provide(
+          ConfigProvider.layerAdd(
+            ConfigProvider.fromEnv({ env: { T3CODE_IMPLEMENTATION_ADMISSION: "shadow" } }),
+            { asPrimary: true },
+          ),
+        ),
       );
       const serviceLayer = runHistoryLayer(
         (input) =>
@@ -4223,7 +4468,9 @@ it.effect.each([
               }
             },
           } as unknown as Parameters<typeof codexWorkspaceFunding>[0];
-          return codexWorkspaceFunding(client, input, {});
+          return codexWorkspaceFunding(client, input, {}).pipe(
+            Effect.orElseSucceed(() => "unknown" as const),
+          );
         },
         observedWorkspaceFunding: () => Effect.succeed("included"),
       });

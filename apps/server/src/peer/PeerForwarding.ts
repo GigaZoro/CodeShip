@@ -45,6 +45,7 @@ export const MAX_WAIT_TIMEOUT_MS = 45_000;
 const TOOL_REQUEST_DEADLINES: Readonly<Record<string, Duration.Duration>> = {
   // Worktree preparation is asynchronous, but preflighting a base can fetch and retry a ref lock.
   t3_thread_launch: Duration.seconds(90),
+  t3_incident_fix_launch: Duration.seconds(90),
   // A page can carry up to 100 items of 50,000 characters plus metadata and MCP encoding.
   t3_thread_read: Duration.minutes(2),
   // The synchronous clone can try both SSH and HTTPS, with up to 120 s per attempt.
@@ -96,6 +97,7 @@ export class PeerForwarding extends Context.Service<
       environmentId: EnvironmentId,
       input: OrchestratorMcpThreadReadInput,
       delegateReceipt?: string,
+      deadline?: Duration.Duration,
     ) => Effect.Effect<OrchestratorMcpThreadReadResult, OrchestratorMcpFailure>;
     /** `t3_thread_interrupt` there. */
     readonly interruptThread: (
@@ -264,6 +266,7 @@ const make = Effect.gen(function* () {
       readonly ignorableArguments?: ReadonlyArray<string> | undefined;
       readonly demandId?: string | undefined;
       readonly delegateReceipt?: string | undefined;
+      readonly deadline?: Duration.Duration | undefined;
     } = {},
   ) {
     const { ignorableArguments, demandId } = extra;
@@ -306,9 +309,11 @@ const make = Effect.gen(function* () {
       ...(demandId === undefined ? {} : { demandId }),
       success: success as Schema.Decoder<A>,
       ...(ignorableArguments === undefined ? {} : { ignorableArguments }),
-      deadline: Object.hasOwn(TOOL_REQUEST_DEADLINES, toolName)
-        ? TOOL_REQUEST_DEADLINES[toolName]
-        : undefined,
+      deadline:
+        extra.deadline ??
+        (Object.hasOwn(TOOL_REQUEST_DEADLINES, toolName)
+          ? TOOL_REQUEST_DEADLINES[toolName]
+          : undefined),
     });
   });
 
@@ -317,6 +322,7 @@ const make = Effect.gen(function* () {
     environmentId,
     input,
     delegateReceipt,
+    deadline,
   ) =>
     forward<OrchestratorMcpThreadReadResult>(
       scope,
@@ -325,7 +331,7 @@ const make = Effect.gen(function* () {
       OrchestratorMcpThreadReadResult,
       environmentId,
       input,
-      { delegateReceipt },
+      { delegateReceipt, deadline },
     );
 
   const interruptThread: PeerForwarding["Service"]["interruptThread"] = (

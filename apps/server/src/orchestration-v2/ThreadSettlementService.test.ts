@@ -59,6 +59,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import { TestClock } from "effect/testing";
@@ -79,6 +80,7 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ParkedWork from "./ParkedWork.ts";
+import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import * as ThreadSettlementService from "./ThreadSettlementService.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import { letAdmissionsRun } from "../workspace/workspaceLease.testkit.ts";
@@ -104,6 +106,9 @@ type SettlementShell = OrchestrationV2ThreadShell &
     | "parentWorktreePath"
     | "parentResultAt"
     | "parentDone"
+    | "delegatorsDone"
+    | "parentActive"
+    | "peerResultConfirmed"
     | "parentResultKey"
     | "hasScheduledFollowUp"
     | "hasActiveLaunchedChat"
@@ -158,6 +163,9 @@ function shell(overrides: Partial<SettlementShell> = {}): SettlementShell {
     parentWorktreePath: null,
     parentResultAt: null,
     parentDone: false,
+    delegatorsDone: true,
+    parentActive: false,
+    peerResultConfirmed: false,
     parentResultKey: null,
     hasScheduledFollowUp: false,
     hasActiveLaunchedChat: false,
@@ -952,8 +960,12 @@ interface HarnessOptions {
   readonly worktreeBaseRefs?: Readonly<Record<string, string>>;
   readonly scheduledFollowUpThreadIds?: ReadonlyArray<ThreadId>;
   readonly park?: ParkedWork.ParkedWork["Service"]["park"];
+  /** Runs while the checkout's commit is read. */
+  readonly onHeadRead?: Effect.Effect<void>;
   /** The git commits and pushes the threads' commands recorded. */
   readonly gitWrites?: ReadonlyArray<{ readonly input: string; readonly output: string }>;
+  /** True when the thread's git-write history was truncated or held malformed rows. */
+  readonly gitWritesCapped?: boolean;
 }
 
 const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options: HarnessOptions) {
@@ -1182,6 +1194,27 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
                 },
               ],
         ),
+      upsertWorkspace: (input) =>
+        Effect.succeed({
+          id: "workspace",
+          canonicalPath: input.worktreePath,
+          foldedPath: input.worktreePath,
+          adminName: input.adminName ?? null,
+          workspaceKind: input.workspaceKind ?? "worktree",
+          projectId: input.projectId ?? PROJECT_ID,
+          branch: input.branch ?? null,
+          headState: input.headState ?? null,
+          lastKnownHeadSha: input.lastKnownHeadSha ?? null,
+          state: "active" as const,
+          releaseStage: null,
+          releaseEpoch: null,
+          durableRef: null,
+          requestJson: null,
+          holdReason: null,
+          queuedAt: null,
+          createdAt: NOW,
+          updatedAt: NOW,
+        }),
     }),
     Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({
       namedProjectsRoot: "/projects",
@@ -1216,7 +1249,11 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
           ),
         ),
       getThreadGitWrites: () =>
-        Effect.succeed({ commands: options.gitWrites ?? [], commandTaskFolders: [] }),
+        Effect.succeed({
+          commands: options.gitWrites ?? [],
+          commandTaskFolders: [],
+          capped: options.gitWritesCapped ?? false,
+        }),
       getThreadWorktreeBaseRef: (threadId) =>
         Effect.succeed(options.worktreeBaseRefs?.[threadId] ?? null),
       ...options.projections,
@@ -1326,6 +1363,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
       resolveCommit: ({ cwd, revision }) =>
         Effect.gen(function* () {
           yield* gitCall(`resolve ${revision}`);
+          if (revision === "HEAD") yield* options.onHeadRead ?? Effect.void;
           const commitSha =
             revision === "HEAD" ? (yield* Ref.get(repository)).headByFolder?.[cwd] : undefined;
           if (commitSha === undefined) {
@@ -1615,8 +1653,9 @@ describe("ThreadSettlementServiceV2 worker", () => {
             ...launched,
             hasActiveLaunchedChat: true,
           });
+          const waitingForSlot = makeThread("launched-waiting-for-slot", launched);
           const fixture = yield* makeHarness({
-            snapshot: makeSnapshot([clean, holding]),
+            snapshot: makeSnapshot([clean, holding, waitingForSlot]),
             settings: {
               ...DEFAULT_SERVER_SETTINGS,
               sidebarAutoSettleAfterDays: null,
@@ -1625,7 +1664,22 @@ describe("ThreadSettlementServiceV2 worker", () => {
               sidebarAutoSettleScheduledThreads: true,
             },
           });
+          const layer = fixture.layer.pipe(Layer.provideMerge(RepoSlotReservations.layerMemory));
           yield* Effect.gen(function* () {
+            const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+            yield* reservations.register(
+              {
+                requesterThreadId: waitingForSlot.id,
+                projectId: waitingForSlot.projectId,
+                repositoryKeys: ["github.com/gigazoro/codeship"],
+                slots: 1,
+                seats: 1,
+                scopeKey: "AB#13471",
+                createsWorktree: true,
+                waitsForSeat: false,
+              },
+              Date.parse(NOW),
+            );
             const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
             yield* startHarness(service, fixture.activation, fixture.snapshotReads);
             expect(
@@ -1634,7 +1688,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
                 command.settledReason,
               ]),
             ).toEqual([[clean.id, "agent_started_complete"]]);
-          }).pipe(Effect.provide(fixture.layer));
+          }).pipe(Effect.provide(layer));
         }),
       ),
   );
@@ -2119,7 +2173,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
         mergedHead: TIP,
         outcome: "held",
       },
-      // The tip is known, so work that cannot be compared is parked rather than kept in a slot.
+      // The tip is known, so work that cannot be compared is still parked once a remote holds it.
       {
         name: "failed comparison",
         repository: { localBranches: { feature: TIP }, failing: ["merge-base"] },
@@ -2178,7 +2232,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
                     status: "parked",
                     sha: input.sha,
                     ref: `refs/t3/parked/${input.threadId}/${input.sha}`,
-                    handoff: "not-configured",
+                    recovery: "remote",
                   } as const),
                 ),
             });
@@ -2196,7 +2250,14 @@ describe("ThreadSettlementServiceV2 worker", () => {
               ).toEqual(testCase.outcome === "held" ? [] : [testCase.outcome]);
               expect(parked, testCase.name).toEqual(
                 testCase.outcome === "parked"
-                  ? [{ threadId: thread.id, repositoryPath: "/workspace/project", sha: TIP }]
+                  ? [
+                      {
+                        threadId: thread.id,
+                        repositoryPath: "/workspace/project",
+                        branch: "feature",
+                        sha: TIP,
+                      },
+                    ]
                   : [],
               );
             }).pipe(Effect.provide(fixture.layer));
@@ -2428,7 +2489,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
                 status: "parked",
                 sha: input.sha,
                 ref: `refs/t3/parked/${input.threadId}/${input.sha}`,
-                handoff: "not-configured",
+                recovery: "remote",
               } as const),
             ),
         });
@@ -2450,6 +2511,50 @@ describe("ThreadSettlementServiceV2 worker", () => {
       }),
     );
 
+    it.effect("parks a removed folder's chat only once a remote holds its commit", () =>
+      Effect.gen(function* () {
+        const held = "refs/t3/parked/x kept; no branch of a remote holds it";
+        for (const copiedAtLook of [2, null]) {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const thread = makeThread(`gone-local-only-${copiedAtLook}`, gone);
+          let looks = 0;
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([thread]),
+            settings: { ...DEFAULT_SERVER_SETTINGS, sidebarAutoSettleAfterDays: 3 },
+            repository: { localBranches: { feature: TIP } },
+            parkBranchTip: ({ sha }) =>
+              Effect.sync((): ParkedWork.ParkResult => {
+                looks += 1;
+                return looks === copiedAtLook
+                  ? { status: "parked", sha, ref: "refs/t3/parked/x", recovery: "remote" }
+                  : { status: "held", reason: "local-only", detail: held };
+              }),
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(yield* Ref.get(fixture.commands)).toEqual([]);
+            const copied = () => looks === copiedAtLook;
+            for (let index = 1; index <= 7 && !copied(); index += 1) {
+              yield* TestClock.adjust("1 hour");
+              yield* sweepThread(fixture, thread.id, index);
+            }
+            expect({
+              looks,
+              settled: (yield* Ref.get(fixture.commands)).map((command) => command.settledReason),
+              findings: (yield* service.recentDecisions)
+                .filter((decision) => decision.reason === "missing-worktree-unknown")
+                .map((decision) => decision.detail),
+            }).toEqual(
+              copiedAtLook === null
+                ? { looks: 6, settled: [], findings: [`the tip was not parked: ${held}`] }
+                : { looks: copiedAtLook, settled: ["parked"], findings: [] },
+            );
+          }).pipe(Effect.provide(fixture.layer));
+        }
+      }),
+    );
+
     it.effect("parks a removed folder's chat as a checkout no other chat can be using", () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(NOW));
@@ -2463,7 +2568,7 @@ describe("ThreadSettlementServiceV2 worker", () => {
               status: "parked",
               sha: input.sha,
               ref: `refs/t3/parked/${input.threadId}/${input.sha}`,
-              handoff: "not-configured",
+              recovery: "remote",
             } as const),
         });
         yield* Effect.gen(function* () {
@@ -2475,8 +2580,18 @@ describe("ThreadSettlementServiceV2 worker", () => {
             (yield* Ref.get(fixture.commands)).map((command) => [
               command.settledReason,
               command.checkoutRemoved,
+              command.parkedWork,
             ]),
-          ).toEqual([["parked", true]]);
+          ).toEqual([
+            [
+              "parked",
+              true,
+              {
+                ref: `refs/t3/parked/${thread.id}/${TIP}`,
+                sha: TIP,
+              },
+            ],
+          ]);
         }).pipe(Effect.provide(fixture.layer));
       }),
     );
@@ -2628,6 +2743,80 @@ describe("ThreadSettlementServiceV2 worker", () => {
         }),
     );
 
+    it.effect("holds settlement when getThreadGitWrites reports capped history", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = makeThread("elsewhere-capped", clean);
+        const fixture = yield* makeHarness({
+          snapshot: makeSnapshot([thread]),
+          settings: automaticRules.inactivity!.settings,
+          existingWorktreePaths: [clean.worktreePath],
+          gitWrites: [],
+          gitWritesCapped: true,
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          expect(yield* settledReasons(fixture)).toEqual([]);
+          expect(
+            (yield* service.recentDecisions).map((decision) => ({
+              reason: decision.reason,
+              detail: decision.detail,
+            })),
+          ).toContainEqual({
+            reason: "unlanded-branch",
+            detail: "git write history was truncated or malformed",
+          });
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+
+    it.effect(
+      "settles normally when a thread records provider-valid empty-command items (ACP/Pi/Muse)",
+      () =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(Date.parse(NOW));
+          const thread = makeThread("empty-command-normal", clean);
+          const { gitWrites, scratchActivity } = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const store = yield* ProjectionStore.ProjectionStoreV2;
+            for (const [id, payload] of [
+              ["item:acp-no-cmd", { input: "", title: "Run command" }],
+              ["item:pi-no-cmd", { input: "", title: "bash" }],
+              ["item:muse-no-cmd", { input: "", title: "shell" }],
+            ] as const) {
+              yield* sql`
+                INSERT INTO orchestration_v2_projection_turn_items (
+                  turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
+                ) VALUES (
+                  ${id}, ${thread.id}, 'run:1', 'node:1', 1, 'command_execution', 'completed', ${NOW}, ${JSON.stringify(payload)}
+                )
+              `;
+            }
+            return {
+              gitWrites: yield* store.getThreadGitWrites(thread.id),
+              scratchActivity: yield* store.getThreadScratchActivity(thread.id),
+            };
+          }).pipe(Effect.provide(projectionStoreSql));
+
+          expect(gitWrites.capped).toBe(false);
+          expect(scratchActivity.capped).toBe(true);
+
+          const fixture = yield* makeHarness({
+            snapshot: makeSnapshot([thread]),
+            settings: automaticRules.inactivity!.settings,
+            existingWorktreePaths: [clean.worktreePath],
+            gitWrites: gitWrites.commands,
+            gitWritesCapped: gitWrites.capped,
+          });
+          yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            expect(yield* settledReasons(fixture)).toEqual(["inactivity"]);
+          }).pipe(Effect.provide(fixture.layer));
+        }),
+    );
+
     it.effect("holds without a finding while a repository cannot be listed", () =>
       Effect.gen(function* () {
         yield* TestClock.setTime(Date.parse(NOW));
@@ -2736,11 +2925,12 @@ describe("ThreadSettlementServiceV2 worker", () => {
 
   // The checkout guard resolves the path it observes, so the parked worktree has to exist.
   const parkWorktree = process.cwd();
+  const PARKED_SHA = "a".repeat(40);
   const parkedResult: ParkedWork.ParkResult = {
     status: "parked",
-    sha: "abc",
-    ref: "refs/t3/parked/x/abc",
-    handoff: "not-configured",
+    sha: PARKED_SHA,
+    ref: `refs/t3/parked/x/${PARKED_SHA}`,
+    recovery: "remote",
   };
   const idleThread = (id: string, idleHours = 13, overrides: Partial<SettlementShell> = {}) => {
     const activityAt = DateTime.makeUnsafe(Date.parse(NOW) - idleHours * 3_600_000);
@@ -2759,7 +2949,23 @@ describe("ThreadSettlementServiceV2 worker", () => {
       existingWorktreePaths: [parkWorktree, `${parkWorktree}/.git`],
       unmergedWork: { refName: "feature", changedFileCount: 1, unmergedCommitCount: 2 },
       currentThreads: [appThread(thread.id, null, parkWorktree)],
+      repository: { headByFolder: { [parkWorktree]: PARKED_SHA } },
       ...options,
+    });
+  // A delegate_task child with its own worktree, idle past the threshold with its work unlanded.
+  const idleDelegate = (id: string, parentDone: boolean, delegatorsDone = parentDone) =>
+    idleThread(id, 13, {
+      lineage: {
+        parentThreadId: ThreadId.make("park-delegator"),
+        relationshipToParent: "subagent",
+        rootThreadId: ThreadId.make("park-delegator"),
+      },
+      createdBy: "agent",
+      creationSource: "mcp",
+      parentWorktreePath: "/worktrees/delegator",
+      parentDone,
+      delegatorsDone,
+      hasPersonWrittenMessage: false,
     });
   /** Runs one startup sweep and reports what parking was asked, sent and logged. */
   const sweepOnce = Effect.fnUntraced(function* (
@@ -2799,6 +3005,138 @@ describe("ThreadSettlementServiceV2 worker", () => {
     }),
   );
 
+  it.effect("parks an idle delegated chat once its delegator is done", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleDelegate("park-delegate-done", true));
+      expect({ parks: outcome.parks, settled: outcome.settled }).toEqual({
+        parks: 1,
+        settled: ["parked"],
+      });
+    }),
+  );
+
+  it.effect(
+    "parks an idle delegated child with its own worktree when its parent is done or holds its delivered result while idle",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const completedAt = DateTime.makeUnsafe(Date.parse(NOW) - 13 * 3_600_000);
+        const delegateInOwnWorktree = (id: string, overrides: Partial<SettlementShell> = {}) =>
+          idleThread(id, 13, {
+            status: "completed",
+            latestRunId: RunId.make(`run:${id}`),
+            latestRunCompletedAt: completedAt,
+            lineage: {
+              parentThreadId: ThreadId.make("park-delegator"),
+              relationshipToParent: "subagent",
+              rootThreadId: ThreadId.make("park-delegator"),
+            },
+            createdBy: "agent",
+            creationSource: "mcp",
+            parentWorktreePath: "/worktrees/delegator",
+            hasPersonWrittenMessage: false,
+            ...overrides,
+          });
+        const inspect = Effect.fnUntraced(function* (thread: SettlementShell) {
+          const fixture = yield* parkHarness(thread, {
+            park: () => Effect.succeed(parkedResult),
+          });
+          return yield* Effect.gen(function* () {
+            const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+            yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+            return yield* Ref.get(fixture.commands);
+          }).pipe(Effect.provide(fixture.layer));
+        });
+
+        const doneParentCommands = yield* inspect(
+          delegateInOwnWorktree("park-delegate-parent-done", {
+            parentDone: true,
+            delegatorsDone: true,
+          }),
+        );
+        expect(doneParentCommands, "parent done").toHaveLength(1);
+        expect(doneParentCommands[0]).toMatchObject({
+          settledReason: "parked",
+          parkedWork: { ref: parkedResult.ref, sha: parkedResult.sha },
+        });
+        expect(doneParentCommands[0]?.parentResultAt).toBeUndefined();
+        expect(doneParentCommands[0]?.parentResultKey).toBeUndefined();
+
+        const deliveredIdleCommands = yield* inspect(
+          delegateInOwnWorktree("park-delegate-delivered-idle-parent", {
+            parentDone: false,
+            delegatorsDone: false,
+            parentActive: false,
+            parentResultAt: completedAt,
+            parentResultKey: "task-1:result",
+          }),
+        );
+        expect(deliveredIdleCommands, "delivered to idle open parent").toHaveLength(1);
+        expect(deliveredIdleCommands[0]).toMatchObject({
+          settledReason: "parked",
+          parkedWork: { ref: parkedResult.ref, sha: parkedResult.sha },
+          parentResultAt: completedAt,
+          parentResultKey: "task-1:result",
+        });
+
+        const remoteConfirmedCommands = yield* inspect(
+          idleThread("park-remote-confirmed", 13, {
+            status: "completed",
+            latestRunId: RunId.make("run:park-remote-confirmed"),
+            latestRunCompletedAt: completedAt,
+            delegatedFrom: {
+              environmentId: EnvironmentId.make("remote"),
+              threadId: ThreadId.make("remote-parent"),
+              title: "Remote parent",
+            },
+            peerResultConfirmed: true,
+          }),
+        );
+        expect(remoteConfirmedCommands, "remote delegate with verified peer receipt").toHaveLength(
+          1,
+        );
+        expect(remoteConfirmedCommands[0]).toMatchObject({
+          settledReason: "parked",
+          parkedWork: { ref: parkedResult.ref, sha: parkedResult.sha },
+        });
+
+        const ownWorktreeForks = [
+          {
+            name: "side chat with own worktree",
+            thread: idleThread("park-side-own-worktree", 13, {
+              lineage: {
+                parentThreadId: ThreadId.make("park-parent"),
+                relationshipToParent: "fork",
+                rootThreadId: ThreadId.make("park-parent"),
+                sideChat: true,
+              },
+              parentWorktreePath: "/worktrees/parent",
+            }),
+          },
+          {
+            name: "listed fork with own worktree",
+            thread: idleThread("park-listed-fork", 13, {
+              lineage: {
+                parentThreadId: ThreadId.make("park-parent"),
+                relationshipToParent: "fork",
+                rootThreadId: ThreadId.make("park-parent"),
+              },
+              parentWorktreePath: "/worktrees/parent",
+            }),
+          },
+        ] as const;
+        for (const testCase of ownWorktreeForks) {
+          const outcome = yield* sweepOnce(testCase.thread);
+          expect(outcome, testCase.name).toEqual({
+            parks: 1,
+            settled: ["parked"],
+            decisions: ["parked"],
+          });
+        }
+      }),
+  );
+
   it.effect("leaves a held parking open and records why", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse(NOW));
@@ -2806,6 +3144,47 @@ describe("ThreadSettlementServiceV2 worker", () => {
         result: { status: "held", reason: "handoff-failed", detail: "tracker down" },
       });
       expect(outcome).toEqual({ parks: 1, settled: [], decisions: ["park-held-handoff-failed"] });
+    }),
+  );
+
+  it.effect.each([
+    { reason: "handoff-failed", minutes: 15 },
+    { reason: "local-only", minutes: 60 },
+    { reason: "recovery-unknown", minutes: 60 },
+  ] as const)("keeps a chat held as $reason open and looks again after $minutes minutes", (held) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      let looks = 0;
+      const fixture = yield* parkHarness(idleThread(`park-again-${held.reason}`), {
+        park: () =>
+          Effect.sync((): ParkedWork.ParkResult => {
+            looks += 1;
+            return looks === 1
+              ? { status: "held", reason: held.reason, detail: "not yet" }
+              : parkedResult;
+          }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+        yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+        expect(yield* Ref.get(fixture.commands)).toEqual([]);
+        let minutes = 0;
+        const lookedOnce = () => looks === 1;
+        while (lookedOnce() && minutes < 90) {
+          minutes += 1;
+          yield* Queue.clear(fixture.snapshotReads);
+          yield* TestClock.adjust("1 minute");
+          yield* Queue.take(fixture.snapshotReads);
+          yield* service.drain;
+        }
+        expect(minutes).toBe(held.minutes);
+        expect((yield* Ref.get(fixture.commands)).map((command) => command.settledReason)).toEqual([
+          "parked",
+        ]);
+        expect((yield* service.recentDecisions).map((decision) => decision.reason)).toEqual(
+          expect.arrayContaining(["parked", `park-held-${held.reason}`]),
+        );
+      }).pipe(Effect.provide(fixture.layer));
     }),
   );
 
@@ -2820,6 +3199,19 @@ describe("ThreadSettlementServiceV2 worker", () => {
           },
         ],
         repository: { unmergedByFolder: { "/repos/other": { "fix/other": "other-tip" } } },
+      });
+      expect(outcome.parks).toBe(0);
+      expect(outcome.settled).toEqual([]);
+      expect(outcome.decisions).toContain("park-held-unlanded-branch");
+    }),
+  );
+
+  it.effect("does not park a chat whose git write history is capped", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-capped"), {
+        gitWrites: [],
+        gitWritesCapped: true,
       });
       expect(outcome.parks).toBe(0);
       expect(outcome.settled).toEqual([]);
@@ -2878,6 +3270,81 @@ describe("ThreadSettlementServiceV2 worker", () => {
           {
             name: "launched chat",
             thread: idleThread("park-launcher", 13, { hasActiveLaunchedChat: true }),
+            options: {},
+          },
+          {
+            name: "delegator still at work",
+            thread: idleDelegate("park-delegate-working", false),
+            options: {},
+          },
+          {
+            name: "a delegator further up still at work",
+            thread: idleDelegate("park-delegate-chain", true, false),
+            options: {},
+          },
+          {
+            name: "local delegate without delivered result while parent open",
+            thread: idleThread("park-delegate-undelivered", 13, {
+              status: "completed",
+              latestRunId: RunId.make("run:park-delegate-undelivered"),
+              latestRunCompletedAt: DateTime.makeUnsafe(Date.parse(NOW) - 13 * 3_600_000),
+              lineage: {
+                parentThreadId: ThreadId.make("park-delegator"),
+                relationshipToParent: "subagent",
+                rootThreadId: ThreadId.make("park-delegator"),
+              },
+              parentWorktreePath: "/worktrees/delegator",
+              parentDone: false,
+              delegatorsDone: false,
+              parentResultAt: null,
+            }),
+            options: {},
+          },
+          {
+            name: "local delegate delivered while parent actively running a turn",
+            thread: idleThread("park-delegate-parent-active", 13, {
+              status: "completed",
+              latestRunId: RunId.make("run:park-delegate-parent-active"),
+              latestRunCompletedAt: DateTime.makeUnsafe(Date.parse(NOW) - 13 * 3_600_000),
+              lineage: {
+                parentThreadId: ThreadId.make("park-delegator"),
+                relationshipToParent: "subagent",
+                rootThreadId: ThreadId.make("park-delegator"),
+              },
+              parentWorktreePath: "/worktrees/delegator",
+              parentDone: false,
+              delegatorsDone: false,
+              parentActive: true,
+              parentResultAt: DateTime.makeUnsafe(Date.parse(NOW) - 13 * 3_600_000),
+              parentResultKey: "task:active-parent",
+            }),
+            options: {},
+          },
+          {
+            name: "side chat in a settled parent's checkout",
+            thread: idleThread("park-side", 13, {
+              lineage: {
+                parentThreadId: ThreadId.make("park-owner"),
+                relationshipToParent: "fork",
+                rootThreadId: ThreadId.make("park-owner"),
+                sideChat: true,
+              },
+              parentWorktreePath: parkWorktree,
+              parentDone: true,
+            }),
+            options: {},
+          },
+          {
+            name: "remote delegate without verified peer receipt",
+            thread: idleThread("park-remote-unconfirmed", 13, {
+              status: "completed",
+              delegatedFrom: {
+                environmentId: EnvironmentId.make("remote"),
+                threadId: ThreadId.make("remote-parent"),
+                title: "Remote parent",
+              },
+              peerResultConfirmed: false,
+            }),
             options: {},
           },
           {
@@ -2964,6 +3431,46 @@ describe("ThreadSettlementServiceV2 worker", () => {
       expect(stillIdle).toEqual([false]);
       expect(outcome.settled).toEqual([]);
       expect(outcome.decisions).toEqual(["park-held-wake-raced"]);
+    }),
+  );
+
+  // Git run outside this server, by a script or in the user's own terminal, passes no guard.
+  it.effect.each([
+    { now: "at another commit", headByFolder: { [parkWorktree]: "b".repeat(40) } },
+    { now: "unreadable", headByFolder: {} },
+  ])("does not settle a chat whose checkout is $now once its commit was parked", (checkout) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-head-moved"), {
+        repository: { headByFolder: checkout.headByFolder },
+      });
+      expect(outcome).toEqual({ parks: 1, settled: [], decisions: ["park-held-wake-raced"] });
+    }),
+  );
+
+  it.effect("settles a chat whose tracker command committed, after one run of it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const outcome = yield* sweepOnce(idleThread("park-handoff-commits"), {
+        repository: { headByFolder: { [parkWorktree]: "b".repeat(40) } },
+        result: { ...parkedResult, recovery: "handoff" },
+      });
+      expect(outcome).toEqual({ parks: 1, settled: ["parked"], decisions: ["parked"] });
+    }),
+  );
+
+  it.effect("runs a park's git commands in the background lane", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const background: boolean[] = [];
+      yield* sweepOnce(idleThread("park-background"), {
+        park: () =>
+          Effect.gen(function* () {
+            background.push(yield* GitVcsDriver.BackgroundGitWork);
+            return parkedResult;
+          }),
+      });
+      expect(background).toEqual([true]);
     }),
   );
 
@@ -3075,6 +3582,24 @@ describe("ThreadSettlementServiceV2 worker", () => {
         }),
       );
       expect(parked).toBe(true);
+      expect(outcome).toMatchObject({ settled: [], decisions: ["park-held-wake-raced"] });
+    }),
+  );
+
+  it.effect("lets a use of the checkout go ahead while its commit is read", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(NOW));
+      const order: string[] = [];
+      const outcome = yield* sweepOnce(idleThread("park-head-read"), {
+        onHeadRead: Effect.gen(function* () {
+          yield* Effect.forkDetach(use.pipe(Effect.andThen(Effect.sync(() => order.push("use")))), {
+            startImmediately: true,
+          });
+          yield* letAdmissionsRun;
+          order.push("read");
+        }).pipe(Effect.orDie),
+      });
+      expect(order).toEqual(["use", "read"]);
       expect(outcome).toMatchObject({ settled: [], decisions: ["park-held-wake-raced"] });
     }),
   );

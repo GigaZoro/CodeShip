@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { page, userEvent } from "vite-plus/test/browser";
 import { describe, expect, it, vi } from "vite-plus/test";
 
@@ -17,6 +18,7 @@ function CollapseFromInside() {
 }
 
 function Harness(props: { readonly onResize?: (width: number) => void }) {
+  const [width, setWidth] = useState(256);
   return (
     <SidebarProvider defaultOpen>
       <Sidebar
@@ -25,7 +27,11 @@ function Harness(props: { readonly onResize?: (width: number) => void }) {
           collapseOnResize: true,
           minWidth: 200,
           maxWidth: 600,
-          ...(props.onResize ? { onResize: props.onResize } : {}),
+          width,
+          onResize: (next) => {
+            setWidth(next);
+            props.onResize?.(next);
+          },
         }}
       >
         <CollapseFromInside />
@@ -47,6 +53,44 @@ describe("Sidebar", () => {
     await vi.waitFor(() => expect(sidebar.inert).toBe(true));
     const trigger = screen.container.querySelector('[data-slot="sidebar-trigger"]');
     await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
+  });
+
+  it("resizes from the keyboard and announces the width", async () => {
+    await page.viewport(1280, 800);
+    const onResize = vi.fn();
+    await using screen = await render(<Harness onResize={onResize} />, {
+      router: false /* no routes involved */,
+    });
+    const rail = screen.getByRole("separator", { name: "Resize Sidebar" });
+    await expect.element(rail).toHaveAttribute("aria-valuenow", "256");
+    (rail.element() as HTMLElement).focus();
+
+    await userEvent.keyboard("{ArrowRight}");
+    expect(onResize).toHaveBeenLastCalledWith(272);
+    await expect.element(rail).toHaveAttribute("aria-valuenow", "272");
+    await userEvent.keyboard("{ArrowLeft}{ArrowLeft}");
+    expect(onResize).toHaveBeenLastCalledWith(240);
+    await userEvent.keyboard("{End}");
+    expect(onResize).toHaveBeenLastCalledWith(600);
+    await userEvent.keyboard("{Home}{ArrowLeft}");
+    expect(onResize).toHaveBeenLastCalledWith(200);
+    await expect.element(rail).toHaveAttribute("aria-valuenow", "200");
+  });
+
+  it("moves a full step for each quick key press while the width animates", async () => {
+    await page.viewport(1280, 800);
+    const onResize = vi.fn();
+    await using screen = await render(<Harness onResize={onResize} />, {
+      router: false /* no routes involved */,
+    });
+    const rail = screen.getByRole("separator", { name: "Resize Sidebar" });
+    const wrapper = rail.element().closest<HTMLElement>('[data-slot="sidebar-wrapper"]')!;
+    wrapper.dataset.panelAnimations = "true";
+    wrapper.style.setProperty("--panel-animation-duration", "1s");
+    (rail.element() as HTMLElement).focus();
+
+    await userEvent.keyboard("{ArrowRight}{ArrowRight}{ArrowRight}{ArrowRight}");
+    expect(onResize.mock.calls).toEqual([[272], [288], [304], [320]]);
   });
 
   it("abandons a rail drag when the sidebar collapses mid-drag", async () => {

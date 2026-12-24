@@ -186,6 +186,8 @@ export function SettingsSidebarNav({
   // Below md the nav is an icon rail; searching expands it over the page.
   const [compactSearchOpen, setCompactSearchOpen] = useState(false);
   const compactLayout = useMediaQuery("max-md");
+  const compactSearchButtonRef = useRef<HTMLButtonElement>(null);
+  const returnToSearchButtonRef = useRef(false);
   const [activeResultIndex, setActiveResultIndex] = useState(0);
   const searchableItems = useAvailableSettingsSearchItems();
   const projectSearchKey = useSettingsSearchProjectKey();
@@ -240,9 +242,11 @@ export function SettingsSidebarNav({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, []);
 
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the search input DOM node after the compact search opens
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- focuses the search input DOM node after the compact search opens, and its button after Escape
   useEffect(() => {
     if (compactSearchOpen) searchInputRef.current?.focus();
+    else if (returnToSearchButtonRef.current) compactSearchButtonRef.current?.focus();
+    returnToSearchButtonRef.current = false;
   }, [compactSearchOpen]);
 
   const handleSectionClick = (to: SettingsPath) => {
@@ -307,6 +311,13 @@ export function SettingsSidebarNav({
       event.preventDefault();
       event.stopPropagation();
       clearSearch();
+      return;
+    }
+    if (event.key === "Escape" && compactLayout && compactSearchOpen) {
+      event.preventDefault();
+      event.stopPropagation();
+      returnToSearchButtonRef.current = true;
+      setCompactSearchOpen(false);
       return;
     }
     if (results.length === 0) return;
@@ -466,6 +477,7 @@ export function SettingsSidebarNav({
                   <SidebarMenu className="md:hidden">
                     <SidebarMenuItem>
                       <SidebarMenuButton
+                        ref={compactSearchButtonRef}
                         aria-label={t("Search settings")}
                         onClick={() => setCompactSearchOpen(true)}
                       >

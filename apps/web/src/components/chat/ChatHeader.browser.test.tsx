@@ -24,13 +24,14 @@ vi.mock(import("~/hooks/useThreadActionMenu"), () => ({
 import { render, stubGlobal } from "../../../test/render";
 import { ChatHeader } from "./ChatHeader";
 
-function header(title: string) {
+function header(title: string, storedTitle = title) {
   return (
     <>
       <ChatHeader
         activeThreadEnvironmentId={EnvironmentId.make("environment")}
         activeThreadId={ThreadId.make("thread")}
         activeThreadTitle={title}
+        storedThreadTitle={storedTitle}
         isServerThread
         activeProject={null}
         parentThreadLink={null}
@@ -71,6 +72,18 @@ it.each(["blur", "Enter"] as const)(
     expect(persisted.title).toBe("My edited title");
   },
 );
+
+it("renames a side chat from its stored name, not the translated one it shows", async () => {
+  persisted.title = "Side chat";
+  await using screen = await render(header("Бічний чат", persisted.title));
+  await screen.getByRole("button", { name: "Thread actions for Бічний чат" }).dblClick();
+  const input = screen.getByRole("textbox", { name: "Thread title" });
+  await expect.element(input).toHaveValue("Side chat");
+  await input.click();
+  await userEvent.keyboard("{End} auth{Enter}");
+  await expect.element(input).not.toBeInTheDocument();
+  expect(persisted.title).toBe("Side chat auth");
+});
 
 it("opens the thread menu on a desktop title click without waiting", async () => {
   openMenu.mockClear();

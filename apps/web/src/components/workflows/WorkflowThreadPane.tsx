@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import { type EnvironmentId, type ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
@@ -32,7 +33,8 @@ export function useOpenThreadPage(): (
 export function WorkflowThreadTabLabel({ threadRef }: { readonly threadRef: ScopedThreadRef }) {
   const shell = useQuietThreadShell(threadRef);
   const step = shell?.workflowRun?.step;
-  return step === undefined ? (shell?.title ?? t("Agent")) : t("{step} · transcript", { step });
+  if (step === undefined) return shell === null ? t("Agent") : threadDisplayTitle(shell);
+  return t("{step} · transcript", { step });
 }
 
 /**

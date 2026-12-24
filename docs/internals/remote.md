@@ -315,9 +315,13 @@ fills the witness in from one that has it, and clients prefer that copy.
 A claim is a compare-and-set. A machine takes a free copy for itself, or one
 held by the machine it names in `replaces`: a third machine's copy once the
 holder's own copy agreed, and the holder's own copy once the holder gave that
-occurrence up (recorded it skipped, `unconfirmed`, `ran_elsewhere` or `other_version`,
-or for a resource, usage or capacity refusal after it claimed) or its run of it failed after reaching a
-chat and nobody stopped it. It hands on only
+occurrence up (recorded it skipped, `unconfirmed`, `ran_elsewhere` or `other_version`),
+offers it, or its run of it failed after reaching a
+chat and nobody stopped it. A holder offers an occurrence it claimed when it ends before a chat
+could start: a resource, usage or capacity refusal, or a prompt it could not read. It keeps its
+copy and may try again, and its next claim ends the offer. Deleting that copy instead would let a
+machine win while its own copy still names the first holder, which could then take the occurrence
+back and run it too. A machine hands on only
 a copy it holds. Age never frees a claim: a holder still claiming or starting
 its run looks idle to the machines watching it, and only its own copy knows. A
 run cut off before its chat was recorded may have started one, so its failure
@@ -391,13 +395,17 @@ older version reads only `lastRun`, so it runs an occurrence a newer machine
 ahead of it skipped: an extra run, never a missed one. The skip and its run
 record are one write, since the record is the evidence other machines read.
 
-A machine checks live runs and memory before claiming. Without a run condition it
-also checks usage and capacity then. A condition needs neither a model nor a chat
-seat, so only the holder runs it, even on a full machine. Otherwise a full machine
-could keep reporting capacity refusals for an empty queue. A no-work result
-settles the occurrence. When the check calls for a chat, the holder checks
-memory again and judges usage and capacity. A refusal at that point lets the
-next machine take over.
+A machine checks live runs before claiming, and critical memory pressure. Without a
+run condition it also checks any memory shortage, usage and capacity then. A
+condition needs neither a model nor a chat seat, so only the holder runs it, even on
+a full machine. Otherwise a full machine could keep reporting capacity refusals for
+an empty queue. It runs while memory is short too, because it may be the repair that
+frees the memory. A listed task's `heldRuns` are those of its `liveRuns` that only
+wait for that machine (its update, a repository slot, account usage); a peer subtracts
+them, so a held run leaves the occurrence to another machine. An older version lists
+none, and all its live runs count. A no-work result settles the occurrence. When the
+check calls for a chat, the holder judges memory, usage and capacity. A refusal at that
+point lets the next machine take over.
 
 Clients otherwise read a machine only through their own connection to it. The
 exception is a linked machine's task list, which its owner wants to see while that

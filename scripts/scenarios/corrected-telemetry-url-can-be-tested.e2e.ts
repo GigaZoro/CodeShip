@@ -35,7 +35,7 @@ test(
 
       const traces = browser.locator("#otlpTracesUrl");
       const exportSection = browser.locator("#telemetry-export");
-      const testTraces = exportSection.getByRole("button", "Test").first();
+      const testTraces = exportSection.getByRole("button", "Test traces", { exact: true });
       await traces.fill(`${origin}/slow/v1/traces`);
       await testTraces.tap();
       await firstProbe.promise;

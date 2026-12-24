@@ -180,6 +180,27 @@ describe("withNoticeLog", () => {
     expect(log.getSnapshot()).toHaveLength(2);
   });
 
+  it("keeps background thread notices apart by noticeThreadKey so closing one leaves the other open", () => {
+    const { log, manager } = setup();
+    const first = manager.add({
+      title: "Thread completed",
+      data: { source: "thread-notification", noticeThreadKey: "env-a\u0000mcp:thread-1" },
+    });
+    const second = manager.add({
+      title: "Thread completed",
+      data: { source: "thread-notification", noticeThreadKey: "env-a:mcp\u0000thread-1" },
+    });
+    expect(first).not.toBe(second);
+    expect(log.getSnapshot().map((record) => record.threadKey)).toEqual([
+      "env-a:mcp\u0000thread-1",
+      "env-a\u0000mcp:thread-1",
+    ]);
+
+    manager.close(second);
+    expect(log.get(first)?.outcome).toBe("open");
+    expect(log.get(second)?.outcome).toBe("closed");
+  });
+
   it("sends quiet notices to the activity log instead of the toast stack", () => {
     const { log, manager, calls } = setup();
     const id = manager.add({ title: "Slow request", data: { source: "slow-rpc", quiet: true } });

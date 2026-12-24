@@ -13,8 +13,8 @@ import {
 } from "@t3tools/shared/windowsJob";
 import {
   markWindowsJobSpawner,
-  WINDOWS_JOB_START_TIMEOUT_MESSAGE,
-  WINDOWS_JOB_START_TIMEOUT_SECONDS,
+  WindowsJobStartTimeout,
+  windowsJobStartTimeoutMessage,
 } from "@t3tools/shared/windowsJobSpawner";
 import type * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
@@ -994,10 +994,11 @@ const launch = (
 const expireUnreportedHost = (
   hosted: Deferred.Deferred<(error: PlatformError.PlatformError) => void>,
   command: ChildProcess.StandardCommand,
+  startLimit: Duration.Duration,
 ) =>
   Deferred.await(hosted).pipe(
     Effect.flatMap((expire) =>
-      sleepAwake(`${WINDOWS_JOB_START_TIMEOUT_SECONDS} seconds`).pipe(
+      sleepAwake(startLimit).pipe(
         Effect.andThen(
           Effect.sync(() =>
             expire(
@@ -1006,7 +1007,7 @@ const expireUnreportedHost = (
                 module: "ChildProcess",
                 method: "spawn",
                 pathOrDescriptor: command.command,
-                description: WINDOWS_JOB_START_TIMEOUT_MESSAGE,
+                description: windowsJobStartTimeoutMessage(startLimit),
               }),
             ),
           ),
@@ -1093,6 +1094,7 @@ const make = Effect.gen(function* () {
       jobHost === undefined
         ? undefined
         : yield* Deferred.make<(error: PlatformError.PlatformError) => void>();
+    const startLimit = yield* WindowsJobStartTimeout;
     const started = launch(
       command,
       {
@@ -1123,7 +1125,7 @@ const make = Effect.gen(function* () {
       logSlowStart(
         hosted === undefined
           ? started
-          : Effect.raceFirst(started, expireUnreportedHost(hosted, command)),
+          : Effect.raceFirst(started, expireUnreportedHost(hosted, command, startLimit)),
         command,
       ),
       (child, exit) =>

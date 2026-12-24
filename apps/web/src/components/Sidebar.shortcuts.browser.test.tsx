@@ -1,5 +1,5 @@
 import { createMemoryHistory } from "@tanstack/react-router";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import { expect, it, vi } from "vite-plus/test";
@@ -17,7 +17,9 @@ import {
   threadWithHistory,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
+import { inUkrainian } from "../../test/language";
 import { act, render } from "../../test/render";
+import { setSidebarChatFamilyFocus } from "./sidebar/sidebarChatFamilyFilter";
 
 // The socket is the only fake layer.
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
@@ -100,4 +102,35 @@ it("leaves thread shortcuts and their hints to the preview when their rules excl
     expect(router.history.location.pathname).toBe(`/${ENVIRONMENT_ID}/${second.id}`),
   );
   await whileHoldingControl(() => expect(jumpHint()).not.toBeNull());
+});
+
+it("names a side chat in the family filter line in the UI language", async () => {
+  const parent = threadWithHistory("thread-a", 1);
+  const sideChat = {
+    ...threadWithHistory("thread-side", 1),
+    title: "Side chat",
+    sideChatOf: parent.id,
+  };
+  using _environment = installFakeEnvironment([parent, sideChat]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  await page.viewport(1400, 900);
+  using _ukrainian = inUkrainian({
+    "Side chat": "Бічний чат",
+    "Family of {title}": "Родина чату {title}",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${sideChat.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await expect.element(page.getByText(`Thread ${parent.id}`).first()).toBeVisible();
+
+  using _focus = { [Symbol.dispose]: () => setSidebarChatFamilyFocus(null) };
+  await act(() =>
+    setSidebarChatFamilyFocus(scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, sideChat.id))),
+  );
+  await expect.element(page.getByText("Родина чату Бічний чат", { exact: true })).toBeVisible();
 });

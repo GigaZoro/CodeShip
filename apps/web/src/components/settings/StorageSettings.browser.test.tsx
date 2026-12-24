@@ -23,6 +23,7 @@ const state = vi.hoisted(() => ({
   }>,
   run: vi.fn(),
   queue: false,
+  worktreesDirectory: false,
   canList: true,
   canChange: true,
   update: vi.fn(),
@@ -40,6 +41,7 @@ const state = vi.hoisted(() => ({
           storageCleanupRun: !state.unsupported.has(environmentId),
           settledWorktreeCleanup: true,
           worktreeQueue: state.queue,
+          worktreesDirectory: state.worktreesDirectory,
         },
       },
     },
@@ -141,7 +143,7 @@ vi.mock(import("../ui/toast"), async (original) => {
   return { ...actual, toastManager: { ...actual.toastManager, add: vi.fn() } };
 });
 
-import { StorageCleanupSections } from "./StorageSettings";
+import { StorageCleanupSections, WorktreesDirectoryRow } from "./StorageSettings";
 
 function setup() {
   state.settings = {
@@ -166,6 +168,7 @@ function setup() {
   }));
   state.report = null;
   state.queue = false;
+  state.worktreesDirectory = false;
   state.canList = true;
   state.canChange = true;
   state.unsupported.clear();
@@ -414,6 +417,7 @@ it("saves a newly enabled retention rule only once its age is committed", async 
   await userEvent.keyboard("{Enter}");
   expect(saves()).toEqual([{ browserArtifactsAfterDays: 30 }]);
   await expect.element(ruleSwitch(screen)).toBeChecked();
+  await expect.element(daysInput(screen)).toHaveFocus();
 });
 
 it("discards a retention draft on Escape, on leaving it untouched, or when switched back off", async () => {
@@ -600,4 +604,70 @@ it("settles mixed retention statuses independently across selected machines", as
   await act(publish);
   await advance(300);
   await expect.element(screen.getByTestId("logs-retention-status")).not.toBeInTheDocument();
+});
+
+it("names the retention unit in the interface language", async () => {
+  using cleanup = new DisposableStack();
+  cleanup.defer(() => activateLanguage({ language: "en", formattingLocale: "en-US", catalog: {} }));
+  activateLanguage({
+    language: "uk",
+    formattingLocale: "uk",
+    catalog: { days: { one: "день", few: "дні", many: "днів", other: "дня" } },
+  });
+  setup();
+  await using screen = await render(panel());
+  await expect.element(screen.getByText("днів", { exact: true }).first()).toBeVisible();
+  expect(screen.getByText("days", { exact: true }).all()).toHaveLength(0);
+});
+
+it("keeps focus on the queue buttons and search while the queue loads", async () => {
+  showQueue();
+  await using screen = await render(panel());
+  await screen.getByRole("button", { name: "Show queue" }).click();
+  await expect.element(screen.getByText("feature/disk")).toBeVisible();
+
+  const answer = { _tag: "Success", value: { entries: [checkout], next: null } };
+  const refreshing = Promise.withResolvers<typeof answer>();
+  state.run.mockReturnValueOnce(refreshing.promise);
+  await screen.getByRole("button", { name: "Refresh" }).click();
+  const loading = screen.getByRole("button", { name: "Loading…" });
+  await expect.element(loading).toHaveFocus();
+  await userEvent.keyboard("{Enter}");
+  expect(state.run).toHaveBeenCalledTimes(2);
+  await screen.getByRole("button", { name: "Unload feature/disk" }).click({ force: true });
+  await expect.element(page.getByRole("alertdialog")).not.toBeInTheDocument();
+  refreshing.resolve(answer);
+  await expect.element(screen.getByRole("button", { name: "Refresh" })).toBeVisible();
+
+  const searching = Promise.withResolvers<typeof answer>();
+  state.run.mockReturnValueOnce(searching.promise);
+  const search = screen.getByLabelText("Search worktrees");
+  await userEvent.fill(search, "disk");
+  await userEvent.keyboard("{Enter}");
+  await expect.element(loading).toBeVisible();
+  await expect.element(search).toHaveFocus();
+  searching.resolve(answer);
+  await expect.element(screen.getByRole("button", { name: "Refresh" })).toBeVisible();
+  await expect.element(search).toHaveFocus();
+});
+
+it("saves the worktree folder with Enter and keeps the field focused", async () => {
+  setup();
+  state.worktreesDirectory = true;
+  state.update.mockImplementation((patch: Partial<typeof DEFAULT_SERVER_SETTINGS>) => {
+    state.settings = { ...state.settings, ...patch };
+    publish();
+  });
+  await using screen = await render(
+    <RegistryProvider>
+      <WorktreesDirectoryRow />
+    </RegistryProvider>,
+  );
+  const folder = screen.getByLabelText("Worktree location");
+  await userEvent.click(folder);
+  await userEvent.fill(folder, " ~/worktrees ");
+  await userEvent.keyboard("{Enter}");
+  expect(state.update).toHaveBeenCalledExactlyOnceWith({ worktreesDirectory: "~/worktrees" });
+  await expect.element(folder).toHaveValue("~/worktrees");
+  await expect.element(folder).toHaveFocus();
 });

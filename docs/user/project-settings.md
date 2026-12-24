@@ -379,7 +379,9 @@ from a file** and give the file's path from the repository's root, such as
   scheduled run waits for the network and reads again, on the delays stopped
   chats resume on. It fails when the network is not back after 5 minutes, or
   the read still fails once it is, and **Run history** says which, with the
-  step Git was stuck on. **Run now** does not wait.
+  step Git was stuck on. If the network was the cause, the task tries again 15
+  minutes later, or at its next time if that is sooner. **Run now** does not
+  wait.
 - Anyone who can push to that branch decides what the task does, with the
   task's permissions.
 - A shared task carries the path, and each machine reads the file through its
@@ -435,10 +437,12 @@ regular timing.
 ## Wait while memory is short
 
 Automated work does not start while the machine that would run it is short of
-memory. A scheduled run is skipped, and **Run history** names the reading. A
-**Once** task tries again 5 minutes later; a repeating task waits for its next
-time. Memory is read again after a run condition answers, and a run that waited
-for the network to read its prompt file fails if memory went short meanwhile.
+memory. A scheduled run is skipped, and **Run history** names the reading. The
+task tries again 5 minutes later, or at its next time if that is sooner, until
+memory frees up, so a daily task still runs that day. A task with
+[Check before running](#check-before-running) still runs its check, unless macOS
+reports critical memory pressure, and only the chat waits. Memory is read again
+after the check answers and after a prompt file is read.
 An emulator or simulator an agent asks to start stays off. A command an agent
 runs with `t3_command_run` is never refused: it waits its turn and starts once
 memory frees up, in the order the commands were asked for, and `task_status`
@@ -474,7 +478,10 @@ unless you raise it in the task's editor (up to 10). A run is working while its
 chat runs or waits, including one a restart cut that has not continued yet, and
 while a task its chat delegated to another agent still runs. **Run history**
 lists the time as skipped, and the task's run count and last run do not change;
-the next time after a run finishes starts as usual.
+the next time after a run finishes starts as usual. When you write a new request
+in the chat of a run that completed, that work does not count, so the task keeps
+its schedule. After a run that failed or stopped, your message continues the run,
+and it counts.
 
 - A chat in which nothing has happened for 2 hours on Claude, or 5 hours on
   other providers, including one waiting for an answer, has stalled and no
@@ -482,7 +489,11 @@ the next time after a run finishes starts as usual.
   tasks those wait on, counts as something happening, and a chat waiting on a
   task that runs on another machine never counts as stalled. The next time
   stops the chat and its delegated tasks, and **Run history** marks that chat's
-  run as failed with the reason.
+  run as failed with the reason. A chat that has been quiet only because its
+  machine holds it, such as for an app update, a repository slot, account usage
+  or memory, is not stopped: it goes on once the wait ends, and until then it
+  still counts on that machine. What an update held gets 10 minutes to start
+  after it; a chat that is still quiet then has stalled.
 - In a task with Full access, when the provider still asks to approve a step
   (such as Claude editing its own settings), in the chat or in a delegated task
   with Full access it started, the step is declined, because
@@ -492,7 +503,13 @@ the next time after a run finishes starts as usual.
 - A task that posts into one thread queues behind that thread's turn instead.
 - A shared task set to **One machine** counts its working runs on all of its
   machines. A stalled chat counts on none of them: the machine it runs on stops
-  it at the next time, even while it waits its turn.
+  it at the next time, even while it waits its turn. A run that only waits for
+  its machine, such as for an app update, a repository slot or account usage,
+  does not count on the other machines, so one of them can take the next time.
+  Waiting for memory counts there too, unless that machine is updating or the
+  run has waited as long as a stalled one.
+- While a machine waits to update itself, scheduled starts wait too, but a
+  stalled chat is still stopped, so it cannot hold the update back.
 - **Once** tasks, **Run now** and webhook runs always start.
 - Agents set it with `schedule_task` (`maxLiveRuns`), and `list_scheduled_tasks`
   shows how many runs are working.
@@ -862,6 +879,23 @@ and reports the retained file allocation. A checkout whose installed files
 cannot be verified is kept. On macOS and Linux this includes installed files with
 custom extended attributes or access control lists, and checkouts set up before
 CodeShip recorded that metadata. Add `--save-ignored` to preserve every ignored file.
+
+If a `--save-ignored` release cannot safely back up an ignored file, it queues nothing and removes
+its partial backup. The refusal names the entry by its path inside the checkout, says what is
+wrong with it (such as a nested repository, an extra extended attribute like macOS's
+`com.apple.metadata:com_apple_backup_excludeItem`, a directory ACL or flag, a special file, the
+entry limit, a file your account may not link, a full disk, or a file that changed while it was
+saved), and gives the step that clears it. When the step gives a choice, moving the entry outside
+the checkout always clears its refusal. When the reason starts with `saved copy`, the file in the
+checkout is fine: the problem is in the T3 home release directory, `worktree-releases` inside the
+T3 home's state folder, for example an access control list that every new copy inherits.
+
+Build caches and dev output that can be regenerated, such as Cargo `target/` folders, dev provider
+homes or downloaded Electron binaries, do not belong in a backup: move or remove the named entry, or
+clear the named metadata, then retry with `--save-ignored`. Use `--no-save-ignored` instead only
+when nothing ignored is left outside the checkout's verified setup output; nested repositories and
+other ignored files still keep the checkout. If the warning `Retained unpublished worktree backup`
+appears, leave that backup in place and look at it with `t3 thread backups`.
 
 You can release a finished checkout even if idle cleanup removed all dependency
 folders after you committed your work. Keep the setup marker, environment links

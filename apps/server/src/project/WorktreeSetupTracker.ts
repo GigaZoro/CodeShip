@@ -35,6 +35,8 @@ export class WorktreeSetupTracker extends Context.Service<
       readonly baseRef: string | null;
       readonly stages: ReadonlyArray<WorktreeSetupStageId>;
       readonly fiber: Fiber.Fiber<unknown, unknown> | null;
+      /** Runs when `cancel` ends this setup, before its rollback, and never for a failure or a shutdown. */
+      readonly onCancel?: Effect.Effect<void>;
     }) => Effect.Effect<void>;
     readonly update: (
       threadId: ThreadId,
@@ -90,6 +92,7 @@ const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
 interface TrackedSetup {
   readonly snapshot: WorktreeSetupSnapshot;
   readonly fiber: Fiber.Fiber<unknown, unknown> | null;
+  readonly onCancel: Effect.Effect<void>;
 }
 
 function emptyStage(id: WorktreeSetupStageId): WorktreeSetupStage {
@@ -178,7 +181,11 @@ export const make = Effect.gen(function* () {
       lastSequenceByThread.set(input.threadId, snapshot.sequence);
       yield* Ref.update(setups, (current) => {
         const next = new Map(current);
-        next.set(input.threadId, { snapshot, fiber: input.fiber });
+        next.set(input.threadId, {
+          snapshot,
+          fiber: input.fiber,
+          onCancel: input.onCancel ?? Effect.void,
+        });
         return next;
       });
       yield* publish(input.threadId, snapshot);
@@ -251,6 +258,7 @@ export const make = Effect.gen(function* () {
   )(function* (threadId, phase, error) {
     const endedAt = yield* nowIso;
     const snapshot = yield* modify(threadId, (tracked) => ({
+      ...tracked,
       fiber: null,
       snapshot: {
         ...tracked.snapshot,
@@ -298,11 +306,9 @@ export const make = Effect.gen(function* () {
   const cancel: WorktreeSetupTracker["Service"]["cancel"] = Effect.fn(
     "WorktreeSetupTracker.cancel",
   )(function* (threadId) {
-    const current = yield* Ref.get(setups);
-    const tracked = current.get(threadId);
-    if (!tracked || tracked.snapshot.phase !== "running" || !tracked.fiber) {
-      return false;
-    }
+    const tracked = (yield* Ref.get(setups)).get(threadId);
+    if (!tracked || tracked.snapshot.phase !== "running" || !tracked.fiber) return false;
+    yield* tracked.onCancel;
     yield* Fiber.interrupt(tracked.fiber);
     return true;
   });

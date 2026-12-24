@@ -1,7 +1,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as TestClock from "effect/testing/TestClock";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
@@ -472,6 +474,36 @@ describe("IssueService", () => {
       yield* service.detail({ ...ref, refresh: true });
       yield* service.detail(ref);
       expect(reads).toBe(4);
+    }),
+  );
+
+  it.effect("ends a link lookup the tracker never answers, past a detail read still pending", () =>
+    Effect.gen(function* () {
+      const lookups: boolean[] = [];
+      const service = yield* makeService({
+        projects: [project({ id: "web", repository: "acme/web" })],
+        trackers: [
+          fakeTracker({
+            getIssue: () => Effect.never,
+            getIssueLink: () =>
+              Effect.gen(function* () {
+                lookups.push(yield* SourceControlRateLimit.Interactive);
+                return yield* Effect.never;
+              }),
+          }),
+        ],
+      });
+      const ref = { projectId: "web" as ProjectId, tracker: GITHUB, scope: "acme/web", key: "42" };
+      yield* service.detail(ref).pipe(Effect.forkChild({ startImmediately: true }));
+      const link = yield* service
+        .linkMetadata(ref)
+        .pipe(Effect.flip, Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("20 seconds");
+      expect(yield* Fiber.join(link)).toMatchObject({
+        _tag: "IssueOperationError",
+        reason: "timed-out",
+      });
+      expect(lookups).toEqual([true]);
     }),
   );
 

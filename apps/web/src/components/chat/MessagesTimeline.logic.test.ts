@@ -11,6 +11,7 @@ import {
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import { inUkrainian } from "../../../test/language";
 import * as DateTime from "effect/DateTime";
 import {
   deriveTimelineEntriesFromVisibleTurnItems,
@@ -19,6 +20,7 @@ import {
   type TimelineEntry,
 } from "../../session-logic";
 import {
+  makeThreadFixture,
   makeStreamingTimelineFixture,
   makeStreamingWorkTimelineFixture,
   withStreamedText,
@@ -38,6 +40,7 @@ import {
   deriveMessagesTimelineRowsWithState,
   isTimelineMinimapTurnVisible,
   resolveAssistantMessageCopyState,
+  threadReadTargetTitle,
   resolveTimelineMinimapHitStrip,
   type MessagesTimelineRow,
   workEntryDisplayLabel,
@@ -406,6 +409,35 @@ describe("deriveMessagesTimelineRows", () => {
       toolSurface: "computer",
       toolSource: { key: "computer-use", kind: "computer" },
     });
+  });
+
+  it("says a declined request was declined", () => {
+    const source = makeStreamingTimelineFixture().visibleTurnItems[0]!;
+    if (source.item.type !== "user_message") throw new Error("Expected user message fixture");
+    const {
+      inputIntent: _inputIntent,
+      text: _text,
+      attachments: _attachments,
+      ...base
+    } = source.item;
+    const item: OrchestrationV2ProjectedTurnItem["item"] = {
+      ...base,
+      type: "approval_request",
+      status: "cancelled",
+      title: null,
+      requestId: RuntimeRequestId.make("declined-request"),
+      requestKind: "file-change",
+      prompt: "Changed files",
+      decision: "decline",
+    };
+    const entries = deriveTimelineEntriesFromVisibleTurnItems({
+      visibleTurnItems: [{ ...source, item }],
+      optimisticMessages: [],
+    });
+    const entry = entries.find((row) => row.kind === "work");
+    expect(entry?.kind === "work" && workEntryDisplayLabel(entry.entry, undefined)).toBe(
+      "Declined: Changed files",
+    );
   });
 
   it.each(["waiting", "completed"] as const)(
@@ -5860,6 +5892,15 @@ describe("parent run waiting on foreground subagents", () => {
     expect(liveRow([{ ...status, runId: RunId.make("other-run") }])).toEqual(thinking);
   });
 
+  it("does not count a running background command as a subagent", () => {
+    const command = {
+      ...child("background", 5),
+      origin: "app_owned",
+      command: { command: "vp test run", cwd: "/repo", logPath: "/logs/test", timeoutMinutes: 5 },
+    } as OrchestrationV2TurnItem;
+    expect(liveRow([command])).toEqual({ ...thinking, label: "Waiting on 3 tasks" });
+  });
+
   it("keeps Thinking when a hidden newer parent command follows the children", () => {
     const command: OrchestrationV2TurnItem = {
       ...base("command", 5),
@@ -6281,4 +6322,16 @@ it("updates cached rows whose spacing or setup handoff changed without new conte
     cached,
   );
   expect(next.result).toEqual([{ ...setup, embedded: true }, settledWorking]);
+});
+
+it("names a side chat an agent read in the UI language", () => {
+  using _ukrainian = inUkrainian({ "Side chat": "Бічний чат" });
+  const shell = makeThreadFixture();
+  const sideChat = {
+    ...shell,
+    title: "Side chat",
+    deletedAt: null,
+    lineage: { ...shell.lineage, sideChat: true },
+  };
+  expect(threadReadTargetTitle(sideChat)).toBe("Бічний чат");
 });

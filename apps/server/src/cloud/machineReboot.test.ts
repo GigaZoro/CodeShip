@@ -5,6 +5,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Logger from "effect/Logger";
@@ -34,10 +35,12 @@ interface HarnessOptions {
   readonly flag?: boolean;
   /**
    * The helper's answer to each run in turn, the last one repeating: its exit code, `"spawn"`
-   * when sudo cannot start, or `"hang"` for a run that never answers, as when the launcher stops
-   * the server that runs it.
+   * when sudo cannot start, or `"hang"` for a run that never answers before its time limit, as when
+   * the launcher kills the server that runs it.
    */
   readonly exit?: HelperAnswer | ReadonlyArray<HelperAnswer>;
+  /** The helper answers only once the test completes `helperMayAnswer`. */
+  readonly holdHelper?: boolean;
   /** This boot's id; `null` when it cannot be read. */
   readonly bootId?: string | null;
 }
@@ -61,6 +64,9 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
   const calls: Array<ReadonlyArray<string>> = [];
   const lines: Array<ReadonlyArray<unknown>> = [];
   const helperStarted = yield* Deferred.make<void>();
+  const helperMayAnswer = yield* Deferred.make<void>();
+  /** How each run ended: the runner kills the helper of an interrupted one. */
+  const helperEnds: Array<"answered" | "killed"> = [];
   const requestPath = path.join(dir, "runtime", "automatic-update-reboot.json");
   /**
    * Set to make one later write of the reboot request fail, as on a full disk: `after` is how
@@ -95,7 +101,15 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
         yield* Deferred.succeed(helperStarted, undefined);
         const answers = Array.isArray(options.exit) ? options.exit : [options.exit ?? 0];
         const exit = answers[Math.min(calls.length, answers.length) - 1];
-        if (exit === "hang") return yield* Effect.never;
+        if (exit === "hang") {
+          yield* Effect.never.pipe(Effect.timeoutOption(input.timeout ?? Duration.infinity));
+          return yield* new ProcessRunner.ProcessTimeoutError({
+            command: input.command,
+            argumentCount: input.args.length,
+            timeoutMs: Duration.toMillis(input.timeout ?? Duration.infinity),
+          });
+        }
+        if (options.holdHelper) yield* Deferred.await(helperMayAnswer);
         if (exit === "spawn") {
           return yield* new ProcessRunner.ProcessSpawnError({
             command: input.command,
@@ -113,7 +127,13 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
           stdoutInvalidUtf8: false,
           stderrInvalidUtf8: false,
         };
-      }),
+      }).pipe(
+        Effect.onExit((exit) =>
+          Effect.sync(() => {
+            helperEnds.push(Exit.hasInterrupts(exit) ? "killed" : "answered");
+          }),
+        ),
+      ),
   });
   /** Another server process on the same machine, as the launcher starts after a handoff. */
   const startServer = () =>
@@ -146,6 +166,8 @@ const makeHarness = Effect.fn("test.make_machine_reboot_harness")(function* (
     reboot,
     startServer,
     helperStarted,
+    helperMayAnswer,
+    helperEnds,
     calls,
     lines,
     logged,
@@ -234,6 +256,40 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
       }),
     );
 
+    it.effect("a server stopped while the helper runs waits for its answer", () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ exit: 10, holdHelper: true });
+        const running = yield* Effect.forkChild(h.reboot.rebootIfRequired);
+        yield* Deferred.await(h.helperStarted);
+        const stopping = yield* Effect.forkChild(Fiber.interrupt(running), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(h.helperMayAnswer, undefined);
+        yield* Fiber.join(stopping);
+        expect(h.helperEnds).toEqual(["answered"]);
+      }),
+    );
+
+    it.effect("a helper that never answers holds a stopping server only until its time limit", () =>
+      Effect.gen(function* () {
+        const h = yield* makeHarness({ exit: "hang" });
+        const running = yield* Effect.forkChild(h.logged(h.reboot.rebootIfRequired));
+        yield* Deferred.await(h.helperStarted);
+        const stopping = yield* Effect.forkChild(Fiber.interrupt(running), {
+          startImmediately: true,
+        });
+        yield* TestClock.adjust(Duration.minutes(10));
+        yield* Fiber.join(stopping);
+        expect(h.lines).toEqual([
+          [
+            "Warn",
+            "Automatic update could not run the reboot helper.",
+            { reason: expect.stringContaining("timed out") },
+          ],
+        ]);
+      }),
+    );
+
     it.effect("warns when sudo cannot start", () =>
       Effect.gen(function* () {
         const h = yield* makeHarness({ exit: "spawn" });
@@ -279,17 +335,45 @@ it.layer(NodeServices.layer)("machine reboot", (it) => {
     );
 
     const H = MachineReboot.REBOOT_HELPER_EXIT;
+    it.effect.each([
+      { name: "activates at once when it left the reboot", exit: H.ciJobRunning, wait: undefined },
+      {
+        name: "waits for the reboot it issued",
+        exit: H.rebooting,
+        wait: MachineReboot.REBOOT_STOP_LIMIT,
+      },
+    ])(
+      "the helper outlives the trial server the launcher stops, and the next server $name",
+      ({ exit, wait }) =>
+        Effect.gen(function* () {
+          const h = yield* makeHarness({ exit, holdHelper: true });
+          yield* TestClock.setTime(1_000_000);
+          yield* h.reboot.rebootAfterUpdate(packageJson.version);
+          const trial = yield* Effect.forkChild(h.reboot.rebootAfterInstall(committed));
+          yield* Deferred.await(h.helperStarted);
+          // The launcher stops the trial server moments after the commit and waits for its exit.
+          const stopping = yield* Effect.forkChild(Fiber.interrupt(trial), {
+            startImmediately: true,
+          });
+          yield* Deferred.succeed(h.helperMayAnswer, undefined);
+          yield* Fiber.join(stopping);
+          expect(h.helperEnds).toEqual(["answered"]);
+          const next = yield* h.startServer();
+          expect(yield* next.rebootAfterInstall(committed)).toEqual(wait);
+          expect(h.calls).toHaveLength(1);
+        }),
+    );
+
     it.effect(
-      "a server that replaces one stopped before the helper answered waits out its wait without asking again",
+      "a server that replaces one killed before the helper answered waits out its wait without asking again",
       () =>
         Effect.gen(function* () {
           const h = yield* makeHarness({ exit: ["hang", H.rebooting] });
           yield* TestClock.setTime(1_000_000);
           yield* h.reboot.rebootAfterUpdate(packageJson.version);
-          const trial = yield* Effect.forkChild(h.reboot.rebootAfterInstall(committed));
+          // Detached and never interrupted: a killed server runs no more of its own code.
+          yield* Effect.forkDetach(h.reboot.rebootAfterInstall(committed));
           yield* Deferred.await(h.helperStarted);
-          // The launcher stops the trial server before the helper answers and starts another.
-          yield* Fiber.interrupt(trial);
           yield* TestClock.adjust(Duration.minutes(1));
           const next = yield* h.startServer();
           expect(yield* next.rebootPending).toBe(true);

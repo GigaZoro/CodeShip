@@ -28,6 +28,7 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 
+import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { makeAntigravityProvider } from "../../provider/AntigravityProvider.ts";
 import { isAntigravitySignInRequiredError } from "../../provider/antigravityAuthSupport.ts";
@@ -171,7 +172,14 @@ const CASES = {
             method: "account/read",
           }),
         ),
-      ).pipe(Effect.provide(NodeServices.layer), Effect.orDie);
+      ).pipe(
+        Effect.provide(
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-rejected-login-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+        Effect.orDie,
+      );
       return { result, authStatus: status.auth.status };
     }),
   },

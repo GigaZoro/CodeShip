@@ -16,6 +16,7 @@ import {
   deriveWorkflowGroups,
   projectedSubagentsToRuntime,
 } from "@t3tools/client-runtime/state/subagentRuntime";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { formatSubagentDisplayTitle } from "@t3tools/client-runtime/state/subagent-display";
 import { deriveProviderSubagentStatus } from "@t3tools/client-runtime/state/thread-execution";
 import {
@@ -249,7 +250,10 @@ function relationshipHint(
 function relationshipThreadTitle(input: {
   readonly title: string;
   readonly isSubagent: boolean;
+  readonly isSideChat?: boolean;
 }): string {
+  if (input.isSideChat)
+    return threadDisplayTitle({ title: input.title, lineage: { sideChat: true } });
   if (!input.isSubagent) return input.title;
   return formatSubagentDisplayTitle(input.title);
 }
@@ -408,7 +412,7 @@ function DelegatedFromRow(props: {
   const readParent = useAtomCommand(threadTitlesRead);
   const [opening, setOpening] = useState(false);
   const label = environment?.label ?? props.fallbackLabel;
-  const title = parent?.title ?? delegatedFrom.title;
+  const title = parent ? threadDisplayTitle(parent) : delegatedFrom.title;
   // The parent may have been deleted there since delegation, and the shell can't
   // tell a deleted parent from one this client never loaded, so ask its environment.
   const openParent = async () => {
@@ -803,12 +807,11 @@ export function ThreadRelationshipsPanel(props: {
     }
   };
 
-  const parentTitle =
-    mergeTargetThreadId === null
+  const mergeTarget =
+    mergeTargetThreadId === null || isHiddenRelation(mergeTargetThreadId)
       ? null
-      : isHiddenRelation(mergeTargetThreadId)
-        ? null
-        : (graph.nodes.get(mergeTargetThreadId)?.thread?.title ?? null);
+      : graph.nodes.get(mergeTargetThreadId)?.thread;
+  const parentTitle = mergeTarget ? threadDisplayTitle(mergeTarget) : null;
 
   const renderRelationshipRow = ({ threadId, edge }: ThreadRelationshipWalkRow) => {
     const node = graph.nodes.get(threadId);
@@ -843,6 +846,7 @@ export function ThreadRelationshipsPanel(props: {
           ["pending", "running", "waiting"].includes(agent.nativeStatus))) &&
       agent.startedAt &&
       ["pending", "running", "waiting"].includes(agent.status);
+    const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
     const threadTitle = relationshipThreadTitle({
       title:
         workflowGroup?.workflow.workflowName ??
@@ -854,6 +858,7 @@ export function ThreadRelationshipsPanel(props: {
         agent?.title ??
         threadId,
       isSubagent,
+      isSideChat: node?.thread?.lineage.sideChat === true,
     });
     const provider = providers?.find(
       (entry) =>
@@ -869,7 +874,6 @@ export function ThreadRelationshipsPanel(props: {
       ? "group-hover:opacity-0 group-focus-within:opacity-0 pointer-coarse:opacity-0 [@media(hover:none)]:opacity-0"
       : "";
     const project = projects.find((project) => project.id === node?.thread?.projectId);
-    const isSideChat = node?.thread?.lineage.sideChat === true && !isParent;
     const hint = relationshipHint(edge, props.threadId, isSideChat, t);
     const openProps =
       isSideChat || (isSubagent && !isParent)

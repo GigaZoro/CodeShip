@@ -922,7 +922,7 @@ function FleetCanvas({
           {selected.size > 0 ? (
             <span className="flex items-center gap-1 text-2xs text-foreground">
               <span role="status" className="tabular-nums">
-                {tn(selected.size, "{count} selected", "{count} selected")}
+                {t("{count} selected", { count: selected.size })}
               </span>
               <Button size="xs" variant="ghost-muted" onClick={onClearTicked}>
                 {t("Clear")}

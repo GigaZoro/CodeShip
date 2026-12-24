@@ -15,7 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { AccountEligibility } from "./AccountRouting.ts";
-import type { limitFailoverDecision } from "./UsageLimitRecoveryWorker.ts";
+import type { limitFailoverDecision } from "./LimitRecoveryDecision.ts";
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 

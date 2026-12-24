@@ -18,9 +18,9 @@ import { admitWorkspaceProcess } from "../workspace/workspaceLease.ts";
 import { CommandId, NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { clientRequestIdReusedMessage } from "../mcp/clientRequestReuse.ts";
-import type { OrchestrationV2TaskCommand } from "@t3tools/contracts/orchestrationV2";
 import {
   ORCHESTRATOR_MCP_COMMAND_DEFAULT_TIMEOUT_MINUTES,
+  ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS,
   ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
   type OrchestratorMcpCommandCleanup,
   type OrchestratorMcpCommandReceipt,
@@ -77,8 +77,8 @@ import {
   capturePushWatch,
   isCancellablePureCheckCommand,
   isStrictAncestor,
-  PUSH_POLL_INTERVAL,
   pushedPast,
+  PushPollInterval,
   type SupersededHeadGit,
   supersededHeadReason,
 } from "../git/supersededHead.ts";
@@ -92,12 +92,20 @@ import {
 } from "../peer/ThreadIntent.ts";
 import {
   checkNicePrefix,
-  readMachineCheckPolicy,
+  loadMachineCheckPolicy,
   checkCommandResources,
 } from "@t3tools/shared/machineCheckPolicy";
 import * as PortScanner from "../preview/PortScanner.ts";
+import { SCOPE_STOP_TIMEOUT } from "../process/agentScope.ts";
 import { escapePowerShellStringLiteral } from "../process/externalLauncher.ts";
 import { writePowerShellScript } from "../process/powerShellScript.ts";
+import {
+  descendantsOf,
+  indexProcessTable,
+  listProcesses,
+  type ProcessTable,
+  type ProcessTableRow,
+} from "../process/processTable.ts";
 import { failNamingFolderHolders } from "../process/windowsFolderHolders.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { explicitBareRepositoryEnv } from "../vcs/VcsProcess.ts";
@@ -130,11 +138,13 @@ export const WatchInterval = Context.Reference<Duration.Duration>(
   { defaultValue: () => Duration.seconds(1) },
 );
 
-/** How often running checks' branches are read for a push past their HEAD; tests shorten it. */
-export const PushPollInterval = Context.Reference<Duration.Duration>(
-  "t3/commandRunner/PushPollInterval",
-  { defaultValue: () => PUSH_POLL_INTERVAL },
-);
+/**
+ * How long a stopped command gets after SIGTERM before what is left of it is killed, and then to
+ * end after SIGKILL. A test of a slow stop lifts it, so a loaded machine cannot change the answer.
+ */
+export const KillGrace = Context.Reference<Duration.Duration>("t3/commandRunner/KillGrace", {
+  defaultValue: () => Duration.seconds(5),
+});
 
 /** How long a shortage holds the queue before memory is read again; tests set their own. */
 export const ShortageRecheck = Context.Reference<Duration.Duration>(
@@ -145,6 +155,8 @@ export const ShortageRecheck = Context.Reference<Duration.Duration>(
 const LOG_FILE = "output.log";
 const STATUS_FILE = "exit-status";
 const PID_FILE = "pid";
+/** What a POSIX stop found the command started, as `<pid> <start second>` lines. */
+const FOLLOWED_FILE = "followed";
 // The wrapper older servers started on Windows, which a row without a job names.
 const LEGACY_WRAPPER_FILE = "run.ps1";
 const WINDOWS_SCRIPT = "command.ps1";
@@ -160,12 +172,12 @@ const HOLDER_FILE = "group-holder";
 const LOG_TRIM_AT_BYTES = 8 * 1024 * 1024;
 const LOG_KEEP_BYTES = 4 * 1024 * 1024;
 const TRIMMED_MARKER = "[CodeShip removed earlier output to keep this log small]\n";
+const TRIMMED_BYTES = new TextEncoder().encode(TRIMMED_MARKER);
 const LOG_COPY_CHUNK_BYTES = 1024 * 1024;
 // Read double the diagnostic tail so dense ANSI sequences do not crowd out final lines.
 const RESULT_TAIL_READ_BYTES = 8 * 1024;
-export const RESULT_SUCCESS_TAIL_CHARS = 1536;
-export const RESULT_FAILURE_TAIL_CHARS = 4 * 1024;
-const KILL_GRACE = Duration.seconds(5);
+export const RESULT_SUCCESS_TAIL_CHARS = ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS.success;
+export const RESULT_FAILURE_TAIL_CHARS = ORCHESTRATOR_MCP_COMMAND_TAIL_CHARS.failure;
 /** How long a cancel waits for its command to stop before it reports that cleanup is pending. */
 const CANCEL_REPORT_WAIT = Duration.seconds(15);
 const RETENTION = Duration.days(7);
@@ -247,6 +259,8 @@ interface CommandRunRow {
   readonly assertion_outcome: NonNullable<OrchestratorMcpCommandReceipt["assertionOutcome"]> | null;
   /** The shell it asked for; null is the platform's own. */
   readonly shell: "bash" | null;
+  readonly effective_shell: CommandShellName | null;
+  readonly pipefail: number | null;
   readonly cwd: string;
   readonly directory: string;
   /** Null from its record until its process starts. */
@@ -321,6 +335,15 @@ const stopLeftovers = (text: string | null): ReadonlyArray<StopLeftover> =>
     const match = LEFTOVER_LINE.exec(line.trim());
     return match === null ? [] : [{ pid: Number(match[1]), created: match[2]!, reason: match[3]! }];
   });
+
+/** Why a POSIX stop left a process: SIGKILL did not end it within the grace. */
+const STILL_RUNNING = "still running after SIGKILL";
+const NOT_PERMITTED = "runs as another user, which CodeShip may not signal";
+/** `ps` stopped listing processes, so the stop cannot tell whether this still runs. */
+const UNCONFIRMED = "not confirmed stopped";
+
+const errnoCode = (cause: unknown) =>
+  typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined;
 
 /** A result names this many of the processes its stop left, then how many more. */
 const LEFTOVERS_SHOWN = 5;
@@ -434,10 +457,11 @@ interface Unproven {
 }
 
 /**
- * What a stopped or timed-out command's report says about its processes: they were stopped, the
- * stop has not finished yet, or the launch was cancelled before it started any.
+ * What a stopped or timed-out command's report says about its processes: they ended on the stop
+ * signal, some had to be killed after the grace, the stop has not finished yet, or the launch was
+ * cancelled before it started any.
  */
-type Cleanup = "done" | "pending" | "never-started";
+type Cleanup = "done" | "killed" | "pending" | "never-started";
 
 /**
  * `t3_command_run`: a command CodeShip runs itself, outside both the provider and the server, so
@@ -503,7 +527,17 @@ const isCommandStopError = Schema.is(CommandStopError);
 const failure = (code: OrchestratorMcpFailure["code"], message: string) =>
   new OrchestratorMcpFailure({ code, message });
 
-type CommandShellName = OrchestratorMcpRunCommandResult["shell"];
+type CommandShellName = NonNullable<OrchestratorMcpRunCommandResult["shell"]>;
+type ShellRecord = Pick<CommandRunRow, "effective_shell" | "pipefail">;
+const shellReport = (row: ShellRecord) => ({
+  shell: row.effective_shell,
+  pipefail: row.pipefail === null ? null : row.pipefail === 1,
+});
+
+const PIPEFAIL_ARGS = ["-o", "pipefail"] as const;
+// By default zsh sends `check > log | tail` to both the file and the pipe, and then loses the
+// check's exit status, pipefail or not. Without multios it redirects as bash does.
+const ZSH_ARGS = ["+o", "multios"] as const;
 
 /** What the tool description (`tools.ts`) says of each shell; the test keeps the two in step. */
 export const COMMAND_SHELL_LABELS: Readonly<Record<CommandShellName, string>> = {
@@ -635,7 +669,7 @@ const GIT_BASH_ALIASES = [
 
 /**
  * Runs a bash command's script in Git Bash. PowerShell 5.1's call operator drops a `"` inside an
- * argument, while Process.Start passes them as written: here only the script's path, in double
+ * argument, while Process.Start passes them as written: the options and script path in double
  * quotes, which Cygwin reads literally. With forward slashes, which Cygwin also reads as a Windows
  * path, no backslash can read as an escape (a `\\server` path's would).
  */
@@ -643,7 +677,7 @@ const runInGitBash = (scriptPath: string) => [
   ...FIND_GIT_BASH,
   `if (-not $t3GitBash) { [Console]::Error.WriteLine(${noGitBash("bash")}); exit 127 }`,
   "try {",
-  `  $t3Start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($t3GitBash, 'bash.exe'), ${escapePowerShellStringLiteral(`"${scriptPath.replaceAll("\\", "/")}"`)})`,
+  `  $t3Start = [Diagnostics.ProcessStartInfo]::new([IO.Path]::Combine($t3GitBash, 'bash.exe'), ${escapePowerShellStringLiteral(`${PIPEFAIL_ARGS.join(" ")} "${scriptPath.replaceAll("\\", "/")}"`)})`,
   "  $t3Start.UseShellExecute = $false",
   "  $t3Bash = [Diagnostics.Process]::Start($t3Start)",
   '} catch { [Console]::Error.WriteLine("CodeShip could not start Git Bash: $_"); exit 1 }',
@@ -741,6 +775,7 @@ const make = Effect.gen(function* () {
   const windows = platform === "win32";
   const hostEnv = yield* HostProcess.Environment;
   const watchInterval = yield* WatchInterval;
+  const killGrace = yield* KillGrace;
   const pushPollInterval = yield* PushPollInterval;
   const retainedLogBytes = yield* RetainedLogBytes;
   const memoryAdmission = yield* MemoryAdmission.MemoryAdmission;
@@ -768,6 +803,37 @@ const make = Effect.gen(function* () {
       (entry): entry is [string, string] => entry[1] !== undefined && !isServerOnlyEnvKey(entry[0]),
     ),
   );
+  // The fallback is always /bin/sh. Some hosts provide dash without pipefail. A probe that failed
+  // says nothing about sh, so the next command asks again.
+  const shPipefail = (yield* Effect.cachedWithTTL(
+    processRunner
+      .run({
+        command: "/bin/sh",
+        args: [...PIPEFAIL_ARGS, "-c", ":"],
+        timeout: Duration.seconds(5),
+        maxOutputBytes: 1024,
+        detached: false,
+      })
+      .pipe(
+        Effect.flatMap(({ code }) =>
+          code === null
+            ? Effect.fail(new CommandLaunchError({ detail: "A signal ended the sh probe." }))
+            : Effect.succeed(code === 0),
+        ),
+      ),
+    (probe) => (Exit.isSuccess(probe) ? Duration.infinity : Duration.zero),
+  )).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("command-runner.sh-probe-failed", { cause }).pipe(Effect.as(false)),
+    ),
+  );
+  const queuedShell = (requested: OrchestratorMcpRunCommandInput["shell"]): ShellRecord =>
+    requested === "bash"
+      ? { effective_shell: "bash", pipefail: 1 }
+      : windows
+        ? { effective_shell: "powershell", pipefail: 0 }
+        : { effective_shell: null, pipefail: null };
+
   /** Commands whose end has not reached their task yet, by task id. */
   const watched = new Map<string, CommandRunRow>();
   const launching = new Set<string>();
@@ -798,6 +864,10 @@ const make = Effect.gen(function* () {
    * command's scope and its counters; null when the exit was not a memory kill.
    */
   const memoryKills = new Map<string, AgentScopeMemoryKill | null>();
+  /** Stops only SIGKILL ended, and how long after the stop began, so a retried report says so. */
+  const killedStops = new Map<string, Duration.Duration>();
+  /** Warnings a stop logged, by task: a pending stop is tried again every wave. */
+  const stopWarnings = new Map<string, Set<string>>();
   // Slow probes and stops have separate limits so an unavailable probe cannot starve a deadline.
   const identitySlots = yield* Semaphore.make(2);
   const stopSlots = yield* Semaphore.make(2);
@@ -910,6 +980,7 @@ const make = Effect.gen(function* () {
       ),
     );
   const logPathOf = (row: Pick<CommandRunRow, "directory">) => path.join(row.directory, LOG_FILE);
+  const noLogAt = (logPath: string) => `No log exists at ${logPath}.`;
   const statusPathOf = (row: Pick<CommandRunRow, "directory">) =>
     path.join(row.directory, STATUS_FILE);
   const holderPathOf = (row: Pick<CommandRunRow, "directory">) =>
@@ -1233,73 +1304,205 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * SIGTERM to the whole group, then SIGKILL to what is left of it after the grace period, each
-   * only while the group is still the command's.
+   * SIGTERM, then SIGKILL after the grace, to the group while it is still the command's, and to
+   * what it started outside the group, followed by pid and start time in a list a restart resumes.
+   * `killed` when only SIGKILL ended it all; what is left, or `false`, keeps cleanup pending.
    */
   const killGroup = Effect.fn("CommandRunner.killGroup")(function* (row: CommandRunRow) {
-    const signal = (name: NodeJS.Signals | 0) =>
+    const send = (target: string, name: NodeJS.Signals | 0, kill: () => void) =>
       Effect.try({
         try: () => {
           try {
-            // oxlint-disable-next-line t3code/no-raw-process-group-signal -- ownsGroup just found its holder or wrapper keeping the number
-            signalProcessGroup(row.pid!, name);
+            kill();
             return true;
           } catch (cause) {
-            if (
-              typeof cause === "object" &&
-              cause !== null &&
-              "code" in cause &&
-              cause.code === "ESRCH"
-            )
-              return false;
+            if (errnoCode(cause) === "ESRCH") return false;
             throw cause;
           }
         },
         catch: (cause) =>
           new CommandStopError({
-            detail: `Could not signal command group ${row.pid} with ${name}: ${cause instanceof Error ? cause.message : String(cause)}`,
+            detail: `Could not signal ${target} with ${name}: ${cause instanceof Error ? cause.message : String(cause)}`,
             cause,
           }),
       });
-    const current = watched.get(row.task_id);
-    if (current === undefined || identityKey(current) !== identityKey(row)) return false;
-    const initial = yield* ownsGroup(current);
-    if (initial === "unknown") return false;
-    if (initial === "not-ours") {
-      // Another program's group may have its number by now, so what the command left runs on.
-      yield* Effect.logWarning("command-runner.group-not-ours", {
-        taskId: row.task_id,
-        pid: row.pid,
+    const signal = (name: NodeJS.Signals | 0) =>
+      send(`command group ${row.pid}`, name, () => {
+        // oxlint-disable-next-line t3code/no-raw-process-group-signal -- ownsGroup just found its holder or wrapper keeping the number
+        signalProcessGroup(row.pid!, name);
       });
-      return true;
-    }
-    if (!(yield* signal("SIGTERM"))) return true;
-    const poll = Effect.gen(function* () {
+    const warnOnce = (
+      event: string,
+      fields: { readonly pid?: number; readonly cause?: string } = {},
+    ) =>
+      Effect.suspend(() => {
+        const seen = stopWarnings.get(row.task_id) ?? new Set<string>();
+        const key = `${event} ${fields.pid ?? ""}`;
+        if (seen.has(key)) return Effect.void;
+        stopWarnings.set(row.task_id, seen.add(key));
+        return Effect.logWarning(event, { taskId: row.task_id, ...fields });
+      });
+    const scopeless = row.unit === null;
+    const followedPath = path.join(row.directory, FOLLOWED_FILE);
+    // The list only lets a restart resume: a stop that cannot read or save it still signals.
+    let saved = scopeless
+      ? yield* fs.readFileString(followedPath).pipe(
+          Effect.catchIf(
+            (cause) => cause.reason._tag === "NotFound",
+            () => Effect.succeed(""),
+          ),
+          Effect.catch((cause) =>
+            warnOnce("command-runner.followed-unreadable", { cause: cause.message }).pipe(
+              Effect.as(undefined),
+            ),
+          ),
+        )
+      : "";
+    /** Start times of what the command started, by pid. */
+    const followed = new Map<number, number>();
+    for (const [, pid, started] of (saved ?? "").matchAll(/^(\d+) (\d+)$/gm))
+      followed.set(Number(pid), Number(started));
+    /** What runs as another user, as a setuid program does, which CodeShip may not signal. */
+    const denied = new Set<number>();
+    let killedAny = false;
+    /** The latest look could not read the table. */
+    let blind = false;
+    /** Leaves a list it could not read as it is, since this stop may not know all it names. */
+    const persist = Effect.gen(function* () {
+      const text = Array.from(followed, ([pid, started]) => `${pid} ${started}\n`).join("");
+      if (saved === undefined || text === saved) return;
+      const temp = `${followedPath}.tmp`;
+      yield* fs.writeFileString(temp, text).pipe(Effect.andThen(fs.rename(temp, followedPath)));
+      saved = text;
+    }).pipe(
+      Effect.catch((cause) =>
+        warnOnce("command-runner.followed-unsaved", { cause: cause.message }),
+      ),
+    );
+    /** The table, or undefined when `ps` cannot list it, which leaves the group and what is saved. */
+    const readTable = Effect.gen(function* () {
+      if (!scopeless) return undefined;
+      const table = indexProcessTable(yield* listProcesses(processRunner));
+      blind = table.byPid.size === 0;
+      if (!blind) return table;
+      yield* warnOnce("command-runner.process-table-unreadable");
+      return undefined;
+    });
+    const ownership = Effect.gen(function* () {
       const latest = watched.get(row.task_id);
       if (latest === undefined || identityKey(latest) !== identityKey(row)) return "retry" as const;
-      const ownership = yield* ownsGroup(latest);
-      if (ownership === "unknown") return "retry" as const;
-      if (ownership === "not-ours") return "done" as const;
-      return (yield* signal(0)) ? ("alive" as const) : ("done" as const);
+      const verdict = yield* ownsGroup(latest);
+      // Another program's group may have its number by now, so only what is followed is signalled.
+      if (verdict === "not-ours")
+        yield* warnOnce("command-runner.group-not-ours", { pid: row.pid! });
+      return verdict === "unknown" ? ("retry" as const) : verdict;
     });
-    const settled = yield* poll.pipe(
-      Effect.repeat({
-        while: (state) => state === "alive",
-        schedule: Schedule.spaced(Duration.millis(200)),
-      }),
-      Effect.timeoutOption(KILL_GRACE),
-    );
-    if (Option.isSome(settled)) return settled.value === "done";
-    const latest = watched.get(row.task_id);
-    if (latest === undefined || identityKey(latest) !== identityKey(row)) return false;
-    const ownership = yield* ownsGroup(latest);
-    if (ownership === "unknown") return false;
-    if (ownership === "not-ours") return true;
-    if (!(yield* signal("SIGKILL"))) return true;
-    const afterKill = yield* ownsGroup(latest);
-    if (afterKill === "unknown") return false;
-    if (afterKill === "not-ours") return true;
-    return !(yield* signal(0));
+    /** Drops what ended or is another process now; follows what the rest and the wrapper started. */
+    const refresh = (table: ProcessTable, fromWrapper: boolean) => {
+      const roots = fromWrapper ? [row.pid!] : [];
+      for (const [pid, started] of followed) {
+        const listed = table.byPid.get(pid);
+        if (listed === undefined || listed.zombie || listed.startTimeSeconds !== started) {
+          followed.delete(pid);
+          denied.delete(pid);
+        } else roots.push(pid);
+      }
+      const found = descendantsOf(table, roots).filter((child) => !child.zombie);
+      for (const child of found) followed.set(child.pid, child.startTimeSeconds);
+      return found;
+    };
+    /** Whether `name` reached the process; one that refuses it is denied and followed. */
+    const signalStray = ({ pid, startTimeSeconds }: ProcessTableRow, name: NodeJS.Signals | 0) =>
+      send(`process ${pid} the command started`, name, () => process.kill(pid, name)).pipe(
+        Effect.catchIf(
+          (error) => errnoCode(error.cause) === "EPERM",
+          (error) =>
+            warnOnce("command-runner.process-not-permitted", { pid, cause: error.detail }).pipe(
+              Effect.andThen(
+                Effect.sync(() => {
+                  denied.add(pid);
+                  followed.set(pid, startTimeSeconds);
+                }),
+              ),
+              Effect.as(false),
+            ),
+        ),
+      );
+    /**
+     * One look: follows and saves what is new, then sends the group `group` while it is still the
+     * command's, and `strays` to what is outside it: all that is followed, or what this look found.
+     */
+    const look = Effect.fn("CommandRunner.killGroup.look")(function* (
+      group: NodeJS.Signals | 0,
+      strays: NodeJS.Signals,
+      all: boolean,
+    ) {
+      const table = yield* readTable;
+      const before = yield* ownership;
+      if (before === "retry") return before;
+      const found = table === undefined ? [] : refresh(table, before === "owned");
+      yield* persist;
+      // Checked again right before the signal, since saving gave the number time to change hands.
+      const now = before === "owned" ? yield* ownership : before;
+      if (now === "retry") return now;
+      const ours = now === "owned";
+      const reached = ours && (yield* signal(group));
+      if (reached && group === "SIGKILL") killedAny = true;
+      // A zombie keeps its group signalable, but nothing of it runs.
+      const members =
+        ours && table !== undefined
+          ? [...table.byPid.values()].filter((listed) => listed.pgid === row.pid && !listed.zombie)
+          : [];
+      // The group's signal passes over a member it may not reach without an error, and reads as an
+      // empty group once only such members are left, so each member is asked on its own.
+      for (const member of members) if (!denied.has(member.pid)) yield* signalStray(member, 0);
+      yield* persist;
+      for (const stray of table === undefined
+        ? []
+        : all
+          ? Array.from(followed.keys(), (pid) => table.byPid.get(pid)!)
+          : found) {
+        if (denied.has(stray.pid) || (ours && stray.pgid === row.pid)) continue;
+        if ((yield* signalStray(stray, strays)) && strays === "SIGKILL") killedAny = true;
+      }
+      // A group no signal reaches has nothing of ours left: a member the table still lists has ended.
+      const groupRuns =
+        reached && (table === undefined || members.some((member) => !denied.has(member.pid)));
+      return groupRuns || [...followed.keys()].some((pid) => !denied.has(pid))
+        ? ("alive" as const)
+        : ("done" as const);
+    });
+    const settle = (strays: NodeJS.Signals) =>
+      look(0, strays, false).pipe(
+        Effect.repeat({
+          while: (state) => state === "alive",
+          schedule: Schedule.spaced(Duration.millis(200)),
+        }),
+        Effect.timeoutOption(killGrace),
+      );
+    const first = yield* look("SIGTERM", "SIGTERM", true);
+    if (first === "retry") return false;
+    let unended = false;
+    if (first === "alive") {
+      const settled = yield* settle("SIGTERM");
+      if (Option.isSome(settled) && settled.value === "retry") return false;
+      if (Option.isNone(settled)) {
+        if ((yield* look("SIGKILL", "SIGKILL", true)) === "retry") return false;
+        const ended = yield* settle("SIGKILL");
+        if (Option.isSome(ended) && ended.value === "retry") return false;
+        unended = Option.isNone(ended);
+      }
+    }
+    // An unreadable table alone keeps nothing pending: it names nothing a retry could stop.
+    if (!unended && denied.size === 0) return killedAny ? ("killed" as const) : true;
+    if (followed.size === 0) return false;
+    const reason = blind ? UNCONFIRMED : STILL_RUNNING;
+    return {
+      leftovers: Array.from(
+        followed,
+        ([pid, started]) => `left ${pid} ${started} ${denied.has(pid) ? NOT_PERMITTED : reason}`,
+      ).join("\n"),
+    };
   });
 
   /**
@@ -1318,16 +1521,33 @@ const make = Effect.gen(function* () {
     return (retained?.pid === row.pid ? retained.windows_created_at : null) ?? false;
   });
 
+  /** systemd signals what left the group too, and kills what is left once its stop timeout passes. */
+  const scopeOutcome = (stopped: boolean | "killed") =>
+    stopped === "killed" ? { killedAfter: SCOPE_STOP_TIMEOUT } : stopped;
+
+  /** Whether the command's scope emptied. */
+  const scopeEmptied = (unit: string) =>
+    agentScope.stopCommand(unit).pipe(
+      Effect.repeat({
+        until: (stopped) => stopped !== false,
+        schedule: Schedule.spaced(Duration.seconds(1)),
+      }),
+      Effect.timeoutOption(Duration.sum(SCOPE_STOP_TIMEOUT, Duration.seconds(2))),
+      Effect.map((stopped) => scopeOutcome(Option.getOrElse(stopped, () => false as const))),
+    );
+
   /**
    * Jobs retain Windows membership; a legacy record proves only its root's identity, so the host
    * stops the processes that root started through its pinned handle. What it could not stop comes
-   * back as leftovers, which keep cleanup pending.
+   * back as leftovers, which keep cleanup pending. A POSIX stop ends once the command's scope is
+   * empty, or its group and what left that group have ended.
    */
   const killTree = Effect.fn("CommandRunner.killTree")(function* (row: CommandRunRow) {
     const hasScope = !windows && row.unit !== null;
-    if (hasScope && (yield* agentScope.stopCommand(row.unit!))) return true;
+    const scopeStopped = hasScope ? scopeOutcome(yield* agentScope.stopCommand(row.unit!)) : false;
+    if (scopeStopped !== false) return scopeStopped;
     const verdict = watched.get(row.task_id) ?? row;
-    if (forbidsSignals(verdict)) return !hasScope;
+    if (forbidsSignals(verdict)) return hasScope ? yield* scopeEmptied(row.unit!) : true;
     if (isUnproven(verdict)) return true;
     if (windows && row.unit?.startsWith(jobUnitPrefix)) {
       const job = row.unit.slice(jobUnitPrefix.length);
@@ -1356,10 +1576,13 @@ const make = Effect.gen(function* () {
         });
       return true;
     }
+    let outcome: true | { readonly killedAfter: Duration.Duration } = true;
     const pid = row.pid;
     if (pid !== null) {
       if (!windows) {
-        if (!(yield* killGroup(row))) return false;
+        const group = yield* killGroup(row);
+        if (group !== true && group !== "killed") return group;
+        if (group === "killed") outcome = { killedAfter: killGrace };
       } else {
         // A legacy row has no job. A stop that left processes starts from them: their parents,
         // the root among them, may have ended, and the host cannot trace an orphan.
@@ -1395,7 +1618,9 @@ const make = Effect.gen(function* () {
         }
       }
     }
-    return !hasScope;
+    if (!hasScope) return outcome;
+    const emptied = yield* scopeEmptied(row.unit!);
+    return emptied === true ? outcome : emptied;
   });
 
   const landingReportPath = (row: CommandRunRow) => path.join(row.directory, "landing-report.json");
@@ -1445,6 +1670,8 @@ const make = Effect.gen(function* () {
       cancelReasons.delete(row.task_id);
       closedChats.delete(row.task_id);
       memoryKills.delete(row.task_id);
+      killedStops.delete(row.task_id);
+      stopWarnings.delete(row.task_id);
     }
   };
 
@@ -1520,16 +1747,24 @@ const make = Effect.gen(function* () {
         Effect.gen(function* () {
           const file = yield* fs.open(logPathOf(row), { flag: "r" });
           const size = Number((yield* file.stat).size);
+          // A trim may have happened on an earlier server. Its marker survives later appends.
+          const trimmed =
+            size >= LOG_KEEP_BYTES &&
+            Option.match(yield* file.readAlloc(TRIMMED_BYTES.length), {
+              onNone: () => false,
+              onSome: (bytes) => new TextDecoder().decode(bytes) === TRIMMED_MARKER,
+            });
           const start = Math.max(0, size - RESULT_TAIL_READ_BYTES);
           yield* file.seek(BigInt(start), "start");
           const bytes = yield* file.readAlloc(size - start);
-          return Option.match(bytes, {
+          const output = Option.match(bytes, {
             onNone: () => "",
             onSome: (read) => decodeTail(read, start > 0, maxChars),
           });
+          return { output, trimmed };
         }),
       ),
-    ).pipe(Effect.orElseSucceed(() => ""));
+    ).pipe(Effect.result);
 
   const resultText = Effect.fn("CommandRunner.resultText")(function* (
     row: CommandRunRow,
@@ -1539,6 +1774,7 @@ const make = Effect.gen(function* () {
       Date.parse(row.ended_at ?? row.started_at) - Date.parse(row.started_at),
     );
     const unproven = `CodeShip could not prove that process ${row.pid} was this command's, so it did not stop it; the command may still be running.`;
+    const killedAfter = `it was still running ${formatDuration(Duration.toMillis(killedStops.get(row.task_id) ?? killGrace))} after CodeShip asked it to stop.`;
     const reason = row.status === "stopped" ? cancelReasons.get(row.task_id) : undefined;
     const closed = closedChatOf(row);
     const ending =
@@ -1551,7 +1787,9 @@ const make = Effect.gen(function* () {
               ? "Timed out before the command started."
               : cleanup === "pending"
                 ? `Timed out after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
-                : `Timed out and was stopped after ${elapsed}.`
+                : cleanup === "killed"
+                  ? `Timed out and was killed after ${elapsed}: ${killedAfter}`
+                  : `Timed out and was stopped after ${elapsed}.`
           : closed !== undefined
             ? [
                 chatClosed(closed).result,
@@ -1568,7 +1806,9 @@ const make = Effect.gen(function* () {
                   ? "Cancelled before the command started."
                   : cleanup === "pending"
                     ? `Cancelled after ${elapsed}; cleanup is still pending. CodeShip keeps trying to stop the command.`
-                    : `Cancelled and stopped after ${elapsed}.`
+                    : cleanup === "killed"
+                      ? `Cancelled and killed after ${elapsed}: ${killedAfter}`
+                      : `Cancelled and stopped after ${elapsed}.`
               : row.status === "lost"
                 ? row.lost_reason === "no-pid"
                   ? "The command's deadline passed, but its ownership could not be established. Monitoring ended without stopping any process; the command may still be running."
@@ -1578,7 +1818,23 @@ const make = Effect.gen(function* () {
                   : `Exited with code ${row.exit_code} after ${elapsed}.`;
     const logPath = logPathOf(row);
     const maxChars = isCleanExit(row) ? RESULT_SUCCESS_TAIL_CHARS : RESULT_FAILURE_TAIL_CHARS;
-    const output = yield* readTail(row, maxChars);
+    const tail = yield* readTail(row, maxChars);
+    const output = tail._tag === "Success" ? tail.success.output : null;
+    const unread = tail._tag === "Failure" ? tail.failure.reason._tag : undefined;
+    const logReport =
+      tail._tag === "Failure"
+        ? unread === "NotFound"
+          ? [noLogAt(logPath)]
+          : [
+              `Output unavailable: ${unread === "PermissionDenied" ? "permission denied" : `could not read the log (${unread})`}.`,
+              `Log: ${logPath}`,
+            ]
+        : [
+            output === "" ? "No output." : `Last output:\n${output}`,
+            tail.success.trimmed
+              ? `Trimmed log (keeps the last ${LOG_KEEP_BYTES / (1024 * 1024)} MiB at each trim): ${logPath}`
+              : `Full output: ${logPath}`,
+          ];
     const left = stopLeftovers(row.stop_leftovers);
     const named = left
       .slice(0, LEFTOVERS_SHOWN)
@@ -1612,10 +1868,15 @@ const make = Effect.gen(function* () {
             `CodeShip could not stop ${left.length === 1 ? "a process" : `${left.length} processes`} the command started: ${named}${left.length > LEFTOVERS_SHOWN ? `; and ${left.length - LEFTOVERS_SHOWN} more` : ""}`,
           ]),
       ...(reason === undefined ? [] : [`Reason: ${reason}`]),
-      output === "" ? "No output." : `Last output:\n${output}`,
-      `Full output: ${logPath}`,
+      ...logReport,
+      ...(row.effective_shell === null
+        ? []
+        : [`Shell: ${row.effective_shell} (pipefail ${row.pipefail === 1 ? "on" : "off"})`]),
+      ...(row.pipefail === 1 && row.exit_code === 141
+        ? ["Exit 141 can mean SIGPIPE: a reader such as head closed the pipe early."]
+        : []),
     ].join("\n");
-    return { text, outputTailSha256: sha256Hex(output) };
+    return { text, outputTailSha256: output === null ? null : sha256Hex(output) };
   });
 
   /** What a report of this row tells a cancel it did; nothing when the command ended by itself. */
@@ -1627,7 +1888,7 @@ const make = Effect.gen(function* () {
       ? undefined
       : isUnproven(row)
         ? "unproven"
-        : cleanup === "done"
+        : cleanup === "done" || cleanup === "killed"
           ? "stopped"
           : cleanup;
 
@@ -1741,11 +2002,10 @@ const make = Effect.gen(function* () {
           Effect.gen(function* () {
             const file = yield* fs.open(logPath, { flag: "r+" });
             const size = Number((yield* file.stat).size);
-            const marker = new TextEncoder().encode(TRIMMED_MARKER);
             yield* file.seek(0n, "start");
-            yield* file.writeAll(marker);
+            yield* file.writeAll(TRIMMED_BYTES);
             let readAt = size - LOG_KEEP_BYTES;
-            let writeAt = marker.length;
+            let writeAt = TRIMMED_BYTES.length;
             let end = size;
             while (readAt < end) {
               yield* file.seek(BigInt(readAt), "start");
@@ -1824,14 +2084,21 @@ const make = Effect.gen(function* () {
     row: CommandRunRow,
     loss: Loss,
   ) {
-    const output = yield* readTail(row);
+    const tail = yield* readTail(row);
+    if (tail._tag === "Failure") {
+      yield* Effect.logWarning("command-runner.lost-output-unread", {
+        taskId: row.task_id,
+        cause: tail.failure,
+      });
+    }
     const endedAt = yield* nowIso;
     const lost: CommandRunRow = {
       ...row,
       ...loss,
       status: "lost",
       ended_at: endedAt,
-      lost_output: output === "" ? null : output,
+      lost_output:
+        tail._tag === "Success" && tail.success.output !== "" ? tail.success.output : null,
     };
     // With the loss, so a server that stops before it is placed leaves it for the next one.
     yield* sql.withTransaction(
@@ -2034,9 +2301,10 @@ const make = Effect.gen(function* () {
   });
 
   /**
-   * Results precede cleanup, except for a cancel waiting to report how its stop went; unowned
+   * A stopped command reports once its cleanup has ended or failed, with how it went; unowned
    * legacy launches explicitly retire without claiming a stop. A launch its gate kept from running
-   * reports that it never started, and its cleanup then stops whatever its launcher left.
+   * reports that it never started, and its cleanup then stops whatever its launcher left. A gate
+   * that cannot be read reports cleanup pending.
    */
   const prepareCleanup = Effect.fn("CommandRunner.prepareCleanup")(function* (row: CommandRunRow) {
     if (watched.get(row.task_id) !== row) return undefined;
@@ -2051,13 +2319,11 @@ const make = Effect.gen(function* () {
         ? undefined
         : { row: current, cleanup: "never-started" as const };
     }
-    if (
-      (row.status === "stopped" || row.status === "timed_out") &&
-      row.reported_at === null &&
-      (gate._tag === "Failure" || !reportWaiters.has(row.task_id))
-    )
-      yield* deliver(row, "pending");
-    if (gate._tag === "Failure") return yield* gate.failure;
+    if (gate._tag === "Failure") {
+      if ((row.status === "stopped" || row.status === "timed_out") && row.reported_at === null)
+        yield* deliver(row, "pending");
+      return yield* gate.failure;
+    }
     const current = watched.get(row.task_id);
     return current === undefined ? undefined : { row: current, cleanup: "done" as const };
   });
@@ -2210,7 +2476,7 @@ const make = Effect.gen(function* () {
       if (ended === undefined) return;
       const prepared = yield* lock.withPermits(1)(prepareCleanup(ended));
       if (prepared === undefined) return;
-      const { cleanup } = prepared;
+      let cleanup: Cleanup = prepared.cleanup;
       // Sampled before the stop removes the cgroup; a lock-held swap keeps the watched row's identity.
       const sampled = yield* sampleCpu(prepared.row);
       const next =
@@ -2244,11 +2510,9 @@ const make = Effect.gen(function* () {
         (next.status === "exited" && (holdsOwnedUnit(next) || (!windows && (yield* isHeld(next)))))
       ) {
         const killed = yield* killTree(next).pipe(Effect.result);
-        if (killed._tag === "Failure" || killed.success !== true) {
-          const leftovers =
-            killed._tag === "Success" && typeof killed.success === "object"
-              ? killed.success.leftovers
-              : next.stop_leftovers;
+        const stopped = killed._tag === "Success" ? killed.success : false;
+        if (stopped === false || (stopped !== true && "leftovers" in stopped)) {
+          const leftovers = stopped === false ? next.stop_leftovers : stopped.leftovers;
           // Reported now, so a cancel waiting for this stop learns it failed without its timeout.
           yield* lock.withPermits(1)(
             Effect.gen(function* () {
@@ -2268,7 +2532,9 @@ const make = Effect.gen(function* () {
           if (killed._tag === "Failure") return yield* killed.failure;
           return;
         }
+        if (stopped !== true) killedStops.set(next.task_id, stopped.killedAfter);
       }
+      if (cleanup === "done" && killedStops.has(next.task_id)) cleanup = "killed";
       yield* trimLog(next);
       yield* lock.withPermits(1)(
         Effect.gen(function* () {
@@ -2372,11 +2638,11 @@ const make = Effect.gen(function* () {
     const gate = yield* closeLaunchGate(stopped).pipe(Effect.result);
     const saved = yield* writeRow(stopped).pipe(Effect.result);
     if (gate._tag === "Success" && (yield* retireUnownedLegacy(stopped, gate.success))) return;
-    // A cancel waiting for the stop reports it once check() has tried it, unless it cannot start.
+    // check() reports the stop once it has ended or failed, unless the command could not start or
+    // its gate cannot tell whether it did.
     if (gate._tag === "Success" && gate.success === "cancelled")
       yield* deliver(stopped, "never-started", yield* launcherMayRun(stopped));
-    else if (gate._tag === "Failure" || !reportWaiters.has(taskId))
-      yield* deliver(stopped, "pending");
+    else if (gate._tag === "Failure") yield* deliver(stopped, "pending");
     if (gate._tag === "Failure") return yield* gate.failure;
     if (saved._tag === "Failure") return yield* saved.failure;
     pendingStops.delete(taskId);
@@ -2548,7 +2814,16 @@ const make = Effect.gen(function* () {
    * On Linux under systemd it also leaves the server's cgroup, in the agents slice.
    */
   const launch = Effect.fn("CommandRunner.launch")(function* (
-    { directory, task_id, command: requested, shell, cwd, expected_assertion }: CommandRunRow,
+    {
+      directory,
+      task_id,
+      command: requested,
+      effective_shell: shell,
+      pipefail,
+      cwd,
+      expected_assertion,
+    }: CommandRunRow,
+    shellPath: string,
     /** The command's whole environment, as the calling agent's own shell commands get it. */
     commandEnv: Readonly<Record<string, string>>,
   ) {
@@ -2571,7 +2846,7 @@ const make = Effect.gen(function* () {
     }
     if (!windows) {
       const policy = isCheckOrTestCommand(command)
-        ? readMachineCheckPolicy(home, hostname)
+        ? yield* Effect.promise(() => loadMachineCheckPolicy(home, hostname))
         : undefined;
       const nice = checkNicePrefix(policy?.settings ?? null, platform);
       const { innerLoop, env: checkEnv } = checkCommandResources(
@@ -2592,7 +2867,9 @@ const make = Effect.gen(function* () {
           path.join(directory, PID_FILE),
           ...prefix,
           ...nice,
-          resolveCommandShell(platform, env, shell ?? undefined).path,
+          shellPath,
+          ...(pipefail === 1 ? PIPEFAIL_ARGS : []),
+          ...(shell === "zsh" ? ZSH_ARGS : []),
           "-c",
           command,
         ],
@@ -2668,7 +2945,6 @@ const make = Effect.gen(function* () {
         "",
       ].join("\r\n"),
     );
-    yield* fs.writeFileString(logPath, "");
     const hostCommand = `${windowsPathArgument(host)} ${hostArguments(directory)} ${windowsPathArgument(cwd)}`;
     const created = yield* processRunner.run({
       command: "powershell.exe",
@@ -2730,6 +3006,7 @@ const make = Effect.gen(function* () {
     providerInstanceId: ProviderInstanceId,
     folder: string,
     modelSelection: ModelSelection,
+    requested: OrchestratorMcpRunCommandInput["shell"],
   ) {
     const instance = yield* providerInstances.getInstance(providerInstanceId);
     // A turned-off instance never resolved its secrets, so its environment would lack them.
@@ -2756,11 +3033,22 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
-    return overrideEnvironment(
+    const env = overrideEnvironment(
       agentShellEnv,
       { [PortScanner.AGENT_THREAD_ENV]: threadId },
       platform,
     );
+    const shell = resolveCommandShell(
+      platform,
+      { SHELL: env.SHELL ?? hostCommandEnv.SHELL },
+      requested,
+    );
+    const pipefail = shell.name === "sh" ? yield* shPipefail : shell.name !== "powershell";
+    return {
+      env,
+      shellPath: shell.path,
+      record: { effective_shell: shell.name, pipefail: Number(pipefail) },
+    };
   });
 
   const runningCount = () => {
@@ -2822,6 +3110,7 @@ const make = Effect.gen(function* () {
       parentRun.providerInstanceId,
       records.thread.worktreePath ?? project?.workspaceRoot ?? row.cwd,
       parentRun.modelSelection,
+      row.shell ?? undefined,
     );
   });
 
@@ -2883,12 +3172,20 @@ const make = Effect.gen(function* () {
     return { end: chatClosed(closed) };
   });
 
+  /** With its log, which the command's caller is told of before it starts, or if it never does. */
+  const makeCommandFolder = (directory: string) =>
+    fs
+      .makeDirectory(directory, { recursive: true })
+      .pipe(Effect.andThen(fs.writeFileString(path.join(directory, LOG_FILE), "", { flag: "a" })));
+
   /**
    * Opens the launch gate of a command about to start. Recursive, so a folder that exists already
    * (a retried start, or a command an older server queued) takes it too.
    */
   const openLaunchGate = (directory: string) =>
-    fs.makeDirectory(path.join(directory, LAUNCH_PENDING), { recursive: true });
+    makeCommandFolder(directory).pipe(
+      Effect.andThen(fs.makeDirectory(path.join(directory, LAUNCH_PENDING), { recursive: true })),
+    );
 
   const gitIn =
     (worktree: string): SupersededHeadGit =>
@@ -3059,7 +3356,7 @@ const make = Effect.gen(function* () {
    */
   const launchWatched = Effect.fn("CommandRunner.launchWatched")(function* (
     row: CommandRunRow,
-    commandEnv: Readonly<Record<string, string>>,
+    { env: commandEnv, shellPath }: Effect.Success<ReturnType<typeof commandEnvironment>>,
   ) {
     const taskId = row.task_id;
     const started = yield* Effect.gen(function* () {
@@ -3098,6 +3395,7 @@ const make = Effect.gen(function* () {
         );
       const launched = yield* launch(
         row,
+        shellPath,
         row.required_operation === "landing"
           ? overrideEnvironment(
               commandEnv,
@@ -3192,6 +3490,7 @@ const make = Effect.gen(function* () {
           const limitMs = Date.parse(next.deadline_at) - Date.parse(next.started_at);
           const row: CommandRunRow = {
             ...next,
+            ...environment.success.record,
             status: "running",
             unit: windows ? `${jobUnitPrefix}${jobFor(next.directory)}` : null,
             started_at: DateTime.formatIso(now),
@@ -3203,7 +3502,8 @@ const make = Effect.gen(function* () {
           yield* sql`
               UPDATE command_runs
               SET status = ${row.status}, unit = ${row.unit}, started_at = ${row.started_at},
-                queued_at = ${row.queued_at}, deadline_at = ${row.deadline_at}
+                queued_at = ${row.queued_at}, deadline_at = ${row.deadline_at},
+                effective_shell = ${row.effective_shell}, pipefail = ${row.pipefail}
               WHERE task_id = ${row.task_id}
             `;
           // Its task runs before its command does. The start is refused once its task has a
@@ -3245,11 +3545,11 @@ const make = Effect.gen(function* () {
       if (input.command.includes("\0"))
         return yield* failure("invalid_request", "A command cannot contain a NUL character.");
       const operation = requiredOperation(input.command);
-      const testFile =
-        input.expectedAssertion === undefined ? undefined : assertionFile(input.command);
       if (
         input.expectedAssertion !== undefined &&
-        (!testFile || operation !== null || isLandingOrCheckCommand(input.command))
+        (!assertionFile(input.command) ||
+          operation !== null ||
+          isLandingOrCheckCommand(input.command))
       ) {
         return yield* failure(
           "invalid_request",
@@ -3258,7 +3558,7 @@ const make = Effect.gen(function* () {
       }
       yield* adopted;
       const parent = yield* threads
-        .getThreadRecords(scope.thread.threadId, ["runs", "subagents"])
+        .getThreadRecords(scope.thread.threadId, ["runs"])
         .pipe(
           Effect.mapError(() => failure("thread_not_found", "The calling thread was not found.")),
         );
@@ -3304,47 +3604,119 @@ const make = Effect.gen(function* () {
         NodeCrypto.createHash("sha256").update(commandId).digest("hex").slice(0, 32),
       );
       const logPath = path.join(directory, LOG_FILE);
-      // A reused key names the first request's task, so a different command must not get it back.
-      const requireSameRequest = (
-        task: { readonly command?: OrchestrationV2TaskCommand | undefined } | undefined,
+      // Re-read under the request lock: a concurrent call may have recorded or finished it.
+      const findRequest = threads.getThreadRecords(scope.thread.threadId, ["subagents"]).pipe(
+        Effect.map(({ subagents }) => subagents.find((task) => task.command?.logPath === logPath)),
+        Effect.mapError(() => failure("orchestration_error", "Unable to read the command task.")),
+      );
+      const result = (
+        taskId: NodeId,
+        shell: ShellRecord,
+        ended?: string | null,
+      ): OrchestratorMcpRunCommandResult => ({
+        taskId,
+        ...shellReport(shell),
+        logPath,
+        timeoutMinutes,
+        ...(ended == null ? { next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT } : { result: ended }),
+      });
+      const declaredAssertion = (
+        taskId: string,
+        ran: { readonly command: string; readonly cwd: string },
       ) => {
-        const earlier = task?.command;
-        if (
-          earlier === undefined ||
-          (earlier.command === input.command &&
-            earlier.cwd === cwd &&
-            earlier.timeoutMinutes === timeoutMinutes)
-        )
-          return Effect.void;
-        return failure(
-          "invalid_request",
-          clientRequestIdReusedMessage(input.clientRequestId, {
-            what: "command",
-            text: `${earlier.command} in ${earlier.cwd}`,
-          }),
-        );
+        const file = assertionFile(ran.command);
+        return file !== undefined && input.expectedAssertion !== undefined
+          ? assertionRef(taskId, path.resolve(ran.cwd, file), input.expectedAssertion)
+          : null;
       };
-      const releaseRequest = yield* holdRequestLock(scope.thread.threadId);
-      const recordedTask =
-        parent.subagents.find((task) => task.command?.logPath === logPath) ??
-        // Read again: a concurrent first start may have recorded it while this one waited.
-        (yield* threads
-          .getThreadRecords(scope.thread.threadId, ["subagents"])
-          .pipe(Effect.orElseSucceed(() => undefined)))?.subagents.find(
-          (task) => task.command?.logPath === logPath,
+      const replay = Effect.fnUntraced(function* (task: Effect.Success<typeof findRequest>) {
+        const earlier = task?.command;
+        if (task === undefined || earlier === undefined) return undefined;
+        const [saved] = yield* sql<
+          Pick<CommandRunRow, "shell" | "effective_shell" | "pipefail" | "expected_assertion">
+        >`
+          SELECT shell, effective_shell, pipefail, expected_assertion FROM command_runs
+          WHERE task_id = ${task.id} AND thread_id = ${scope.thread.threadId}
+        `.pipe(
+          Effect.tapError((cause) =>
+            Effect.logWarning("command-runner.replay-failed", { taskId: task.id, cause }),
+          ),
+          Effect.mapError(() =>
+            failure("orchestration_error", "Unable to read the recorded command."),
+          ),
         );
-      yield* requireSameRequest(recordedTask);
+        // The task outlives its row. One recorded before tasks kept their shell leaves it unknown.
+        const requested = saved === undefined ? earlier.shell : saved.shell;
+        const wanted = input.shell ?? null;
+        // The long ones come last: the refusal cuts its preview.
+        const differences = [
+          ...(requested === undefined || requested === wanted
+            ? []
+            : [`shell ${requested ?? "default"}, not ${wanted ?? "default"}`]),
+          ...(earlier.timeoutMinutes === timeoutMinutes
+            ? []
+            : [`timeout ${earlier.timeoutMinutes} min, not ${timeoutMinutes}`]),
+          // Read against the earlier folder and file, whose own changes are named below.
+          ...(saved === undefined ||
+          saved.expected_assertion === declaredAssertion(task.id, earlier)
+            ? []
+            : [
+                saved.expected_assertion === null
+                  ? "no expected assertion"
+                  : "its own expected assertion",
+              ]),
+          ...(earlier.cwd === cwd ? [] : [`folder ${earlier.cwd}`]),
+          ...(earlier.command === input.command ? [] : [earlier.command]),
+        ];
+        if (differences.length > 0) {
+          return yield* failure(
+            "invalid_request",
+            clientRequestIdReusedMessage(input.clientRequestId, {
+              what: "command",
+              text: differences.join("; "),
+            }),
+          );
+        }
+        // An interrupted first request can leave a pending task without its row. Finish recording it.
+        if (saved === undefined && task.result == null) return undefined;
+        const shell = saved ?? { effective_shell: null, pipefail: null };
+        if (task.result == null) return result(task.id, shell);
+        // Retention may have removed the log its report names.
+        const missing = noLogAt(logPath);
+        const kept = yield* fs.exists(logPath).pipe(Effect.orElseSucceed(() => true));
+        return result(
+          task.id,
+          shell,
+          kept || task.result.includes(missing) ? task.result : `${task.result}\n${missing}`,
+        );
+      });
+      const releaseRequest = yield* holdRequestLock(scope.thread.threadId);
+      const recordedTask = yield* findRequest;
+      const recordedResult = yield* replay(recordedTask);
+      if (recordedResult !== undefined) return recordedResult;
       // A retry of a recorded request gets its task back, which its slot was checked for once.
       const slotMove =
         recordedTask === undefined
           ? yield* commandSlot(parent.thread, scope.thread.threadId, input.command, cwd)
           : undefined;
       yield* admitWorkspaceProcess([base ?? cwd, cwd]);
-      const isFolder = yield* fs.stat(cwd).pipe(
-        Effect.map((info) => info.type === "Directory"),
-        Effect.orElseSucceed(() => false),
+      const info = yield* fs.stat(cwd).pipe(
+        Effect.mapError(({ reason }) => {
+          const cause = reason.cause;
+          // Below a regular file, Windows reports ENOENT where macOS and Linux report ENOTDIR.
+          const missing =
+            reason._tag === "NotFound" ||
+            (cause instanceof Error && "code" in cause && cause.code === "ENOTDIR");
+          const message = missing
+            ? `No folder at ${cwd}.`
+            : reason._tag === "PermissionDenied"
+              ? `Permission denied: ${cwd}.`
+              : `Could not inspect ${cwd} (${reason._tag}).`;
+          return failure("invalid_request", message);
+        }),
       );
-      if (!isFolder) return yield* failure("invalid_request", `No folder at ${cwd}.`);
+      if (info.type !== "Directory")
+        return yield* failure("invalid_request", `Not a directory: ${cwd}.`);
       // Before the environment read, which can start a process of the provider's own.
       const early = yield* waitingReason;
       const commandEnv =
@@ -3354,20 +3726,9 @@ const make = Effect.gen(function* () {
               scope.thread.providerInstanceId,
               base ?? cwd,
               parentRun.modelSelection,
+              input.shell,
             )
           : undefined;
-      const result = (taskId: NodeId): OrchestratorMcpRunCommandResult => ({
-        taskId,
-        // A queued command reads its agent's environment as it starts; the host's names it till then.
-        shell: resolveCommandShell(
-          platform,
-          windows ? {} : posixLaunchEnvironment(hostCommandEnv, commandEnv ?? {}).env,
-          input.shell,
-        ).name,
-        logPath,
-        timeoutMinutes,
-        next: ORCHESTRATOR_MCP_RUNNING_TASK_NEXT,
-      });
       // A request cancelled in here would leave a task, or a command, that nothing watches. The
       // admission permit keeps it from overtaking a command queued meanwhile, or starting as
       // memory runs short. The launch runs after both the permit and the lock, so a slow launcher
@@ -3380,6 +3741,7 @@ const make = Effect.gen(function* () {
               const waiting = early ?? (yield* waitingReason);
               // Set exactly when it starts now: one that waited before has no environment yet.
               const startEnv = waiting === undefined ? commandEnv : undefined;
+              const shellRecord = startEnv?.record ?? queuedShell(input.shell);
               const recorded = yield* threads
                 .dispatch({
                   type: "delegated_task.command.request",
@@ -3390,7 +3752,13 @@ const make = Effect.gen(function* () {
                   ...(input.label === undefined ? {} : { title: input.label }),
                   driver: COMMAND_DRIVER,
                   providerInstanceId: scope.thread.providerInstanceId,
-                  command: { command: input.command, cwd, logPath, timeoutMinutes },
+                  command: {
+                    command: input.command,
+                    cwd,
+                    logPath,
+                    timeoutMinutes,
+                    shell: input.shell ?? null,
+                  },
                   ...(waiting === undefined ? {} : { waiting }),
                 })
                 .pipe(
@@ -3407,19 +3775,10 @@ const make = Effect.gen(function* () {
               const taskEvent = recorded.storedEvents.find(
                 (stored) => stored.event.type === "subagent.updated",
               );
-              // A retried request recorded the task the first time. A concurrent retry may
-              // have read parent.subagents before the first attempt recorded it, so re-read
-              // once before failing.
               const prior =
-                taskEvent === undefined
-                  ? (parent.subagents.find((task) => task.command?.logPath === logPath) ??
-                    (yield* threads
-                      .getThreadRecords(scope.thread.threadId, ["subagents"])
-                      .pipe(Effect.orElseSucceed(() => undefined)))?.subagents.find(
-                      (task) => task.command?.logPath === logPath,
-                    ))
-                  : undefined;
-              yield* requireSameRequest(prior);
+                taskEvent === undefined ? (recordedTask ?? (yield* findRequest)) : undefined;
+              const priorResult = yield* replay(prior);
+              if (priorResult !== undefined) return { result: priorResult };
               const taskId =
                 taskEvent?.event.type === "subagent.updated"
                   ? taskEvent.event.payload.id
@@ -3438,151 +3797,124 @@ const make = Effect.gen(function* () {
                   Effect.ignore({ log: true }),
                   Effect.andThen(Effect.fail(failure("orchestration_error", result))),
                 );
-              const prepared = yield* lock
-                .withPermits(1)(
-                  Effect.gen(function* () {
-                    const expected =
-                      testFile !== undefined && input.expectedAssertion !== undefined
-                        ? assertionRef(taskId, path.resolve(cwd, testFile), input.expectedAssertion)
-                        : null;
-                    const [existing] = yield* sql<{ readonly expected_assertion: string | null }>`
-                    SELECT expected_assertion FROM command_runs WHERE task_id = ${taskId}
-                  `;
-                    if (existing) {
-                      if (existing.expected_assertion !== expected)
-                        return yield* failure(
-                          "invalid_request",
-                          clientRequestIdReusedMessage(input.clientRequestId, {
-                            what: "command",
-                            text: "a different assertion declaration",
-                          }),
-                        );
-                      return undefined;
-                    }
-                    // Its first request could not start it, and its task has yet to record why.
-                    const ending = unstartedEnds.get(taskId);
-                    if (ending !== undefined) return yield* unstarted(ending);
-                    // Read again here: stopForTask or stopForThread may already have looked for a
-                    // task cancelled, or a thread closed, since the request began.
-                    const records = yield* threads
-                      .getThreadRecords(scope.thread.threadId, ["subagents"], {
-                        subagentIds: [taskId],
-                      })
-                      .pipe(Effect.result);
-                    if (records._tag === "Failure") {
-                      return yield* unstarted(couldNotStart(records.failure.message));
-                    }
-                    const { thread, subagents } = records.success;
-                    // Cancelled, or its first request could not start it: the task already says why.
-                    const endedWith = subagents[0]?.result;
-                    if (endedWith != null) return yield* failure("orchestration_error", endedWith);
-                    const closed = closedOf(thread);
-                    if (closed !== undefined) return yield* unstarted(chatClosed(closed));
-                    const now = yield* DateTime.now;
-                    const row: CommandRunRow = {
-                      task_id: taskId,
-                      thread_id: scope.thread.threadId,
-                      run_id: parentRun.id,
-                      label: input.label ?? null,
-                      command: input.command,
-                      required_operation: operation,
-                      expected_assertion: expected,
-                      assertion_outcome: null,
-                      shell: input.shell ?? null,
-                      cwd,
-                      directory,
-                      pid: null,
-                      process_identity: null,
-                      windows_created_at: null,
-                      // A queued command gets its job as it starts.
-                      unit:
-                        windows && startEnv !== undefined
-                          ? `${jobUnitPrefix}${jobFor(directory)}`
-                          : null,
-                      status: startEnv === undefined ? "queued" : "running",
-                      exit_code: null,
-                      // While queued, when it was queued: its time limit is counted from its start.
-                      started_at: DateTime.formatIso(now),
-                      queued_at: null,
-                      deadline_at: DateTime.formatIso(
-                        DateTime.add(now, { minutes: timeoutMinutes }),
-                      ),
-                      ended_at: null,
-                      delivered_at: null,
-                      reported_at: null,
-                      last_alive_at: null,
-                      probe_error: null,
-                      lost_reason: null,
-                      lost_output: null,
-                      launch_error: null,
-                      exit_status_error: null,
-                      stop_leftovers: null,
-                      worktree: null,
-                      head_commit: null,
-                      head_branch: null,
-                      push_tracking_ref: null,
-                      push_baseline_tip: null,
-                      output_tail_sha256: null,
-                      cpu_seconds: null,
-                    };
-                    // Recorded before it starts, so a server that stops in between leaves the next
-                    // one a record to adopt it by, never a command nothing watches. A queued command
-                    // opens its launch gate only as it starts.
-                    const recordedRow = yield* fs
-                      .makeDirectory(directory, { recursive: true })
-                      .pipe(
-                        Effect.andThen(
-                          startEnv === undefined ? Effect.void : openLaunchGate(directory),
-                        ),
-                        Effect.andThen(
-                          sql`
+              const prepared = yield* lock.withPermits(1)(
+                Effect.gen(function* () {
+                  // Its first request could not start it, and its task has yet to record why.
+                  const ending = unstartedEnds.get(taskId);
+                  if (ending !== undefined) return yield* unstarted(ending);
+                  // Read again here: stopForTask or stopForThread may already have looked for a
+                  // task cancelled, or a thread closed, since the request began.
+                  const records = yield* threads
+                    .getThreadRecords(scope.thread.threadId, ["subagents"], {
+                      subagentIds: [taskId],
+                    })
+                    .pipe(Effect.result);
+                  if (records._tag === "Failure") {
+                    return yield* unstarted(couldNotStart(records.failure.message));
+                  }
+                  const { thread, subagents } = records.success;
+                  // Cancelled, or its first request could not start it: the task already says why.
+                  const endedWith = subagents[0]?.result;
+                  if (endedWith != null) return yield* failure("orchestration_error", endedWith);
+                  const closed = closedOf(thread);
+                  if (closed !== undefined) return yield* unstarted(chatClosed(closed));
+                  const now = yield* DateTime.now;
+                  const row: CommandRunRow = {
+                    task_id: taskId,
+                    thread_id: scope.thread.threadId,
+                    run_id: parentRun.id,
+                    label: input.label ?? null,
+                    command: input.command,
+                    required_operation: operation,
+                    expected_assertion: declaredAssertion(taskId, { command: input.command, cwd }),
+                    assertion_outcome: null,
+                    shell: input.shell ?? null,
+                    ...shellRecord,
+                    cwd,
+                    directory,
+                    pid: null,
+                    process_identity: null,
+                    windows_created_at: null,
+                    // A queued command gets its job as it starts.
+                    unit:
+                      windows && startEnv !== undefined
+                        ? `${jobUnitPrefix}${jobFor(directory)}`
+                        : null,
+                    status: startEnv === undefined ? "queued" : "running",
+                    exit_code: null,
+                    // While queued, when it was queued: its time limit is counted from its start.
+                    started_at: DateTime.formatIso(now),
+                    queued_at: null,
+                    deadline_at: DateTime.formatIso(DateTime.add(now, { minutes: timeoutMinutes })),
+                    ended_at: null,
+                    delivered_at: null,
+                    reported_at: null,
+                    last_alive_at: null,
+                    probe_error: null,
+                    lost_reason: null,
+                    lost_output: null,
+                    launch_error: null,
+                    exit_status_error: null,
+                    stop_leftovers: null,
+                    worktree: null,
+                    head_commit: null,
+                    head_branch: null,
+                    push_tracking_ref: null,
+                    push_baseline_tip: null,
+                    output_tail_sha256: null,
+                    cpu_seconds: null,
+                  };
+                  // Recorded before it starts, so a server that stops in between leaves the next
+                  // one a record to adopt it by, never a command nothing watches. A queued command
+                  // opens its launch gate only as it starts.
+                  const recordedRow = yield* (
+                    startEnv === undefined
+                      ? makeCommandFolder(directory)
+                      : openLaunchGate(directory)
+                  ).pipe(
+                    Effect.andThen(
+                      sql`
                         INSERT INTO command_runs (
-                          task_id, thread_id, run_id, label, command, shell, cwd, directory, pid,
+                          task_id, thread_id, run_id, label, command, shell, effective_shell, pipefail, cwd, directory, pid,
                           process_identity, unit, status, exit_code, started_at, deadline_at,
                           ended_at, delivered_at, required_operation, expected_assertion
                         ) VALUES (
                           ${row.task_id}, ${row.thread_id}, ${row.run_id}, ${row.label},
-                          ${row.command}, ${row.shell}, ${row.cwd}, ${row.directory}, ${row.pid},
+                          ${row.command}, ${row.shell}, ${row.effective_shell}, ${row.pipefail}, ${row.cwd}, ${row.directory}, ${row.pid},
                           ${row.process_identity}, ${row.unit}, ${row.status}, ${row.exit_code},
                           ${row.started_at}, ${row.deadline_at}, ${row.ended_at}, ${row.delivered_at},
                           ${row.required_operation}, ${row.expected_assertion}
                         )
                       `,
-                        ),
-                        Effect.result,
-                      );
-                    if (recordedRow._tag === "Failure") {
-                      return yield* unstarted(couldNotStart(recordedRow.failure.message));
-                    }
-                    if (startEnv === undefined) {
-                      queue.push(row);
-                      return undefined;
-                    }
-                    watched.set(taskId, row);
-                    launching.add(taskId);
-                    return row;
-                  }),
-                )
-                .pipe(
-                  Effect.catchTags({
-                    SqlError: (cause) =>
-                      Effect.logWarning("command-runner.insert-failed", { taskId, cause }).pipe(
-                        Effect.andThen(
-                          Effect.fail(
-                            failure("orchestration_error", "Unable to record the command."),
-                          ),
-                        ),
-                      ),
-                  }),
-                );
-              return { taskId, prepared, startEnv };
+                    ),
+                    Effect.result,
+                  );
+                  if (recordedRow._tag === "Failure") {
+                    return yield* unstarted(couldNotStart(recordedRow.failure.message));
+                  }
+                  // Its work goes on here, so what an earlier turn was refused is settled.
+                  yield* sql`
+                    DELETE FROM command_slot_refusals
+                    WHERE thread_id = ${row.thread_id}
+                      AND (checkout_path = ${row.cwd} OR run_id <> ${row.run_id})
+                  `.pipe(Effect.ignore({ log: true }));
+                  if (startEnv === undefined) {
+                    queue.push(row);
+                    return undefined;
+                  }
+                  watched.set(taskId, row);
+                  launching.add(taskId);
+                  return row;
+                }),
+              );
+              return { result: result(taskId, shellRecord), prepared, startEnv };
             }),
           );
           yield* releaseRequest;
           if (admitted.prepared !== undefined && admitted.startEnv !== undefined) {
             yield* launchWatched(admitted.prepared, admitted.startEnv);
           }
-          return result(admitted.taskId);
+          return admitted.result;
         }),
       );
       if (slotMove === undefined || Option.isNone(repoAdmission)) return yield* start;
@@ -3597,6 +3929,12 @@ const make = Effect.gen(function* () {
         () => start,
       );
       if (moved.admitted) return moved.value;
+      // The chat's next wake waits for room here instead of starting a turn only to be refused.
+      yield* sql`
+        INSERT INTO command_slot_refusals (thread_id, checkout_path, run_id)
+        VALUES (${scope.thread.threadId}, ${slotMove}, ${parentRun.id})
+        ON CONFLICT (thread_id, checkout_path) DO UPDATE SET run_id = excluded.run_id
+      `.pipe(Effect.ignore({ log: true }));
       // Memory sampled again under the admission lock can run short after this command's check.
       const shortage = moved.decision.memoryShortage;
       if (shortage !== undefined) {
@@ -4006,6 +4344,8 @@ const make = Effect.gen(function* () {
           | "task_id"
           | "label"
           | "command"
+          | "effective_shell"
+          | "pipefail"
           | "cwd"
           | "directory"
           | "worktree"
@@ -4020,8 +4360,9 @@ const make = Effect.gen(function* () {
           | "cpu_seconds"
         >
       >`
-        SELECT task_id, label, command, cwd, directory, worktree, head_commit, status, exit_code,
-          started_at, queued_at, ended_at, output_tail_sha256, assertion_outcome, cpu_seconds
+        SELECT task_id, label, command, effective_shell, pipefail, cwd, directory, worktree, head_commit,
+          status, exit_code, started_at, queued_at, ended_at, output_tail_sha256, assertion_outcome,
+          cpu_seconds
         FROM command_runs WHERE thread_id = ${threadId} ORDER BY rowid DESC LIMIT ${limit}
       `.pipe(
         Effect.tapError((cause) => Effect.logWarning("command-runner.receipts-failed", { cause })),
@@ -4030,6 +4371,7 @@ const make = Effect.gen(function* () {
       return rows.map((row): OrchestratorMcpCommandReceipt => ({
         taskId: NodeId.make(row.task_id),
         label: row.label,
+        ...shellReport(row),
         command: row.command,
         cwd: row.cwd,
         worktree: row.worktree,

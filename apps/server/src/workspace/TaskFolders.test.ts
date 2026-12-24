@@ -21,6 +21,7 @@ import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "../config.ts";
 import { makeFixtureDirectory, removeFixtureDirectory } from "../testUtils/fixtureDirectory.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import { observeWorkspaceStarts } from "./workspaceLease.ts";
@@ -40,7 +41,9 @@ const layerFor = (state: TaskFoldersTestState, policy?: ManagedPolicyDocument) =
     Layer.provideMerge(
       GitVcsDriver.layer.pipe(
         Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-task-folders-" })),
-        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provideMerge(
+          Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerLiftedProcessDeadlines),
+        ),
       ),
     ),
   );

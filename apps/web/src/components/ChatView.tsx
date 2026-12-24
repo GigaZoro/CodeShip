@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { resolveMarkedMessage } from "@t3tools/shared/markedMessage";
 import { IdentityRailMark } from "./IdentityRailMark";
 import { t } from "~/i18n";
@@ -52,6 +53,7 @@ import {
 import { THREAD_FIND_BAR_RESERVED_HEIGHT } from "./chat/ThreadFindBar";
 import {
   isActiveUsageLimitRecoveryState,
+  usageLimitRecoveryHandlesStand,
   useUsageLimitRecoveryBannerItem,
 } from "./chat/UsageLimitRecoveryBanner";
 import {
@@ -433,7 +435,7 @@ import { ChatRightPanel } from "./chat/ChatRightPanel";
 import type { RightPanelTabsHandle } from "./RightPanelTabs";
 import { useDraftEnvironmentRouting } from "./chat/useDraftEnvironmentRouting";
 import { branchMismatchBannerItem, extensionStatusBannerItem } from "./chat/ThreadActivityBanners";
-import { ThreadNow } from "./chat/ThreadNow";
+import { ThreadNow, ThreadSyncLine } from "./chat/ThreadNow";
 import { threadRuntimeIsActive, type ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import { useDelayedStatus } from "../hooks/useDelayedStatus";
 import { useTimelineFollow } from "./chat/useTimelineFollow";
@@ -1003,7 +1005,7 @@ export default function ChatView(props: ChatViewProps) {
   const sideChatParent = useQuietThreadShell(sideChatParentRef);
   const parentThreadLink = (() => {
     if (sideChatParentRef !== null) {
-      const title = sideChatParent?.title ?? t("Parent thread");
+      const title = sideChatParent ? threadDisplayTitle(sideChatParent) : t("Parent thread");
       // Embedded in its parent's panel, the parent is the view around it.
       if (embedded && scopedThreadKey(parentPanel.hostRef) === scopedThreadKey(sideChatParentRef)) {
         return { title, sideChat: true };
@@ -1020,7 +1022,9 @@ export default function ChatView(props: ChatViewProps) {
       };
     }
     if (parentSubagentThreadRef !== null) {
-      const title = parentSubagentThread?.title ?? t("Parent thread");
+      const title = parentSubagentThread
+        ? threadDisplayTitle(parentSubagentThread)
+        : t("Parent thread");
       // Embedded in its parent's panel, the parent is the view around it.
       if (
         parentPanel !== undefined &&
@@ -1057,7 +1061,7 @@ export default function ChatView(props: ChatViewProps) {
     if (delegatedFrom === null || delegatedFromRef === null) return null;
     const parentRef = delegatedFromRef;
     return {
-      title: delegatedFromThread?.title ?? delegatedFrom.title,
+      title: delegatedFromThread ? threadDisplayTitle(delegatedFromThread) : delegatedFrom.title,
       environmentLabel: delegatedFromEnvironment?.label ?? activeThread?.linkOrigin?.label ?? "",
       // Only an environment this client is connected to can open the parent.
       ...(delegatedFromEnvironment === null
@@ -1078,7 +1082,9 @@ export default function ChatView(props: ChatViewProps) {
       ? null
       : {
           threadId: parentSubagentThreadRef.threadId,
-          title: parentSubagentThread?.title ?? t("Parent thread"),
+          title: parentSubagentThread
+            ? threadDisplayTitle(parentSubagentThread)
+            : t("Parent thread"),
         };
   const { threadError, sessionDismissal: threadErrorSessionDismissal } = resolveThreadErrorBanner({
     isServerThread,
@@ -2859,70 +2865,6 @@ export default function ChatView(props: ChatViewProps) {
     );
     return item ? [item] : [];
   });
-  const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
-    limitRecoveryRun !== null && activeThreadShell !== null
-      ? {
-          runId: limitRecoveryRun.runId,
-          errorCode: serverRuntime?.lastErrorCode ?? null,
-          ...(serverRuntime?.lastErrorCode === "api_credit_exhausted" &&
-          activeRuntime?.providerInstanceId
-            ? {
-                credit: providerStatuses.find(
-                  (provider) => provider.instanceId === activeRuntime.providerInstanceId,
-                )?.payPerUse,
-                onCheckApiCredit: canCheckApiCredit
-                  ? async () => {
-                      const result = await checkApiCredit({
-                        environmentId,
-                        input: { instanceId: activeRuntime.providerInstanceId },
-                      });
-                      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-                      return result.value;
-                    }
-                  : undefined,
-              }
-            : {}),
-          resetAt: serverRuntime?.usageLimitResetAt ?? null,
-          stoppedAt: limitRecoveryRun.completedAt ?? activeThreadShell.updatedAt,
-          settled: activeThreadShell.settledOverride === "settled",
-          requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
-          recovery: activeThreadShell.limitRecovery ?? null,
-          snoozedUntil: activeThreadShell.snoozedUntil,
-          timestampFormat,
-          ...(activeRuntime?.providerInstanceId
-            ? {
-                signInSettings: {
-                  environmentId,
-                  instanceId: activeRuntime.providerInstanceId,
-                },
-              }
-            : {}),
-          ...(activeRuntime?.providerInstanceId && canRetryAccount
-            ? {
-                onRetryAccount: async () => {
-                  const result = await retryUsageLimit({
-                    environmentId,
-                    input: {
-                      instanceId: activeRuntime.providerInstanceId,
-                      threadId: activeThreadShell.id,
-                    },
-                  });
-                  if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-                  return result.value;
-                },
-              }
-            : {}),
-          onChange: async (limitRecovery) => {
-            const result = await updateThreadMetadata({
-              environmentId,
-              input: { threadId: activeThreadShell.id, limitRecovery },
-            });
-            if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-          },
-        }
-      : null,
-    t,
-  );
   const baseComposerBannerItems = ((): ThreadNotice[] => {
     const fallbackSelection = draftFallback?.selection;
     const defaultSelection =
@@ -2979,7 +2921,6 @@ export default function ChatView(props: ChatViewProps) {
             }),
           ]
         : [];
-    const limitRecoveryItems = limitRecoveryBanner === null ? [] : [limitRecoveryBanner];
     const extensionStatusBanner = extensionStatusBannerItem(
       deriveProviderExtensionStatuses(serverProjection),
     );
@@ -3003,7 +2944,6 @@ export default function ChatView(props: ChatViewProps) {
       return [
         ...feedbackBannerItems,
         ...fallbackItems,
-        ...limitRecoveryItems,
         ...extensionStatusItems,
         ...usageLimitsItems,
         ...projectCloneItems,
@@ -3016,7 +2956,6 @@ export default function ChatView(props: ChatViewProps) {
     return [
       ...feedbackBannerItems,
       ...fallbackItems,
-      ...limitRecoveryItems,
       ...extensionStatusItems,
       ...usageLimitsItems,
       ...projectCloneItems,
@@ -3358,35 +3297,110 @@ export default function ChatView(props: ChatViewProps) {
     environmentId,
     activeThreadShell?.id ?? null,
   );
-  const composerBannerItems: ThreadNotice[] =
-    limitStand === null || !activeThreadShell
-      ? baseComposerBannerItems
+  const handleContinueOnLimitAlternative = async (
+    alternative: Parameters<typeof limitAlternativeSelection>[0],
+  ) => {
+    if (!activeThreadShell) return;
+    const modelSelection = limitAlternativeSelection(alternative);
+    const switched = await updateThreadMetadata({
+      environmentId,
+      input: {
+        threadId: activeThreadShell.id,
+        modelSelection,
+        continueQueuedFrom: activeThreadShell.modelSelection,
+      },
+    });
+    if (switched._tag === "Failure") throw squashAtomCommandFailure(switched);
+    onProviderModelSelectStable(alternative.instanceId, alternative.model, {
+      focusComposer: false,
+    });
+    refreshLimitStand();
+    await resumeOn(modelSelection);
+  };
+  const limitRecoveryBanner = useUsageLimitRecoveryBannerItem(
+    limitRecoveryRun !== null && activeThreadShell !== null
+      ? {
+          runId: limitRecoveryRun.runId,
+          errorCode: serverRuntime?.lastErrorCode ?? null,
+          ...(serverRuntime?.lastErrorCode === "api_credit_exhausted" &&
+          activeRuntime?.providerInstanceId
+            ? {
+                credit: providerStatuses.find(
+                  (provider) => provider.instanceId === activeRuntime.providerInstanceId,
+                )?.payPerUse,
+                onCheckApiCredit: canCheckApiCredit
+                  ? async () => {
+                      const result = await checkApiCredit({
+                        environmentId,
+                        input: { instanceId: activeRuntime.providerInstanceId },
+                      });
+                      if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+                      return result.value;
+                    }
+                  : undefined,
+              }
+            : {}),
+          resetAt: serverRuntime?.usageLimitResetAt ?? null,
+          stoppedAt: limitRecoveryRun.completedAt ?? activeThreadShell.updatedAt,
+          settled: activeThreadShell.settledOverride === "settled",
+          requestPending: pendingApprovals.length > 0 || pendingUserInputs.length > 0,
+          recovery: activeThreadShell.limitRecovery ?? null,
+          snoozedUntil: activeThreadShell.snoozedUntil,
+          timestampFormat,
+          limitStand,
+          providers: providerStatuses,
+          onContinueOn: handleContinueOnLimitAlternative,
+          ...(activeRuntime?.providerInstanceId
+            ? {
+                signInSettings: {
+                  environmentId,
+                  instanceId: activeRuntime.providerInstanceId,
+                },
+              }
+            : {}),
+          ...(activeRuntime?.providerInstanceId && canRetryAccount
+            ? {
+                onRetryAccount: async () => {
+                  const result = await retryUsageLimit({
+                    environmentId,
+                    input: {
+                      instanceId: activeRuntime.providerInstanceId,
+                      threadId: activeThreadShell.id,
+                    },
+                  });
+                  if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+                  return result.value;
+                },
+              }
+            : {}),
+          onChange: async (limitRecovery) => {
+            const result = await updateThreadMetadata({
+              environmentId,
+              input: { threadId: activeThreadShell.id, limitRecovery },
+            });
+            if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+          },
+        }
+      : null,
+    t,
+  );
+  const limitStandHandledByRecovery =
+    limitRecoveryBanner !== null && usageLimitRecoveryHandlesStand(serverRuntime?.lastErrorCode);
+  const composerBannerItems: ThreadNotice[] = [
+    ...baseComposerBannerItems,
+    ...(limitRecoveryBanner === null ? [] : [limitRecoveryBanner]),
+    ...(limitStand === null || !activeThreadShell || limitStandHandledByRecovery
+      ? []
       : [
-          ...baseComposerBannerItems,
           providerLimitBannerItem({
             threadId: activeThreadShell.id,
             limited: limitStand,
             providers: providerStatuses,
             timestampFormat,
-            onContinueOn: async (alternative) => {
-              const modelSelection = limitAlternativeSelection(alternative);
-              const switched = await updateThreadMetadata({
-                environmentId,
-                input: {
-                  threadId: activeThreadShell.id,
-                  modelSelection,
-                  continueQueuedFrom: activeThreadShell.modelSelection,
-                },
-              });
-              if (switched._tag === "Failure") throw squashAtomCommandFailure(switched);
-              onProviderModelSelectStable(alternative.instanceId, alternative.model, {
-                focusComposer: false,
-              });
-              refreshLimitStand();
-              await resumeOn(modelSelection);
-            },
+            onContinueOn: handleContinueOnLimitAlternative,
           }),
-        ];
+        ]),
+  ];
   const threadNoticeItems =
     visibleProviderStatus === null
       ? composerBannerItems
@@ -3780,11 +3794,7 @@ export default function ChatView(props: ChatViewProps) {
 
   const shownThreadSyncPhase = activeEnvironmentUnavailable ? null : delayedThreadSyncPhase;
   const hasThreadNow =
-    attentionNow !== null ||
-    workNow !== null ||
-    undeliveredWorkNow !== null ||
-    goalNow !== null ||
-    shownThreadSyncPhase !== null;
+    attentionNow !== null || workNow !== null || undeliveredWorkNow !== null || goalNow !== null;
   const queuedRunCount = serverProjection ? getUserQueuedThreadRuns(serverProjection).length : 0;
   // The queue control is mounted for every server thread but joins the footer only while it shows
   // something, by its own rule: an optimistic message stops counting once the server has it.
@@ -3829,7 +3839,6 @@ export default function ChatView(props: ChatViewProps) {
           attention={attentionNow}
           work={workNow}
           undeliveredWork={undeliveredWorkNow}
-          syncPhase={shownThreadSyncPhase}
           goal={goalNow}
         />
         {threadStatusLine}
@@ -4067,7 +4076,8 @@ export default function ChatView(props: ChatViewProps) {
               activeThreadEnvironmentId={activeThread.environmentId}
               activeThreadId={activeThread.id}
               isServerThread={isServerThread}
-              activeThreadTitle={activeThread.title}
+              activeThreadTitle={threadDisplayTitle(activeThread)}
+              storedThreadTitle={activeThread.title}
               activeThreadLinkOrigin={activeThreadShell?.linkOrigin?.label ?? null}
               activeProject={activeProject ?? null}
               threadPin={threadPin}
@@ -4196,6 +4206,9 @@ export default function ChatView(props: ChatViewProps) {
                     : {})}
                   isPreparingWorktree={isPreparingWorktree}
                   footer={timelineFooter}
+                  syncLine={
+                    shownThreadSyncPhase ? <ThreadSyncLine phase={shownThreadSyncPhase} /> : null
+                  }
                   listRef={legendListRef}
                   runs={serverProjection?.runs ?? []}
                   latestRun={activeActivityRun}
@@ -4335,7 +4348,7 @@ export default function ChatView(props: ChatViewProps) {
                               <ArchivedThreadBar
                                 environmentId={environmentId}
                                 threadId={threadId}
-                                title={activeThread?.title ?? ""}
+                                title={activeThread ? threadDisplayTitle(activeThread) : ""}
                                 archivedAt={archivedAt}
                               />
                             )}

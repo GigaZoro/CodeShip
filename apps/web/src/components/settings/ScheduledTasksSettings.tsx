@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { TaskHealth } from "./ScheduledTaskHealth";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { useAtomValue } from "@effect/atom-react";
@@ -398,14 +399,14 @@ function WebhookFiltersField({
                   aria-label={t("Filter {number} test", { number: index + 1 })}
                 >
                   <SelectValue>
-                    {WEBHOOK_FILTER_OPS.find((option) => option.op === filter.op)?.label}
+                    {t(WEBHOOK_FILTER_OPS.find((option) => option.op === filter.op)!.label)}
                   </SelectValue>
                 </SelectTrigger>
               </div>
               <SelectPopup>
                 {WEBHOOK_FILTER_OPS.map((option) => (
                   <SelectItem key={option.op} value={option.op}>
-                    {option.label}
+                    {t(option.label)}
                   </SelectItem>
                 ))}
               </SelectPopup>
@@ -787,12 +788,19 @@ function ShowAllTasksIn() {
   const choose = async (placement: ScheduledTaskPlacement, label: string) => {
     const groups = movable(placement);
     const count = groups.reduce((total, group) => total + group.tasks.length, 0);
-    const message = tn(
-      count,
-      "Show {count} task in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.",
-      "Show {count} tasks in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.",
-      { label },
-    );
+    const message =
+      placement === "none"
+        ? tn(
+            count,
+            "Hide {count} task from the sidebar?\nEach task you can see on this page moves. You can change any task again from its menu.",
+            "Hide {count} tasks from the sidebar?\nEach task you can see on this page moves. You can change any task again from its menu.",
+          )
+        : tn(
+            count,
+            "Show {count} task in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.",
+            "Show {count} tasks in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.",
+            { label },
+          );
     if (!((await requestConfirmDialog(message)) ?? window.confirm(message))) return;
     await Promise.all(
       groups.map((group) => setPlacement(group.environmentId, group.tasks, placement)),
@@ -1219,7 +1227,7 @@ function ScheduledTaskDestination({
   const thread = useScheduledTaskThread(environmentId, threadId);
   const currentLabel =
     ref !== null
-      ? thread?.title.trim() || t("Thread {id}", { id: ref.threadId })
+      ? (thread && threadDisplayTitle(thread).trim()) || t("Thread {id}", { id: ref.threadId })
       : threadMode === "new_thread"
         ? t("New thread each run")
         : t("Started by the first run");
@@ -1235,6 +1243,10 @@ function ScheduledTaskDestination({
     currentThreadId: threadId,
     query,
   });
+  const destinationTitle = (id: string) => {
+    const thread = threads.find((row) => row.id === id);
+    return (thread && threadDisplayTitle(thread)) || t("Untitled thread");
+  };
   const search = query.trim().toLocaleLowerCase();
   const items: ReadonlyArray<string> = [
     ...(search ? [] : [NEW_THREAD_DESTINATION]),
@@ -1313,7 +1325,12 @@ function ScheduledTaskDestination({
             <span className="min-w-0 flex-1 truncate text-left">{currentLabel}</span>
             <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
           </ComboboxTrigger>
-          <ComboboxPopup align="start" side="bottom" className="w-80">
+          <ComboboxPopup
+            aria-label={t("Search threads")}
+            align="start"
+            side="bottom"
+            className="w-80"
+          >
             <ComboboxSearchInput
               aria-label={t("Search threads")}
               placeholder={t("Search all threads...")}
@@ -1329,7 +1346,7 @@ function ScheduledTaskDestination({
                       ? t("New thread each run")
                       : value === threadId
                         ? currentLabel
-                        : threads.find((row) => row.id === value)?.title || t("Untitled thread")}
+                        : destinationTitle(value)}
                   </span>
                 </ComboboxItem>
               ))}

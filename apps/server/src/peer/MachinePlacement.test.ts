@@ -1,4 +1,11 @@
+// @effect-diagnostics nodeBuiltinImport:off - holds a landing lock the way the landing script does.
+import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
+import type * as NodeWorkerThreads from "node:worker_threads";
+
 import { assert, describe, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
 import { countWaitForTurn } from "@t3tools/shared/landingMetrics";
 import { EnvironmentId, NodeId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
@@ -19,6 +26,7 @@ import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { HostResourcesSnapshot } from "@t3tools/contracts/resourceTelemetry";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { landingCheckoutsRoot } from "@t3tools/shared/machineCheckPolicy";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -34,9 +42,32 @@ import {
   type ProjectionOpenCommandTask,
   ProjectionStoreThreadNotFoundError,
 } from "../orchestration-v2/ProjectionStore.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as MachinePlacement from "./MachinePlacement.ts";
 import { machineCheckTestHome, withIsolatedMachineChecks } from "./MachinePlacement.testkit.ts";
+import * as RepoWorktreeCapacity from "./RepoWorktreeCapacity.ts";
 import { isCheckOrTestCommand } from "./ThreadIntent.ts";
+
+const lockProbe = vi.hoisted(() => ({
+  held: undefined as (() => void) | undefined,
+  stopped: 0,
+}));
+
+vi.mock("node:worker_threads", async (importOriginal) => {
+  const actual = await importOriginal<typeof NodeWorkerThreads>();
+  /** Stands in for a probe whose disk never answers while a test holds it. */
+  class HoldableWorker extends actual.Worker {
+    constructor(source: string | URL, options?: NodeWorkerThreads.WorkerOptions) {
+      super(lockProbe.held ? "setInterval(() => {}, 1e6)" : source, options);
+      lockProbe.held?.();
+    }
+    override terminate() {
+      lockProbe.stopped++;
+      return super.terminate();
+    }
+  }
+  return { ...actual, Worker: HoldableWorker };
+});
 
 const GIB = 1024 ** 3;
 const LOCAL_ENV_ID = EnvironmentId.make("env:local");
@@ -632,6 +663,94 @@ describe("MachinePlacement.readLocalCapacity", () => {
     }),
   );
 
+  it.effect("counts the held landing checkouts without waiting for the disk", () =>
+    Effect.gen(function* () {
+      const { home, write } = yield* machineCheckTestHome;
+      yield* write("fleet.json", { machines: { Laptop: { os: "windows" } } });
+      const env = { XDG_CACHE_HOME: home, T3_LANDING_WARM_CHECKOUTS: "4" };
+      const clone = NodePath.join(
+        landingCheckoutsRoot(home, env, yield* HostProcess.Platform),
+        "0123456789abcdef",
+      );
+      NodeFS.mkdirSync(clone, { recursive: true });
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          new NodeSqlite.DatabaseSync(NodePath.join(clone, "1.lock")).close();
+          const held = new NodeSqlite.DatabaseSync(NodePath.join(clone, "0.lock"));
+          held.exec("BEGIN EXCLUSIVE");
+          return held;
+        }),
+        (held) => Effect.sync(() => held.close()),
+      );
+      const calls = yield* recordSyncDiskCalls(home);
+
+      const capacity = yield* MachinePlacement.readLocalCapacity({
+        hostResources: Option.none(),
+        memoryAdmission: { shortage: Effect.succeed(null) },
+        projections: Option.none(),
+        projects: { getWithRepositoryIdentity: () => Effect.die("unused") },
+      }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Hostname, "laptop"),
+        Effect.provideService(HostProcess.Environment, env),
+      );
+
+      assert.deepEqual(
+        { calls, busy: capacity.activeLandingCommands, slots: capacity.checkSlots },
+        { calls: [], busy: 1, slots: 4 },
+      );
+    }),
+  );
+
+  it.effect("counts every check slot as busy when the disk never answers the landing count", () =>
+    Effect.gen(function* () {
+      const { home, write } = yield* machineCheckTestHome;
+      yield* write("fleet.json", { machines: { Laptop: { os: "windows" } } });
+      const env = { XDG_CACHE_HOME: home, T3_LANDING_WARM_CHECKOUTS: "4" };
+      const clone = NodePath.join(
+        landingCheckoutsRoot(home, env, yield* HostProcess.Platform),
+        "0123456789abcdef",
+      );
+      NodeFS.mkdirSync(clone, { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(clone, "0.lock"), "");
+      const probing = yield* Deferred.make<void>();
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          lockProbe.stopped = 0;
+          lockProbe.held = () => Deferred.doneUnsafe(probing, Effect.void);
+        }),
+        () =>
+          Effect.sync(() => {
+            lockProbe.held = undefined;
+          }),
+      );
+
+      const reading = yield* MachinePlacement.readLocalCapacity({
+        hostResources: Option.none(),
+        memoryAdmission: { shortage: Effect.succeed(null) },
+        projections: Option.none(),
+        projects: { getWithRepositoryIdentity: () => Effect.die("unused") },
+      }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Hostname, "laptop"),
+        Effect.provideService(HostProcess.Environment, env),
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(probing);
+      yield* TestClock.adjust("10 seconds");
+
+      const capacity = yield* Fiber.join(reading);
+      assert.deepEqual(
+        {
+          busy: capacity.activeLandingCommands,
+          free: capacity.freeCheckSlots,
+          stopped: lockProbe.stopped,
+        },
+        { busy: 4, free: 0, stopped: 1 },
+      );
+    }),
+  );
+
   it.effect("publishes the cap tuner's per-repository caps and landing waits", () =>
     Effect.gen(function* () {
       const published = {
@@ -769,6 +888,9 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     readonly projectId?: ProjectId;
     readonly worktreePath?: string | null;
     readonly parent?: string;
+    readonly fork?: "side" | "listed";
+    readonly archived?: boolean;
+    readonly interactionMode?: "plan";
     readonly tags?: ReadonlyArray<string>;
     readonly turning?: boolean;
     readonly commands?: ReadonlyArray<{ readonly command: string; readonly cwd: string }>;
@@ -778,7 +900,9 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
     /** Its turn only waits on another thread: a `t3_thread_wait` or a `delegate_task` wait. */
     readonly blocked?: boolean;
     /** What starts its worktree again while it is idle. */
-    readonly wakeReason?: "active delegate" | "usage limit";
+    readonly wakeReason?: "active delegate" | "usage limit" | "watched pull request";
+    /** What the check of its worktree finds while nothing would start it. */
+    readonly idleWork?: string;
   }
 
   const read = (input: {
@@ -798,8 +922,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           id: idOf(fixture.name),
           title: fixture.name,
           projectId: fixture.projectId ?? PARENT_PROJECT_ID,
-          interactionMode: "default",
-          archivedAt: null,
+          interactionMode: fixture.interactionMode ?? "default",
+          archivedAt: fixture.archived ? DateTime.makeUnsafe(0) : null,
           deletedAt: null,
           worktreePath: fixture.worktreePath ?? null,
           tags: fixture.tags ?? [],
@@ -807,7 +931,9 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           lineage: {
             rootThreadId: idOf(fixture.parent ?? fixture.name),
             parentThreadId: fixture.parent === undefined ? null : idOf(fixture.parent),
-            relationshipToParent: fixture.parent === undefined ? null : "subagent",
+            relationshipToParent:
+              fixture.parent === undefined ? null : fixture.fork ? "fork" : "subagent",
+            sideChat: fixture.fork === "side",
           },
         } as unknown as OrchestrationV2AppThread,
       ]),
@@ -846,14 +972,14 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         getRepoCapacityWorktrees: () =>
           Effect.succeed(
             input.threads.flatMap((fixture) =>
-              fixture.wakeReason === undefined
+              fixture.wakeReason === undefined && fixture.idleWork === undefined
                 ? []
                 : [
                     {
                       threadId: idOf(fixture.name),
                       projectId: fixture.projectId ?? PARENT_PROJECT_ID,
                       revision: "r1",
-                      wakeReason: fixture.wakeReason,
+                      wakeReason: fixture.wakeReason ?? null,
                     },
                   ],
             ),
@@ -874,6 +1000,12 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
           }),
       }),
       ...slotDeps,
+      worktreeCapacity: {
+        read: ({ threadId }) =>
+          Effect.succeed(
+            input.threads.find((fixture) => idOf(fixture.name) === threadId)?.idleWork ?? null,
+          ),
+      },
       ...(input.wake === undefined ? {} : { wakeThreadId: idOf(input.wake) }),
       ...(input.wakeCheckout === undefined ? {} : { wakeCheckoutPath: input.wakeCheckout }),
       wakeLeavesPassiveIntent: input.wakeLeavesPassiveIntent,
@@ -1000,6 +1132,175 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         capacity.activeImplementationThreadsByRepo,
         Object.fromEntries(CODESHIP_KEYS.map((key) => [key, 1])),
       );
+    }),
+  );
+
+  const readyIn = (repository: string): ThreadPullRequestLink => ({
+    host: "github.com",
+    repository,
+    number: 7,
+    url: `https://github.com/${repository}/pull/7`,
+    source: "agent",
+    linkedAt: "2026-12-01T00:00:00.000Z",
+    snapshot: {
+      state: "open",
+      title: "fix",
+      headBranch: "fix",
+      baseBranch: "main",
+      isDraft: false,
+      updatedAt: null,
+      syncedAt: "2026-12-01T00:00:00.000Z",
+    },
+    stack: null,
+  });
+
+  it.effect(
+    "releases a child whose watched pull request is submitted in its parent's worktree",
+    () =>
+      Effect.gen(function* () {
+        const { capacity, submittedReleased } = yield* read({
+          threads: [
+            { name: "settled-parent", worktreePath: "/wt/codeship-parent", turning: false },
+            {
+              name: "child-with-pull-request",
+              parent: "settled-parent",
+              worktreePath: "/wt/codeship-parent",
+              turning: false,
+              wakeReason: "watched pull request",
+              idleWork: RepoWorktreeCapacity.SUBMITTED,
+              pullRequests: [
+                {
+                  ...readyIn("GigaZoro/CodeShip"),
+                  watch: {
+                    startedAt: "2026-12-19T00:00:00Z",
+                    headSha: "a".repeat(40),
+                    failedChecks: [],
+                    passedChecks: [],
+                    passed: false,
+                    remarksThrough: "2026-12-19T00:00:00Z",
+                    remarkIds: [],
+                    conflicting: false,
+                    wakes: 0,
+                  },
+                },
+              ],
+            },
+          ],
+        });
+        assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), []);
+        assert.equal(submittedReleased, 1);
+      }),
+  );
+
+  it.effect("leaves an idle child's work in its parent's worktree to the parent", () =>
+    Effect.gen(function* () {
+      const { capacity } = yield* read({
+        threads: [
+          { name: "settled-parent", worktreePath: "/wt/codeship-parent", turning: false },
+          {
+            name: "limited-child",
+            parent: "settled-parent",
+            worktreePath: "/wt/codeship-parent",
+            turning: false,
+            wakeReason: "usage limit",
+          },
+          {
+            name: "child-in-parent-worktree",
+            parent: "settled-parent",
+            worktreePath: "/wt/codeship-parent",
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+          {
+            name: "side-chat",
+            parent: "settled-parent",
+            fork: "side",
+            worktreePath: "/wt/codeship-parent",
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+          {
+            name: "listed-fork",
+            parent: "settled-parent",
+            fork: "listed",
+            worktreePath: "/wt/codeship-parent",
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+          {
+            name: "child-in-own-worktree",
+            parent: "settled-parent",
+            worktreePath: "/wt/codeship-child",
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+        ],
+      });
+      assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), [
+        "child-in-own-worktree",
+        "limited-child",
+        "listed-fork",
+      ]);
+    }),
+  );
+
+  it.effect("keeps a worker's slot in the checkout of an open chat that cannot hold one", () =>
+    Effect.gen(function* () {
+      const checkout = {
+        worktreePath: "/wt/codeship-parent",
+        turning: false,
+        idleWork: RepoWorktreeCapacity.UNMERGED,
+      };
+      const worker = { ...checkout, name: "worker", parent: "coordinator" };
+      const settled = { worktreePath: checkout.worktreePath, turning: false };
+      for (const passive of [{ interactionMode: "plan" }, { tags: ["research"] }] as const) {
+        for (const [threads, holders] of [
+          [[{ ...checkout, name: "coordinator", ...passive }, worker], ["worker"]],
+          // The settled chat between them holds nothing for either.
+          [
+            [
+              { ...checkout, name: "root", ...passive },
+              { ...settled, name: "coordinator", parent: "root" },
+              worker,
+            ],
+            ["worker"],
+          ],
+          // It lands apart from the implementation chat above the passive one.
+          [
+            [
+              { ...checkout, name: "root" },
+              { ...checkout, name: "coordinator", parent: "root", ...passive },
+              worker,
+            ],
+            ["root", "worker"],
+          ],
+        ] as const) {
+          const { capacity } = yield* read({ threads });
+          assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), holders);
+          const { wakeHoldsSlot } = yield* read({ threads, wake: "worker", target: CODESHIP_KEYS });
+          assert.isTrue(wakeHoldsSlot);
+        }
+      }
+    }),
+  );
+
+  it.effect("keeps the slot of a side chat left active when its parent was archived", () =>
+    Effect.gen(function* () {
+      const worktreePath = "/wt/codeship-parent";
+      const { capacity } = yield* read({
+        threads: [
+          { name: "archived", worktreePath, turning: false, archived: true },
+          {
+            name: "still-open",
+            parent: "archived",
+            fork: "side",
+            worktreePath,
+            turning: false,
+            idleWork: RepoWorktreeCapacity.UNMERGED,
+          },
+        ],
+      });
+      assert.deepEqual(holderNames(capacity, CODESHIP_KEYS[0]!), ["still-open"]);
     }),
   );
 
@@ -1290,6 +1591,66 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         assert.deepEqual(wake, { seats: 1, slots: 0 });
       }),
     );
+
+    const commandInRepository = [{ command: "npm test", cwd: "/wt/codeship-waiting" }];
+
+    it.effect("wakes a thread waiting for its own command into the seat it holds", () =>
+      Effect.gen(function* () {
+        const { capacity, wake, wakeRunning } = yield* read({
+          threads: [
+            { name: "other" },
+            {
+              name: "waiting",
+              worktreePath: "/wt/codeship-waiting",
+              turning: false,
+              commands: commandInRepository,
+            },
+          ],
+          wake: "waiting",
+          target: CODESHIP_KEYS,
+        });
+        assert.equal(capacity.occupiedImplementationSeats, 2);
+        assert.deepEqual([wake.seats, wakeRunning], [0, { seats: 0, slots: 0 }]);
+      }),
+    );
+
+    it.effect("adds a seat for an idle thread it wakes, which holds only a repository slot", () =>
+      Effect.gen(function* () {
+        const { capacity, wakeRunning } = yield* read({
+          threads: [
+            { name: "other" },
+            {
+              name: "idle",
+              worktreePath: "/wt/codeship-idle",
+              turning: false,
+              idleWork: "unmerged commits",
+            },
+          ],
+          wake: "idle",
+          target: CODESHIP_KEYS,
+        });
+        assert.equal(capacity.occupiedImplementationSeats, 1);
+        assert.deepEqual(wakeRunning, { seats: 1, slots: 1 });
+      }),
+    );
+
+    it.effect("adds a seat for a woken parent only when a running child took the one it lent", () =>
+      Effect.gen(function* () {
+        const parent = {
+          name: "lander",
+          worktreePath: "/wt/codeship-lander",
+          turning: false,
+          wakeReason: "active delegate",
+        } as const;
+        const alone = yield* read({ threads: [parent], wake: "lander" });
+        assert.deepEqual([alone.capacity.occupiedImplementationSeats, alone.wake.seats], [1, 0]);
+        const lent = yield* read({
+          threads: [parent, { name: "c1", parent: "lander" }],
+          wake: "lander",
+        });
+        assert.deepEqual([lent.capacity.occupiedImplementationSeats, lent.wake.seats], [1, 1]);
+      }),
+    );
   });
 
   it.effect("takes no slot for an explicit general or test delegate", () =>
@@ -1413,24 +1774,6 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
 
   it.effect("counts a root chat's ready pull request under the repository it lands in", () =>
     Effect.gen(function* () {
-      const readyIn = (repository: string): ThreadPullRequestLink => ({
-        host: "github.com",
-        repository,
-        number: 7,
-        url: `https://github.com/${repository}/pull/7`,
-        source: "agent",
-        linkedAt: "2026-12-01T00:00:00.000Z",
-        snapshot: {
-          state: "open",
-          title: "fix",
-          headBranch: "fix",
-          baseBranch: "main",
-          isDraft: false,
-          updatedAt: null,
-          syncedAt: "2026-12-01T00:00:00.000Z",
-        },
-        stack: null,
-      });
       const { capacity } = yield* read({
         threads: [
           { name: "root-pr-other", turning: false, pullRequests: [readyIn("GigaZoro/Other-Repo")] },
@@ -1730,7 +2073,8 @@ describe("MachinePlacement.readLocalCapacity counts each slot under its checkout
         ],
         wake: "woken",
       });
-      assert.equal(wake.seats, 1);
+      // Its command already holds its seat.
+      assert.deepEqual([capacity.occupiedImplementationSeats, wake.seats], [2, 0]);
       assert.deepEqual(capacity.activeImplementationThreadsByRepo, {
         "github.com/gigazoro/other-repo": 1,
       });

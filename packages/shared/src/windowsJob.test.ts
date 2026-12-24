@@ -10,6 +10,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -33,7 +34,11 @@ import {
   windowsJobName,
   windowsJobOf,
 } from "./windowsJob.ts";
-import { owningWindowsJobs, WINDOWS_JOB_START_TIMEOUT_SECONDS } from "./windowsJobSpawner.ts";
+import {
+  owningWindowsJobs,
+  WINDOWS_JOB_START_TIMEOUT_SECONDS,
+  WindowsJobStartTimeout,
+} from "./windowsJobSpawner.ts";
 import { stopWindowsProcessTree } from "./windowsProcessTree.ts";
 
 vi.mock("node:child_process", { spy: true });
@@ -117,48 +122,69 @@ it.effect("preserves a rejected standalone host spawn and its system error", () 
   }),
 );
 
+// A host stalled before its start reply: its channel stays open until it exits, which it does
+// only when killed or when the test calls `exit`.
+const stalledHostLaunch = Effect.gen(function* () {
+  const ended = yield* Deferred.make<void>();
+  // The launch's scope waits for the host to exit, so a failed assertion would hang the test.
+  yield* Effect.addFinalizer(() => Deferred.succeed(ended, undefined));
+  const stalled = { kills: 0 };
+  const spawner = ChildProcessSpawner.make(() =>
+    Effect.succeed(
+      ChildProcessSpawner.makeHandle({
+        pid: ChildProcessSpawner.ProcessId(1),
+        exitCode: Effect.as(Deferred.await(ended), ChildProcessSpawner.ExitCode(1)),
+        isRunning: Effect.map(Deferred.isDone(ended), (done) => !done),
+        kill: () =>
+          Effect.sync(() => {
+            stalled.kills++;
+            Deferred.doneUnsafe(ended, Effect.void);
+          }),
+        stdin: Sink.drain,
+        stdout: Stream.never,
+        stderr: Stream.never,
+        all: Stream.never,
+        getInputFd: () => Sink.drain,
+        getOutputFd: () => Stream.fromEffectDrain(Deferred.await(ended)),
+        unref: Effect.succeed(Effect.void),
+      }),
+    ),
+  );
+  const launch = yield* owningWindowsJobs(spawner, "win32")
+    .spawn(ChildProcess.make("provider.exe"))
+    .pipe(
+      Effect.provideService(WindowsJobHost, Effect.succeed("C:/cache/job-host.exe")),
+      Effect.scoped,
+      Effect.flip,
+      Effect.forkChild,
+    );
+  return { launch, stalled, exit: Deferred.succeed(ended, undefined) };
+});
+
 it.effect("stops a job host that never reports its child and fails the launch", () =>
   Effect.gen(function* () {
-    const ended = yield* Deferred.make<void>();
-    let kills = 0;
-    // A host stalled before its start reply: its channel stays open and it never exits by itself.
-    const spawner = ChildProcessSpawner.make(() =>
-      Effect.succeed(
-        ChildProcessSpawner.makeHandle({
-          pid: ChildProcessSpawner.ProcessId(1),
-          exitCode: Effect.as(Deferred.await(ended), ChildProcessSpawner.ExitCode(1)),
-          isRunning: Effect.map(Deferred.isDone(ended), (done) => !done),
-          kill: () =>
-            Effect.sync(() => {
-              kills++;
-              Deferred.doneUnsafe(ended, Effect.void);
-            }),
-          stdin: Sink.drain,
-          stdout: Stream.never,
-          stderr: Stream.never,
-          all: Stream.never,
-          getInputFd: () => Sink.drain,
-          getOutputFd: () => Stream.never,
-          unref: Effect.succeed(Effect.void),
-        }),
-      ),
-    );
-    const launch = yield* owningWindowsJobs(spawner, "win32")
-      .spawn(ChildProcess.make("provider.exe"))
-      .pipe(
-        Effect.provideService(WindowsJobHost, Effect.succeed("C:/cache/job-host.exe")),
-        Effect.scoped,
-        Effect.flip,
-        Effect.forkChild,
-      );
+    const { launch, stalled } = yield* stalledHostLaunch;
     yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS - 1} seconds`);
-    assert.equal(kills, 0);
+    assert.equal(stalled.kills, 0);
     yield* TestClock.adjust("1 second");
     const error = yield* Fiber.join(launch);
     assert.equal(error.reason._tag, "TimedOut");
     assert.include(error.message, "did not start the command within 30 s");
-    assert.equal(kills, 1);
+    assert.equal(stalled.kills, 1);
   }),
+);
+
+it.effect("keeps waiting for a job host past its start limit once a live test lifts it", () =>
+  Effect.gen(function* () {
+    const { launch, stalled, exit } = yield* stalledHostLaunch;
+    yield* TestClock.adjust(`${WINDOWS_JOB_START_TIMEOUT_SECONDS * 4} seconds`);
+    assert.isUndefined(launch.pollUnsafe());
+    assert.equal(stalled.kills, 0);
+    yield* exit;
+    const error = yield* Fiber.join(launch);
+    assert.include(error.message, "The Windows ownership channel closed.");
+    assert.equal(stalled.kills, 0);
+  }).pipe(Effect.provideService(WindowsJobStartTimeout, Duration.infinity)),
 );
 
 const exited = (child: NodeChildProcess.ChildProcess) =>

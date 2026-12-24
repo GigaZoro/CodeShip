@@ -1,4 +1,4 @@
-import { RotatingFileSink, RotatingFileSinkError } from "@t3tools/shared/logging";
+import { makeAsyncRotatingFileSink } from "@t3tools/shared/logging";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -132,10 +132,7 @@ export const layerWith = (filePath: string, maxBytes: number) =>
   Layer.effect(
     ClientConnectionLog,
     Effect.gen(function* () {
-      const sink = yield* Effect.try({
-        try: () => new RotatingFileSink({ filePath, maxBytes, maxFiles: 1, throwOnError: true }),
-        catch: (cause) => new RotatingFileSinkError({ operation: "initialize", filePath, cause }),
-      }).pipe(
+      const sink = yield* makeAsyncRotatingFileSink({ filePath, maxBytes, maxFiles: 1 }).pipe(
         Effect.catch(() =>
           Effect.logWarning("client connection log unavailable", { filePath }).pipe(
             Effect.as(undefined),
@@ -150,12 +147,7 @@ export const layerWith = (filePath: string, maxBytes: number) =>
         if (sink === undefined) return;
         const now = yield* DateTime.now;
         yield* encodeLine({ time: DateTime.formatIso(now), event, ...record }).pipe(
-          Effect.flatMap((line) =>
-            Effect.try({
-              try: () => sink.write(`${line}\n`),
-              catch: (cause) => new RotatingFileSinkError({ operation: "write", filePath, cause }),
-            }),
-          ),
+          Effect.flatMap((line) => sink.write(`${line}\n`)),
           Effect.catch(() => Effect.logWarning("client connection log write failed", { filePath })),
         );
       });

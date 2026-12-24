@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import {
   type EnvironmentId,
@@ -243,8 +244,11 @@ function HostPressureAgentRow(props: {
   });
   const [stopping, setStopping] = useState(false);
   const name =
-    thread?.title ??
-    (threadId === null ? t("{agent} (shared)", { agent: props.agent.agent }) : props.agent.agent);
+    thread !== null
+      ? threadDisplayTitle(thread)
+      : threadId === null
+        ? t("{agent} (shared)", { agent: props.agent.agent })
+        : props.agent.agent;
   const usage = hostPressureAgentUsage(props.agent, props.rankedBy);
   const forceStop = async (target: NonNullable<typeof threadId>, runId: RunId | null) => {
     setStopping(true);

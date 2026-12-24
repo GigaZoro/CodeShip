@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { threadPreferenceLabels } from "@t3tools/client-runtime/thread-preferences";
 import type { ThreadColor } from "@t3tools/contracts";
 import { useThreadPreferenceMenu } from "./useThreadPreferenceMenu";
@@ -1222,6 +1223,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     selected,
     machineUnreachable: lastKnownMachine !== null,
   });
+  const displayTitle = threadDisplayTitle(thread);
   const isRegeneratingTitle = thread.titleRegeneration != null;
   const hasScheduledTask = useThreadHasScheduledTask(thread.environmentId, thread.id);
   const statusLabel = statusEntry;
@@ -1278,7 +1280,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     threadRowAccessibilityLabel(
       variant === "card"
         ? {
-            title: thread.title,
+            title: displayTitle,
             status: statusText ? { label: statusText, duration: spokenDuration } : null,
             lastKnownMachine: lastKnownMachineLabel,
             woke: showsWoke,
@@ -1296,7 +1298,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             pullRequest: pr?.accessibilityLabel ?? null,
           }
         : {
-            title: thread.title,
+            title: displayTitle,
             status:
               isUnread && !snoozedRow && statusText ? { label: statusText, duration: null } : null,
             lastKnownMachine: null,
@@ -1840,7 +1842,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     if (swipeActions.primary === "archive") {
       return {
         kind: "archive" as const,
-        accessibilityLabel: t("Archive {title}", { title: thread.title }),
+        accessibilityLabel: t("Archive {title}", { title: threadDisplayTitle(thread) }),
         icon: "archivebox" as const,
         label: t("Archive"),
         onPress: handleArchive,
@@ -1849,7 +1851,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     if (swipeActions.primary === "unsnooze") {
       return {
         kind: "unsnooze" as const,
-        accessibilityLabel: t("Wake {title} now", { title: thread.title }),
+        accessibilityLabel: t("Wake {title} now", { title: threadDisplayTitle(thread) }),
         icon: "clock" as const,
         label: t("Wake"),
         onPress: handleUnsnooze,
@@ -1858,31 +1860,26 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
     return swipeActions.primary === "unsettle"
       ? {
           kind: "unsettle" as const,
-          accessibilityLabel: t("Un-settle {title}", { title: thread.title }),
+          accessibilityLabel: t("Un-settle {title}", { title: threadDisplayTitle(thread) }),
           icon: "arrow.uturn.backward" as const,
           label: t("Un-settle"),
           onPress: handleUnsettle,
         }
       : {
           kind: "settle" as const,
-          accessibilityLabel: t("Settle {title}", { title: thread.title }),
+          accessibilityLabel: t("Settle {title}", { title: threadDisplayTitle(thread) }),
           icon: "checkmark" as const,
           label: t("Settle"),
           onPress: handleSettle,
         };
-  }, [
-    handleArchive,
-    handleSettle,
-    handleUnsettle,
-    handleUnsnooze,
-    swipeActions.primary,
-    thread.title,
-  ]);
+  }, [handleArchive, handleSettle, handleUnsettle, handleUnsnooze, swipeActions.primary, thread]);
   const secondaryAction = useMemo(
     () =>
       swipeActions.secondary === "snooze"
         ? {
-            accessibilityLabel: t("Choose when to snooze {title}", { title: thread.title }),
+            accessibilityLabel: t("Choose when to snooze {title}", {
+              title: threadDisplayTitle(thread),
+            }),
             icon: "clock" as const,
             label: t("Snooze"),
             menu: {
@@ -1893,7 +1890,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
             onPress: () => undefined,
           }
         : null,
-    [handleMenuAction, snoozePresetActions, swipeActions.secondary, thread.title],
+    [handleMenuAction, snoozePresetActions, swipeActions.secondary, thread],
   );
   const canSwipe =
     canOperateThread || (triageOnly && TRIAGE_MENU_ACTION_IDS.has(primaryAction.kind));
@@ -2169,7 +2166,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               : undefined
           }
         >
-          {thread.title}
+          {displayTitle}
         </Text>
         {renderedMarkerKind === "tags" ? tagChips : null}
         {/* Capped so large text cannot squeeze the title out. */}
@@ -2528,7 +2525,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
               )}
               numberOfLines={1}
             >
-              {thread.title}
+              {displayTitle}
             </Text>
             {providerNameLabel ? (
               <Text
@@ -2673,7 +2670,7 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
         secondaryAction={secondaryAction}
         resetKey={`${thread.environmentId}:${thread.id}:${variant}:${snoozedRow}:${thread.settledAt}:${thread.unsettledAt}:${thread.snoozedUntil}:${thread.pinnedAt}`}
         simultaneousWith={props.simultaneousSwipeGesture}
-        threadTitle={thread.title}
+        threadTitle={displayTitle}
       >
         {(close) => (
           <Menu
@@ -2691,13 +2688,13 @@ export const ThreadListV2Row = memo(function ThreadListV2Row(props: {
       {props.waitingSince !== undefined && thread.hasPendingApprovals && !selected ? (
         <NeedsYouRowApproval
           threadRef={{ environmentId: thread.environmentId, threadId: thread.id }}
-          title={thread.title}
+          title={displayTitle}
           sidebarPane={sidebarPane}
         />
       ) : props.waitingSince !== undefined && thread.hasPendingUserInput && !selected ? (
         <NeedsYouRowQuestion
           threadRef={{ environmentId: thread.environmentId, threadId: thread.id }}
-          title={thread.title}
+          title={displayTitle}
           sidebarPane={sidebarPane}
         />
       ) : null}

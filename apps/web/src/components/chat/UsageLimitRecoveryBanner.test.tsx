@@ -1,10 +1,16 @@
-import { RunId } from "@t3tools/contracts";
+import { ProviderDriverKind, ProviderInstanceId, RunId } from "@t3tools/contracts";
 import type { TimestampFormat } from "@t3tools/contracts/settings";
+import {
+  CHATGPT_APP_CAP_CODE,
+  CHATGPT_USAGE_LIMIT_CODE,
+  CHATGPT_WORKSPACE_USAGE_LIMIT_CODE,
+} from "@t3tools/shared/usageLimits";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
   isActiveUsageLimitRecoveryState,
   usageLimitRecoveryBannerItem,
+  usageLimitRecoveryHandlesStand,
 } from "./UsageLimitRecoveryBanner";
 
 const stoppedAt = new Date(2026, 9, 20, 12, 0);
@@ -129,5 +135,44 @@ describe("usageLimitRecoveryBannerItem", () => {
         .mockReturnValue(new Date(2026, 9, 20, 16, 5).getTime());
       expect(makeScheduled().description).toBe("Reset 15:00");
     }
+  });
+
+  it("includes wait reason and Continue on actions when limitStand is provided", () => {
+    using _now = vi.spyOn(Date, "now").mockReturnValue(stoppedAt.getTime());
+    const resetAt = new Date(2026, 9, 20, 17, 30);
+    const runId = RunId.make("run-1");
+    const item = usageLimitRecoveryBannerItem({
+      runId,
+      errorCode: "chatgpt_usage_limit",
+      resetAt: resetAt.toISOString(),
+      stoppedAt: stoppedAt.toISOString(),
+      settled: false,
+      requestPending: false,
+      snoozedUntil: null,
+      recovery: { runId, resetAt: resetAt.toISOString(), autoResume: true },
+      timestampFormat: "24-hour",
+      onChange: async () => {},
+      limitStand: {
+        driver: ProviderDriverKind.make("codex"),
+        until: resetAt.toISOString() as never,
+        alternatives: [
+          {
+            instanceId: ProviderInstanceId.make("claudeAgent_school_acc"),
+            driver: ProviderDriverKind.make("claudeAgent"),
+            model: "claude-opus-5-6",
+          },
+        ],
+        reason: "pinned_provider",
+      },
+      onContinueOn: async () => {},
+    });
+    expect(item.description).toBe(
+      "Resumes 17:30. Pinned to Codex, so automatic switching checks only Codex accounts. Another provider can run this chat now.",
+    );
+    expect(item.actions).not.toBeNull();
+    expect(usageLimitRecoveryHandlesStand(CHATGPT_USAGE_LIMIT_CODE)).toBe(true);
+    expect(usageLimitRecoveryHandlesStand("api_credit_exhausted")).toBe(false);
+    expect(usageLimitRecoveryHandlesStand(CHATGPT_APP_CAP_CODE)).toBe(false);
+    expect(usageLimitRecoveryHandlesStand(CHATGPT_WORKSPACE_USAGE_LIMIT_CODE)).toBe(false);
   });
 });

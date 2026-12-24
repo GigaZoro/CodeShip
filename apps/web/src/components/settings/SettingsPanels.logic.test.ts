@@ -1,19 +1,13 @@
-import { DEFAULT_UNIFIED_SETTINGS } from "@t3tools/contracts";
+import { ClientSettingsSchema, DEFAULT_UNIFIED_SETTINGS, ServerSettings } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import { describe, expect, it } from "vite-plus/test";
 import {
-  autoSettleDaysField,
-  type AutoSettleDaysField,
   backgroundActivitySharedPolicySettings,
-  cancelAutoSettleDaysField,
-  commitAutoSettleDaysField,
-  editAutoSettleDaysField,
-  failAutoSettleDaysField,
   getChangedBrowserSettingLabels,
   hasChangedBackgroundActivitySettings,
   pageRestorePlan,
   projectScopedRestorePlan,
-  syncAutoSettleDaysField,
+  RESTORABLE_SETTINGS,
 } from "./SettingsPanels.logic";
 
 describe("background activity settings restore", () => {
@@ -98,6 +92,88 @@ describe("getChangedBrowserSettingLabels", () => {
   });
 });
 
+/** Settings a reset leaves alone, with the reason. */
+const KEPT_ON_RESET: Partial<Record<keyof typeof DEFAULT_UNIFIED_SETTINGS, string>> = {
+  usageModelFilter: "a filter on the Usage page, cleared there",
+  browserProfiles: "the user's own list or content",
+  browserAssistants: "the user's own list or content",
+  customAgentActions: "the user's own list or content",
+  defaultProjectScripts: "the user's own list or content",
+  projectScriptOverrides: "the user's own list or content",
+  speechCustomWords: "the user's own list or content",
+  speechProjectCustomWords: "the user's own list or content",
+  threadFolders: "the user's own list or content",
+  hiddenThreadTags: "the user's own list or content",
+  favorites: "the user's own list or content",
+  browserDefaultProfileId: "names a profile, device or download that exists on this machine",
+  voiceMicrophone: "names a profile, device or download that exists on this machine",
+  voiceMicrophones: "names a profile, device or download that exists on this machine",
+  speechModelId: "names a profile, device or download that exists on this machine",
+  environmentIcon: "names a profile, device or download that exists on this machine",
+  previousWorktreesDirectories: "names a profile, device or download that exists on this machine",
+  providerInstances: "accounts, sources and credentials",
+  providerInstanceFailoverOrder: "accounts, sources and credentials",
+  textGenerators: "accounts, sources and credentials",
+  secretProviders: "accounts, sources and credentials",
+  sourceControlHosts: "accounts, sources and credentials",
+  offeredSourceControlProviders: "accounts, sources and credentials",
+  usageLimitSources: "accounts, sources and credentials",
+  cloudSpeechCredentials: "accounts, sources and credentials",
+  threadPage: "accounts, sources and credentials",
+  observability: "accounts, sources and credentials",
+  requireConnectDeviceApproval: "decides which machines, devices or guests connect and share",
+  enablePreviewTunnel: "decides which machines, devices or guests connect and share",
+  guestSharingEnabled: "decides which machines, devices or guests connect and share",
+  linkedEnvironmentsEnabled: "decides which machines, devices or guests connect and share",
+  followSharedSettings: "decides which machines, devices or guests connect and share",
+  followSharedScheduledTasks: "decides which machines, devices or guests connect and share",
+  followDeviceSettingsProfile: "decides which machines, devices or guests connect and share",
+  deviceSettingsProfile: "decides which machines, devices or guests connect and share",
+  deviceSettingsProfileBase: "decides which machines, devices or guests connect and share",
+  deviceHosts: "decides which machines, devices or guests connect and share",
+  easDeviceHosts: "decides which machines, devices or guests connect and share",
+  simlockDeviceHosts: "decides which machines, devices or guests connect and share",
+  loadBalancingEnabled: "decides which machines, devices or guests connect and share",
+  loadBalancingWeights: "decides which machines, devices or guests connect and share",
+  projectSettingsOverrides: "belongs to one project or repository",
+  projectAgentBrowserAccessOverrides: "belongs to one project or repository",
+  projectAutoPullOverrides: "belongs to one project or repository",
+  pullRequestMergeMethodOverrides: "belongs to one project or repository",
+  sidebarProjectGroupingOverrides: "belongs to one project or repository",
+  providerModelPreferences: "set where it is used, not on a settings page",
+  persistComposerContextStrip: "set where it is used, not on a settings page",
+  sidebarThreadSortOrder: "set where it is used, not on a settings page",
+  hideTaggedThreads: "set where it is used, not on a settings page",
+  usagePriceOverrides: "set where it is used, not on a settings page",
+  usageModelAliases: "set where it is used, not on a settings page",
+  onboardingCompletedAt: "internal state or file-only, no control shows it",
+  deviceOnboardingCompleted: "internal state or file-only, no control shows it",
+  projectSettingsFolded: "internal state or file-only, no control shows it",
+  boringSidebarEnabled: "internal state or file-only, no control shows it",
+  runLoopGuard: "internal state or file-only, no control shows it",
+  sidebarAutoParkHandoffCommand: "internal state or file-only, no control shows it",
+  storageCleanup: "decides what is deleted and when, changed on its own row",
+  worktreeCleanup: "decides what is deleted and when, changed on its own row",
+  workflowSkippedRunsKept: "decides what is deleted and when, changed on its own row",
+  sidebarAutoSettleAfterDays:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleIdleLandedHours:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleKeepPullRequests:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleOpensPullRequests:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleScheduledThreads:
+    "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoSettleOnMerge: "decides when a chat ends and its files can go, changed on its own row",
+  sidebarAutoParkIdleHours: "decides when a chat ends and its files can go, changed on its own row",
+  usageHistoryRetentionDays: "internal state or file-only, no control shows it",
+  defaultTheme: "the theme reset handles the look",
+  defaultThemeSetAt: "the theme reset handles the look",
+  defaultAppearance: "the theme reset handles the look",
+  defaultAppearanceSetAt: "the theme reset handles the look",
+};
+
 describe("page reset", () => {
   const changed = {
     ...DEFAULT_UNIFIED_SETTINGS,
@@ -138,11 +214,11 @@ describe("page reset", () => {
     const plan = projectScopedRestorePlan(
       changedMachineWide,
       "/settings/threads",
-      new Set(["sidebarAutoSettleAfterDays", "pullRequestMergeMethod"]),
+      new Set(["defaultRuntimeMode", "pullRequestMergeMethod"]),
     );
     // Machine-wide rows can't be reset from a project; only the project's own overrides clear.
-    expect(plan.clearKeys).toEqual(["sidebarAutoSettleAfterDays"]);
-    expect(plan.labels).toEqual(["Auto-settle inactive threads"]);
+    expect(plan.clearKeys).toEqual(["defaultRuntimeMode"]);
+    expect(plan.labels).toEqual(["Permissions"]);
     expect(plan.devicePatch).toEqual({});
 
     const chat = projectScopedRestorePlan(
@@ -223,86 +299,93 @@ describe("page reset", () => {
     });
   });
 
+  it.each(["off", "beforeCacheExpires"] as const)(
+    "restores idle compaction from %s, whichever field holds it",
+    (mode) => {
+      for (const held of [
+        { idleCompaction: mode, compactIdleThreads: mode === "beforeCacheExpires" },
+        { compactIdleThreads: mode },
+      ]) {
+        expect(onOneMachine({ ...DEFAULT_UNIFIED_SETTINGS, ...held }, "/settings/threads")).toEqual(
+          { labels: ["Compact idle threads"], patch: { idleCompaction: "onReturn" } },
+        );
+      }
+      expect(
+        onOneMachine(
+          { ...DEFAULT_UNIFIED_SETTINGS, idleCompaction: "onReturn" },
+          "/settings/threads",
+        ).labels,
+      ).toEqual([]);
+    },
+  );
+
+  it("restores a changed setting whose row the reset list used to miss", () => {
+    const settings = {
+      ...DEFAULT_UNIFIED_SETTINGS,
+      keepAwakeWhileAgentsWork: false,
+      automatedStartMemoryGuard: {
+        ...DEFAULT_UNIFIED_SETTINGS.automatedStartMemoryGuard,
+        enabled: !DEFAULT_UNIFIED_SETTINGS.automatedStartMemoryGuard.enabled,
+      },
+    };
+    for (const page of ["/settings/maintenance", null]) {
+      expect(onOneMachine(settings, page)).toEqual({
+        labels: ["Keep awake while agents work", "Memory limits for automated starts"],
+        patch: {
+          keepAwakeWhileAgentsWork: true,
+          automatedStartMemoryGuard: DEFAULT_UNIFIED_SETTINGS.automatedStartMemoryGuard,
+        },
+      });
+    }
+  });
+
+  // A settled or parked chat loses its tool output and worktree later, and Undo does not reopen it.
+  it("never changes what is deleted, or when a chat settles or parks", () => {
+    const chosen = {
+      storageCleanup: { ...DEFAULT_UNIFIED_SETTINGS.storageCleanup, toolOutputAfterDays: null },
+      worktreeCleanup: { mode: "off" },
+      workflowSkippedRunsKept: 10_000,
+      sidebarAutoSettleAfterDays: null,
+      sidebarAutoSettleIdleLandedHours: null,
+      sidebarAutoSettleKeepPullRequests: true,
+      sidebarAutoSettleOpensPullRequests: false,
+      sidebarAutoSettleScheduledThreads: false,
+      sidebarAutoSettleOnMerge: false,
+      sidebarAutoParkIdleHours: null,
+    } as const satisfies Partial<typeof DEFAULT_UNIFIED_SETTINGS>;
+    // By name, so a new rule of this kind has to be added to the list above.
+    const deciding = Object.keys(ServerSettings.fields).filter((key) =>
+      /^sidebarAuto(Settle|Park)|Cleanup$|Kept$/.test(key),
+    );
+    expect(deciding.filter((key) => key !== "sidebarAutoParkHandoffCommand").toSorted()).toEqual(
+      Object.keys(chosen).toSorted(),
+    );
+
+    const settings = { ...DEFAULT_UNIFIED_SETTINGS, ...chosen };
+    for (const page of ["/settings/threads", "/settings/maintenance", null]) {
+      expect(onOneMachine(settings, page)).toEqual({ labels: [], patch: {} });
+      const project = projectScopedRestorePlan(settings, page, new Set(deciding));
+      expect(project).toMatchObject({ labels: [], clearKeys: [] });
+      expect(deciding.filter((key) => key in project.devicePatch)).toEqual([]);
+    }
+  });
+
+  it("knows for every setting whether a reset restores or keeps it", () => {
+    const restored = new Set<string>(RESTORABLE_SETTINGS.flatMap((entry) => entry.keys));
+    const kept = Object.keys(KEPT_ON_RESET);
+    expect(kept.filter((key) => restored.has(key))).toEqual([]);
+    // A new setting goes in RESTORABLE_SETTINGS when a settings page shows it, else in KEPT_ON_RESET.
+    expect(
+      // The schemas, not the defaults: an optional setting has no default value.
+      Object.keys({ ...ServerSettings.fields, ...ClientSettingsSchema.fields }).filter(
+        (key) => !restored.has(key) && !kept.includes(key),
+      ),
+    ).toEqual([]);
+  });
+
   it("covers every page when resetting everything", () => {
     expect(onOneMachine(changed, null).labels).toEqual(
       expect.arrayContaining(["Send shortcut", "Diff layout"]),
     );
-  });
-});
-
-describe("auto-settle days field", () => {
-  const type = (field: AutoSettleDaysField, ...drafts: string[]) =>
-    drafts.reduce(editAutoSettleDaysField, field);
-
-  it("saves only the finished edit, never a value typed on the way", () => {
-    const typed = type(autoSettleDaysField(14), "1", "", "3", "30");
-    expect(typed.pending).toBeNull();
-
-    const committed = commitAutoSettleDaysField(typed);
-    expect(committed.submit).toBe(30);
-    expect(commitAutoSettleDaysField(committed.field).submit).toBeNull();
-
-    const confirmed = syncAutoSettleDaysField(committed.field, 30);
-    expect(confirmed).toMatchObject({ saved: 30, draft: "30", pending: null });
-  });
-
-  it.each(["", "0", "91", "1.5", "abc"])("restores the saved value for %j", (draft) => {
-    const committed = commitAutoSettleDaysField(type(autoSettleDaysField(14), draft));
-    expect(committed.submit).toBeNull();
-    expect(committed.field.draft).toBe("14");
-  });
-
-  it("a rejected save falls back to the saved value and can be retried", () => {
-    const submitted = commitAutoSettleDaysField(type(autoSettleDaysField(14), "30")).field;
-    expect(failAutoSettleDaysField(submitted, submitted.revision).draft).toBe("14");
-
-    const rejectedWhileCleared = failAutoSettleDaysField(type(submitted, ""), submitted.revision);
-    expect(rejectedWhileCleared.draft).toBe("");
-    expect(commitAutoSettleDaysField(rejectedWhileCleared).field.draft).toBe("14");
-    expect(commitAutoSettleDaysField(type(rejectedWhileCleared, "30")).submit).toBe(30);
-  });
-
-  it("retyping a value that saved on only some environments sends it again", () => {
-    const submitted = commitAutoSettleDaysField(type(autoSettleDaysField(14), "30")).field;
-    const partlySaved = failAutoSettleDaysField(
-      syncAutoSettleDaysField(submitted, 30),
-      submitted.revision,
-    );
-    expect(commitAutoSettleDaysField(partlySaved).submit).toBeNull();
-    expect(commitAutoSettleDaysField(type(partlySaved, "3", "30")).submit).toBe(30);
-  });
-
-  it("returning to the saved value while another save is in flight saves it again", () => {
-    const submitted = commitAutoSettleDaysField(type(autoSettleDaysField(14), "30")).field;
-    const back = commitAutoSettleDaysField(type(submitted, "14"));
-    expect(back.submit).toBe(14);
-    expect(failAutoSettleDaysField(back.field, submitted.revision)).toBe(back.field);
-
-    const settled = syncAutoSettleDaysField(back.field, 14);
-    expect(settled.pending).toBeNull();
-    expect(syncAutoSettleDaysField(settled, 14)).toBe(settled);
-    expect(syncAutoSettleDaysField(settled, 20).draft).toBe("20");
-  });
-
-  it("keeps a later save in flight when an earlier one is confirmed", () => {
-    const first = commitAutoSettleDaysField(type(autoSettleDaysField(14), "30")).field;
-    const second = commitAutoSettleDaysField(type(first, "60")).field;
-    const firstConfirmed = syncAutoSettleDaysField(second, 30);
-    expect(firstConfirmed).toMatchObject({ saved: 30, draft: "60", pending: 60 });
-    expect(failAutoSettleDaysField(firstConfirmed, second.revision)).toMatchObject({
-      draft: "30",
-      pending: null,
-    });
-  });
-
-  it("a cancelled edit restores the saved value and saves nothing", () => {
-    const cancelled = cancelAutoSettleDaysField(type(autoSettleDaysField(14), "1"));
-    expect(cancelled).toMatchObject({ draft: "14", dirty: false });
-    expect(commitAutoSettleDaysField(cancelled).submit).toBeNull();
-  });
-
-  it("keeps a draft in progress when the saved value changes underneath it", () => {
-    const typing = type(autoSettleDaysField(14), "4");
-    expect(syncAutoSettleDaysField(typing, 30)).toMatchObject({ saved: 30, draft: "4" });
   });
 });

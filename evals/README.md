@@ -23,6 +23,8 @@ Write or run an eval when a change affects what a model sees or does: agent inst
 
 Each eval's README lists its models, flags, and cost. Start with one case and one sample to check the setup.
 
+To run an eval's unit tests, use `vp test run --config ../vite.config.ts <files>` from `evals/`. Without the root config Vitest falls back to its 5 s test timeout, so a test that starts a process fails with a 5000 ms timeout and looks flaky.
+
 Live evals use provider capacity and can incur charges. CI typechecks this package and runs the graders' unit tests. The worker-routing and review-recall benchmarks accept only included subscription usage. Their controls run without signing in.
 
 ## The shape of an eval

@@ -303,6 +303,8 @@ interface MessagesTimelineProps {
   /** Which request is waiting, so a second one of the same kind is announced too. */
   awaitingRequestId?: string | null;
   footer?: ReactNode;
+  /** Lies over the gap below everything else in the timeline, so it must take no space. */
+  syncLine?: ReactNode;
 
   listRef: React.RefObject<LegendListRef | null>;
   timelineEntries: ReadonlyArray<TimelineEntry>;
@@ -440,6 +442,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
   providerStarting = null,
   worktreeSetup = null,
   footer = null,
+  syncLine = null,
   onCancelWorktreeSetup,
   retryableWorkspacePreparationRunIds = EMPTY_RUN_IDS,
   onRetryWorkspacePreparation,
@@ -906,7 +909,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     !isWorking &&
     parentThreadLink === null &&
     historyControls === undefined &&
-    footer === null;
+    footer === null &&
+    syncLine === null;
   const [listOpening, setListOpening] = useState<TimelineListOpening>(() =>
     nextListOpening({ mounted: false }, !showsEmptyState, listIdentityKey),
   );
@@ -914,6 +918,11 @@ const ConversationTimeline = memo(function ConversationTimeline({
   if (nextOpening !== listOpening) setListOpening(nextOpening);
   const listOpenedOn = nextOpening.mounted ? nextOpening.identity : null;
   const viewportRef = useRef<TimelineViewport | null>(null);
+  const releaseRowJumpRef = useRef<(() => void) | null>(null);
+  const releaseRowJump = () => {
+    releaseRowJumpRef.current?.();
+    releaseRowJumpRef.current = null;
+  };
   const navigateTimeline = () => viewportRef.current?.navigate({ releasesFollow: true });
   const restoreReady = restoringThreadPosition && rows.length > 0;
   // Z: syncs LegendList's scroll position with which thread it shows. The list
@@ -1029,6 +1038,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
         onSizeChanged: handleAnchorSizeChanged,
       }
     : undefined;
+  const maintainsScrollAtEnd =
+    liveFollowEnabled &&
+    !anchoredEndSpace &&
+    !citationPositioning &&
+    !(restoringThreadPosition && rememberedPosition?.atEnd === false) &&
+    fullscreenAppRowId === null;
   const maintainVisibleContentPosition = {
     data: true,
     size: true,
@@ -1080,6 +1095,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
     },
   );
 
+  /** Whether the list was at its end at the last refresh and has not left it since. */
+  const atEndRef = useRef(false);
   const refreshMinimap = useStableCallback(() => {
     const state = listRef.current?.getState?.();
     if (restoringThreadPosition || state?.data !== rows) return;
@@ -1125,12 +1142,16 @@ const ConversationTimeline = memo(function ConversationTimeline({
     });
     // The exact bottom, not the follow re-arm zone: Next can still scroll inside that zone.
     const viewport = listRef.current?.getScrollableNode() ?? undefined;
-    minimapPosition.write({
-      currentPromptIndex: nextCurrentIndex,
-      atEnd:
-        viewport !== undefined &&
-        viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 1,
-    });
+    const atBottom =
+      viewport !== undefined &&
+      viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight <= 1;
+    // A streaming turn grows below the bottom until the smooth follow catches up. The list is
+    // still at its end then, or Next would switch on and off with every delta. It must have
+    // stayed there: the list also takes up its follow again a little above the bottom.
+    const followsRowsDown = maintainsScrollAtEnd && state.isFollowingEnd && atEndRef.current;
+    const atEnd = atBottom || followsRowsDown;
+    atEndRef.current = atEnd;
+    minimapPosition.write({ currentPromptIndex: nextCurrentIndex, atEnd });
     refreshStickyPromptVisibility(state, visibleRange.start);
   });
 
@@ -1144,15 +1165,23 @@ const ConversationTimeline = memo(function ConversationTimeline({
     });
   });
 
+  const handleListMetricsChange = () => {
+    // The list follows its rows, not its header and footer: only the exact bottom counts now.
+    atEndRef.current = false;
+    scheduleMinimapRefresh();
+  };
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the old thread's prompt index and end state must not drive the highlight and Prev/Next while the new thread's restore is in flight
   useLayoutEffect(() => {
+    atEndRef.current = false;
     minimapPosition.write({ currentPromptIndex: null, atEnd: false });
     // oxlint-disable-next-line react/exhaustive-effect-dependencies -- the identity is the trigger, not a value the body reads
   }, [listIdentityKey, minimapPosition]);
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the minimap skips refreshes until the restore commits, and the restore can land without a scroll event
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the minimap skips refreshes until the restore commits, and a restore can land or following can stop without a scroll event
   useLayoutEffect(() => {
     if (!restoringThreadPosition) scheduleMinimapRefresh();
-  }, [restoringThreadPosition, scheduleMinimapRefresh]);
+    // oxlint-disable-next-line react/exhaustive-effect-dependencies -- switching the live follow off is a trigger, not a value the body reads
+  }, [restoringThreadPosition, maintainsScrollAtEnd, scheduleMinimapRefresh]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- highlights newly starred markers even when the list has not scrolled or resized
   useEffect(scheduleMinimapRefresh, [scheduleMinimapRefresh, starredIds]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears or measures sticky current-prompt visibility in its leaf store when the active prompt key changes without a scroll
@@ -1478,8 +1507,17 @@ const ConversationTimeline = memo(function ConversationTimeline({
       : undefined;
     const detachViewport = viewport ? onViewportAttach?.(viewport) : undefined;
     const stopRememberingRelease = viewport?.onFollowReleased(rememberReleasedPosition);
-    const stopDisclosureReveal = viewport?.subscribe(() => {
+    const stopViewportNavigation = viewport?.subscribe((navigation) => {
       disclosureRevealRef.current = null;
+      // LegendList's own scroller listeners miss body-focused scroll keys, overlay scrollbars and
+      // command scrolls; a jump left running there keeps its target as the list's scroll anchor.
+      if (
+        releaseRowJumpRef.current !== null &&
+        (navigation.source !== "pointer" || navigation.onScrollbar)
+      ) {
+        releaseRowJump();
+        list?.cancelScroll();
+      }
     });
     let contentSizeFrame: number | null = null;
     // LegendList lays rows out from layout effects; the next frame sees them settled.
@@ -1501,12 +1539,20 @@ const ConversationTimeline = memo(function ConversationTimeline({
     const stopListeningToContentSize = list
       ?.getState()
       .listen("totalSize", () => scheduleContentSizeChanged());
+    // A cancelled follow can stop short of the bottom without a scroll event.
+    const stopListeningToFollow = list?.getState().listen("isFollowingEnd", (following) => {
+      if (following) return;
+      atEndRef.current = false;
+      scheduleMinimapRefresh();
+    });
     scheduleContentSizeChanged();
     return () => {
       stopListeningToContentSize?.();
+      stopListeningToFollow?.();
       stopPreservingReadingPosition?.();
       stopRememberingRelease?.();
-      stopDisclosureReveal?.();
+      stopViewportNavigation?.();
+      releaseRowJump();
       if (contentSizeFrame !== null) cancelAnimationFrame(contentSizeFrame);
       if (disclosureRevealFrameRef.current !== null) {
         cancelAnimationFrame(disclosureRevealFrameRef.current);
@@ -1525,16 +1571,24 @@ const ConversationTimeline = memo(function ConversationTimeline({
   });
 
   const scrollToTimelineRow = (rowIndex: number) => {
+    releaseRowJump();
     navigateTimeline();
-    const result = listRef.current?.scrollToIndex({
-      index: rowIndex,
-      animated:
-        !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
-        document.documentElement.dataset.motion !== "off",
-      viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
-    });
-    void result?.then(() => scheduleMinimapRefresh());
-    return result;
+    // Unheld, an upward jump under a hovered or focused embedded frame reads as the reader's
+    // own scroll and cancels itself.
+    const releaseHold = viewportRef.current?.holdProgrammaticScroll() ?? null;
+    releaseRowJumpRef.current = releaseHold;
+    return listRef.current
+      ?.scrollToIndex({
+        index: rowIndex,
+        animated:
+          !window.matchMedia("(prefers-reduced-motion: reduce)").matches &&
+          document.documentElement.dataset.motion !== "off",
+        viewOffset: TIMELINE_MINIMAP_TARGET_OFFSET,
+      })
+      .finally(() => {
+        if (releaseRowJumpRef.current === releaseHold) releaseRowJump();
+        scheduleMinimapRefresh();
+      });
   };
   const handleJumpToCurrentPrompt = useStableCallback((rowIndex: number) => {
     void scrollToTimelineRow(rowIndex);
@@ -1845,6 +1899,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
           </div>
         </TimelineRowCtx>
       ) : null}
+      {syncLine}
     </TimelineListFooter>
   );
 
@@ -1930,11 +1985,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 {...(anchoredEndSpace ? { anchoredEndSpace } : {})}
                 contentInsetEndAdjustment={anchoredEndSpace ? contentInsetEndAdjustment : 0}
                 maintainScrollAtEnd={
-                  citationPositioning ||
-                  (restoringThreadPosition && rememberedPosition?.atEnd === false) ||
-                  anchoredEndSpace ||
-                  !liveFollowEnabled ||
-                  fullscreenAppRowId !== null
+                  !maintainsScrollAtEnd
                     ? false
                     : isWorking &&
                         !syncing &&
@@ -1953,7 +2004,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
                 maintainScrollAtEndThreshold={1}
                 onScroll={handleListScroll}
                 onItemSizeChanged={scheduleMinimapRefresh}
-                onMetricsChange={scheduleMinimapRefresh}
+                onMetricsChange={handleListMetricsChange}
                 // Keyboard scrolling only moves the focused element; F6 and clicks land here.
                 tabIndex={-1}
                 data-workspace-focus-default
@@ -2396,7 +2447,7 @@ function TurnFoldTimelineRow({ row }: { row: Extract<TimelineRow, { kind: "turn-
           data-scroll-anchor-ignore
           onClick={toggle}
           aria-busy={loading}
-          className="flex cursor-pointer select-none items-center gap-1 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
+          className="flex min-h-6 cursor-pointer select-none items-center gap-1 rounded-md px-1 text-sm leading-relaxed text-muted-foreground tabular-nums transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/70"
         >
           <span>
             {row.label}

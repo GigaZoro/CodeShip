@@ -1,9 +1,7 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs";
-import * as NodePath from "node:path";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
@@ -11,7 +9,6 @@ export interface RotatingFileSinkOptions {
   readonly filePath: string;
   readonly maxBytes: number;
   readonly maxFiles: number;
-  readonly throwOnError?: boolean;
 }
 
 export class RotatingFileSinkConfigurationError extends Schema.TaggedError<RotatingFileSinkConfigurationError>()(
@@ -39,11 +36,6 @@ export class RotatingFileSinkError extends Schema.TaggedError<RotatingFileSinkEr
     return `Failed to ${this.operation} rotating log file ${this.filePath}`;
   }
 }
-
-const isRotatingFileSinkError = Schema.is(RotatingFileSinkError);
-
-const isFileNotFoundError = (cause: unknown): cause is NodeJS.ErrnoException =>
-  cause instanceof Error && "code" in cause && cause.code === "ENOENT";
 
 interface RotationFileSystem<E> {
   exists(path: string): Effect.Effect<boolean, E>;
@@ -141,168 +133,23 @@ function makeRotation<E>(fs: RotationFileSystem<E>, filePath: string, maxFiles: 
   return { recover, rotate };
 }
 
-export class RotatingFileSink {
-  private readonly filePath: string;
-  private readonly maxBytes: number;
-  private readonly maxFiles: number;
-  private readonly throwOnError: boolean;
-  private readonly rotation: ReturnType<typeof makeRotation<RotatingFileSinkError>>;
-  private needsRecovery: boolean;
-  private currentSize = 0;
-
-  constructor(options: RotatingFileSinkOptions) {
-    if (options.maxBytes < 1) {
-      throw new RotatingFileSinkConfigurationError({
-        option: "maxBytes",
-        received: options.maxBytes,
-        minimum: 1,
-      });
-    }
-    if (options.maxFiles < 1) {
-      throw new RotatingFileSinkConfigurationError({
-        option: "maxFiles",
-        received: options.maxFiles,
-        minimum: 1,
-      });
-    }
-
-    this.filePath = options.filePath;
-    this.maxBytes = options.maxBytes;
-    this.maxFiles = options.maxFiles;
-    this.throwOnError = options.throwOnError ?? false;
-
-    try {
-      NodeFS.mkdirSync(NodePath.dirname(this.filePath), { recursive: true });
-    } catch (cause) {
-      throw new RotatingFileSinkError({
-        operation: "initialize",
-        filePath: this.filePath,
-        cause,
-      });
-    }
-    const run = <A>(operation: () => A) =>
-      Effect.try({
-        try: operation,
-        catch: (cause) =>
-          new RotatingFileSinkError({ operation: "rotate", filePath: this.filePath, cause }),
-      });
-    this.rotation = makeRotation(
-      {
-        exists: (path) => Effect.sync(() => NodeFS.existsSync(path)),
-        isDirectory: (path) => run(() => NodeFS.lstatSync(path).isDirectory()),
-        rename: (source, target) => run(() => NodeFS.renameSync(source, target)),
-        remove: (path) => run(() => NodeFS.rmSync(path, { force: true })),
-        read: (path) => run(() => NodeFS.readFileSync(path, "utf8")),
-        write: (path, content) => run(() => NodeFS.writeFileSync(path, content)),
-      },
-      this.filePath,
-      this.maxFiles,
-    );
-    this.needsRecovery = Effect.runSync(
-      this.rotation.recover.pipe(
-        Effect.orElseSucceed(() => false),
-        Effect.map((ready) => !ready),
-      ),
-    );
-    if (!this.needsRecovery) this.pruneOverflowBackups();
-    this.currentSize = this.readCurrentSize();
-  }
-
-  write(chunk: string | Buffer): void {
-    const buffer = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-    if (buffer.length === 0) return;
-
-    try {
-      if (this.needsRecovery) {
-        if (this.runRotation(this.rotation.recover)) this.pruneOverflowBackups();
-        this.currentSize = this.readCurrentSize();
-      }
-      if (
-        !this.needsRecovery &&
-        this.currentSize > 0 &&
-        this.currentSize + buffer.length > this.maxBytes
-      ) {
-        this.runRotation(this.rotation.rotate);
-        this.currentSize = this.readCurrentSize();
-      }
-
-      NodeFS.appendFileSync(this.filePath, buffer);
-      this.currentSize += buffer.length;
-    } catch (cause) {
-      if (isRotatingFileSinkError(cause)) {
-        throw cause;
-      }
-      if (this.throwOnError) {
-        throw new RotatingFileSinkError({
-          operation: "write",
-          filePath: this.filePath,
-          cause,
-        });
-      }
-      this.currentSize = this.readCurrentSize();
-    }
-  }
-
-  private runRotation(operation: typeof this.rotation.rotate): boolean {
-    try {
-      const ready = Effect.runSync(operation);
-      this.needsRecovery = !ready;
-      return ready;
-    } catch (cause) {
-      this.needsRecovery = true;
-      if (this.throwOnError) {
-        if (isRotatingFileSinkError(cause)) throw cause;
-        throw new RotatingFileSinkError({
-          operation: "rotate",
-          filePath: this.filePath,
-          cause,
-        });
-      }
-      return false;
-    }
-  }
-
-  private pruneOverflowBackups(): void {
-    try {
-      const dir = NodePath.dirname(this.filePath);
-      const baseName = NodePath.basename(this.filePath);
-      for (const entry of NodeFS.readdirSync(dir)) {
-        if (!entry.startsWith(`${baseName}.`)) continue;
-        const suffixText = entry.slice(baseName.length + 1);
-        const suffix = Number(suffixText);
-        if (!Number.isInteger(suffix) || String(suffix) !== suffixText || suffix <= this.maxFiles)
-          continue;
-        NodeFS.rmSync(NodePath.join(dir, entry), { force: true });
-      }
-    } catch (cause) {
-      if (this.throwOnError) {
-        throw new RotatingFileSinkError({
-          operation: "prune",
-          filePath: this.filePath,
-          cause,
-        });
-      }
-    }
-  }
-
-  private readCurrentSize(): number {
-    try {
-      return NodeFS.statSync(this.filePath).size;
-    } catch (cause) {
-      if (isFileNotFoundError(cause)) {
-        return 0;
-      }
-      throw new RotatingFileSinkError({
-        operation: "read",
-        filePath: this.filePath,
-        cause,
-      });
-    }
-  }
-}
+/**
+ * Lets a finalizer wait for its last writes, but not for a disk that never answers. A sink's write cannot be
+ * interrupted, so it has to run in a detached fiber whose `Fiber.await` is passed here.
+ */
+export const awaitLastWrites = <E, R>(log: string, writes: Effect.Effect<unknown, E, R>) =>
+  writes.pipe(
+    Effect.timeoutOption("10 seconds"),
+    Effect.flatMap(
+      Option.match({
+        onNone: () => Effect.logWarning("Stopped without the last log lines", { log }),
+        onSome: () => Effect.void,
+      }),
+    ),
+  );
 
 export const makeAsyncRotatingFileSink = Effect.fnUntraced(function* (
-  options: Omit<RotatingFileSinkOptions, "throwOnError">,
+  options: RotatingFileSinkOptions,
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;

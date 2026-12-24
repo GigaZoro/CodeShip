@@ -74,6 +74,19 @@ export class AzureDevOpsCliRateLimitError extends Schema.TaggedError<AzureDevOps
   }
 }
 
+export class AzureDevOpsCliTimeoutError extends Schema.TaggedError<AzureDevOpsCliTimeoutError>()(
+  "AzureDevOpsCliTimeoutError",
+  azureDevOpsCommandErrorFields,
+) {
+  get detail(): string {
+    return "Azure DevOps did not answer in time. Try again.";
+  }
+
+  override get message(): string {
+    return `Azure DevOps CLI failed in ${this.operation}: ${this.detail}`;
+  }
+}
+
 export class AzureDevOpsPullRequestNotFoundError extends Schema.TaggedError<AzureDevOpsPullRequestNotFoundError>()(
   "AzureDevOpsPullRequestNotFoundError",
   // No cause when the reference holds no pull request number and az never runs.
@@ -119,6 +132,10 @@ export class AzureDevOpsCommandFailedError extends Schema.TaggedError<AzureDevOp
       cause.cause.reason.syscall !== "chdir"
     ) {
       return new AzureDevOpsCliUnavailableError(fields);
+    }
+
+    if (cause._tag === "VcsProcessTimeoutError") {
+      return new AzureDevOpsCliTimeoutError(fields);
     }
 
     if (cause._tag === "VcsProcessExitError") {
@@ -202,6 +219,7 @@ export const AzureDevOpsCliError = Schema.Union([
   AzureDevOpsCliUnavailableError,
   AzureDevOpsCliAuthenticationError,
   AzureDevOpsCliRateLimitError,
+  AzureDevOpsCliTimeoutError,
   AzureDevOpsPullRequestNotFoundError,
   AzureDevOpsCommandFailedError,
   AzureDevOpsPullRequestListDecodeError,
@@ -223,6 +241,7 @@ export class AzureDevOpsCli extends Context.Service<
       readonly cwd: string;
       readonly args: ReadonlyArray<string>;
       readonly timeoutMs?: number;
+      readonly totalTimeoutMs?: number;
       readonly maxOutputBytes?: number;
       /** The remote T3 selected; without one, the checkout's primary remote scopes the command. */
       readonly remoteUrl?: string;
@@ -582,6 +601,7 @@ export const make = Effect.gen(function* () {
           classifyFailure: classifyAzFailure,
           notFoundDetail: "Pull request not found.",
           timeoutMs: input.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+          ...(input.totalTimeoutMs === undefined ? {} : { totalTimeoutMs: input.totalTimeoutMs }),
           ...(input.maxOutputBytes === undefined ? {} : { maxOutputBytes: input.maxOutputBytes }),
         })
         .pipe(

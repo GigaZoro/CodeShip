@@ -1,7 +1,7 @@
 const GIB = 1024 ** 3;
-const RESERVED_BYTES = 4 * GIB;
-const BYTES_PER_SEAT = 4 * GIB;
-const CORES_PER_SEAT = 2;
+const RESERVED_BYTES = 6 * GIB;
+const BYTES_PER_SEAT = 2 * GIB;
+const CORES_PER_SEAT = 1;
 
 export function deriveMachineBudget(totalMemoryBytes: number, cores: number, rawOverride?: string) {
   const memorySeats = Math.max(0, Math.floor((totalMemoryBytes - RESERVED_BYTES) / BYTES_PER_SEAT));

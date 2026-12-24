@@ -20,6 +20,7 @@ import {
   type OrchestrationV2AppThread,
   isListedThreadLineage,
 } from "@t3tools/contracts/orchestrationV2";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Arr from "effect/Array";
 import * as Cause from "effect/Cause";
@@ -271,7 +272,11 @@ const make = Effect.gen(function* () {
         },
       ];
     });
-    return { detail: analyzeThread({ ...read, turns }), settledKey: read.thread.settledAt };
+    const shellReading = { powerShell: yield* HostProcess.isWindows };
+    return {
+      detail: analyzeThread({ ...read, turns, shellReading }),
+      settledKey: read.thread.settledAt,
+    };
   });
 
   /**

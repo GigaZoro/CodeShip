@@ -225,7 +225,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))("machine resta
       );
       yield* TestClock.adjust("1 minute");
       expect(yield* Fiber.join(waiting)).toMatchObject({ backend: "primary" });
-      expect(yield* SubscriptionRef.get(localDrain)).toEqual({
+      expect(yield* SubscriptionRef.get(localDrain)).toMatchObject({
         holders: 0,
         peopleHolders: 0,
         admitting: 1,

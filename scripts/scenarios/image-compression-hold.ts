@@ -49,6 +49,18 @@ export const holdImageCompression = (browser: Browser) =>
     };
 
     const decode = window.createImageBitmap.bind(window);
+    // Keep attachment compression on the main thread so the createImageBitmap hold below sees it.
+    const NativeWorker = window.Worker;
+    if (typeof NativeWorker === "function") {
+      window.Worker = new Proxy(NativeWorker, {
+        construct(target, args: [string | URL, WorkerOptions?], newTarget) {
+          if (String(args[0]).includes("imageCompression.worker")) {
+            throw new Error("Image compression worker disabled for scenario hold");
+          }
+          return Reflect.construct(target, args, newTarget);
+        },
+      });
+    }
     window.createImageBitmap = ((source: ImageBitmapSource, ...rest: [ImageBitmapOptions?]) =>
       track(async () => {
         // Only attachment compression decodes with an orientation; placeholder thumbnails do not.

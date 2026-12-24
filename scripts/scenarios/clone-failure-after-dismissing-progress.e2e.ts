@@ -11,6 +11,9 @@ import * as Stream from "effect/Stream";
 import { T3_HOME } from "../e2e.config.ts";
 import { rpcClient, runPromise, test, WEB } from "./t3.ts";
 
+// Running progress stays in the activity log until Git has been silent for 20 seconds.
+const STALLED = { timeout: 45_000 };
+
 test(
   "Dismissing clone progress leaves the later failure notification visible",
   WEB,
@@ -68,7 +71,7 @@ test(
       const progress = toastTitle(`Cloning ${name}`);
       const failure = toastTitle(`Failed to clone ${name}`);
 
-      await progress.waitFor();
+      await progress.waitFor(STALLED);
       await dismiss(`Cloning ${name}`);
 
       response.writeHead(404).end();
@@ -102,7 +105,7 @@ test(
       );
       await expect(retry.applied).toBe(true);
       const retryResponse = await retryRequest.promise;
-      await expect(progress).toBeVisible();
+      await expect(progress).toBeVisible(STALLED);
       retryResponse.writeHead(404).end();
       await expect(failure).toBeVisible();
     } finally {

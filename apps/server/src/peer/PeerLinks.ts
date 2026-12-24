@@ -8,6 +8,7 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type {
   ExecutionEnvironmentCapabilities,
   ExecutionEnvironmentDescriptor,
+  ExecutionEnvironmentPlatform,
 } from "@t3tools/contracts/environment";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
 import {
@@ -111,6 +112,8 @@ export interface ResolvedPeerLink {
   readonly serverVersion: string;
   /** What the peer said it can do when it answered. */
   readonly capabilities: ExecutionEnvironmentCapabilities;
+  /** The host OS and architecture the peer reported when it answered. */
+  readonly platform?: ExecutionEnvironmentPlatform;
 }
 
 /** What a link's session is called in the peer's Connections, before this environment's label. */
@@ -795,6 +798,7 @@ const make = Effect.gen(function* () {
       ...(yield* withLabel(link, peer.label)),
       status: "reachable",
       ...(peer.bootId !== undefined && { bootId: peer.bootId }),
+      platform: peer.platform,
     };
   });
   // In memory: what this version could not read, so a restart, usually onto another version,
@@ -983,6 +987,7 @@ const make = Effect.gen(function* () {
         token: new TextDecoder().decode(stored.value),
         serverVersion: peer.serverVersion,
         capabilities: peer.capabilities,
+        platform: peer.platform,
       };
     },
   );

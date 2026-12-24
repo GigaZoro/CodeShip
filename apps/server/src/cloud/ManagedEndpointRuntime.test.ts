@@ -18,6 +18,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
@@ -30,6 +31,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedEndpointRuntime from "./ManagedEndpointRuntime.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as RelayClientLedger from "./RelayClientLedger.ts";
 
 const layerRelayClientAvailable = Layer.succeed(
@@ -838,6 +840,40 @@ describe("CloudManagedEndpointRuntime", () => {
     }),
   );
 
+  it.effect("stops the server even when the disk never finishes a tunnel log line", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const writing = yield* Deferred.make<void>();
+      const fixture = yield* makeTransportSpawner();
+      const scope = yield* Scope.make();
+      const context = yield* Layer.build(
+        ManagedEndpointRuntime.layer.pipe(
+          Layer.provide(
+            Layer.succeed(FileSystem.FileSystem, {
+              ...fs,
+              writeFile: (path, ...rest) =>
+                path.endsWith(ManagedEndpointRuntime.RELAY_CLIENT_LOG_FILE)
+                  ? Deferred.succeed(writing, undefined).pipe(Effect.andThen(Effect.never))
+                  : fs.writeFile(path, ...rest),
+            }),
+          ),
+          Layer.provide(runtimeDependencies(fixture.spawner)),
+        ),
+      ).pipe(Scope.provide(scope));
+      const runtime = yield* Effect.service(
+        ManagedEndpointRuntime.CloudManagedEndpointRuntime,
+      ).pipe(Effect.provide(context));
+      yield* runtime.applyConfig(tunnelConfig);
+      yield* Deferred.await(writing);
+
+      const stopping = yield* Scope.close(scope, Exit.void).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* TestClock.adjust("10 seconds");
+      yield* Fiber.join(stopping);
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
   it.effect("keeps redacted connector logs bounded even when rotation fails", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -851,6 +887,7 @@ describe("CloudManagedEndpointRuntime", () => {
           yield* fs.writeFileString(`${logPath}.2/blocked`, "blocks rotation");
           yield* fs.writeFileString(logPath, existingLog);
         }
+        const calls = yield* recordSyncDiskCalls(logPath);
         const warnings: unknown[] = [];
         const logger = Logger.make(({ message }) => {
           if (Array.isArray(message) && message[0] === "Relay client log unavailable") {
@@ -876,6 +913,7 @@ describe("CloudManagedEndpointRuntime", () => {
           );
         }).pipe(Effect.scoped, Effect.withLogger(logger));
 
+        expect(calls).toEqual([]);
         const log = yield* fs.readFileString(logPath);
         if (rotationBlocked) {
           expect(log.length).toBe(existingLog.length);

@@ -201,7 +201,8 @@ export function MicrophoneTest({
         size="sm"
         variant="outline"
         aria-label={t("Stop recording")}
-        disabled={phase !== "recording"}
+        // aria-disabled keeps keyboard focus here while the microphone opens.
+        aria-disabled={phase !== "recording" || undefined}
         onClick={() => {
           const recorder = capture.current?.recorder;
           if (recorder && recorder.state !== "inactive") recorder.stop();

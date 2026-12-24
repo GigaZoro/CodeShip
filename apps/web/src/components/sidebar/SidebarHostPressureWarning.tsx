@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import {
   type EnvironmentId,
   type HostPressure,
@@ -225,8 +226,11 @@ function HostPressureAgentRow(props: {
   const thread = useThreadShell(threadRef);
   const forceStop = useForceStopThread(props.environmentId);
   const name =
-    thread?.title ??
-    (threadId === null ? t("{agent} (shared)", { agent: props.agent.agent }) : props.agent.agent);
+    thread !== null
+      ? threadDisplayTitle(thread)
+      : threadId === null
+        ? t("{agent} (shared)", { agent: props.agent.agent })
+        : props.agent.agent;
   return (
     <li className="flex min-w-0 items-center gap-2 text-xs">
       {threadRef === null ? (

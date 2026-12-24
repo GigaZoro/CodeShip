@@ -17,6 +17,7 @@ const {
     parseRemoteHosts,
     probeRemoteHost,
     shellQuote,
+    sshProgram,
     validateRemoteDir,
     validateRemoteHost,
   },
@@ -122,6 +123,15 @@ test("AB#7668: CLI flag parsing, input validation, SSH option safety, and quotin
   assert.equal(sshArgs[separatorIndex + 2], "echo hi");
   assert.ok(sshArgs.includes("BatchMode=yes"));
 
+  // Windows starts its own client by path, so Git's on PATH is never taken; other systems use PATH.
+  const windowsSsh = "C:\\Windows\\System32\\OpenSSH\\ssh.exe";
+  const env = { SystemRoot: "C:\\Windows" };
+  const only = (file) => (asked) => asked === file;
+  assert.equal(sshProgram({ platform: "win32", env, exists: only(windowsSsh) }), windowsSsh);
+  assert.equal(sshProgram({ platform: "win32", env, exists: () => false }), "ssh");
+  assert.equal(sshProgram({ platform: "win32", env: {}, exists: () => true }), "ssh");
+  assert.equal(sshProgram({ platform: "linux", env, exists: () => true }), "ssh");
+
   // Origin URL normalization treats HTTPS and SSH URLs for the same repo as equal.
   assert.equal(
     normalizeOriginUrl("https://github.com/GigaZoro/CodeShip.git"),
@@ -218,9 +228,9 @@ test("AB#7668: T3_LANDING_REMOTE_HOST/DIR env defaults, --local override, and in
     assert.ok(cmd.includes("exec node .github/scripts/landing-turn.cjs"));
     assert.ok(cmd.includes("CHILD_PID=$!"));
     assert.ok(cmd.includes(shellQuote("echo 'safe $VAR'")));
-    // AB#11766: its cleanup waits out another worktree's packed-refs lock before it gives up a temporary ref.
-    assert.match(cmd, /-c core\.packedRefsTimeout=[1-9]\d* branch -D /);
-    assert.match(cmd, /-c core\.packedRefsTimeout=[1-9]\d* update-ref -d /);
+    // AB#9100: the run gives up its temporary refs through the cleanup module, which waits out a packed-refs lock.
+    assert.match(cmd, /CLEANUP_PAYLOAD" one /);
+    assert.equal(cmd.includes("branch -D"), false);
 
     // buildRemoteLandCommand rejects missing/empty remoteDir and malformed stagingRef values.
     for (const badDir of [undefined, null, "", "   "]) {

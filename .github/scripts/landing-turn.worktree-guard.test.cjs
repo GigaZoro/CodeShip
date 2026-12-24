@@ -16,7 +16,7 @@ const {
   worktreeLockPath,
 } = require("./worktree-lock.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");
-const { QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
+const { QUEUE_PREFIX, WINDOWS_ONLY } = require("./landing-turn.env.testkit.cjs");
 const {
   foreignGit,
   gitReportsSymrefUpdates,
@@ -24,9 +24,6 @@ const {
   setupGatedRepo,
 } = require("./landing-turn.repo.testkit.cjs");
 const { readLandings } = require("./landing-turn.records.testkit.cjs");
-
-// oxlint-disable-next-line t3code/no-global-process-runtime -- a plain node test, with no Effect runtime
-const WINDOWS_ONLY = { skip: process.platform !== "win32" };
 
 test("AB#7681: worktree active-landing lock tracks HEAD across rebase, blocks concurrent landers, and cleans up on every exit path", async () => {
   const { root, origin, git, clone, commit } = setup();
@@ -922,7 +919,7 @@ test(
         [
           "-NoProfile",
           "-Command",
-          `$f = [IO.File]::Open('${file}', 'Open', 'Read', 'Read'); 'held'; Start-Sleep -Milliseconds 400; $f.Close()`,
+          `$f = [IO.File]::Open('${file}', 'Open', 'Read', 'Read'); 'held'; Start-Sleep -Milliseconds 3000; $f.Close()`,
         ],
         { stdio: ["ignore", "pipe", "inherit"] },
       );
@@ -932,10 +929,13 @@ test(
         holder.on("exit", () => reject(new Error("the holder exited before it held the file")));
       });
 
-      writeJsonAtomic(file, { head: "next" });
+      try {
+        writeJsonAtomic(file, { head: "next" });
+      } finally {
+        await exited;
+      }
       assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { head: "next" });
       assert.deepEqual(fs.readdirSync(root), [WORKTREE_LOCK_FILE]);
-      await exited;
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }

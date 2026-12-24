@@ -118,6 +118,7 @@ describe("Windows stall diagnostics", () => {
       "Windows checks",
       ...shards((shard) => `Windows ${shard}/8`),
       ...shards((shard) => `Server ${shard}`),
+      "Upgrade under load",
       "Web",
       "Other packages",
     ]);

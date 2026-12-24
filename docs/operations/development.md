@@ -47,7 +47,9 @@ file that imports a changed file. The walk goes no further into production code,
 replay suites and the service built on a changed module run, but not every test that loads the server.
 It runs exactly those files, and one that its package's config leaves out passes, as
 `vp test run --passWithNoTests` would. It also runs the checks that read other files: the agent context budget when the server is
-affected, and React Compiler coverage for only the changed web and mobile files. It maps
+affected, and React Compiler coverage for only the changed web and mobile files.
+Except on Windows, it runs the web scenarios a change edits, and some of those it can break by editing a step they share or by adding a label ([Scenarios](../internals/15_testing.md#scenarios)).
+It maps
 files to packages with [ci-changes.cjs](../../.github/scripts/ci-changes.cjs), as CI does. It
 compares against the closest merge base with any remote's `main`, so a fork whose `main` lags
 upstream still compares against upstream, or with a ref you pass. Before any check it installs
@@ -174,6 +176,7 @@ on Windows for every push to `main`, because the push gate runs it only on the m
 `check:changed` runs only the tests a change selects, so
 [windows-suite-fork.yml](../../.github/workflows/windows-suite-fork.yml) also runs every package's
 tests on Windows after each push to `main`, which catches a test that a landing left red there.
+Its Upgrade under load job is the only run of the test that updates and crashes a real server mid-turn.
 Its Other packages job also checks that related chats can release and resume a shared checkout.
 Run `vp run prove:family-release` from `scripts` to repeat the check with a disposable server and repository.
 For a change to desktop packaging, the same run also calls
@@ -354,6 +357,7 @@ single-quote tilde paths locally (for example `--remote-dir '~/CodeShip'`) so th
 Precedence is `--local` > `--remote` > `T3_LANDING_REMOTE_HOST` > `git config --get t3.landingRemoteHost` for hosts, and `--remote-dir` > `T3_LANDING_REMOTE_DIR` > `git config --get t3.landingRemoteDir` for the remote checkout path.
 Remote targets must be POSIX SSH hosts (Linux or macOS, not Windows PowerShell or `cmd.exe`), and any candidate matching the current machine (by hostname, short hostname, or loopback) is skipped automatically;
 if all candidates match the current machine, the lander logs that and lands locally without probing SSH.
+On Windows the lander starts the SSH client that comes with Windows, whichever shell runs it: the one that comes with Git cuts long remote commands short.
 Pass `--local` to force local landing when `T3_LANDING_REMOTE_HOST` or `t3.landingRemoteHost` is set (`--local` cannot be combined with `--remote`).
 After running the same local worktree cleanliness checks first, the lander probes every remaining candidate host concurrently over batch-mode SSH,
 checks that its checkout matches this repository's `origin`, and picks the reachable host with the lowest normalized 1-minute load (`load1 / cpus`, preferring known load and preserving list order on ties).
@@ -366,15 +370,22 @@ Use the list to coordinate overlapping changes, especially when two branches are
 Once a host is selected, it pushes `HEAD` to a unique staging ref under `refs/heads/landing-staging/`,
 runs `landing-turn.cjs land --local` (with `--finalize` forwarded and `T3_LANDING_REMOTE_HOST` / `T3_LANDING_REMOTE_DIR` cleared
 so remote git config can never recurse) in a temporary remote git worktree without touching the remote host's main checkout,
-always removes both the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
+cleans up the temporary worktree and the staging ref on `origin`, and syncs the local branch to the landed commit if the local worktree stayed clean and at the original commit.
 The remote landing runs detached under `nohup`, with its output and exit code in a run folder (`$TMPDIR/t3-remote-land-<id>`) on the host, so a dropped SSH session does not end it:
 the lander reconnects with backoff and resumes the output from the bytes it already has, and a stopped lander stops the remote run.
-Later launches on the host sweep run folders older than two days, in case a lander never came back for one.
+A finished or failed run removes its own worktree, branch and temporary refs, including a commit its own rebase made, which the worker records in the run folder.
+Later landings on the host clean up abandoned remote worktrees and their temporary refs, preserving active, locked or unrecognized checkouts and any branch holding a commit the run did not make.
+A run whose own cleanup failed keeps its run folder, and a later landing on the host finishes the cleanup.
+The sweep names each of this clone's runs it has kept for over two days and says why it kept it.
+Logs left behind after a disconnect remain available for two days.
 Once remote execution has started, a remote check failure, conflict, or lost connection never falls back to local landing so two landers cannot race on the same change.
 The worktree's Git folder remembers the run until the lander knows how it ended,
 so a landing run again after its lander died, or was stopped while the run outlived the stop, follows that run again (`reattached: true`) instead of starting another.
 It starts afresh only once the host says the run ended without landing and main lacks the change.
 When the lander cannot reach the run again for about a quarter of an hour, or the run died without an exit code, and main does not hold the change, it reports `remote-disconnected`: land again later to follow the same run.
+If the run exits without reporting a result (`remote-failed`), inspect its output for the cause.
+To land on this machine after either outcome, first confirm the remote run has stopped and fetch `origin/main`.
+The remote run rebases before it pushes, so retry with `land --local` only if `git cherry origin/main HEAD` still lists a commit with `+` and the problem is specific to the host.
 
 ## Desktop artifacts
 

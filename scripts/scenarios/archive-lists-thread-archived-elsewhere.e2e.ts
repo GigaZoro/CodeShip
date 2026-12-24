@@ -103,7 +103,8 @@ test(
 
       await runPromise(archiveOverMcp(app.baseUrl ?? "", thread.threadId));
 
-      await expect(screen.getByRole("button", "Unarchive Archived elsewhere")).toBeVisible();
+      await expect(screen.getByRole("link", "Archived elsewhere", { exact: true })).toBeVisible();
+      await expect(screen.getByRole("button", "Unarchive", { exact: true })).toBeVisible();
       await app.screenshot("archived-list");
     } finally {
       await runPromise(settings.restore);

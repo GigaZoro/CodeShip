@@ -56,7 +56,11 @@ import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./AccountRouting.ts";
-import { limitFailoverCommand, limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import {
+  limitFailoverCommand,
+  limitRecoveryCommand,
+  resetResumeCommand,
+} from "./LimitRecoveryDecision.ts";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -2095,22 +2099,16 @@ for (const scenario of [
           }
           return;
         }
-        // Exhaustion happens after enqueue. The thread-local case precedes its global record.
+        // Exhaustion happens after enqueue. The store reads it from the failure that limits the thread.
         const manualRelease =
           scenario.endsWith("-after-failure") ||
           scenario.startsWith("stop-then-") ||
           scenario === "released-run-fails-again";
         const refusedAt = DateTime.formatIso(now);
-        if (
-          scenario !== "thread-limit" &&
-          scenario !== "owed-continuation" &&
-          !scenario.startsWith("null-reset-after-work") &&
-          scenario !== "null-reset-six-hours"
-        ) {
-          recordedLimits.set(modelSelection.instanceId, [
-            { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })) },
-          ]);
-        }
+        const resetAt = scenario.startsWith("null-reset")
+          ? null
+          : DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+        recordedLimits.set(modelSelection.instanceId, [{ refusedAt, resetAt }]);
         if (scenario === "near-reset") {
           recordedLimits.set(modelSelection.instanceId, [
             { refusedAt, resetAt: DateTime.formatIso(DateTime.add(now, { minutes: 4 })) },
@@ -2262,9 +2260,6 @@ for (const scenario of [
                 : scenario.startsWith("provider-failure") || manualRelease
                   ? "provider_error"
                   : "usage_limit";
-          const resetAt = scenario.startsWith("null-reset")
-            ? null
-            : DateTime.formatIso(DateTime.add(now, { hours: 1 }));
           yield* eventSink.write({
             events: [
               ...(scenario === "restart-no-item" || scenario === "restart-interrupted"
@@ -2427,7 +2422,10 @@ for (const scenario of [
             const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
             yield* recovery.reconcile("startup");
             yield* orchestrator.resumeQueuedRuns;
-            yield* TestClock.adjust("7 hours");
+            yield* TestClock.adjust("4 hours");
+            const held = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(held.runs.find((run) => run.id === queued.id)?.status, "queued");
+            yield* TestClock.adjust("3 hours");
           } else if (manualRelease) {
             const readQueued = Effect.map(orchestrator.getThreadProjection(threadId), (view) =>
               view.runs.find((item) => item.id === queued.id),
@@ -2563,8 +2561,12 @@ for (const scenario of [
           assert.isTrue(started?.queueHeldByRepoCap);
           return;
         }
+        // An unknown reset holds the account five hours, so it has room before the other one's six.
         const expected =
-          scenario === "repo-cap-disabled" || scenario === "switch-off" || scenario === "near-reset"
+          scenario === "repo-cap-disabled" ||
+          scenario === "switch-off" ||
+          scenario === "near-reset" ||
+          scenario.endsWith("six-hours")
             ? modelSelection.instanceId
             : alternateInstanceId;
         assert.equal(started?.status, "starting");
@@ -16275,17 +16277,19 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each([
-    { text: "Rebase onto main", restarts: 2, resent: true },
+    { text: "Rebase onto main", restarts: 2, resent: true, thread: "restart-unconfirmed-2" },
     // A /goal reaches the provider verbatim, so an unconfirmed one is not replayed.
-    { text: "/goal Ship the release", restarts: 1, resent: false },
+    { text: "/goal Ship the release", restarts: 1, resent: false, thread: "restart-unconfirmed-1" },
+    // A second copy of an incident fix prompt could start a second fix on the same incident.
+    { text: "Fix the incident", restarts: 1, resent: false, thread: "incident-fix:9688:1" },
   ] as const)(
     "keeps the doubt about a message the restart may have sent: %j",
-    ({ text, restarts, resent }) =>
+    ({ text, restarts, resent, thread }) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
         const eventSink = yield* EventSink.EventSinkV2;
-        const threadId = ThreadId.make(`restart-unconfirmed-${restarts}`);
+        const threadId = ThreadId.make(thread);
         yield* orchestrator.dispatch({
           type: "thread.create",
           createdBy: "user",
@@ -22241,3 +22245,806 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
     }),
   );
 });
+
+// regression: AB#14880 usage-limited chats with queued runs, unattended wake-ups, Auto failover, and stale limitRecovery
+{
+  const claudeModel = "claude-opus-5-5";
+  const claudeSelection: ModelSelection = { instanceId: claudeInstanceId, model: claudeModel };
+  const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
+  const makeProviders = (
+    now: DateTime.Utc,
+    codexFree: boolean,
+    codexAlternateFree: boolean,
+    claudeFree: boolean,
+  ): ServerProvider[] => {
+    const farReset = DateTime.formatIso(DateTime.add(now, { days: 5 }));
+    return [
+      {
+        instanceId: modelSelection.instanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+        checkedAt: DateTime.formatIso(now),
+        models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
+        usageLimits: {
+          checkedAt: DateTime.formatIso(now),
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: codexFree ? 10 : 100,
+              resetsAt: farReset,
+            },
+          ],
+        },
+        slashCommands: [],
+        skills: [],
+      },
+      {
+        instanceId: alternateInstanceId,
+        driver,
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+        checkedAt: DateTime.formatIso(now),
+        models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
+        usageLimits: {
+          checkedAt: DateTime.formatIso(now),
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: codexAlternateFree ? 10 : 100,
+              resetsAt: farReset,
+            },
+          ],
+        },
+        slashCommands: [],
+        skills: [],
+      },
+      {
+        instanceId: claudeInstanceId,
+        driver: claudeDriver,
+        enabled: true,
+        installed: true,
+        version: null,
+        status: "ready",
+        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+        checkedAt: DateTime.formatIso(now),
+        models: [
+          {
+            slug: claudeModel,
+            name: "Claude Opus 5.5",
+            isCustom: false,
+            capabilities: null,
+          },
+        ],
+        usageLimits: {
+          checkedAt: DateTime.formatIso(now),
+          windows: [
+            {
+              id: "weekly",
+              kind: "weekly",
+              label: "Weekly",
+              usedPercent: claudeFree ? 18 : 100,
+              resetsAt: farReset,
+            },
+          ],
+        },
+        slashCommands: [],
+        skills: [],
+      },
+    ];
+  };
+  let codexHasRoom = false;
+  let codexAlternateHasRoom = false;
+  let claudeHasRoom = true;
+  // Accounts whose workspace funding the registry has a recent reading for.
+  let fundingRead = true;
+  const fundingProbes: Array<ProviderInstanceId> = [];
+  const routingLayer = accountRoutingLayer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest({
+          failoverLimitedThreads: true,
+          autoResumeLimitedThreads: true,
+          providerInstanceFailoverOrder: [
+            modelSelection.instanceId,
+            alternateInstanceId,
+            claudeInstanceId,
+          ],
+          providerInstances: {
+            [modelSelection.instanceId]: { driver, enabled: true },
+            [alternateInstanceId]: { driver, enabled: true },
+            [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+          },
+        }).pipe(Layer.orDie),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.map(DateTime.now, (now) =>
+            makeProviders(now, codexHasRoom, codexAlternateHasRoom, claudeHasRoom),
+          ),
+          observedWorkspaceFunding: () => Effect.sync(() => (fundingRead ? "included" : "unknown")),
+          fundingForWorkspace: ({ provider }) =>
+            Effect.sync(() => {
+              fundingProbes.push(provider.instanceId);
+              fundingRead = true;
+              return "included";
+            }),
+        }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(recordedLimits),
+          getAutoRoutingConstraints: () => Effect.undefined,
+          getRunsUnderwayOn: () => Effect.succeed([]),
+          getLimitRecoveryCandidates: () => Effect.succeed([]),
+          getThreadShell: (id) =>
+            Effect.succeed({
+              id,
+              projectId: ProjectId.make(`${id}:project`),
+              worktreePath: process.cwd(),
+              runtimeMode: "full-access",
+              modelSelection,
+              lastErrorClass: "usage_limit",
+            } as never),
+          getThreadRecords: () =>
+            Effect.succeed({ thread: {}, runs: [{ status: "queued", modelSelection }] } as never),
+        }),
+        Layer.mock(ProviderMcp.ProviderMcp)({
+          listLoaded: () => Effect.succeedNone,
+          discover: () => Effect.succeedNone,
+        }),
+      ),
+    ),
+  );
+  it.layer(layerTest.pipe(Layer.provide(routingLayer)))(
+    "usage-limit failover, queued wake-ups, Auto routing with queued runs, and limitRecovery lifecycle (AB#14880)",
+    (it) => {
+      const setupLimitedThread = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        options: {
+          readonly queueUserMessage?: boolean;
+          /** A notification the provider buffered while the turn ran. */
+          readonly queueProviderWake?: boolean;
+          readonly snooze?: boolean;
+          /** The provider named no reset, so nothing arms a resume. */
+          readonly unknownReset?: boolean;
+          readonly switching?: boolean;
+        } = {},
+      ) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* settings.updateSettings({
+          failoverLimitedThreads: options.switching !== false,
+          autoResumeLimitedThreads: true,
+          providerInstanceFailoverOrder: [
+            modelSelection.instanceId,
+            alternateInstanceId,
+            claudeInstanceId,
+          ],
+          providerInstances: {
+            [modelSelection.instanceId]: { driver, enabled: true },
+            [alternateInstanceId]: { driver, enabled: true },
+            [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+          },
+        });
+        const projectId = ProjectId.make(`${threadId}:project`);
+        yield* seedProject({
+          projectId,
+          title: "Checkout",
+          workspaceRoot: `${process.cwd()}/src`,
+          defaultModelSelection: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          createdBy: "user",
+          creationSource: "web",
+          projectId,
+          title: "Limited thread",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:run1`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:run1`),
+          text: "First turn",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        if (options.queueUserMessage) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:queued1`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued1`),
+            text: "Queued user message",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            modelSelection,
+            dispatchMode: { type: "queue_after_active" },
+          });
+        }
+        if (options.queueProviderWake) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:provider-wake`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:provider-wake`),
+            text: "Background command completed.",
+            notification: {
+              source: { kind: "background_task" },
+              outcome: "completed",
+              summary: "Command finished",
+            },
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "provider",
+          });
+        }
+        const initial = yield* orchestrator.getThreadProjection(threadId);
+        const failedRun = initial.runs[0]!;
+        const queuedRun = initial.runs[1];
+        const now = yield* DateTime.now;
+        const resetAt = DateTime.formatIso(DateTime.add(now, { days: 5 }));
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:limit-error`),
+              type: "turn-item.updated",
+              threadId,
+              runId: failedRun.id,
+              nodeId: failedRun.rootNodeId!,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`${threadId}:limit-error`),
+                type: "error",
+                threadId,
+                runId: failedRun.id,
+                nodeId: failedRun.rootNodeId!,
+                providerThreadId: failedRun.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 2,
+                status: "failed",
+                title: "Usage limit",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                failure: {
+                  class: "usage_limit",
+                  resetAt: options.unknownReset === true ? null : resetAt,
+                  message: "Usage limit reached",
+                  code: "chatgpt_usage_limit",
+                  retryable: null,
+                },
+              },
+            },
+            {
+              id: EventId.make(`${threadId}:limit-failed`),
+              type: "run.updated",
+              threadId,
+              runId: failedRun.id,
+              providerInstanceId: modelSelection.instanceId,
+              occurredAt: now,
+              payload: {
+                ...failedRun,
+                status: "failed",
+                startedAt: now,
+                completedAt: now,
+              },
+            },
+          ],
+        });
+        if (options.unknownReset !== true)
+          yield* orchestrator.autoArmLimitRecovery({
+            commandId: CommandId.make(`${threadId}:arm`),
+            threadId,
+            limitRecovery: {
+              runId: failedRun.id,
+              resetAt,
+              autoResume: true,
+              snooze: options.snooze === true,
+            },
+          });
+        return { failedRun, queuedRun, resetAt };
+      });
+
+      const wakeUp = Effect.fnUntraced(function* (threadId: ThreadId) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:wake`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:wake`),
+          text: "Background command completed.",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "completed",
+            summary: "Command finished",
+          },
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        });
+        return yield* wakeRunOf(threadId);
+      });
+      const wakeRunOf = Effect.fnUntraced(function* (threadId: ThreadId) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        return (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+          (run) => run.userMessageId === MessageId.make(`${threadId}:wake`),
+        );
+      });
+
+      it.effect(
+        "accepts Auto failover and Auto user sends with autoRoutePreviousRunId when queued runs sit behind a usage-limit failure, and rejects genuinely stale concurrent routes",
+        () =>
+          Effect.gen(function* () {
+            codexAlternateHasRoom = false;
+            claudeHasRoom = false;
+            recordedLimits.clear();
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make("ab14880:auto-with-queue");
+            const { failedRun, queuedRun } = yield* setupLimitedThread(threadId, {
+              queueUserMessage: true,
+            });
+            assert.isDefined(queuedRun);
+
+            // Toggling Auto ON on the same provider keeps limitRecovery armed for UsageLimitRecoveryWorker.
+            yield* orchestrator.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make(`${threadId}:enable-auto`),
+              threadId,
+              modelSelection: { ...modelSelection, quotaAwareAuto: true },
+            });
+            const afterAutoOn = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(afterAutoOn.thread.limitRecovery?.runId, failedRun.id);
+            assert.isTrue(afterAutoOn.thread.limitRecovery?.autoResume);
+
+            // Shell presents failedRun as latestRunId while exposing queuedRun as tailRunId for strict Auto CAS.
+            const shell = yield* orchestrator.getThreadShell(threadId);
+            assert.equal(shell?.latestRunId, failedRun.id);
+            assert.equal(shell?.tailRunId, queuedRun.id);
+            const previousRunId = shell?.tailRunId ?? shell?.latestRunId;
+            assert.equal(previousRunId, queuedRun.id);
+
+            const claudeAutoRoute = {
+              ...autoDecision,
+              driver: claudeDriver,
+              selection: claudeSelection,
+            };
+            // Append a second queued run while shell.latestRunId stays pinned on failedRun.
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`${threadId}:second-queued`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:second-queued`),
+              modelSelection,
+              text: "Second queued Codex message",
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              createdBy: "user",
+              creationSource: "web",
+            });
+            const afterSecondQueue = yield* orchestrator.getThreadShell(threadId);
+            assert.equal(afterSecondQueue?.latestRunId, failedRun.id);
+            assert.isNotNull(afterSecondQueue?.tailRunId);
+            assert.notEqual(afterSecondQueue?.tailRunId, queuedRun.id);
+            claudeHasRoom = true;
+
+            // A racing concurrent Auto dispatch carrying the now-stale previousRunId (queuedRun.id)
+            // fails strict CAS even though shell.latestRunId is still pinned on failedRun.
+            const staleRaceExit = yield* orchestrator
+              .dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`${threadId}:racing-stale-auto`),
+                threadId,
+                messageId: MessageId.make(`${threadId}:racing-stale-auto`),
+                scheduledTaskId: ScheduledTaskId.make("sched:ab14880-race"),
+                routingConstraints: { excludeVendorFamily: "openai" },
+                modelSelection: claudeSelection,
+                requestedModelSelection: { ...claudeSelection, quotaAwareAuto: true },
+                autoRoute: claudeAutoRoute,
+                autoRoutePreviousRunId: previousRunId!,
+                text: "Racing stale Auto send",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "agent",
+                creationSource: "server",
+              })
+              .pipe(Effect.exit);
+            assert.isTrue(Exit.isFailure(staleRaceExit));
+
+            // Fresh Auto failover using the current shell.tailRunId moves immediately to Claude and clears limitRecovery.
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`${threadId}:auto-failover`),
+              threadId,
+              messageId: MessageId.make(
+                `limit-failover:${threadId}:${failedRun.id}:${claudeInstanceId}`,
+              ),
+              automaticContinuationOfRunId: failedRun.id,
+              manualContinuationOfRunId: failedRun.id,
+              modelSelection: claudeSelection,
+              requestedModelSelection: { ...claudeSelection, quotaAwareAuto: true },
+              autoRoute: claudeAutoRoute,
+              autoRoutePreviousRunId: afterSecondQueue!.tailRunId!,
+              text: "Continue where you left off.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "user",
+              creationSource: "server",
+            });
+
+            const moved = yield* orchestrator.getThreadProjection(threadId);
+            const failoverRun = moved.runs.find(
+              (run) =>
+                run.userMessageId ===
+                MessageId.make(`limit-failover:${threadId}:${failedRun.id}:${claudeInstanceId}`),
+            );
+            assert.equal(failoverRun?.status, "starting");
+            assert.equal(failoverRun?.providerInstanceId, claudeInstanceId);
+            assert.isNull(moved.thread.limitRecovery);
+
+            // A constrained Auto route naming a stale run is rejected.
+            const staleExit = yield* orchestrator
+              .dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make(`${threadId}:stale-auto`),
+                threadId,
+                messageId: MessageId.make(`${threadId}:stale-auto`),
+                scheduledTaskId: ScheduledTaskId.make("sched:ab14880"),
+                routingConstraints: { excludeVendorFamily: "openai" },
+                modelSelection: claudeSelection,
+                requestedModelSelection: { ...claudeSelection, quotaAwareAuto: true },
+                autoRoute: claudeAutoRoute,
+                autoRoutePreviousRunId: failedRun.id,
+                text: "Stale constrained send",
+                attachments: [],
+                dispatchMode: { type: "start_immediately" },
+                createdBy: "agent",
+                creationSource: "server",
+              })
+              .pipe(Effect.exit);
+            assert.isTrue(Exit.isFailure(staleExit));
+          }),
+      );
+
+      it.effect(
+        "routes queued user messages off an unrecoverable pinned Codex stop onto a free alternate provider and clears stale limitRecovery",
+        () =>
+          Effect.gen(function* () {
+            codexAlternateHasRoom = false;
+            claudeHasRoom = false;
+            recordedLimits.clear();
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make("ab14880:queued-cross-provider");
+            const { queuedRun } = yield* setupLimitedThread(threadId, {
+              queueUserMessage: true,
+              snooze: true,
+            });
+            assert.isDefined(queuedRun);
+            const whileWaiting = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(
+              whileWaiting.runs.find((run) => run.id === queuedRun.id)?.status,
+              "queued",
+            );
+            assert.isNotNull(whileWaiting.thread.limitRecovery);
+            assert.isNotNull(whileWaiting.thread.snoozedUntil);
+
+            // Once Claude has room, queued work moves off the unrecoverable Codex stop and clears stale recovery.
+            claudeHasRoom = true;
+            yield* orchestrator.resumeQueuedRuns;
+            const after = yield* orchestrator.getThreadProjection(threadId);
+            const started = after.runs.find((run) => run.id === queuedRun.id);
+            assert.equal(started?.status, "starting");
+            assert.equal(started?.providerInstanceId, claudeInstanceId);
+            assert.equal(started?.crossProviderFailoverFrom, modelSelection.instanceId);
+            assert.isNull(after.thread.limitRecovery);
+            assert.isNull(after.thread.snoozedUntil);
+          }),
+      );
+
+      it.effect(
+        "routes unattended command wake-ups on an idle usage-limited thread via queue admission: moves to a free provider when stopped run cannot recover now, holds behind an owed continuation when a same-driver sibling has room",
+        () =>
+          Effect.gen(function* () {
+            recordedLimits.clear();
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+
+            // Case 1: both Codex accounts exhausted for 5 days, Claude free -> wake-up fails over to Claude.
+            codexAlternateHasRoom = false;
+            claudeHasRoom = true;
+            const failoverThreadId = ThreadId.make("ab14880:wakeup-failover");
+            yield* setupLimitedThread(failoverThreadId);
+            yield* wakeUp(failoverThreadId);
+            const afterFailover = yield* orchestrator.getThreadProjection(failoverThreadId);
+            const wakeRun = afterFailover.runs.find(
+              (run) => run.userMessageId === MessageId.make(`${failoverThreadId}:wake`),
+            );
+            assert.equal(wakeRun?.status, "starting");
+            assert.equal(wakeRun?.providerInstanceId, claudeInstanceId);
+            assert.isNull(afterFailover.thread.limitRecovery);
+
+            // Case 2: same-driver Codex sibling has room -> wake-up waits behind the owed continuation instead of slamming into Codex.
+            codexAlternateHasRoom = true;
+            const owedThreadId = ThreadId.make("ab14880:wakeup-owed");
+            yield* setupLimitedThread(owedThreadId);
+            yield* wakeUp(owedThreadId);
+            const afterOwed = yield* orchestrator.getThreadProjection(owedThreadId);
+            const heldWake = afterOwed.runs.find(
+              (run) => run.userMessageId === MessageId.make(`${owedThreadId}:wake`),
+            );
+            assert.equal(heldWake?.status, "queued");
+            assert.isTrue(heldWake?.queueWaitingForQuota);
+          }),
+      );
+
+      it.effect(
+        "holds a wake-up until another account's workspace funding is read, then starts it there without the usual retry wait",
+        () =>
+          Effect.gen(function* () {
+            recordedLimits.clear();
+            codexAlternateHasRoom = false;
+            claudeHasRoom = true;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make("ab14880:unread-funding");
+            yield* setupLimitedThread(threadId);
+            fundingRead = false;
+            fundingProbes.length = 0;
+            yield* wakeUp(threadId);
+            const held = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.userMessageId === MessageId.make(`${threadId}:wake`),
+            );
+            // Nothing advances the clock here: the first proof starts the queue at once.
+            const started = yield* (yield* EventSink.EventSinkV2)
+              .stream({ threadId, afterSequence: 0, eventType: "run.updated" })
+              .pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "run.updated" &&
+                    event.payload.id === held?.id &&
+                    event.payload.status === "starting",
+                ),
+                Stream.runHead,
+                Effect.map(Option.getOrThrow),
+              );
+            assert.equal(started.event.providerInstanceId, claudeInstanceId);
+            assert.deepEqual(fundingProbes, [claudeInstanceId]);
+          }).pipe(Effect.ensuring(Effect.sync(() => void (fundingRead = true)))),
+      );
+
+      it.effect(
+        "clears armed limitRecovery and limit-owned snooze on manual provider switch while preserving it on genuine reset-time recovery",
+        () =>
+          Effect.gen(function* () {
+            codexAlternateHasRoom = false;
+            claudeHasRoom = true;
+            recordedLimits.clear();
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+
+            const switchedThreadId = ThreadId.make("ab14880:manual-switch-clears");
+            yield* setupLimitedThread(switchedThreadId, { snooze: true });
+            yield* orchestrator.dispatch({
+              type: "provider.switch",
+              commandId: CommandId.make(`${switchedThreadId}:switch`),
+              threadId: switchedThreadId,
+              modelSelection: claudeSelection,
+            });
+            const switched = yield* orchestrator.getThreadProjection(switchedThreadId);
+            assert.equal(switched.thread.providerInstanceId, claudeInstanceId);
+            assert.isNull(switched.thread.limitRecovery);
+            assert.isNull(switched.thread.snoozedUntil);
+
+            // Genuine usageLimitContinuationOfRunId keeps limitRecovery for summarizeWhileAway.
+            const resumedThreadId = ThreadId.make("ab14880:reset-resume-keeps");
+            const { failedRun, resetAt } = yield* setupLimitedThread(resumedThreadId);
+            const armed = yield* orchestrator.getThreadProjection(resumedThreadId);
+            yield* TestClock.setTime(Date.parse(resetAt) + 1_000);
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`${resumedThreadId}:resume`),
+              threadId: resumedThreadId,
+              messageId: MessageId.make(`${resumedThreadId}:resume`),
+              usageLimitContinuationOfRunId: failedRun.id,
+              usageLimitRecoveryRequestId: armed.thread.limitRecovery!.requestId,
+              text: "Continue where you left off.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+              createdBy: "agent",
+              creationSource: "server",
+            });
+            const resumed = yield* orchestrator.getThreadProjection(resumedThreadId);
+            assert.equal(resumed.thread.limitRecovery?.runId, failedRun.id);
+            assert.isTrue(resumed.thread.limitRecovery?.autoResume);
+          }),
+      );
+
+      it.effect.each([
+        {
+          state: "the person cancelled its resume and the reset passed",
+          id: "declined",
+          setup: {},
+          decline: true,
+          wait: "5 days",
+        },
+        {
+          state: "no reset was reported and only this account can run it",
+          id: "unknown-reset",
+          setup: { unknownReset: true },
+          decline: false,
+          wait: "6 hours",
+        },
+        {
+          state: "account switching is off and no reset was reported",
+          id: "resume-only",
+          setup: { unknownReset: true, switching: false },
+          decline: false,
+          wait: "6 hours",
+        },
+        {
+          state: "account switching is off and the message was queued before the stop",
+          id: "resume-only-message",
+          setup: { unknownReset: true, switching: false, queueUserMessage: true },
+          decline: false,
+          wait: "6 hours",
+        },
+        {
+          state: "account switching is off and the person cancelled its resume",
+          id: "resume-only-declined",
+          setup: { switching: false },
+          decline: true,
+          wait: "5 days",
+        },
+        {
+          state:
+            "its provider buffered the notification, and only another provider has room before",
+          id: "provider-wake",
+          setup: { unknownReset: true, queueProviderWake: true },
+          decline: false,
+          wait: "6 hours",
+        },
+      ] as const)(
+        "starts queued work on the chat's own account once it has room: $state",
+        (scenario) =>
+          Effect.gen(function* () {
+            recordedLimits.clear();
+            codexHasRoom = false;
+            codexAlternateHasRoom = false;
+            claudeHasRoom = scenario.id === "provider-wake";
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make(`ab14880:own-room-${scenario.id}`);
+            const { failedRun, queuedRun, resetAt } = yield* setupLimitedThread(
+              threadId,
+              scenario.setup,
+            );
+            if (scenario.decline)
+              yield* orchestrator.dispatch({
+                type: "thread.metadata.update",
+                commandId: CommandId.make(`${threadId}:decline`),
+                threadId,
+                limitRecovery: { runId: failedRun.id, resetAt, autoResume: false, snooze: false },
+              });
+
+            const waiting = queuedRun ?? (yield* wakeUp(threadId));
+            assert.isDefined(waiting);
+            const current = Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) =>
+              runs.find((run) => run.id === waiting.id),
+            );
+
+            yield* TestClock.adjust(scenario.wait);
+            yield* TestClock.adjust("1 minute");
+            yield* orchestrator.resumeQueuedRuns;
+            assert.equal((yield* current)?.status, "queued");
+            codexHasRoom = true;
+            yield* orchestrator.resumeQueuedRuns;
+            const started = yield* current;
+            assert.equal(started?.status, "starting");
+            assert.equal(started?.providerInstanceId, modelSelection.instanceId);
+          }).pipe(Effect.ensuring(Effect.sync(() => void (codexHasRoom = false)))),
+      );
+
+      it.effect.each(["accepted", "rejected"] as const)(
+        "starts queued work after a reset whose resume was already answered: %s",
+        (status) =>
+          Effect.gen(function* () {
+            recordedLimits.clear();
+            codexHasRoom = false;
+            codexAlternateHasRoom = false;
+            claudeHasRoom = false;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const store = yield* ProjectionStore.ProjectionStoreV2;
+            const threadId = ThreadId.make(`ab14880:spent-resume-${status}`);
+            const { resetAt } = yield* setupLimitedThread(threadId);
+            const waiting = yield* wakeUp(threadId);
+            assert.equal(waiting?.status, "queued");
+            const [candidate] = yield* store.getLimitRecoveryCandidates({
+              failedThreadId: threadId,
+              now: yield* DateTime.now,
+              autoResume: true,
+              snooze: false,
+              waiting: true,
+            });
+            const resume = resetResumeCommand(candidate!, Date.parse(resetAt));
+            assert.equal(resume?.type, "message.dispatch");
+            if (resume?.type !== "message.dispatch") return;
+            // Before the reset a resume is stale: it is answered without starting anything.
+            const answer = yield* orchestrator
+              .dispatch(
+                status === "accepted"
+                  ? resume
+                  : {
+                      type: "queued-run.start",
+                      commandId: resume.commandId,
+                      threadId,
+                      runId: RunId.make("run:missing"),
+                    },
+              )
+              .pipe(Effect.exit);
+            assert.equal(Exit.isSuccess(answer), status === "accepted");
+
+            yield* TestClock.setTime(Date.parse(resetAt) + 60_000);
+            codexHasRoom = true;
+            yield* orchestrator.resumeQueuedRuns;
+            const started = yield* wakeRunOf(threadId);
+            assert.equal(started?.status, "starting");
+            assert.equal(started?.providerInstanceId, modelSelection.instanceId);
+          }).pipe(Effect.ensuring(Effect.sync(() => void (codexHasRoom = false)))),
+      );
+
+      it.effect(
+        "keeps a cancelled resume cancelled when the chat leaves its account and returns",
+        () =>
+          Effect.gen(function* () {
+            recordedLimits.clear();
+            codexAlternateHasRoom = false;
+            claudeHasRoom = true;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make("ab14880:decline-survives-switch");
+            const { failedRun, resetAt } = yield* setupLimitedThread(threadId);
+            yield* orchestrator.dispatch({
+              type: "thread.metadata.update",
+              commandId: CommandId.make(`${threadId}:decline`),
+              threadId,
+              limitRecovery: { runId: failedRun.id, resetAt, autoResume: false, snooze: false },
+            });
+            for (const [step, selection] of [
+              ["away", claudeSelection],
+              ["back", modelSelection],
+            ] as const)
+              yield* orchestrator.dispatch({
+                type: "provider.switch",
+                commandId: CommandId.make(`${threadId}:${step}`),
+                threadId,
+                modelSelection: selection,
+              });
+            const { thread } = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(thread.providerInstanceId, modelSelection.instanceId);
+            assert.equal(thread.limitRecovery?.runId, failedRun.id);
+            assert.isFalse(thread.limitRecovery?.autoResume);
+          }),
+      );
+    },
+  );
+}

@@ -5,15 +5,10 @@ import * as NodeUtil from "node:util";
 
 import ts from "typescript-legacy";
 
+import { I18N_SOURCE_DIRS, collectSourceMessages, literalText } from "./lib/i18n-messages.ts";
+
 export const NEEDS_RUN_SKIP_EXIT_CODE = 10;
 
-export const DEFAULT_SOURCE_DIRS = [
-  "apps/web/src",
-  "apps/mobile/src",
-  "apps/desktop/src",
-  "packages/client-runtime/src",
-  "packages/shared/src",
-];
 export const DEFAULT_LOCALES_DIR = "packages/client-runtime/src/i18n/locales";
 export const DEFAULT_GLOSSARY_PATH = ".agents/skills/translate-ui/glossary.md";
 
@@ -57,92 +52,10 @@ export function parseI18nGateArgs(argv) {
     needsRun: values["needs-run"],
     cwd: values.cwd ? NodePath.resolve(values.cwd) : process.cwd(),
     localesDir: values["locales-dir"] ?? DEFAULT_LOCALES_DIR,
-    sourceDirs: values["source-dir"]?.length ? values["source-dir"] : DEFAULT_SOURCE_DIRS,
+    sourceDirs: values["source-dir"]?.length ? values["source-dir"] : I18N_SOURCE_DIRS,
     sourceLocale: values["source-locale"] ?? null,
     glossaryPath: values.glossary ?? DEFAULT_GLOSSARY_PATH,
   };
-}
-
-function listSourceFiles(dir) {
-  if (!NodeFS.existsSync(dir)) return [];
-  const files = [];
-  for (const entry of NodeFS.readdirSync(dir, { withFileTypes: true })) {
-    const fullPath = NodePath.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (entry.name !== "node_modules" && entry.name !== "locales") {
-        files.push(...listSourceFiles(fullPath));
-      }
-    } else if (/\.tsx?$/.test(entry.name) && !/\.(test|spec|bench)\.tsx?$/.test(entry.name)) {
-      files.push(fullPath);
-    }
-  }
-  return files;
-}
-
-function literalText(node) {
-  if (!node) return undefined;
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-    return node.text;
-  }
-  if (ts.isParenthesizedExpression(node)) {
-    return literalText(node.expression);
-  }
-  return undefined;
-}
-
-function literalTexts(node) {
-  if (!node) return [];
-  if (ts.isParenthesizedExpression(node)) return literalTexts(node.expression);
-  if (ts.isConditionalExpression(node)) {
-    return [...literalTexts(node.whenTrue), ...literalTexts(node.whenFalse)];
-  }
-  const text = literalText(node);
-  return text === undefined ? [] : [text];
-}
-
-export function collectSourceMessages(root, sourceDirs = DEFAULT_SOURCE_DIRS) {
-  const messages = new Map();
-  const add = (key, file, plural, one) => {
-    const existing = messages.get(key);
-    if (existing) {
-      existing.files.add(file);
-    } else {
-      messages.set(key, {
-        plural,
-        ...(one === undefined ? {} : { one }),
-        files: new Set([file]),
-      });
-    }
-  };
-
-  for (const dir of sourceDirs) {
-    const absDir = NodePath.isAbsolute(dir) ? dir : NodePath.join(root, dir);
-    for (const filePath of listSourceFiles(absDir)) {
-      const text = NodeFS.readFileSync(filePath, "utf8");
-      if (!/\b(?:t|tx|tn|msg)\(/.test(text)) continue;
-      const relFile = NodePath.relative(root, filePath).replaceAll("\\", "/");
-      const source = ts.createSourceFile(filePath, text, ts.ScriptTarget.Latest, false);
-      const visit = (node) => {
-        if (ts.isCallExpression(node) && ts.isIdentifier(node.expression)) {
-          const name = node.expression.text;
-          if (name === "t" || name === "tx" || name === "msg") {
-            for (const key of literalTexts(node.arguments[0])) {
-              add(key, relFile, false);
-            }
-          } else if (name === "tn") {
-            const one = literalText(node.arguments[1]);
-            const other = literalText(node.arguments[2]);
-            if (one !== undefined && other !== undefined) {
-              add(other, relFile, true, one);
-            }
-          }
-        }
-        ts.forEachChild(node, visit);
-      };
-      visit(source);
-    }
-  }
-  return messages;
 }
 
 function propertyNameText(nameNode) {
@@ -315,7 +228,7 @@ function pluralCategoriesForLocale(locale) {
 export function checkI18nParity({
   cwd = process.cwd(),
   localesDir = DEFAULT_LOCALES_DIR,
-  sourceDirs = DEFAULT_SOURCE_DIRS,
+  sourceDirs = I18N_SOURCE_DIRS,
   sourceLocale = null,
   glossaryPath = DEFAULT_GLOSSARY_PATH,
 } = {}) {

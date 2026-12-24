@@ -431,6 +431,10 @@
       "types": "./src/state/threadActivityAnnouncement.ts",
       "default": "./src/state/threadActivityAnnouncement.ts"
     },
+    "./state/side-chat-title": {
+      "types": "./src/state/sideChatTitle.ts",
+      "default": "./src/state/sideChatTitle.ts"
+    },
     "./state/subagent-display": {
       "types": "./src/state/subagentDisplay.ts",
       "default": "./src/state/subagentDisplay.ts"
@@ -884,8 +888,7 @@
     "@zip.js/zip.js": "2.25.0",
     "effect": "catalog:",
     "jszip": "3.10.1",
-    "three": "0.180.0",
-    "unbash": "^5.0.0"
+    "three": "0.180.0"
   },
   "devDependencies": {
     "@effect/vitest": "catalog:",

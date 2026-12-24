@@ -76,7 +76,10 @@ it("closes a hovered tooltip when the combobox list scrolls under a stationary p
   await using screen = await render(
     <Combobox>
       <ComboboxTrigger>Projects</ComboboxTrigger>
-      <ComboboxPopup render={<TooltipScrollDismissArea holdPositionOnExit />}>
+      <ComboboxPopup
+        aria-label="Search projects"
+        render={<TooltipScrollDismissArea holdPositionOnExit />}
+      >
         <ComboboxSearchInput aria-label="Search projects" />
         <ComboboxList>
           <ComboboxItem value="project">

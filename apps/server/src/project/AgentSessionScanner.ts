@@ -17,7 +17,6 @@ import {
   resolveProviderInstanceEnabled,
 } from "@t3tools/contracts/settings";
 import * as NodeOS from "node:os";
-import * as NodeSqlite from "node:sqlite";
 import * as NodeZlib from "node:zlib";
 
 import * as Clock from "effect/Clock";
@@ -32,11 +31,13 @@ import * as Path from "effect/Path";
 import * as Pull from "effect/Pull";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
 import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import { isBareGitConfig, parseOriginUrlFromGitConfig } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { normalizeProjectPathForComparison } from "@t3tools/shared/path";
 import { repositoryPathFromRemoteUrl } from "@t3tools/source-control-core/server/SourceControlProvider";
 
@@ -68,24 +69,18 @@ class TranscriptParseError extends Schema.TaggedError<TranscriptParseError>()(
   }
 }
 
-class CodexStateReadError extends Schema.TaggedError<CodexStateReadError>()("CodexStateReadError", {
-  databasePath: Schema.String,
-  cause: Schema.Defect(),
-}) {
-  override get message(): string {
-    return `Could not read Codex projects from ${this.databasePath}.`;
-  }
-}
 const METADATA_READ_BYTES = 8 * 1024;
 const MAX_TRANSCRIPT_SCAN_BYTES = 1024 * 1024;
 const MAX_CODEX_SESSION_INDEX_BYTES = 1024 * 1024;
 const MAX_CODEX_PROJECT_ROOT_ROWS = 100_000;
 
-const MAX_TRANSCRIPTS_PER_SOURCE = 5000;
-
-const MAX_DISCOVERY_OPERATIONS_PER_SOURCE = MAX_TRANSCRIPTS_PER_SOURCE * 4;
+/** Tests set a small one, so that outgrowing it does not take thousands of files. */
+export const MaxTranscriptsPerSource = Context.Reference<number>(
+  "t3/project/AgentSessionScanner/MaxTranscriptsPerSource",
+  { defaultValue: () => 5000 },
+);
+const OPERATIONS_PER_TRANSCRIPT = 4;
 const MAX_METADATA_BYTES_PER_SOURCE = 64 * 1024 * 1024;
-const MAX_METADATA_OPERATIONS_PER_SOURCE = MAX_TRANSCRIPTS_PER_SOURCE * 4;
 const MAX_METADATA_RECORDS_PER_SOURCE = 100_000;
 const MAX_METADATA_RECORDS_PER_TRANSCRIPT = 1_000;
 const RECENT_THREAD_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
@@ -320,16 +315,19 @@ function splitOperationBudget(budget: number, count: number): Array<number> {
   );
 }
 
-function selectMetadataTranscripts(transcripts: ReadonlyArray<TranscriptCandidate>) {
+function selectMetadataTranscripts(
+  transcripts: ReadonlyArray<TranscriptCandidate>,
+  maxTranscripts: number,
+) {
   const selected: Array<TranscriptCandidate> = [];
   let pending = Array.from(
     Map.groupBy(transcripts, (transcript) => transcript.providerInstanceId).values(),
     (entries) => entries.values(),
   );
-  while (pending.length > 0 && selected.length < MAX_TRANSCRIPTS_PER_SOURCE) {
+  while (pending.length > 0 && selected.length < maxTranscripts) {
     const nextRound: typeof pending = [];
     for (const iterator of pending) {
-      if (selected.length === MAX_TRANSCRIPTS_PER_SOURCE) break;
+      if (selected.length === maxTranscripts) break;
       const next = iterator.next();
       if (next.done) continue;
       selected.push(next.value);
@@ -999,6 +997,8 @@ function sameTranscriptFile(left: TranscriptIdentity, right: TranscriptIdentity)
 
 /** @public */
 export const make = Effect.gen(function* () {
+  const maxTranscripts = yield* MaxTranscriptsPerSource;
+  const maxOperations = maxTranscripts * OPERATIONS_PER_TRANSCRIPT;
   const fileSystem = yield* FileSystem.FileSystem;
   const processRunner = yield* ProcessRunner.ProcessRunner;
   // Concurrent client imports must not hold multiple selected-history budgets.
@@ -1704,34 +1704,33 @@ export const make = Effect.gen(function* () {
     homePath: string,
   ) {
     const rootsByThread = new Map<string, Array<string>>();
-    const databasePath = path.join(homePath, CODEX_STATE_DATABASE);
-    return yield* Effect.try({
-      try: () => {
-        const database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-        try {
-          database.exec("PRAGMA busy_timeout = 100");
-          const rows = database
-            .prepare(
-              `SELECT threads.id AS id, project_roots.path AS path
-               FROM threads JOIN project_roots ON project_roots.project_id = threads.project_id
-               ORDER BY threads.rowid DESC, project_roots.position LIMIT ?`,
-            )
-            .all(MAX_CODEX_PROJECT_ROOT_ROWS);
-          for (const { id, path: root } of rows) {
-            if (typeof id !== "string" || typeof root !== "string" || root.trim().length === 0) {
-              continue;
-            }
-            const roots = rootsByThread.get(id);
-            if (roots === undefined) rootsByThread.set(id, [root]);
-            else roots.push(root);
-          }
-          return rootsByThread;
-        } finally {
-          database.close();
+    return yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`PRAGMA busy_timeout = 100`;
+      const rows = yield* sql<{ readonly id: unknown; readonly path: unknown }>`
+        SELECT threads.id AS id, project_roots.path AS path
+        FROM threads JOIN project_roots ON project_roots.project_id = threads.project_id
+        ORDER BY threads.rowid DESC, project_roots.position LIMIT ${MAX_CODEX_PROJECT_ROOT_ROWS}`;
+      for (const { id, path: root } of rows) {
+        if (typeof id !== "string" || typeof root !== "string" || root.trim().length === 0) {
+          continue;
         }
-      },
-      catch: (cause) => new CodexStateReadError({ databasePath, cause }),
-    }).pipe(Effect.orElseSucceed((): ReadonlyMap<string, ReadonlyArray<string>> => new Map()));
+        const roots = rootsByThread.get(id);
+        if (roots === undefined) rootsByThread.set(id, [root]);
+        else roots.push(root);
+      }
+      return rootsByThread;
+    }).pipe(
+      // With a reader worker alone the client still opens the file once on the server's thread.
+      Effect.provide(
+        NodeSqliteClient.layer({
+          filename: path.join(homePath, CODEX_STATE_DATABASE),
+          readonly: true,
+          writerWorker: true,
+        }),
+      ),
+      Effect.orElseSucceed((): ReadonlyMap<string, ReadonlyArray<string>> => new Map()),
+    );
   });
 
   // Only chats left in a scratch folder, such as Codex's, take their project's root; T3's own stay excluded.
@@ -2065,7 +2064,7 @@ export const make = Effect.gen(function* () {
           : source === "codex"
             ? discoverCodexTranscripts
             : discoverPiTranscripts;
-      const shares = splitOperationBudget(MAX_DISCOVERY_OPERATIONS_PER_SOURCE, homes.length);
+      const shares = splitOperationBudget(maxOperations, homes.length);
       const discovered: Array<{
         readonly transcripts: ReadonlyArray<TranscriptCandidate>;
         readonly truncated: boolean;
@@ -2083,8 +2082,7 @@ export const make = Effect.gen(function* () {
       // Each takes an even split of what is still unused; a pass in which no home finishes spends
       // it all, so every repeat has fewer starved homes.
       let unused =
-        MAX_DISCOVERY_OPERATIONS_PER_SOURCE -
-        discovered.reduce((total, result) => total + result.operationsUsed, 0);
+        maxOperations - discovered.reduce((total, result) => total + result.operationsUsed, 0);
       let starved = discovered.flatMap((result, index) => (result.truncated ? [index] : []));
       while (unused > 0 && starved.length > 0) {
         for (const [position, index] of starved.entries()) {
@@ -2107,13 +2105,13 @@ export const make = Effect.gen(function* () {
         (left, right) =>
           right.mtimeMs - left.mtimeMs || left.filePath.localeCompare(right.filePath),
       );
-      if (transcriptCandidates.length > MAX_TRANSCRIPTS_PER_SOURCE) {
+      if (transcriptCandidates.length > maxTranscripts) {
         truncated = true;
       }
-      const selectedTranscripts = selectMetadataTranscripts(transcriptCandidates);
+      const selectedTranscripts = selectMetadataTranscripts(transcriptCandidates, maxTranscripts);
       const metadataBudget: MetadataReadBudget = {
         bytesRemaining: MAX_METADATA_BYTES_PER_SOURCE,
-        operationsRemaining: MAX_METADATA_OPERATIONS_PER_SOURCE,
+        operationsRemaining: maxOperations,
         recordsRemaining: MAX_METADATA_RECORDS_PER_SOURCE,
         truncated: false,
       };

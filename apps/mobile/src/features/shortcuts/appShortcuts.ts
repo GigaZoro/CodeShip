@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import type { Action } from "expo-quick-actions";
 import type { NavigationState } from "@react-navigation/native";
 import { EnvironmentId, ThreadId, type ScopedThreadRef } from "@t3tools/contracts";
@@ -60,7 +61,7 @@ export function activeThreadRef(state: NavigationState): ScopedThreadRef | null 
 }
 
 function threadShortcutLabel(thread: RecentThreadShortcut): string {
-  const title = thread.title.trim();
+  const title = threadDisplayTitle({ title: thread.title, lineage: thread }).trim();
   return title.length > 0 ? title : t("Thread");
 }
 
@@ -86,15 +87,20 @@ export function withRecentThreadShortcut(
     (thread) =>
       thread.environmentId === opened.environmentId && thread.threadId === opened.threadId,
   );
-  const title = opened.title.trim().length > 0 ? opened.title : (existing?.title ?? opened.title);
-  if (current[0] === existing && existing !== undefined && existing.title === title) {
+  const named = opened.title.trim().length > 0 ? opened : (existing ?? opened);
+  if (
+    current[0] === existing &&
+    existing !== undefined &&
+    existing.title === named.title &&
+    existing.sideChat === named.sideChat
+  ) {
     return current;
   }
 
-  return [
-    { environmentId: opened.environmentId, threadId: opened.threadId, title },
-    ...current.filter((thread) => thread !== existing),
-  ].slice(0, MAX_RECENT_THREAD_SHORTCUTS);
+  return [named, ...current.filter((thread) => thread !== existing)].slice(
+    0,
+    MAX_RECENT_THREAD_SHORTCUTS,
+  );
 }
 
 /** iOS has no recent threads, and takes SF Symbols where Android takes the app icon. */

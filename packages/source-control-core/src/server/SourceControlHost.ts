@@ -28,6 +28,8 @@ export interface SourceControlProcessInput {
   readonly env?: NodeJS.ProcessEnv;
   readonly allowNonZeroExit?: boolean;
   readonly timeoutMs?: number;
+  /** Bounds the wait for a process slot and the run together; `timeoutMs` starts at the spawn. */
+  readonly totalTimeoutMs?: number;
   readonly maxOutputBytes?: number;
   readonly outputMode?: "error" | "truncate" | undefined;
   readonly appendTruncationMarker?: boolean;

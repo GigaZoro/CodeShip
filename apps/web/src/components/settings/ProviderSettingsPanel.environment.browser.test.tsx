@@ -313,7 +313,9 @@ describe("EnvironmentProviderSettings routing", () => {
       const rename = async (slug: string, name: string) => {
         await userEvent.click(screen.getByRole("button", { name: `Edit ${slug}`, exact: true }));
         await userEvent.fill(
-          screen.getByRole("textbox", { name: "Display name", exact: true }),
+          screen
+            .getByRole("group", { name: `Edit ${slug}`, exact: true })
+            .getByRole("textbox", { name: "Display name", exact: true }),
           name,
         );
         await userEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
@@ -367,7 +369,9 @@ describe("EnvironmentProviderSettings routing", () => {
       .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Still offline"))));
     await using screen = await render(panel({ targetInstanceId: customId }));
     await screen.getByRole("button", { name: "Edit model-a", exact: true }).click();
-    const displayName = screen.getByRole("textbox", { name: "Display name", exact: true });
+    const displayName = screen
+      .getByRole("group", { name: /^Edit model-/ })
+      .getByRole("textbox", { name: "Display name", exact: true });
     await userEvent.fill(displayName, "Entered A");
     const save = screen.getByRole("button", { name: "Save", exact: true });
     await save.click();
@@ -503,6 +507,8 @@ describe("EnvironmentProviderSettings account email", () => {
     for (const animation of button.getAnimations()) animation.finish();
     await expect.element(toggle).toHaveTextContent(email);
 
+    // At its real length the blur can end before a busy machine runs the next line.
+    button.style.transitionDuration = "3600s";
     await act(() => button.click());
     const blur = button
       .getAnimations()
@@ -510,7 +516,6 @@ describe("EnvironmentProviderSettings account email", () => {
         (animation) =>
           animation instanceof CSSTransition && animation.transitionProperty === "filter",
       )!;
-    blur.pause();
     expect(button.textContent).toBe(email);
 
     await act(() => blur.finish());

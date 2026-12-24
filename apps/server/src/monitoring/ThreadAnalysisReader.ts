@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { toolNonExecutionKindSql } from "../failures/ledger.ts";
 import type {
   AnalysisAttempt,
   AnalysisItem,
@@ -269,6 +270,7 @@ export const readThreadAnalysis = Effect.fn("ThreadAnalysisReader.readThreadAnal
     readonly output_indicates_failure: number | null;
     readonly monitor: number | null;
     readonly failure_class: string | null;
+    readonly tool_non_execution_kind: string | null;
     readonly file_name: string | null;
     readonly to_model: string | null;
     readonly stop_reason: string | null;
@@ -282,11 +284,12 @@ export const readThreadAnalysis = Effect.fn("ThreadAnalysisReader.readThreadAnal
       json_extract(payload_json, '$.outputIndicatesFailure') AS output_indicates_failure,
       json_extract(payload_json, '$.monitor') AS monitor,
       json_extract(payload_json, '$.failure.class') AS failure_class,
+      ${sql.literal(toolNonExecutionKindSql)} AS tool_non_execution_kind,
       json_extract(payload_json, '$.fileName') AS file_name,
       json_extract(payload_json, '$.toModel') AS to_model,
       CASE WHEN type IN ('run_interrupt_request', 'run_interrupt_result')
         THEN json_extract(payload_json, '$.message') END AS stop_reason
-    FROM orchestration_v2_projection_turn_items
+    FROM orchestration_v2_projection_turn_items i
     WHERE thread_id = ${threadId} AND type IN ${sql.in(TURN_ITEM_TYPES)}
     ORDER BY ordinal, turn_item_id
   `;
@@ -302,6 +305,7 @@ export const readThreadAnalysis = Effect.fn("ThreadAnalysisReader.readThreadAnal
     outputIndicatesFailure: item.output_indicates_failure === 1,
     monitor: item.monitor === 1,
     failureClass: item.failure_class,
+    toolNonExecutionKind: item.tool_non_execution_kind,
     fileName: item.file_name,
     toModel: item.to_model,
     stopReason: item.stop_reason,

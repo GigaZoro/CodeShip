@@ -20,12 +20,14 @@ import type {
 import type { OrchestrationV2ProviderFailureClass } from "@t3tools/contracts/orchestrationV2";
 import { FORCE_STOP_REASON, USER_STOP_REASON } from "../orchestration-v2/runInterruptResult.ts";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { gitSubcommand } from "@t3tools/shared/git";
 import { redactSensitiveText } from "@t3tools/shared/redaction";
+import { readShellScript, SHELLS, type ShellReading } from "@t3tools/shared/shellScript";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 
 /** Bump when the analysis changes, so stored analyses are made again. */
-export const ANALYZER_VERSION = 8;
+export const ANALYZER_VERSION = 10;
 
 const USAGE_LIMIT: OrchestrationV2ProviderFailureClass = "usage_limit";
 const PERSON_STOP_REASONS: ReadonlySet<string> = new Set([USER_STOP_REASON, FORCE_STOP_REASON]);
@@ -107,6 +109,7 @@ export interface AnalysisItem {
   readonly outputIndicatesFailure: boolean;
   readonly monitor: boolean;
   readonly failureClass: string | null;
+  readonly toolNonExecutionKind: string | null;
   readonly fileName: string | null;
   readonly toModel: string | null;
   /** A stop request's reason; only `PERSON_STOP_REASONS` mean a person stopped the run. */
@@ -159,6 +162,8 @@ export interface ThreadAnalysisInput {
   readonly subagents: ReadonlyArray<AnalysisSubagent>;
   /** Times the chat was reopened after its first settle. */
   readonly reopens: number;
+  /** How to read the shell commands of this machine. */
+  readonly shellReading?: ShellReading;
 }
 
 export const MINUTE_MS = 60_000;
@@ -190,7 +195,8 @@ const TOOL_ITEM_TYPES: ReadonlySet<string> = new Set(["dynamic_tool", "file_sear
 const ROUTINE_PHASES: ReadonlySet<MonitoringCommandPhase> = new Set(["inspect", "git"]);
 
 // Commands arrive capped in length, so a wrapper, quote or heredoc may run to the end of the text.
-const WRAPPER_PATTERN = /^(?:\/(?:usr\/)?bin\/)?(?:ba|z)?sh\s+-l?c\s+(['"])([\s\S]*?)(?:\1\s*)?$/;
+const WRAPPER_PATTERN =
+  /^(?:\/[^\s'"]+\/)?(?:ba|z|da|k|a)?sh\s+-[a-zA-Z]*c\s+(['"])([\s\S]*?)(?:\1\s*)?$/;
 const SHELL_WORD_PART = String.raw`(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"';&|])`;
 const ASSIGNMENT = String.raw`[A-Za-z_]\w*=${SHELL_WORD_PART}*`;
 const LEADING_CD_PATTERN = new RegExp(String.raw`^cd\s+${SHELL_WORD_PART}+\s*(?:&&|;|\n)\s*`);
@@ -239,7 +245,7 @@ export function normalizeCommand(command: string): string {
     .replace(/\s+/g, " ");
 }
 
-/** When the segments of one line disagree, the phase listed first wins. */
+/** When the commands of one line disagree, the phase listed first wins. */
 const PHASE_PRECEDENCE: ReadonlyArray<MonitoringCommandPhase> = [
   "ship",
   "test",
@@ -254,25 +260,8 @@ const PHASE_PRECEDENCE: ReadonlyArray<MonitoringCommandPhase> = [
   "other",
 ];
 
-const SEGMENT_SEPARATOR = /&&|\|\||[;|\n]/;
-const LINE_CONTINUATION = /\\\n/g;
-/** A heredoc's body is data, not commands; the rest of its opening line stays. */
-const HEREDOC_PATTERN =
-  /<<-?\s*(['"]?)([A-Za-z_]\w*)\1([^\n]*)\n[\s\S]*?(?:\n[ \t]*\2[ \t]*(?=\n|$)|$)/g;
-const QUOTED_PATTERN = /"(?:[^"\\]|\\.)*(?:"|$)|'[^']*(?:'|$)/g;
-const QUOTED_PATH_PATTERN = /^(["'])\/(?:[^"']*\/)?([\w.+-]+)\1$/;
-const ASSIGNMENT_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*=/;
 const LANDING_SCRIPT_PATTERN = /landing-(?:turn|lease)/;
-const WRAPPER_TOOLS: ReadonlySet<string> = new Set([
-  "env",
-  "time",
-  "sudo",
-  "nohup",
-  "command",
-  "npx",
-  "bunx",
-  "vpx",
-]);
+const PACKAGE_RUNNERS: ReadonlySet<string> = new Set(["npx", "bunx", "vpx"]);
 const NEUTRAL_TOOLS: ReadonlySet<string> = new Set([
   "cd",
   "export",
@@ -360,24 +349,17 @@ function scriptPhase(script: string): MonitoringCommandPhase {
 
 const firstOperand = (words: ReadonlyArray<string>) => words.find((word) => !word.startsWith("-"));
 
-/** Git's global options that take the next word as their value, as in `git -C repo push`. */
-const GIT_VALUE_OPTIONS: ReadonlySet<string> = new Set([
-  "-C",
-  "-c",
-  "--git-dir",
-  "--work-tree",
-  "--namespace",
-]);
+/** After one of these a runner takes its code from the next word, as in `node -e '…'`. */
+const INLINE_CODE_OPTION = /^(?:-[a-zA-Z]*[cep]|--eval|--print)(?:=|$)/;
 
-function gitSubcommand(args: ReadonlyArray<string>): string | undefined {
-  let skipValue = false;
-  for (const arg of args) {
-    if (skipValue) skipValue = false;
-    else if (GIT_VALUE_OPTIONS.has(arg)) skipValue = true;
-    else if (!arg.startsWith("-")) return arg;
-  }
-  return undefined;
+/** The file a runner such as `node` runs, or undefined when its code is on the command line. */
+function scriptFile(tool: string, args: ReadonlyArray<string>): string | undefined {
+  // A shell's `-e` stops it at errors, and what it is given with `-c` is read as commands.
+  const options = SHELLS.has(tool) ? undefined : INLINE_CODE_OPTION;
+  const first = args.find((arg) => !arg.startsWith("-") || options?.test(arg));
+  return first?.startsWith("-") ? undefined : first;
 }
+
 const operandsAfter = (words: ReadonlyArray<string>, operand: string | undefined) =>
   operand === undefined ? [] : words.slice(words.indexOf(operand) + 1);
 
@@ -394,7 +376,7 @@ function packageManagerPhase(tool: string, args: ReadonlyArray<string>): Monitor
     case "exec":
     case "dlx":
     case "x":
-      return segmentPhase(rest) ?? "other";
+      return packageRunnerPhase(rest);
     default:
       if (tool !== "npm") return scriptPhase(subcommand);
       if (subcommand === "test" || subcommand === "t") return "test";
@@ -402,31 +384,21 @@ function packageManagerPhase(tool: string, args: ReadonlyArray<string>): Monitor
   }
 }
 
-/** The phase of one command of a line; null for the ones that only set up or print. */
-function segmentPhase(words: ReadonlyArray<string>): MonitoringCommandPhase | null {
-  let rest = words;
-  let afterWrapper = false;
-  for (;;) {
-    const [head, ...tail] = rest;
-    if (head === undefined) return null;
-    const wrapper = WRAPPER_TOOLS.has(head);
-    if (ASSIGNMENT_PATTERN.test(head) || wrapper || (afterWrapper && head.startsWith("-"))) {
-      afterWrapper = wrapper || afterWrapper;
-      rest = tail;
-      continue;
-    }
-    const tool = head.slice(head.lastIndexOf("/") + 1);
-    if (NEUTRAL_TOOLS.has(tool)) return null;
-    return toolPhase(tool, tail);
-  }
+/** The phase of the package a runner such as `npx --yes` starts. */
+function packageRunnerPhase(args: ReadonlyArray<string>): MonitoringCommandPhase {
+  const tool = firstOperand(args);
+  if (tool === undefined) return "other";
+  // `@biomejs/biome` and `./node_modules/.bin/tsc` count by their last part.
+  return toolPhase(tool.slice(tool.lastIndexOf("/") + 1), operandsAfter(args, tool));
 }
 
 function toolPhase(tool: string, args: ReadonlyArray<string>): MonitoringCommandPhase {
   const subcommand = firstOperand(args);
+  if (PACKAGE_RUNNERS.has(tool)) return packageRunnerPhase(args);
   if (PACKAGE_MANAGERS.has(tool)) return packageManagerPhase(tool, args);
   if (INSPECT_TOOLS.has(tool)) return "inspect";
   if (SCRIPT_RUNNERS.has(tool)) {
-    return LANDING_SCRIPT_PATTERN.test(subcommand ?? "") ? "ship" : "run";
+    return LANDING_SCRIPT_PATTERN.test(scriptFile(tool, args) ?? "") ? "ship" : "run";
   }
   switch (tool) {
     case "git":
@@ -484,16 +456,21 @@ function toolPhase(tool: string, args: ReadonlyArray<string>): MonitoringCommand
 }
 
 /**
- * Classifies by executable and subcommand of each command in the line. Quoted text never
- * counts, except a quoted absolute path, which counts by its file name.
+ * Classifies by executable and subcommand of each command in the line. One whose output another
+ * command takes, as in `kill $(lsof -t)`, counts only when nothing else does.
  */
-export function commandPhase(command: string): MonitoringCommandPhase {
-  const phases = unwrapShell(command)
-    .replace(LINE_CONTINUATION, " ")
-    .replace(HEREDOC_PATTERN, "$3")
-    .replace(QUOTED_PATTERN, (quoted) => QUOTED_PATH_PATTERN.exec(quoted)?.[2] ?? '""')
-    .split(SEGMENT_SEPARATOR)
-    .map((segment) => segmentPhase(segment.split(/\s+/).filter((word) => word !== "")));
+export function commandPhase(command: string, reading?: ShellReading): MonitoringCommandPhase {
+  const all = readShellScript(command, reading).commands;
+  const shells = new Set(all.map(({ shell }) => shell));
+  // A shell counts as the commands of its script, as in `bash -lc 'vp test'`.
+  const commands = all.filter((item) => !NEUTRAL_TOOLS.has(item.name) && !shells.has(item));
+  const direct = commands.filter(({ captured }) => !captured);
+  const phases = (direct.length > 0 ? direct : commands).map(({ name, args }) =>
+    toolPhase(
+      name,
+      args.map(({ value }) => value),
+    ),
+  );
   return PHASE_PRECEDENCE.find((phase) => phases.includes(phase)) ?? "other";
 }
 
@@ -703,22 +680,14 @@ interface CommandRun {
 }
 
 function commandRun(
-  runId: string | null,
-  command: string,
-  start: number,
-  end: number,
-  exitCode: number | null,
-  failed: boolean,
+  run: Omit<CommandRun, "normalized" | "phase">,
+  reading: ShellReading | undefined,
 ): CommandRun {
   return {
-    runId,
-    command,
-    normalized: normalizeCommand(command),
-    phase: commandPhase(command),
-    start,
-    end: Math.max(start, end),
-    exitCode,
-    failed,
+    ...run,
+    end: Math.max(run.start, run.end),
+    normalized: normalizeCommand(run.command),
+    phase: commandPhase(run.command, reading),
   };
 }
 
@@ -818,6 +787,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
   }
 
   const commands: Array<CommandRun> = [];
+  let deniedToolCalls = 0;
   const errors: Record<string, number> = {};
   const markers: Array<MonitoringMarker> = [];
   const files = new Set<string>();
@@ -828,6 +798,10 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
   let unlinkedUserStops = 0;
   const userStoppedRuns = new Set<string>();
   for (const item of input.items) {
+    if (item.toolNonExecutionKind !== null) {
+      deniedToolCalls += 1;
+      continue;
+    }
     switch (item.type) {
       case "command_execution": {
         const start = epoch(item.startedAt);
@@ -837,7 +811,19 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
           item.status === "failed" ||
           item.outputIndicatesFailure ||
           (item.exitCode !== null && item.exitCode !== 0);
-        commands.push(commandRun(item.runId, item.command, start, end, item.exitCode, failed));
+        commands.push(
+          commandRun(
+            {
+              runId: item.runId,
+              command: item.command,
+              start,
+              end,
+              exitCode: item.exitCode,
+              failed,
+            },
+            input.shellReading,
+          ),
+        );
         intervals.push({ start, end: Math.max(start, end), category: "command" });
         break;
       }
@@ -948,7 +934,17 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
     }
     if (kind === "command" && subagent.command !== null && start !== null && end !== null) {
       commands.push(
-        commandRun(null, subagent.command, start, end, null, subagent.status === "failed"),
+        commandRun(
+          {
+            runId: null,
+            command: subagent.command,
+            start,
+            end,
+            exitCode: null,
+            failed: subagent.status === "failed",
+          },
+          input.shellReading,
+        ),
       );
     }
     lanes.push({
@@ -1135,6 +1131,8 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
       costUsd: totals?.priced === true ? totals.cost : null,
       commands: runCommands.length,
       failedCommands: runCommands.filter((command) => command.failed).length,
+      deniedToolCalls:
+        itemsByRun.get(run.runId)?.filter((item) => item.toolNonExecutionKind !== null).length ?? 0,
       filesChanged: filesByRun.get(run.runId)?.size ?? 0,
     });
   }
@@ -1435,6 +1433,7 @@ export function analyzeThread(input: ThreadAnalysisInput): MonitoringThreadDetai
     compactions,
     handoffs,
     helpers,
+    deniedToolCalls,
     commands: { count: commands.length, failed: commandFailures, durationMs: commandMsTotal },
     phases,
     filesChanged: files.size,

@@ -83,7 +83,7 @@ import {
   THREAD_HISTORY_TURN_SNAPSHOT_ROW_LIMIT,
 } from "./threadHistoryPaging.ts";
 import { buildBoundedThreadStreamSnapshot } from "./ThreadStream.ts";
-import { limitRecoveryCommand } from "./UsageLimitRecoveryWorker.ts";
+import { limitRecoveryCommand } from "./LimitRecoveryDecision.ts";
 
 import { layerReaderDatabase, traceSqlRouting } from "../persistence/testkit/SqliteRouting.ts";
 
@@ -4224,6 +4224,55 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   );
   assert.deepEqual(yield* store.getTurnCommandCheckouts(ThreadId.make("wake:task-open")), []);
 
+  // Between turns, a chat goes on where its newest finished work with a command ran or was refused.
+  const resumeId = "resume:commands";
+  const resume = store.getThreadResumeCheckouts(ThreadId.make(resumeId));
+  const resumeRun = (ordinal: number) => RunId.make(`run:${resumeId}:${ordinal}`);
+  const ranIn = (ordinal: number, cwd: string) =>
+    addTask(resumeId, "app_owned", "completed", "npm test", {
+      runId: resumeRun(ordinal),
+      cwd,
+      key: `${ordinal}:${cwd}`,
+    });
+  const refusedIn = (ordinal: number, cwd: string) => sql`
+    INSERT INTO command_slot_refusals (thread_id, checkout_path, run_id)
+    VALUES (${resumeId}, ${cwd}, ${resumeRun(ordinal)})
+  `;
+  yield* create(resumeId, { worktreePath: null });
+  assert.deepEqual(yield* resume, []);
+  yield* addRun(resumeId, 1, "completed");
+  yield* refusedIn(1, "/checkouts/refused-first");
+  assert.deepEqual(yield* resume, ["/checkouts/refused-first"]);
+  // A later turn that runs no command, or is only waiting in line, leaves that work to be done.
+  yield* addRun(resumeId, 2, "failed");
+  yield* addRun(resumeId, 9, "queued");
+  assert.deepEqual(yield* resume, ["/checkouts/refused-first"]);
+  // Newer work replaces older, whether it ran or was refused.
+  yield* addRun(resumeId, 3, "interrupted");
+  yield* ranIn(3, "/checkouts/third");
+  yield* ranIn(3, "/checkouts/third-too");
+  assert.deepEqual(yield* resume, ["/checkouts/third", "/checkouts/third-too"]);
+  yield* refusedIn(3, "/checkouts/refused-third");
+  yield* addRun(resumeId, 4, "completed");
+  yield* refusedIn(4, "/checkouts/refused-fourth");
+  assert.deepEqual(yield* resume, [
+    "/checkouts/refused-fourth",
+    "/checkouts/refused-third",
+    "/checkouts/third",
+    "/checkouts/third-too",
+  ]);
+  yield* addRun(resumeId, 5, "completed");
+  yield* ranIn(5, "/checkouts/fifth");
+  assert.deepEqual(yield* resume, ["/checkouts/fifth"]);
+  // An undone turn asks for nothing, and a running one is judged by its own commands.
+  yield* addRun(resumeId, 6, "rolled_back");
+  yield* ranIn(6, "/checkouts/undone");
+  yield* refusedIn(6, "/checkouts/refused-undone");
+  assert.deepEqual(yield* resume, ["/checkouts/fifth"]);
+  yield* addRun(resumeId, 7, "running");
+  yield* ranIn(7, "/checkouts/running");
+  assert.deepEqual(yield* resume, []);
+
   const addProviderThread = (id: string, providerThreadId: ProviderThreadId, working: boolean) =>
     store.apply({
       id: EventId.make(`event:${id}:${providerThreadId}`),
@@ -4489,6 +4538,20 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
   ] as const) {
     assert.equal(yield* store.hasDrainSender([ThreadId.make(`sender:${name}`)]), drains, name);
   }
+  // Only the schedule a chat works for exempts it from the cap, not a review of its own.
+  for (const [name, exemption] of [
+    ["drain", "drain"],
+    ["incident", "incident"],
+    ["review", null],
+    ["plain", null],
+    ["unknown", null],
+  ] as const) {
+    assert.equal(
+      yield* store.getScheduledCapExemption(ThreadId.make(`sender:${name}`)),
+      exemption,
+      name,
+    );
+  }
   assert.isTrue(
     yield* store.hasDrainSender([ThreadId.make("sender:plain"), ThreadId.make("sender:review")]),
   );
@@ -4538,6 +4601,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     },
   });
   assert.isTrue(yield* store.hasDrainSender([takenOver]));
+  assert.equal(yield* store.getScheduledCapExemption(takenOver), "drain");
 
   // A person who takes the schedule's chat over ends its drain exemption.
   yield* store.apply({
@@ -4561,6 +4625,7 @@ const threadWorktreePathsIncludeArchivedOnRequest = Effect.gen(function* () {
     },
   });
   assert.isFalse(yield* store.hasDrainSender([takenOver]));
+  assert.isNull(yield* store.getScheduledCapExemption(takenOver));
 });
 
 const commandReadsSkipSettledLeafNodes = Effect.gen(function* () {
@@ -5387,6 +5452,118 @@ const queryPlan = Effect.fn("queryPlan")(function* (statement: string | undefine
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${statement}`);
   return rows.map((row) => row.detail);
+});
+
+const threadWorkRunId = RunId.make("run:thread-work");
+const threadWorkNodeId = NodeId.make("node:thread-work");
+
+// Stores finished turn items the way a provider's events do, so their rows hold what the app writes.
+const applyThreadWork = Effect.fn("applyThreadWork")(function* (
+  threadId: ThreadId,
+  items: ReadonlyArray<{ readonly type: string; readonly [field: string]: unknown }>,
+) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  for (const [index, item] of items.entries()) {
+    yield* store.apply({
+      id: EventId.make(`event:${threadId}:${index}`),
+      type: "turn-item.updated",
+      threadId,
+      runId: threadWorkRunId,
+      nodeId: threadWorkNodeId,
+      providerInstanceId,
+      occurredAt: recordsAt(1),
+      payload: {
+        id: TurnItemId.make(`item:${threadId}:${index}`),
+        threadId,
+        runId: threadWorkRunId,
+        nodeId: threadWorkNodeId,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: index + 1,
+        status: "completed",
+        title: null,
+        startedAt: recordsAt(1),
+        completedAt: recordsAt(1),
+        updatedAt: recordsAt(1),
+        ...item,
+      },
+    } as never);
+  }
+});
+
+// Writes rows the app's own schema refuses, as an older or damaged database can hold them.
+const insertTurnItemRows = Effect.fn("insertTurnItemRows")(function* (
+  threadId: ThreadId,
+  type: "command_execution" | "dynamic_tool" | "file_change",
+  payloads: ReadonlyArray<string>,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`
+    INSERT INTO orchestration_v2_projection_turn_items
+      (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json)
+    SELECT 'item:' || ${threadId} || ':' || key, ${threadId}, 'run:1', 'node:1', key + 1, ${type},
+      'completed', '2026-12-09T08:00:00.000Z', value
+    FROM json_each(${JSON.stringify(payloads)})
+  `;
+});
+
+// The tests share one database, and a broken task of any thread fails the shell reads of all of them.
+const insertAppOwnedTaskRows = Effect.fn("insertAppOwnedTaskRows")(function* (
+  threadId: ThreadId,
+  payloads: ReadonlyArray<string>,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* Effect.addFinalizer(() =>
+    Effect.orDie(
+      sql`DELETE FROM orchestration_v2_projection_subagents WHERE thread_id = ${threadId}`,
+    ),
+  );
+  yield* sql`
+    INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id, thread_id, run_id, parent_node_id, provider, origin, status, updated_at,
+        payload_json)
+    SELECT 'subagent:' || ${threadId} || ':' || key, ${threadId}, 'run:1', 'node:1', 'codex',
+      'app_owned', 'completed', '2026-12-09T08:00:00.000Z', value
+    FROM json_each(${JSON.stringify(payloads)})
+  `;
+});
+
+const longestText = "x".repeat(ProjectionStore.ACTIVITY_TEXT_CHARS_MAX);
+const tooLongText = `${longestText}x`;
+const everySpace = Array.from({ length: 0x10000 }, (_, code) => String.fromCharCode(code))
+  .filter((character) => character.trim() === "")
+  .join("");
+
+// Reads a thread holding four times the git writes a result keeps, with a malformed oldest row that
+// only a read of the whole thread can meet.
+const readGitWritesPastLimit = Effect.fn("readGitWritesPastLimit")(function* (threadId: ThreadId) {
+  const store = yield* ProjectionStore.ProjectionStoreV2;
+  const sql = yield* SqlClient.SqlClient;
+  const stored = ProjectionStore.GIT_WRITE_COMMANDS_LIMIT * 4;
+  const insertCommands = `
+    WITH RECURSIVE item(ordinal) AS (
+      SELECT 1 UNION ALL SELECT ordinal + 1 FROM item WHERE ordinal < ${stored}
+    )
+    INSERT INTO orchestration_v2_projection_turn_items
+      (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+    SELECT 'item:${threadId}:' || ordinal, '${threadId}', 'run:1', ordinal, 'command_execution',
+      'completed', '2026-12-09T08:00:00.000Z',
+      CASE ordinal WHEN 1 THEN '{broken'
+        ELSE json_object('input', 'git push origin b' || ordinal, 'output', '') END
+    FROM item`;
+  yield* sql.unsafe(insertCommands);
+  const { statements, tracer } = traceSqlStatements();
+  const writes = yield* store.getThreadGitWrites(threadId).pipe(Effect.withTracer(tracer));
+  return {
+    writes,
+    newestInput: `git push origin b${stored}`,
+    insertCommands,
+    commandReads: statements.filter((statement) =>
+      statement.includes("FROM orchestration_v2_projection_turn_items"),
+    ),
+  };
 });
 
 // SQLite's plan wording changes between versions, so only the index search, the keys it seeks
@@ -6772,18 +6949,19 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         command: { cwd: "/repos/native" },
       });
 
-      const writes = yield* store
-        .getThreadGitWrites(threadId)
-        .pipe(
-          Effect.ensuring(
-            Effect.orDie(
-              Effect.all([
-                sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id LIKE 'item:git-writes:%'`,
-                sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id LIKE 'subagent:git-writes:%'`,
-              ]),
-            ),
+      const { writes, otherWrites } = yield* Effect.all({
+        writes: store.getThreadGitWrites(threadId),
+        otherWrites: store.getThreadGitWrites(otherThreadId),
+      }).pipe(
+        Effect.ensuring(
+          Effect.orDie(
+            Effect.all([
+              sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id LIKE 'item:git-writes:%'`,
+              sql`DELETE FROM orchestration_v2_projection_subagents WHERE subagent_id LIKE 'subagent:git-writes:%'`,
+            ]),
           ),
-        );
+        ),
+      );
 
       assert.deepStrictEqual(writes, {
         commands: [
@@ -6794,7 +6972,89 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           { input: "git commit -m fix", output: "[fix/x 1234567] fix" },
         ],
         commandTaskFolders: ["/repos/b"],
+        capped: true,
       });
+      assert.deepStrictEqual(otherWrites, {
+        commands: [{ input: "git commit -m other", output: "" }],
+        commandTaskFolders: [],
+        capped: false,
+      });
+
+      const cappedWritesThread = ThreadId.make("thread:git-writes-capped");
+      for (let idx = 0; idx < ProjectionStore.GIT_WRITE_COMMANDS_LIMIT + 1; idx += 1) {
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items (
+            turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json
+          ) VALUES (
+            ${`item:git-writes:cap:${idx}`}, ${cappedWritesThread}, 'run:1', 'node:1', ${idx + 1}, 'command_execution', 'completed', '2026-12-09T08:00:00.000Z', ${JSON.stringify({ input: "git push origin main", output: "" })}
+          )
+        `;
+      }
+      const cappedWrites = yield* store.getThreadGitWrites(cappedWritesThread);
+      assert.isTrue(cappedWrites.capped);
+      assert.equal(cappedWrites.commands.length, ProjectionStore.GIT_WRITE_COMMANDS_LIMIT);
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id LIKE 'item:git-writes:%'`;
+    }),
+  );
+
+  it.effect("keeps a thread's newest git writes without searching for malformed rows", () =>
+    Effect.gen(function* () {
+      const { writes, newestInput, commandReads } = yield* readGitWritesPastLimit(
+        ThreadId.make("thread:git-writes-newest"),
+      );
+
+      assert.isTrue(writes.capped);
+      assert.lengthOf(writes.commands, ProjectionStore.GIT_WRITE_COMMANDS_LIMIT);
+      assert.equal(writes.commands[0]?.input, newestInput);
+      assert.lengthOf(commandReads, 1);
+    }),
+  );
+
+  it.effect("walks a thread's git writes through its ordinal index without sorting", () =>
+    Effect.gen(function* () {
+      const { commandReads } = yield* readGitWritesPastLimit(
+        ThreadId.make("thread:git-writes-plan"),
+      );
+
+      const plan = (yield* queryPlan(commandReads[0])).join("\n");
+
+      assert.include(
+        plan,
+        "orchestration_v2_projection_turn_items_thread_ordinal_idx (thread_id=?)",
+      );
+      assert.notInclude(plan, "TEMP B-TREE");
+    }),
+  );
+
+  it.effect("stops reading a thread's git writes one row past the limit", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = ThreadId.make("thread:git-writes-rows-read");
+      const { insertCommands, commandReads } = yield* readGitWritesPastLimit(threadId);
+      const schema = yield* sql<{ readonly sql: string }>`
+        SELECT sql FROM sqlite_master
+        WHERE name IN (
+          'orchestration_v2_projection_turn_items',
+          'orchestration_v2_projection_turn_items_thread_ordinal_idx',
+          'orchestration_v2_projection_turn_items_thread_type_idx'
+        )
+        ORDER BY type DESC
+      `;
+      using copy = new NodeSqlite.DatabaseSync(":memory:");
+      for (const { sql: statement } of schema) copy.exec(statement);
+      copy.exec(insertCommands);
+      // SQLite reports no visited rows, so the copy counts the payloads the statement checks.
+      const visited = new Set<unknown>();
+      copy.function("json_valid", { deterministic: true }, (payload) => {
+        visited.add(payload);
+        return payload === "{broken" ? 0 : 1;
+      });
+      const rowsRead = ProjectionStore.GIT_WRITE_COMMANDS_LIMIT + 1;
+      const edgeChars = 16 * 1024;
+
+      copy.prepare(commandReads[0]!).all(edgeChars * 2, edgeChars, -edgeChars, threadId, rowsRead);
+
+      assert.equal(visited.size, rowsRead);
     }),
   );
 
@@ -13481,8 +13741,10 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       )!;
       assert.equal(queuedMemoryShell.status, "failed");
       assert.equal(queuedMemoryShell.latestRunId, original.id);
+      assert.equal(queuedMemoryShell.tailRunId, queuedRunId);
       assert.equal(queuedSqlShell.status, "failed");
       assert.equal(queuedSqlShell.latestRunId, original.id);
+      assert.equal(queuedSqlShell.tailRunId, queuedRunId);
       assert.equal(queuedProjection.runs.find((run) => run.id === queuedRunId)?.status, "queued");
       const cancelledRunId = RunId.make("run:limit-shell:cancelled-queued");
       yield* store.apply({
@@ -18324,6 +18586,370 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           waiting: true,
         })).find((row) => row.id === threadId);
         assert.isUndefined(afterPriorWork?.scheduledTaskFallbackModelSelections);
+      }),
+  );
+
+  it.effect("lists every file a thread edited, a renamed one under both names", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:edited-files");
+      yield* applyThreadWork(threadId, [
+        { type: "file_change", fileName: "README.md" },
+        {
+          type: "file_change",
+          fileName: "src/new.ts",
+          changes: [
+            { path: "src/new.ts", operation: "rename", oldPath: "src/old.ts" },
+            { path: "README.md", operation: "update" },
+          ],
+        },
+      ]);
+
+      const { paths, capped } = yield* store.getThreadEditedFiles(threadId);
+
+      assert.isFalse(capped);
+      assert.sameMembers([...paths], ["README.md", "src/new.ts", "src/old.ts"]);
+    }),
+  );
+
+  it.effect("caps a thread's edited files past the limit", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const changes = (count: number) =>
+        Array.from({ length: count }, (_, index) => ({ path: `src/file-${index}.ts` }));
+      for (const [count, capped] of [
+        [ProjectionStore.EDITED_FILES_LIMIT, false],
+        [ProjectionStore.EDITED_FILES_LIMIT + 1, true],
+      ] as const) {
+        const threadId = ThreadId.make(`thread:edited-files:${count}`);
+        yield* insertTurnItemRows(threadId, "file_change", [
+          JSON.stringify({ fileName: "src/file-0.ts", changes: changes(count) }),
+        ]);
+
+        const edited = yield* store.getThreadEditedFiles(threadId);
+
+        assert.equal(edited.capped, capped, `${count} files`);
+        assert.lengthOf(edited.paths, ProjectionStore.EDITED_FILES_LIMIT);
+      }
+    }),
+  );
+
+  it.effect.each([
+    ["broken JSON", "{invalid"],
+    ["no file name", "{}"],
+    ["a null file name", JSON.stringify({ fileName: null })],
+    ["a file name of every kind of space", JSON.stringify({ fileName: everySpace })],
+    ["a file name over the limit", JSON.stringify({ fileName: tooLongText })],
+    ["text for its changes", JSON.stringify({ fileName: "a.ts", changes: "b.ts" })],
+    ["a map for its changes", JSON.stringify({ fileName: "a.ts", changes: {} })],
+    ["a change that is plain text", JSON.stringify({ fileName: "a.ts", changes: ["b.ts"] })],
+    ["a change without a path", JSON.stringify({ fileName: "a.ts", changes: [{}] })],
+    [
+      "a change with a blank path",
+      JSON.stringify({ fileName: "a.ts", changes: [{ path: "\t\n" }] }),
+    ],
+    ["a null change", JSON.stringify({ fileName: "a.ts", changes: [null] })],
+    [
+      "an old path that is not text",
+      JSON.stringify({ fileName: "a.ts", changes: [{ path: "a.ts", oldPath: 7 }] }),
+    ],
+    [
+      "a blank old path",
+      JSON.stringify({ fileName: "a.ts", changes: [{ path: "a.ts", oldPath: " " }] }),
+    ],
+  ] as const)("caps a thread's edited files for a row with %s", ([label, payloadJson]) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make(`thread:unreadable-file-change:${label}`);
+      yield* insertTurnItemRows(threadId, "file_change", [payloadJson]);
+
+      assert.isTrue((yield* store.getThreadEditedFiles(threadId)).capped);
+    }),
+  );
+
+  it.effect("reads a thread's edited files when a row names no changes or no old path", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:edited-files:null-fields");
+      yield* insertTurnItemRows(threadId, "file_change", [
+        JSON.stringify({ fileName: "a.ts", changes: null }),
+        JSON.stringify({ fileName: "b.ts", changes: [{ path: "c.ts", oldPath: null }] }),
+      ]);
+
+      const { paths, capped } = yield* store.getThreadEditedFiles(threadId);
+
+      assert.isFalse(capped);
+      assert.sameMembers([...paths], ["a.ts", "b.ts", "c.ts"]);
+    }),
+  );
+
+  it.effect("reads a thread's commands, command tasks and tool calls with their folders", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:scratch-activity");
+      yield* applyThreadWork(threadId, [
+        { type: "command_execution", input: "sed -i 's/1/2/' /home/u/repo/src/index.ts" },
+        {
+          type: "command_execution",
+          input: "/bin/zsh -lc \"sed -i 's/1/2/' index.ts\"",
+          cwd: "/home/u/codex-workdir-repo",
+        },
+        {
+          type: "dynamic_tool",
+          toolName: "filesystem_write_file",
+          input: { path: "/home/u/repo/src/mcp.ts" },
+        },
+      ]);
+      const taskId = NodeId.make("node:scratch-activity:command-task");
+      yield* store.apply({
+        id: EventId.make("event:scratch-activity:command-task"),
+        type: "subagent.updated",
+        threadId,
+        runId: threadWorkRunId,
+        nodeId: taskId,
+        providerInstanceId,
+        occurredAt: recordsAt(1),
+        payload: {
+          id: taskId,
+          threadId,
+          runId: threadWorkRunId,
+          parentNodeId: threadWorkNodeId,
+          origin: "app_owned",
+          createdBy: "agent",
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId,
+          providerThreadId: null,
+          childThreadId: null,
+          command: {
+            command: "git -C /home/u/cmd-repo status",
+            cwd: "/home/u/cmd-repo",
+            logPath: "/logs/cmd-task.log",
+            timeoutMinutes: 10,
+          },
+          nativeTaskRef: null,
+          prompt: "git -C /home/u/cmd-repo status",
+          title: "Check status",
+          model: null,
+          status: "completed",
+          result: "Exited with code 0.",
+          startedAt: recordsAt(1),
+          completedAt: recordsAt(1),
+          updatedAt: recordsAt(1),
+        },
+      });
+
+      const activity = yield* store.getThreadScratchActivity(threadId);
+
+      assert.isFalse(activity.capped);
+      assert.sameDeepMembers(
+        [...activity.commandExecutions],
+        [
+          { command: "sed -i 's/1/2/' /home/u/repo/src/index.ts", cwd: null },
+          {
+            command: "/bin/zsh -lc \"sed -i 's/1/2/' index.ts\"",
+            cwd: "/home/u/codex-workdir-repo",
+          },
+          { command: "git -C /home/u/cmd-repo status", cwd: "/home/u/cmd-repo" },
+        ],
+      );
+      assert.deepEqual(activity.dynamicTools, [
+        {
+          toolName: "filesystem_write_file",
+          inputJson: JSON.stringify({ path: "/home/u/repo/src/mcp.ts" }),
+        },
+      ]);
+    }),
+  );
+
+  it.effect("caps a thread's scratch activity one row past the limit", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      for (const [count, capped] of [
+        [ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT, false],
+        [ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT + 1, true],
+      ] as const) {
+        const threadId = ThreadId.make(`thread:scratch-activity:${count}`);
+        yield* insertTurnItemRows(
+          threadId,
+          "command_execution",
+          Array.from({ length: count }, () => JSON.stringify({ input: "echo ok" })),
+        );
+
+        const activity = yield* store.getThreadScratchActivity(threadId);
+
+        assert.equal(activity.capped, capped, `${count} rows`);
+        assert.lengthOf(activity.commandExecutions, ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT);
+      }
+    }),
+  );
+
+  it.effect("caps a thread's scratch activity one command task past the limit", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      for (const [count, capped] of [
+        [ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT, false],
+        [ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT + 1, true],
+      ] as const) {
+        const threadId = ThreadId.make(`thread:scratch-command-tasks:${count}`);
+        yield* insertAppOwnedTaskRows(
+          threadId,
+          Array.from({ length: count }, () =>
+            JSON.stringify({ command: { command: "echo ok", cwd: "/repo" } }),
+          ),
+        );
+
+        const activity = yield* store.getThreadScratchActivity(threadId);
+
+        assert.equal(activity.capped, capped, `${count} command tasks`);
+        assert.lengthOf(activity.commandExecutions, ProjectionStore.SCRATCH_ACTIVITY_ITEMS_LIMIT);
+      }
+    }),
+  );
+
+  it.effect("reads scratch activity with text at the limit and optional fields left null", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:scratch-activity:readable-edges");
+      const toolInput = longestText.slice(2);
+      yield* insertTurnItemRows(threadId, "command_execution", [
+        JSON.stringify({ input: longestText, cwd: null }),
+      ]);
+      const toolThreadId = ThreadId.make("thread:scratch-activity:readable-tool-edges");
+      yield* insertTurnItemRows(toolThreadId, "dynamic_tool", [
+        JSON.stringify({ toolName: null, input: toolInput }),
+        JSON.stringify({ toolName: "list_files" }),
+      ]);
+      yield* insertAppOwnedTaskRows(threadId, ["{}", JSON.stringify({ command: null })]);
+
+      const activity = yield* store.getThreadScratchActivity(threadId);
+      const toolActivity = yield* store.getThreadScratchActivity(toolThreadId);
+
+      assert.deepEqual(activity, {
+        capped: false,
+        commandExecutions: [{ command: longestText, cwd: null }],
+        dynamicTools: [],
+      });
+      assert.isFalse(toolActivity.capped);
+      assert.sameDeepMembers(
+        [...toolActivity.dynamicTools],
+        [
+          { toolName: null, inputJson: JSON.stringify(toolInput) },
+          { toolName: "list_files", inputJson: "null" },
+        ],
+      );
+      assert.isFalse((yield* store.getThreadGitWrites(threadId)).capped);
+    }),
+  );
+
+  // ACP, Pi and Muse store "" when the provider names no command. That must not stop an ordinary
+  // chat from settling, while scratch activity cannot say what such a command did.
+  it.effect.each([
+    ["broken JSON", "{broken", true],
+    ["a missing input", "{}", true],
+    ["a numeric input", JSON.stringify({ input: 42 }), true],
+    ["an empty input", JSON.stringify({ input: "" }), false],
+    ["an input of every kind of space", JSON.stringify({ input: everySpace }), false],
+    ["an input over the limit", JSON.stringify({ input: tooLongText }), false],
+    ["a folder that is not text", JSON.stringify({ input: "ls", cwd: 42 }), false],
+    ["a blank folder", JSON.stringify({ input: "ls", cwd: " " }), false],
+  ] as const)(
+    "caps scratch activity for a command with %s, and git writes only when its input is not text",
+    ([label, payloadJson, gitWritesCapped]) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make(`thread:unreadable-command:${label}`);
+        yield* insertTurnItemRows(threadId, "command_execution", [payloadJson]);
+
+        assert.isTrue((yield* store.getThreadScratchActivity(threadId)).capped);
+        assert.equal((yield* store.getThreadGitWrites(threadId)).capped, gitWritesCapped);
+      }),
+  );
+
+  it.effect("caps git writes for a command whose output is not text", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:unreadable-command-output");
+      yield* insertTurnItemRows(threadId, "command_execution", [
+        JSON.stringify({ input: "git push", output: {} }),
+      ]);
+
+      const writes = yield* store.getThreadGitWrites(threadId);
+
+      assert.deepEqual(writes, { commands: [], commandTaskFolders: [], capped: true });
+    }),
+  );
+
+  it.effect.each([
+    ["broken JSON", "{broken"],
+    ["an input over the limit", JSON.stringify({ toolName: "write", input: tooLongText })],
+    ["a name that is not text", JSON.stringify({ toolName: 42, input: {} })],
+    ["a blank name", JSON.stringify({ toolName: " ", input: {} })],
+  ] as const)("caps scratch activity for a tool call with %s", ([label, payloadJson]) =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make(`thread:unreadable-tool-call:${label}`);
+      yield* insertTurnItemRows(threadId, "dynamic_tool", [payloadJson]);
+
+      const activity = yield* store.getThreadScratchActivity(threadId);
+
+      assert.deepEqual(activity, { capped: true, commandExecutions: [], dynamicTools: [] });
+    }),
+  );
+
+  it.effect("keeps a real git write when more unreadable rows than the limit surround it", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("thread:git-writes-among-unreadable");
+      const unreadable = Array.from(
+        { length: ProjectionStore.GIT_WRITE_COMMANDS_LIMIT + 5 },
+        (_, index) => (index % 2 === 0 ? "{not-json git push" : "{}"),
+      );
+      const push = {
+        input: "git push -u origin feat/kept",
+        output: " * [new branch] HEAD -> feat/kept",
+      };
+      yield* insertTurnItemRows(threadId, "command_execution", [
+        JSON.stringify(push),
+        ...unreadable,
+      ]);
+
+      const writes = yield* store.getThreadGitWrites(threadId);
+
+      assert.isTrue(writes.capped);
+      assert.deepEqual(writes.commands, [push]);
+    }),
+  );
+
+  it.effect.each([
+    ["a command that is not text", { command: { command: 42, cwd: "/repo" } }, ["/repo"]],
+    ["a blank command", { command: { command: "  \t\n", cwd: "/repo" } }, ["/repo"]],
+    ["a command over the limit", { command: { command: tooLongText, cwd: "/repo" } }, ["/repo"]],
+    ["no folder", { command: { command: "git status" } }, []],
+    ["a folder that is not text", { command: { command: "git status", cwd: 42 } }, []],
+    ["a blank folder", { command: { command: "git status", cwd: " \t " } }, []],
+    ["a folder over the limit", { command: { command: "git status", cwd: tooLongText } }, []],
+    ["a number for its details", { command: 42 }, []],
+    ["broken JSON", "{broken", []],
+  ] as const)(
+    "caps scratch activity for a command task with %s, and git writes only without its folder",
+    ([label, payload, folders]) =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = ThreadId.make(`thread:unreadable-command-task:${label}`);
+        yield* insertAppOwnedTaskRows(threadId, [
+          typeof payload === "string" ? payload : JSON.stringify(payload),
+        ]);
+
+        const activity = yield* store.getThreadScratchActivity(threadId);
+        const writes = yield* store.getThreadGitWrites(threadId);
+
+        assert.isTrue(activity.capped);
+        assert.deepEqual(activity.commandExecutions, []);
+        assert.deepEqual(writes, {
+          commands: [],
+          commandTaskFolders: folders,
+          capped: folders.length === 0,
+        });
       }),
   );
 

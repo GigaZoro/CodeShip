@@ -13,7 +13,7 @@ import type {
   ProviderRequestKind,
   RuntimeRequestId,
 } from "@t3tools/contracts";
-import { Atom } from "effect/reactivity";
+import { Atom, type AtomRegistry } from "effect/reactivity";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import { getProjectionArrayReplacementIndex } from "./orchestrationV2Projection.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -64,6 +64,78 @@ export interface ThreadPendingApproval {
   readonly options?: ReadonlyArray<ProviderApprovalOption>;
   readonly responseCapability: "live" | "not_resumable";
   readonly supportsFeedback?: boolean;
+}
+
+/** An approval as one asking of it, since a provider can ask again under the same id. */
+export type AskedApproval = Pick<ThreadPendingApproval, "requestId" | "createdAt">;
+
+const isSameAsking = (left: AskedApproval, right: AskedApproval) =>
+  left.requestId === right.requestId && left.createdAt === right.createdAt;
+
+const NO_ANSWERS: ReadonlyArray<AskedApproval> = [];
+const NO_REQUEST_IDS: ReadonlyArray<RuntimeRequestId> = [];
+
+/** By thread key. Outside the views, which can close and reopen before the thread drops a request. */
+const sentApprovalAnswersAtom = Atom.make<Readonly<Record<string, ReadonlyArray<AskedApproval>>>>(
+  {},
+).pipe(Atom.keepAlive, Atom.withLabel("sent-approval-answers"));
+
+const noSentAnswersAtom = Atom.make(NO_ANSWERS);
+const threadSentAnswersAtom = Atom.family((key: string) =>
+  Atom.make((get) => get(sentApprovalAnswersAtom)[key] ?? NO_ANSWERS),
+);
+
+/** The approvals of `thread` this client answered and the thread may still show. */
+export const sentApprovalAnswers = (
+  thread: ScopedThreadRef | null,
+): Atom.Atom<ReadonlyArray<AskedApproval>> =>
+  thread === null ? noSentAnswersAtom : threadSentAnswersAtom(threadKey(thread));
+
+function updateSentAnswers(
+  registry: AtomRegistry.AtomRegistry,
+  thread: ScopedThreadRef,
+  update: (sent: ReadonlyArray<AskedApproval>) => ReadonlyArray<AskedApproval>,
+): void {
+  const key = threadKey(thread);
+  const { [key]: sent = NO_ANSWERS, ...others } = registry.get(sentApprovalAnswersAtom);
+  const next = update(sent);
+  if (next.length === 0 && sent.length === 0) return;
+  registry.set(sentApprovalAnswersAtom, next.length === 0 ? others : { ...others, [key]: next });
+}
+
+/** Locks an answered approval until its thread drops it; call the result when the answer fails. */
+export function lockAnsweredApproval(
+  registry: AtomRegistry.AtomRegistry,
+  thread: ScopedThreadRef,
+  { requestId, createdAt }: AskedApproval,
+): () => void {
+  const answer: AskedApproval = { requestId, createdAt };
+  const without = (sent: ReadonlyArray<AskedApproval>) =>
+    sent.filter((other) => !isSameAsking(other, answer));
+  updateSentAnswers(registry, thread, (sent) => [...without(sent), answer]);
+  return () => updateSentAnswers(registry, thread, without);
+}
+
+/** Forgets answers whose request the thread no longer has pending. */
+export function pruneSentApprovalAnswers(
+  registry: AtomRegistry.AtomRegistry,
+  { environmentId, threadId, pendingRequestIds }: ThreadRequestsResolved,
+): void {
+  updateSentAnswers(registry, { environmentId, threadId }, (sent) =>
+    sent.filter((answer) => pendingRequestIds.includes(answer.requestId)),
+  );
+}
+
+/** The ids of `approvals` that already have an answer on its way. */
+export function answeredApprovalIds(
+  sent: ReadonlyArray<AskedApproval>,
+  approvals: ReadonlyArray<AskedApproval>,
+): ReadonlyArray<RuntimeRequestId> {
+  const answered = approvals.filter((approval) =>
+    sent.some((answer) => isSameAsking(answer, approval)),
+  );
+  // A shared empty list keeps the composer from re-rendering on every streamed event.
+  return answered.length === 0 ? NO_REQUEST_IDS : answered.map((approval) => approval.requestId);
 }
 
 export interface ApprovalTextPart {
@@ -625,7 +697,9 @@ export function createQuestionHistoryProjector<
 
 export interface ChildThreadApproval {
   readonly thread: ScopedThreadRef;
+  /** `threadDisplayTitle` needs both to name a side chat. */
   readonly title: string;
+  readonly lineage: EnvironmentThreadShell["lineage"];
   readonly approval: ThreadPendingApproval;
 }
 
@@ -645,6 +719,7 @@ export function createChildThreadApprovalsAtom(input: {
         return (get(input.pendingRequestsAtom(thread))?.approvals ?? []).map((approval) => ({
           thread,
           title: child.title,
+          lineage: child.lineage,
           approval,
         }));
       });

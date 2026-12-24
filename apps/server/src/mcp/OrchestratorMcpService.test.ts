@@ -116,8 +116,9 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
-import { PUSH_POLL_INTERVAL } from "../git/supersededHead.ts";
+import { PushPollInterval } from "../git/supersededHead.ts";
 import * as MachinePlacement from "../peer/MachinePlacement.ts";
+import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import { withIsolatedMachineChecks } from "../peer/MachinePlacement.testkit.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
@@ -8928,6 +8929,22 @@ describe("OrchestratorMcpService provider resolution", () => {
         outcome: "failed",
       },
       {
+        name: "started, thread quiet for as long because it waits for account usage",
+        task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
+        runStatus: "queued",
+        run: { queueWaitingForQuota: true },
+        quietHours: 6,
+        outcome: "working",
+      },
+      {
+        name: "started, thread quiet for as long since an update held it and never started it",
+        task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
+        runStatus: "queued",
+        run: { queueHeldByUpdateDrain: true },
+        quietHours: 6,
+        outcome: "failed",
+      },
+      {
         name: "started, thread still going behind a queued run someone cancelled",
         task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
         runStatus: "running",
@@ -9072,6 +9089,8 @@ describe("OrchestratorMcpService provider resolution", () => {
                               ({
                                 thread: {
                                   id: "thread:last-run",
+                                  archivedAt: null,
+                                  deletedAt: null,
                                   updatedAt: DateTime.subtract(now, {
                                     hours: "quietHours" in row ? row.quietHours : 0,
                                   }),
@@ -9082,6 +9101,7 @@ describe("OrchestratorMcpService provider resolution", () => {
                                     status: runStatus,
                                     threadId: "thread:last-run",
                                     startedAt: "2026-10-05T01:00:00.000Z",
+                                    ...("run" in row ? row.run : {}),
                                     ...("routedModel" in row
                                       ? {
                                           modelSelection: row.routedModel,
@@ -9167,7 +9187,8 @@ describe("OrchestratorMcpService provider resolution", () => {
                 [{ ...existing, maxLiveRuns: 2 }, unlimited],
                 {},
                 {
-                  liveRuns: (task) => Effect.succeed(task.id === unlimited.id ? null : 1),
+                  liveRuns: (task) =>
+                    Effect.succeed(task.id === unlimited.id ? null : { live: 2, held: 1 }),
                   recentRunCounts: () => Effect.succeed(new Map([[existing.id, counts]])),
                   memoryStarvation: Effect.succeed(null),
                 },
@@ -9176,10 +9197,11 @@ describe("OrchestratorMcpService provider resolution", () => {
           );
           const { tasks } = yield* mcp.listScheduledTasks(client, { projectId });
           assert.deepEqual(
-            tasks.map((task) => [task.maxLiveRuns, task.liveRuns, task.runCounts]),
+            tasks.map((task) => [task.maxLiveRuns, task.liveRuns, task.heldRuns, task.runCounts]),
             [
-              [2, 1, counts],
+              [2, 2, 1, counts],
               [
+                undefined,
                 undefined,
                 undefined,
                 {
@@ -13082,7 +13104,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           // Made and pushed from a shell: no server call, no newer review, no client watching.
           run(work, "commit", "-q", "--allow-empty", "-m", "second");
           run(work, "push", "-q", "origin", "cs/work");
-          yield* TestClock.adjust(PUSH_POLL_INTERVAL);
+          yield* TestClock.adjust(yield* PushPollInterval);
           yield* Deferred.await(stopped);
         }).pipe(Effect.provide(layer));
 
@@ -14856,6 +14878,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
       yield* Effect.gen(function* () {
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         const result = yield* service.capabilities(scope);
+        assert.isTrue(result.features.postCapRebaseReview);
         assert.isDefined(result.capacity);
         assert.equal(result.capacity?.cpuCores, 12);
         assert.equal(result.capacity?.loadAverage1m, 3.0);
@@ -14891,6 +14914,154 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
   );
 
   it.effect(
+    "capabilities publishes live slotReservations with requester wake slots, omits expired ones, and publishes 0 slots for seat-only unit-joining delegates",
+    () =>
+      Effect.gen(function* () {
+        const idleRoot = ThreadId.make("thread:cap-idle-root");
+        const activeParent = ThreadId.make("thread:cap-active-parent");
+        const expiredThread = ThreadId.make("thread:cap-expired");
+        const dependencies = Layer.mergeAll(
+          NodeServices.layer,
+          ServerSettings.layerTest(),
+          RepoSlotReservations.layerMemory,
+          Layer.mock(ProviderRegistry.ProviderRegistry)({
+            getProviders: Effect.succeed([]),
+          }),
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+            list: () => Effect.succeed([]),
+          }),
+          Layer.mock(ThreadManagementService.ThreadManagementService)({
+            getThreadRecords: () => Effect.succeed(parentProjection()),
+          }),
+          Layer.mock(ProjectService.ProjectService)({
+            getById: () => Effect.succeedSome(projectRecord),
+            getWithRepositoryIdentity: () => Effect.succeedSome(projectRecord),
+          }),
+          Layer.mock(SecretRequests.SecretRequests)({}),
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+          Layer.mock(HostResources.HostResources)({
+            read: Effect.succeed({
+              sampledAt: 1_000,
+              cpuUtilization: 0.25,
+              cpuCount: 8,
+              availableMemoryBytes: 24 * GIB,
+              totalMemoryBytes: 32 * GIB,
+              loadAverage: [1, 1, 1] as const,
+            }),
+          }),
+          Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            getActiveTurnWorkspaces: () =>
+              Effect.succeed([
+                { threadId: activeParent, projectId, worktreePath: "/wt/active-parent" },
+              ]),
+            getOpenCommandTasks: Effect.succeed([]),
+            getRepoCapacityWorktrees: () => Effect.succeed([]),
+            getThread: (threadId) =>
+              Effect.succeed({
+                id: threadId,
+                projectId,
+                worktreePath: threadId === activeParent ? "/wt/active-parent" : null,
+                interactionMode: "default",
+                archivedAt: null,
+                deletedAt: null,
+                lineage: {
+                  rootThreadId: threadId,
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                },
+              } as unknown as OrchestrationV2AppThread),
+          }),
+        );
+        const layer = Layer.merge(
+          dependencies,
+          layerOrchestratorService.pipe(Layer.provide(dependencies)),
+        );
+
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+
+          // Expired reservation (0 + 24h <= 25h) must be filtered out before the next sweep.
+          yield* reservations.register(
+            {
+              requesterThreadId: expiredThread,
+              projectId,
+              repositoryKeys: ["github.com/gigazoro/codeship"],
+              slots: 1,
+              seats: 1,
+              scopeKey: "AB#13471-expired",
+              createsWorktree: true,
+              waitsForSeat: false,
+            },
+            0,
+          );
+          yield* TestClock.adjust(Duration.hours(25));
+          const nowMs = Duration.toMillis(Duration.hours(25));
+          // Idle root requester in same repo waiting for 1 launch -> publishes slots: 2 (1 wake + 1 launch).
+          yield* reservations.register(
+            {
+              requesterThreadId: idleRoot,
+              projectId,
+              repositoryKeys: ["github.com/gigazoro/codeship"],
+              slots: 1,
+              seats: 1,
+              scopeKey: "AB#13471",
+              createsWorktree: true,
+              waitsForSeat: false,
+            },
+            nowMs,
+          );
+          // Second place for the same idle requester in the same repo -> publishes slots: 1 (no duplicate wake).
+          yield* reservations.register(
+            {
+              requesterThreadId: idleRoot,
+              projectId: ProjectId.make("project:codeship-second"),
+              repositoryKeys: ["github.com/gigazoro/codeship"],
+              slots: 1,
+              seats: 1,
+              scopeKey: "AB#13471-second",
+              createsWorktree: true,
+              waitsForSeat: false,
+            },
+            nowMs + 500,
+          );
+          // Active parent waiting only for a machine seat for a unit-joining delegate -> publishes slots: 0.
+          yield* reservations.register(
+            {
+              requesterThreadId: activeParent,
+              projectId,
+              repositoryKeys: ["github.com/gigazoro/codeship"],
+              slots: 0,
+              seats: 1,
+              scopeKey: "AB#13471-child",
+              delegatingThreadId: activeParent,
+              createsWorktree: true,
+              waitsForSeat: true,
+            },
+            nowMs + 1_000,
+          );
+
+          const result = yield* service.capabilities(scope);
+          const encoded = yield* encodeCapabilities(result);
+          assert.deepEqual(
+            encoded.capacity?.slotReservations?.map((entry) => ({
+              threadId: entry.threadId,
+              slots: entry.slots,
+              scopeKey: entry.scopeKey,
+            })),
+            [
+              { threadId: idleRoot, slots: 2, scopeKey: "AB#13471" },
+              { threadId: idleRoot, slots: 1, scopeKey: "AB#13471-second" },
+              { threadId: activeParent, slots: 0, scopeKey: "AB#13471-child" },
+            ],
+          );
+        }).pipe(Effect.provide(layer), withIsolatedMachineChecks);
+      }),
+  );
+
+  it.effect(
     "delegateTask places before local admission: a full machine sends work to a free peer, and pinned, retry, unpushed-main, unit-with-a-seat, or less-loaded cases stay local",
     () =>
       Effect.gen(function* () {
@@ -14911,6 +15082,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly personRequested?: boolean;
           /** Local admission refuses every start it is asked about. */
           readonly admissionRefuses?: boolean;
+          readonly capPriority?: "blocker";
+          readonly scopeKey?: string;
         }) =>
           Effect.gen(function* () {
             const delegatedRemotely = yield* Ref.make<ReadonlyArray<EnvironmentId>>([]);
@@ -15164,6 +15337,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                   task: "Implement feature",
                   role: "implementation",
                   isolation: "worktree",
+                  ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
+                  ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                   ...(input.delegateTarget === undefined ? {} : { target: input.delegateTarget }),
                 })
                 .pipe(Effect.result);
@@ -15222,6 +15397,20 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(explicitPeer.outcome._tag, "Success");
         assert.deepEqual(explicitPeer.remoteEnvs, [peerEnvId]);
         assert.equal(explicitPeer.admissionChecks, 0);
+
+        // 1d. A blocker delegation stays local instead of auto-placing to a peer so it holds or
+        // claims its reservation on the parent's own machine.
+        const blockerStaysLocal = yield* runScenario({
+          localLoad1m: 12,
+          peerLoad1m: 0.5,
+          localFull: true,
+          admissionRefuses: true,
+          capPriority: "blocker",
+          scopeKey: "AB#13471",
+        });
+        assert.equal(blockerStaysLocal.outcome._tag, "Failure");
+        assert.deepEqual(blockerStaysLocal.remoteEnvs, []);
+        assert.equal(blockerStaysLocal.admissionChecks, 1);
 
         // 2. Local overloaded, peer idle, but target.environmentId explicitly pins local -> stays local.
         const pinnedLocal = yield* runScenario({
@@ -15361,6 +15550,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           readonly role?: "implementation" | "review" | "research" | "design";
           readonly interactionMode?: "default" | "plan";
           readonly capExemption?: "broken_main" | "incident";
+          readonly capPriority?: "blocker";
+          readonly scopeKey?: string;
           readonly targetEnvironmentId?: EnvironmentId;
           readonly memoryShort?: boolean;
           /** What the named machine answers instead of starting the task. */
@@ -15377,6 +15568,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             >([]);
             const dispatchedBypasses = yield* Ref.make<ReadonlyArray<string | undefined>>([]);
             const checkedCheckouts: Array<string | null | undefined> = [];
+            const seenReservations: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
             const parentRecords = (
               subagents: OrchestrationV2ThreadProjection["subagents"],
             ): OrchestrationV2ThreadProjection => {
@@ -15425,20 +15617,30 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             const dependencies = Layer.mergeAll(
               NodeServices.layer,
               ServerSettings.layerTest(),
-              RepoConcurrencyAdmission.layerTest(({ requestedCount, checkoutPath }) =>
-                Effect.sync(() => checkedCheckouts.push(checkoutPath)).pipe(
-                  Effect.as({
-                    allowed: input.activeCount + (requestedCount ?? 1) <= 4,
-                    activeCount: input.activeCount,
-                    requestedCount: requestedCount ?? 1,
-                    limit: 4,
-                    repoKey: "github.com/pingdotgg/t3code",
-                    breakdown: [
-                      { environmentId: "local", label: "local", count: input.activeCount },
-                    ],
+              RepoConcurrencyAdmission.layerTest({
+                withReservation: (reservation, use) =>
+                  Effect.gen(function* () {
+                    seenReservations.push(reservation);
+                    checkedCheckouts.push(reservation.checkoutPath);
+                    const req = reservation.requestedCount ?? 1;
+                    const decision = {
+                      allowed: reservation.exempt === true || input.activeCount + req <= 4,
+                      activeCount: input.activeCount,
+                      requestedCount: req,
+                      limit: 4,
+                      repoKey: "github.com/pingdotgg/t3code",
+                      breakdown: [
+                        {
+                          environmentId: "local" as const,
+                          label: "local",
+                          count: input.activeCount,
+                        },
+                      ],
+                    };
+                    if (!decision.allowed) return { admitted: false as const, decision };
+                    return { admitted: true as const, decision, value: yield* use(decision) };
                   }),
-                ),
-              ),
+              }),
               Layer.mock(ProviderRegistry.ProviderRegistry)({
                 getProviders: Effect.succeed([codexProvider]),
               }),
@@ -15559,6 +15761,9 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                     ? {}
                     : { interactionMode: input.interactionMode }),
                   ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
+                  ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
+                  ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+                  ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                   ...(input.targetEnvironmentId === undefined
                     ? {}
                     : { target: { environmentId: input.targetEnvironmentId } }),
@@ -15573,6 +15778,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               dispatchedBypasses: yield* Ref.get(dispatchedBypasses),
               remoteDelegations: yield* Ref.get(remoteDelegations),
               checkedCheckouts,
+              seenReservations,
             };
           });
 
@@ -15600,6 +15806,37 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.equal(agentRequested.localDispatches, 0);
         const exempted = yield* runDelegate({ activeCount: 4, capExemption: "incident" });
         assert.deepEqual(exempted.dispatchedBypasses, ["incident"]);
+        const blockerMissingScope = yield* runDelegate({
+          activeCount: 4,
+          capPriority: "blocker",
+        });
+        assert.equal(blockerMissingScope.outcome._tag, "Failure");
+        if (blockerMissingScope.outcome._tag === "Failure") {
+          assert.equal(blockerMissingScope.outcome.failure.code, "invalid_request");
+        }
+        const blockerRefused = yield* runDelegate({
+          activeCount: 4,
+          capPriority: "blocker",
+          scopeKey: "AB#13471",
+        });
+        assert.equal(blockerRefused.outcome._tag, "Failure");
+        assert.deepInclude(blockerRefused.seenReservations[0], {
+          requesterThreadId: parentThreadId,
+          priority: "blocker",
+          scopeKey: "AB#13471",
+        });
+        const exemptBlocker = yield* runDelegate({
+          activeCount: 4,
+          capExemption: "incident",
+          capPriority: "blocker",
+          scopeKey: "AB#13471",
+        });
+        assert.deepInclude(exemptBlocker.seenReservations[0], {
+          exempt: true,
+          requesterThreadId: parentThreadId,
+          priority: "blocker",
+          scopeKey: "AB#13471",
+        });
         const underCap = yield* runDelegate({ activeCount: 3, turnStartedBy: "person" });
         assert.deepEqual(underCap.dispatchedBypasses, [undefined]);
 
@@ -15681,7 +15918,15 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         const raceDeps = Layer.mergeAll(
           NodeServices.layer,
           ServerSettings.layerTest(),
-          RepoConcurrencyAdmission.layerLive().pipe(Layer.provide(liveAdmissionDeps)),
+          RepoConcurrencyAdmission.layerLive().pipe(
+            Layer.provide(liveAdmissionDeps),
+            Layer.provide(
+              ConfigProvider.layerAdd(
+                ConfigProvider.fromEnv({ env: { T3CODE_IMPLEMENTATION_ADMISSION: "shadow" } }),
+                { asPrimary: true },
+              ),
+            ),
+          ),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed([codexProvider]),
           }),
@@ -15870,12 +16115,15 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           }>;
           readonly existingReceiptIndices?: ReadonlyArray<number>;
           readonly capExemption?: "broken_main" | "incident";
+          readonly capPriority?: "blocker";
+          readonly scopeKey?: string;
           readonly intent?: "review";
         }) =>
           Effect.gen(function* () {
             const dispatched = yield* Ref.make(0);
             const requestedCounts: Array<number> = [];
             const exemptCounts: Array<number | undefined> = [];
+            const seenReservations: Array<RepoConcurrencyAdmission.RepoConcurrencyCheckInput> = [];
             let receiptIndex = 0;
             const dependencies = Layer.mergeAll(
               NodeServices.layer,
@@ -15883,6 +16131,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               RepoConcurrencyAdmission.layerTest({
                 withReservation: (reservation, use) =>
                   Effect.gen(function* () {
+                    seenReservations.push(reservation);
                     const req = reservation.requestedCount ?? 1;
                     if (reservation.exempt === true) exemptCounts.push(req);
                     else requestedCounts.push(req);
@@ -15956,6 +16205,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                       ? input.threads
                       : input.threads.map((thread) => ({ ...thread, intent: input.intent })),
                   ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
+                  ...(input.capPriority === undefined ? {} : { capPriority: input.capPriority }),
+                  ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
                 })
                 .pipe(Effect.result);
             }).pipe(Effect.provide(layer));
@@ -15964,6 +16215,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               dispatched: yield* Ref.get(dispatched),
               requestedCounts,
               exemptCounts,
+              seenReservations,
             };
           });
 
@@ -16015,10 +16267,59 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         const incidentBatch = yield* runCreateThreads({
           activeCount: 4,
           capExemption: "incident",
+          capPriority: "blocker",
+          scopeKey: "AB#13471-inc",
           threads: [{ title: "Hotfix", prompt: "Mitigate incident" }],
         });
         assert.isTrue(incidentBatch.dispatched > 0);
         assert.deepEqual(incidentBatch.exemptCounts, [1]);
+        assert.deepInclude(incidentBatch.seenReservations[0], {
+          exempt: true,
+          requesterThreadId: parentThreadId,
+          priority: "blocker",
+          scopeKey: "AB#13471-inc",
+        });
+
+        const blockerMissingScope = yield* runCreateThreads({
+          activeCount: 4,
+          capPriority: "blocker",
+          threads: [{ title: "Blocker", prompt: "Priority 1" }],
+        });
+        assert.equal(blockerMissingScope.outcome._tag, "Failure");
+        if (blockerMissingScope.outcome._tag === "Failure") {
+          assert.equal(blockerMissingScope.outcome.failure.code, "invalid_request");
+        }
+
+        const blockerBatch = yield* runCreateThreads({
+          activeCount: 4,
+          capPriority: "blocker",
+          scopeKey: "AB#13471-batch-1",
+          threads: [
+            { title: "Blocker 1", prompt: "Priority 1 a" },
+            { title: "Blocker 2", prompt: "Priority 1 b" },
+          ],
+        });
+        assert.equal(blockerBatch.outcome._tag, "Failure");
+        assert.deepInclude(blockerBatch.seenReservations[0], {
+          requesterThreadId: parentThreadId,
+          priority: "blocker",
+          scopeKey: "AB#13471-batch-1",
+          requestedCount: 2,
+        });
+
+        const secondBlockerBatch = yield* runCreateThreads({
+          activeCount: 4,
+          capPriority: "blocker",
+          scopeKey: "AB#13471-batch-2",
+          threads: [{ title: "Blocker 3", prompt: "Priority 1 c" }],
+        });
+        assert.equal(secondBlockerBatch.outcome._tag, "Failure");
+        assert.deepInclude(secondBlockerBatch.seenReservations[0], {
+          requesterThreadId: parentThreadId,
+          priority: "blocker",
+          scopeKey: "AB#13471-batch-2",
+          requestedCount: 1,
+        });
 
         // An urgent batch is never refused, but every implementation member takes a seat to start.
         const brokenMainBatch = yield* runCreateThreads({
@@ -16108,7 +16409,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             list: () => Effect.succeed({ tasks: [savedTask, ordinaryTask] }),
             recentRunCounts: () => Effect.succeed(new Map()),
             memoryStarvation: Effect.succeed(null),
-            liveRuns: () => Effect.succeed(0),
+            liveRuns: () => Effect.succeed({ live: 0, held: 0 }),
           }),
         );
         const listedScheduled = yield* Effect.gen(function* () {

@@ -1,4 +1,5 @@
 import { expect } from "e2e";
+import { lineEdgeKeys } from "./mac-page.ts";
 import { test, WEB } from "./t3.ts";
 
 test(
@@ -64,8 +65,9 @@ test(
     await composer.press("ArrowRight");
     await composer.pressSequentially("d");
     await expect(screen.getByRole("listbox")).toBeHidden();
-    await composer.press("Home");
-    await composer.press("End");
+    const lineEdge = await lineEdgeKeys(browser);
+    await composer.press(lineEdge.start);
+    await composer.press(lineEdge.end);
     await expect(screen.getByRole("listbox")).toBeHidden();
     await composer.pressSequentially("e");
     await app.screenshot("escape-leave-return-edit");

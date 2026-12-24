@@ -1,14 +1,15 @@
 import { msg, t } from "../../lib/i18n";
 import { resolveLinkedThreadOpen } from "@t3tools/client-runtime/linked-thread";
 import {
-  formatSubagentDisplayTitle,
+  isBackgroundCommand,
   resolveSubagentMetadata,
   subagentCardDetail,
   subagentDetailPreview,
+  subagentTitle,
+  type TaskGroupKind,
 } from "@t3tools/client-runtime/state/subagent-display";
 import {
   isActiveSubagentStatus,
-  promptTitle,
   type RuntimeSubagent,
   type SubagentWorkflowGroup,
 } from "@t3tools/client-runtime/state/subagentRuntime";
@@ -21,6 +22,28 @@ import {
 } from "@t3tools/contracts";
 import { resolveSelectableModel } from "@t3tools/shared/model";
 
+/** How the pill that opens a turn's tasks, and the sheet it opens, name them. */
+export const TASK_GROUP_COPY = {
+  agents: {
+    icon: "person.2",
+    title: msg("Agents"),
+    open: msg("Open agents, {summary}"),
+    hint: msg("Opens this turn's subagents"),
+  },
+  commands: {
+    icon: "terminal",
+    title: msg("Commands"),
+    open: msg("Open commands, {summary}"),
+    hint: msg("Opens this turn's commands"),
+  },
+  tasks: {
+    icon: "person.2",
+    title: msg("Tasks"),
+    open: msg("Open tasks, {summary}"),
+    hint: msg("Opens this turn's tasks"),
+  },
+} as const satisfies Record<TaskGroupKind, Record<"icon" | "title" | "open" | "hint", string>>;
+
 export type SubagentRowTone = "working" | "completed" | "failed" | "stopped";
 
 export interface SubagentRowPresentation {
@@ -32,6 +55,8 @@ export interface SubagentRowPresentation {
   readonly canOpenThread: boolean;
   /** The linked environment the task runs in, when it runs in one. */
   readonly runsOn: string | null;
+  /** A background command has no model or provider of its own to show. */
+  readonly isCommand: boolean;
 }
 
 export interface SubagentThreadTarget {
@@ -71,16 +96,18 @@ export function subagentThreadTarget(
     : { ...target, linked: { viaEnvironmentId: environmentId, label: remote.label } };
 }
 
-function rowTitle(
-  subagent: Pick<OrchestrationV2Subagent, "title" | "prompt">,
-  resolve: typeof t,
-): string {
-  const title = subagent.title?.trim();
-  if (title) return formatSubagentDisplayTitle(title);
-  const prompt = subagent.prompt.trim();
-  if (prompt.length === 0) return resolve(msg("Subagent"));
-  return promptTitle(prompt);
-}
+type SubagentRowInput = Pick<
+  OrchestrationV2Subagent,
+  | "title"
+  | "prompt"
+  | "status"
+  | "progress"
+  | "result"
+  | "childThreadId"
+  | "remoteChild"
+  | "command"
+> &
+  Partial<Pick<OrchestrationV2Subagent, "origin">>;
 
 function rowTone(status: OrchestrationV2Subagent["status"]): SubagentRowTone {
   if (isActiveSubagentStatus(status)) return "working";
@@ -89,8 +116,8 @@ function rowTone(status: OrchestrationV2Subagent["status"]): SubagentRowTone {
   return "stopped";
 }
 
-function rowStatusLabel(status: OrchestrationV2Subagent["status"], resolve: typeof t): string {
-  switch (status) {
+function rowStatusLabel(subagent: SubagentRowInput, resolve: typeof t): string {
+  switch (subagent.status) {
     case "pending":
     case "running":
       return resolve(msg("Working"));
@@ -101,7 +128,9 @@ function rowStatusLabel(status: OrchestrationV2Subagent["status"], resolve: type
     case "completed":
       return resolve(msg("Completed"));
     case "failed":
-      return resolve(msg("Failed"));
+      return isBackgroundCommand(subagent)
+        ? resolve(msg("Command failed"))
+        : resolve(msg("Failed"));
     case "cancelled":
       return resolve(msg("Cancelled"));
     case "interrupted":
@@ -110,23 +139,21 @@ function rowStatusLabel(status: OrchestrationV2Subagent["status"], resolve: type
 }
 
 export function resolveSubagentRowPresentation(
-  subagent: Pick<
-    OrchestrationV2Subagent,
-    "title" | "prompt" | "status" | "progress" | "result" | "childThreadId" | "remoteChild"
-  >,
+  subagent: SubagentRowInput,
   canOpenRemote = false,
   resolve: typeof t = t,
 ): SubagentRowPresentation {
   const live = isActiveSubagentStatus(subagent.status);
   return {
-    title: rowTitle(subagent, resolve),
+    title: subagentTitle(subagent, resolve),
     detail: subagentDetailPreview(subagent),
-    statusLabel: rowStatusLabel(subagent.status, resolve),
+    statusLabel: rowStatusLabel(subagent, resolve),
     tone: rowTone(subagent.status),
     live,
     canOpenThread:
       subagent.childThreadId !== null || (subagent.remoteChild !== undefined && canOpenRemote),
     runsOn: subagent.remoteChild?.label ?? null,
+    isCommand: isBackgroundCommand(subagent),
   };
 }
 

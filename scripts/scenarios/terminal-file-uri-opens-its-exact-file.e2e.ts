@@ -6,6 +6,7 @@ import * as FileSystem from "effect/FileSystem";
 
 import { T3_HOME } from "../e2e.config.ts";
 import { runPromise, test, WEB } from "./t3.ts";
+import { printFileLink } from "./terminal-links.ts";
 
 const EDITOR_ARGS = `${T3_HOME}/editor-args.txt`;
 
@@ -24,12 +25,11 @@ const removeEditorArgs = () =>
     Effect.flatMap(FileSystem.FileSystem, (fs) => fs.remove(EDITOR_ARGS, { force: true })),
   );
 
-// GNU ls, made hostless, for filenames that end like a position.
+// As GNU ls lists a filename that ends like a position; it writes `:` as `%3a`.
 const listed = (name: string) =>
-  `command ls -d --hyperlink=always --color=never -1 --quoting-style=literal -- '${name}' | sed -E 's@file://[^/]+/@file:///@'`;
+  printFileLink({ uriPath: name.replaceAll(":", "%3a"), label: name });
 // An opaque label, so only the URI can name the file.
-const hashed = (uriPath: string) =>
-  `printf '\\033]8;;file://%s\\033\\\\CLICKME\\033]8;;\\033\\\\\\n' "$PWD/${uriPath}"`;
+const hashed = (uriPath: string) => printFileLink({ uriPath, label: "CLICKME" });
 
 const LINKS = [
   { print: listed("report.txt:12-64"), opens: ["report.txt:12-64"] },
@@ -40,7 +40,7 @@ const LINKS = [
 ];
 
 test(
-  "Ctrl+click on a terminal file URI opens the exact file it names, even one ending like a position",
+  "Ctrl or Cmd+click on a terminal file URI opens the exact file it names, even one ending like a position",
   WEB,
   async ({ t3, app, browser, screen }) => {
     await removeEditorArgs();
@@ -85,10 +85,10 @@ test(
       if (!canvas) throw new Error("The terminal canvas is not on the page.");
       // Alternate rows, or a quick second click on the same spot counts as a double-click.
       await browser.mouse.move(canvas.x + 16, canvas.y + canvas.height / 2 - (index % 2) * 40);
-      await browser.keyboard.down("Control");
+      await browser.keyboard.down("ControlOrMeta");
       await browser.mouse.down();
       await browser.mouse.up();
-      await browser.keyboard.up("Control");
+      await browser.keyboard.up("ControlOrMeta");
 
       await expect
         .poll(() => readLines(EDITOR_ARGS), { timeout: 15_000 })

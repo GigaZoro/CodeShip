@@ -1592,9 +1592,6 @@ importers:
       three:
         specifier: 0.180.0
         version: 0.180.0
-      unbash:
-        specifier: ^5.0.0
-        version: 5.0.0
     devDependencies:
       '@effect/vitest':
         specifier: 4.1.6
@@ -2259,6 +2256,9 @@ importers:
       remark-rehype:
         specifier: 'catalog:'
         version: 11.1.2
+      unbash:
+        specifier: ^5.0.0
+        version: 5.0.0
       unified:
         specifier: 'catalog:'
         version: 11.0.5

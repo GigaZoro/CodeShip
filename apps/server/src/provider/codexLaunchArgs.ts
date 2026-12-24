@@ -1,6 +1,13 @@
 import { tokenizeCliArgs } from "@t3tools/shared/cliArgs";
 import { compareSemverVersions, parseSemver } from "@t3tools/shared/semver";
 
+import {
+  basicTomlString,
+  inlineToml,
+  isTomlTable,
+  parseOverrideValue,
+} from "./codexOverrideToml.ts";
+
 const T3CODE_CODEX_LAUNCH_ARGS_ENV = "T3CODE_CODEX_LAUNCH_ARGS";
 
 export const resolveCodexLaunchArgs = (
@@ -92,13 +99,71 @@ const filterLaunchArgs = (launchArgs: string | undefined, allowed: LaunchArgFilt
 const MCP_LIST_DISABLED_FEATURES = new Set(["apps", "connectors", "plugins"]);
 const EXEC_DISABLED_FEATURES = new Set([...MCP_LIST_DISABLED_FEATURES, "hooks", "codex_hooks"]);
 
+/**
+ * Rewrites the value of each of these flags, in the `flag value` and the inline forms. One rewritten
+ * to nothing goes together with its flag.
+ */
+const rewriteFlagValues = (
+  args: ReadonlyArray<string>,
+  flags: ReadonlyArray<string>,
+  rewrite: (value: string) => string | undefined,
+) =>
+  args.flatMap((arg, index) => {
+    if (flags.includes(args[index - 1] ?? "")) return rewrite(arg) ?? [];
+    if (flags.includes(arg)) return rewrite(args[index + 1] ?? "") === undefined ? [] : arg;
+    const inlineFlag = flags.find((flag) => arg.startsWith(flag));
+    if (inlineFlag === undefined) return arg;
+    const valueStart = inlineFlag.length + (arg[inlineFlag.length] === "=" ? 1 : 0);
+    const value = rewrite(arg.slice(valueStart));
+    return value === undefined ? [] : arg.slice(0, valueStart) + value;
+  });
+
 // Codex can apply explicit --enable flags after trailing -c overrides.
 const omitFeatureEnables = (args: ReadonlyArray<string>, features: ReadonlySet<string>) =>
-  args.filter((arg, index) => {
-    if (arg.startsWith("--enable=")) return !features.has(arg.slice("--enable=".length));
-    if (arg === "--enable") return !features.has(args[index + 1] ?? "");
-    return !(args[index - 1] === "--enable" && features.has(arg));
-  });
+  rewriteFlagValues(args, ["--enable"], (feature) => (features.has(feature) ? undefined : feature));
+
+const PLUGINS_FEATURE = new Set(["plugins"]);
+
+/** Launch args for an app server without plugins, whatever the user's own args turn on. */
+export const codexAppServerArgsWithoutPlugins = (launchArgs?: string) => [
+  ...omitFeatureEnables(codexAppServerArgs(launchArgs), PLUGINS_FEATURE),
+  "-c",
+  "features.plugins=false",
+];
+
+/** A config override without the part that turns plugins on, or nothing when that is all of it. */
+const withoutPluginsTurnedOn = (override: string) => {
+  const equals = override.indexOf("=");
+  const key = override.slice(0, equals).trim();
+  const value = parseOverrideValue(override.slice(equals + 1));
+  if (key === "features.plugins") return value === true ? undefined : override;
+  if (key !== "features" || !isTomlTable(value) || value.plugins !== true) return override;
+  const others = Object.entries(value).filter(([feature]) => feature !== "plugins");
+  return others.length === 0 ? undefined : `features=${inlineToml(Object.fromEntries(others))}`;
+};
+
+/**
+ * On Windows npm's `codex.cmd` parses its arguments twice, which breaks a folder like `Tom & Jerry`
+ * in a basic TOML string. A literal one survives, but holds no apostrophe or control character.
+ */
+const trustFolderOverride = (folder: string) =>
+  /['\p{Cc}]/u.test(folder)
+    ? `projects={${basicTomlString(folder)}={trust_level="trusted"}}`
+    : `projects={'${folder}'={trust_level='trusted'}}`;
+
+/**
+ * Launch args for an app server that follows the config of `folder`, which decides about plugins.
+ * An arg that turns them on would beat it. Codex reads a folder's config only once it is trusted.
+ */
+export const codexAppServerArgsForFolder = (folder: string, launchArgs?: string) => [
+  ...rewriteFlagValues(
+    omitFeatureEnables(codexAppServerArgs(launchArgs), PLUGINS_FEATURE),
+    ["--config", "-c"],
+    withoutPluginsTurnedOn,
+  ),
+  "-c",
+  trustFolderOverride(folder),
+];
 
 export const codexExecLaunchArgs = (launchArgs?: string) =>
   omitFeatureEnables(filterLaunchArgs(launchArgs, EXEC_FILTER), EXEC_DISABLED_FEATURES);

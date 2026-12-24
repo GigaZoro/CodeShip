@@ -1,5 +1,6 @@
 /// <reference lib="dom" />
 // The DOM lib types the function this scenario runs in the page.
+import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
 import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -32,7 +33,7 @@ const scenarioServerPid = Effect.gen(function* () {
 });
 
 /**
- * Linux only: leaves the server no free file descriptor, so node-pty's forkpty(3) fails as it does when a
+ * Leaves the server no free file descriptor, so node-pty's forkpty(3) fails as it does when a
  * host runs out. Returns the restore; only this process's soft limit changes.
  */
 const exhaustFileDescriptors = Effect.fn("scenario.exhaustFileDescriptors")(function* (
@@ -50,7 +51,8 @@ const exhaustFileDescriptors = Effect.fn("scenario.exhaustFileDescriptors")(func
   return run("prlimit", [`--pid=${pid}`, `--nofile=${soft}:${hard}`]);
 });
 
-test(
+// Reading the server's /proc entry and lowering its limit with prlimit both need Linux.
+test.runIf(isLinuxHost)(
   "A terminal whose shell cannot start says why, also after its drawer reopens",
   WEB,
   async ({ t3, app, browser, screen }) => {
@@ -75,7 +77,9 @@ test(
         return null;
       });
       await terminal.focus();
+      // oxlint-disable-next-line t3code/no-control-only-shortcut -- This scenario runs on Linux only.
       await browser.keyboard.press("Control+Shift+A");
+      // oxlint-disable-next-line t3code/no-control-only-shortcut -- This scenario runs on Linux only.
       await browser.keyboard.press("Control+Shift+C");
       return browser.evaluate(() => document.body.dataset.terminalCopy ?? "");
     };

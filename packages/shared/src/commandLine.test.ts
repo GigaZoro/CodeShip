@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { joinCommandLine, splitCommandLine, splitQuotedCommandLine } from "./commandLine.ts";
+import {
+  extractCommandCwd,
+  joinCommandLine,
+  normalizeCommandCwd,
+  splitCommandLine,
+  splitQuotedCommandLine,
+} from "./commandLine.ts";
 
 describe("commandLine", () => {
   it("splits pasted command lines on spaces outside quotes", () => {
@@ -25,5 +31,15 @@ describe("commandLine", () => {
       { text: "|", outsideQuotes: "|" },
       { text: "a|b", outsideQuotes: "|b" },
     ]);
+  });
+
+  it("normalizes and extracts non-blank command working directories across aliases", () => {
+    expect(normalizeCommandCwd("  /repo/app \t ")).toBe("/repo/app");
+    expect(normalizeCommandCwd("   \t\n  ")).toBeUndefined();
+    expect(normalizeCommandCwd(42)).toBeUndefined();
+    expect(extractCommandCwd({ cwd: "  ", workdir: " /repo/work " })).toBe("/repo/work");
+    expect(extractCommandCwd({ workingDirectory: "/repo/camel" })).toBe("/repo/camel");
+    expect(extractCommandCwd({ cwd: "\t\n", workdir: "" })).toBeUndefined();
+    expect(extractCommandCwd(undefined)).toBeUndefined();
   });
 });

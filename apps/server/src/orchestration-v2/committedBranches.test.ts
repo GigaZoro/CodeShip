@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import type * as GitManager from "../git/GitManager.ts";
@@ -232,6 +233,31 @@ it.layer(layer)("makeCommittedBranchCheck", (it) => {
           }),
           null,
         );
+      }),
+    ),
+  );
+
+  it.effect("leaves a remote it could not connect to alone for ten minutes", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { root, origin, cwd, git, tip, check } = yield* repository;
+        const elsewhere = `${root}/elsewhere`;
+        yield* git(["clone", origin, elsewhere], root);
+        yield* git(["fetch", cwd, `feature:feature`], elsewhere);
+        yield* git(["merge", "--ff-only", tip], elsewhere);
+        yield* git(["push", "origin", "main"], elsewhere);
+        // Each sweep makes its own check, so only the rest is shared between them.
+        const sweep = Effect.suspend(() =>
+          check().findUnlanded({ namedFolders: [cwd], searchedFolders: [], branches: feature }),
+        );
+        const unlanded = { folder: cwd, branch: "feature", tip };
+
+        yield* git(["remote", "set-url", "origin", "https://127.0.0.1:1/repo.git"]);
+        assert.deepEqual(yield* sweep, unlanded);
+        yield* git(["remote", "set-url", "origin", origin]);
+        assert.deepEqual(yield* sweep, unlanded);
+        yield* TestClock.adjust("10 minutes");
+        assert.equal(yield* sweep, null);
       }),
     ),
   );

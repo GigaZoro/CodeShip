@@ -194,17 +194,22 @@ export const actsAsCaller = <P, A, E, R>(
 export const writes = <P, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
   options?: {
-    /** Whether a linked caller may make it, as for uploads its own sends need. */
-    readonly linkedCallers?: "allowed";
+    /** Thread-only callers must pass the handler's own authorization for the record they change. */
+    readonly linkedCallers?: "allowed" | "thread-only";
+    readonly linkedAction?: string;
   },
 ) =>
   declare(
     (params: P) =>
       orchestratingCaller.pipe(
         Effect.tap((caller) =>
-          options?.linkedCallers === "allowed"
+          options?.linkedCallers === "allowed" ||
+          (options?.linkedCallers === "thread-only" && caller.caller !== undefined)
             ? Effect.void
-            : assertNotLinked(caller, "change this environment's scheduled tasks"),
+            : assertNotLinked(
+                caller,
+                options?.linkedAction ?? "change this environment's scheduled tasks",
+              ),
         ),
         Effect.flatMap(() => handle(params)),
       ),
@@ -592,15 +597,18 @@ const routed = Effect.fn("McpToolAccess.routed")(function* <Tools extends Record
         const admission = yield* (remote as RemoteCheck<typeof params>)(params);
         if (Option.isNone(forwarding)) return yield* linksUnavailable;
         // The peer trusts `delegatedFrom`, `delegatedRole` and `delegatedTaskRole` from this link, so only RemoteDelegation sets them, never a caller.
+        // `capPriority` only holds a place on the caller's own machine, which the peer cannot wake.
         const {
           delegatedFrom: _claimed,
           delegatedRole: _claimedRole,
           delegatedTaskRole: _claimedTaskRole,
+          capPriority: _capPriority,
           ...safeParams
         } = params as {
           delegatedFrom?: unknown;
           delegatedRole?: unknown;
           delegatedTaskRole?: unknown;
+          capPriority?: unknown;
         };
         const result = yield* forwarding.value.call(
           scope,

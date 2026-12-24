@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "./sideChatTitle.ts";
 import { t, tn } from "@t3tools/shared/i18n";
 
 import { threadKey } from "./entities.ts";
@@ -44,7 +45,7 @@ export function runningChildrenWarning(
 ): RunningChildrenWarning | null {
   const count = children.length;
   if (count === 0) return null;
-  const named = children.slice(0, NAMED_CHILDREN_LIMIT).map((child) => child.title);
+  const named = children.slice(0, NAMED_CHILDREN_LIMIT).map((child) => threadDisplayTitle(child));
   const more = count - named.length;
   const names =
     more > 0 ? [...named, t("and {count} more", { count: more })].join("\n") : named.join("\n");

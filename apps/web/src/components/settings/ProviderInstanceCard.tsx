@@ -1299,7 +1299,7 @@ export function ProviderInstanceCard({
                 </Badge>
               )}
               {versionLabel ? (
-                <code className="max-w-24 shrink-0 truncate text-xs text-muted-foreground">
+                <code className="max-w-24 min-w-0 shrink-99 truncate text-xs text-muted-foreground">
                   {versionLabel}
                 </code>
               ) : null}
@@ -1567,6 +1567,7 @@ export function ProviderInstanceCard({
               />
               <DraftInput
                 id={`provider-instance-${instanceId}-display-name`}
+                aria-label={t("Display name")}
                 size="sm"
                 className="min-w-0 flex-1 @min-[32rem]/settings-row:w-56"
                 value={instance.displayName ?? ""}

@@ -26,6 +26,7 @@ import { emulateMediaFeatures } from "../../../test/emulatedMedia";
 import { useDiffPanelSessionStore, useDiffPanelStore } from "~/diffPanelStore";
 import { makeThreadFixture } from "~/test-fixtures";
 import { MessagesTimeline } from "./MessagesTimeline";
+import type { TimelineNavigation, TimelineViewport } from "./timelineViewport";
 import { Sidebar, SidebarContent, SidebarGroup, SidebarProvider } from "../ui/sidebar";
 import { ScrollArea } from "../ui/scroll-area";
 
@@ -161,6 +162,40 @@ function makeMessageEntry(id: string, role: "user" | "assistant", text: string):
   };
 }
 
+function makeLongTurnEntries(promptText: string): Entry[] {
+  return [
+    makeMessageEntry("user-1", "user", promptText),
+    ...Array.from({ length: 18 }, (_, index) =>
+      makeMessageEntry(
+        `assistant-${index}`,
+        "assistant",
+        `Step ${index + 1}: inspecting layout metrics and verifying scroll range behavior across surfaces.\n\nAdditional details for block ${index + 1} so the timeline overflows comfortably.`,
+      ),
+    ),
+  ];
+}
+
+/** The mounted timeline's scroller, once its initial end scroll has landed. */
+async function overflowingScroller(listRef: TimelineProps["listRef"]): Promise<HTMLElement> {
+  return await vi.waitFor(() => {
+    const node = listRef.current?.getScrollableNode() as HTMLElement | undefined;
+    expect(node).toBeDefined();
+    expect(node!.scrollHeight).toBeGreaterThan(node!.clientHeight + 200);
+    expect(node!.scrollTop).toBeGreaterThan(100);
+    return node!;
+  });
+}
+
+async function stickyPromptButton(container: Element): Promise<HTMLButtonElement> {
+  return await vi.waitFor(() => {
+    const button = container.querySelector<HTMLButtonElement>(
+      "[data-sticky-current-prompt] button",
+    );
+    expect(button).not.toBeNull();
+    return button!;
+  });
+}
+
 function buildUnifiedPatch(lineCount: number): string {
   const added = Array.from(
     { length: lineCount },
@@ -254,29 +289,87 @@ function setDarkAppearance(enabled: boolean): Disposable {
   };
 }
 
+interface ObservedLayoutShift {
+  readonly value: number;
+  readonly hadRecentInput: boolean;
+  readonly sources: ReadonlyArray<{
+    readonly rowId: string | null;
+    readonly prevY: number;
+    readonly currY: number;
+    readonly width: number;
+    readonly height: number;
+  }>;
+}
+
 function observeCumulativeLayoutShift() {
   let cls = 0;
+  const counted: Array<ObservedLayoutShift> = [];
+  const record = (entry: PerformanceEntry) => {
+    const shift = entry as PerformanceEntry & {
+      hadRecentInput?: boolean;
+      value?: number;
+      sources?: ReadonlyArray<{
+        node: Node | null;
+        previousRect: DOMRectReadOnly;
+        currentRect: DOMRectReadOnly;
+      }>;
+    };
+    if (!shift.hadRecentInput && typeof shift.value === "number") {
+      cls += shift.value;
+      counted.push({
+        value: shift.value,
+        hadRecentInput: Boolean(shift.hadRecentInput),
+        sources: (shift.sources ?? []).map((source) => ({
+          rowId:
+            source.node instanceof HTMLElement
+              ? (source.node.closest<HTMLElement>("[data-timeline-row-id]")?.dataset
+                  .timelineRowId ?? null)
+              : null,
+          prevY: Math.round(source.previousRect.y),
+          currY: Math.round(source.currentRect.y),
+          width: Math.round(source.currentRect.width),
+          height: Math.round(source.currentRect.height),
+        })),
+      });
+    }
+  };
   const observer = new PerformanceObserver((list) => {
     for (const entry of list.getEntries()) {
-      const shift = entry as PerformanceEntry & { hadRecentInput?: boolean; value?: number };
-      if (!shift.hadRecentInput && typeof shift.value === "number") {
-        cls += shift.value;
-      }
+      record(entry);
     }
   });
   observer.observe({ type: "layout-shift", buffered: false });
   return {
     takeScore() {
       for (const entry of observer.takeRecords()) {
-        const shift = entry as PerformanceEntry & { hadRecentInput?: boolean; value?: number };
-        if (!shift.hadRecentInput && typeof shift.value === "number") {
-          cls += shift.value;
-        }
+        record(entry);
       }
       return cls;
     },
+    describeCountedShifts() {
+      return JSON.stringify(counted);
+    },
     [Symbol.dispose]() {
       observer.disconnect();
+    },
+  };
+}
+
+function trackScrollEndAt(
+  scroller: HTMLElement,
+  targetScrollTop: number,
+): { readonly settled: () => boolean } & Disposable {
+  let didSettle = false;
+  const onScrollEnd = () => {
+    if (Math.abs(scroller.scrollTop - targetScrollTop) <= 1) {
+      didSettle = true;
+    }
+  };
+  scroller.addEventListener("scrollend", onScrollEnd);
+  return {
+    settled: () => didSettle,
+    [Symbol.dispose]() {
+      scroller.removeEventListener("scrollend", onScrollEnd);
     },
   };
 }
@@ -534,16 +627,7 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     await page.viewport(1280, 800);
     const props = makeTimelineProps();
     const promptText = "Refactor timeline scroll shadows and add a one-line sticky prompt header";
-    const entries: Entry[] = [
-      makeMessageEntry("user-1", "user", promptText),
-      ...Array.from({ length: 18 }, (_, index) =>
-        makeMessageEntry(
-          `assistant-${index}`,
-          "assistant",
-          `Step ${index + 1}: inspecting layout metrics and verifying scroll range behavior across surfaces.\n\nAdditional details for block ${index + 1} so the timeline overflows comfortably.`,
-        ),
-      ),
-    ];
+    const entries = makeLongTurnEntries(promptText);
 
     let idleScrollListeners = 0;
     {
@@ -575,23 +659,20 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     // Working mode + scroll-edge shadow + sticky prompt add zero extra JS scroll listeners.
     expect(workingScrollListeners).toBe(idleScrollListeners);
 
-    const scroller = await vi.waitFor(() => {
-      const node = workingProps.listRef.current?.getScrollableNode() as HTMLElement | undefined;
-      expect(node).toBeDefined();
-      expect(node!.scrollHeight).toBeGreaterThan(node!.clientHeight + 200);
-      expect(node!.scrollTop).toBeGreaterThan(100);
-      return node!;
-    });
+    const scroller = await overflowingScroller(workingProps.listRef);
     const shadow = screen.container.querySelector<HTMLElement>('[data-scroll-edge-shadow="top"]');
     expect(shadow).not.toBeNull();
 
     // Pre-visit 0, 260, and 520 so LegendList mounts and measures row heights across the full 0..520 span before measuring CLS.
     await act(() => {
+      // Follow lets go of the initial end scroll in the app; this mount has no follow hook.
+      workingProps.listRef.current!.cancelScroll();
       scroller.scrollTop = 0;
       scroller.dispatchEvent(new Event("scroll"));
     });
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain("Step 1:");
+      expect(workingProps.listRef.current!.getState().scroll).toBe(0);
       expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
     });
     await act(() => {
@@ -600,6 +681,7 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     });
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain("Step 4:");
+      expect(workingProps.listRef.current!.getState().scroll).toBe(260);
       expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
     });
     await act(() => {
@@ -608,6 +690,11 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     });
     await vi.waitFor(() => {
       expect(screen.container.textContent).toContain("Step 7:");
+      const state = workingProps.listRef.current!.getState();
+      expect(state.scroll).toBe(520);
+      for (let index = 0; index <= 7; index += 1) {
+        expect(state.sizeAtIndex(index)).toBeGreaterThan(0);
+      }
     });
     await act(() => {
       scroller.scrollTop = 0;
@@ -615,6 +702,7 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     });
     await vi.waitFor(() => {
       expect(scroller.scrollTop).toBe(0);
+      expect(workingProps.listRef.current!.getState().scroll).toBe(0);
       expect(getComputedStyle(shadow!).opacity).toBe("0");
       expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
     });
@@ -671,11 +759,16 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
     const activeButton = screen.container.querySelector<HTMLButtonElement>(
       "[data-sticky-current-prompt] button",
     )!;
-    await userEvent.click(activeButton);
-    await vi.waitFor(() => {
-      expect(scroller.scrollTop).toBe(0);
-      expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
-    });
+    {
+      using jumpEnd = trackScrollEndAt(scroller, 0);
+      await userEvent.click(activeButton);
+      // Wait for smooth scroll completion so LegendList clears its imperative scroll target before the next scroll.
+      await vi.waitFor(() => {
+        expect(jumpEnd.settled()).toBe(true);
+        expect(scroller.scrollTop).toBe(0);
+        expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+      });
+    }
 
     // Scroll back down while working, then finish the turn (isWorking=false): header hides cleanly.
     await act(() => {
@@ -683,14 +776,20 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
       scroller.dispatchEvent(new Event("scroll"));
     });
     await vi.waitFor(() => {
+      expect(workingProps.listRef.current!.getState().scroll).toBe(520);
       expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
     });
 
+    const workingRowHeight = workingProps.listRef.current!.getState().sizeAtIndex(1) ?? 0;
+    expect(workingRowHeight).toBeGreaterThan(0);
+    const beforeFinishScrollTop = scroller.scrollTop;
+
     await screen.rerender(renderWorking(false, "light"));
     expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+    expect(scroller.scrollTop).toBe(beforeFinishScrollTop - workingRowHeight);
 
     // Cumulative Layout Shift across scroll and sticky header show/hide transitions is strictly 0.
-    expect(clsObserver.takeScore()).toBe(0);
+    expect(clsObserver.takeScore(), clsObserver.describeCountedShifts()).toBe(0);
 
     // Forced-colors mode hides the timeline scroll-edge shadow, preserves a visible focus-visible outline, and activates via Enter.
     await screen.rerender(renderWorking(true, "light"));
@@ -734,5 +833,212 @@ describe("Timeline scroll-edge shadow and sticky current-prompt header", () => {
         expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
       });
     }
+  });
+
+  it("keeps CLS 0 and preserves reading position when a turn finishes without input or after an interrupted sticky-prompt jump", async () => {
+    await page.viewport(1280, 800);
+    let viewport: TimelineViewport | null = null;
+    const props: Omit<TimelineProps, "timelineEntries"> = {
+      ...makeTimelineProps(),
+      onViewportAttach: (attached) => {
+        viewport = attached;
+        return () => {};
+      },
+    };
+    const promptText = "Keep visible assistant rows anchored when the working row disappears";
+    const entries = makeLongTurnEntries(promptText);
+
+    const renderWorking = (isWorking: boolean) => (
+      <MessagesTimeline
+        {...props}
+        isWorking={isWorking}
+        resolvedTheme="light"
+        topFadeEnabled
+        timelineEntries={entries}
+      />
+    );
+
+    await using screen = await render(renderWorking(true), {
+      container: sizedContainer(300, 760),
+    });
+
+    const scroller = await overflowingScroller(props.listRef);
+
+    const scrollTo = async (offset: number, expectedText: string) => {
+      await act(() => {
+        scroller.scrollTop = offset;
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      await vi.waitFor(() => {
+        expect(screen.container.textContent).toContain(expectedText);
+        expect(props.listRef.current!.getState().scroll).toBe(offset);
+      });
+    };
+
+    const shadow = screen.container.querySelector<HTMLElement>('[data-scroll-edge-shadow="top"]')!;
+    // Follow lets go of the initial end scroll in the app; this mount has no follow hook.
+    await act(() => {
+      props.listRef.current!.cancelScroll();
+    });
+    await scrollTo(0, "Step 1:");
+    await scrollTo(260, "Step 4:");
+    await scrollTo(520, "Step 7:");
+    await vi.waitFor(() => {
+      const state = props.listRef.current!.getState();
+      for (let index = 0; index <= 7; index += 1) {
+        expect(state.sizeAtIndex(index)).toBeGreaterThan(0);
+      }
+    });
+    await scrollTo(0, "Step 1:");
+    await vi.waitFor(() => {
+      expect(scroller.scrollTop).toBe(0);
+      expect(getComputedStyle(shadow).opacity).toBe("0");
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+    });
+    await scrollTo(520, "Step 7:");
+    await vi.waitFor(() => {
+      expect(Number(getComputedStyle(shadow).opacity)).toBeGreaterThan(0.9);
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
+    });
+    const workingRowHeight = props.listRef.current!.getState().sizeAtIndex(1) ?? 0;
+    expect(workingRowHeight).toBeGreaterThan(0);
+
+    const findVisibleAssistantRow = () => {
+      const scrollerTop = scroller.getBoundingClientRect().top;
+      const scrollerBottom = scroller.getBoundingClientRect().bottom;
+      const rows = [
+        ...screen.container.querySelectorAll<HTMLElement>(
+          '[data-timeline-row-kind="message"][data-message-role="assistant"]',
+        ),
+      ];
+      const match = rows.find((row) => {
+        const rect = row.getBoundingClientRect();
+        return rect.top >= scrollerTop && rect.bottom <= scrollerBottom;
+      });
+      expect(match).toBeDefined();
+      return {
+        rowId: match!.dataset.timelineRowId!,
+        relativeTop: Math.round(match!.getBoundingClientRect().top - scrollerTop),
+      };
+    };
+
+    const assertZeroShiftTurnCompletion = async () => {
+      const anchor = findVisibleAssistantRow();
+      const beforeScrollTop = scroller.scrollTop;
+      using clsObserver = observeCumulativeLayoutShift();
+      await screen.rerender(renderWorking(false));
+      expect(screen.container.querySelector("[data-sticky-current-prompt]")).toBeNull();
+      const afterRow = screen.container.querySelector<HTMLElement>(
+        `[data-timeline-row-id="${CSS.escape(anchor.rowId)}"]`,
+      );
+      expect(afterRow).not.toBeNull();
+      expect(
+        Math.round(afterRow!.getBoundingClientRect().top - scroller.getBoundingClientRect().top),
+      ).toBe(anchor.relativeTop);
+      expect(clsObserver.takeScore(), clsObserver.describeCountedShifts()).toBe(0);
+      expect(scroller.scrollTop).toBe(beforeScrollTop - workingRowHeight);
+    };
+
+    // Baseline: turn completion at scrollTop 520 without prior pointer input (hadRecentInput=false).
+    await assertZeroShiftTurnCompletion();
+
+    const assertInterruptedJumpKeepsPosition = async (interrupt: () => void) => {
+      await screen.rerender(renderWorking(true));
+      await scrollTo(520, "Step 7:");
+      const button = await stickyPromptButton(screen.container);
+      // Programmatic click starts the animated jump without setting Chrome's 500ms hadRecentInput mask.
+      await act(() => {
+        button.click();
+      });
+      await act(() => {
+        interrupt();
+        scroller.scrollTop = 520;
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      await vi.waitFor(() => {
+        expect(props.listRef.current!.getState().scroll).toBe(520);
+        expect(screen.container.querySelector("[data-sticky-current-prompt]")).not.toBeNull();
+      });
+      await assertZeroShiftTurnCompletion();
+    };
+
+    // Case 1: a scroll key heard on the body, where the sticky header's click can leave focus.
+    await assertInterruptedJumpKeepsPosition(() => {
+      document.body.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "PageDown", bubbles: true, cancelable: true }),
+      );
+    });
+
+    // Case 2: a press on the trailing overlay scrollbar.
+    await assertInterruptedJumpKeepsPosition(() => {
+      const scrollerRect = scroller.getBoundingClientRect();
+      scroller.dispatchEvent(
+        new PointerEvent("pointerdown", {
+          bubbles: true,
+          // Within timelineViewport's 16px overlay-scrollbar hit band, outside a narrow classic gutter.
+          clientX: scrollerRect.right - 14,
+          clientY: scrollerRect.top + 80,
+          pointerType: "mouse",
+        }),
+      );
+    });
+
+    // Case 3: a timeline command, as the composer's PageUp and PageDown send.
+    await assertInterruptedJumpKeepsPosition(() => {
+      viewport!.navigate({ releasesFollow: true });
+    });
+  });
+
+  it("finishes an upward jump while an embedded frame has focus, then hears that frame's scrolls again", async () => {
+    await page.viewport(1280, 800);
+    const navigations: TimelineNavigation[] = [];
+    const props: Omit<TimelineProps, "timelineEntries"> = {
+      ...makeTimelineProps(),
+      onViewportAttach: (viewport) =>
+        viewport.subscribe((navigation) => navigations.push(navigation)),
+    };
+    await using screen = await render(
+      <MessagesTimeline
+        {...props}
+        isWorking
+        topFadeEnabled
+        timelineEntries={makeLongTurnEntries("Jump past an embedded frame")}
+      />,
+      { container: sizedContainer(300, 760) },
+    );
+    const scroller = await overflowingScroller(props.listRef);
+    const scrollTo = async (offset: number) => {
+      await act(() => {
+        scroller.scrollTop = offset;
+      });
+      await vi.waitFor(() => expect(props.listRef.current!.getState().scroll).toBe(offset));
+    };
+    await act(() => {
+      props.listRef.current!.cancelScroll();
+    });
+    await scrollTo(520);
+
+    // Focus stands in for the pointer resting on the frame: either one marks its input as unseen.
+    const frame = document.createElement("iframe");
+    frame.style.cssText = "position: absolute; top: 0; width: 10px; height: 10px";
+    scroller.append(frame);
+    frame.focus({ preventScroll: true });
+    expect(document.activeElement).toBe(frame);
+
+    const button = await stickyPromptButton(screen.container);
+    navigations.length = 0;
+    {
+      using jumpEnd = trackScrollEndAt(scroller, 0);
+      await act(() => {
+        button.click();
+      });
+      await vi.waitFor(() => expect(jumpEnd.settled()).toBe(true));
+    }
+    expect(navigations).toEqual([{ source: "command", releasesFollow: true }]);
+
+    await scrollTo(520);
+    navigations.length = 0;
+    await scrollTo(400);
+    expect(navigations).toEqual([{ source: "scroll" }]);
   });
 });

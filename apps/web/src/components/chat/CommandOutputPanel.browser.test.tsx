@@ -178,6 +178,15 @@ describe("CommandOutputPanel", () => {
     await expect.element(screen.getByText("2 of 2")).toBeVisible();
     expect(screen.container.querySelectorAll("mark[data-match]")).toHaveLength(2);
 
+    // Escape that cancels an input method's word keeps the search open.
+    await act(() =>
+      input
+        .element()
+        .dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", keyCode: 229, bubbles: true }),
+        ),
+    );
+    await expect.element(input).toHaveValue("warn");
     await act(() =>
       input.element().dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })),
     );

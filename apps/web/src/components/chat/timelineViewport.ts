@@ -131,6 +131,12 @@ export function attachTimelineViewport(
     top: scrollNode.scrollTop,
     height: scrollNode.scrollHeight,
   });
+  const readScroll = () =>
+    scrolledUp({
+      top: scrollNode.scrollTop,
+      height: scrollNode.scrollHeight,
+      programmatic: programmaticHolds > 0,
+    });
   // Only a frame's input reaches the timeline unseen. Any other unexplained upward move is not
   // the reader's: the browser clamps scrollTop when content briefly shrinks.
   const frameHasInput = () =>
@@ -139,11 +145,7 @@ export function attachTimelineViewport(
       scrollNode.contains(document.activeElement));
   const handleScroll = () => {
     if (
-      scrolledUp({
-        top: scrollNode.scrollTop,
-        height: scrollNode.scrollHeight,
-        programmatic: programmaticHolds > 0,
-      }) &&
+      readScroll() &&
       frameHasInput() &&
       // LegendList updates its scroll state on the next animation frame.
       resolveTimelineIsAtEnd({
@@ -190,6 +192,8 @@ export function attachTimelineViewport(
       return () => {
         if (released) return;
         released = true;
+        // The event of our last move can still be queued, and it arrives unheld.
+        readScroll();
         programmaticHolds -= 1;
       };
     },

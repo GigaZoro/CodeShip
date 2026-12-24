@@ -40,7 +40,7 @@ jobs:
     name: Preflight
     if: github.repository != 'pingdotgg/t3code'
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
       clerk_publishable_key: ${{ steps.public_config.outputs.clerk_publishable_key }}
@@ -91,18 +91,21 @@ jobs:
           REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          tags() {
+            node .github/scripts/fork-release.cjs read "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$1"
+          }
           version="${REQUESTED_VERSION#v}"
           if [[ -z "$version" ]]; then
             prefix="$(date -u +%Y).$((10#$(date -u +%m%d)))"
-            last="$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$prefix." \
-              --jq "[.[].ref | ltrimstr(\"refs/tags/v$prefix.\") | tonumber?] | max // 0")"
+            last="$(tags "$prefix." | jq "[.[].ref | ltrimstr(\"refs/tags/v$prefix.\") | tonumber?] | max // 0")"
             version="$prefix.$((last + 1))"
           fi
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "::error::Version must look like 2026.1030.1, got '$version'."
             exit 1
           fi
-          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/v$version" --silent 2>/dev/null; then
+          taken="$(tags "$version" | jq --arg ref "refs/tags/v$version" 'any(.[]; .ref == $ref)')"
+          if [[ "$taken" == true ]]; then
             echo "::error::Tag v$version already exists in $GITHUB_REPOSITORY."
             exit 1
           fi
@@ -220,7 +223,7 @@ jobs:
     name: Publish GitHub Release
     needs: [preflight, desktop_win_x64]
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 40
     permissions:
       # Starts release-fork-macos.yml.
       actions: write
@@ -244,7 +247,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          previous=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // empty')
+          previous="$(node .github/scripts/fork-release.cjs read "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            | jq -r '[.[] | select(.draft == false and .prerelease == false)][0].tag_name // empty')"
           if [[ -n "$previous" ]]; then
             node .github/scripts/release-notes.cjs render "$previous" > release-notes.md
           else
@@ -301,25 +305,26 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ "$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=1" --jq length)" == 0 ]]; then
-            echo "The first release has no macOS update feed to carry."
-          else
-            read -r previous has_feed <<<"$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" \
-              --jq '"\(.tag_name) \(any(.assets[]; .name == "latest-mac.yml"))"')"
-            if [[ "$has_feed" == true ]]; then
-              gh release download "$previous" --repo "$GITHUB_REPOSITORY" --pattern latest-mac.yml --dir "$RUNNER_TEMP/previous-feed"
-              node .github/scripts/fork-release.cjs carry-macos-feed "$previous" "$RUNNER_TEMP/previous-feed/latest-mac.yml" \
-                > release-assets/latest-mac.yml
-              cat release-assets/latest-mac.yml
-            else
-              echo "::warning::$previous has no latest-mac.yml, so Macs fail their update check until this release's macOS build is attached."
-            fi
-          fi
+          node .github/scripts/fork-release.cjs carry-macos-feed release-assets/latest-mac.yml
           ls -la release-assets
 
+      # Nothing reruns this job once main has moved on, so a failed try gets one more. The
+      # action replaces the files of a release it finds published, so neither try runs then.
+      - name: Look for the published release
+        id: before
+        env: &release-lookup
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: node .github/scripts/fork-release.cjs published "$VERSION" >> "$GITHUB_OUTPUT"
+
+      # The slowest of 53 releases took under 8 minutes here.
       - name: Publish release
-        uses: softprops/action-gh-release@v3
-        with:
+        id: publish
+        if: steps.before.outputs.published == 'false'
+        continue-on-error: true
+        timeout-minutes: 12
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with: &publish-release
           tag_name: v${{ needs.preflight.outputs.version }}
           target_commitish: ${{ github.sha }}
           name: T3.CodeShip v${{ needs.preflight.outputs.version }}
@@ -335,10 +340,24 @@ jobs:
           fail_on_unmatched_files: true
           token: ${{ github.token }}
 
+      # Gives GitHub time to list a draft that it made before it answered with an error, so
+      # the second try completes that draft instead of creating another.
+      - name: Wait before publishing again
+        if: steps.publish.outcome == 'failure'
+        run: sleep 120
+
+      - name: Look for the published release again
+        id: after
+        if: steps.publish.outcome == 'failure'
+        env: *release-lookup
+        run: node .github/scripts/fork-release.cjs published "$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Publish release again
+        if: steps.after.outputs.published == 'false'
+        timeout-minutes: 12
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
+        with: *publish-release
+
       - name: Build the macOS app for this release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ needs.preflight.outputs.version }}
-        run: |
-          gh workflow run release-fork-macos.yml --repo "$GITHUB_REPOSITORY" --ref "v$VERSION" \
-            -f version="$VERSION"
+        env: *release-lookup
+        run: node .github/scripts/fork-release.cjs start-macos "$VERSION"

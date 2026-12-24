@@ -16,6 +16,7 @@ import {
   isListedThreadLineage,
   isOrchestrationV2TerminalRunStatus,
   isOrchestrationV2WorkActive,
+  orchestrationV2RunAwaitsMemory,
   type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
@@ -69,6 +70,7 @@ import {
   backgroundTaskHoldsCompletion,
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
+  deriveUndeliveredDelegatedResults,
   isRunningChildThread,
   taskResultUndelivered,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
@@ -827,6 +829,7 @@ const openTasks = (projection: Pick<OrchestrationV2ThreadProjection, "subagents"
  * For a chat that still works: whether nothing has happened in it, nor in the delegated work it
  * waits on, for longer than their providers' turns ever go quiet. A pending approval or question
  * counts as nothing. Work on another machine, or a command, leaves no trace here while it runs.
+ * `updating`: an update holds starts now, or ended so recently that they may not have started yet.
  */
 export const stalledWork = Effect.fnUntraced(function* (
   threadManagement: Pick<ThreadManagementServiceShape, "getThreadRecords">,
@@ -835,6 +838,7 @@ export const stalledWork = Effect.fnUntraced(function* (
     "thread" | "runs" | "providerThreads" | "subagents"
   >,
   now: DateTime.DateTime,
+  updating: boolean,
 ) {
   const run = projection.runs.find((candidate) =>
     ["preparing", "starting", "running", "waiting"].includes(candidate.status),
@@ -848,7 +852,7 @@ export const stalledWork = Effect.fnUntraced(function* (
   const seen = new Set<ThreadId>([projection.thread.id]);
   let open = openTasks(projection);
   // Stop has something to end: a turn, the chat's tasks or its background work.
-  const stoppable =
+  const hasWork =
     run !== undefined ||
     open.length > 0 ||
     projection.providerThreads.some((providerThread) =>
@@ -876,7 +880,80 @@ export const stalledWork = Effect.fnUntraced(function* (
     now: DateTime.toEpochMillis(now),
     limitMs,
   });
-  return quietMs === null ? undefined : { quietMs, since: lastActivity, stoppable };
+  if (quietMs === null) return undefined;
+  // Quiet because this machine starts nothing in it: the chat goes on by itself, so Stop would cut
+  // sound work. With no update around, what one held is stuck.
+  const held = yield* waitsForMachine(threadManagement, projection, {
+    update: updating,
+    memory: true,
+  });
+  return { quietMs, since: lastActivity, held, stoppable: hasWork && !held };
+});
+
+/**
+ * Whether a chat that still works, and the delegated chats it waits on, only wait for this machine:
+ * a repository slot, account usage and, where `holds` says so, its update or memory. Work that goes
+ * on meanwhile, a start that comes by itself or a wait for a person in any of them says no.
+ */
+export const waitsForMachine = Effect.fnUntraced(function* (
+  threadManagement: Pick<ThreadManagementServiceShape, "getThreadRecords">,
+  projection: Pick<
+    OrchestrationV2ThreadProjection,
+    "thread" | "runs" | "providerThreads" | "subagents"
+  >,
+  holds: { readonly update: boolean; readonly memory: boolean },
+) {
+  const seen = new Set<ThreadId>([projection.thread.id]);
+  const chats = [projection];
+  // A hold of another owner keeps a queued run waiting after usage or the update let it go.
+  const machineHolds = (run: OrchestrationV2Run) =>
+    run.status === "queued"
+      ? run.queueHeldByRepoCap === true ||
+        (run.queueHeld !== true &&
+          (run.queueWaitingForQuota === true ||
+            (holds.update && run.queueHeldByUpdateDrain === true)))
+      : holds.memory && orchestrationV2RunAwaitsMemory(run);
+  let held = false;
+  for (let chat = chats.pop(); chat !== undefined; chat = chats.pop()) {
+    const { thread, runs, subagents, providerThreads } = chat;
+    const unfinished = runs.filter((run) => !isOrchestrationV2TerminalRunStatus(run.status));
+    const undelivered = deriveUndeliveredDelegatedResults({ subagents, runs }) !== undefined;
+    const open = openTasks(chat);
+    const waits = unfinished.length > 0 || undelivered;
+    if (
+      thread.archivedAt !== null ||
+      thread.deletedAt !== null ||
+      !unfinished.every(machineHolds) ||
+      (undelivered && !holds.update) ||
+      (open.length === 0 && !waits) ||
+      providerThreads.some((providerThread) =>
+        backgroundWorkHoldsCompletion(providerThread.pendingBackgroundTasks ?? []),
+      )
+    ) {
+      return false;
+    }
+    held ||= waits;
+    for (const task of open) {
+      if (
+        task.remoteChild !== undefined ||
+        task.command !== undefined ||
+        task.childThreadId === null
+      ) {
+        return false;
+      }
+      if (seen.has(task.childThreadId)) continue;
+      seen.add(task.childThreadId);
+      chats.push(
+        yield* threadManagement.getThreadRecords(task.childThreadId, [
+          "runs",
+          "subagents",
+          "providerThreads",
+        ]),
+      );
+    }
+  }
+  // Chats that only wait for each other wait for nothing this machine would give them.
+  return held;
 });
 
 function latestRestartContinuation(
@@ -1461,10 +1538,12 @@ const make = Effect.gen(function* () {
           thread.id,
           selection,
         );
+        const previousRunId =
+          thread.tailRunId !== undefined ? thread.tailRunId : thread.latestRunId;
         return {
           ...command,
           continuationAutoRoute: route,
-          ...(thread.latestRunId ? { continuationPreviousRunId: thread.latestRunId } : {}),
+          ...(previousRunId ? { continuationPreviousRunId: previousRunId } : {}),
         };
       });
     }
@@ -1500,6 +1579,7 @@ const make = Effect.gen(function* () {
       const restricted = input.scheduled && hasVendorExclusions(input.routingConstraints);
       const started =
         !input.newThread && (thread.activeProviderThreadId !== null || thread.latestRunId !== null);
+      const previousRunId = thread.tailRunId !== undefined ? thread.tailRunId : thread.latestRunId;
       const projectId = input.projectId ?? thread.projectId;
       const strategy =
         command.type === "delegated_task.request" ? command.workspaceStrategy : undefined;
@@ -1588,6 +1668,7 @@ const make = Effect.gen(function* () {
               ? yield* routing.routeStartedAuto({
                   selection: owner,
                   projectId,
+                  ...(cwd === null ? {} : { cwd }),
                   scheduled: input.scheduled,
                   background,
                   requesterThreadId: input.threadId,
@@ -1666,9 +1747,7 @@ const make = Effect.gen(function* () {
                   ? { degradedReason: "no-dissimilar-provider-available" as const }
                   : {}),
                 autoRoute,
-                ...(thread.latestRunId === null
-                  ? {}
-                  : { autoRoutePreviousRunId: thread.latestRunId }),
+                ...(previousRunId === null ? {} : { autoRoutePreviousRunId: previousRunId }),
               };
             }
           }
@@ -1682,8 +1761,8 @@ const make = Effect.gen(function* () {
         return {
           ...command,
           modelSelection: autoRoute.selection,
-          ...(started && thread.latestRunId !== null
-            ? { autoRoutePreviousRunId: thread.latestRunId, requestedModelSelection: selection }
+          ...(started && previousRunId !== null
+            ? { autoRoutePreviousRunId: previousRunId, requestedModelSelection: selection }
             : {}),
           ...(excludesQuotaVendor(
             input.routingConstraints,
@@ -3263,7 +3342,8 @@ const make = Effect.gen(function* () {
     return (
       hasStoppableRun ||
       hasPendingRecovery ||
-      child.thread.limitRecovery?.autoResume === true ||
+      (child.thread.limitRecovery?.autoResume === true &&
+        (latestRun === undefined || child.thread.limitRecovery.runId === latestRun.id)) ||
       (child.thread.pullRequests ?? []).some((link) => link.watch !== undefined) ||
       derivePendingBackgroundWork({
         latestRun,

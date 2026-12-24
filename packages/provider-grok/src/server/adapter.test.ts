@@ -1,6 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off
-import * as NodeFS from "node:fs";
-
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import {
@@ -16,6 +13,7 @@ import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveSelfInvocation } from "@t3tools/shared/nodeRuntime";
+import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -64,8 +62,7 @@ const decodeModelRequest = Schema.decodeUnknownSync(Schema.fromJsonString(ModelR
 
 /** The model and effort writes Grok received, in wire order. */
 function modelWrites(requestLogPath: string): ReadonlyArray<string> {
-  return NodeFS.readFileSync(requestLogPath, "utf8")
-    .split("\n")
+  return readFinishedLines(requestLogPath)
     .filter(
       (line) =>
         line.includes('"session/set_model"') || line.includes('"session/set_config_option"'),

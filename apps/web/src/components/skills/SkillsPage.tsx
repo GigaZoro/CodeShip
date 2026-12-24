@@ -1,3 +1,4 @@
+import { clearSearchOnEscape } from "~/lib/clearSearchOnEscape";
 import { CopySkillToMachineButton } from "./CopySkillToMachineButton";
 import { useAtomValue } from "@effect/atom-react";
 import { connectionMayStillAnswer } from "@t3tools/client-runtime/connection";
@@ -213,7 +214,7 @@ function SkillRow(props: {
               ? t("Hide location of {name}", { name })
               : t("Show location of {name}", { name })
           }
-          className="-ms-1 flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+          className="-ms-1 -my-0.5 flex size-6 shrink-0 items-center justify-center rounded-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           onClick={() => setExpanded((current) => !current)}
         >
           <ChevronRightIcon
@@ -663,12 +664,12 @@ export function SkillsPanel(props: { readonly controlsSlot: HTMLElement | null }
               setTypedQuery(event.currentTarget.value);
               updateSearch({ q: event.currentTarget.value });
             }}
-            onKeyDown={(event) => {
-              if (event.key !== "Escape" || query.length === 0) return;
-              event.preventDefault();
-              setTypedQuery("");
-              updateSearch({ q: undefined });
-            }}
+            onKeyDown={(event) =>
+              clearSearchOnEscape(event, query, () => {
+                setTypedQuery("");
+                updateSearch({ q: undefined });
+              })
+            }
           />
         </InputGroup>
         {view.comparing ? (

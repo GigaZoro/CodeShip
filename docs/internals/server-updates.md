@@ -175,10 +175,13 @@ and delegated tasks, and runs the helper before it activates only when the launc
 start committed that version and the boot has not changed since the handoff, so the reboot cuts
 nothing and the held work resumes after the boot. Any other start (unmanaged, rolled back, or on a
 later boot) removes the request. On Linux the launcher stops that trial server moments after the
-commit, usually before the helper answers, and starts another, so the request also records how far
-the helper got and when the wait for its reboot ends: `started`, with a deadline systemd's stop
+commit, often while the helper still runs, and starts another. A stop must not cut the helper off:
+it would die before it rebooted anything, and the next server would wait for a reboot nobody issued.
+So a stopping server first waits for the answer and records it. The request says how far the helper
+got and when the wait for its reboot ends: `started`, with a deadline systemd's stop
 limit away, before a server runs the helper, which it runs only once that record is written, and
-`rebooting`, with a fresh deadline, once the helper answered 10. A server that finds either never
+`rebooting`, with a fresh deadline, once the helper answered 10. Only a server that was killed leaves
+`started` behind, and it may have issued the reboot. A server that finds either never
 asks the helper again, so it runs at most once per request; it waits only what is left of the
 recorded deadline, and should writing `rebooting` fail, the deadline recorded with `started` still
 bounds every replacement's wait. The deadline is wall-clock, since other processes read it, and one
@@ -509,10 +512,12 @@ started.
 A launcher failure returns a task ID. The task remains watched while startup evidence is
 unreadable, and its result arrives through normal task delivery. Recovery retries filesystem
 and database failures after a restart too. Missing legacy evidence proves neither execution
-nor non-execution. A deadline reports once before identity probes or termination, with cleanup
-explicitly pending. `task_cancel` hands a command to its runner, which closes the gate, stops the
-command and reports the result with the cancel's reason. The result says the command was stopped,
-that cleanup is still pending (when stopping fails or takes over 15 seconds), or that the
+nor non-execution. A deadline stops the command and reports once that stop has ended or failed, so
+the result carries what the command printed while it stopped and says whether it stopped on
+SIGTERM, was killed after the grace (or after the scope's stop timeout, when systemd killed it),
+or still has cleanup pending. `task_cancel` hands a command to its runner, which closes the gate, stops the
+command and reports the result with the cancel's reason. The result says the command was stopped
+or killed, that cleanup is still pending (when stopping fails or takes over 15 seconds), or that the
 command was cancelled before it started, and the cancel's response gives the same outcome as its
 `cleanup`. A command that already wrote its exit status keeps it: a cancel or deadline reports it
 as exited with its code. One whose exit status cannot be read is stopped anyway, and its result
@@ -548,7 +553,18 @@ folder, keeps the group's number from launch until the end is delivered, across 
 runner stops a finished command's remaining processes while its holder still proves ownership. Before
 each signal the runner checks that the holder runs, or the wrapper under the identity recorded for
 it; once neither does it signals no group, since the number may be another's, and what the command
-started runs on unless it ran in an agent scope unit, whose stop ends it without a group signal. A
+started runs on unless it ran in an agent scope unit, whose stop ends it without a group signal; a
+stop waits until the scope is empty, which systemd brings about within the scope's stop timeout.
+Without a scope, a process that left the command's group, as a spawner's `detached` child does,
+escapes the group's signals and is reparented once its parent ends, after which nothing ties it to
+the command. So each look during the stop reads the process table, follows what the wrapper and the
+followed processes started by PID and start time, and saves that list in the run folder before it
+signals anything; a stop a restart cuts short resumes from that list, and one that cannot save it
+signals anyway. It signals the followed
+processes outside the group itself and treats zombies as ended. A process that leaves the group and
+loses its parent between two looks escapes, and so does everything outside the group where `ps`
+cannot list processes. What SIGKILL did not end, what runs as another user, in the group or out of
+it, and a followed process `ps` stopped listing keep cleanup pending, and the result names each. A
 running holder also proves the machine did not restart since launch, whatever step the wall clock
 took. Neither platform treats an I/O failure as a missing status file or a delay as proof that a
 launch cannot execute.

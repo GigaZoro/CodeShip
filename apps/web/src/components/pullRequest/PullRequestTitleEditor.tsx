@@ -71,7 +71,7 @@ export function PullRequestTitleEditor({
       <PullRequestDetailTitleRow className="group gap-1">
         <SharedTooltipTrigger
           render={
-            <h1 className="min-w-0 flex-1 truncate text-base font-semibold leading-snug">
+            <h1 className="min-w-0 flex-1 truncate text-base font-semibold leading-snug max-sm:wrap-anywhere max-sm:whitespace-normal">
               {detail.title}
             </h1>
           }

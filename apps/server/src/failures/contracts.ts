@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import type * as SqlClient from "effect/sql/SqlClient";
-import { isCheckOrTestCommand, isLandingOrCheckRun } from "../peer/ThreadIntent.ts";
+import { isVerificationCommand, provesCheckPassed } from "../peer/ThreadIntent.ts";
 
 export const recordFixClaim = Effect.fn("FailureLedger.fixClaim")(function* (
   sql: SqlClient.SqlClient,
@@ -29,15 +29,19 @@ export const recordFixClaim = Effect.fn("FailureLedger.fixClaim")(function* (
     status: string;
     exit_code: number | null;
     expected_assertion: string | null;
+    pipefail: number | null;
   }>`
-    SELECT command,status,exit_code,expected_assertion FROM command_runs
+    SELECT command,status,exit_code,expected_assertion,pipefail FROM command_runs
     WHERE thread_id=${message.threadId} AND ended_at BETWEEN ${fix.started_at} AND ${occurredAt}
     ORDER BY ended_at DESC
   `;
-  const proof = receipts.find(
-    ({ command }) => isCheckOrTestCommand(command) || isLandingOrCheckRun(command),
-  );
-  if (proof?.status === "exited" && proof.exit_code === 0 && proof.expected_assertion === null)
+  const proof = receipts.find(({ command }) => isVerificationCommand(command));
+  if (
+    proof?.status === "exited" &&
+    proof.exit_code === 0 &&
+    proof.expected_assertion === null &&
+    provesCheckPassed(proof.command, { pipefail: proof.pipefail === 1 })
+  )
     return;
   yield* sql`INSERT INTO failure_events(attempt_id,producer,stage,class,code,occurred_at,evidence)
     VALUES(${"fix:" + message.id},'codeship','fix_report','contract_violation','unverified_fix',${occurredAt},

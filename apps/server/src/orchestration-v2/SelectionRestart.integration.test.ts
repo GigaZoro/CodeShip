@@ -45,7 +45,7 @@ import {
   cancelledRosterTaskWork,
   restartCancelledBackgroundWorkNote,
 } from "./RestartBackgroundNote.ts";
-import { limitFailoverCommand } from "./UsageLimitRecoveryWorker.ts";
+import { limitFailoverCommand } from "./LimitRecoveryDecision.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";

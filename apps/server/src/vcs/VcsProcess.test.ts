@@ -12,11 +12,13 @@ import * as Cause from "effect/Cause";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient } from "effect/http";
 import { ChildProcessSpawner } from "effect/process";
@@ -380,6 +382,96 @@ describe("VcsProcess.run", () => {
       yield* Fiber.join(burst);
       expect(yield* Ref.get(runner.total)).toBe(32);
       expect(yield* Ref.get(runner.peak)).toBe(4);
+    }),
+  );
+
+  it.effect("ends a queued run at its total deadline without starting it later", () =>
+    Effect.gen(function* () {
+      const runner = yield* gatedRunner;
+      const service = yield* VcsProcess.make.pipe(
+        Effect.provideService(ProcessRunner.ProcessRunner, runner.runner),
+      );
+      const warnings: Array<unknown> = [];
+      const spans: Array<Tracer.NativeSpan> = [];
+      const telemetryLayer = Layer.mergeAll(
+        Logger.layer([Logger.make((entry) => warnings.push(entry.message))], {
+          mergeWithExisting: false,
+        }),
+        Layer.succeed(
+          Tracer.Tracer,
+          Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              spans.push(span);
+              return span;
+            },
+          }),
+        ),
+      );
+      const input = {
+        operation: "synthetic.cli",
+        command: "C:\\Users\\alice\\az\\host-cli.exe",
+        args: ["secret-argument"],
+        cwd: "/workspace",
+        concurrency: { key: "host-cli", limit: 1 },
+      };
+      const held = yield* service.run(input).pipe(Effect.forkChild);
+      yield* runner.settle(1);
+      const patient = yield* service
+        .run(input)
+        .pipe(Effect.provide(telemetryLayer), Effect.forkChild);
+      const bounded = yield* service
+        .run({ ...input, totalTimeoutMs: 6_000 })
+        .pipe(Effect.flip, Effect.provide(telemetryLayer), Effect.forkChild);
+      yield* TestClock.adjust("6 seconds");
+
+      expect(yield* Fiber.join(bounded)).toMatchObject({
+        _tag: "VcsProcessTimeoutError",
+        operation: "synthetic.cli",
+        timeoutMs: 6_000,
+      });
+      expect(warnings).toEqual([
+        [
+          "process waited long for a free slot",
+          { operation: "synthetic.cli", command: "host-cli.exe", waitMs: 6_000, admitted: false },
+        ],
+      ]);
+      const runSpans = () => spans.filter(({ name }) => name === "VcsProcess.run");
+      expect(runSpans().map((span) => span.attributes.get("vcs.queue_wait_ms"))).toContain(6_000);
+
+      yield* Deferred.succeed(runner.gate, undefined);
+      yield* Fiber.join(held);
+      // A run without a deadline still waits for its turn and logs admitted: true once.
+      yield* Fiber.join(patient);
+      expect(yield* Ref.get(runner.total)).toBe(2);
+      expect(warnings).toEqual([
+        [
+          "process waited long for a free slot",
+          { operation: "synthetic.cli", command: "host-cli.exe", waitMs: 6_000, admitted: false },
+        ],
+        [
+          "process waited long for a free slot",
+          { operation: "synthetic.cli", command: "host-cli.exe", waitMs: 6_000, admitted: true },
+        ],
+      ]);
+      expect(runSpans().map((span) => span.attributes.get("vcs.queue_wait_ms"))).toEqual([
+        6_000, 6_000,
+      ]);
+    }),
+  );
+
+  it.effect("counts the run itself against the total deadline", () =>
+    Effect.gen(function* () {
+      const runner = yield* gatedRunner;
+      const service = yield* VcsProcess.make.pipe(
+        Effect.provideService(ProcessRunner.ProcessRunner, runner.runner),
+      );
+      const started = yield* service
+        .run({ ...baseInput, totalTimeoutMs: 1_000 })
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* runner.settle(1);
+      yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(started))._tag).toBe("VcsProcessTimeoutError");
     }),
   );
 

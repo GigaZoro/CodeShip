@@ -200,7 +200,7 @@ export function FontFamilyPicker({
       <ComboboxTrigger aria-label={ariaLabel} render={<SelectButton size="sm" />}>
         {selectedFamily.length === 0 ? defaultFamily : selectedFamily}
       </ComboboxTrigger>
-      <ComboboxPopup align="end" className="flex w-72 flex-col">
+      <ComboboxPopup aria-label={ariaLabel} align="end" className="flex w-72 flex-col">
         <ComboboxSearchInput
           placeholder={t("Search fonts…")}
           value={query}

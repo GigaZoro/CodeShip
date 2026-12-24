@@ -5,7 +5,7 @@ import type { ServerProviderUsageLimits } from "@t3tools/contracts/providerUsage
 import type { CodexSettings } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import { recoverAutoProbe } from "../autoProbe.ts";
+import { unansweredFundingProbe } from "../autoProbe.ts";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
@@ -102,7 +102,8 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
   const path = yield* Path.Path;
   const latestVersions = yield* ProviderLatestVersions.ProviderLatestVersions;
   const resetCreditCoordinator = yield* ResetCreditCoordinator.ResetCreditCoordinator;
-  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const serverConfig = yield* ServerConfig.ServerConfig;
+  const { stateDir } = serverConfig;
   const environment = yield* mergeProviderInstanceEnvironment(input.environment);
   const runtime = yield* makeCodexManagedRuntime({ instanceId, enabled, config, environment });
   // The limits login is a plain Codex login, so no ambient override may redirect it.
@@ -335,6 +336,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     Effect.provideService(FileSystem.FileSystem, fileSystem),
     Effect.provideService(Path.Path, path),
+    Effect.provideService(ServerConfig.ServerConfig, serverConfig),
   );
   const snapshotSettings = yield* makeProviderSnapshotSettingsSource(config);
   const resolveMaintenance = () => resolveOwnedCodexMaintenance(runtime.installation);
@@ -384,19 +386,24 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
     Effect.forkScoped,
   );
   const resolveRuntime = runtime.auth.controller.withAccess!(runtime.resolve);
-  const openAppServerClient = resolveRuntime.pipe(
-    Effect.flatMap((effective) =>
-      withCodexAppServerClient({
-        binaryPath: effective.config.binaryPath,
-        homePath: effective.config.homePath,
-        launchArgs: effective.config.launchArgs,
-        cwd: process.cwd(),
-        environment: effective.environment,
-      }),
-    ),
-    Effect.map(({ client }) => client),
-    Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-  );
+  const openClient = (plugins: "off" | "sync") =>
+    resolveRuntime.pipe(
+      Effect.flatMap((effective) =>
+        withCodexAppServerClient({
+          binaryPath: effective.config.binaryPath,
+          homePath: effective.config.homePath,
+          launchArgs: effective.config.launchArgs,
+          plugins,
+          cwd: process.cwd(),
+          environment: effective.environment,
+        }),
+      ),
+      Effect.map(({ client }) => client),
+      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+    );
+  const openAppServerClient = openClient("off");
+  // Plugins can bring MCP servers, so both settings pages need them.
+  const openPluginClient = openClient("sync");
   // Either Codex login can hold another workspace belonging to the same person.
   const checkResetAccount = Effect.fn("CodexManagedProvider.checkResetAccount")(
     function* (home: string, accountId: string | null | undefined) {
@@ -453,10 +460,10 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
         Effect.logWarning("Could not remove the Codex limits sign-in.", { cause }),
       ),
     );
-  const plugins = yield* makeCodexPluginManagement({ instanceId, openClient: openAppServerClient });
+  const plugins = yield* makeCodexPluginManagement({ instanceId, openClient: openPluginClient });
   const mcp = yield* makeCodexMcpManagement({
     instanceId,
-    openClient: openAppServerClient,
+    openClient: openPluginClient,
     runCli: (args) =>
       resolveRuntime.pipe(
         Effect.flatMap((effective) =>
@@ -579,7 +586,7 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             ? funding
             : ("unknown" as const);
         }),
-        Effect.catchCause(recoverAutoProbe("codex_managed", "unknown")),
+        Effect.catchCause(unansweredFundingProbe("codex_managed")),
       ),
     orchestrationAdapter,
     textGeneration,
@@ -627,6 +634,9 @@ export const makeManagedCodexProvider = Effect.fn("makeManagedCodexProvider")(fu
             }),
             Effect.scoped,
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(FileSystem.FileSystem, fileSystem),
+            Effect.provideService(Path.Path, path),
+            Effect.provideService(ServerConfig.ServerConfig, serverConfig),
             // Fail instead of returning machine inventory, which the registry would publish as workspace inventory.
             Effect.mapError(
               (cause) =>

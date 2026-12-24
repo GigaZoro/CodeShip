@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t } from "~/i18n";
 import { useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
@@ -39,7 +40,7 @@ export default function ThreadPanelPane(props: {
       : null;
   const unavailable = environmentRemoved || deleted || hidden || disconnectedLabel !== null;
   const thread = unavailable ? null : loaded;
-  const title = thread?.title ?? t("Thread");
+  const title = thread ? threadDisplayTitle(thread) : t("Thread");
 
   const { environmentId: threadEnvironmentId, threadId } = threadRef;
   const { environmentId: hostEnvironmentId, threadId: hostThreadId } = hostRef;

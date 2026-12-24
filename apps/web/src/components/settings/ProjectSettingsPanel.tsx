@@ -284,7 +284,6 @@ function ProjectDetail({
   const deleteProject = useOrchestrationCommand(projectEnvironment.delete, {
     reportFailure: false,
   });
-  const projectNameEditedRef = useRef(false);
 
   const faviconPath = group.faviconPath ?? null;
   const projectIcon = group.projectIcon ?? null;
@@ -313,10 +312,9 @@ function ProjectDetail({
     setIsOrganizing(false);
   };
 
-  const renameGroup = async (input: HTMLInputElement, wasEdited: boolean) => {
-    const title = input.value.trim();
+  const renameGroup = async (name: string, wasEdited: boolean) => {
+    const title = name.trim();
     if (!title) {
-      input.value = group.displayName;
       toastManager.add({ type: "warning", title: t("Project title cannot be empty") });
       return;
     }
@@ -554,25 +552,11 @@ function ProjectDetail({
               ) : null
             }
             control={
-              <Input
-                key={`${group.projectKey}:${group.displayName}`}
-                size="sm"
-                className="w-full sm:w-64"
-                aria-label={t("Project name")}
+              <ProjectNameInput
+                key={group.projectKey}
+                name={group.displayName}
                 disabled={!canEditGroup}
-                defaultValue={group.displayName}
-                onChange={() => {
-                  projectNameEditedRef.current = true;
-                }}
-                onBlur={(event) => {
-                  const wasEdited = projectNameEditedRef.current;
-                  projectNameEditedRef.current = false;
-                  void renameGroup(event.currentTarget, wasEdited);
-                }}
-                onKeyDown={(event) => {
-                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
-                  if (event.key === "Enter") event.currentTarget.blur();
-                }}
+                onCommit={(name, wasEdited) => void renameGroup(name, wasEdited)}
               />
             }
           />
@@ -739,5 +723,35 @@ function ProjectDetail({
         </Suspense>
       ) : null}
     </>
+  );
+}
+
+/** Keeps a saved name on screen, and the field focused, until the server reports it. */
+function ProjectNameInput(props: {
+  readonly name: string;
+  readonly disabled: boolean;
+  readonly onCommit: (name: string, wasEdited: boolean) => void;
+}) {
+  const { name } = props;
+  const [draft, setDraft] = useState({ name, text: name, edited: false });
+  if (draft.name !== name) setDraft({ ...draft, name, text: draft.edited ? draft.text : name });
+  const commit = () => {
+    setDraft({ name, text: draft.text.trim() === "" ? name : draft.text, edited: false });
+    props.onCommit(draft.text, draft.edited);
+  };
+  return (
+    <Input
+      size="sm"
+      className="w-full sm:w-64"
+      aria-label={t("Project name")}
+      disabled={props.disabled}
+      value={draft.text}
+      onChange={(event) => setDraft({ name, text: event.currentTarget.value, edited: true })}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+        if (event.key === "Enter") commit();
+      }}
+    />
   );
 }

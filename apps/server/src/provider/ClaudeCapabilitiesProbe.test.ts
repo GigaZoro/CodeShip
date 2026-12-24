@@ -15,7 +15,9 @@ import * as ClaudeSdk from "@anthropic-ai/claude-agent-sdk";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
@@ -676,5 +678,53 @@ it.effect("keeps the probe subprocess alive while gateway model discovery can fi
     assert.equal(abortSignal?.aborted, false);
     yield* TestClock.adjust("3 seconds");
     assert.equal(abortSignal?.aborted, true);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+// regression: on a busy computer the 25 s limit read as "this plan does not cover the turn"
+it.effect("says a funding check that ran out of time gave no answer", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const homePath = yield* fs.makeTempDirectoryScoped();
+    const settings = yield* decodeClaudeSettings({ enabled: true, homePath });
+    const asked = yield* Deferred.make<void>();
+    vi.mocked(claudeQuery).mockImplementationOnce(() => {
+      Deferred.doneUnsafe(asked, Effect.void);
+      return { initializationResult: () => new Promise(() => {}) } as ReturnType<
+        typeof claudeQuery
+      >;
+    });
+    const check = yield* claudeWorkspaceFunding(
+      settings,
+      { HOME: homePath, PATH: hostPath },
+      {
+        cwd,
+        provider: {
+          instanceId: ProviderInstanceId.make("slow"),
+          driver: ProviderDriverKind.make("claudeAgent"),
+          enabled: true,
+          installed: true,
+          status: "ready",
+          version: "1",
+          checkedAt: "2026-11-26T12:00:00Z",
+          auth: { status: "authenticated", email: "member@example.test" },
+          models: [],
+          slashCommands: [],
+          skills: [],
+        },
+      },
+    ).pipe(
+      Effect.provideService(HostProcess.HomeDirectory, homePath),
+      Effect.flip,
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* Deferred.await(asked);
+    yield* TestClock.adjust("1 minute");
+    assert.include(yield* Fiber.join(check), {
+      _tag: "WorkspaceFundingUnanswered",
+      probe: "claude_workspace",
+      reason: "timeout",
+    });
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );

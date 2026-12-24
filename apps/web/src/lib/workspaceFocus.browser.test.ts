@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 import appCss from "~/index.css?inline";
+import { fakeTimers } from "../../test/render";
 import { createWorkspaceFocusController } from "./workspaceFocus";
 
 function setup() {
@@ -291,6 +292,188 @@ describe("workspace area focus", () => {
     await vi.waitFor(() => expect(document.activeElement).toBe(expected));
   });
 
+  const settingsRows = (fixture: ReturnType<typeof setup>) => {
+    const settings = fixture.area("settings", 1);
+    settings.element.insertAdjacentHTML(
+      "beforeend",
+      ["A", "B", "C"]
+        .map(
+          (row) =>
+            `<div data-row="${row}"><button data-c="up">Up</button><button data-c="down">Down</button><button data-c="revoke">Revoke</button></div>`,
+        )
+        .join(""),
+    );
+    const control = (row: string, name: string) =>
+      settings.element.querySelector<HTMLButtonElement>(`[data-row="${row}"] [data-c="${name}"]`)!;
+    return { settings, control };
+  };
+
+  it.each([
+    ["the last arrow of a row turns off", "C", "down", "C", "up"],
+    ["the first arrow of a row turns off", "B", "up", "B", "down"],
+    ["the last of three controls turns off", "B", "revoke", "B", "down"],
+  ])("stays in the row when %s", async (_case, row, name, toRow, toName) => {
+    using fixture = setup();
+    const { control } = settingsRows(fixture);
+    control(row, name).focus();
+    control(row, name).disabled = true;
+    await vi.waitFor(() => expect(document.activeElement).toBe(control(toRow, toName)));
+  });
+
+  it("goes back to a control that turns off and on again before focus recovers", async () => {
+    using fixture = setup();
+    const { control } = settingsRows(fixture);
+    const rescan = control("B", "revoke");
+    rescan.focus();
+    // Added after the controller's own listener, so that one still sees the control turned off.
+    const turnBackOn = vi.fn(() => {
+      rescan.disabled = false;
+    });
+    document.addEventListener("focusout", turnBackOn, { once: true });
+    rescan.disabled = true;
+    await vi.waitFor(() => expect(turnBackOn).toHaveBeenCalled());
+    await vi.waitFor(() => expect(document.activeElement).toBe(rescan));
+  });
+
+  it.each([
+    ["previous row", "B", "A", "revoke"],
+    ["next row when the first is gone", "A", "B", "up"],
+  ])("moves to the %s when a row is removed", async (_case, row, toRow, toName) => {
+    using fixture = setup();
+    const { settings, control } = settingsRows(fixture);
+    settings.button.remove();
+    control(row, "revoke").focus();
+    settings.element.querySelector(`[data-row="${row}"]`)!.remove();
+    await vi.waitFor(() => expect(document.activeElement).toBe(control(toRow, toName)));
+  });
+
+  it("stays in an open popup when its focused control turns off", async () => {
+    using fixture = setup();
+    fixture.area("settings", 1);
+    const popup = fixture.append(
+      '<div role="dialog" data-slot="popover-popup" tabindex="-1"><button>Update</button><button>Check</button></div>',
+    );
+    const [update, check] = popup.querySelectorAll("button");
+    check!.focus();
+    check!.disabled = true;
+    await vi.waitFor(() => expect(document.activeElement).toBe(update));
+    update!.disabled = true;
+    await vi.waitFor(() => expect(document.activeElement).toBe(popup));
+  });
+
+  it("returns to the message input, not the nearest button, when Send turns off", async () => {
+    using fixture = setup();
+    const composer = fixture.area("composer", 2);
+    composer.element.insertAdjacentHTML(
+      "beforeend",
+      '<div contenteditable="true">Message</div><button>Model</button><button>Send</button>',
+    );
+    const send = composer.element.querySelector<HTMLButtonElement>("button:last-child")!;
+    send.focus();
+    send.disabled = true;
+    await vi.waitFor(() =>
+      expect(document.activeElement).toBe(composer.element.querySelector("[contenteditable]")),
+    );
+  });
+
+  it("stays near a removed control when the page also holds editable text", async () => {
+    using fixture = setup();
+    const settings = fixture.area("settings", 1);
+    const removed = document.createElement("button");
+    settings.element.append(removed);
+    settings.element.insertAdjacentHTML("beforeend", '<div contenteditable="true">Preview</div>');
+    removed.focus();
+    removed.remove();
+    await expect.poll(() => document.activeElement).toBe(settings.button);
+  });
+
+  const areaWithBusyButton = (fixture: ReturnType<typeof setup>) => {
+    const { element, button: neighbour } = fixture.area("issues", 1);
+    const busy = document.createElement("button");
+    element.append(busy);
+    busy.focus();
+    busy.disabled = true;
+    return { neighbour, busy };
+  };
+
+  it("gives focus back once a control that turned off while it worked turns on again", async () => {
+    using fixture = setup();
+    const { neighbour, busy } = areaWithBusyButton(fixture);
+    await vi.waitFor(() => expect(document.activeElement).toBe(neighbour));
+    busy.disabled = false;
+    await vi.waitFor(() => expect(document.activeElement).toBe(busy));
+  });
+
+  it("leaves focus alone when the user pressed a key before the control turned on", async () => {
+    using fixture = setup();
+    const { neighbour, busy } = areaWithBusyButton(fixture);
+    await vi.waitFor(() => expect(document.activeElement).toBe(neighbour));
+    await userEvent.keyboard("{Shift}");
+    const turnedOn = vi.fn();
+    new MutationObserver(turnedOn).observe(busy, { attributeFilter: ["disabled"] });
+    busy.disabled = false;
+    await vi.waitFor(() => expect(turnedOn).toHaveBeenCalled());
+    expect(document.activeElement).toBe(neighbour);
+  });
+
+  describe("an inline editor that replaced its button", () => {
+    const refresh = "<button>Refresh</button>";
+    const edit = `${refresh}<p><button aria-label="Edit">Edit</button></p>`;
+    const openEditor = (fixture: ReturnType<typeof setup>) => {
+      const panel = fixture.area("panel", 4).element;
+      panel.insertAdjacentHTML("beforeend", `<div>${edit}</div><div>${edit}</div>`);
+      const slot = panel.lastElementChild!;
+      editButton(slot)!.focus();
+      using _timers = fakeTimers();
+      slot.innerHTML = `${refresh}<form><input /><button type="button">Save</button></form>`;
+      const input = slot.querySelector("input")!;
+      input.focus();
+      vi.advanceTimersToNextFrame();
+      return { panel, slot, input, save: slot.querySelector<HTMLButtonElement>("form button")! };
+    };
+    const editButton = (slot: Element) =>
+      slot.querySelector<HTMLButtonElement>('[aria-label="Edit"]');
+
+    it("gives focus back to that button, not to a namesake or a neighbour", async () => {
+      using fixture = setup();
+      const { slot } = openEditor(fixture);
+      slot.innerHTML = edit;
+      await vi.waitFor(() => expect(document.activeElement).toBe(editButton(slot)));
+
+      const later = slot.appendChild(document.createElement("div"));
+      later.innerHTML = "<button>First</button><button>Second</button>";
+      const [first, second] = later.querySelectorAll("button");
+      second!.focus();
+      second!.remove();
+      await vi.waitFor(() => expect(document.activeElement).toBe(first));
+    });
+
+    it("gives focus back after saving turned the whole editor off first", async () => {
+      using fixture = setup();
+      const { panel, slot, input, save } = openEditor(fixture);
+      save.focus();
+      input.disabled = true;
+      save.disabled = true;
+      await vi.waitFor(() => expect(panel.contains(document.activeElement)).toBe(true));
+      slot.querySelector("form")!.outerHTML = '<p><button aria-label="Edit">Edit</button></p>';
+      await vi.waitFor(() => expect(document.activeElement).toBe(editButton(slot)));
+    });
+  });
+
+  it("returns to a popup's opener when the popup closes as its control turns off", async () => {
+    using fixture = setup();
+    const page = fixture.area("pull-requests", 1);
+    const opener = document.createElement("button");
+    page.element.append(opener);
+    opener.focus();
+    const popup = fixture.append('<div role="dialog"><button>Comment</button></div>');
+    const comment = popup.querySelector("button")!;
+    comment.focus();
+    comment.disabled = true;
+    popup.remove();
+    await vi.waitFor(() => expect(document.activeElement).toBe(opener));
+  });
+
   it("falls back to the main content when the whole area disappears", async () => {
     using fixture = setup();
     const composer = fixture.area("composer", 2);
@@ -298,6 +481,20 @@ describe("workspace area focus", () => {
     details.button.focus();
     details.element.hidden = true;
     await vi.waitFor(() => expect(document.activeElement).toBe(composer.button));
+  });
+
+  it("goes to the page when a dialog's opener in the page header turned off", async () => {
+    using fixture = setup();
+    fixture.area("sidebar", 0);
+    const settings = fixture.area("settings", 1);
+    const opener = fixture.append("<header><button>Reset page</button></header>")
+      .firstElementChild as HTMLButtonElement;
+    opener.focus();
+    const dialog = fixture.append('<div role="alertdialog"><button>Confirm</button></div>');
+    (dialog.firstElementChild as HTMLButtonElement).focus();
+    opener.disabled = true;
+    dialog.remove();
+    await vi.waitFor(() => expect(document.activeElement).toBe(settings.button));
   });
 
   it("keeps focus on the control a panel tab switch came from", () => {

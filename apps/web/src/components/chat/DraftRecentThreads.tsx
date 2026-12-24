@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { useAtomValue } from "@effect/atom-react";
 import { threadLastSendAt } from "@t3tools/client-runtime/state/thread-inbox";
 import {
@@ -71,7 +72,9 @@ function RecentThreadRow(props: {
           });
         }}
       >
-        <span className="min-w-0 flex-1 truncate text-foreground">{thread.title}</span>
+        <span className="min-w-0 flex-1 truncate text-foreground">
+          {threadDisplayTitle(thread)}
+        </span>
         {props.projectName === null ? null : (
           <span className="hidden max-w-[10rem] shrink-0 truncate text-muted-foreground text-xs sm:block">
             {props.projectName}

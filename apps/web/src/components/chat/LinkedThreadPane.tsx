@@ -186,7 +186,12 @@ export function LinkedThread(props: {
     >
       {props.renderHeader?.(
         linkedThreadTitle(
-          { title: projection?.thread.title || surface.title },
+          projection?.thread.title
+            ? {
+                title: projection.thread.title,
+                sideChat: projection.thread.lineage.sideChat === true,
+              }
+            : surface,
           t("Thread on {label}", { label }),
         ),
       )}

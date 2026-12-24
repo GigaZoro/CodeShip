@@ -1,5 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - synchronous appends keep records that a kill follows.
-import * as NodeFS from "node:fs";
+// @effect-diagnostics nodeBuiltinImport:off - worker and file watch callbacks append outside any fiber.
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 export type CrashStream = "samples" | "events" | "incidents";
@@ -10,6 +10,8 @@ export interface CrashStoreLimits {
   readonly segmentBytes: number;
   readonly segmentMs: number;
   readonly maxAgeMs: number;
+  /** Records held for a disk that does not answer; past this the oldest are dropped. */
+  readonly maxWaitingBytes: number;
 }
 
 const CRASH_STORE_LIMITS: CrashStoreLimits = {
@@ -17,6 +19,7 @@ const CRASH_STORE_LIMITS: CrashStoreLimits = {
   segmentBytes: 1_000_000,
   segmentMs: 3_600_000,
   maxAgeMs: 7 * 86_400_000,
+  maxWaitingBytes: 8_000_000,
 };
 
 interface Segment {
@@ -25,41 +28,55 @@ interface Segment {
   bytes: number;
 }
 
+interface WaitingRecord {
+  readonly stream: CrashStream;
+  readonly line: string;
+  readonly bytes: number;
+  readonly atMs: number;
+}
+
 /**
  * An NDJSON ring buffer in append-only segments. One server owns the state directory, so one
  * process writes it; the oldest segments go before a write would pass a stream's limit.
+ *
+ * `append` only queues: a disk that held a synchronous write stopped the whole server for as long.
+ * A kill can lose what is still queued, which is nothing while the disk answers.
  */
-export function makeCrashStore(directory: string, limits: CrashStoreLimits = CRASH_STORE_LIMITS) {
-  NodeFS.mkdirSync(directory, { recursive: true, mode: 0o700 });
+export async function openCrashStore(
+  directory: string,
+  options: {
+    readonly limits?: CrashStoreLimits | undefined;
+    readonly onError?: ((error: unknown) => void) | undefined;
+  } = {},
+) {
+  const limits = options.limits ?? CRASH_STORE_LIMITS;
+  await NodeFSP.mkdir(directory, { recursive: true, mode: 0o700 });
   const segments: Record<CrashStream, Segment[]> = { samples: [], events: [], incidents: [] };
-  for (const name of NodeFS.readdirSync(directory)) {
+  for (const name of await NodeFSP.readdir(directory)) {
     const match = /^(samples|events|incidents)-(\d+)\.ndjson$/.exec(name);
     if (match === null) continue;
     const file = NodePath.join(directory, name);
     segments[match[1] as CrashStream].push({
       file,
       startedAt: Number(match[2]),
-      bytes: NodeFS.statSync(file).size,
+      bytes: (await NodeFSP.stat(file)).size,
     });
   }
   for (const list of Object.values(segments)) list.sort((a, b) => a.startedAt - b.startedAt);
   // A kill can tear the last line, so a restart never appends to an old segment.
   const active: Partial<Record<CrashStream, Segment>> = {};
 
-  const append = (stream: CrashStream, record: object, nowMs: number) => {
-    const line = `${JSON.stringify(record)}\n`;
-    const bytes = Buffer.byteLength(line);
+  const write = async ({ stream, line, bytes, atMs }: WaitingRecord) => {
     const limit = limits.maxBytes[stream];
-    if (bytes > Math.min(limit, limits.segmentBytes)) return;
     const list = segments[stream];
     let current = list.at(-1);
     if (
       current === undefined ||
       active[stream] !== current ||
       current.bytes + bytes > limits.segmentBytes ||
-      nowMs - current.startedAt >= limits.segmentMs
+      atMs - current.startedAt >= limits.segmentMs
     ) {
-      const startedAt = Math.max(nowMs, (current?.startedAt ?? 0) + 1);
+      const startedAt = Math.max(atMs, (current?.startedAt ?? 0) + 1);
       current = {
         file: NodePath.join(directory, `${stream}-${startedAt}.ndjson`),
         startedAt,
@@ -71,10 +88,10 @@ export function makeCrashStore(directory: string, limits: CrashStoreLimits = CRA
     let total = list.reduce((sum, segment) => sum + segment.bytes, 0);
     while (list.length > 0) {
       const oldest = list[0]!;
-      const expired = nowMs - oldest.startedAt > limits.maxAgeMs;
+      const expired = atMs - oldest.startedAt > limits.maxAgeMs;
       if (!expired && total + bytes <= limit) break;
       if (oldest === current && !expired) break;
-      NodeFS.rmSync(oldest.file, { force: true });
+      await NodeFSP.rm(oldest.file, { force: true });
       total -= oldest.bytes;
       list.shift();
     }
@@ -84,30 +101,75 @@ export function makeCrashStore(directory: string, limits: CrashStoreLimits = CRA
     }
     // A segment alone over a small limit starts over.
     if (current.bytes + bytes > limit) {
-      NodeFS.rmSync(current.file, { force: true });
+      await NodeFSP.rm(current.file, { force: true });
       current.bytes = 0;
     }
-    NodeFS.appendFileSync(current.file, line, { mode: 0o600 });
+    await NodeFSP.appendFile(current.file, line, { mode: 0o600 });
     current.bytes += bytes;
   };
 
+  const waiting: WaitingRecord[] = [];
+  let waitingBytes = 0;
+  let slowestWriteMs = 0;
+  let draining: Promise<void> | undefined;
+  const drain = async () => {
+    for (let next = waiting.shift(); next !== undefined; next = waiting.shift()) {
+      waitingBytes -= next.bytes;
+      const startedAt = performance.now();
+      try {
+        await write(next);
+      } catch (error) {
+        options.onError?.(error);
+      }
+      slowestWriteMs = Math.max(slowestWriteMs, performance.now() - startedAt);
+    }
+    draining = undefined;
+  };
+
+  const append = (stream: CrashStream, record: object, nowMs: number) => {
+    const line = `${JSON.stringify(record)}\n`;
+    const bytes = Buffer.byteLength(line);
+    if (bytes > Math.min(limits.maxBytes[stream], limits.segmentBytes)) return;
+    waiting.push({ stream, line, bytes, atMs: nowMs });
+    waitingBytes += bytes;
+    if (waitingBytes > limits.maxWaitingBytes) {
+      options.onError?.(new Error("the disk is too slow; dropped the oldest waiting records"));
+      while (waitingBytes > limits.maxWaitingBytes && waiting.length > 1) {
+        waitingBytes -= waiting.shift()!.bytes;
+      }
+    }
+    draining ??= drain();
+  };
+
+  /** Resolves once every record appended so far is on disk or was given up. */
+  const flush = () => draining ?? Promise.resolve();
+
+  /** The longest write since the last call: a slow disk no longer shows up as a stall. */
+  const takeSlowestWriteMs = () => {
+    const slowest = slowestWriteMs;
+    slowestWriteMs = 0;
+    return Math.round(slowest);
+  };
+
   /** Newest first. Torn or foreign lines are skipped. */
-  const recent = (
+  const recent = async (
     stream: CrashStream,
     count: number,
     predicate?: (record: unknown) => boolean,
     maxScan = 5_000,
-  ): unknown[] => {
+  ): Promise<unknown[]> => {
+    await flush();
+    const files = segments[stream].map((segment) => segment.file);
     const records: unknown[] = [];
     let scanned = 0;
     for (
-      let index = segments[stream].length - 1;
+      let index = files.length - 1;
       index >= 0 && records.length < count && scanned < maxScan;
       index--
     ) {
       let text: string;
       try {
-        text = NodeFS.readFileSync(segments[stream][index]!.file, "utf8");
+        text = await NodeFSP.readFile(files[index]!, "utf8");
       } catch {
         continue;
       }
@@ -128,7 +190,7 @@ export function makeCrashStore(directory: string, limits: CrashStoreLimits = CRA
     return records;
   };
 
-  return { append, recent };
+  return { append, flush, recent, takeSlowestWriteMs };
 }
 
-export type CrashStore = ReturnType<typeof makeCrashStore>;
+export type CrashStore = Awaited<ReturnType<typeof openCrashStore>>;

@@ -27,7 +27,6 @@ export async function openFileSuggestionsUnderTallDraft(browser: Browser, screen
     await browser.keyboard.type(`line ${line}`);
     if (line < 14) await browser.keyboard.press("Shift+Enter");
   }
-  await browser.keyboard.press("Control+End");
   await browser.keyboard.type(" @");
   await expect
     .poll(() =>

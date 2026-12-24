@@ -23,6 +23,7 @@ import { imageMimeTypeFromBytes } from "@t3tools/shared/image";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeUtil from "node:util";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { extractCommandCwd } from "@t3tools/shared/commandLine";
 import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { readToolOutputImage } from "@t3tools/shared/toolOutput";
 import { isWorkspaceImagePreviewPath } from "@t3tools/shared/filePreview";
@@ -1462,6 +1463,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
           const exitCode =
             recordNumber(recordField(resultRecord, "structuredContent"), "exit_code") ??
             recordNumber(recordField(resultRecord, "details"), "exitCode");
+          const cwd = extractCommandCwd(args);
           yield* emit({
             type: "turn_item.updated",
             driver: PI_PROVIDER,
@@ -1470,6 +1472,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               title: toolName,
               type: "command_execution",
               input: recordString(args, "command") ?? "",
+              ...(cwd === undefined ? {} : { cwd }),
               ...(outputText.length > 0 ? { output: outputText } : {}),
               ...(exitCode === undefined ? {} : { exitCode }),
             },
@@ -3926,8 +3929,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               sessionApprovals.add(pending.approvalKey);
             }
             const resolvedAt = yield* DateTime.now;
+            // These events replace the ones the orchestrator wrote for the same answer.
+            const { decision } = requestInput;
+            const answered = decision === undefined ? {} : { decision };
+            const status =
+              decision === "decline" || decision === "cancel"
+                ? ("cancelled" as const)
+                : ("completed" as const);
             pending.runtimeRequest = {
               ...pending.runtimeRequest,
+              ...answered,
               status: "resolved",
               resolvedAt,
             };
@@ -3940,14 +3951,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             yield* emit({
               type: "node.updated",
               driver: PI_PROVIDER,
-              node: { ...pending.node, status: "completed", completedAt: resolvedAt },
+              node: { ...pending.node, status, completedAt: resolvedAt },
             });
             yield* emit({
               type: "turn_item.updated",
               driver: PI_PROVIDER,
               turnItem: {
                 ...pending.turnItem,
-                status: "completed",
+                ...(pending.turnItem.type === "approval_request" ? answered : {}),
+                status,
                 completedAt: resolvedAt,
                 updatedAt: resolvedAt,
               },

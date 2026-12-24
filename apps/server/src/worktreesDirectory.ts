@@ -1,4 +1,6 @@
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -31,10 +33,22 @@ export function isFilesystemRoot(directory: string, path: Path.Path): boolean {
   return path.dirname(directory) === directory;
 }
 
+/**
+ * How long a disk check waits for Git to name a checkout's metadata folder before it measures the
+ * checkout's own volume instead. Read when the service that runs the check is built. Live tests
+ * over real Git lift it to `Duration.infinity`, so a stalled runner cannot change which volume
+ * they measure.
+ */
+export const DiskMetadataTimeout = Context.Reference<Duration.Duration>(
+  "t3/worktreesDirectory/DiskMetadataTimeout",
+  { defaultValue: () => Duration.seconds(1) },
+);
+
 // A command's cwd can be several folders below a linked worktree's .git pointer.
 export const makeGitDiskDirectoryReader = Effect.gen(function* () {
   const processes = yield* VcsProcess.VcsProcess;
   const path = yield* Path.Path;
+  const timeoutMs = Duration.toMillis(yield* DiskMetadataTimeout);
   return (cwd: string) =>
     processes
       .run({
@@ -42,7 +56,7 @@ export const makeGitDiskDirectoryReader = Effect.gen(function* () {
         command: "git",
         args: ["rev-parse", "--path-format=absolute", "--git-common-dir"],
         cwd,
-        timeoutMs: 1000,
+        timeoutMs,
         concurrency: { key: "workspace-disk-metadata", limit: 2 },
         allowNonZeroExit: true,
       })
@@ -71,29 +85,30 @@ export const makeGitDiskDirectoryReader = Effect.gen(function* () {
       );
 });
 
-export const diskMetadataDirectories = (
-  roots: ReadonlyArray<string>,
-  locate: (root: string) => Effect.Effect<string>,
-) =>
-  Effect.forEach(
-    new Set(roots),
-    (root) =>
-      // Process cleanup can wait on an unresponsive mount. Stop waiting for the result
-      // at the deadline, but leave the process permit with the probe through cleanup.
-      Effect.acquireUseRelease(
-        Effect.forkDetach(locate(root), { uninterruptible: false }),
-        Fiber.join,
-        (probe, exit) =>
-          Exit.isFailure(exit)
-            ? Effect.asVoid(Effect.forkDetach(Fiber.interrupt(probe)))
-            : Effect.void,
-      ).pipe(
-        Effect.timeout("1 second"),
-        Effect.catch(() =>
-          Effect.logWarning("Timed out locating Git metadata").pipe(Effect.as(root)),
-        ),
+export const makeDiskMetadataDirectories = (locate: (root: string) => Effect.Effect<string>) =>
+  Effect.map(
+    DiskMetadataTimeout,
+    (timeout) => (roots: ReadonlyArray<string>) =>
+      Effect.forEach(
+        new Set(roots),
+        (root) =>
+          // Process cleanup can wait on an unresponsive mount. Stop waiting for the result
+          // at the deadline, but leave the process permit with the probe through cleanup.
+          Effect.acquireUseRelease(
+            Effect.forkDetach(locate(root), { uninterruptible: false }),
+            Fiber.join,
+            (probe, exit) =>
+              Exit.isFailure(exit)
+                ? Effect.asVoid(Effect.forkDetach(Fiber.interrupt(probe)))
+                : Effect.void,
+          ).pipe(
+            Effect.timeout(timeout),
+            Effect.catch(() =>
+              Effect.logWarning("Timed out locating Git metadata").pipe(Effect.as(root)),
+            ),
+          ),
+        { concurrency: 2 },
       ),
-    { concurrency: 2 },
   );
 
 export const makeWorktreesDirectoryReader = Effect.gen(function* () {

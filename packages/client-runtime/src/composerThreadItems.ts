@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "./state/sideChatTitle.ts";
 import { msg, t } from "@t3tools/shared/i18n";
 import {
   isListedThreadLineage,
@@ -75,7 +76,7 @@ export function matchComposerThreadItems(
         id: `thread:${shell.environmentId}:${shell.id}`,
         type: "thread",
         thread: { environmentId: shell.environmentId, threadId: shell.id },
-        label: shell.title,
+        label: threadDisplayTitle(shell, resolve),
         description: isOwnSideChat(shell)
           ? resolve(msg("Side chat"))
           : machine === undefined

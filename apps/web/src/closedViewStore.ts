@@ -95,6 +95,7 @@ const isClosedViewEntry = (entry: unknown): entry is ClosedViewEntry => {
     case "linked-thread":
       return (
         (surface.title === null || typeof surface.title === "string") &&
+        (surface.sideChat === undefined || typeof surface.sideChat === "boolean") &&
         decodeLinkedThreadSurface(surface)?.id === surface.id
       );
     case "pull-request":

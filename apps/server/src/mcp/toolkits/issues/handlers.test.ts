@@ -3,17 +3,30 @@ import { type IssueDetail, IssueTrackerKind, type ThreadIssueLink } from "@t3too
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+import * as AzureDevOpsDriver from "@t3tools/source-control-azure-devops/server/driver";
 import {
   IssueTrackerError,
   type StandaloneIssueTrackerApi,
 } from "@t3tools/source-control-core/server/IssueTracker";
+import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
+import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import type { Tool } from "effect/ai";
+import { FetchHttpClient } from "effect/http";
+import { ChildProcessSpawner } from "effect/process";
 
 import * as IssueService from "../../../issue/IssueService.ts";
 import * as IssueTrackerRegistry from "../../../issue/IssueTrackerRegistry.ts";
@@ -22,7 +35,9 @@ import * as ThreadIssueService from "../../../orchestration-v2/ThreadIssueServic
 import { v2PullRequestThread } from "../../../orchestration-v2/testkit/pullRequestFixtures.ts";
 import * as IssueTrackerBindings from "../../../persistence/IssueTrackerBindings.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
+import * as ProcessRunner from "../../../processRunner.ts";
 import * as RepositoryIdentityResolver from "../../../project/RepositoryIdentityResolver.ts";
+import * as VcsProcess from "../../../vcs/VcsProcess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
@@ -273,6 +288,75 @@ describe("issue toolkit handlers", () => {
     }),
   );
 
+  it.effect("runs list_issues and read_issue as interactive reads", () =>
+    Effect.gen(function* () {
+      const tracker = IssueTrackerKind.make("linear");
+      const host = "linear.app";
+      const url = "https://linear.app/acme/issue/ENG-7/seven";
+      const seen = yield* Ref.make<
+        ReadonlyArray<{ readonly op: string; readonly interactive: boolean }>
+      >([]);
+      const linear: StandaloneIssueTrackerApi = {
+        kind: tracker,
+        capabilities: detail.capabilities,
+        standalone: {
+          tracker,
+          displayName: "Linear",
+          host,
+          scopeNoun: "team",
+          credential: { label: "Personal API key", helpUrl: null },
+        },
+        parseIssueUrl: () => null,
+        probeCredential: () => Effect.succeed({ account: "user", scopes: [] }),
+        getViewer: () => Effect.succeed("user"),
+        listIssues: () =>
+          Effect.gen(function* () {
+            const interactive = yield* SourceControlRateLimit.Interactive;
+            yield* Ref.update(seen, (entries) => [...entries, { op: "listIssues", interactive }]);
+            return { items: [], nextCursor: null };
+          }),
+        getComments: () => Effect.succeed({ comments: [], nextCursor: null }),
+        getIssue: ({ key }) =>
+          Effect.gen(function* () {
+            const interactive = yield* SourceControlRateLimit.Interactive;
+            yield* Ref.update(seen, (entries) => [...entries, { op: "getIssue", interactive }]);
+            return {
+              ...detail,
+              reactions: [],
+              key,
+              url,
+              displayKey: key,
+              body: "Interactive detail body",
+            };
+          }),
+      };
+      const issueLayer = IssueService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            projectLayer,
+            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+            Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
+              list: () => Effect.succeed(new Map([[PROJECT_ID, { tracker, scope: "ENG" }]])),
+            }),
+            Layer.succeed(
+              IssueTrackerRegistry.IssueTrackerRegistry,
+              IssueTrackerRegistry.fromTrackers([linear]),
+            ),
+          ),
+        ),
+      );
+      const harness = yield* makeHarness([], issueLayer);
+      const listed = yield* harness.call("list_issues", { projectId: PROJECT_ID });
+      expect(listed.issues).toEqual([]);
+      const read = yield* harness.call("read_issue", { projectId: PROJECT_ID, key: "ENG-7" });
+      expect(read).toMatchObject({ key: "ENG-7", body: "Interactive detail body" });
+      expect(yield* Ref.get(seen)).toEqual([
+        { op: "listIssues", interactive: true },
+        { op: "getIssue", interactive: true },
+      ]);
+    }),
+  );
+
   it.effect("files an issue in the bound Linear team an agent names", () =>
     Effect.gen(function* () {
       const tracker = IssueTrackerKind.make("linear");
@@ -435,5 +519,235 @@ describe("issue toolkit handlers", () => {
       const unlinked = yield* harness.call("unlink_issue", { url: detail.url });
       expect(unlinked.wasLinked).toBe(true);
     }),
+  );
+});
+
+const AZURE = IssueTrackerKind.make("azure-devops");
+const AZURE_SCOPE = "acme/Web App";
+const azureUrl = (key: string) => `https://dev.azure.com/acme/Web%20App/_workitems/edit/${key}`;
+const azureRef = (key: string) => ({
+  projectId: PROJECT_ID,
+  tracker: AZURE,
+  host: "dev.azure.com",
+  scope: AZURE_SCOPE,
+  key,
+});
+const azureProject: OrchestrationProjectShell = {
+  ...project,
+  repositoryIdentity: {
+    canonicalKey: "dev.azure.com/acme/web app/_git/web",
+    locator: {
+      source: "git-remote",
+      remoteName: "origin",
+      remoteUrl: "https://dev.azure.com/acme/Web%20App/_git/web",
+    },
+    provider: SourceControlProviderKind.make("azure-devops"),
+    displayName: "acme/Web App/_git/web",
+  },
+};
+/** `az` answers for a work item of another project in the organization too. */
+const FOREIGN_KEY = "99";
+
+function azAnswer(args: ReadonlyArray<string>) {
+  // On Windows, AzureDevOpsCli invokes Python with `-X utf8 -IBm azure.cli` ahead of the subcommand.
+  const cli = args.indexOf("azure.cli");
+  const subcommand = cli >= 0 ? args.slice(cli + 1) : args;
+  if (subcommand[0] === "boards") {
+    const id = subcommand[subcommand.indexOf("--id") + 1]!;
+    return {
+      id: Number(id),
+      url: `https://dev.azure.com/acme/_apis/wit/workItems/${id}`,
+      fields: {
+        "System.Title": `Work item ${id}`,
+        "System.State": "Active",
+        "System.CreatedDate": "2026-07-01T00:00:00Z",
+        "System.ChangedDate": "2026-07-03T00:00:00Z",
+        "System.TeamProject": id === FOREIGN_KEY ? "Other Project" : "web app",
+        "System.WorkItemType": "Bug",
+      },
+    };
+  }
+  return subcommand.includes("comments") ? { comments: [] } : { value: [] };
+}
+
+/** The real tracker, process limits and issue service, over an `az` that holds until `gate` opens. */
+const makeAzureHarness = Effect.fn("makeAzureHarness")(function* (
+  issues: ReadonlyArray<ThreadIssueLink> = [],
+) {
+  const gate = yield* Deferred.make<void>();
+  const starts = yield* Queue.unbounded<void>();
+  const azRuns = yield* Ref.make<ReadonlyArray<string>>([]);
+  const process = yield* VcsProcess.make.pipe(
+    Effect.provideService(
+      ProcessRunner.ProcessRunner,
+      ProcessRunner.ProcessRunner.of({
+        run: ({ args }) =>
+          Effect.gen(function* () {
+            yield* Ref.update(azRuns, (runs) => [...runs, args.join(" ")]);
+            yield* Queue.offer(starts, undefined);
+            yield* Deferred.await(gate);
+            return {
+              stdout: JSON.stringify(azAnswer(args)),
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(0),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            };
+          }),
+      }),
+    ),
+  );
+  const azure = yield* AzureDevOpsDriver.driver.make.pipe(
+    Effect.provide(
+      Layer.mergeAll(
+        TestSourceControlHost.layer({ process: { run: process.run } }),
+        SourceControlRateLimit.layer,
+        FetchHttpClient.layer,
+        NodeServices.layer,
+        NodeCrypto.layer,
+      ),
+    ),
+  );
+  const service = yield* IssueService.IssueService.pipe(
+    Effect.provide(
+      IssueService.layer.pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.mock(ProjectService.ProjectService)({
+              getShell: () => Effect.succeedSome(azureProject),
+              listShells: () => Effect.succeed([azureProject]),
+            }),
+            Layer.mock(RepositoryIdentityResolver.RepositoryIdentityResolver)({}),
+            Layer.mock(IssueTrackerBindings.IssueTrackerBindingsRepository)({
+              list: () => Effect.succeed(new Map()),
+            }),
+            Layer.succeed(
+              IssueTrackerRegistry.IssueTrackerRegistry,
+              IssueTrackerRegistry.fromTrackers([azure.issues!]),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  const harness = yield* makeHarness(issues, Layer.succeed(IssueService.IssueService, service));
+  /** Fills both `az` slots with detail reads and queues more behind them. */
+  const saturate = Effect.gen(function* () {
+    const reads = yield* Effect.forEach(
+      ["101", "102", "103", "104", "105", "106"],
+      (key) => service.detail(azureRef(key)),
+      { concurrency: "unbounded" },
+    ).pipe(Effect.forkChild);
+    yield* Effect.raceFirst(
+      Effect.all([Queue.take(starts), Queue.take(starts)]),
+      Fiber.join(reads),
+    );
+    return reads;
+  });
+  return { ...harness, gate, azRuns, saturate };
+});
+
+describe("linking an Azure DevOps work item", () => {
+  it.effect.each([1, 5])(
+    "ends %i links queued behind busy az slots with a retryable error",
+    (count) =>
+      Effect.gen(function* () {
+        const harness = yield* makeAzureHarness();
+        const background = yield* harness.saturate;
+        const keys = Array.from({ length: count }, (_, index) => String(index + 1));
+        const links = yield* Effect.forEach(
+          keys,
+          (key) =>
+            harness
+              .call("link_issue", { url: azureUrl(key) })
+              .pipe(Effect.flip, Effect.timed, Effect.timeoutOption("30 seconds")),
+          { concurrency: "unbounded" },
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("30 seconds");
+
+        for (const outcome of yield* Fiber.join(links)) {
+          const [elapsed, error] = Option.getOrThrowWith(
+            outcome,
+            () => new Error("link_issue was still waiting for az after 30 seconds"),
+          );
+          expect(Duration.toMillis(elapsed)).toBeLessThanOrEqual(20_000);
+          expect(error).toMatchObject({ _tag: "IssueOperationError", reason: "timed-out" });
+        }
+        expect(yield* Ref.get(harness.links)).toEqual([]);
+
+        yield* Deferred.succeed(harness.gate, undefined);
+        yield* Fiber.join(background);
+        const runs = yield* Ref.get(harness.azRuns);
+        expect(runs.filter((run) => keys.some((key) => run.includes(`--id ${key} `)))).toEqual([]);
+
+        const retried = yield* harness.call("link_issue", { url: azureUrl("1") });
+        expect(retried).toMatchObject({ key: "1", alreadyLinked: false });
+        expect(yield* Ref.get(harness.links)).toHaveLength(1);
+      }).pipe(Effect.provide(FeatureFlags.layerTest())),
+  );
+
+  it.effect("names the work item with one az run", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeAzureHarness();
+      yield* Deferred.succeed(harness.gate, undefined);
+      yield* harness.call("link_issue", { url: azureUrl("7") });
+      expect(yield* Ref.get(harness.links)).toMatchObject([
+        { ref: azureRef("7"), url: azureUrl("7"), title: "Work item 7" },
+      ]);
+      const runs = yield* Ref.get(harness.azRuns);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toContain("boards work-item show");
+      expect(
+        azAnswer(["-X", "utf8", "-IBm", "azure.cli", "boards", "work-item", "show", "--id", "7"]),
+      ).toMatchObject({ id: 7, fields: { "System.Title": "Work item 7" } });
+    }).pipe(Effect.provide(FeatureFlags.layerTest())),
+  );
+
+  it.effect("refuses a work item of another project", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeAzureHarness();
+      yield* Deferred.succeed(harness.gate, undefined);
+      const error = yield* harness
+        .call("link_issue", { url: azureUrl(FOREIGN_KEY) })
+        .pipe(Effect.flip);
+      expect(error).toMatchObject({ _tag: "IssueOperationError", reason: "not-found" });
+      expect(yield* Ref.get(harness.links)).toEqual([]);
+    }).pipe(Effect.provide(FeatureFlags.layerTest())),
+  );
+
+  it.effect("answers for an issue that is already linked without az", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeAzureHarness([
+        {
+          ...azureRef("7"),
+          url: azureUrl("7"),
+          source: "manual",
+          linkedAt: "2026-08-10T00:00:00.000Z",
+          displayKey: "#7",
+          title: "Work item 7",
+        },
+      ]);
+      yield* Deferred.succeed(harness.gate, undefined);
+      const expected = { ...azureRef("7"), url: azureUrl("7"), alreadyLinked: true };
+      expect(yield* harness.call("link_issue", { url: azureUrl("7") })).toEqual(expected);
+      expect(yield* harness.call("link_issue", { key: "7" })).toEqual(expected);
+      expect(yield* Ref.get(harness.azRuns)).toEqual([]);
+    }).pipe(Effect.provide(FeatureFlags.layerTest())),
+  );
+
+  it.effect("reuses a detail the server has just read", () =>
+    Effect.gen(function* () {
+      const harness = yield* makeAzureHarness();
+      const background = yield* harness.saturate;
+      yield* Deferred.succeed(harness.gate, undefined);
+      yield* Fiber.join(background);
+      const before = yield* Ref.get(harness.azRuns);
+      yield* harness.call("link_issue", { url: azureUrl("101") });
+      expect(yield* Ref.get(harness.links)).toMatchObject([{ title: "Work item 101" }]);
+      expect(yield* Ref.get(harness.azRuns)).toEqual(before);
+    }).pipe(Effect.provide(FeatureFlags.layerTest())),
   );
 });

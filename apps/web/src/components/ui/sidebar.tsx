@@ -36,6 +36,7 @@ const SIDEBAR_WIDTH_MOBILE = "calc(100vw - var(--spacing) * 3)";
 const SIDEBAR_WIDTH_ICON = "3rem";
 const SIDEBAR_RESIZE_DEFAULT_MIN_WIDTH = 16 * 16;
 const SIDEBAR_COLLAPSE_DRAG_RATIO = 0.75;
+const SIDEBAR_KEYBOARD_STEP = 16;
 const SIDEBAR_TITLEBAR_CONTROL_SIZE = "max-sm:[--workspace-titlebar-control-size:--spacing(8)]";
 
 type SidebarContextProps = {
@@ -66,6 +67,8 @@ type SidebarResizableOptions = {
     wrapper: HTMLElement;
   }) => boolean;
   storageKey?: string;
+  /** The width shown now, announced by the resize rail. */
+  width: number;
 };
 
 type SidebarResolvedResizableOptions = {
@@ -82,6 +85,7 @@ type SidebarResolvedResizableOptions = {
     wrapper: HTMLElement;
   }) => boolean;
   storageKey: string | null;
+  width: number;
 };
 
 type SidebarInstanceContextProps = {
@@ -285,20 +289,20 @@ function resolveSidebarResizable({
 }: {
   collapsible: "offcanvas" | "icon" | "none";
   isMobile: boolean;
-  resizable: boolean | SidebarResizableOptions;
+  resizable: SidebarResizableOptions | null;
 }): SidebarResolvedResizableOptions | null {
-  if (isMobile || collapsible === "none" || !resizable) {
+  if (isMobile || collapsible === "none" || resizable === null) {
     return null;
   }
 
-  const options = typeof resizable === "boolean" ? {} : resizable;
   return {
-    collapseOnResize: options.collapseOnResize ?? false,
-    maxWidth: options.maxWidth ?? Number.POSITIVE_INFINITY,
-    minWidth: options.minWidth ?? SIDEBAR_RESIZE_DEFAULT_MIN_WIDTH,
-    storageKey: options.storageKey ?? null,
-    ...(options.onResize ? { onResize: options.onResize } : {}),
-    ...(options.shouldAcceptWidth ? { shouldAcceptWidth: options.shouldAcceptWidth } : {}),
+    collapseOnResize: resizable.collapseOnResize ?? false,
+    maxWidth: resizable.maxWidth ?? Number.POSITIVE_INFINITY,
+    minWidth: resizable.minWidth ?? SIDEBAR_RESIZE_DEFAULT_MIN_WIDTH,
+    storageKey: resizable.storageKey ?? null,
+    width: resizable.width,
+    ...(resizable.onResize ? { onResize: resizable.onResize } : {}),
+    ...(resizable.shouldAcceptWidth ? { shouldAcceptWidth: resizable.shouldAcceptWidth } : {}),
   };
 }
 
@@ -306,7 +310,7 @@ function Sidebar({
   side = "left",
   variant = "sidebar",
   collapsible = "offcanvas",
-  resizable = false,
+  resizable = null,
   className,
   children,
   ...props
@@ -314,7 +318,7 @@ function Sidebar({
   side?: "left" | "right";
   variant?: "sidebar" | "floating" | "inset";
   collapsible?: "offcanvas" | "icon" | "none";
-  resizable?: boolean | SidebarResizableOptions;
+  resizable?: SidebarResizableOptions | null;
 }) {
   const { isMobile, state, openMobile, setOpenMobile, setMobileSheetMounted } = useSidebar();
 
@@ -588,6 +592,7 @@ function SidebarRestoreHandle({ options }: { options: SidebarResolvedResizableOp
 function SidebarRail({
   className,
   onClick,
+  onKeyDown,
   onPointerCancel,
   onLostPointerCapture,
   onPointerDown,
@@ -714,6 +719,40 @@ function SidebarRail({
     toggleSidebar();
   };
 
+  const handleKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    onKeyDown?.(event);
+    if (event.defaultPrevented || !canResize) return;
+    if (event.altKey || event.ctrlKey || event.metaKey) return;
+    const rail = event.currentTarget;
+    const wrapper = rail.closest<HTMLElement>("[data-slot='sidebar-wrapper']");
+    const sidebarRoot = rail.closest<HTMLElement>("[data-slot='sidebar']");
+    if (!wrapper || !sidebarRoot) return;
+    const side = sidebarInstance?.side ?? "left";
+    // The container may still be animating towards the last step, so its drawn width lags.
+    const currentWidth = clampSidebarWidth(resolvedResizable.width, resolvedResizable);
+    const growKey = side === "left" ? "ArrowRight" : "ArrowLeft";
+    const shrinkKey = side === "left" ? "ArrowLeft" : "ArrowRight";
+    let target: number;
+    if (event.key === growKey) target = currentWidth + SIDEBAR_KEYBOARD_STEP;
+    else if (event.key === shrinkKey) target = currentWidth - SIDEBAR_KEYBOARD_STEP;
+    else if (event.key === "Home") target = resolvedResizable.minWidth;
+    else if (event.key === "End") target = resolvedResizable.maxWidth;
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+    const nextWidth = clampSidebarWidth(target, resolvedResizable);
+    const accepted =
+      resolvedResizable.shouldAcceptWidth?.({
+        currentWidth,
+        nextWidth,
+        rail,
+        side,
+        sidebarRoot,
+        wrapper,
+      }) ?? true;
+    if (accepted) commitSidebarWidth(wrapper, resolvedResizable, nextWidth);
+  };
+
   const rail = (
     <button
       aria-label={railLabel}
@@ -723,7 +762,7 @@ function SidebarRail({
         "[[data-panel-animations=true]_&]:transition-all [[data-panel-animations=true]_&]:[transition-duration:var(--panel-animation-duration)] [[data-panel-animations=true]_&]:ease-out",
         "touch-none",
         canResize
-          ? "cursor-col-resize"
+          ? "cursor-col-resize outline-none focus-visible:after:bg-ring"
           : "in-data-[side=left]:cursor-w-resize in-data-[side=right]:cursor-e-resize [[data-side=left][data-state=collapsed]_&]:cursor-e-resize [[data-side=right][data-state=collapsed]_&]:cursor-w-resize",
         "group-data-[collapsible=offcanvas]:translate-x-0 hover:group-data-[collapsible=offcanvas]:bg-sidebar group-data-[collapsible=offcanvas]:after:left-full",
         "[[data-side=left][data-collapsible=offcanvas]_&]:-right-2",
@@ -733,6 +772,7 @@ function SidebarRail({
       data-sidebar="rail"
       data-slot="sidebar-rail"
       onClick={handleClick}
+      onKeyDown={handleKeyDown}
       onLostPointerCapture={(event) => {
         onLostPointerCapture?.(event);
         if (!event.defaultPrevented) resize.onLostPointerCapture(event);
@@ -754,8 +794,19 @@ function SidebarRail({
         if (!event.defaultPrevented) resize.onPointerUp(event);
       }}
       ref={railRef}
-      tabIndex={-1}
       type="button"
+      {...(canResize
+        ? {
+            role: "separator",
+            "aria-orientation": "vertical" as const,
+            "aria-valuemin": Math.round(resolvedResizable.minWidth),
+            "aria-valuemax": Math.round(resolvedResizable.maxWidth),
+            "aria-valuenow": Math.round(
+              clampSidebarWidth(resolvedResizable.width, resolvedResizable),
+            ),
+            tabIndex: 0,
+          }
+        : { tabIndex: -1 })}
       {...props}
     />
   );

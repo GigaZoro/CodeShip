@@ -49,7 +49,10 @@ import { SharedTooltipTrigger } from "./shared-tooltip";
 import { tn } from "~/i18n";
 import { noticeLog, withNoticeLog, type NoticeData } from "./toastNoticeLog";
 
-export type ThreadToastData = Pick<NoticeData, "source" | "quiet" | "repeatCount"> & {
+export type ThreadToastData = Pick<
+  NoticeData,
+  "source" | "quiet" | "repeatCount" | "noticeThreadKey"
+> & {
   threadRef?: ScopedThreadRef | null;
   threadId?: ThreadId | null;
   leadingIcon?: ReactNode;

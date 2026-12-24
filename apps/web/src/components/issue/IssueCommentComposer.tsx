@@ -6,6 +6,7 @@ import { ArrowUpIcon, ChevronDownIcon } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { TextFieldSpeechControls, useTextFieldSpeech } from "~/speech/useTextFieldSpeech";
+import { useCommentDraft } from "~/commentDraftStore";
 import { cn } from "~/lib/utils";
 import { issueEnvironment } from "~/state/issues";
 import { useAtomCommand } from "~/state/use-atom-command";
@@ -16,6 +17,9 @@ import { Button } from "../ui/button";
 import { Menu, MenuPopup, MenuRadioGroup, MenuRadioItem, MenuTrigger } from "../ui/menu";
 import { Spinner } from "../ui/spinner";
 import { toastManager } from "../ui/toast";
+
+const issueCommentDraftKey = ({ projectId, tracker, host, scope, key }: IssueRef) =>
+  `issue:${JSON.stringify([projectId, tracker, host?.toLowerCase() ?? null, scope.toLowerCase(), key])}`;
 
 /** The thread composer's card, floating over the issue's timeline, with a comment as its message. */
 export function IssueCommentComposer({
@@ -39,7 +43,7 @@ export function IssueCommentComposer({
     latestAudience.current = value;
     setAudience(value);
   };
-  const [body, setBody] = useState("");
+  const [body, setBody] = useCommentDraft(issueCommentDraftKey(reference));
   const [submitting, setSubmitting] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const comment = useAtomCommand(issueEnvironment.comment, { reportFailure: false });
@@ -107,9 +111,9 @@ export function IssueCommentComposer({
               aria-label={t("Add a comment")}
               placeholder={blocked ?? t("Leave a comment")}
               value={body}
+              disabled={blocked !== null}
               // Lock while posting because success clears the draft.
-              disabled={locked}
-              readOnly={speech.freezesEditor}
+              readOnly={submitting || speech.freezesEditor}
               onChange={(event) => setBody(event.target.value)}
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing || event.keyCode === 229) return;

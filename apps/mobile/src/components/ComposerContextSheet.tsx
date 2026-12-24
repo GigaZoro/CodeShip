@@ -32,6 +32,7 @@ import { Sheet } from "./ui/Sheet";
 import { useAppearancePreferences } from "../features/settings/appearance/AppearancePreferencesProvider";
 import { getMobileTerminalTheme } from "../features/terminal/terminalTheme";
 import { t } from "../lib/i18n";
+import { useThreadTitle } from "../state/entities";
 
 function ContextField(props: { label: string; value: string | null | undefined; code?: boolean }) {
   if (!props.value) return null;
@@ -112,6 +113,9 @@ export function ComposerContextSheet(props: {
   const { themeId, themeAppearance } = useAppearancePreferences();
   const terminalTheme = getMobileTerminalTheme(themeId, themeAppearance);
   const record = props.record;
+  const threadTitle = useThreadTitle(
+    record?.kind === "thread" && !("payload" in record) ? record : null,
+  );
   const localAttachment =
     record && "attachmentId" in record
       ? props.attachments?.find((entry) => entry.id === record.attachmentId)
@@ -328,7 +332,7 @@ export function ComposerContextSheet(props: {
             ) : null}
             {record.kind === "thread" ? (
               <View className="gap-3">
-                <ContextField label={t("Thread")} value={record.title} />
+                <ContextField label={t("Thread")} value={threadTitle ?? record.title} />
                 {props.onOpenThread ? (
                   <Button
                     label={t("Open thread")}

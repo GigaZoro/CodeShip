@@ -1,3 +1,5 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
+import { clearSearchOnEscape } from "~/lib/clearSearchOnEscape";
 import { t, tn, tx } from "~/i18n";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import type { ContextMenuSource } from "@t3tools/contracts";
@@ -120,7 +122,7 @@ function ArchivedThreadRow(props: {
     runExclusive(t("Failed to unarchive thread"), () => unarchiveThread(threadRef));
   const remove = () =>
     runExclusive(t("Failed to delete thread"), () =>
-      confirmAndDeleteThread(threadRef, { title: thread.title }),
+      confirmAndDeleteThread(threadRef, { title: threadDisplayTitle(thread) }),
     );
   const openContextMenu = async (position: { x: number; y: number }, source: ContextMenuSource) => {
     const api = readLocalApi();
@@ -165,7 +167,7 @@ function ArchivedThreadRow(props: {
       title={
         <span className="flex min-w-0 items-center gap-2.5">
           <Checkbox
-            aria-label={t("Select {title}", { title: thread.title })}
+            aria-label={t("Select {title}", { title: threadDisplayTitle(thread) })}
             checked={props.selected}
             disabled={!canOperate || busy || props.selectionLocked}
             onCheckedChange={(checked) => props.onSelectedChange(checked)}
@@ -175,7 +177,7 @@ function ArchivedThreadRow(props: {
             params={buildThreadRouteParams(threadRef)}
             className="min-w-0 rounded-sm outline-none hover:underline focus-visible:underline focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
-            {thread.title}
+            {threadDisplayTitle(thread)}
           </Link>
         </span>
       }
@@ -221,7 +223,7 @@ function ArchivedThreadRow(props: {
                   variant="ghost-destructive"
                   size="icon-sm"
                   disabled={!canOperate || busy}
-                  aria-label={t('Delete "{title}"', { title: thread.title })}
+                  aria-label={t('Delete "{title}"', { title: threadDisplayTitle(thread) })}
                   onClick={() => void remove()}
                 />
               }
@@ -467,11 +469,11 @@ export function ArchivedThreadsPanel() {
         placeholder={t("Search archived threads")}
         value={query}
         onChange={(event) => setQuery(event.currentTarget.value)}
-        onKeyDown={(event) => {
-          if (event.key !== "Escape" || query.length === 0) return;
-          event.preventDefault();
-          setQuery("");
-        }}
+        onKeyDown={(event) =>
+          clearSearchOnEscape(event, query, () => {
+            setQuery("");
+          })
+        }
       />
     </InputGroup>
   );

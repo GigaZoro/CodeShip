@@ -1,5 +1,8 @@
 import {
   MessageId,
+  NodeId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -158,6 +161,53 @@ describe("buildThreadMarkdown", () => {
       "- Ran `set -e` (failed)\n- Ran `pnpm lint` (failed)\n- Ran `pnpm build`\n- Ran `pnpm vet` (failed)\n- Ran `pnpm format` (failed)\n",
     );
     expect(markdown).not.toContain("rm -rf");
+  });
+
+  it("lists a background command as a command and a delegate with the same result as a subagent", async () => {
+    const delegate = {
+      ...base("failed"),
+      type: "subagent",
+      subagentId: NodeId.make("task"),
+      origin: "app_owned",
+      driver: ProviderDriverKind.make("codex"),
+      providerInstanceId: ProviderInstanceId.make("codex"),
+      childThreadId: ThreadId.make("child"),
+      title: "Reproducing ownership",
+      prompt: "vp test run",
+      result: "Exited with code 1 after 55s.",
+    } satisfies OrchestrationV2TurnItem;
+    const markdown = await build([
+      {
+        ...delegate,
+        childThreadId: null,
+        command: { command: "vp test run", cwd: "/repo", logPath: "/logs/test", timeoutMinutes: 5 },
+      },
+      delegate,
+    ]);
+
+    expect(markdown).toContain(
+      "- Ran `vp test run` (failed)\n- Delegated to a subagent: `Reproducing ownership` (failed)\n",
+    );
+  });
+
+  it("marks a declined edit and a stopped command, which did not finish", async () => {
+    const markdown = await build([
+      { ...base("cancelled"), type: "file_change", fileName: "src/a.ts" },
+      command("pnpm dev", "interrupted"),
+    ]);
+
+    expect(markdown).toContain("- Edited `src/a.ts` (stopped)\n- Ran `pnpm dev` (stopped)\n");
+  });
+
+  it("marks an edit that still waits for approval and a running command", async () => {
+    const markdown = await build([
+      { ...base("waiting"), type: "file_change", fileName: "src/a.ts" },
+      command("pnpm dev", "running"),
+    ]);
+
+    expect(markdown).toContain(
+      "- Edited `src/a.ts` (not finished)\n- Ran `pnpm dev` (not finished)\n",
+    );
   });
 
   it("names every file an edit changed, with the old path of a rename", async () => {

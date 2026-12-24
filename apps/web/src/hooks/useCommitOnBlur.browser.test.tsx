@@ -41,6 +41,32 @@ describe("settings draft commits", () => {
     expect(saved).toBe("/projects");
   });
 
+  it("saves on Enter and keeps the field focused, showing the saved value once it arrives", async () => {
+    const saves: Array<string> = [];
+    const commit = (next: string) => saves.push(next);
+    await using screen = await render(<DraftInput value="~/" onCommit={commit} />);
+    const input = screen.getByRole("textbox");
+    await input.fill("/projects");
+    await userEvent.keyboard("{Enter}");
+    expect(saves).toEqual(["/projects"]);
+    await expect.element(input).toHaveFocus();
+
+    // Nothing arrived, as when the save failed: the same text saves again.
+    await input.fill("/projects");
+    await userEvent.keyboard("{Enter}");
+    expect(saves.splice(1)).toEqual(["/projects"]);
+
+    await screen.rerender(<DraftInput value="/projects" onCommit={commit} />);
+    await expect.element(input).toHaveValue("/projects");
+
+    // Going back to the first value is a new edit, and leaving after Enter saves nothing twice.
+    await input.fill("~/");
+    await userEvent.keyboard("{Enter}");
+    await screen.rerender(<DraftInput value="~/" onCommit={commit} />);
+    await userEvent.tab();
+    expect(saves).toEqual(["/projects", "~/"]);
+  });
+
   it("normalizes each change against the draft before it", async () => {
     let saved = "/mnt/old/";
     const commit = (next: string) => {

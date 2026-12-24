@@ -32,13 +32,21 @@ import {
 import {
   type PendingThreadRequests,
   type ThreadUserInputQuestion,
+  answeredApprovalIds,
+  lockAnsweredApproval,
   onThreadRequestsResolved,
   pruneResolvedUserInputDrafts,
   resolvedQuestionDraftKeys,
   seedUserInputDraftAnswers,
+  pruneSentApprovalAnswers,
+  sentApprovalAnswers,
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts";
+import {
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "@t3tools/client-runtime/state/runtime";
 import { Atom } from "effect/reactivity";
 
 import { environmentThreadDetails, threadEnvironment } from "./threads";
@@ -168,7 +176,9 @@ function returnUnsentAttachmentsToThreadDraft(
 
 // Resolution can come from anywhere: another device, an interrupt, the turn
 // ending, or a reload over drafts for requests that resolved meanwhile.
-onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds, unansweredRequestIds }) => {
+onThreadRequestsResolved((event) => {
+  const { environmentId, threadId, pendingRequestIds, unansweredRequestIds } = event;
+  pruneSentApprovalAnswers(appAtomRegistry, event);
   returnUnsentAttachmentsToThreadDraft(environmentId, threadId, unansweredRequestIds);
   pruneResolvedRequestDrafts(environmentId, threadId, pendingRequestIds, unansweredRequestIds);
 });
@@ -197,10 +207,9 @@ function collectAnsweredRequestDrafts(
 }
 
 export function useSelectedThreadRequests() {
-  const respondToApproval = useAtomCommand(
-    threadEnvironment.respondToApproval,
-    "thread approval response",
-  );
+  const respondToApproval = useAtomCommand(threadEnvironment.respondToApproval, {
+    reportFailure: false,
+  });
   const respondToUserInput = useAtomCommand(
     threadEnvironment.respondToUserInput,
     "thread user input response",
@@ -213,11 +222,19 @@ export function useSelectedThreadRequests() {
   const pendingRequests = useSelectedThreadPendingRequests();
   const userInputDraftsByRequestKey = useAtomValue(userInputDraftsByRequestKeyAtom);
   const userInputResponsesInFlight = useRef(new Set<string>());
-  const [respondingApprovalId, setRespondingApprovalId] = useState<RuntimeRequestId | null>(null);
+  const sentAnswers = useAtomValue(
+    sentApprovalAnswers(
+      selectedThreadShell && {
+        environmentId: selectedThreadShell.environmentId,
+        threadId: selectedThreadShell.id,
+      },
+    ),
+  );
   const [respondingUserInputId, setRespondingUserInputId] = useState<RuntimeRequestId | null>(null);
 
   const activePendingApprovals = pendingRequests?.approvals ?? EMPTY_PENDING_REQUESTS.approvals;
   const activePendingApproval = activePendingApprovals[0] ?? null;
+  const respondingApprovalId = answeredApprovalIds(sentAnswers, activePendingApprovals)[0] ?? null;
   const activePendingUserInputs = pendingRequests?.userInputs ?? EMPTY_PENDING_REQUESTS.userInputs;
   const activePendingUserInput = activePendingUserInputs[0] ?? null;
   const questionServerConfigs = useServerConfigs();
@@ -332,14 +349,14 @@ export function useSelectedThreadRequests() {
     ) {
       return;
     }
-    if (
-      activePendingApprovals.find((approval) => approval.requestId === requestId)
-        ?.responseCapability !== "live"
-    ) {
-      return;
-    }
+    const approval = activePendingApprovals.find((approval) => approval.requestId === requestId);
+    if (approval?.responseCapability !== "live") return;
 
-    setRespondingApprovalId(requestId);
+    const unlock = lockAnsweredApproval(
+      appAtomRegistry,
+      { environmentId: selectedThreadShell.environmentId, threadId: selectedThreadShell.id },
+      approval,
+    );
     const result = await respondToApproval({
       environmentId: selectedThreadShell.environmentId,
       input: {
@@ -349,7 +366,16 @@ export function useSelectedThreadRequests() {
         ...(feedback === undefined ? {} : { feedback }),
       },
     });
-    setRespondingApprovalId((current) => (current === requestId ? null : current));
+    // Stays locked after a success: the card is shown until the thread drops the request.
+    if (result._tag === "Success") return result;
+    if (!isAtomCommandInterrupted(result)) {
+      const failure = squashAtomCommandFailure(result);
+      Dialog.alert(
+        t("Failed to submit approval decision."),
+        failure instanceof Error ? failure.message : undefined,
+      );
+    }
+    unlock();
     return result;
   };
 

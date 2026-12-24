@@ -150,6 +150,7 @@ const layerDispatchChokepointTest =
     options: {
       /** The thread already ran, so Auto keeps it on the account it last ran on. */
       readonly started?: boolean;
+      readonly tailRunId?: RunId | null;
       readonly restrictedReview?: boolean;
       readonly autoRouteOwnerRunId?: RunId;
       readonly latestRunModelSelection?: OrchestrationV2ThreadShell["modelSelection"];
@@ -178,6 +179,7 @@ const layerDispatchChokepointTest =
         : options.latestRunModelSelection
           ? RunId.make("last-auto-run")
           : null,
+      ...(options.tailRunId === undefined ? {} : { tailRunId: options.tailRunId }),
       latestRunModelSelection: options.latestRunModelSelection,
       lineage: {
         relationshipToParent: options.restrictedReview ? "subagent" : "root",
@@ -646,6 +648,91 @@ it.effect.each([
           requestedModelSelection: { quotaAwareAuto: true },
           autoRoute: { selection },
           autoRoutePreviousRunId: runId,
+        },
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect(
+  "stamps autoRoutePreviousRunId from shell.tailRunId when queued runs sit behind a usage-limit failure (AB#14880)",
+  () => {
+    const { accounts, first, paid, settingsLayer, modelSelection, routing } = claudeAccounts();
+    const [, plan, sibling] = accounts;
+    const owner = { instanceId: paid, model: modelSelection.model };
+    const failedRunId = RunId.make("run:thread-management:started");
+    const queuedRunId = RunId.make("run:thread-management:queued-tail");
+    const providers: ServerProvider[] = [
+      {
+        ...plan!,
+        instanceId: paid,
+        usageLimits: {
+          ...sibling!.usageLimits!,
+          windows: [{ ...sibling!.usageLimits!.windows[0]!, usedPercent: 100 }],
+        },
+      },
+      plan!,
+      sibling!,
+    ].map((provider) => ({ ...provider, auth: { status: "authenticated", funding: "included" } }));
+    const dispatched: OrchestrationV2ServerCommand[] = [];
+    const layer = layerDispatchChokepointTest(settingsLayer, {
+      started: true,
+      tailRunId: queuedRunId,
+      modelSelection: { ...owner, quotaAwareAuto: true },
+      latestRunModelSelection: owner,
+      autoRouteOwnerRunId: failedRunId,
+      runs: () => [
+        { id: failedRunId, status: "failed", modelSelection: owner, providerInstanceId: paid },
+        { id: queuedRunId, status: "queued", modelSelection: owner, providerInstanceId: paid },
+      ],
+      accountRouting: routing(providers),
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+        select: (request) => {
+          const chosen = providers.find((p) =>
+            request.accepts(p, { ...owner, instanceId: p.instanceId }),
+          );
+          if (!chosen)
+            return Effect.fail(
+              new AutoQuotaRouting.QuotaRouteUnavailable({ message: "No account" }),
+            );
+          return Effect.succeed({
+            version: 1,
+            selection: { ...owner, instanceId: chosen.instanceId },
+            driver: chosen.driver,
+            entitlement: "claude-plan",
+            workClass: "interactive",
+            decidedAt: chosen.checkedAt,
+            reason: "only_available",
+            alternative: null,
+            observedAt: null,
+            resetsAt: null,
+            inventory: "measured",
+          });
+        },
+      }),
+    })(dispatched);
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z"));
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:resume-auto-tail-cas"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:resume-auto-tail-cas"),
+        text: "Resume with queued runs behind failure",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const selection = { ...owner, instanceId: first };
+      expect(dispatched).toMatchObject([
+        {
+          modelSelection: selection,
+          requestedModelSelection: { quotaAwareAuto: true },
+          autoRoute: { selection },
+          autoRoutePreviousRunId: queuedRunId,
         },
       ]);
     }).pipe(Effect.provide(layer));
@@ -3630,4 +3717,280 @@ it.effect(
       expect(error._tag).toBe("ThreadManagementDurableRunProjectionError");
     }).pipe(Effect.provide(layerTest));
   },
+);
+
+const QUIET_SINCE = DateTime.makeUnsafe("2026-12-22T00:00:00Z");
+const chatOf = (
+  id: string,
+  runs: ReadonlyArray<Record<string, unknown>>,
+  rest: {
+    readonly tasks?: ReadonlyArray<Record<string, unknown>>;
+    readonly background?: ReadonlyArray<Record<string, unknown>>;
+    readonly archivedAt?: DateTime.Utc;
+    readonly deletedAt?: DateTime.Utc;
+  } = {},
+) =>
+  ({
+    thread: {
+      id,
+      archivedAt: rest.archivedAt ?? null,
+      deletedAt: rest.deletedAt ?? null,
+      updatedAt: QUIET_SINCE,
+      activeProviderThreadId: `${id}:provider`,
+    },
+    runs: runs.map((run, index) => ({
+      id: `${id}:run-${index + 1}`,
+      ordinal: index + 1,
+      providerThreadId: `${id}:provider`,
+      ...run,
+    })),
+    subagents: rest.tasks ?? [],
+    providerThreads: [
+      {
+        id: `${id}:provider`,
+        driver: "claudeAgent",
+        pendingBackgroundTasks: rest.background ?? [],
+      },
+    ],
+  }) as unknown as OrchestrationV2ThreadProjection;
+const DONE = { status: "completed" };
+const HELD_BY_UPDATE = { status: "queued", queueHeldByUpdateDrain: true };
+const HELD_BY_REPO_CAP = { status: "queued", queueHeld: true, queueHeldByRepoCap: true };
+const HELD_BY_PERSON = { status: "queued", queueHeld: true };
+const WAITS_FOR_USAGE = { status: "queued", queueWaitingForQuota: true };
+const WAITS_FOR_MEMORY = {
+  status: "preparing",
+  memoryAdmission: { waitingSince: QUIET_SINCE },
+};
+const waitsOn = (childThreadId: string | null, rest: Record<string, unknown> = {}) => ({
+  id: `task:${childThreadId}`,
+  origin: "app_owned",
+  driver: "claudeAgent",
+  status: "running",
+  childThreadId,
+  ...rest,
+});
+const UNDELIVERED = waitsOn("reported", {
+  status: "completed",
+  runId: "chat:run-1",
+  completionDelivery: { state: "pending" },
+  completedAt: QUIET_SINCE,
+  updatedAt: QUIET_SINCE,
+});
+const readsChats = (chats: ReadonlyArray<OrchestrationV2ThreadProjection>) => ({
+  getThreadRecords: (threadId: ThreadId) =>
+    Effect.succeed(chats.find((chat) => chat.thread.id === threadId)!),
+});
+
+it.effect.each([
+  { name: "a turn that runs", chats: [chatOf("chat", [{ status: "running" }])] },
+  { name: "nothing", chats: [chatOf("chat", [DONE])] },
+  { name: "the update", chats: [chatOf("chat", [HELD_BY_UPDATE])], held: "in update" },
+  { name: "a repository slot", chats: [chatOf("chat", [HELD_BY_REPO_CAP])], held: "always" },
+  { name: "account usage", chats: [chatOf("chat", [WAITS_FOR_USAGE])], held: "always" },
+  { name: "memory", chats: [chatOf("chat", [WAITS_FOR_MEMORY])], held: "in update" },
+  {
+    name: "a start that has its memory",
+    chats: [
+      chatOf("chat", [
+        {
+          ...WAITS_FOR_MEMORY,
+          memoryAdmission: { waitingSince: QUIET_SINCE, admittedAt: QUIET_SINCE },
+        },
+      ]),
+    ],
+  },
+  { name: "a person", chats: [chatOf("chat", [HELD_BY_PERSON])] },
+  {
+    name: "account usage in a queue a person holds",
+    chats: [chatOf("chat", [{ ...WAITS_FOR_USAGE, queueHeld: true }])],
+  },
+  {
+    name: "the update in a queue a person holds",
+    chats: [chatOf("chat", [{ ...HELD_BY_UPDATE, queueHeld: true }])],
+  },
+  {
+    name: "a repository slot and a person",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP, HELD_BY_PERSON])],
+  },
+  {
+    name: "a repository slot, beside a message that starts by itself",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP, { status: "queued" }])],
+  },
+  {
+    name: "a delegated result",
+    chats: [chatOf("chat", [DONE], { tasks: [UNDELIVERED] })],
+    held: "in update",
+  },
+  {
+    name: "a delegated result, beside a message a person sent",
+    chats: [chatOf("chat", [DONE, { status: "queued" }], { tasks: [UNDELIVERED] })],
+  },
+  {
+    name: "a delegated result and a task that waits for a slot",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [UNDELIVERED, waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+    ],
+    held: "in update",
+  },
+  {
+    name: "a task that waits for a slot",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+    ],
+    held: "always",
+  },
+  {
+    name: "a task whose own task waits for usage",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [DONE], { tasks: [waitsOn("grandchild")] }),
+      chatOf("grandchild", [WAITS_FOR_USAGE]),
+    ],
+    held: "always",
+  },
+  {
+    name: "one task that waits for a slot and one that works",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child"), waitsOn("other")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+      chatOf("other", [{ status: "running" }]),
+    ],
+  },
+  {
+    name: "one task that waits for a slot and one whose chat finished",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child"), waitsOn("other")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+      chatOf("other", [DONE]),
+    ],
+  },
+  {
+    name: "a slot, beside background work it waits for",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP], { background: [{ kind: "background_task" }] })],
+  },
+  {
+    name: "a slot, beside a server it left running",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP], { background: [{ kind: "command" }] })],
+    held: "always",
+  },
+  {
+    name: "a slot and a task on another machine",
+    chats: [
+      chatOf("chat", [HELD_BY_REPO_CAP], {
+        tasks: [waitsOn("remote", { remoteChild: { environmentId: "other" } })],
+      }),
+    ],
+  },
+  {
+    name: "a slot and a command",
+    chats: [
+      chatOf("chat", [HELD_BY_REPO_CAP], {
+        tasks: [waitsOn(null, { command: { command: "vp test" } })],
+      }),
+    ],
+  },
+  {
+    name: "a slot and a task that has no chat yet",
+    chats: [chatOf("chat", [HELD_BY_REPO_CAP], { tasks: [waitsOn(null)] })],
+  },
+  {
+    name: "a task in an archived chat, whose queue never starts",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP], { archivedAt: QUIET_SINCE }),
+    ],
+  },
+  {
+    name: "a task in a deleted chat, whose queue never starts",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP], { deletedAt: QUIET_SINCE }),
+    ],
+  },
+  {
+    name: "a task that waits for it in turn",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [DONE], { tasks: [waitsOn("chat")] }),
+    ],
+  },
+] satisfies ReadonlyArray<{
+  readonly name: string;
+  readonly chats: ReadonlyArray<OrchestrationV2ThreadProjection>;
+  readonly held?: "always" | "in update";
+}>)("a chat that waits for $name waits for its machine: $held", ({ chats, held }) =>
+  Effect.gen(function* () {
+    const waits = (draining: boolean) =>
+      ThreadManagementService.waitsForMachine(readsChats(chats), chats[0]!, {
+        update: draining,
+        memory: draining,
+      });
+    expect({ ordinarily: yield* waits(false), inUpdate: yield* waits(true) }).toEqual({
+      ordinarily: held === "always",
+      inUpdate: held !== undefined,
+    });
+  }),
+);
+
+it.effect.each([
+  { name: "whose turn went quiet", chats: [chatOf("chat", [{ status: "running" }])] },
+  { name: "that waits for memory", chats: [chatOf("chat", [WAITS_FOR_MEMORY])], held: "always" },
+  {
+    name: "whose task went quiet",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [{ status: "running" }]),
+    ],
+  },
+  {
+    name: "whose task the update held",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_UPDATE]),
+    ],
+    held: "around an update",
+  },
+  {
+    name: "whose task's own result the update held",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [DONE], { tasks: [{ ...UNDELIVERED, runId: "child:run-1" }] }),
+    ],
+    held: "around an update",
+  },
+  {
+    name: "whose task waits for a slot",
+    chats: [
+      chatOf("chat", [DONE], { tasks: [waitsOn("child")] }),
+      chatOf("child", [HELD_BY_REPO_CAP]),
+    ],
+    held: "always",
+  },
+] satisfies ReadonlyArray<{
+  readonly name: string;
+  readonly chats: ReadonlyArray<OrchestrationV2ThreadProjection>;
+  readonly held?: "always" | "around an update";
+}>)(
+  "Stop may end a chat quiet for two hours unless its machine holds it: $name",
+  ({ chats, held }) =>
+    Effect.gen(function* () {
+      const stalledAfter = (minutes: number, updating: boolean) =>
+        ThreadManagementService.stalledWork(
+          readsChats(chats),
+          chats[0]!,
+          DateTime.add(QUIET_SINCE, { minutes }),
+          updating,
+        );
+      expect(yield* stalledAfter(119, false)).toBeUndefined();
+      const always = held === "always";
+      expect(yield* stalledAfter(120, false)).toMatchObject({ held: always, stoppable: !always });
+      const aroundUpdate = held !== undefined;
+      expect(yield* stalledAfter(120, true)).toMatchObject({
+        held: aroundUpdate,
+        stoppable: !aroundUpdate,
+      });
+    }),
 );

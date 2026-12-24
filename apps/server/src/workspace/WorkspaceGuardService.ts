@@ -1,6 +1,9 @@
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
-import type { OrchestrationV2LinkOrigin } from "@t3tools/contracts/orchestrationV2";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2LinkOrigin,
+} from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
 import { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
 import * as Context from "effect/Context";
@@ -144,6 +147,9 @@ export interface WorktreeThread {
   readonly worktreePath: string | null;
   readonly branch: string | null;
   readonly linkOrigin?: OrchestrationV2LinkOrigin | undefined;
+  readonly settledOverride?: OrchestrationV2AppThread["settledOverride"] | undefined;
+  readonly settledReason?: OrchestrationV2AppThread["settledReason"] | undefined;
+  readonly parkedWork?: OrchestrationV2AppThread["parkedWork"] | undefined;
 }
 
 export type WorktreeRecoveryError =

@@ -42,6 +42,7 @@ import * as Context from "effect/Context";
 import type * as Digest from "effect/crypto/Digest";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -61,9 +62,11 @@ import { compactLegacyIdsInJson } from "@t3tools/provider-core/server/compactId"
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ownProcessGroup } from "@t3tools/shared/processGroup";
 import { processPipe } from "@t3tools/shared/testing/leftoverChild";
+import { WindowsJobStartTimeout } from "@t3tools/shared/windowsJobSpawner";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as ServerConfig from "./config.ts";
 import { countSpans } from "./observability/spanCounts.testkit.ts";
+import { layerLiftedProcessDeadlines } from "./testUtils/liftedProcessDeadlines.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "./workspace/workspaceLease.ts";
 import { BackupLinks, verifyCopies } from "./workspace/worktreeBackup.ts";
@@ -912,7 +915,9 @@ const sqliteWithOwnershipLayer = worktreeOwnershipStoreLayer.pipe(
 );
 const cleanupTestLayer = Layer.mergeAll(GitVcsDriver.layer, sqliteWithOwnershipLayer).pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "storage-cleanup-" })),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(
+    Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerLiftedProcessDeadlines),
+  ),
 );
 const annexWorktree = Effect.fnUntraced(function* (
   fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
@@ -2084,7 +2089,13 @@ it.live.skipIf(isWindowsHost)(
             () => false,
           );
         yield* Effect.promise(() => verify(copy!.provenance!));
-        yield* Effect.promise(() => expect(verify("0".repeat(64))).rejects.toThrow(/metadata/));
+        yield* Effect.promise(() =>
+          expect(verify("0".repeat(64))).rejects.toMatchObject({
+            relativePath: copy!.names[0],
+            onSavedCopy: true,
+            cause: { safeReason: "file provenance changed" },
+          }),
+        );
       }),
     ),
 );
@@ -2339,6 +2350,62 @@ it.live("disposes partial capture after a sibling directory fails inspection", (
   ),
 );
 
+it.live(
+  "nested repository refuses --save-ignored and holds --no-save-ignored until removed, then cleanup removes the worktree",
+  () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture(undefined, true);
+        fixture.disable();
+        const runId = RunId.make("delivered");
+        const owner = shell({
+          branch: "feature",
+          worktreePath: fixture.worktree,
+          status: "completed",
+          latestRunId: runId,
+          latestRunCompletedAt: at(0),
+        });
+        fixture.setThreads([owner]);
+        const devRepo = NodePath.join(
+          fixture.worktree,
+          ".t3",
+          "provider-homes",
+          "codex",
+          ".tmp",
+          "plugins",
+        );
+        yield* fixture.fs.writeFileString(
+          NodePath.join(fixture.repo, ".git/info/exclude"),
+          ".t3/\n",
+        );
+        yield* fixture.fs.makeDirectory(NodePath.join(devRepo, ".git"), { recursive: true });
+        const input = {
+          stateDir: fixture.config.stateDir,
+          threadId: owner.id,
+          runId,
+          worktreePath: fixture.worktree,
+          durableRef: "refs/heads/main",
+        };
+        const refusal = yield* queueWorktreeRelease({ ...input, saveIgnored: true }).pipe(
+          Effect.flip,
+        );
+        expect(refusal.message).toContain(".t3/provider-homes/codex/.tmp/plugins");
+        expect(refusal.message).toMatch(/nested repository/i);
+
+        // Retrying without --save-ignored while the nested repository remains still holds cleanup.
+        yield* queueWorktreeRelease(input);
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("kept");
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+
+        // Clearing the named regenerable dev folder lets ordinary release remove the worktree.
+        yield* fixture.fs.remove(NodePath.join(fixture.worktree, ".t3"), { recursive: true });
+        yield* queueWorktreeRelease(input);
+        expect((yield* fixture.service.runNow).entries[0]?.outcome).toBe("removed");
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }),
+    ),
+);
+
 it.live.each(["redundant", "unique", "published"] as const)(
   "disposes only unpublished redundant backup links after a %s staging failure",
   (kind) =>
@@ -2573,6 +2640,13 @@ it.live("preserves a Windows checkout switched during the final removal status",
       });
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   ),
+);
+
+it.effect("the cleanup test layer lifts Git's default deadline and the job host start limit", () =>
+  Effect.gen(function* () {
+    expect(Duration.isFinite(yield* GitVcsDriver.DefaultCommandTimeout)).toBe(false);
+    expect(Duration.isFinite(yield* WindowsJobStartTimeout)).toBe(false);
+  }).pipe(Effect.provide(cleanupTestLayer)),
 );
 
 it.live("gives the worktree admin dir lookup the same bound as the other cleanup git calls", () =>
@@ -3215,6 +3289,7 @@ describe("owned setup output", () => {
             "t3.json",
             "scripts/setup-worktree.ts",
             "scripts/lib/install-worktree-dependencies.ts",
+            "scripts/lib/check-error.ts",
             "scripts/lib/worktree-setup-progress.ts",
             "scripts/lib/worktree-setup-proof.ts",
             "scripts/lib/worktree-identity.ts",
@@ -7077,6 +7152,11 @@ describe("subagent worktree ownership", () => {
         });
         const before = yield* state;
 
+        // Parking without a tracker takes work a remote holds.
+        const remote = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+        yield* command(remote, ["init", "--bare", "-b", "main"]);
+        yield* command(worktree, ["remote", "add", "origin", remote]);
+        yield* command(worktree, ["push", "origin", "main", "feature"]);
         const parked = yield* ParkedWork.ParkedWork.pipe(
           Effect.provide(ParkedWork.layer.pipe(Layer.provide(VcsProcess.layer))),
         );

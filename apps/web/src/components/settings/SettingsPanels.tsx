@@ -76,6 +76,7 @@ import {
 } from "./useScopedSettings";
 import {
   getClientSettings,
+  updateClientSettings,
   mergeEnvironmentSettings,
   useClientSettings,
 } from "../../hooks/useSettings";
@@ -96,19 +97,15 @@ import { isMacPlatform, isWindowsPlatform } from "../../lib/utils";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
 import { Button } from "../ui/button";
 import { DraftInput } from "../ui/draft-input";
-import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Switch } from "../ui/switch";
 import { scheduledTaskPlacementOptions } from "@t3tools/client-runtime/scheduled-task-pins";
 import { ScopedSwitch } from "./ScopedSwitch";
+import { WholeNumberInput } from "./WholeNumberInput";
 import { stackedThreadToast, toastManager } from "../ui/toast";
+import { offerLanguageReload } from "./languageReload";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import {
-  autoSettleDaysField,
-  cancelAutoSettleDaysField,
-  commitAutoSettleDaysField,
-  editAutoSettleDaysField,
-  failAutoSettleDaysField,
   isProjectGroupingEnabled,
   projectGroupingModeFromToggle,
   readLastEnabledProjectGroupingMode,
@@ -116,7 +113,6 @@ import {
   PROJECT_DEFAULTS_RESTORE_PAGE,
   pageRestorePlan,
   projectScopedRestorePlan,
-  syncAutoSettleDaysField,
 } from "./SettingsPanels.logic";
 import {
   SettingResetButton,
@@ -683,6 +679,14 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
     );
     for (const plan of plans) runPlan(plan);
     onRestored?.();
+    const withdrawReload =
+      getClientSettings().language === previousClient.language
+        ? null
+        : offerLanguageReload({
+            title: t("Language reset"),
+            description: t("Reload to use the default language."),
+            saved: updateClientSettings({}),
+          });
     const toastId = toastManager.add({
       type: "success",
       title: page === null ? t("Settings restored to defaults") : t("Page reset to defaults"),
@@ -693,6 +697,7 @@ export function useSettingsRestore(page: string | null, onRestored?: () => void)
         children: t("Undo"),
         onClick: () => {
           toastManager.close(toastId);
+          withdrawReload?.();
           undoTheme?.();
           for (const plan of undoPlans) runPlan(plan);
           onRestored?.();
@@ -713,92 +718,6 @@ const AUTO_SETTLE_DEFAULT_DAYS = DEFAULT_UNIFIED_SETTINGS.sidebarAutoSettleAfter
 
 const PARK_IDLE_DEFAULT_HOURS = DEFAULT_UNIFIED_SETTINGS.sidebarAutoParkIdleHours ?? 12;
 const STALLED_THREAD_DEFAULT_MINUTES = DEFAULT_UNIFIED_SETTINGS.stalledThreadAfterMinutes ?? 10;
-
-function AutoSettleDaysInput({
-  value,
-  onCommit,
-}: {
-  value: number;
-  onCommit: (days: number, options: { onFailed: () => void }) => void;
-}) {
-  const [stored, setField] = useState(() => autoSettleDaysField(value));
-  const field = syncAutoSettleDaysField(stored, value);
-  if (field !== stored) setField(field);
-
-  const commit = () => {
-    const next = commitAutoSettleDaysField(field);
-    setField(next.field);
-    if (next.submit === null) return;
-    const { revision } = next.field;
-    onCommit(next.submit, {
-      onFailed: () => setField((current) => failAutoSettleDaysField(current, revision)),
-    });
-  };
-
-  return (
-    <Input
-      size="sm"
-      type="number"
-      min={MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
-      max={MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
-      className="w-full sm:w-24"
-      value={field.draft}
-      onChange={(event) => setField(editAutoSettleDaysField(field, event.target.value))}
-      onBlur={commit}
-      onKeyDown={(event) => {
-        if (event.nativeEvent.isComposing) return;
-        if (event.key === "Enter") commit();
-        if (event.key === "Escape" && field.dirty) {
-          // An unhandled Escape closes the settings page, and the blur that follows would save.
-          event.preventDefault();
-          event.stopPropagation();
-          setField(cancelAutoSettleDaysField(field));
-        }
-      }}
-      aria-label={t("Days of inactivity before auto-settle")}
-    />
-  );
-}
-
-function WholeNumberInput({
-  value,
-  min,
-  max,
-  label,
-  onCommit,
-}: {
-  value: number;
-  min: number;
-  max: number;
-  label: string;
-  onCommit: (value: number) => void;
-}) {
-  const [draft, setDraft] = useState(String(value));
-  const [draftSource, setDraftSource] = useState(value);
-  if (draftSource !== value) {
-    setDraftSource(value);
-    setDraft(String(value));
-  }
-  return (
-    <Input
-      size="sm"
-      type="number"
-      min={min}
-      max={max}
-      className="w-full sm:w-24"
-      value={draft}
-      onChange={(event) => {
-        setDraft(event.target.value);
-        const parsed = Number(event.target.value);
-        if (Number.isInteger(parsed) && parsed >= min && parsed <= max) {
-          onCommit(parsed);
-        }
-      }}
-      onBlur={() => setDraft(String(value))}
-      aria-label={label}
-    />
-  );
-}
 
 export function GeneralSettingsPanel() {
   const settings = useScopedSettings();
@@ -2299,8 +2218,11 @@ export function ThreadsSettingsPanel() {
                     title={searchableSetting("days-before-auto-settle").title}
                     description={t("Any new activity un-settles a thread automatically.")}
                     control={
-                      <AutoSettleDaysInput
+                      <WholeNumberInput
                         value={settings.sidebarAutoSettleAfterDays}
+                        min={MIN_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
+                        max={MAX_SIDEBAR_AUTO_SETTLE_AFTER_DAYS}
+                        label={t("Days of inactivity before auto-settle")}
                         onCommit={(days, options) =>
                           updateSettings({ sidebarAutoSettleAfterDays: days }, options)
                         }
@@ -2486,7 +2408,9 @@ export function ThreadsSettingsPanel() {
                       min={MIN_STALLED_THREAD_AFTER_MINUTES}
                       max={MAX_STALLED_THREAD_AFTER_MINUTES}
                       label={t("Minutes without events before Stalled")}
-                      onCommit={(minutes) => updateSettings({ stalledThreadAfterMinutes: minutes })}
+                      onCommit={(minutes, options) =>
+                        updateSettings({ stalledThreadAfterMinutes: minutes }, options)
+                      }
                     />
                   }
                 />
@@ -2502,7 +2426,7 @@ export function ThreadsSettingsPanel() {
                 settingKeys={["sidebarAutoParkIdleHours"]}
                 {...searchableSetting("park-idle-threads")}
                 description={t(
-                  "A thread in a worktree that is left open and idle is settled as parked, so it stops holding a repository slot. Its folder and files stay as they are. Unsettle it to continue.",
+                  "A thread in a worktree that is left open and idle is settled as parked once a remote holds its commits, so it stops holding a repository slot. Its folder and files stay as they are. Unsettle it to continue.",
                 )}
                 resetAction={
                   settings.sidebarAutoParkIdleHours !==
@@ -2545,7 +2469,9 @@ export function ThreadsSettingsPanel() {
                       min={MIN_SIDEBAR_AUTO_PARK_IDLE_HOURS}
                       max={MAX_SIDEBAR_AUTO_PARK_IDLE_HOURS}
                       label={t("Hours idle before parking")}
-                      onCommit={(hours) => updateSettings({ sidebarAutoParkIdleHours: hours })}
+                      onCommit={(hours, options) =>
+                        updateSettings({ sidebarAutoParkIdleHours: hours }, options)
+                      }
                     />
                   }
                 />
@@ -2707,7 +2633,7 @@ function ResetAllSettingsRow() {
     <SettingsRow
       title={t("Reset all settings")}
       description={t(
-        "Restore every setting on these pages to its default. Each page also has its own reset.",
+        "Restore the settings on these pages to their defaults. Connections, accounts, your own lists and the rules for deleting data and settling or parking threads stay as they are.",
       )}
       control={
         <Button

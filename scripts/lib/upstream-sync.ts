@@ -1,14 +1,9 @@
 // @effect-diagnostics nodeBuiltinImport:off globalDate:off globalTimers:off - A maintainer script over git.
-import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { requirePass } from "../../.github/scripts/check-changed-receipt.cjs";
-import {
-  GIT_OUTPUT_MAX_BYTES,
-  REAL_HISTORY_ENV,
-  markedFiles,
-} from "../../.github/scripts/git-history.cjs";
+import { markedFiles } from "../../.github/scripts/git-history.cjs";
 import { FRAGMENTS_DIR, foldReleaseNotes } from "../../.github/scripts/release-notes.cjs";
 // Loaded with this script, so a checkout that moves while `land` runs cannot swap the push it runs.
 import {
@@ -19,6 +14,11 @@ import {
 import { gitPaths, isReferenceRepoPath } from "./cached-tests.ts";
 import { PACKAGE_IMPORT, RELATIVE_REFERENCE, importResolver } from "./import-targets.ts";
 import { accountLockfile, type RollbackAllowance } from "./lockfile-accounting.ts";
+import {
+  checkUpstreamScenarioDrift,
+  runGit,
+  type UpstreamScenarioDrift,
+} from "./scenario-labels.ts";
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -124,28 +124,13 @@ interface SyncStatus {
   readonly lease?: SyncLeaseReport;
 }
 
-function run(cwd: string, args: ReadonlyArray<string>) {
-  const result = NodeChildProcess.spawnSync("git", args, {
-    cwd,
-    env: { ...process.env, ...REAL_HISTORY_ENV },
-    maxBuffer: GIT_OUTPUT_MAX_BYTES,
-  });
-  if (result.error) throw result.error;
-  return {
-    ok: result.status === 0,
-    status: result.status,
-    stdout: result.stdout,
-    stderr: result.stderr.toString().trim(),
-  };
-}
-
 function git(cwd: string, ...args: ReadonlyArray<string>) {
-  const result = run(cwd, args);
+  const result = runGit(cwd, args);
   return { ...result, stdout: result.stdout.toString().trim() };
 }
 
 function gitBytesOrThrow(cwd: string, ...args: ReadonlyArray<string>): Buffer {
-  const result = run(cwd, args);
+  const result = runGit(cwd, args);
   if (!result.ok) throw new Error(`git ${args.join(" ")} failed: ${result.stderr}`);
   return result.stdout;
 }
@@ -347,7 +332,7 @@ function importingFiles(
     });
   const { resolvePath, resolvePackage } = importResolver({ files, packages });
   // Each match is `<commit>:<path>\0<line>\n`. Git exits 1 when nothing matches.
-  const grep = run(worktree, [
+  const grep = runGit(worktree, [
     "grep",
     "-z",
     "-I",
@@ -475,7 +460,7 @@ export function begin(worktree: string, now: Date): SyncResult {
     // The merge stays in the checkout with its conflicts, for the chat to resolve and commit.
     // Read before the merge: a clean one moves HEAD past the commit the earlier merges end at.
     const earlier = resumedConflicts(worktree, base);
-    const merged = run(worktree, ["merge", "--no-ff", main, "-m", MAIN_MERGE_MESSAGE]);
+    const merged = runGit(worktree, ["merge", "--no-ff", main, "-m", MAIN_MERGE_MESSAGE]);
     const conflicts = merged.ok ? [] : conflictedFiles(worktree);
     if (!merged.ok && conflicts.length === 0) throw new Error(`git merge failed: ${merged.stderr}`);
     writeState(worktree, {
@@ -617,6 +602,46 @@ export function checkCommand(worktree: string, env: NodeJS.ProcessEnv) {
   };
 }
 
+/** Normalizes a repository-relative scenario path (`scripts/scenarios/...`) for `vp run scenarios` (cwd `scripts/`). */
+export function toScenarioRunnerPath(repoPath: string): string {
+  const normalized = repoPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  return normalized.startsWith("scripts/") ? normalized.slice("scripts/".length) : normalized;
+}
+
+/** Scenarios added or modified since the sync's base, normalized for `vp run scenarios`. */
+export function changedScenarioFiles(worktree: string): {
+  readonly base: string;
+  readonly files: ReadonlyArray<string>;
+} {
+  const state = readState(worktree);
+  const diff = gitBytesOrThrow(
+    worktree,
+    "diff",
+    "--no-renames",
+    "--name-only",
+    "--diff-filter=AM",
+    "-z",
+    state.base,
+    "HEAD",
+    "--",
+    "scripts/scenarios",
+  );
+  const files = gitPaths(diff)
+    .filter((file) => file.endsWith(".e2e.ts"))
+    .map(toScenarioRunnerPath);
+  return { base: state.base, files };
+}
+
+/** Scans every scenario for upstream-only UI labels or missing settings routes before step 7a runs. */
+export function scenarioDriftCheck(worktree: string): {
+  readonly ok: boolean;
+  readonly findings: ReadonlyArray<UpstreamScenarioDrift>;
+  readonly output: string;
+} {
+  const state = readState(worktree);
+  return checkUpstreamScenarioDrift(worktree, state.upstream);
+}
+
 /** Records a pass of `checkCommand`'s command, which covers its commit only if the checkout is still on it. */
 export function recordCheck(worktree: string, covers: CheckedCommit): void {
   const head = cleanHead(worktree);
@@ -750,7 +775,14 @@ function parseMergeTree(output: Buffer) {
 
 /** What merging `theirs` into `ours` would make, away from the checkout: the tree and the conflicts. */
 function mergeTree(worktree: string, ours: string, theirs: string) {
-  const merged = run(worktree, ["merge-tree", "--write-tree", "--name-only", "-z", ours, theirs]);
+  const merged = runGit(worktree, [
+    "merge-tree",
+    "--write-tree",
+    "--name-only",
+    "-z",
+    ours,
+    theirs,
+  ]);
   if (merged.status !== 0 && merged.status !== 1) {
     throw new Error(`git merge-tree failed: ${merged.stderr}`);
   }

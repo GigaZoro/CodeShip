@@ -368,11 +368,13 @@ describe("desktop release build", () => {
     const staged = { status: "in_progress", steps: [stage] };
     const failed = { status: "completed", conclusion: "failure" };
     const signed = { status: "completed", conclusion: "success" };
+    let waits: Array<number> = [];
     const run = (
       step: typeof Step.Type,
       producer: typeof Job.Type,
       ...events: Array<typeof Step.Type | Error>
     ) => {
+      waits = [];
       const signals = new Set<AbortSignal>();
       const name =
         "Desktop macOS arm64 / " + producer.name!.replace("${{ inputs.label }}", "macOS arm64");
@@ -403,7 +405,10 @@ describe("desktop release build", () => {
         core: { info: () => undefined, warning: () => undefined },
         github: { request },
         process: { env: { GITHUB_RUN_ATTEMPT: "2", ...(step.env as Record<string, string>) } },
-        setTimeout: (resolve: () => void) => resolve(),
+        setTimeout: (resolve: () => void, ms: number) => {
+          waits.push(ms);
+          resolve();
+        },
       }) as Promise<void>;
     };
 
@@ -422,6 +427,20 @@ describe("desktop release build", () => {
     await expect(run(wait, sign, outage, signed)).resolves.toBeUndefined();
     await expect(run(wait, sign, forbidden, signed)).rejects.toBe(forbidden);
     await expect(run(wait, sign, timeout, outage, timeout, outage, signed)).rejects.toBe(outage);
+
+    // One waits in each of the three builds of a release, on a quota that all workflows share.
+    const building = { status: "in_progress", steps: [] };
+    await run(gate, paired, { status: "queued" }, { status: "queued" }, building, building, staged);
+    expect(waits).toEqual([60_000, 60_000, 15_000, 15_000]);
+    const usedUp = Object.assign(new Error("API rate limit exceeded for installation."), {
+      status: 403,
+    });
+    const refusals = Array.from({ length: 5 }, () => usedUp);
+    await expect(run(gate, paired, ...refusals, outage, staged)).resolves.toBeUndefined();
+    expect(waits).toEqual([...refusals.map(() => 60_000), 1000]);
+    await expect(
+      run(gate, paired, outage, usedUp, outage, usedUp, outage, outage, staged),
+    ).rejects.toBe(outage);
   });
 
   it("removes the signing material a step wrote before the next step runs", () => {

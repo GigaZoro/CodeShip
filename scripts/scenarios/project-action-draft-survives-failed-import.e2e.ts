@@ -31,7 +31,7 @@ test(
         if (
           typeof data !== "string" ||
           request?._tag !== "Request" ||
-          request.tag !== "server.updateSettings" ||
+          request.tag !== "server.updateProjectScripts" ||
           !data.includes("Shared build")
         ) {
           return send.call(this, data);
@@ -65,6 +65,14 @@ test(
     });
 
     await t3.open(thread);
+    const detailsToggle = screen.getByRole("button", "Toggle thread details panel");
+    await detailsToggle.waitFor({ timeout: 60_000 });
+    await detailsToggle.tap();
+    // Project scripts is off by default in T3.CodeShip's Essentials thread details preset.
+    await screen.getByRole("region", "Agent status").secondaryTap();
+    await screen.getByRole("menuitemcheckbox", "Project scripts").tap();
+    await browser.keyboard.press("Escape");
+    await screen.getByRole("button", /^Workspace and Git controls/).tap();
     const actions = screen.getByRole("button", "Choose project action", { exact: true });
     await actions.tap();
     await screen.getByRole("menuitem", /Shared build/).tap();
@@ -74,7 +82,7 @@ test(
     });
 
     await actions.tap();
-    await screen.getByRole("menuitem", "Add project script", { exact: true }).tap();
+    await screen.getByRole("menuitem", "Add action", { exact: true }).tap();
     const draftName = "My local check";
     await browser.locator("#script-name").fill(draftName);
     await browser.locator("#script-command").fill("echo local");

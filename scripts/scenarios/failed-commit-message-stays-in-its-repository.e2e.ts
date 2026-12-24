@@ -3,6 +3,7 @@ import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 
+import { openCommitDialog, showInThreadDetails } from "./app-steps.ts";
 import { run } from "./shell.ts";
 import { runPromise, test, WEB } from "./t3.ts";
 
@@ -40,10 +41,10 @@ test(
     );
 
     await browser.setViewport({ width: 1920, height: 1000 });
+    await showInThreadDetails(t3, screen, "Git actions");
     await t3.open(firstThread);
     const openCommit = async (file: string) => {
-      await screen.getByRole("button", "Git action options").tap();
-      await screen.getByRole("menuitem", "Commit", { exact: true }).tap();
+      await openCommitDialog(screen);
       await screen.getByRole("button", `Open ${file} in editor`, { exact: true }).waitFor();
     };
     await openCommit("first.txt");

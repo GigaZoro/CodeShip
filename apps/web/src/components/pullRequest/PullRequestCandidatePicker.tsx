@@ -100,7 +100,7 @@ export function PullRequestCandidatePicker<T>({
           </Button>
         }
       />
-      <ComboboxPopup align="start" side="bottom" className="w-72">
+      <ComboboxPopup aria-label={searchLabel} align="start" side="bottom" className="w-72">
         <ComboboxSearchInput
           aria-label={searchLabel}
           placeholder={searchLabel}

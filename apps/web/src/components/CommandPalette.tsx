@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { RAIL_PAGES } from "@t3tools/shared/navigationDestinations";
 import { msg, t, tx } from "~/i18n";
 
@@ -1813,7 +1814,7 @@ function OpenCommandPaletteDialog(props: {
       value: "action:next-needs-you",
       searchTerms: ["needs you", "approval", "question", "failed", "inbox", "next", "attention"],
       title: t("Next thread that needs you"),
-      description: nextNeedsYou.title,
+      description: threadDisplayTitle(nextNeedsYou),
       icon: <ShieldQuestionMarkIcon className={ITEM_ICON_CLASS} />,
       shortcutCommand: "thread.nextNeedsYou",
       run: async () => {
@@ -1932,7 +1933,7 @@ function OpenCommandPaletteDialog(props: {
       value: "action:export-thread-markdown",
       searchTerms: ["export", "download", "save", "markdown", "thread", "conversation"],
       title: t("Export thread as Markdown"),
-      description: activeThread.title,
+      description: threadDisplayTitle(activeThread),
       icon: <DownloadIcon className={ITEM_ICON_CLASS} />,
       run: () => exportThreadMarkdown(threadRef),
     });
@@ -3874,7 +3875,7 @@ function OpenCommandPaletteDialog(props: {
               startAddon: (
                 <button
                   type="button"
-                  className="flex cursor-pointer items-center"
+                  className="relative flex cursor-pointer items-center rounded-sm outline-none after:absolute after:-inset-1 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
                   aria-label={t("Back")}
                   onClick={popView}
                 >

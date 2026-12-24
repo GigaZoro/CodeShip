@@ -1,3 +1,4 @@
+import { threadSenderTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { type StaticScreenProps, useNavigation } from "@react-navigation/native";
 import { useAtomValue } from "@effect/atom-react";
 import {
@@ -104,7 +105,7 @@ function QueuedRunSender(props: {
       : attribution === "agent"
         ? {
             icon: "bubble.left.and.bubble.right" as const,
-            label: senderShell?.title.trim() || linkedSender?.title.trim() || t("Agent"),
+            label: threadSenderTitle(senderShell, linkedSender?.title) ?? t("Agent"),
           }
         : attribution === "t3code"
           ? { icon: null, label: t("Sent by T3.CodeShip") }

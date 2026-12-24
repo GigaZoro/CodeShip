@@ -97,7 +97,10 @@ import * as ProviderInstanceRegistry from "./ProviderInstanceRegistry.ts";
 import { buildUnavailableProviderSnapshot } from "./unavailableProviderSnapshot.ts";
 import * as ProviderInstanceRegistryMutator from "./ProviderInstanceRegistryMutator.ts";
 import * as ProviderRegistry from "./ProviderRegistry.ts";
-import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
+import {
+  ProviderDriverError,
+  WorkspaceFundingUnanswered,
+} from "@t3tools/provider-core/server/errors";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import {
@@ -685,6 +688,9 @@ const layerTestNodeServices = Layer.mergeAll(
       return yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
     }),
   ).pipe(Layer.provide(NodeServices.layer)),
+  ServerConfig.layerTest(process.cwd(), { prefix: "t3-provider-registry-" }).pipe(
+    Layer.provide(NodeServices.layer),
+  ),
 );
 
 // The mock app-server launches through a Bash wrapper.
@@ -895,6 +901,7 @@ it.layer(
                     config: { chatgpt_base_url: "https://chatgpt.com/backend-api/" },
                   });
                 }
+                if (cwd === "/unanswered") return Effect.fail("connection closed");
                 if (method === "account/read")
                   return Effect.succeed({
                     requiresOpenaiAuth: true,
@@ -919,6 +926,11 @@ it.layer(
           assert.equal(yield* read("/subscription", "edu"), "unknown");
           assert.equal(yield* read("/subscription", "self_serve_business_prolite"), "included");
           assert.equal(yield* read("/subscription", "future-plan"), "unknown");
+          assert.include(yield* Effect.flip(read("/unanswered")), {
+            _tag: "WorkspaceFundingUnanswered",
+            probe: "codex_workspace",
+            reason: "probe_failed",
+          });
         }),
     );
 
@@ -3734,7 +3746,18 @@ it.layer(
             fundingForWorkspace: ({ cwd }) =>
               cwd === "/fault"
                 ? Effect.die(new Error("sensitive-provider-error"))
-                : Effect.succeed("included"),
+                : cwd === "/busy"
+                  ? Effect.succeed("included" as const).pipe(Effect.delay("20 seconds"))
+                  : cwd === "/stuck"
+                    ? Effect.never
+                    : cwd === "/unanswered"
+                      ? Effect.fail(
+                          new WorkspaceFundingUnanswered({
+                            probe: "claude_workspace",
+                            reason: "timeout",
+                          }),
+                        )
+                      : Effect.succeed("included"),
             autoCatalogForCwd: (cwd) =>
               Effect.gen(function* () {
                 if (cwd === "/timeout")
@@ -3862,6 +3885,33 @@ it.layer(
             yield* TestClock.adjust(60_001);
             assert.isNull(yield* lookup("/workspace", true));
             assert.strictEqual(yield* registry.observedWorkspaceFunding!(input), "unknown");
+            // regression: a loaded machine answered after 9 s, and the chosen account's turn was refused
+            const atStart = (cwd: string) =>
+              registry.observeAutoStartFunding!({ ...input, cwd }).pipe(
+                Effect.catchTags({
+                  AutoStartAccountUnanswered: ({ _tag }) => Effect.succeed(_tag),
+                }),
+              );
+            const reads = yield* Effect.all(
+              [
+                registry.fundingForWorkspace!({ ...input, cwd: "/busy" }),
+                registry.fundingForWorkspace!({ ...input, cwd: "/unanswered" }),
+                atStart("/busy"),
+                atStart("/stuck"),
+                atStart("/unanswered"),
+                atStart("/fault"),
+              ],
+              { concurrency: "unbounded" },
+            ).pipe(Effect.forkChild({ startImmediately: true }));
+            yield* TestClock.adjust("60 seconds");
+            assert.deepStrictEqual(yield* Fiber.join(reads), [
+              "unknown",
+              "unknown",
+              "included",
+              "AutoStartAccountUnanswered",
+              "AutoStartAccountUnanswered",
+              "AutoStartAccountUnanswered",
+            ]);
           }).pipe(Effect.provide(runtimeServices));
         }),
     );

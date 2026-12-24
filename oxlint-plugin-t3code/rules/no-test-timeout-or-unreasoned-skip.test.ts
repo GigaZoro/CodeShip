@@ -998,6 +998,25 @@ createOxlintRuleHarness(RULE, { filename: "Provider.live.test.ts" }).valid(
   `,
 );
 
+const scenarioRule = createOxlintRuleHarness(RULE, { filename: "opens-a-file.e2e.ts" });
+
+scenarioRule.invalid(
+  "reports a scenario switched off without an issue",
+  `
+    import { test } from "e2e";
+    test.skip("opens a file", async () => {});
+  `,
+  assertSkipMessage,
+);
+
+scenarioRule.valid(
+  "allows a scenario that runs on one system only",
+  `
+    import { test } from "e2e";
+    test.runIf(process.platform === "linux")("opens a file", async () => {});
+  `,
+);
+
 createOxlintRuleHarness(RULE).valid(
   "ignores non-test files",
   `

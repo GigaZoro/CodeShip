@@ -1,5 +1,7 @@
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import { tokenizeShellList } from "../process/shellList.ts";
 
 /** Exit status and stdout from running git in a checkout; null on spawn/timeout/transport error. */
 export interface SupersededHeadGitResult {
@@ -21,8 +23,13 @@ export interface PushWatch {
   readonly baselineTip: string | null;
 }
 
-/** How often the server asks whether a running check's or review's branch was pushed past it. */
-export const PUSH_POLL_INTERVAL = Duration.seconds(15);
+/**
+ * How often the server asks whether a running check's or review's branch was pushed past it; tests
+ * set their own.
+ */
+export const PushPollInterval = Context.Reference<Duration.Duration>("t3/git/PushPollInterval", {
+  defaultValue: () => Duration.seconds(15),
+});
 
 const SHA = /^[0-9a-f]{40,64}$/;
 const DEFAULT_BRANCH_NAMES = new Set(["main", "master"]);
@@ -50,6 +57,26 @@ const isUnsafeNodeArg = (arg: string): boolean => {
   );
 };
 
+type StrictAncestorStatus = "ancestor" | "not-ancestor" | "error";
+
+/**
+ * Classifies whether `oldHead` is a strict ancestor of `newHead` via
+ * `git merge-base --is-ancestor`, distinguishing exit code 1 ("not an ancestor")
+ * from spawn/transport/unexpected-exit failures.
+ */
+export const strictAncestorStatus = Effect.fn("supersededHead.strictAncestorStatus")(function* (
+  git: SupersededHeadGit,
+  oldHead: string,
+  newHead: string,
+): Effect.fn.Return<StrictAncestorStatus> {
+  if (oldHead === newHead || !SHA.test(oldHead) || !SHA.test(newHead)) return "not-ancestor";
+  const result = yield* git(["merge-base", "--is-ancestor", oldHead, newHead]);
+  if (result === null) return "error";
+  if (result.exitCode === 0) return "ancestor";
+  if (result.exitCode === 1) return "not-ancestor";
+  return "error";
+});
+
 /**
  * True iff `oldHead` is a strict ancestor of `newHead` (`git merge-base --is-ancestor old new`).
  * Non-zero exit codes (including errors and rewrites that dropped `oldHead`) return false.
@@ -59,9 +86,7 @@ export const isStrictAncestor = Effect.fn("supersededHead.isStrictAncestor")(fun
   oldHead: string,
   newHead: string,
 ) {
-  if (oldHead === newHead || !SHA.test(oldHead) || !SHA.test(newHead)) return false;
-  const result = yield* git(["merge-base", "--is-ancestor", oldHead, newHead]);
-  return result !== null && result.exitCode === 0;
+  return (yield* strictAncestorStatus(git, oldHead, newHead)) === "ancestor";
 });
 
 type ExactRefLookup =
@@ -258,92 +283,6 @@ export const pushedPast = Effect.fn("supersededHead.pushedPast")(function* (
   return tip;
 });
 
-/**
- * Tokenizes a single simple shell command with no chaining, piping, redirection, subshells, or
- * command substitution. Returns null on any compound or ambiguous shell construct.
- */
-function tokenizeSimpleShellCommand(command: string): ReadonlyArray<string> | null {
-  if (/[\r\n\0]/.test(command)) return null;
-  const tokens: Array<string> = [];
-  let current = "";
-  let inToken = false;
-  let quote: "'" | '"' | null = null;
-
-  for (let i = 0; i < command.length; i += 1) {
-    const ch = command[i]!;
-    if (quote === "'") {
-      if (ch === "'") {
-        quote = null;
-      } else {
-        current += ch;
-      }
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === '"') {
-        quote = null;
-        continue;
-      }
-      if (ch === "\\") {
-        const next = command[i + 1];
-        if (next === undefined) return null;
-        if (next === '"' || next === "\\" || next === "$" || next === "`") {
-          current += next;
-          i += 1;
-        } else {
-          current += ch;
-        }
-        continue;
-      }
-      if (ch === "`" || (ch === "$" && command[i + 1] === "(")) return null;
-      current += ch;
-      continue;
-    }
-    if (ch === " " || ch === "\t") {
-      if (inToken) {
-        tokens.push(current);
-        current = "";
-        inToken = false;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      inToken = true;
-      continue;
-    }
-    if (ch === "\\") {
-      const next = command[i + 1];
-      if (next === undefined) return null;
-      current += next;
-      inToken = true;
-      i += 1;
-      continue;
-    }
-    if (
-      ch === ";" ||
-      ch === "|" ||
-      ch === "&" ||
-      ch === ">" ||
-      ch === "<" ||
-      ch === "(" ||
-      ch === ")" ||
-      ch === "{" ||
-      ch === "}" ||
-      ch === "`" ||
-      (ch === "$" && command[i + 1] === "(")
-    ) {
-      return null;
-    }
-    current += ch;
-    inToken = true;
-  }
-
-  if (quote !== null) return null;
-  if (inToken) tokens.push(current);
-  return tokens.length === 0 ? null : tokens;
-}
-
 const checkBinaryName = (token: string): string => {
   if (/^\.\/node_modules\/\.bin\/(?:vp|vitest)$/i.test(token)) {
     return token.slice(token.lastIndexOf("/") + 1).toLowerCase();
@@ -358,8 +297,9 @@ const checkBinaryName = (token: string): string => {
  * git mutations, and ambiguous commands always return false.
  */
 export function isCancellablePureCheckCommand(command: string): boolean {
-  const rawTokens = tokenizeSimpleShellCommand(command);
-  if (rawTokens === null) return false;
+  const steps = tokenizeShellList(command);
+  if (steps?.length !== 1) return false;
+  const rawTokens = steps[0]!.words;
 
   let index = 0;
   // Strip benign leading env assignments, `env K=V`, and `timeout <duration>`.

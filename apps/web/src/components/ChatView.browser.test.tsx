@@ -10,6 +10,7 @@ import {
   ORCHESTRATION_V2_WS_METHODS,
   ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderThreadId,
   ProviderUploadFeedbackError,
   RunId,
@@ -53,15 +54,19 @@ import {
   assistantItem,
   dispatchedCommands,
   emitThreadEvent,
+  emitThreadSynchronized,
   hasPendingAssetUrl,
   installFakeEnvironment,
+  pendingRequest,
   rejectPendingCommand,
   runningRun,
   threadWithHistory,
   threadWithQuestion,
+  threadWorking,
   userItem,
   type FakeDriver,
 } from "../../test/fakeEnvironment";
+import { inUkrainian } from "../../test/language";
 import { act, fakeTimers, render } from "../../test/render";
 
 const PNG = Uint8Array.from(
@@ -150,11 +155,16 @@ vi.mock(import("~/rpc/requestLatencyState"), async (original) => ({
   trackRpcRequestSent: () => {},
 }));
 
-it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
+/** Lays the app out as a user sees it. */
+function applyStylesheet(): Disposable {
   const style = document.createElement("style");
   style.textContent = stylesheet;
   document.head.append(style);
-  using _style = { [Symbol.dispose]: () => style.remove() };
+  return { [Symbol.dispose]: () => style.remove() };
+}
+
+it("opens a linked Linear issue from an inactive thread's sidebar badge", async () => {
+  using _style = applyStylesheet();
   const first = threadWithHistory("issue-first", 1);
   const linked = threadWithHistory("issue-linked", 1);
   const issueRef = {
@@ -278,13 +288,13 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
     name: `Issue ${issue.displayKey}: ${issue.title}, Open`,
   });
   await expect.element(badge).toBeVisible();
-  expect(badge.element().querySelector("span")).toHaveClass(/text-emerald-600/);
-  expect(badge.element()).toHaveTextContent("123");
-  expect(badge.element()).not.toHaveTextContent("#");
+  expect((await badge.findElement()).querySelector("span")).toHaveClass(/text-emerald-600/);
+  await expect.element(badge).toHaveTextContent("123");
+  await expect.element(badge).not.toHaveTextContent("#");
   const prBadge = page.getByRole("link", { name: "PR #124, status pending" });
   await expect.element(prBadge).toHaveTextContent("124");
   for (const control of [badge, prBadge]) {
-    expect(control.element().querySelector("span")).toHaveClass(
+    expect((await control.findElement()).querySelector("span")).toHaveClass(
       "contents",
       "text-xs",
       "tabular-nums",
@@ -300,7 +310,8 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
   await userEvent.hover(previewLink.getByText("sam", { exact: true }));
   await expect.element(previewLink).toBeVisible();
   const contextMenu = new MouseEvent("contextmenu", { bubbles: true, cancelable: true });
-  await act(() => previewLink.element().dispatchEvent(contextMenu));
+  const previewCard = await previewLink.findElement();
+  await act(() => previewCard.dispatchEvent(contextMenu));
   expect(contextMenu.defaultPrevented).toBe(false);
   await userEvent.click(badge);
   const issueRow = page
@@ -314,17 +325,17 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
   expect(router.history.location.pathname).toBe(`/${ENVIRONMENT_ID}/${linked.id}`);
   await expect.element(page.getByRole("heading", { name: liveTitle })).toBeVisible();
   const linkedPr = page.getByRole("button", { name: /Fix keyboard shortcuts/ });
-  const issueScroller = () =>
-    linkedPr.element().closest<HTMLElement>("[data-pull-request-summary-scroll]")!;
+  const issueScroller = async () =>
+    (await linkedPr.findElement()).closest<HTMLElement>("[data-pull-request-summary-scroll]")!;
   const prRow = await linkedPr.findElement();
   await expect.element(page.getByText("Reproduction step 40", { exact: true })).toBeVisible();
   prRow.scrollIntoView({ block: "center" });
-  const issueScrollTop = issueScroller().scrollTop;
+  const issueScrollTop = (await issueScroller()).scrollTop;
   expect(issueScrollTop).toBeGreaterThan(0);
   await userEvent.click(linkedPr);
   await expect.element(linkedPr).not.toBeInTheDocument();
   await userEvent.click(page.getByRole("button", { name: issue.key, exact: true }));
-  await vi.waitFor(() => expect(issueScroller().scrollTop).toBe(issueScrollTop));
+  await vi.waitFor(async () => expect((await issueScroller()).scrollTop).toBe(issueScrollTop));
   await act(() => {
     useRightPanelStore.setState({ threadPanelInlineOpen: true });
     useRightPanelStore.getState().close(scopeThreadRef(ENVIRONMENT_ID, linked.id));
@@ -520,9 +531,9 @@ it("a failed image-only first send of a new thread keeps the new draft", async (
   await userEvent.click(editor);
   const clipboardData = new DataTransfer();
   clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
-  editor
-    .element()
-    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  (await editor.findElement()).dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+  );
   await expect.element(page.getByRole("button", { name: "Preview shot.png" })).toBeEnabled();
   await userEvent.keyboard("{Enter}");
   await expect.element(page.getByRole("button", { name: "Submitting message" })).toBeDisabled();
@@ -590,11 +601,9 @@ it.each(["new", "existing"] as const)(
     await userEvent.click(editor);
     const clipboardData = new DataTransfer();
     clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
-    editor
-      .element()
-      .dispatchEvent(
-        new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
-      );
+    (await editor.findElement()).dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+    );
 
     // Enter arms the send and shows the banner plus a disabled spinner button.
     await userEvent.keyboard("check image{Enter}");
@@ -664,7 +673,7 @@ it("a file picked after the phone composer collapses still attaches", async () =
   expect(input).not.toBeNull();
 
   // Opening the native picker blurs the editor, which collapses the phone composer.
-  (editor.element() as HTMLElement).blur();
+  (await editor.findElement()).blur();
   await expect.element(page.getByRole("button", { name: "Attach files" })).not.toBeInTheDocument();
   const files = new DataTransfer();
   files.items.add(new File([PNG], "picked.png", { type: "image/png" }));
@@ -793,7 +802,7 @@ it("a stashed prompt ending in a file chip restores with the chip", async () => 
   await userEvent.keyboard("{ControlOrMeta>}s{/ControlOrMeta}");
 
   await vi.waitFor(() => expect(editor.element().textContent).toContain("Check"));
-  expect(editor.element().textContent).not.toContain("[package.json](package.json)");
+  expect((await editor.findElement()).textContent).not.toContain("[package.json](package.json)");
   await expect.element(chip).toBeVisible();
 });
 
@@ -863,7 +872,64 @@ it("shows an unconfirmed message after returning to its thread until dispatch se
   await rejectPendingCommand("Dispatch failed");
   await expect.element(pending).not.toBeInTheDocument();
   await expect.element(busy).not.toBeInTheDocument();
-  expect(editor.element().textContent).toContain("Next draft");
+  expect((await editor.findElement()).textContent).toContain("Next draft");
+});
+
+it.each([
+  { chat: "short", turns: 1 },
+  { chat: "scrolling", turns: 8 },
+])("keeps a $chat chat still while its sync line comes and goes", async ({ chat, turns }) => {
+  using _style = applyStylesheet();
+  const working = threadWorking(`sync-${chat}`, turns);
+  const queued = {
+    ...runningRun(working.id, "queued-run", turns + 2, "queued-message"),
+    status: "queued" as const,
+    startedAt: null,
+  };
+  using _environment = installFakeEnvironment([{ ...working, runs: [...working.runs, queued] }], {
+    holdThreadSync: true,
+  });
+  await using _app = await openSendTest(working.id);
+  const answer = page.getByText(`Working on ${working.id}…`);
+  const remove = page.getByRole("button", { name: "Remove queued message" });
+  const tops = async () => {
+    const rows = await Promise.all([answer, remove].map((row) => row.findElement()));
+    return rows.map((row) => row.getBoundingClientRect().top);
+  };
+  const syncing = page.getByText("Syncing messages...");
+
+  await expect.element(remove).toBeVisible();
+  const beforeLine = await tops();
+  await expect.element(syncing).toBeVisible();
+  const whileSyncing = await tops();
+  await emitThreadSynchronized(working.id);
+  await expect.element(syncing).not.toBeInTheDocument();
+  expect({ whileSyncing, synced: await tops() }).toEqual({
+    whileSyncing: beforeLine,
+    synced: beforeLine,
+  });
+});
+
+it("draws the sync line below an approval that has no row of its own", async () => {
+  using _style = applyStylesheet();
+  const working = threadWorking("sync-approval");
+  const request = pendingRequest("sync-approval", "command", {
+    type: "live",
+    providerSessionId: ProviderSessionId.make("sync-approval-session"),
+  });
+  using _environment = installFakeEnvironment([{ ...working, runtimeRequests: [request] }], {
+    holdThreadSync: true,
+  });
+  await using _app = await openSendTest(working.id);
+  const approval = page.getByRole("group", { name: "Command approval" });
+  const syncing = page.getByText("Syncing messages...");
+
+  await expect.element(approval).toBeVisible();
+  await expect.element(syncing).toBeVisible();
+
+  expect((await syncing.findElement()).getBoundingClientRect().top).toBeGreaterThanOrEqual(
+    (await approval.findElement()).getBoundingClientRect().bottom,
+  );
 });
 
 it("offers the restored draft when a send fails while its chat is closed", async () => {
@@ -920,7 +986,7 @@ it("does not restore a delivered message if the dispatch reply fails after the s
   await vi.waitFor(() => expect(sendInFlight.current).toBe(false));
   await expect.element(delivered).toBeVisible();
   expect(useComposerDraftStore.getState().getComposerDraft(ref)?.prompt ?? "").toBe("");
-  expect(editor.element().textContent).not.toContain("Delivered prompt");
+  expect((await editor.findElement()).textContent).not.toContain("Delivered prompt");
   await expect.element(page.getByText("Lost dispatch reply")).not.toBeInTheDocument();
 });
 
@@ -945,7 +1011,7 @@ it("a rejected send leaves the timeline when a new draft was typed meanwhile", a
 
   await expect.element(page.getByText("Attachment 'sample.png' cannot be sent.")).toBeVisible();
   await expect.element(page.getByText("Failed prompt")).not.toBeInTheDocument();
-  expect(editor.element().textContent).toContain("Next draft");
+  expect((await editor.findElement()).textContent).toContain("Next draft");
 });
 
 it("Enter on an empty prompt resumes an interrupted thread", async () => {
@@ -1013,13 +1079,13 @@ it("opening a thread or returning to the window on a touch tablet does not focus
   await expect.element(page.getByText(`Answer 0 for ${second.id}.`)).toBeVisible();
   vi.advanceTimersToNextFrame();
   // Focusing the editor raises the on-screen keyboard, which shrinks the page on iPadOS.
-  expect(document.activeElement).not.toBe(composer.element());
+  await expect.element(composer).not.toHaveFocus();
 
   // ChatView waits two frames after window focus before refocusing the composer.
   window.dispatchEvent(new FocusEvent("focus"));
   vi.advanceTimersToNextFrame();
   vi.advanceTimersToNextFrame();
-  expect(document.activeElement).not.toBe(composer.element());
+  await expect.element(composer).not.toHaveFocus();
 });
 
 it("a mounted thread view lets go of the thread structures it has replaced", async () => {
@@ -1185,6 +1251,35 @@ it("selecting a side-chat tab focuses that side chat's composer", async () => {
   await expect.element(mainEditor).toHaveTextContent("main draft");
 });
 
+it("a side chat opened as its own page is headed by its name in the UI language", async () => {
+  using _ukrainian = inUkrainian({ "Side chat": "Бічний чат" });
+  const parent = threadWithHistory("named-parent", 1);
+  const side = {
+    ...threadWithHistory("named-side", 1),
+    title: "Side chat",
+    sideChatOf: parent.id,
+    olderSettled: true as const,
+  };
+  await page.viewport(1400, 900);
+  using _environment = installFakeEnvironment([parent, side]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${side.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  await expect
+    .element(screen.getByRole("textbox", { name: "Message Бічний чат", exact: true }))
+    .toBeVisible();
+  await expect.element(screen.getByRole("heading", { name: "Бічний чат" })).toBeVisible();
+});
+
 it("a subagent tab shows its read-only bar under no header of its own", async () => {
   const parent = threadWithHistory("subagent-parent", 1);
   const subagent = {
@@ -1292,7 +1387,7 @@ it("/feedback with a pending reply runs as feedback and keeps the reply when the
   await page.getByRole("button", { name: "+1 more notice" }).click();
   const otherNotices = page.getByRole("dialog", { name: "Other notices" });
   await expect.element(otherNotices.getByText("Replying to", { exact: true })).toBeVisible();
-  expect(editor.element().textContent).toBe("");
+  expect((await editor.findElement()).textContent).toBe("");
 });
 
 it("/side sends the draft's attachments and context, and keeps them when it does not start", async () => {
@@ -1324,11 +1419,9 @@ it("/side sends the draft's attachments and context, and keeps them when it does
     await userEvent.click(editor);
     const clipboardData = new DataTransfer();
     clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
-    editor
-      .element()
-      .dispatchEvent(
-        new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
-      );
+    (await editor.findElement()).dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+    );
     await expect.element(image).toBeVisible();
     await insertText("/side what is this?");
     await userEvent.keyboard("{Enter}");
@@ -1468,9 +1561,9 @@ it("/clear after an unresolved context reference shows plain send during a runni
   await userEvent.click(view.editor);
   const clipboardData = new DataTransfer();
   clipboardData.setData("text/plain", "[Reply](t3-context://v1/response/response_gone) ");
-  view.editor
-    .element()
-    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  (await view.editor.findElement()).dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+  );
   await insertText("/clear ");
 
   // Enter strips the reference and runs `/clear` locally, so it must not offer to steer.
@@ -1491,9 +1584,9 @@ it("/clear with a still-compressing image offers to steer or queue during a runn
   await insertText("/clear ");
   const clipboardData = new DataTransfer();
   clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
-  view.editor
-    .element()
-    .dispatchEvent(new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }));
+  (await view.editor.findElement()).dispatchEvent(
+    new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+  );
 
   // Enter waits for the image and sends `/clear` with it to the agent, not as a local command.
   await expect.element(page.getByRole("button", { name: /^(Steer|Queue) message$/ })).toBeVisible();

@@ -12,7 +12,10 @@ import {
   type UserInputAttachments,
 } from "@t3tools/contracts";
 import {
+  answeredApprovalIds,
   derivePendingThreadRequests,
+  lockAnsweredApproval,
+  sentApprovalAnswers,
   seedUserInputDraftAnswers,
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
@@ -20,6 +23,7 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import { useAtomValue } from "@effect/atom-react";
 import { useRef, useState, type RefObject, type SetStateAction } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -59,6 +63,7 @@ import {
   derivePendingUserInputs,
   type PendingUserInput,
 } from "../../session-logic";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readEnvironmentScope } from "../../state/session";
 import { threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
@@ -313,7 +318,9 @@ export function usePendingThreadRequests(input: {
     typeof composerDraftTarget === "string"
       ? composerDraftTarget
       : `${composerDraftTarget.environmentId}:${composerDraftTarget.threadId}`;
-  const [respondingRequestIds, setRespondingRequestIds] = useState<RuntimeRequestId[]>([]);
+  const sentAnswers = useAtomValue(
+    sentApprovalAnswers(activeThreadId && { environmentId, threadId: activeThreadId }),
+  );
   const [respondingUserInputRequestIds, setRespondingUserInputRequestIds] = useState<
     RuntimeRequestId[]
   >([]);
@@ -333,6 +340,7 @@ export function usePendingThreadRequests(input: {
     pendingRequests.userInputs.length === 0
       ? NO_PENDING_USER_INPUTS
       : derivePendingUserInputs(pendingRequests.userInputs);
+  const respondingRequestIds = answeredApprovalIds(sentAnswers, pendingApprovals);
   const activePendingUserInput = pendingUserInputs[0] ?? null;
   const activePendingRequestKey = userInputDraftKey(
     environmentId,
@@ -358,14 +366,12 @@ export function usePendingThreadRequests(input: {
   ) => {
     if (!activeThreadId || !readEnvironmentScope(environmentId, AuthOrchestrationOperateScope))
       return;
-    if (
-      pendingApprovals.find((approval) => approval.requestId === requestId)?.responseCapability !==
-      "live"
-    )
-      return;
-
-    setRespondingRequestIds((existing) =>
-      existing.includes(requestId) ? existing : [...existing, requestId],
+    const approval = pendingApprovals.find((approval) => approval.requestId === requestId);
+    if (approval?.responseCapability !== "live") return;
+    const unlock = lockAnsweredApproval(
+      appAtomRegistry,
+      { environmentId, threadId: activeThreadId },
+      approval,
     );
     const result = await respondToThreadApproval({
       environmentId,
@@ -376,14 +382,16 @@ export function usePendingThreadRequests(input: {
         ...(feedback === undefined ? {} : { feedback }),
       },
     });
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+    // Stays locked after a success: the card is shown until the projection drops the request.
+    if (result._tag === "Success") return result;
+    if (!isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
       setThreadError(
         activeThreadId,
         thrownErrorMessage(error, t) ?? t(msg("Failed to submit approval decision.")),
       );
     }
-    setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
+    unlock();
     return result;
   };
   const onRespondToApprovalStable = useStableCallback(onRespondToApproval);

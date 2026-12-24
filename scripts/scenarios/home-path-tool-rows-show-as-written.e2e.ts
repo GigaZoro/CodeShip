@@ -101,7 +101,6 @@ test(
 
       await t3.open({ threadId });
       await screen.getByText(REPLY, { exact: true }).waitFor({ timeout: 60_000 });
-      await screen.getByRole("button", "Worked for", { exact: false }).tap();
       await screen.getByRole("button", "Read 1 file and changed 1 file").tap();
       await screen.getByRole("button", /^Read .*CLAUDE\.md/).tap();
       await screen.getByText('"# Global instructions"', { exact: true }).waitFor();

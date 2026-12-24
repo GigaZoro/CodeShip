@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { T3_HOME } from "../e2e.config.ts";
+import { addMachine } from "./app-steps.ts";
 import { SECOND_HOME, startSecondServer } from "./second-server.ts";
 import { makeState, rpcClient, runPromise, test, WEB } from "./t3.ts";
 
@@ -77,14 +78,7 @@ test(
       await runPromise(settle(SECOND_HOME, host, threadIds));
 
       await t3.open("/settings/connections");
-      await screen.getByRole("button", "Add environment").tap();
-      const dialog = screen.getByRole("dialog");
-      await dialog.getByPlaceholder("backend.example.com").fill(host);
-      await dialog.getByPlaceholder("PAIRCODE").fill(token);
-      await dialog.getByRole("button", "Add environment").tap();
-      await expect(screen.getByRole("button", "More actions for Scenario")).toBeVisible({
-        timeout: 60_000,
-      });
+      await addMachine(screen, { host, token });
 
       await t3.open(current);
       await screen.getByRole("textbox").fill("@Ancient");

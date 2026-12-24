@@ -144,6 +144,30 @@ test("a dispatch the local check fails during is looked up and cancelled", async
   assert.equal(fake.cancels(), 1);
 });
 
+test("a dispatch GitHub answered with a server error has its run cancelled when the local check fails next", async () => {
+  const fake = github();
+  const controller = new AbortController();
+  const { fetch, sleep } = fake.options;
+  const result = await dispatchWindowsCheck({
+    ...fake.options,
+    ref: `refs/heads/${BRANCH}`,
+    base: "1".repeat(40),
+    signal: controller.signal,
+    log: () => {},
+    fetch: async (url, init = {}) => {
+      const response = await fetch(url, init);
+      return url.endsWith("/dispatches") ? new Response("{}", { status: 500 }) : response;
+    },
+    sleep: async (ms, signal) => {
+      controller.abort(new LocalCheckFailed());
+      await sleep(ms, signal);
+    },
+  });
+  assert.equal(result.status, "aborted");
+  assert.equal(result.cancel, "cancelled");
+  assert.equal(fake.cancels(), 1);
+});
+
 test("a refused or failing cancel is logged and leaves the aborted result as it was", async () => {
   for (const cancel of [
     () => new Response('{"message":"Resource not accessible by integration"}', { status: 403 }),

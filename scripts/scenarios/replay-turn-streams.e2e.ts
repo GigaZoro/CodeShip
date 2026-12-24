@@ -11,7 +11,7 @@ test(
 
     await screen.getByRole("textbox").fill("Give me a short tour");
     await screen.getByRole("textbox").press("Enter");
-    const stop = screen.getByRole("button", "Stop generation");
+    const stop = screen.getByRole("button", "Stop agent");
     await expect(
       screen.getByText("The project has a single math module", { exact: false }),
     ).toBeVisible();

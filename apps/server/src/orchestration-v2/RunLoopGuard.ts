@@ -8,12 +8,13 @@ import type {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2AppThread,
-  OrchestrationV2ProviderTurn,
-  OrchestrationV2Run,
-  OrchestrationV2RunAbort,
-  OrchestrationV2TurnItem,
+import {
+  isDelegatedAppThread,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ProviderTurn,
+  type OrchestrationV2Run,
+  type OrchestrationV2RunAbort,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   DEFAULT_RUN_LOOP_GUARD_SETTINGS,
@@ -90,10 +91,12 @@ const DURATION_RE = /\b\d+(?:\.\d+)?\s*(?:ms|ns|us|µs|s)\b/gi;
 const HEX_ADDR_RE = /\b0x[0-9a-f]+\b/gi;
 const LONG_HEX_HASH_RE = /\b[0-9a-f]{12,}\b/gi;
 
+/** The budget follows where the run's work came from, not which actor created the thread. */
 export function resolveRunLoopRole(input: {
   readonly appThread: Pick<OrchestrationV2AppThread, "lineage"> & {
     readonly createdBy?: OrchestrationV2AppThread["createdBy"];
     readonly delegatedFrom?: OrchestrationV2AppThread["delegatedFrom"];
+    readonly workflowRun?: OrchestrationV2AppThread["workflowRun"];
   };
   readonly run: Pick<OrchestrationV2Run, "delegatedTaskId">;
   readonly message: Pick<
@@ -101,27 +104,27 @@ export function resolveRunLoopRole(input: {
     "createdBy" | "scheduledTaskId"
   >;
 }): RunLoopRole {
+  // Only the run a schedule starts carries scheduledTaskId. Its thread's later wakes
+  // (ProviderContinuationService, createdBy "agent") are continuation work, budgeted below.
   if (input.message.scheduledTaskId !== undefined) {
     return "scheduled";
   }
+  // Workflow agent steps are sent as "system" but do a delegate's bounded slice, not maintenance.
   if (
-    input.appThread.lineage.relationshipToParent === "subagent" ||
-    input.appThread.delegatedFrom !== undefined ||
+    isDelegatedAppThread(input.appThread) ||
+    input.appThread.workflowRun != null ||
     input.run.delegatedTaskId !== undefined
   ) {
     return "delegated";
   }
-  // User-created root threads remain interactive on background-task/delegate continuation wakes
-  // (which ProviderContinuationService dispatches with createdBy: "agent").
-  if (input.appThread.createdBy === "user") {
+  if (input.message.createdBy === "user" || input.appThread.createdBy === "user") {
     return "interactive";
   }
   if (input.message.createdBy === "system" || input.appThread.createdBy === "system") {
     return "maintenance";
   }
-  if (input.message.createdBy === "agent" || input.appThread.createdBy === "agent") {
-    return "delegated";
-  }
+  // An agent-created root chat (t3_thread_launch, create_threads, a scheduled task's thread) is
+  // top-level work the user watches and steers, not a delegate's bounded slice.
   return "interactive";
 }
 

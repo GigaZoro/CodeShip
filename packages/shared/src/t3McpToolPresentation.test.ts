@@ -72,4 +72,12 @@ describe("resolveT3McpSummaryAction", () => {
     );
     expect(resolveT3McpSummaryAction("delegate_task", { task: "x" })).toBe("delegate");
   });
+
+  it("groups incident receipts apart from the worker launch, which creates a chat", () => {
+    expect(resolveT3McpSummaryAction("mcp__t3-code__t3_incident_fix_launch", {})).toBe(
+      "thread-create",
+    );
+    expect(resolveT3McpSummaryAction("t3_incident_record_occurrence", {})).toBe("incident-record");
+    expect(resolveT3McpSummaryAction("t3_incident_fix_outcome", {})).toBe("incident-record");
+  });
 });

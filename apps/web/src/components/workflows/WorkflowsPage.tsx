@@ -17,6 +17,7 @@ import {
   useEnvironments,
   usePrimaryEnvironmentId,
 } from "../../state/environments";
+import { settingsSearchLocationById } from "../settings/settingsSearch";
 import { useWorkflowEnvironmentIds } from "./useWorkflowEnvironmentIds";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -271,8 +272,11 @@ export function WorkflowsPage() {
               title={t("Workflows are off")}
               description={tx("Turn them on for this server in {settings}.", {
                 settings: (
-                  <Link to="/settings/general" className="underline underline-offset-2">
-                    {t("Settings → Labs")}
+                  <Link
+                    {...settingsSearchLocationById("workflows-beta", { projectKey: null })}
+                    className="underline underline-offset-2"
+                  >
+                    {t("Settings → Maintenance & about")}
                   </Link>
                 ),
               })}

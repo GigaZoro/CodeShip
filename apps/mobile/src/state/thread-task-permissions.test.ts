@@ -27,6 +27,7 @@ import {
   sendApprovalFeedback,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { DateTime } from "effect";
+import { Cause } from "effect";
 import { AsyncResult, type Atom } from "effect/reactivity";
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
@@ -607,6 +608,61 @@ describe("mobile task permissions", () => {
       environmentId: "secondary",
       input: { threadId: "thread", requestId: "approval", decision: "accept" },
     });
+  });
+
+  describe("approval lock", () => {
+    const requestId = RuntimeRequestId.make("approval");
+    const announce = (pending: ReadonlyArray<RuntimeRequestId>) =>
+      makeThreadRequestsResolvedAnnouncer(
+        EnvironmentId.make("secondary"),
+        ThreadId.make("thread"),
+      )(pending.map((id) => ({ id, status: "pending" as const })));
+
+    beforeEach(() => {
+      state.grantedEnvironments.add("secondary");
+      announce([]);
+    });
+
+    it("stays locked after an accepted answer until the thread drops the request", async () => {
+      await useSelectedThreadRequests().onRespondToApproval(requestId, "accept");
+      announce([requestId]);
+      // Each call is a screen opened anew, as after going back to the list.
+      expect(useSelectedThreadRequests().respondingApprovalId).toBe(requestId);
+
+      announce([]);
+      expect(useSelectedThreadRequests().respondingApprovalId).toBeNull();
+    });
+
+    it("locks only the chat that was answered", async () => {
+      await useSelectedThreadRequests().onRespondToApproval(requestId, "accept");
+      const { thread } = state;
+      state.thread = { ...thread, id: "other-thread" };
+      const other = useSelectedThreadRequests().respondingApprovalId;
+      state.thread = thread;
+      expect(other).toBeNull();
+      expect(useSelectedThreadRequests().respondingApprovalId).toBe(requestId);
+    });
+
+    it("unlocks after a refused answer", async () => {
+      state.approve.mockResolvedValue(AsyncResult.failure(Cause.fail(new Error("Refused."))));
+      await useSelectedThreadRequests().onRespondToApproval(requestId, "accept");
+      expect(useSelectedThreadRequests().respondingApprovalId).toBeNull();
+    });
+  });
+
+  it("says why the server refused an approval answer", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.approve.mockResolvedValue(
+      AsyncResult.failure(Cause.fail(new Error("This request has already been answered."))),
+    );
+    await useSelectedThreadRequests().onRespondToApproval(
+      RuntimeRequestId.make("approval"),
+      "decline",
+    );
+    expect(Alert.alert).toHaveBeenCalledExactlyOnceWith(
+      "Failed to submit approval decision.",
+      "This request has already been answered.",
+    );
   });
 
   it("keeps answer drafts editable after revocation while blocking their submission", async () => {

@@ -1,4 +1,5 @@
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import { currentParkedWork } from "@t3tools/contracts/orchestrationV2";
 import type { TerminalCwdNotFoundError } from "@t3tools/contracts/terminal";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -184,7 +185,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     }
     if (options.readOnly) return yield* fail("read_only");
     const row = yield* workspaceRow(worktreePath);
-    const lastKnownHeadSha = row?.lastKnownHeadSha ?? null;
+    const lastKnownHeadSha = currentParkedWork(thread)?.sha ?? row?.lastKnownHeadSha ?? null;
     const epoch = `${branch ?? "detached"}@${lastKnownHeadSha ?? "unknown"}`;
     if (!options.explicitRetry && (yield* readBreaker(worktreePath)) === epoch) {
       return yield* fail("circuit_open");

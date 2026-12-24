@@ -9,12 +9,14 @@ import * as NodeUtil from "node:util";
 import { parseRollbackAllowance } from "./lib/lockfile-accounting.ts";
 import {
   begin,
+  changedScenarioFiles,
   checkCommand,
   keepingLease,
   land,
   lockfileCheck,
   recordCheck,
   release,
+  scenarioDriftCheck,
   status,
   writeReleaseNote,
 } from "./lib/upstream-sync.ts";
@@ -37,17 +39,22 @@ if (command === "lockfile") {
 } else {
   // No other command takes an argument: one it would not read, such as a mistyped flag, must not start a merge or a push.
   if (
-    !["begin", "notes", "status", "land", "check", "release"].includes(command) ||
+    !["begin", "notes", "status", "land", "check", "release", "scenarios"].includes(command) ||
     args.length > 0
   ) {
     console.error(
-      "Usage: node scripts/upstream-sync.ts begin | notes | status | land | lockfile [<merge commit>] [--allow <rollback JSON>]... | check | release",
+      "Usage: node scripts/upstream-sync.ts begin | notes | status | land | lockfile [<merge commit>] [--allow <rollback JSON>]... | check | scenarios | release",
     );
     process.exit(2);
   }
   const now = new Date();
   if (command === "check") {
     const { args: checkArgs, env, covers } = checkCommand(process.cwd(), process.env);
+    const drift = scenarioDriftCheck(process.cwd());
+    if (!drift.ok) {
+      console.error(drift.output);
+      process.exit(1);
+    }
     // Not spawnSync, which would hold back the lease's heartbeat until the check ends.
     const exitStatus = await keepingLease(
       process.cwd(),
@@ -71,7 +78,9 @@ if (command === "lockfile") {
           ? status(process.cwd(), now)
           : command === "release"
             ? release(process.cwd())
-            : await land(process.cwd(), now);
+            : command === "scenarios"
+              ? changedScenarioFiles(process.cwd())
+              : await land(process.cwd(), now);
   console.log(JSON.stringify(result));
   if ("releaseConfirmed" in result && result.releaseConfirmed === false) process.exitCode = 1;
 }

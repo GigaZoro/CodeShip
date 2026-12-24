@@ -1,4 +1,4 @@
-import type { IssueDetail } from "@t3tools/contracts";
+import type { IssueCommentInput, IssueDetail } from "@t3tools/contracts";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -53,7 +53,23 @@ const detail = vi.hoisted(() => ({
   linkedPullRequests: [],
 })) as unknown as IssueDetail;
 
-const state = vi.hoisted(() => ({ openLink: vi.fn(async () => {}) }));
+const state = vi.hoisted(() => ({
+  openLink: vi.fn(async () => {}),
+  postComment: undefined as
+    | ((value: { environmentId: string; input: IssueCommentInput }) => Promise<unknown>)
+    | undefined,
+}));
+vi.mock(import("~/state/use-atom-command"), async (original) => {
+  const actual = await original();
+  const { issueEnvironment } = await import("~/state/issues");
+  return {
+    ...actual,
+    useAtomCommand: ((command: never, options: never) => {
+      const run = actual.useAtomCommand(command, options);
+      return command === (issueEnvironment.comment as unknown) ? (state.postComment ?? run) : run;
+    }) as never,
+  };
+});
 
 vi.mock(import("~/browser/useOpenLink"), () => ({ useOpenLink: () => state.openLink }));
 vi.mock(import("./IssueThreadLinks"), () => ({ IssueThreadLinks: (() => null) as never }));
@@ -95,6 +111,19 @@ const reference = {
   scope: "owner/repo",
   key: "7",
 };
+
+function allowComments(): Disposable {
+  const target = detail as {
+    capabilities: { comment: boolean };
+    viewerPermissions: { comment: boolean };
+  };
+  target.capabilities.comment = target.viewerPermissions.comment = true;
+  return {
+    [Symbol.dispose]: () => {
+      target.capabilities.comment = target.viewerPermissions.comment = false;
+    },
+  };
+}
 
 function setComments(comments: IssueDetail["comments"]) {
   state.openLink.mockClear();
@@ -150,6 +179,37 @@ describe("IssueDetailPanel", () => {
     expect(click.defaultPrevented).toBe(true);
     expect(state.openLink).toHaveBeenCalledOnce();
     expect(state.openLink).toHaveBeenCalledWith(commentUrl, { event: expect.anything() });
+  });
+
+  it("keeps an unsent comment for its own issue and the focus in it while it posts", async () => {
+    setComments([]);
+    const posted = Promise.withResolvers<unknown>();
+    state.postComment = vi.fn(() => posted.promise);
+    using _comment = { [Symbol.dispose]: () => void (state.postComment = undefined) };
+    using _allowed = allowComments();
+    const issuePanel = (key: string) => (
+      <IssueDetailPanel
+        key={key}
+        environmentId={"env-1" as never}
+        reference={{ ...reference, key }}
+      />
+    );
+    await using screen = await render(issuePanel("7"));
+    const field = screen.getByRole("textbox", { name: "Add a comment" });
+    await field.fill("Same here");
+    await screen.rerender(issuePanel("8"));
+    await expect.element(field).toHaveValue("");
+    await screen.rerender(issuePanel("7"));
+    await expect.element(field).toHaveValue("Same here");
+
+    await field.click();
+    await userEvent.keyboard("{ControlOrMeta>}{Enter}{/ControlOrMeta}");
+    await expect.element(field).toHaveAttribute("readonly");
+    await expect.element(field).toHaveFocus();
+    await act(() => posted.resolve(AsyncResult.success(null)));
+    await expect.element(field).toHaveValue("");
+    await expect.element(field).toHaveFocus();
+    expect(state.postComment).toHaveBeenCalledOnce();
   });
 
   it("Escape cancels the title edit without closing the right panel sheet", async () => {

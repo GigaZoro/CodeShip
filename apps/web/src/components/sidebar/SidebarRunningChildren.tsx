@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { Link } from "@tanstack/react-router";
 import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import {
@@ -68,7 +69,7 @@ export function RunningChildrenChip({
                 />
               }
             >
-              <span className="min-w-0 truncate">{child.title}</span>
+              <span className="min-w-0 truncate">{threadDisplayTitle(child)}</span>
             </MenuItem>
           ))}
           {overflow > 0 ? (
@@ -103,7 +104,7 @@ export function SidebarThreadRunningChildren({
             key={`${child.environmentId}:${child.threadId}`}
             className="min-w-0 truncate text-foreground/85"
           >
-            {child.title}
+            {threadDisplayTitle(child)}
           </div>
         ))}
         {overflow > 0 ? (

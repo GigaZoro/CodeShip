@@ -5,6 +5,7 @@
 //   node scripts/lint-baseline.ts require-toast-source
 //   node scripts/lint-baseline.ts no-provider-driver-branching
 //   node scripts/lint-baseline.ts no-wall-clock-duration
+//   node scripts/lint-baseline.ts no-sync-disk-io-in-server
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
@@ -34,6 +35,19 @@ const RATCHETS: Record<string, { paths: string[]; ignorePatterns: string[] }> = 
       "apps/server/schema/**",
       "apps/mobile/android/**",
       "apps/mobile/ios/**",
+    ],
+  },
+  "no-sync-disk-io-in-server": {
+    paths: ["apps/server/src", "packages"],
+    ignorePatterns: [
+      "**/node_modules/**",
+      "**/dist/**",
+      "packages/*/{scripts,test}/**",
+      "packages/provider-testing/**",
+      "apps/server/src/cli/**",
+      "**/*.{test,spec,testkit}.{ts,tsx}",
+      "**/{test,tests,testkit,testing,testUtils,testFixtures,fixtures}/**",
+      "**/*TestHarness.ts",
     ],
   },
 };

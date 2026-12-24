@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { TaskHealth } from "./ScheduledTaskHealth";
 import { CirclePlayIcon, PauseIcon } from "lucide-react";
 import { cn } from "../../lib/utils";
@@ -1186,7 +1187,8 @@ function ScheduledTaskThreadLink({
   readonly threadId: ThreadId;
 }) {
   const ref = scopeThreadRef(environmentId, threadId);
-  const title = useQuietThreadShell(ref)?.title.trim();
+  const shell = useQuietThreadShell(ref);
+  const title = shell === null ? undefined : threadDisplayTitle(shell).trim();
   return (
     <Link
       to="/$environmentId/$threadId"

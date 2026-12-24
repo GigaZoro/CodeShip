@@ -2,7 +2,7 @@ import { expect } from "e2e";
 
 import { test, WEB } from "./t3.ts";
 
-test("Find highlights a row with 200,000 matches", WEB, async ({ t3, app, screen, browser }) => {
+test("Find works in a row with 200,000 matches", WEB, async ({ t3, app, screen, browser }) => {
   const project = await t3.project("find-proof");
   await t3.thread({ project, title: "Large row proof", messages: ["go"] });
   await t3.open();
@@ -10,7 +10,7 @@ test("Find highlights a row with 200,000 matches", WEB, async ({ t3, app, screen
   await expect(thread).toBeVisible({ timeout: 120_000 });
   await thread.tap();
   await expect(screen.getByText("first fixture turn complete", { exact: false })).toBeVisible();
-  await browser.keyboard.press("Control+f");
+  await browser.keyboard.press("ControlOrMeta+f");
   const find = screen.getByRole("searchbox", "Find in thread");
   await expect(find).toBeVisible();
   // A DOM fixture reaches the real highlight effect without a giant replay recording.
@@ -24,15 +24,15 @@ test("Find highlights a row with 200,000 matches", WEB, async ({ t3, app, screen
     return true;
   })()`);
   await find.fill("e");
+  const painted = () =>
+    browser.evaluate<number>(
+      `(CSS.highlights.get("t3-thread-find")?.size ?? 0) +
+       (CSS.highlights.get("t3-thread-find-active")?.size ?? 0)`,
+    );
   try {
-    await expect
-      .poll(() =>
-        browser.evaluate<number>(
-          `(CSS.highlights.get("t3-thread-find")?.size ?? 0) +
-         (CSS.highlights.get("t3-thread-find-active")?.size ?? 0)`,
-        ),
-      )
-      .toBe(200_000);
+    // Only the matches near the viewport are painted.
+    await expect.poll(painted).toBeGreaterThan(1_000);
+    expect(await painted()).toBeLessThan(200_000);
   } finally {
     await app.screenshot("large-row-find");
   }

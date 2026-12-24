@@ -37,6 +37,7 @@ export function ExpandableText({
           aria-expanded={expanded}
           aria-controls={textId}
           tone="muted"
+          touchTarget="minimum"
           className="mt-1"
           onClick={() => setExpanded((value) => !value)}
         >

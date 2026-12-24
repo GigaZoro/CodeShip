@@ -33,6 +33,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProviderSessionRuntime from "../persistence/ProviderSessionRuntime.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as AgentSessionScanner from "./AgentSessionScanner.ts";
 
 // Reftable needs Git 2.45+; older Git (Ubuntu 24.04 ships 2.43) rejects --ref-format.
@@ -69,6 +70,7 @@ const layerProjectStore = (importedWorkspaceRoots: ReadonlyArray<string>) =>
   });
 
 interface ScannerTestInput {
+  readonly maxTranscriptsPerSource?: number;
   readonly claudeHomePath: string;
   readonly codexHomePath: string;
   readonly piAgentDir?: string;
@@ -138,6 +140,12 @@ const layerScannerTest = (input: ScannerTestInput) =>
             ...input.providerInstances,
           },
         }),
+        input.maxTranscriptsPerSource === undefined
+          ? Layer.empty
+          : Layer.succeed(
+              AgentSessionScanner.MaxTranscriptsPerSource,
+              input.maxTranscriptsPerSource,
+            ),
         ServerConfig.layerTest(
           input.claudeHomePath,
           input.configBaseDir ?? { prefix: "t3code-scanner-config-" },
@@ -793,7 +801,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const recentWorkspace = yield* makeTempDir("t3code-workspace-recent-");
         const olderWorkspace = yield* makeTempDir("t3code-workspace-older-");
         // More project folders than the discovery budget reads, in an order unrelated to age.
-        const folderCount = 12_000;
+        const folderCount = 600;
         const recentCount = 40;
         const newestMs = Date.parse("2026-03-01T00:00:00.000Z");
         yield* Effect.sync(() => {
@@ -823,6 +831,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         }
 
         const result = yield* runScan({
+          maxTranscriptsPerSource: 250,
           claudeHomePath,
           codexHomePath,
           providerInstances: Object.fromEntries(emptyHomes),
@@ -859,16 +868,11 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           };
           writeSessions(
             path.join(mediumHomePath, "projects", "-medium"),
-            8_000,
+            400,
             olderWorkspace,
             60_000,
           );
-          writeSessions(
-            path.join(largeHomePath, "projects", "-bulk"),
-            11_000,
-            olderWorkspace,
-            60_000,
-          );
+          writeSessions(path.join(largeHomePath, "projects", "-bulk"), 550, olderWorkspace, 60_000);
           // Read last because its folder is oldest, yet it holds the newest session.
           const lastDirectory = path.join(largeHomePath, "projects", "-last");
           writeSessions(lastDirectory, 1, lastWorkspace, 0);
@@ -877,6 +881,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         });
 
         const result = yield* runScan({
+          maxTranscriptsPerSource: 250,
           claudeHomePath,
           codexHomePath,
           providerInstances: {
@@ -2423,6 +2428,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
             db.close();
           }
         });
+        const syncCalls = yield* recordSyncDiskCalls(path.join(codexHomePath, "state_5.sqlite"));
 
         const threads = yield* runRecentThreads({
           claudeHomePath,
@@ -2446,6 +2452,7 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
           { path: projectDir, threadCount: 3 },
           { path: otherDir, threadCount: 1 },
         ]);
+        expect(syncCalls).toEqual([]);
       }),
     );
 

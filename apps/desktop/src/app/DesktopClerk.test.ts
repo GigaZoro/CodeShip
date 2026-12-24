@@ -179,17 +179,19 @@ describe("DesktopClerk", () => {
   );
 
   it.effect("keeps Clerk tokens under a relative state directory instead of userData", () => {
+    const cwd = vi.spyOn(process, "cwd").mockReturnValue(clerkStateDir);
     storageMock.mockReturnValue(storageAdapter);
     createClerkBridgeMock.mockReturnValue({ cleanup: vi.fn(), isPrimaryInstance: true });
 
     return Effect.sync(() => {
       assert.deepEqual(storageMock.mock.calls, [
-        [{ path: NodePath.resolve("relative-state", "clerk") }],
+        [{ path: NodePath.join(clerkStateDir, "relative-state", "clerk") }],
       ]);
     }).pipe(
       Effect.provide(
         layerDesktopClerk(true, [], "darwin", undefined, undefined, undefined, "relative-state"),
       ),
+      Effect.ensuring(Effect.sync(() => cwd.mockRestore())),
     );
   });
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { chooseToastEdge } from "./toast.logic";
+import { chooseToastEdge, shouldRenderThreadScopedToast } from "./toast.logic";
 
 const band = { top: 84, bottom: 768, left: 888, right: 1248 };
 const box = (top: number, bottom: number, left = 1000, right = 1100) => ({
@@ -49,5 +49,18 @@ describe("chooseToastEdge", () => {
     expect(
       chooseToastEdge({ preferred: "bottom", band, stackHeight: 100, controls: [box(700, 740)] }),
     ).toBe("top");
+  });
+});
+
+describe("shouldRenderThreadScopedToast", () => {
+  it("renders background thread notifications that only carry noticeThreadKey on any route", () => {
+    expect(
+      shouldRenderThreadScopedToast(
+        { noticeThreadKey: "env-a:thread-1" } as Parameters<
+          typeof shouldRenderThreadScopedToast
+        >[0],
+        null,
+      ),
+    ).toBe(true);
   });
 });

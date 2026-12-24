@@ -1,6 +1,7 @@
 import {
   CommandId,
   type ModelSelection,
+  type ProviderApprovalDecision,
   renameSavedThreadFolder,
   saveThreadFolders,
   type ServerSettings,
@@ -154,6 +155,33 @@ export function createThreadEnvironmentAtoms<R, E>(
     key: ({ environmentId, input }: { environmentId: string; input: { threadId: string } }) =>
       JSON.stringify([environmentId, input.threadId]),
   };
+  // A request stays on screen in several places until the server's update arrives. The server
+  // refuses a second answer, so a repeat of the answer it took still reads as sent, while another
+  // decision or typed feedback fails rather than being lost.
+  const takenAnswers = new Map<
+    string,
+    {
+      readonly decision: ProviderApprovalDecision;
+      readonly receipt: Effect.Success<ReturnType<typeof respondToThreadApproval>>;
+    }
+  >();
+  const answerApproval = Effect.fn("ThreadCommands.answerApproval")(function* (
+    input: Parameters<typeof respondToThreadApproval>[0],
+    _registry: AtomRegistry.AtomRegistry,
+    environmentId: EnvironmentId,
+  ) {
+    const key = `${concurrency.key({ environmentId, input })}:${input.requestId}`;
+    const taken = takenAnswers.get(key);
+    const receipt = yield* respondToThreadApproval(input).pipe(
+      Effect.catch((error) =>
+        taken?.decision === input.decision && input.feedback === undefined
+          ? Effect.succeed(taken.receipt)
+          : Effect.fail(error),
+      ),
+    );
+    takenAnswers.set(key, { decision: input.decision, receipt });
+    return receipt;
+  });
   const loadEarlierHistory = Effect.fn("ThreadCommands.loadEarlierHistory")(function* (
     input: LoadEarlierThreadHistoryInput,
   ) {
@@ -465,7 +493,7 @@ export function createThreadEnvironmentAtoms<R, E>(
     }),
     respondToApproval: createEnvironmentCommand(runtime, {
       label: "environment-data:commands:thread:respond-to-approval",
-      execute: respondToThreadApproval,
+      execute: answerApproval,
       scheduler,
       concurrency,
     }),

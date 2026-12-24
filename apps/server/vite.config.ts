@@ -201,7 +201,8 @@ export default mergeConfig(
       hookTimeout: 120_000,
       testTimeout: 120_000,
       // The upgrade chaos harness boots real servers several times per scenario, so it runs
-      // alone in its own CI job (`test_upgrade_chaos`), with room for a slow runner's starts.
+      // alone in its own CI job (`upgrade` in windows-suite-fork.yml, `test_upgrade_chaos` in
+      // ci.yml), with room for a slow runner's starts.
       ...(process.env.T3CODE_UPGRADE_CHAOS === "1"
         ? { include: [UPGRADE_CHAOS_TEST], testTimeout: 600_000 }
         : { exclude: [UPGRADE_CHAOS_TEST] }),

@@ -13,13 +13,13 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { visibleThreadPullRequests } from "@t3tools/shared/threadPullRequests";
 import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  isListedThreadLineage,
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2SharedWorktreeSettlement,
   type OrchestrationV2ThreadShell,
   type ThreadAutoSettledReason,
+  type ThreadParkedWork,
 } from "@t3tools/contracts/orchestrationV2";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -47,6 +47,7 @@ import {
   committedWorkOf,
   makeCommittedBranchCheck,
   type CommittedBranchCheck,
+  type UnlandedBranch,
 } from "./committedBranches.ts";
 import { observeWorkspaceStarts, withWorkspaceProcessStart } from "../workspace/workspaceLease.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
@@ -72,12 +73,15 @@ import { QUIET_AFTER_MS, QUIET_SYNC_INTERVAL_MS } from "./PullRequestSyncReactor
 import {
   agentStartedSettlementBlockers,
   hasArmedLimitRecovery,
+  hasDeliveredParentResult,
   isCancelledBeforeStart,
   isParkableThreadState,
+  sharesParentWorktree,
   type AgentStartedSettlementBlocker,
   type CancelledBeforeStartThread,
 } from "./agentStartedSettlement.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import { withGitSpawnBudget } from "../vcs/GitSpawnBudget.ts";
 
 export interface SettlementPullRequest {
@@ -102,9 +106,16 @@ const DECISION_LOG_LIMIT = 200;
 const MISSING_WORKTREE_CHECK_LIMIT = 6;
 // A held parking may have run the handoff command, so it is not repeated on every sweep.
 const PARK_RETRY_AFTER_MS = 15 * 60_000;
+// Work waiting for a copy on a remote is unmerged work, and each look at it is a network request.
+const PARK_RECHECK_MS: Partial<Record<ParkHold, number>> = {
+  "local-only": UNMERGED_WORK_RECHECK_MS,
+  "recovery-unknown": UNMERGED_WORK_RECHECK_MS,
+};
 // One git process lists each folder, so the folders a chat committed in stay well inside the
 // sweep's spawn budget.
 const COMMITTED_BRANCH_FOLDERS_PER_SWEEP = { named: 12, searched: 12 };
+
+type ParkHold = ParkedWork.ParkHoldReason | "unsupported-layout" | "unlanded-branch";
 
 interface SweepOutcome {
   readonly blocked: Array<{
@@ -127,7 +138,7 @@ export interface ThreadSettlementDecision {
     | "unmerged-work"
     | "unlanded-branch"
     | "missing-worktree-unknown"
-    | `park-held-${ParkedWork.ParkHoldReason | "unsupported-layout" | "unlanded-branch"}`;
+    | `park-held-${ParkHold}`;
   readonly blockers: ReadonlyArray<AgentStartedSettlementBlocker>;
   /** What parking reported, such as the failing git output's tail. Absent for other decisions. */
   readonly detail?: string;
@@ -182,6 +193,12 @@ function pullRequestMatchesProject(
     sourceControlDefinitions.canonicalRepositoryKey(pullRequest.repositoryKey) ===
       sourceControlDefinitions.canonicalRepositoryKey(project.repositoryIdentity.canonicalKey)
   );
+}
+
+function unlandedDetail(unlanded: UnlandedBranch | "capped"): string {
+  return unlanded === "capped"
+    ? "git write history was truncated or malformed"
+    : `${unlanded.branch} in ${unlanded.folder}`;
 }
 
 function branchPullRequestKey(pullRequest: GitManager.GitBranchPullRequest): string | null {
@@ -287,6 +304,9 @@ type SettlementRuleThread = Omit<
   | "parentWorktreePath"
   | "parentResultAt"
   | "parentDone"
+  | "delegatorsDone"
+  | "parentActive"
+  | "peerResultConfirmed"
   | "parentResultKey"
   | "latestUserAuthoredMessageAt"
   | AgentStartedOnlyFields
@@ -348,23 +368,6 @@ export function isSnoozed(
 }
 
 /**
- * A subagent or side chat in its parent's worktree leaves the worktree to the parent, as storage
- * cleanup does: the parent keeps its unmerged work in view and runs its settle action.
- */
-function sharesParentWorktree(
-  thread: Pick<
-    ProjectionStore.ProjectionSettlementCandidate,
-    "lineage" | "worktreePath" | "parentWorktreePath"
-  >,
-): boolean {
-  return (
-    thread.worktreePath !== null &&
-    thread.worktreePath === thread.parentWorktreePath &&
-    !isListedThreadLineage(thread.lineage)
-  );
-}
-
-/**
  * A subagent whose parent holds the result of its latest task, with no run of its own since, has
  * nothing left to do, whatever the inactivity and merge settings say. It settles at the run that
  * produced the result, or at the result for a provider-native subagent, which has no runs.
@@ -373,15 +376,11 @@ function deliveredChildSettlementAt(
   thread: ProjectionStore.ProjectionSettlementCandidate,
   nowMs: number,
 ): DateTime.Utc | null {
-  const resultAtMs = toMillis(thread.parentResultAt);
-  if (thread.lineage.relationshipToParent !== "subagent" || resultAtMs === null) return null;
   if (!isAutoSettlementCandidate(thread, nowMs)) return null;
-  // A watched pull request will still wake the child.
-  if ((thread.pullRequests ?? []).some((link) => link.watch !== undefined)) return null;
-  if (thread.latestRunId === null) return thread.parentResultAt;
-  const ranAt = thread.latestRunCompletedAt;
-  if (thread.status !== "completed" || ranAt == null) return null;
-  return DateTime.toEpochMillis(ranAt) <= resultAtMs ? ranAt : null;
+  if (!hasDeliveredParentResult(thread)) return null;
+  return thread.latestRunId === null
+    ? thread.parentResultAt
+    : (thread.latestRunCompletedAt ?? null);
 }
 
 type AutoSettlementInput = {
@@ -572,6 +571,22 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const parkedWork = Option.getOrUndefined(yield* Effect.serviceOption(ParkedWork.ParkedWork));
+  const slotReservations = Option.getOrUndefined(
+    yield* Effect.serviceOption(RepoSlotReservations.RepoSlotReservations),
+  );
+  const liveReservationRequesters = (nowMs: number): Effect.Effect<ReadonlySet<ThreadId>> =>
+    slotReservations === undefined
+      ? Effect.succeed(new Set<ThreadId>())
+      : slotReservations.list.pipe(
+          Effect.map(
+            (waiting) =>
+              new Set(
+                waiting
+                  .filter((place) => RepoSlotReservations.isLive(place, nowMs))
+                  .map((place) => place.requesterThreadId),
+              ),
+          ),
+        );
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const ownership = yield* WorktreeOwnershipStore.WorktreeOwnershipStore;
   const settingsService = yield* ServerSettings.ServerSettingsService;
@@ -664,7 +679,7 @@ export const make = Effect.gen(function* () {
     const branches = new Set(work.branches);
     if (thread.worktreePath !== null && thread.branch !== null) branches.delete(thread.branch);
     const ownProject = projects.find((project) => project.id === thread.projectId);
-    return yield* check.findUnlanded({
+    const unlanded = yield* check.findUnlanded({
       branches,
       namedFolders: [
         ...(thread.worktreePath === null ? [] : [thread.worktreePath]),
@@ -674,6 +689,8 @@ export const make = Effect.gen(function* () {
       ],
       searchedFolders: projects.map((project) => project.workspaceRoot),
     });
+    if (unlanded !== null) return unlanded;
+    return writes.capped ? ("capped" as const) : null;
   });
   const holdUnmergedWork = (
     threadId: ThreadId,
@@ -908,6 +925,7 @@ export const make = Effect.gen(function* () {
         : yield* parkedWork.parkBranchTip({
             threadId: thread.id,
             repositoryPath,
+            branch: thread.branch,
             sha: checked.tip,
           });
     if (pinned?.status === "parked") {
@@ -920,11 +938,14 @@ export const make = Effect.gen(function* () {
         ref: pinned.ref,
         sha: pinned.sha,
       });
-      return "park" as const;
+      return {
+        status: "park" as const,
+        parkedWork: { ref: pinned.ref, sha: pinned.sha } satisfies ThreadParkedWork,
+      };
     }
     const detail =
       pinned?.status === "held"
-        ? `parking the tip failed: ${pinned.detail}`
+        ? `the tip was not parked: ${pinned.detail}`
         : checked.status === "unknown"
           ? checked.detail
           : "the work is not landed and cannot be parked";
@@ -937,7 +958,7 @@ export const make = Effect.gen(function* () {
     }
     missingWorktreeUnknownChecks.delete(thread.id);
     missingWorktreeChecksExhausted.set(thread.id, snapshotMs);
-    yield* Effect.logWarning("the branch of a removed worktree could not be checked", {
+    yield* Effect.logWarning("the work of a removed worktree is left to its owner", {
       threadId: thread.id,
       attempts,
       detail,
@@ -1047,9 +1068,6 @@ export const make = Effect.gen(function* () {
     nowMs: number,
   ) =>
     thread.worktreePath !== null &&
-    !isDelegatedAppThread(thread) &&
-    thread.lineage.relationshipToParent !== "subagent" &&
-    // Chats whose latest run or rollback did not finish cleanly stay active for recovery.
     isParkableThreadState(thread) &&
     // A queued or held follow-up is work the chat still owes, however long it has waited.
     !thread.hasPendingScheduledWork &&
@@ -1057,6 +1075,40 @@ export const make = Effect.gen(function* () {
     !thread.hasActiveLaunchedChat &&
     isAutoSettlementCandidate(thread, nowMs) &&
     threadActivityAtMs(thread) < nowMs - parkAfterHours * HOUR_MS;
+
+  /** Updates the workspace's recorded tip so missing-checkout recovery still finds the parked commit after unsettle. */
+  const recordParkedHead = Effect.fnUntraced(function* (
+    thread: ProjectionStore.ProjectionSettlementCandidate,
+    worktreePath: string,
+    sha: string,
+  ) {
+    const existing = yield* ownership
+      .getWorkspace(worktreePath)
+      .pipe(Effect.orElseSucceed(() => null));
+    if (
+      existing !== null &&
+      (existing.state !== "active" ||
+        (existing.projectId !== null && existing.projectId !== thread.projectId) ||
+        (existing.branch !== null && existing.branch !== thread.branch) ||
+        existing.lastKnownHeadSha === sha)
+    ) {
+      return;
+    }
+    yield* ownership
+      .upsertWorkspace({
+        worktreePath,
+        ...(existing === null ? { projectId: thread.projectId, branch: thread.branch } : {}),
+        lastKnownHeadSha: sha,
+      })
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("recording parked worktree head failed", {
+            threadId: thread.id,
+            cause,
+          }),
+        ),
+      );
+  });
 
   /** The thread as it reads now, while it is an idle chat that nothing else is using. */
   const readParkable = Effect.fnUntraced(function* (threadId: ThreadId, worktreePath: string) {
@@ -1073,7 +1125,13 @@ export const make = Effect.gen(function* () {
     if (hours === null) return null;
     const [thread] = yield* projections.getSettlementCandidates(threadId);
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (thread?.worktreePath !== worktreePath || !isParkable(thread, hours, nowMs)) return null;
+    if (
+      thread?.worktreePath !== worktreePath ||
+      !isParkable(thread, hours, nowMs) ||
+      (yield* liveReservationRequesters(nowMs)).has(threadId)
+    ) {
+      return null;
+    }
     const shared = yield* worktreeDecisions.withLock(
       worktreePath,
       projections.hasOtherLiveWorktreeOwner({ threadId, worktreePath }),
@@ -1087,9 +1145,10 @@ export const make = Effect.gen(function* () {
 
   const holdPark = Effect.fnUntraced(function* (
     thread: ProjectionStore.ProjectionSettlementCandidate,
-    reason: `park-held-${ParkedWork.ParkHoldReason | "unsupported-layout" | "unlanded-branch"}`,
+    hold: ParkHold,
     detail: string,
   ) {
+    const reason = `park-held-${hold}` as const;
     yield* Effect.logWarning("parking idle work held", { threadId: thread.id, reason, detail });
     yield* recordDecision({
       threadId: thread.id,
@@ -1101,7 +1160,9 @@ export const make = Effect.gen(function* () {
     // Dated when the attempt ends, so a slow one does not use up its own backoff.
     parkSkips.set(thread.id, {
       activityAtMs: threadActivityAtMs(thread),
-      untilMs: DateTime.toEpochMillis(yield* DateTime.now) + PARK_RETRY_AFTER_MS,
+      untilMs:
+        DateTime.toEpochMillis(yield* DateTime.now) +
+        (PARK_RECHECK_MS[hold] ?? PARK_RETRY_AFTER_MS),
     });
   });
 
@@ -1129,7 +1190,7 @@ export const make = Effect.gen(function* () {
         if (!(yield* fileSystem.exists(path.join(queuedPath, ".git")))) {
           return yield* holdPark(
             thread,
-            "park-held-unsupported-layout",
+            "unsupported-layout",
             `${queuedPath} is not a single checkout`,
           );
         }
@@ -1142,10 +1203,10 @@ export const make = Effect.gen(function* () {
         if (unlanded !== null) {
           return yield* holdPark(
             thread,
-            "park-held-unlanded-branch",
+            "unlanded-branch",
             unlanded === "deferred"
               ? "a repository it committed in could not be read"
-              : `${unlanded.branch} in ${unlanded.folder}`,
+              : unlandedDetail(unlanded),
           );
         }
         const stillIdle = readParkable(threadId, queuedPath).pipe(
@@ -1169,13 +1230,34 @@ export const make = Effect.gen(function* () {
           stillIdle,
         });
         if (result.status === "held") {
-          return yield* holdPark(thread, `park-held-${result.reason}`, result.detail);
+          return yield* holdPark(thread, result.reason, result.detail);
         }
         const raced = (what: string) =>
-          holdPark(thread, "park-held-wake-raced", `${result.ref} kept; ${what}`);
+          holdPark(thread, "wake-raced", `${result.ref} kept; ${what}`);
         if (!(yield* stillIdle)) return yield* raced("the chat changed");
+        // Git run outside this server passes no guard, and what it committed since has no copy yet.
+        // A tracker command answers for its own commits, and running it again would repeat them.
+        if (result.recovery === "remote") {
+          const head = yield* gitDriver
+            .resolveCommit({ cwd: queuedPath, revision: "HEAD" })
+            .pipe(Effect.result);
+          if (head._tag === "Failure" || head.success.commitSha !== result.sha) {
+            return yield* raced("the checkout is no longer at the parked commit");
+          }
+        }
+        // From here every use of the checkout waits for the settle, so nothing slow may follow.
         const used = yield* commitPark;
         if (used !== null) return yield* raced(used);
+        const subagent = thread.lineage.relationshipToParent === "subagent";
+        const settlesWithParent = subagent && thread.delegatorsDone;
+        if (
+          subagent &&
+          !settlesWithParent &&
+          (thread.parentResultAt === null || thread.parentResultKey === null)
+        ) {
+          return yield* raced("the parent result is no longer recorded");
+        }
+        const parkedWorkRecord: ThreadParkedWork = { ref: result.ref, sha: result.sha };
         const uuid = yield* random.uuidV4();
         const settled = yield* orchestrator
           .dispatch({
@@ -1184,14 +1266,22 @@ export const make = Effect.gen(function* () {
             threadId,
             snapshotAt: thread.updatedAt,
             settledReason: "parked",
+            parkedWork: parkedWorkRecord,
+            ...(!subagent || settlesWithParent || thread.parentResultAt === null
+              ? {}
+              : { parentResultAt: thread.parentResultAt }),
+            ...(!subagent || settlesWithParent || thread.parentResultKey === null
+              ? {}
+              : { parentResultKey: thread.parentResultKey }),
           })
           .pipe(Effect.result);
         if (settled._tag === "Failure") return yield* raced("the settle was refused");
+        yield* recordParkedHead(thread, queuedPath, result.sha);
         yield* Effect.logInfo("parked idle work", {
           threadId,
           ref: result.ref,
           sha: result.sha,
-          handoff: result.handoff,
+          recovery: result.recovery,
         });
         yield* recordDecision({ threadId, outcome: "settled", reason: "parked", blockers: [] });
       }),
@@ -1202,6 +1292,8 @@ export const make = Effect.gen(function* () {
   // Its own queue: a handoff must not delay the other settle rules.
   const parkWorker = yield* makeDrainableWorker((threadId: ThreadId) =>
     (parkedWork === undefined ? Effect.void : parkThread(parkedWork, threadId)).pipe(
+      Effect.provideService(GitVcsDriver.BackgroundGitWork, true),
+      withGitSpawnBudget("thread-parking", SETTLEMENT_SWEEP_SPAWN_BUDGET),
       Effect.catchCauseIf(
         (cause) => !Cause.hasInterruptsOnly(cause),
         (cause) =>
@@ -1309,9 +1401,11 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    const waitingOnSlot = yield* liveReservationRequesters(nowMs);
     // Merge events resweep all candidates because unlinked threads settle through branch lookup.
     const candidates = threads.filter(
       (thread) =>
+        !waitingOnSlot.has(thread.id) &&
         (automaticSettlementEnabled ||
           isDelegatedAppThread(thread) ||
           ((agentStartedSettlementBlockers(thread).length === 0 ||
@@ -1326,6 +1420,7 @@ export const make = Effect.gen(function* () {
       function* (thread: (typeof candidates)[number], pullRequest: SettlementPullRequest | null) {
         if (yield* terminals.hasActiveSubprocess({ threadId: thread.id })) return null;
         const decisionNowMs = DateTime.toEpochMillis(yield* DateTime.now);
+        if ((yield* liveReservationRequesters(decisionNowMs)).has(thread.id)) return null;
         const deliveredAt = deliveredChildSettlementAt(thread, decisionNowMs);
         // The store returns a subagent only once its parent is done or holds its result. One whose
         // parent is done settles with the parent and never runs its own lookup; a result it
@@ -1339,6 +1434,7 @@ export const make = Effect.gen(function* () {
         let checkoutRemoved = false;
         const dispatchSettle = Effect.fnUntraced(function* (
           sharedWorktree?: OrchestrationV2SharedWorktreeSettlement,
+          parkedWorkRecord?: ThreadParkedWork,
         ) {
           const uuid = yield* random.uuidV4();
           // Its own prefix keeps settles on delivery apart from the other rules' settles.
@@ -1357,6 +1453,7 @@ export const make = Effect.gen(function* () {
               snapshotAt: thread.updatedAt,
               ...(settledAt === null ? {} : { settledAt }),
               settledReason,
+              ...(parkedWorkRecord === undefined ? {} : { parkedWork: parkedWorkRecord }),
               // Without it the recheck needs the parent still done, so a reopened parent keeps the child.
               ...(deliveredAt === null || settlesWithParent || thread.parentResultAt === null
                 ? {}
@@ -1432,7 +1529,7 @@ export const make = Effect.gen(function* () {
               outcome: "held",
               reason: "unlanded-branch",
               blockers: [],
-              detail: `${unlanded.branch} in ${unlanded.folder}`,
+              detail: unlandedDetail(unlanded),
             });
             return null;
           }
@@ -1454,13 +1551,18 @@ export const make = Effect.gen(function* () {
         ) {
           if (released === "hold") return yield* holdForUnmergedWork();
           if (released === "held-with-finding") return yield* holdForUnmergedWork(true);
+          let parkedWorkRecord: ThreadParkedWork | undefined;
           // Only a removed folder's check parks here, and its checkout no other chat can be using.
-          if (released === "park") {
+          if (typeof released === "object" && released.status === "park") {
             settledAt = null;
             settledReason = "parked";
             checkoutRemoved = true;
+            parkedWorkRecord = released.parkedWork;
           }
-          yield* dispatchSettle();
+          yield* dispatchSettle(undefined, parkedWorkRecord);
+          if (parkedWorkRecord !== undefined && thread.worktreePath !== null) {
+            yield* recordParkedHead(thread, thread.worktreePath, parkedWorkRecord.sha);
+          }
         });
         if (thread.worktreePath === null) {
           yield* settleOrHold(yield* releases);

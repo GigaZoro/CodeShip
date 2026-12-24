@@ -75,11 +75,13 @@ import { ProviderMcp } from "./ProviderMcp.ts";
 import { EnvironmentThemeService } from "../environmentTheme.ts";
 import { ProviderRegistry } from "./ProviderRegistry.ts";
 import budget from "./agentContextBudget.json" with { type: "json" };
+import { IncidentFixes } from "../monitoring/IncidentFixes.ts";
 import catalogRevisions from "./mcpToolCatalogRevisions.json" with { type: "json" };
 import publishedInputs from "./mcpToolInputContracts.json" with { type: "json" };
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
+  Layer.mock(IncidentFixes)({}),
   Layer.mock(AccountRouting)({}),
   Layer.mock(AnalyticsService)({}),
   Layer.mock(AssetSigner)({}),
@@ -309,18 +311,20 @@ it.effect("keeps previously published tool inputs available", () =>
         publishedSchema.properties.label = label;
       } else if (name === "delegate_task") {
         publishedSchema = withoutOptionalFields(inputSchema, [
+          "capPriority",
           "reviewTarget",
           "worktreeCommit",
           ...work,
         ]);
       } else if (name === "t3_thread_launch") {
         publishedSchema = withoutOptionalFields(inputSchema, [
+          "capPriority",
           "requiredWorktreeCommit",
           "reviewHead",
           ...work,
         ]);
       } else if (name === "create_threads") {
-        publishedSchema = withoutOptionalFields(inputSchema, work);
+        publishedSchema = withoutOptionalFields(inputSchema, ["capPriority", "scopeKey", ...work]);
         const threads = publishedSchema.properties.threads as { items: PublishedInput };
         publishedSchema.properties.threads = {
           ...threads,

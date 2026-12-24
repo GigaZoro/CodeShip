@@ -78,6 +78,7 @@ const item = (overrides: Partial<AnalysisItem> & Pick<AnalysisItem, "type">): An
   outputIndicatesFailure: false,
   monitor: false,
   failureClass: null,
+  toolNonExecutionKind: null,
   fileName: null,
   toModel: null,
   stopReason: null,
@@ -788,6 +789,11 @@ describe("commandPhase and normalizeCommand", () => {
       `git -c safe.directory="/a b" status`,
     ],
     [`/bin/zsh -lc 'echo '\\''hi'\\'' && vp fmt'`, `echo 'hi' && vp fmt`],
+    [
+      `/run/current-system/sw/bin/zsh -lc "cd /repo && vp test run a.test.ts"`,
+      "vp test run a.test.ts",
+    ],
+    [`/run/current-system/sw/bin/bash -lc "vp test run a.test.ts`, "vp test run a.test.ts"],
   ] as const)("normalizes %j to %j", (text, normalized) => {
     expect(normalizeCommand(text)).toBe(normalized);
   });
@@ -795,6 +801,13 @@ describe("commandPhase and normalizeCommand", () => {
   it.each([
     ["git push origin HEAD", "ship"],
     ["node .github/scripts/landing-turn.cjs land", "ship"],
+    ["node --no-warnings .github/scripts/landing-turn.cjs land -p", "ship"],
+    ["bash -e .github/scripts/landing-turn.sh", "ship"],
+    [`node -e 'require("./landing-turn.cjs")'`, "run"],
+    ["node -pe './landing-lease.cjs'", "run"],
+    ["node --eval=0 landing-turn.cjs", "run"],
+    [`python3 -c "print('landing-turn.cjs')"`, "run"],
+    ["git --git-dir /repo/.git push", "ship"],
     ["vp i", "install"],
     ["npm ci", "install"],
     ["vp run check:changed", "test"],
@@ -834,7 +847,22 @@ describe("commandPhase and normalizeCommand", () => {
     ["node -e 'require(1); git push", "run"],
     [`S=/tmp/s; "/a b/bin/node" "/a b/x.mjs" verify > $S/o.json; cat $S/o.json`, "run"],
     [`/bin/zsh -lc "git -c safe.directory=\\"/a b\\" push origin HEAD"`, "ship"],
+    ["npx --yes @biomejs/biome format .", "format"],
+    ["pnpm exec ./node_modules/.bin/tsc", "typecheck"],
+    ["timeout 60 vp test run a.test.ts", "test"],
+    ["bash -lc 'rg foo'", "inspect"],
+    ["bash deploy.sh", "run"],
+    ["kill $(lsof -t -i :3000)", "other"],
+    ["echo $(git rev-parse HEAD)", "git"],
+    ["[[ $m =~ (a|b)#1 ]] && vp test run a.test.ts", "test"],
   ] as const)("classifies %s as %s", (text, phase) => {
     expect(commandPhase(text)).toBe(phase);
+  });
+
+  it("reads a folder that ends in a backslash as PowerShell does where it may run", () => {
+    const command = "cd C:\\repo\\; vp test run a.test.ts";
+
+    expect(commandPhase(command, { powerShell: true })).toBe("test");
+    expect(commandPhase(command)).toBe("other");
   });
 });

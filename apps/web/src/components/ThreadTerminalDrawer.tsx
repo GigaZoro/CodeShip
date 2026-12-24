@@ -51,7 +51,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { Popover, PopoverPopup, PopoverTrigger } from "~/components/ui/popover";
+import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 import { Button } from "~/components/ui/button";
 import { PanelTabCloseButton } from "~/components/ui/panel-tab-close-button";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
@@ -1344,7 +1344,7 @@ interface ThreadTerminalDrawerProps {
 
 interface TerminalActionButtonProps {
   label: string;
-  className: string;
+  className?: string | undefined;
   onClick: () => void;
   children: ReactNode;
   disabled?: boolean;
@@ -1358,31 +1358,25 @@ function TerminalActionButton({
   disabled,
 }: TerminalActionButtonProps) {
   return (
-    <Popover>
-      <PopoverTrigger
-        openOnHover
-        render={
-          <button
-            type="button"
-            className={cn(className, disabled && "opacity-64 cursor-not-allowed")}
-            onClick={disabled ? undefined : onClick}
-            aria-label={label}
-            aria-disabled={disabled}
-          />
-        }
-      >
-        {children}
-      </PopoverTrigger>
-      <PopoverPopup
-        tooltipStyle
-        side="bottom"
-        sideOffset={6}
-        align="center"
-        className="pointer-events-none select-none"
-      >
-        {label}
-      </PopoverPopup>
-    </Popover>
+    <SharedTooltipTrigger
+      render={
+        <button
+          type="button"
+          className={cn(
+            "inline-flex h-full min-w-6 cursor-pointer items-center justify-center px-1 text-foreground/90 transition-colors hover:bg-accent/70",
+            className,
+            disabled && "cursor-not-allowed opacity-64",
+          )}
+          onClick={disabled ? undefined : onClick}
+          aria-label={label}
+          aria-disabled={disabled}
+        />
+      }
+      label={label}
+      side="bottom"
+    >
+      {children}
+    </SharedTooltipTrigger>
   );
 }
 
@@ -1512,7 +1506,7 @@ function TerminalSidebarGroup({
       {showHeader && (
         <button
           type="button"
-          className={`flex h-[22px] w-full cursor-pointer items-center gap-1 rounded px-1.5 text-2xs ${
+          className={`flex h-6 w-full cursor-pointer items-center gap-1 rounded px-1.5 text-2xs ${
             isGroupActive
               ? "bg-accent/50 text-foreground"
               : "text-muted-foreground hover:bg-accent/40 hover:text-foreground"
@@ -1540,7 +1534,7 @@ function TerminalSidebarGroup({
             <div
               key={terminalId}
               className={cn(
-                "group/tab flex h-6 w-full items-center gap-0.5 rounded-md pr-2 pl-1.5 text-xs",
+                "group/tab flex h-6 w-full items-center gap-1 rounded-md pr-2 pl-1.5 text-xs",
                 isActive
                   ? "bg-accent text-foreground"
                   : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
@@ -1924,6 +1918,9 @@ export default function ThreadTerminalDrawer({
     );
   }
 
+  const splitLimitClassName = hasReachedSplitLimit
+    ? "cursor-not-allowed opacity-64 hover:bg-transparent"
+    : undefined;
   // The single-terminal row and the split sidebar header share these controls,
   // so neither layout floats them over terminal text.
   const terminalActions = (
@@ -1931,11 +1928,7 @@ export default function ThreadTerminalDrawer({
     <div className="inline-flex h-full items-stretch any-pointer-coarse:relative any-pointer-coarse:z-30">
       <TerminalActionButton
         disabled={!canOperateTerminal}
-        className={`inline-flex h-full items-center px-1 text-foreground/90 transition-colors ${
-          hasReachedSplitLimit
-            ? "cursor-not-allowed opacity-64 hover:bg-transparent"
-            : "hover:bg-accent/70"
-        }`}
+        className={splitLimitClassName}
         onClick={onSplitTerminalAction}
         label={splitTerminalActionLabel}
       >
@@ -1943,11 +1936,7 @@ export default function ThreadTerminalDrawer({
       </TerminalActionButton>
       <TerminalActionButton
         disabled={!canOperateTerminal}
-        className={`inline-flex h-full items-center border-l border-border/70 px-1 text-foreground/90 transition-colors ${
-          hasReachedSplitLimit
-            ? "cursor-not-allowed opacity-64 hover:bg-transparent"
-            : "hover:bg-accent/70"
-        }`}
+        className={cn("border-l border-border/70", splitLimitClassName)}
         onClick={onSplitTerminalVerticalAction}
         label={splitTerminalVerticalActionLabel}
       >
@@ -1955,7 +1944,7 @@ export default function ThreadTerminalDrawer({
       </TerminalActionButton>
       <TerminalActionButton
         disabled={!canOperateTerminal}
-        className="inline-flex h-full items-center border-l border-border/70 px-1 text-foreground/90 transition-colors hover:bg-accent/70"
+        className="border-l border-border/70"
         onClick={onNewTerminalAction}
         label={newTerminalActionLabel}
       >
@@ -1963,7 +1952,7 @@ export default function ThreadTerminalDrawer({
       </TerminalActionButton>
       <TerminalActionButton
         disabled={!canOperateTerminal}
-        className="inline-flex h-full items-center border-l border-border/70 px-1 text-foreground/90 transition-colors hover:bg-accent/70"
+        className="border-l border-border/70"
         onClick={() => confirmCloseTerminal(resolvedActiveTerminalId)}
         label={closeTerminalActionLabel}
       >
@@ -1991,7 +1980,7 @@ export default function ThreadTerminalDrawer({
           className={cn(
             "flex shrink-0 items-stretch justify-end border-b border-border/70",
             // The drawer's resize strip covers its top 6px; keep the buttons below it.
-            isPanel ? "h-[22px]" : "h-7 pt-1.5",
+            isPanel ? "h-[25px]" : "h-[31px] pt-1.5",
           )}
         >
           {agentTerminalIds?.has(resolvedActiveTerminalId) ? (
@@ -2030,7 +2019,7 @@ export default function ThreadTerminalDrawer({
 
           {hasTerminalSidebar && (
             <aside className="flex w-36 min-w-36 flex-col border border-border/70 bg-muted/10">
-              <div className="flex h-[22px] items-stretch justify-end border-b border-border/70">
+              <div className="flex h-[25px] items-stretch justify-end border-b border-border/70">
                 {terminalActions}
               </div>
 

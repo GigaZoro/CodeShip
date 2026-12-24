@@ -91,6 +91,7 @@ interface ManagedAcpTerminal {
   readonly terminalId: string;
   readonly sessionId: string;
   readonly commandLine: string;
+  readonly cwd: string;
   readonly buffer: OutputBufferState;
   readonly exit: Deferred.Deferred<EffectAcpSchema.WaitForTerminalExitResponse>;
   readonly kill: Effect.Effect<void>;
@@ -121,6 +122,7 @@ export interface AcpClientTerminals {
     terminalId: string,
   ) => AcpTerminalOutputSnapshot | undefined;
   readonly readCommandLine: (terminalId: string) => string | undefined;
+  readonly readCwd: (terminalId: string) => string | undefined;
   readonly disposeAll: Effect.Effect<void>;
 }
 
@@ -301,6 +303,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
             terminalId,
             sessionId: request.sessionId,
             commandLine: [request.command, ...(request.args ?? [])].join(" "),
+            cwd: request.cwd ?? options.defaultCwd,
             buffer: {
               chunks: [],
               bytes: 0,
@@ -411,6 +414,8 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
   const readCommandLine: AcpClientTerminals["readCommandLine"] = (terminalId) =>
     terminals.get(terminalId)?.commandLine;
 
+  const readCwd: AcpClientTerminals["readCwd"] = (terminalId) => terminals.get(terminalId)?.cwd;
+
   const disposeAll: AcpClientTerminals["disposeAll"] = Effect.uninterruptible(
     Effect.suspend(() =>
       Effect.forEach(
@@ -447,6 +452,7 @@ export const makeAcpClientTerminals = Effect.fn("makeAcpClientTerminals")(functi
     release: logged("terminal/release", release),
     readOutputSnapshot,
     readCommandLine,
+    readCwd,
     disposeAll,
   };
 });

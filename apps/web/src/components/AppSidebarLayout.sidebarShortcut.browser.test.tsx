@@ -40,3 +40,29 @@ describe("sidebar toggle shortcut", () => {
     await vi.waitFor(() => expect(wrapper.getAttribute("data-sidebar-state")).toBe("collapsed"));
   });
 });
+
+it("Escape leaves a section page, but not while an input method composes a word", async () => {
+  await using screen = await render(
+    <AppSidebarLayout>
+      <input aria-label="Name" />
+    </AppSidebarLayout>,
+    { router: "/projects" },
+  );
+  const field = screen.getByRole("textbox", { name: "Name" });
+  await userEvent.click(field);
+  const pathname = () => screen.router?.state.location.pathname;
+  // Safari ends the composition before this key and leaves only key code 229.
+  for (const composing of [{ isComposing: true }, { keyCode: 229 }]) {
+    const event = new KeyboardEvent("keydown", {
+      key: "Escape",
+      bubbles: true,
+      cancelable: true,
+      ...composing,
+    });
+    field.element().dispatchEvent(event);
+    expect(event.defaultPrevented, JSON.stringify(composing)).toBe(false);
+  }
+  expect(pathname()).toBe("/projects");
+  await userEvent.keyboard("{Escape}");
+  await vi.waitFor(() => expect(pathname()).not.toBe("/projects"));
+});

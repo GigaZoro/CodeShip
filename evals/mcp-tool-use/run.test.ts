@@ -1468,6 +1468,32 @@ it("links a PR a shell command created, as T3 does, but not one it only read", (
   assert.deepEqual([...sample.linked], ["https://github.com/acme/app/pull/124"]);
 });
 
+it("links each layer one command created, but not a PR that was open before it", () => {
+  const base = buildBase(template, { model: "claude-sonnet-5-5", keepUserInstructions: false });
+  const linked = (command: string, result: string) =>
+    makeSample(
+      {
+        ...childCase,
+        setup: {
+          ...childCase.setup,
+          world: { ...childCase.setup.world, prs: [{ number: 12 }] },
+          priorTurns: [
+            { role: "assistant", toolCalls: [{ tool: "Bash", input: { command }, result }] },
+          ],
+        },
+      },
+      base,
+    ).linked;
+  const [open, bottom, top] = [12, 124, 125].map(
+    (number) => `https://github.com/acme/app/pull/${number}`,
+  );
+  assert.deepEqual(
+    [...linked("gh pr create -B main --fill; gh pr create -B a --fill", `${bottom}\n${top}`)],
+    [bottom, top],
+  );
+  assert.deepEqual([...linked("gh pr create --fill || gh pr view --json url -q .url", open!)], []);
+});
+
 it("reads the tool output from the simulator's JSON reply", () => {
   const reply = (value: string) => [{ type: "thinking" }, { type: "text", text: value }];
   assert.equal(

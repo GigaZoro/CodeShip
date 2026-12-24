@@ -16,13 +16,8 @@ The macOS arm64 app (DMG and the zip updates use) comes from `release-fork-macos
 hosted macOS runners for hours and Windows and Linux do not need one. Until it attaches the app and
 its `latest-mac.yml`, the release serves the previous release's `latest-mac.yml` with its file
 links pointing back at that release, so Macs stay on the build they have instead of failing their
-update check. Only one macOS build runs at a time; a newer release's waiting build replaces an
-older one's. On starting, the waiting build uses recent runner assignments to choose a
-standard hosted ARM64 image for `Build`/`Verify` and an Intel-first macOS image for `Sign`.
-If an ARM64 job got no runner, automatic selection prefers another image that recently served a
-job, then one with no recorded miss, then the one that missed longest ago. Each image's latest
-result counts, so a failed assignment for `Verify` overrides an earlier assignment for `Build`
-on the same image. This history carries across release tags.
+update check. Only one release's macOS app builds at a time; a newer release's waiting run replaces
+an older one's.
 
 The release is marked latest in the fork's own repository, with the updater manifests, so
 desktop apps built by that workflow offer each new release through the update button. The server,
@@ -41,47 +36,47 @@ t3 service install
 Builds use the public T3 Connect identifiers in `.env.example`. Releases also fail for reasons
 outside the build: a job waiting for a GitHub-hosted runner is cancelled after about 15 minutes
 without one, and GitHub outages make downloads such as Electron's time out for hours.
+The release workflow repeats each request it sends to GitHub itself for about two minutes. When
+publishing fails, the same job tries once more after two minutes and completes the draft that the
+first try left for the tag. A release that is already published is complete, so no try or rerun
+publishes it again. If GitHub refuses to start the macOS build, the release still succeeds and the
+schedule of `release-fork-retry.yml` starts the build.
 `release-fork-retry.yml` retries a failed release while its commit remains the head of `main`.
 Jobs that never got a runner can retry immediately, up to 24 attempts. Other failures get two
 immediate retries followed by the half-hourly schedule. The schedule also starts a missing release.
 
-A **Release (fork) macOS** run with an unsuccessful or skipped attachment runs recovery on Linux.
-It reruns failed jobs from another build of the same release when it can reuse its artifacts,
-or dispatches a replacement from the published tag. This works even when GitHub delivers no
-`workflow_run` event and delays the scheduled catch-up for hours. `Build` and `Verify` run on
-standard hosted ARM64 images (`macos-26`, `macos-15`, or `xcode-27`), while `Sign` runs no
-packaged code and uses standard hosted Intel macOS images first (`macos-26-intel` or
-`macos-15-intel`, falling back to the ARM64 pools if both Intel pools miss), keeping signing off
-the congested ARM64 pool. On a fresh build with an Intel signer, the ARM64 job keeps its runner
-for the launch check. A Linux job watches the current attempt for the successful stage upload
-and lets the isolated signer start. The ARM64 job waits for signing to succeed, downloads the
-signed DMG and launches it. Attachment requires a successful launch check. Resumed builds and
-ARM64 signing use a separate verification job.
+GitHub keeps no queue for its hosted macOS runners: it looks for one a few times, then cancels the
+job after about 15 minutes. Each runner image is a pool of its own, and one can be empty while another
+has a free Mac. **Release (fork) macOS** therefore starts one **Release (fork) macOS build** run per
+ARM64 image (`macos-26`, `macos-15` and `xcode-27`), keeps the first that gets a Mac and cancels the
+others. An image without a free Mac is asked again at once, for up to three hours and only while the
+release is the latest. The builds are separate runs because GitHub fails a whole run when one of its
+jobs gets no runner. When every pool stays empty, the release run fails and names the images: more
+attempts cannot make GitHub provide a Mac.
 
-When GitHub gives a job no runner, recovery records the failed label. If no Mac work started
-and the run still holds the verified publisher's JS bundle, the retry workflow restarts the
-Linux runner selection job and its dependents after the failed run ends. This keeps the original
-preflight and bundle. Selection considers the run's previous attempts before older releases.
-An explicit build image applies to the first attempt. Recovery can switch images after a miss.
+GitHub allows `GITHUB_TOKEN` 1,000 requests an hour for all workflows of the repository together, so a
+step that waits must ask rarely. The release run and its three builds take at most about half of them
+while they wait for a Mac, and the steps that wait for a Mac or for `Sign` ask again when GitHub
+refuses a request for the quota. Any other step of these runs fails at such a refusal, and the
+half-hourly schedule continues the release.
 
-A replacement run checks earlier runs of the same release
-tag and commit and resumes from the furthest verified completed stage (`Sign` from
-`desktop-stage-mac-arm64`, or `Verify` from `desktop-mac-arm64`). A failed launch rules out
-reusing that signed app. Signing secrets stay isolated from build scripts and packaged code. For
-older tags without stage resume, recovery hands off to the retry workflow to retry a blocked `Sign`
-or `Verify` job once before switching images. Scheduled catch-up covers missed handoffs. The
-recovery job stays red for that attempt even when it queues a replacement. Recovery continues up to
-24 total attempts across all reruns and replacements.
-Other failures get two immediate retries, then wait for scheduled catch-up. Before reusing a run,
-recovery checks that its JS bundle came from the publishing run. If only attachment failed and the signed app artifact
-is available, it retries attachment even after the JS bundle expires. When it cannot verify an
-older run’s source, recovery starts a fresh build with the publisher’s bundle if available.
-The scheduled catch-up reports a failed check with run links after three consecutive distinct
-macOS release versions fail and names the image when GitHub did not assign a runner.
-Retries of the same version count once, and a successful build
-ends the streak.
+A build run takes its input from the published release, never from whoever starts it, and checks that
+it runs on that release's tag. `Sign` runs no packaged code and uses a hosted Intel image, so the
+ARM64 job keeps its runner for the launch check: a Linux job watches for the staged app, the isolated
+signer signs it, and the ARM64 job downloads the signed DMG and launches it. Signing secrets stay
+isolated from build scripts and packaged code. The app is attached only after a successful launch.
+
+Every new build starts from the furthest stage an earlier build of the same tag finished: `Sign` from
+`desktop-stage-mac-arm64`, `Verify` from `desktop-mac-arm64`, and otherwise the publisher's JS bundle.
+An app that failed its launch check is signed again, and one that failed to sign is built again. An app
+that launched but was not attached needs no Mac.
+
+A failed **Release (fork) macOS** run starts its own replacement, up to three runs and attempts for a
+release. The half-hourly schedule of `release-fork-retry.yml` continues up to 24. Its macOS job fails
+after three consecutive macOS releases failed, with a link to each run and the error it reported.
+Retries of the same version count once, and a successful release ends the streak.
 To repair a release by hand, run **Release (fork) macOS** from the published tag and enter its
-version. Select an explicit `runner` or `sign_runner` to override automatic image selection.
+version. For a release that is no longer the latest it asks every image once.
 
 Main also prepares the macOS Codex metadata package in a separate workflow. A release tag can reuse the verified archive from main when its native build recipe matches. The archive's cache key names the target and recipe, not the runner image, so a build that falls back to the other hosted image reuses it instead of waiting for a second macOS runner. A cold cache can build the tag’s own recipe. Windows and Linux publication run independently of the Mac runner.
 
@@ -101,7 +96,7 @@ Main also prepares the macOS Codex metadata package in a separate workflow. A re
   updates install without it.
 - **macOS signing.** An ad hoc signed app cannot apply an update, because Squirrel.Mac only accepts
   a new version whose signature satisfies the running app's designated requirement, and an ad hoc
-  requirement is that one build's hash. **Release (fork) macOS** stops in preflight without a
+  requirement is that one build's hash. Every macOS build stops in its preflight without a
   signing identity, so Macs stay on the build they have.
   Without a Developer ID, use a self-signed one: every build signed with one certificate shares a
   requirement. Create it once, keep the folder, and add the base64 text and the password as the
@@ -205,12 +200,21 @@ Check `orchestrator_capabilities` under `capacity.parkedImplementationSlots` for
 
 The next successful capacity probe replaces the cached counts. If returning work puts the repository over its limit, the server logs `repo-capacity.peer-return-overshoot` with the active count, limit and excess. Existing work continues and ordinary new starts wait for space.
 
-Servers start in shadow mode. Both modes enforce the local machine budget across repositories, including starts in progress.
-Shadow mode also applies the fleet repository cap to ordinary writers. Enforce mode uses the health of main instead.
+A Priority 1 or blocking launch passes `capPriority: "blocker"` and a `scopeKey` to `delegate_task`, `create_threads` or `t3_thread_launch`. If a full machine or, in shadow mode, a full repository cap refuses it, the launch takes a place in line for the chat that asked. Ordinary starts are admitted only if they leave room for every older place, and their refusal says how much is held.
+
+- **Enforce mode:** each place holds a seat on its own machine, against new work in any repository. While main of the launch's repository is red, the launch keeps its place but frees the seat for other repositories. A child joining the work of its own chat passes red main, so its place keeps the seat.
+- **Shadow mode:** each place holds a slot of the repository cap, on this machine and on linked ones. A launch waiting for a machine seat, or already offered its slot, also holds a seat on its machine.
+
+When there is room, the server wakes the waiting chat to retry and holds the place for 30 minutes, then offers it to the next in line. If red main or low disk space refuses that retry, the refusal says so, the launch keeps its turn and the server wakes the chat again once the launch can start. Low disk space does not free the seat for other work. A launch that either refuses before it has a place takes none.
+
+A place lapses after 24 hours without room unless a refused retry renews it. It also ends when its chat is archived or deleted, when that chat's matching blocker launch in the project is admitted, or when current capacity can no longer fit it (waking the chat with the new limit). Places survive a restart and are listed oldest first under `capacity.slotReservations`.
+
+Servers start in enforce mode by default. Both modes enforce the local machine budget across repositories, including starts in progress.
+Enforce mode uses the health of main for ordinary writers. Set `T3CODE_IMPLEMENTATION_ADMISSION=shadow` to restore the legacy fleet repository cap.
 The server records the gate it reached, memory and free check slots in `repo-admission-decisions.ndjson`. A full machine needs no peer probe.
 Copy the journal and its numbered rotations to compare the decisions. Keep rotated logs for at least 14 days while collecting them.
 
-The machine gate counts occupied implementation seats. Its default limit is the smaller of one seat per two available CPU cores and one seat per 4 GiB of total RAM after reserving 4 GiB. Both counts round down to whole seats. Set `T3CODE_MACHINE_IMPLEMENTATION_SLOTS` to a nonnegative integer on the server to override it, including zero to stop autonomous starts. Restart the server to apply the setting. MemoryAdmission continues checking live pressure.
+The machine gate counts occupied implementation seats. Its default limit is the smaller of one seat per available CPU core and one seat per 2 GiB of total RAM after reserving 6 GiB. Both counts round down to whole seats. Set `T3CODE_MACHINE_IMPLEMENTATION_SLOTS` to a nonnegative integer on the server to override it, including zero to stop autonomous starts. Restart the server to apply the setting. MemoryAdmission continues checking live pressure.
 
 Seats count implementation threads only. Plan, review, research, design and brainstorm threads hold none and live memory is their gate, so a parent waiting on its own reviewer keeps its one seat and the reviewer runs beside it. Starts exempt as `broken_main`, `incident` or a person's request are never refused, because the seat holders may be waiting on that fix; they hold their seats while starting, so ordinary starts cannot take them.
 
@@ -218,6 +222,12 @@ Idle chats with unlanded work, a usage hold or a watched pull request keep their
 Active turns and chats waiting for a command or delegate still count. A result can resume its parent without asking for a seat.
 The seat stays with that chat through command completion, even after the process has released the checkout.
 A queued message to a chat that already holds a slot competes only with running work. The journal marks these decisions `continues: true`.
+A chat waiting for its own command wakes into the seat and slot it holds, so a message to it starts even when the machine or repository is over its limit.
+A message held for a slot also starts once a turn of its chat that ended after it arrived has completed, as one sent during that turn does. A failed or stopped turn leaves it held.
+
+A chat at its project's root can run its commands in another repository's checkout. Its automatic wake then also waits for that repository, so its first command is not refused right after the turn starts.
+The wake looks at the last finished turn that started commands and at any checkout refused since. In enforce mode it follows the main of the repositories it works in, not the one of the root it starts from.
+Waiting there holds no slot, and the command is still checked when it starts.
 
 An idle chat releases its repository slot when its checkout is clean and HEAD matches a watched, open, non-draft pull request into the default branch.
 The pull request must have no request for changes, failing check, conflict or required rebase.
@@ -230,7 +240,7 @@ Set `T3CODE_SUBMITTED_RELEASE_LIMIT` to a nonnegative integer to change that lim
 The rest keep their slots as idle chats. Each journal line records `submittedReleased`, the number of chats released in that repository.
 A submitted chat that wakes takes back its slot as an idle chat would, so its wake competes only with running work.
 
-A run condition that finds no work records `no_work` even on a full machine. Live-run and memory checks still protect the check itself.
+A run condition that finds no work records `no_work` even on a full machine. The live-run limit still holds the check back. A memory shortage holds back only the chat, unless pressure is critical.
 A scheduled drain that passes a preliminary capacity check has priority for one local seat until it reserves the seat or abandons the start.
 If the machine is full, the drain gets priority across repositories until it retries, including while it rechecks the queue.
 This stops another writer from taking the last seat between attempts. Other free seats remain available.
@@ -239,9 +249,9 @@ Look for `reservedForDrain` on a writer's refusal in the admission journal.
 Scheduled receipts distinguish `machine_full`, `drain_priority`, `main_red` and `repo_capacity`. A shared task records `older_retry` when it gives another task its place. Memory and disk refusals retain their own reasons.
 Three consecutive `machine_full` skips for a scheduled drain produce one warning in the server log. Check which turns and automatic wakes still hold seats.
 
-In enforce mode the repository gate holds new implementation starts while main is red. Changes waiting to land never hold a start: they are counted, oldest ready first, to order the drain. A schedule dedicated to review, landing, or rework can pass that gate with `capExemption: "drain"`. A message to a chat with a change under way, ready to land or sent back for rework (an open, non-draft pull request not merged yet, or a review since its last landing), passes it only when the sender is a review thread, or the latest prompt from a person or schedule that reached a turn there came from such a schedule: an open pull request alone does not show that the message continues it. A sender in a linked environment counts when that environment judges it so from its own records, so upgrade the sending machine for its reviewers to count. A held send that a repository gate or the seat limit refuses holds back only itself, and review feedback queued behind it on the same chat can start first. Every drain still needs a machine seat, and a schedule's start also live memory. The admission journal records a schedule's purpose. Use `schedule_task` with the existing `scheduledTaskId` to mark PolyBot PR Reviewer before enabling enforcement. Upgrade every machine that syncs the task before setting `drain`. Shared copies omit the setting for older recipients, preserving their local value. An edit on an older machine can publish a newer revision with `capExemption: null` and clear `drain`. Set `drain` again after such an edit. The capabilities report includes the machine limit and its derivation. The reported fleet sum includes recently observed machines and is informational.
+In enforce mode the repository gate holds new implementation starts while main is red. Changes waiting to land never hold a start: they are counted, oldest ready first, to order the drain. A schedule dedicated to review, landing, or rework can pass that gate with `capExemption: "drain"`. A message to a chat with a change under way, ready to land or sent back for rework (an open, non-draft pull request not merged yet, or a review since its last landing), passes it only when the sender is a review thread, or the latest prompt from a person or schedule that reached a turn there came from such a schedule: an open pull request alone does not show that the message continues it. A sender in a linked environment counts when that environment judges it so from its own records, so upgrade the sending machine for its reviewers to count. A held send that a repository gate or the seat limit refuses holds back only itself, one the repository cap refuses lets past only sends that take nothing it waits for, and review feedback queued behind it on the same chat can start first. Every drain still needs a machine seat, and a schedule's start also live memory. A later turn of a schedule's chat, such as the one that reads a delegated result, keeps the schedule's exemption until a person gives that chat other work, so it never waits behind a cap its first turn passed. The admission journal records a schedule's purpose. Use `schedule_task` with the existing `scheduledTaskId` to mark PolyBot PR Reviewer before upgrading to enforce mode. Upgrade every machine that syncs the task before setting `drain`. Shared copies omit the setting for older recipients, preserving their local value. An edit on an older machine can publish a newer revision with `capExemption: null` and clear `drain`. Set `drain` again after such an edit. The capabilities report includes the machine limit and its derivation. The reported fleet sum includes recently observed machines and is informational.
 
-The server tunes the per-repository implementation cap from yesterday's `waitForTurn` counts and the day's fewest free check slots. Linked machines publish their counts in `orchestrator_capabilities`. The server keeps the result in `repo-cap-tuning.json` in its state directory. Each machine first adopts the newest decision a linked machine published (the lower cap for the same day), so machines that skipped days do not drift apart.
+In shadow mode (`T3CODE_IMPLEMENTATION_ADMISSION=shadow`), the server tunes the per-repository implementation cap from yesterday's `waitForTurn` counts and the day's fewest free check slots. Linked machines publish their counts in `orchestrator_capabilities`. The server keeps the result in `repo-cap-tuning.json` in its state directory. Each machine first adopts the newest decision a linked machine published (the lower cap for the same day), so machines that skipped days do not drift apart.
 
 The tuner waits for a successful link listing and fresh capacity samples from all linked machines before updating the daily minimum or deciding a cap.
 If a machine cannot read its landing history, the tuner leaves the day open and retries on a later check.
@@ -249,13 +259,9 @@ It makes one decision per completed UTC day and keeps the automatic cap between 
 It pools the machines' landing wait counts at each threshold. A median wait under 2 minutes, with at least 4 free check slots at every sample that day, raises the cap by two. A wait under 10 minutes with at least 2 free slots at every sample raises it by one when the two-slot criteria are unmet. A median wait over 60 minutes lowers the cap by two, and a wait over 30 minutes through 60 minutes lowers it by one.
 
 Both modes apply the machine seat limit, including to projects without a Git repository.
-The staged rollout changes which repository gate applies to ordinary writers.
-Before switching from the fleet cap to the health of main, confirm the server writes shadow decisions and record the first timestamp.
-Run a 24-hour shadow smoke check. Replay the preceding seven days using [Repository capacity replay](#repository-capacity-replay) and the landing journal.
-Compare refusals under both repository gates, review memory pressure, and verify that reviews and continuations can drain a full buffer.
-Set `T3CODE_IMPLEMENTATION_ADMISSION=enforce` on the server first. Observe the change for 48 hours before enabling it on workstations.
-Check for out-of-memory errors, a gate p95 within 15% of baseline, and any increase in conflict retries.
-To restore the fleet cap, unset the switch and restart the server. The machine seat limit still applies.
+Enforce mode is the default and gates ordinary writers on the health of `main` rather than the legacy fleet-wide repository cap.
+Check `repo-admission-decisions.ndjson` for gate refusals, memory state, and gate evaluation latency, and check server logs and landing metrics for out-of-memory errors or conflict retries.
+To restore the legacy fleet cap, set `T3CODE_IMPLEMENTATION_ADMISSION=shadow` and restart the server. The machine seat limit still applies.
 
 ## Repository capacity replay
 

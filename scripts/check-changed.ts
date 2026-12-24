@@ -37,6 +37,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
+import * as NodeUtil from "node:util";
 import { readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
@@ -75,6 +76,7 @@ import { checkNodeRuntime } from "../.github/scripts/check-node-runtime.cjs";
 import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
 import { awakeNow } from "../.github/scripts/awake-clock.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
+import { changedWebScenarios, isComparedForScenarios } from "./lib/changed-scenarios.ts";
 import {
   isRepositoryCommandManifest,
   isRepositoryCommandSource,
@@ -1264,6 +1266,16 @@ const PHONE_CLIENT_WIRE_PATH =
   /^(packages\/(contracts|client-runtime)\/(src|fixtures)\/|apps\/server\/src\/(ws|orchestration-v2\/Orchestrator)\.ts$)/;
 // Directories `scripts/i18n-catalog.ts` reads messages from.
 const TRANSLATED_SOURCE = /^(apps\/(web|mobile|desktop)|packages\/(client-runtime|shared))\/src\//;
+export const shouldCheckTranslations = (files: ReadonlyArray<string>): boolean =>
+  files.some((file) => CODE.test(file) && TRANSLATED_SOURCE.test(file));
+export const translationsStepArgs = (base: string): Array<string> => [
+  "exec",
+  "node",
+  "scripts/i18n-catalog.ts",
+  "check",
+  "--check-scenario-labels",
+  base,
+];
 // The render scenarios mount most of the web client, so any of its source or the harness can move a budget.
 const RENDER_BUDGET_SECONDS = 600;
 const RENDER_BUDGET_INPUT =
@@ -1307,6 +1319,7 @@ const BROWSER_TEST = /^apps[/\\]([^/\\]+)[/\\].*\.browser\.test\.tsx?$/;
 const CHROMIUM_INSTALLERS = [
   ["web", "apps/web/node_modules/playwright/cli.js"],
   ["server", "apps/server/node_modules/playwright-core/cli.js"],
+  ["scenarios", "scripts/node_modules/playwright-core/cli.js"],
 ] as const;
 export const splitTests = (tests: Iterable<string>) => {
   const all = [...tests];
@@ -1668,6 +1681,7 @@ export const uncachedTests = [
   "scripts/install.test.ts",
   // On macOS the file tracker runs every bash and sh as Vite+'s bundled Oils osh,
   // which refuses bash's own flags such as --noprofile.
+  "apps/server/src/peer/ThreadIntent.test.ts",
   "apps/server/src/project/ProjectSetupScriptRunner.test.ts",
   "packages/ssh/src/tunnel.test.ts",
   "scripts/release-desktop-workflow.test.ts",
@@ -1930,6 +1944,12 @@ export const makeScopedTempDir = (
   Effect.acquireRelease(
     fs.makeTempDirectory({ prefix, ...(directory !== undefined ? { directory } : {}) }),
     (created) => removeTempDirectory(created, platform),
+  ).pipe(
+    // On macOS a new file takes its folder's group, and an account that is not in /tmp's group can
+    // neither keep a setgid bit on such a file nor give a file back to that group.
+    Effect.tap((created) =>
+      platform === "darwin" ? fs.chown(created, -1, NodeOS.userInfo().gid) : Effect.void,
+    ),
   );
 
 export const spawnVpIsolated = (
@@ -2137,6 +2157,95 @@ export const suiteSteps = (
     slowTest: true,
   }));
 
+const LISTED_SCENARIOS = 10;
+
+const NOTHING_RUNNABLE =
+  /NO_TESTS \(collection\)\n\d+ tests were collected but none is runnable: ([^;\n]+);/u;
+const SKIPPED_SCENARIOS = /^\d+ skipped with test\.skip$/u;
+const UNSELECTED_SCENARIOS = /^\d+ file not selected by a positional argument$/u;
+
+/**
+ * Whether e2e ran nothing only because each selected scenario is skipped on this system, as one that
+ * needs Linux is on a Mac. `--pass-with-no-tests` would also pass a path that names no scenario.
+ * In a terminal the output has colors between the words.
+ */
+const allSkippedHere = (output: string) => {
+  const reasons =
+    NOTHING_RUNNABLE.exec(NodeUtil.stripVTControlCharacters(output))?.[1]?.split(", ") ?? [];
+  return (
+    reasons.some((reason) => SKIPPED_SCENARIOS.test(reason)) &&
+    reasons.every((reason) => SKIPPED_SCENARIOS.test(reason) || UNSELECTED_SCENARIOS.test(reason))
+  );
+};
+
+/**
+ * The step that runs a change's web scenarios. They run on macOS and Linux only, so on Windows there
+ * is none and `skipped` says what the daily run is left with. scripts/e2e.config.ts limits the app's
+ * start and each attempt, and `timeoutSeconds` the whole step.
+ */
+export const webScenarioSteps = (
+  scenarios: ReturnType<typeof changedWebScenarios>,
+  platform: string,
+  timeoutSeconds: number,
+  run: (
+    args: ReadonlyArray<string>,
+    collect: (chunk: string) => void,
+  ) => ReturnType<Step<never>["run"]>,
+): { readonly steps: Array<Step<never>>; readonly skipped: Array<string> } => {
+  const files = scenarios.run.map(({ file }) => file);
+  if (files.length === 0) return { steps: [], skipped: [] };
+  const listed = (names: ReadonlyArray<string>) =>
+    names.length > LISTED_SCENARIOS
+      ? `${names.slice(0, LISTED_SCENARIOS).join(", ")} and ${names.length - LISTED_SCENARIOS} more`
+      : names.join(", ");
+  if (platform === "win32") {
+    const skipped = listed([...files, ...scenarios.left]);
+    return { steps: [], skipped: [`web scenarios skipped on Windows: ${skipped}`] };
+  }
+  const note = scenarios.run.map(({ file, reason }) => `${file}: ${reason}`);
+  if (scenarios.left.length > 0) {
+    note.push(`left to the daily run, past the limit: ${listed(scenarios.left)}`);
+  }
+  const args = [
+    "run",
+    "--filter",
+    "@t3tools/scripts",
+    "scenarios",
+    "--target=web",
+    "--retries=1",
+    "--video=retain-on-failure",
+    "--trace=retain-on-failure",
+    ...files.map((file) => file.replace(/^scripts\//, "")),
+  ];
+  return {
+    steps: [
+      {
+        name: `web scenarios (${files.length} files)`,
+        run: (_slots, collect) =>
+          run(args, collect).pipe(
+            Effect.map((result) =>
+              // Linux runs every scenario, so one skipped there is a mistake.
+              !result.ok && platform !== "linux" && allSkippedHere(result.output)
+                ? {
+                    ...result,
+                    ok: true,
+                    note: [
+                      ...note,
+                      `nothing ran: every selected scenario is skipped on ${platform}`,
+                    ],
+                  }
+                : { ...result, note },
+            ),
+          ),
+        serial: true,
+        slowTest: true,
+        timeoutSeconds,
+      },
+    ],
+    skipped: [],
+  };
+};
+
 // Without -z, Git quotes a path that holds a quote, backslash, control or non-ASCII character.
 const gitNames = (root: string, objects: string, args: ReadonlyArray<string>) =>
   Effect.flatMap(
@@ -2147,7 +2256,7 @@ const gitNames = (root: string, objects: string, args: ReadonlyArray<string>) =>
 // Cached passes key on the files tests read, which leave out modes, link targets and gitlink
 // commits. Git's modes leave out the execute bits of files it trusts the index for, of symlinks it
 // checks out as files, and of files in embedded repositories, so also key on the on-disk execute
-// bits and access of every file outside .git and installed node_modules.
+// bits and access of every file outside .git, .t3 and installed node_modules.
 export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (input: {
   readonly root: string;
   readonly objects: string;
@@ -2206,6 +2315,8 @@ export const checkoutState = Effect.fn("checkChanged.checkoutState")(function* (
     "--others",
     "--",
     ":(exclude,glob)**/node_modules/**",
+    // A dev server's home: its agents write and delete programs there while tests run.
+    ":(exclude,glob).t3/**",
   ]);
   const listed = new Set([...(yield* names(["ls-files", "-z"])), ...others].filter(Boolean));
   yield* Effect.try({
@@ -2430,7 +2541,13 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     Option.none(),
     "CHECK_CHANGED_TEST_STEP_MAX",
   );
-  const testStepMaxSeconds = Option.getOrElse(testStepBudget, () => TEST_STEP_MAX_SECONDS);
+  // For a step whose length its number of files does not tell: a whole suite, or the web scenarios.
+  const testStepMaxSeconds = testStepTimeoutSeconds(
+    Number.POSITIVE_INFINITY,
+    timeoutSeconds,
+    explicitTimeout,
+    testStepBudget,
+  );
 
   if (input.suites.length > 0) {
     for (const directory of input.suites) {
@@ -2460,7 +2577,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       {
         concurrency,
         ...workerOptions,
-        timeoutSeconds: explicitTimeout ? timeoutSeconds : testStepMaxSeconds,
+        timeoutSeconds: testStepMaxSeconds,
         slotDirectory: yield* hostBudgetDirectory(),
         landing,
         failFast,
@@ -2879,8 +2996,25 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     );
   }
 
+  const scenarioTextsBefore = yield* Effect.forEach(
+    files.filter(isComparedForScenarios),
+    (file) => baseText(file).pipe(Effect.map((text) => [file, text] as const)),
+    { concurrency: 8 },
+  );
+  const scenarios = webScenarioSteps(
+    changedWebScenarios({
+      changed: files,
+      before: new Map(scenarioTextsBefore),
+      after: contents,
+    }),
+    platform,
+    testStepMaxSeconds,
+    (args, collect) => vp(args, root, collect),
+  );
+
   // Web and server can pin different Chromium builds. Use each selected app's Playwright CLI.
   const browserApps = new Set(vitestTests.map((file) => BROWSER_TEST.exec(file)?.[1]));
+  if (scenarios.steps.length > 0) browserApps.add("scenarios");
   if (files.some(movesRenderBudget)) browserApps.add("web");
   for (const [app, cli] of CHROMIUM_INSTALLERS) {
     if (!browserApps.has(app)) continue;
@@ -3162,8 +3296,8 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     ...(present.includes("docs/operations/development.md")
       ? [command("doc lines", ["exec", "node", ".github/scripts/doc-lines.cjs"])]
       : []),
-    ...(code.some((file) => TRANSLATED_SOURCE.test(file))
-      ? [command("translations", ["run", "i18n:check"])]
+    ...(shouldCheckTranslations(files)
+      ? [command("translations", translationsStepArgs(base))]
       : []),
     ...(runKnip
       ? knipPasses.map((args, index) => command(`knip ${index + 1}/${knipPasses.length}`, args))
@@ -3216,6 +3350,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
           },
         ]
       : []),
+    ...scenarios.steps,
     ...batched(
       compilerApps.flatMap((app) => app.pattern),
       (batch, part) => ({
@@ -3295,6 +3430,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   if (ciOnly.length > 0) summary.push(`  CI also runs: ${ciOnly.join(", ")}`);
   if (!runPatchCheck) summary.push("  unused patch check skipped: no dependency files changed");
   if (!runKnip) summary.push("  knip skipped: no code or manifest changed");
+  summary.push(...scenarios.skipped.map((line) => `  ${line}`));
   const waitedMs = metrics.slotWaitMs();
   const slotWaitLine = waitedMs >= 50 ? `  slot wait: ${(waitedMs / 1000).toFixed(1)}s` : undefined;
   // A test run keeps the version of each file it loaded first, so its result

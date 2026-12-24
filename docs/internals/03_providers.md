@@ -85,6 +85,13 @@ and permission claims match what the protocol can enforce.
 - **Health checks must stay passive.** Background status and model probes must never open a session
   that starts MCP servers, runs hooks, or launches a login flow. Reserve heavier probes for explicit
   refresh or setup.
+- **A Codex process that will soon stop must not sync plugins.** Codex downloads the account's
+  plugins at launch whenever plugins are on, and one stopped midway leaves its unpacked files behind
+  for good. Turning plugins off also hides their skills, and signing the process out hides the
+  downloaded ones and makes Codex clone a public marketplace instead. So skill reads launch Codex in
+  a folder whose own config turns plugins off, and ask it about the user's folder, which keeps them.
+  The skill list also shows a downloaded plugin that the account has turned off: Codex keeps that
+  switch only in the memory of a process that syncs. A chat still skips the plugin.
 - **Updates run only through a provably owning installer.** Prove ownership from the resolved
   executable path (or use a self-updater that checks its own install); leave ambiguous, pinned, or
   read-only installs (such as Nix) manual-only.
@@ -232,6 +239,14 @@ or DNS outage; that payload is degraded rather than an authoritative empty catal
 retains cached models, learned thinking levels, and runtime modes under `status: "warning"` across
 local health checks until a non-empty catalog arrives (only sign-out, disable, or uninstall clears them).
 See [profile isolation](../../apps/server/src/provider/antigravityAuthSupport.ts).
+
+"Antigravity model request stalled with no stream progress" names a symptom: the prompt was silent for
+the stall limit. Look for the cause in the session's own log, the SQLite file
+`antigravity-acp/conversations/<session>.db` in the instance's account profile. Open it read-only and
+read the last rows of its `steps` table, whose payloads are protobuf with readable strings. A
+`step_type` 17 row holding `502 Bad Gateway` and `model is currently unreachable` means the agent could
+not reach Google (an outage there, or this machine's connection), not a fault in the adapter.
+See [the step types](../../apps/server/src/provider/acp/AntigravityTurnOutcome.ts).
 
 ## Provider updates run only through the owning installer
 

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vite-plus/test";
 import type { NavigationState } from "@react-navigation/native";
 
+import { activateLanguage } from "@t3tools/shared/i18n";
+
 import type { RecentThreadShortcut } from "../../persistence/imperative";
 import {
   activeThreadRef,
@@ -28,6 +30,14 @@ describe("withRecentThreadShortcut", () => {
     const next = withRecentThreadShortcut(current, thread("a", ""));
     expect(next).toBe(current);
   });
+
+  it("keeps a side chat's stored name, and notices when its flag arrives", () => {
+    const sideChat = { ...thread("a", "Side chat"), sideChat: true };
+    const next = withRecentThreadShortcut([thread("a", "Side chat")], sideChat);
+    expect(next).toEqual([sideChat]);
+    expect(withRecentThreadShortcut(next, sideChat)).toBe(next);
+    expect(withRecentThreadShortcut(next, thread("a", ""))).toBe(next);
+  });
 });
 
 describe("buildShortcutActions", () => {
@@ -37,6 +47,21 @@ describe("buildShortcutActions", () => {
     ]);
     expect(actions[2]?.params?.href).toBe("/threads/env%201/thread%2F2");
     expect(actions[2]?.title).toBe("Spaced out");
+  });
+
+  it("names a side chat in the language on screen each time it publishes", () => {
+    const recents = [{ ...thread("a", "Side chat"), sideChat: true }];
+    expect(buildShortcutActions(recents)[2]?.title).toBe("Side chat");
+    activateLanguage({
+      language: "uk",
+      formattingLocale: "uk-UA",
+      catalog: { "Side chat": "Бічний чат" },
+    });
+    using _english = {
+      [Symbol.dispose]: () =>
+        activateLanguage({ language: "en", formattingLocale: undefined, catalog: {} }),
+    };
+    expect(buildShortcutActions(recents)[2]?.title).toBe("Бічний чат");
   });
 
   it("offers New task and Needs you before two recent threads, so launchers show all four", () => {

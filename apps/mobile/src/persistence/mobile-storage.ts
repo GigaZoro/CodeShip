@@ -56,7 +56,9 @@ export interface AgentAwarenessRegistrationRecord {
 export interface RecentThreadShortcut {
   readonly environmentId: string;
   readonly threadId: string;
+  /** The stored name; the launcher shows a side chat's in the language on screen. */
   readonly title: string;
+  readonly sideChat?: boolean;
 }
 
 export class MobileStorage extends Context.Service<

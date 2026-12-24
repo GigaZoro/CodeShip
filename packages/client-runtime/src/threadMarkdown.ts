@@ -17,6 +17,7 @@ import {
   standaloneMarkdown,
 } from "@t3tools/shared/markdownStandalone";
 
+import { isBackgroundCommand } from "./state/subagentDisplay.ts";
 import { resolveWorkflowOpening } from "./state/subagentRuntime.ts";
 import { turnItemIsRunStartDetail } from "./state/turnItemPresentation.ts";
 import { resolveUserMessagePresentation } from "./userMessage.ts";
@@ -76,13 +77,15 @@ function editedFiles(item: Extract<OrchestrationV2TurnItem, { readonly type: "fi
     .join(", ");
 }
 
+function ranCommand(command: string): string | null {
+  return command.trim() === "" ? null : t("Ran {command}", { command: inlineCode(command) });
+}
+
 function toolLine(item: OrchestrationV2TurnItem): string | null {
   const line = (() => {
     switch (item.type) {
       case "command_execution":
-        return item.input.trim() === ""
-          ? null
-          : t("Ran {command}", { command: inlineCode(item.input) });
+        return ranCommand(item.input);
       case "file_change":
         return t("Edited {file}", { file: editedFiles(item) });
       case "file_search":
@@ -102,6 +105,8 @@ function toolLine(item: OrchestrationV2TurnItem): string | null {
           ? null
           : t("Used tool {tool}", { tool: inlineCode(item.toolName) });
       case "subagent": {
+        if (item.command !== undefined && isBackgroundCommand(item))
+          return ranCommand(item.command.command);
         const task = (item.title ?? "").trim() === "" ? item.prompt : (item.title ?? "");
         return task.trim() === ""
           ? null
@@ -112,7 +117,14 @@ function toolLine(item: OrchestrationV2TurnItem): string | null {
     }
   })();
   if (line === null) return null;
-  return toolFailed(item) ? t("{line} (failed)", { line }) : line;
+  if (toolFailed(item)) return t("{line} (failed)", { line });
+  // A declined request or a stopped turn leaves the tool's work undone.
+  if (item.status === "cancelled" || item.status === "interrupted") {
+    return t("{line} (stopped)", { line });
+  }
+  return item.status === "pending" || item.status === "running" || item.status === "waiting"
+    ? t("{line} (not finished)", { line })
+    : line;
 }
 
 /**

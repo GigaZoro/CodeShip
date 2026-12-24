@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { t, msg, tn } from "~/i18n";
 import {
   THREAD_LIST_STATUS_LABELS,
@@ -2200,8 +2201,11 @@ export default function Sidebar({
         : null,
     },
   });
-  const chatFamilyFocusTitle = chatFamilyFiltered
-    ? (threads.find((thread) => threadShellKey(thread) === chatFamilyFocus?.focusKey)?.title ?? "")
+  const chatFamilyFocusThread = chatFamilyFiltered
+    ? threads.find((thread) => threadShellKey(thread) === chatFamilyFocus?.focusKey)
+    : undefined;
+  const chatFamilyFocusTitle = chatFamilyFocusThread
+    ? threadDisplayTitle(chatFamilyFocusThread)
     : "";
   const away = useAway();
   const awaySummary =
@@ -3163,7 +3167,8 @@ export default function Sidebar({
     restoreDragScroll();
     const threads = contextDragThreads();
     const threadRef = parseScopedThreadKey(contextDragKeyRef.current ?? "");
-    const title = (threadRef && readThreadShell(threadRef)?.title.trim()) || t("Thread");
+    const thread = threadRef && readThreadShell(threadRef);
+    const title = (thread && threadDisplayTitle(thread).trim()) || t("Thread");
     moveThreadContextDragGhost(point, { title, count: threads.length });
     return true;
   };
@@ -4360,7 +4365,7 @@ export default function Sidebar({
               toastManager.add({
                 type: "success",
                 title: t("Project created"),
-                description: thread.title,
+                description: threadDisplayTitle(thread),
               });
             } else if (!isAtomCommandInterrupted(result)) {
               const error = squashAtomCommandFailure(result);
@@ -4441,7 +4446,7 @@ export default function Sidebar({
           case "archive":
             await archiveThreadWithConfirm({
               threadRef,
-              title: thread.title,
+              title: threadDisplayTitle(thread),
               confirm: confirmThreadArchive,
               archiveThread,
             });
@@ -4451,7 +4456,7 @@ export default function Sidebar({
               const confirmed = await settlePromise(() =>
                 api.dialogs.confirm(
                   [
-                    t('Delete thread "{title}"?', { title: thread.title }),
+                    t('Delete thread "{title}"?', { title: threadDisplayTitle(thread) }),
                     t("This permanently clears conversation history for this thread."),
                   ].join("\n"),
                   { variant: "destructive" },
@@ -4799,6 +4804,7 @@ export default function Sidebar({
                   </ComboboxTrigger>
                   {/* Refocusing the trigger after a pointer close shows its focus ring and opens its tooltip. */}
                   <ComboboxPopup
+                    aria-label={t("Filter threads by project")}
                     align="start"
                     collisionAvoidance={{ side: "flip", align: "shift" }}
                     className="w-[min(18rem,var(--available-width))] overflow-hidden"

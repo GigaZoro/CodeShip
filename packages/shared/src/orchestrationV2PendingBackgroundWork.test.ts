@@ -8,6 +8,7 @@ import {
   deriveUndeliveredDelegatedResults,
   isRunningChildThread,
   monitorHoldsWakeCompletion,
+  threadWorkMayContinue,
   UNDELIVERED_RESULTS_SAMPLE_LIMIT,
 } from "./orchestrationV2PendingBackgroundWork.ts";
 
@@ -796,5 +797,71 @@ describe("derivePendingBackgroundWork kinds", () => {
         }),
       ).toBeUndefined();
     }
+  });
+});
+
+describe("threadWorkMayContinue", () => {
+  const nowMs = Date.parse("2026-12-22T12:00:00.000Z");
+  const ended = {
+    archivedAt: null,
+    deletedAt: null,
+    status: "completed",
+    pendingRuntimeRequest: null,
+    pendingBackgroundTasks: [],
+  } as const;
+  const failed = { ...ended, status: "failed" } as const;
+  const running = {
+    origin: "app_owned",
+    status: "running",
+    updatedAt: DateTime.makeUnsafe(nowMs - 60 * 60 * 1_000),
+  } as const;
+  const landed = (minutesAgo: number) =>
+    ({
+      ...running,
+      status: "completed",
+      completionDelivery: { state: "pending", observedByRunId: null },
+      updatedAt: DateTime.makeUnsafe(nowMs - minutesAgo * 60 * 1_000),
+    }) as const;
+
+  it.each([
+    ["an ended run", ended, [], false],
+    ["a running run", { ...ended, status: "running" }, [], true],
+    ["an ended run with a running task", ended, [running], true],
+    ["a failed run with a running task", failed, [running], true],
+    [
+      "a failed run with a subagent inside its provider's session",
+      { ...failed, pendingBackgroundTasks: [{ kind: "subagent" }] },
+      [{ ...running, origin: "provider_native" }],
+      false,
+    ],
+    [
+      "an ended run with a subagent inside its provider's session",
+      { ...ended, pendingBackgroundTasks: [{ kind: "subagent" }] },
+      [{ ...running, origin: "provider_native" }],
+      true,
+    ],
+    ["an ended run whose result is on its way", ended, [landed(1)], true],
+    ["a failed run whose result is on its way", failed, [landed(1)], true],
+    ["a result that never arrived", ended, [landed(11)], false],
+    [
+      "a card left for the user",
+      { ...ended, pendingRuntimeRequest: { kind: "user_input", blocking: true } },
+      [],
+      false,
+    ],
+    [
+      "a pull request watch",
+      { ...ended, pendingBackgroundTasks: [{ kind: "monitor", awaited: true }] },
+      [],
+      false,
+    ],
+    [
+      "an archived chat with a running task",
+      { ...ended, archivedAt: "2026-12-22T00:00:00.000Z" },
+      [running],
+      false,
+    ],
+  ] as const)("%s", (_name, thread, tasks, expected) => {
+    expect(threadWorkMayContinue(thread, tasks, nowMs)).toBe(expected);
   });
 });

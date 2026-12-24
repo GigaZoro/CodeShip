@@ -9,6 +9,7 @@ import {
   type ScheduledTaskRunCheck,
   ScheduledTaskUpsertInput,
 } from "@t3tools/contracts/scheduledTask";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -31,12 +32,15 @@ import * as ThreadManagementService from "../orchestration-v2/ThreadManagementSe
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
+import * as RepoSlotReservations from "../peer/RepoSlotReservations.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
 import { ServerActivation } from "../serverActivation.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
@@ -45,6 +49,7 @@ import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 import {
   HERE_ENVIRONMENT_ID,
   layerSharedTaskDependencies,
+  finishedRuns,
   type TestSharedProject,
 } from "./sharedTaskTestLayers.ts";
 
@@ -156,6 +161,7 @@ const withService = <A, E>(
     readonly asleep?: Ref.Ref<boolean>;
     readonly threadManagement?: Partial<ThreadManagementService.ThreadManagementService["Service"]>;
     readonly repoAdmission?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>;
+    readonly memory?: Layer.Layer<MemoryAdmission.MemoryAdmission>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -173,7 +179,7 @@ const withService = <A, E>(
             : extras.asleep === undefined
               ? Scheduler.layer
               : layerSleepingScheduler(extras.asleep),
-          MemoryAdmission.layerTest(),
+          extras.memory ?? MemoryAdmission.layerTest(),
           ManagedPolicy.layerTest(),
           layerSharedTaskDependencies(projects, extras.peerCheck, extras.runConditionCheck),
           Layer.mock(ThreadLaunchService.ThreadLaunchService)(
@@ -1365,6 +1371,7 @@ const runScenario = <A, E>(
   checkAnswer: ScheduledTaskRunCheck = { outcome: "run", failure: null, exitCode: 0, detail: null },
   threadManagement?: Partial<ThreadManagementService.ThreadManagementService["Service"]>,
   repoAdmission?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>,
+  memory?: Layer.Layer<MemoryAdmission.MemoryAdmission>,
 ) =>
   Effect.gen(function* () {
     const launches = yield* Queue.unbounded<unknown>();
@@ -1467,6 +1474,7 @@ const runScenario = <A, E>(
             }),
         ...(threadManagement === undefined ? {} : { threadManagement }),
         ...(repoAdmission === undefined ? {} : { repoAdmission }),
+        ...(memory === undefined ? {} : { memory }),
       },
     );
   });
@@ -2139,52 +2147,62 @@ it.effect(
     ),
 );
 
+/** Asks peers the real way: each lists the task with these fields, or is off, and grants any claim. */
+const linkedPeersListing = (
+  taskOn: (environmentId: string) => Record<string, unknown> | null,
+): Layer.Layer<SharedTaskPeerCheck.SharedTaskPeerCheck> => {
+  const off = Effect.fail(
+    new OrchestratorMcpFailure({ code: "orchestration_error", message: "It is off." }),
+  );
+  return SharedTaskPeerCheck.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.mock(PeerLinks.PeerLinks)({
+          enabled: Effect.succeed(true),
+          listStored: Effect.succeed([]),
+          get: (environmentId) =>
+            Effect.succeedSome({
+              environmentId,
+              expiresAt: DateTime.makeUnsafe("2100-01-01T00:00:00Z"),
+            } as never),
+        }),
+        Layer.mock(PeerMcpClient.PeerMcpClient)({
+          call: ({ environmentId }) => {
+            const task = taskOn(environmentId);
+            return task === null
+              ? off
+              : (Effect.succeed({
+                  tasks: [{ scheduledTaskId: "scheduled-task:shared", ...task }],
+                  claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
+                }) as never);
+          },
+          callIfAvailable: ({ environmentId, arguments: args }) =>
+            taskOn(environmentId) === null
+              ? off
+              : (Effect.succeedSome({ holder: (args as { holder: string }).holder }) as never),
+        }),
+      ),
+    ),
+  );
+};
+
 // With the first machine off, the third took the occurrence before over late and is still running
 // it when this one comes due: its run started inside this occurrence's window, but is not this one's.
 it.effect("a late takeover of the occurrence before does not count as this occurrence's run", () =>
   Effect.gen(function* () {
     const launches = yield* Queue.unbounded<unknown>();
     const activated = yield* Deferred.make<void>();
-    const off = Effect.fail(
-      new OrchestratorMcpFailure({ code: "orchestration_error", message: "It is off." }),
-    );
-    const peerCheck = SharedTaskPeerCheck.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          Layer.mock(PeerLinks.PeerLinks)({
-            enabled: Effect.succeed(true),
-            listStored: Effect.succeed([]),
-            get: (environmentId) =>
-              Effect.succeedSome({
-                environmentId,
-                expiresAt: DateTime.makeUnsafe("2100-01-01T00:00:00Z"),
-              } as never),
-          }),
-          Layer.mock(PeerMcpClient.PeerMcpClient)({
-            call: ({ environmentId }) =>
-              environmentId === OTHER
-                ? off
-                : (Effect.succeed({
-                    tasks: [
-                      {
-                        scheduledTaskId: "scheduled-task:shared",
-                        lastRun: {
-                          at: iso(DUE - 10 * MINUTE_MS),
-                          // Still working, it would hold this occurrence back instead.
-                          outcome: "completed",
-                          occurrence: iso(DUE - HOUR_MS),
-                        },
-                      },
-                    ],
-                    claimProtocol: SCHEDULED_TASK_CLAIM_PROTOCOL,
-                  }) as never),
-            callIfAvailable: ({ environmentId, arguments: args }) =>
-              environmentId === OTHER
-                ? off
-                : (Effect.succeedSome({ holder: (args as { holder: string }).holder }) as never),
-          }),
-        ),
-      ),
+    const peerCheck = linkedPeersListing((environmentId) =>
+      environmentId === OTHER
+        ? null
+        : {
+            lastRun: {
+              at: iso(DUE - 10 * MINUTE_MS),
+              // Still working, it would hold this occurrence back instead.
+              outcome: "completed",
+              occurrence: iso(DUE - HOUR_MS),
+            },
+          },
     );
     yield* withService(
       (service, sql) =>
@@ -2217,6 +2235,53 @@ it.effect("a late takeover of the occurrence before does not count as this occur
   }),
 );
 
+it.effect.each([
+  { name: "only holds its run, so this one takes the turn", heldRuns: 1, takes: true },
+  { name: "still works on its run, so this one leaves the turn", heldRuns: 0, takes: false },
+])("a one-machine task whose other machine $name", ({ heldRuns, takes }) =>
+  Effect.gen(function* () {
+    const launches = yield* Queue.unbounded<unknown>();
+    const activated = yield* Deferred.make<void>();
+    yield* withService(
+      (service, sql) =>
+        Effect.gen(function* () {
+          yield* service.upsert(
+            upsertInput({
+              shared: oneMachineShared([HERE_ENVIRONMENT_ID, OTHER]),
+              schedule: { type: "interval", everyMs: HOUR_MS },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const scenario = { sql, ...(yield* watchTicks(service, activated)) };
+          if (takes) {
+            yield* scenario.tick(DUE + 1_000);
+            yield* Queue.take(launches);
+            return;
+          }
+          yield* fireWhenDue(scenario);
+          expect(yield* Queue.size(launches)).toBe(0);
+          const { runs } = yield* service.listRuns({ id: SHARED_TASK_ID });
+          expect(runs).toMatchObject([{ outcome: "skipped", skipReason: "live_run_limit" }]);
+        }).pipe(Effect.scoped),
+      [repoProject, plainProject],
+      {
+        peerCheck: linkedPeersListing(() => ({
+          lastRun: {
+            at: iso(DUE - HOUR_MS),
+            outcome: "working",
+            occurrence: iso(DUE - HOUR_MS),
+          },
+          liveRuns: 1,
+          heldRuns,
+        })),
+        activation: Deferred.await(activated),
+        launch: (input) =>
+          Queue.offer(launches, input).pipe(Effect.as({ threadId: "thread-1" } as never)),
+      },
+    );
+  }),
+);
+
 const OUT_OF_USAGE = Layer.mock(AccountRouting.AccountRouting)({
   scheduledRunBlock: () =>
     Effect.succeed({
@@ -2232,7 +2297,7 @@ const movedOn = (scenario: {
 }) =>
   scenario.service.subscribeList().pipe(
     Stream.filter(({ tasks }) =>
-      tasks.some((task) => task.nextRunAt === iso(DUE + HOUR_MS) && task.runCheckStartedAt == null),
+      tasks.some((task) => task.nextRunAt !== iso(DUE) && task.runCheckStartedAt == null),
     ),
     Stream.runHead,
     Effect.forkChild,
@@ -2289,9 +2354,15 @@ it.effect(
     }).pipe(Effect.provide(OUT_OF_USAGE)),
 );
 
-it.effect(
-  "a machine out of usage whose check found work gives the claimed occurrence up to the next machine",
-  () =>
+const memoryPressure = (pressure: "warn" | "critical") =>
+  MemoryAdmission.layerTest({ kind: "pressure", totalBytes: 24 * 1024 ** 3, pressure });
+
+it.effect.each([
+  { short: "usage", skipReason: "usage_limited", accounts: OUT_OF_USAGE, memory: undefined },
+  { short: "memory", skipReason: "memory", accounts: Layer.empty, memory: memoryPressure("warn") },
+])(
+  "a machine short of $short whose check found work gives the claimed occurrence up to the next machine",
+  ({ skipReason, accounts, memory }) =>
     Effect.gen(function* () {
       const checks = yield* Ref.make(0);
       yield* runScenario(
@@ -2306,7 +2377,7 @@ it.effect(
             expect(runs).toEqual([
               expect.objectContaining({
                 outcome: "skipped",
-                skipReason: "usage_limited",
+                skipReason,
                 check: expect.objectContaining({ outcome: "run" }),
               }),
             ]);
@@ -2322,12 +2393,85 @@ it.effect(
                 by: OTHER as never,
               }),
             ).toBe(OTHER);
+            expect(yield* Ref.get(checks)).toBe(1);
             expect(yield* Queue.size(scenario.launches)).toBe(0);
           }),
         { type: "interval", everyMs: HOUR_MS },
         checks,
+        undefined,
+        undefined,
+        undefined,
+        memory,
       );
-    }).pipe(Effect.provide(OUT_OF_USAGE)),
+    }).pipe(Effect.provide(accounts)),
+);
+
+it.effect("a machine short of memory still runs a task's check, which settles the occurrence", () =>
+  Effect.gen(function* () {
+    const checks = yield* Ref.make(0);
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          const done = yield* movedOn(scenario);
+          yield* scenario.tick(DUE + 1_000);
+          yield* Fiber.join(done);
+          const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+          expect(runs).toMatchObject([
+            { outcome: "skipped", skipReason: "no_work", check: { detail: "Repaired" } },
+          ]);
+          expect(yield* Ref.get(checks)).toBe(1);
+          expect(
+            yield* scenario.service.claimOccurrence({
+              taskId: SHARED_TASK_ID,
+              occurrence: iso(DUE),
+              holder: OTHER as never,
+              replaces: HERE_ENVIRONMENT_ID,
+              by: OTHER as never,
+            }),
+          ).toBe(HERE_ENVIRONMENT_ID);
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+        }),
+      { type: "interval", everyMs: HOUR_MS },
+      checks,
+      { outcome: "skip", failure: null, exitCode: 10, detail: "Repaired" },
+      undefined,
+      undefined,
+      memoryPressure("warn"),
+    );
+  }),
+);
+
+it.effect.each([
+  { refused: "a check at critical pressure", pressure: "critical", hasCheck: true },
+  { refused: "a task without a check at a pressure warning", pressure: "warn", hasCheck: false },
+] as const)("a machine short of memory claims nothing for $refused", ({ pressure, hasCheck }) =>
+  Effect.gen(function* () {
+    const checks = yield* Ref.make(0);
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          const done = yield* movedOn(scenario);
+          yield* scenario.tick(DUE + 1_000);
+          yield* Fiber.join(done);
+          const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+          expect(runs).toMatchObject([{ outcome: "skipped", skipReason: "memory" }]);
+          expect(yield* Ref.get(checks)).toBe(0);
+          expect(yield* Ref.get(scenario.peerClaims)).toEqual([]);
+          expect(yield* claimsOf(scenario.sql)).toEqual([]);
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+        }),
+      { type: "interval", everyMs: HOUR_MS },
+      hasCheck ? checks : undefined,
+      undefined,
+      undefined,
+      undefined,
+      memoryPressure(pressure),
+    );
+  }),
 );
 
 it.effect(
@@ -2381,6 +2525,164 @@ it.effect(
         ),
       );
     }),
+);
+
+const admissionUntil = (
+  refuses: Ref.Ref<boolean>,
+  refusal: Partial<RepoConcurrencyAdmission.RepoConcurrencyDecision>,
+) =>
+  RepoConcurrencyAdmission.layerTest(() =>
+    Ref.get(refuses).pipe(
+      Effect.map((refused) => ({
+        allowed: !refused,
+        activeCount: 0,
+        requestedCount: 1,
+        limit: 4,
+        repoKey: "github.com/acme/repo",
+        breakdown: [],
+        ...(refused ? refusal : {}),
+      })),
+    ),
+  );
+
+it.effect.each([
+  {
+    reason: "memory" as const,
+    refusal: {
+      memoryShortage: {
+        kind: "pressure",
+        totalBytes: 24 * 1024 ** 3,
+        pressure: "warn",
+      } as const,
+    },
+    retryMs: 5 * MINUTE_MS,
+  },
+  {
+    reason: "machine_full" as const,
+    refusal: { gateFailure: "machine_full" as const },
+    retryMs: 2 * MINUTE_MS,
+  },
+])(
+  "a claimed occurrence refused for $reason is open to other machines until this one retries it",
+  ({ reason, refusal, retryMs }) =>
+    Effect.gen(function* () {
+      const checks = yield* Ref.make(0);
+      const refuses = yield* Ref.make(true);
+      yield* runScenario(
+        [HERE_ENVIRONMENT_ID, OTHER],
+        NO_RUN_THERE,
+        (scenario) =>
+          Effect.gen(function* () {
+            yield* scenario.tick(DUE + 1_000);
+            yield* scenario.settled;
+            const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+            expect(runs).toMatchObject([
+              { skipReason: reason, scheduledFor: iso(DUE), check: { outcome: "run" } },
+            ]);
+            const retryAt = Date.parse((yield* nextRunAtOf(scenario.sql))!);
+            expect(retryAt - Date.parse(runs[0]!.completedAt!)).toBe(retryMs);
+            const claim = (replaces: typeof HERE_ENVIRONMENT_ID | null) =>
+              scenario.service.claimOccurrence({
+                taskId: SHARED_TASK_ID,
+                occurrence: iso(DUE),
+                holder: OTHER as never,
+                replaces,
+                by: OTHER as never,
+              });
+            // A free copy here would let OTHER win while its own copy still names this machine,
+            // which could then take the occurrence back from it and run it too.
+            expect(yield* claim(null)).toBe(HERE_ENVIRONMENT_ID);
+
+            yield* Ref.set(refuses, false);
+            yield* scenario.tick(retryAt + 1_000);
+            yield* Queue.take(scenario.launches);
+            // Its earlier refusal no longer frees the occurrence: that would run it twice.
+            expect(yield* claim(HERE_ENVIRONMENT_ID)).toBe(HERE_ENVIRONMENT_ID);
+          }),
+        { type: "interval", everyMs: HOUR_MS },
+        checks,
+        undefined,
+        undefined,
+        admissionUntil(refuses, refusal),
+      );
+    }),
+);
+
+it.effect("a refused machine leaves the occurrence to the one that took it over meanwhile", () =>
+  Effect.gen(function* () {
+    const checks = yield* Ref.make(0);
+    const refuses = yield* Ref.make(true);
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.tick(DUE + 1_000);
+          yield* scenario.settled;
+          expect(
+            yield* scenario.service.claimOccurrence({
+              taskId: SHARED_TASK_ID,
+              occurrence: iso(DUE),
+              holder: OTHER as never,
+              replaces: HERE_ENVIRONMENT_ID,
+              by: OTHER as never,
+            }),
+          ).toBe(OTHER);
+          yield* Ref.set(scenario.peerCopies, new Map([[OTHER, OTHER]]));
+
+          yield* Ref.set(refuses, false);
+          yield* scenario.tick(Date.parse((yield* nextRunAtOf(scenario.sql))!) + 1_000);
+          yield* scenario.settled;
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+          expect(yield* claimsOf(scenario.sql)).toEqual([
+            { occurrence_at: iso(DUE), holder_environment_id: OTHER },
+          ]);
+        }),
+      { type: "interval", everyMs: HOUR_MS },
+      checks,
+      undefined,
+      undefined,
+      admissionUntil(refuses, { gateFailure: "machine_full" }),
+    );
+  }),
+);
+
+it.effect("a later machine's wait keeps its place in line while it waits its turn again", () =>
+  Effect.gen(function* () {
+    const checks = yield* Ref.make(0);
+    const refuses = yield* Ref.make(true);
+    yield* runScenario(
+      [OTHER, HERE_ENVIRONMENT_ID],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          const waitingSince = scenario.sql<{ readonly since: string | null }>`
+            SELECT repo_wait_since AS since FROM scheduled_tasks
+          `.pipe(Effect.map(([row]) => row?.since ?? null));
+          yield* fireWhenDue(scenario);
+          yield* fireWhenDue(scenario);
+          const since = yield* waitingSince;
+          expect(since).not.toBeNull();
+          const retryAt = yield* nextRunAtOf(scenario.sql);
+
+          yield* fireWhenDue(scenario);
+          expect(yield* nextRunAtOf(scenario.sql)).not.toBe(retryAt);
+          expect(yield* waitingSince).toBe(since);
+
+          yield* Ref.set(scenario.peerCopies, new Map([[OTHER, OTHER]]));
+          yield* Ref.set(refuses, false);
+          yield* fireWhenDue(scenario);
+          // It watches the other machine's run now, so it waits in no line.
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+          expect(yield* waitingSince).toBeNull();
+        }),
+      { type: "interval", everyMs: HOUR_MS },
+      checks,
+      undefined,
+      undefined,
+      admissionUntil(refuses, { diskShortage: { volume: "worktree", freeBytes: 0 } }),
+    );
+  }),
 );
 
 // Only a skip after the claim gives it up: a run claimed after an earlier skip may be starting.
@@ -2462,6 +2764,299 @@ it.effect("a machine waiting its turn stops its own last-run chat once it stalle
       threadManagement,
     );
   }),
+);
+
+const withUpdateDrain = Effect.provideServiceEffect(
+  UpdateDrain,
+  SubscriptionRef.make({ holders: 0, peopleHolders: 0, admitting: 0 }),
+);
+const holdForUpdate = UpdateDrain.pipe(
+  Effect.flatMap((drain) =>
+    SubscriptionRef.set(drain, { holders: 1, peopleHolders: 0, admitting: 0 }),
+  ),
+);
+/** The chat of the task's run here, whose turn runs or waits as `run` says. */
+const chatOfRun = (
+  run: Record<string, unknown>,
+  subagents: ReadonlyArray<unknown> = [],
+  pendingBackgroundTasks: ReadonlyArray<unknown> = [],
+) =>
+  Effect.succeed({
+    thread: {
+      id: "thread-1",
+      archivedAt: null,
+      deletedAt: null,
+      updatedAt: DateTime.makeUnsafe(NOW - HOUR_MS),
+      activeProviderThreadId: "provider-1",
+    },
+    runs: [{ id: "run-1", ordinal: 1, providerThreadId: "provider-1", ...run }],
+    providerThreads: [{ id: "provider-1", driver: "claudeAgent", pendingBackgroundTasks }],
+    subagents,
+  } as never);
+/** Stores that the chat of the task's run here still works, as the check for stalled runs reads it. */
+const storeChatOfRun = (
+  sql: SqlClient.SqlClient,
+  status: string,
+  pendingBackgroundTasks: ReadonlyArray<unknown>,
+  delegated: boolean,
+) =>
+  Effect.gen(function* () {
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      SELECT 'run-1', thread_id, 1, 'codex', ${status}, started_at,
+        json_object('userMessageId', prompt_message_id)
+      FROM scheduled_task_runs WHERE task_id = ${SHARED_TASK_ID}
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_provider_threads
+        (provider_thread_id, thread_id, provider, status, updated_at, payload_json)
+      VALUES ('provider-1', 'thread-1', 'claudeAgent', 'idle', ${iso(NOW)},
+        ${JSON.stringify({ pendingBackgroundTasks })})
+    `;
+    if (!delegated) return;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id, thread_id, run_id, parent_node_id, provider, child_thread_id, origin,
+          status, updated_at, payload_json)
+      VALUES ('task-1', 'thread-1', 'run-1', 'root', 'claudeAgent', 'child', 'app_owned',
+        'running', ${iso(NOW)}, '{}')
+    `;
+  });
+const DELEGATED_CHAT = {
+  id: "task-1",
+  origin: "app_owned",
+  driver: "claudeAgent",
+  status: "running",
+  childThreadId: "child",
+};
+
+it.effect.each([
+  { name: "a stalled turn is stopped", run: { status: "running" }, stopped: true },
+  {
+    name: "stalled background work of an ended turn is stopped",
+    run: { status: "completed" },
+    background: [{ kind: "background_task" }],
+    stopped: true,
+  },
+  {
+    name: "a stalled delegated task is stopped",
+    run: { status: "completed" },
+    child: { status: "running" },
+    stopped: true,
+  },
+  {
+    name: "a delegated task the update holds goes on after it",
+    run: { status: "completed" },
+    child: { status: "queued", queueHeldByUpdateDrain: true },
+    stopped: false,
+  },
+  {
+    name: "a start that waits for memory goes on after it",
+    run: { status: "preparing", memoryAdmission: { waitingSince: DateTime.makeUnsafe(NOW) } },
+    stopped: false,
+  },
+])("in an update, $name", ({ run, background, child, stopped }) =>
+  Effect.gen(function* () {
+    const stops = yield* Ref.make<ReadonlyArray<unknown>>([]);
+    const threadManagement = {
+      getThreadRecords: (threadId: string) =>
+        threadId === "child"
+          ? chatOfRun(child!)
+          : chatOfRun(run, child === undefined ? [] : [DELEGATED_CHAT], background),
+      restartContinuationPending: () => Effect.succeed(false),
+      dispatch: (command: { readonly type: string }) =>
+        Ref.update(stops, (all) => [...all, command]).pipe(Effect.as({ sequence: 1 } as never)),
+    } as Partial<ThreadManagementService.ThreadManagementService["Service"]>;
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.service.runNow({ id: SHARED_TASK_ID });
+          yield* Queue.take(scenario.launches);
+          yield* storeChatOfRun(scenario.sql, run.status, background ?? [], child !== undefined);
+          yield* holdForUpdate;
+          // Quiet for an hour and a half: it may still work.
+          yield* scenario.tick(NOW + 30 * MINUTE_MS);
+          yield* scenario.settled;
+          expect(yield* Ref.get(stops)).toEqual([]);
+
+          // Quiet for two hours on Claude, while its next start still waits for the update.
+          yield* scenario.tick(DUE + 1_000);
+          yield* scenario.settled;
+          expect(yield* Ref.get(stops)).toEqual(
+            stopped ? [expect.objectContaining({ type: "thread.stop", threadId: "thread-1" })] : [],
+          );
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+          const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+          expect(runs).toMatchObject([{ outcome: stopped ? "failed" : "succeeded" }]);
+        }),
+      undefined,
+      undefined,
+      undefined,
+      threadManagement,
+    );
+  }).pipe(withUpdateDrain),
+);
+
+it.effect.each([
+  { name: "a repository slot", run: { status: "queued", queueHeldByRepoCap: true } },
+  { name: "account usage", run: { status: "queued", queueWaitingForQuota: true } },
+  {
+    name: "memory",
+    run: { status: "preparing", memoryAdmission: { waitingSince: DateTime.makeUnsafe(NOW) } },
+  },
+])(
+  "a run that waited hours for $name keeps its machine from starting another, not its peers",
+  ({ run }) =>
+    Effect.gen(function* () {
+      const stops = yield* Ref.make(0);
+      yield* runScenario(
+        [HERE_ENVIRONMENT_ID, OTHER],
+        NO_RUN_THERE,
+        (scenario) =>
+          Effect.gen(function* () {
+            yield* scenario.service.runNow({ id: SHARED_TASK_ID });
+            yield* Queue.take(scenario.launches);
+            yield* storeChatOfRun(scenario.sql, run.status, [], false);
+
+            // Quiet for two hours on Claude by now.
+            yield* scenario.tick(DUE + 1_000);
+            yield* scenario.settled;
+            expect(yield* Queue.size(scenario.launches)).toBe(0);
+            expect(yield* Ref.get(stops)).toBe(0);
+            const { runs } = yield* scenario.service.listRuns({ id: SHARED_TASK_ID });
+            expect(runs).toMatchObject([
+              { outcome: "skipped", skipReason: "live_run_limit", scheduledFor: iso(DUE) },
+              { outcome: "succeeded" },
+            ]);
+
+            const task = yield* taskOf(scenario.service);
+            expect(yield* scenario.service.liveRuns(task!)).toEqual({ live: 1, held: 1 });
+            expect(
+              yield* scenario.service.claimOccurrence({
+                taskId: SHARED_TASK_ID,
+                occurrence: iso(DUE),
+                holder: OTHER as never,
+                replaces: null as never,
+                by: OTHER as never,
+              }),
+            ).toBe(OTHER);
+          }),
+        undefined,
+        undefined,
+        undefined,
+        {
+          getThreadRecords: () => chatOfRun(run),
+          restartContinuationPending: () => Effect.succeed(false),
+          dispatch: () =>
+            Ref.update(stops, (count) => count + 1).pipe(Effect.as({ sequence: 1 } as never)),
+        },
+      );
+    }),
+);
+
+it.effect("a run whose delegated task never started after an update is stopped and replaced", () =>
+  Effect.gen(function* () {
+    const stops = yield* Ref.make<ReadonlyArray<unknown>>([]);
+    yield* runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.service.runNow({ id: SHARED_TASK_ID });
+          yield* Queue.take(scenario.launches);
+          yield* storeChatOfRun(scenario.sql, "completed", [], true);
+          const drain = yield* UpdateDrain;
+          yield* SubscriptionRef.set(drain, {
+            holders: 0,
+            peopleHolders: 0,
+            admitting: 0,
+            endedAtMs: DUE,
+          });
+
+          // Quiet for two hours, but the update that held it only just ended.
+          yield* scenario.tick(DUE + 1_000);
+          yield* scenario.settled;
+          expect(yield* Ref.get(stops)).toEqual([]);
+          expect(yield* Queue.size(scenario.launches)).toBe(0);
+
+          yield* scenario.tick(DUE + HOUR_MS + 1_000);
+          yield* scenario.settled;
+          expect(yield* Ref.get(stops)).toEqual([
+            expect.objectContaining({ type: "thread.stop", threadId: "thread-1" }),
+          ]);
+          expect(yield* Queue.size(scenario.launches)).toBe(1);
+        }),
+      undefined,
+      undefined,
+      undefined,
+      {
+        getThreadRecords: (threadId: string) =>
+          threadId === "child"
+            ? chatOfRun({ status: "queued", queueHeldByUpdateDrain: true })
+            : chatOfRun({ status: "completed" }, [DELEGATED_CHAT]),
+        restartContinuationPending: () => Effect.succeed(false),
+        dispatch: (command: { readonly type: string }) =>
+          Ref.update(stops, (all) => [...all, command]).pipe(Effect.as({ sequence: 1 } as never)),
+      } as Partial<ThreadManagementService.ThreadManagementService["Service"]>,
+    );
+  }).pipe(withUpdateDrain),
+);
+
+it.effect.each([
+  { name: "a turn that runs", run: { status: "running" }, held: 0, heldInUpdate: 0 },
+  {
+    name: "a follow-up the update holds",
+    run: { status: "queued", queueHeldByUpdateDrain: true },
+    held: 0,
+    heldInUpdate: 1,
+  },
+  {
+    name: "a delegated result not yet delivered",
+    run: { status: "completed" },
+    subagents: [
+      {
+        id: "task-1",
+        origin: "app_owned",
+        status: "completed",
+        runId: "run-1",
+        completionWake: "always",
+        completionDelivery: { state: "pending" },
+        completedAt: DateTime.makeUnsafe(NOW),
+        updatedAt: DateTime.makeUnsafe(NOW),
+      },
+    ],
+    held: 0,
+    heldInUpdate: 1,
+  },
+])(
+  "lists a run as held while it only waits for this machine: $name",
+  ({ run, subagents, held, heldInUpdate }) =>
+    runScenario(
+      [HERE_ENVIRONMENT_ID, OTHER],
+      NO_RUN_THERE,
+      (scenario) =>
+        Effect.gen(function* () {
+          yield* scenario.service.runNow({ id: SHARED_TASK_ID });
+          yield* Queue.take(scenario.launches);
+          const liveRuns = Effect.gen(function* () {
+            const task = yield* taskOf(scenario.service);
+            return yield* scenario.service.liveRuns(task!);
+          });
+          expect(yield* liveRuns).toEqual({ live: 1, held });
+          yield* holdForUpdate;
+          expect(yield* liveRuns).toEqual({ live: 1, held: heldInUpdate });
+        }),
+      undefined,
+      undefined,
+      undefined,
+      {
+        getThreadRecords: () => chatOfRun(run, subagents),
+        restartContinuationPending: () => Effect.succeed(false),
+      },
+    ).pipe(withUpdateDrain),
 );
 
 it.effect(
@@ -3348,7 +3943,8 @@ it.effect.each(["no_work", "machine_full", "older_retry"] as const)(
                 allowed: reason === "older_retry",
                 activeCount: reason === "older_retry" ? 0 : 1,
                 requestedCount: 1,
-                limit: 1,
+                limit: reason === "older_retry" ? 2 : 1,
+                ...(reason === "older_retry" && { reservedAhead: 1 }),
                 repoKey: "repo",
                 breakdown: [],
                 ...(reason !== "older_retry" && { gateFailure: "machine_full" as const }),
@@ -3356,6 +3952,83 @@ it.effect.each(["no_work", "machine_full", "older_retry"] as const)(
             }),
           ),
         ),
+      );
+    }),
+);
+
+it.effect(
+  "lets an older schedule take the last seat beside one held for a waiting blocker launch",
+  () =>
+    Effect.gen(function* () {
+      const seatHeldForBlocker = Layer.effect(
+        RepoSlotReservations.RepoSlotReservations,
+        Effect.gen(function* () {
+          const reservations = yield* RepoSlotReservations.RepoSlotReservations;
+          yield* reservations.register(
+            {
+              requesterThreadId: ThreadId.make("thread:blocker"),
+              projectId: ProjectId.make(repoProject.id),
+              repositoryKeys: ["github.com/acme/repo"],
+              slots: 1,
+              seats: 1,
+              scopeKey: "AB#13471",
+              createsWorktree: true,
+              waitsForSeat: true,
+            },
+            NOW,
+          );
+          return reservations;
+        }),
+      ).pipe(Layer.provide(RepoSlotReservations.layerMemory));
+      // Two free seats: one belongs to the waiting blocker, so this task may not take the other.
+      const enforcedAdmission = RepoConcurrencyAdmission.layerLive().pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            seatHeldForBlocker,
+            MemoryAdmission.layerTest(),
+            Layer.succeed(HostResources.WorkspaceStatFs, async () => ({
+              blocks: 2 * 1024 ** 3,
+              bsize: 1,
+              bavail: 1024 ** 3,
+            })),
+            Layer.mock(ProjectService.ProjectService)({
+              getWithRepositoryIdentity: (id) =>
+                Effect.succeedSome({
+                  id,
+                  workspaceRoot: repoProject.workspaceRoot,
+                  repositoryIdentity: { canonicalKey: repoProject.canonicalKey },
+                } as never),
+            }),
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: "2" } }),
+            ),
+          ),
+        ),
+      );
+      yield* runScenario(
+        [HERE_ENVIRONMENT_ID, OTHER],
+        NO_RUN_THERE,
+        (scenario) =>
+          Effect.gen(function* () {
+            const { task } = yield* scenario.service.upsert(
+              upsertInput({
+                id: "scheduled-task:older",
+                schedule: { type: "interval", everyMs: HOUR_MS },
+              }),
+              ScheduledTaskService.CHANGED_IN_APP,
+            );
+            yield* scenario.sql`UPDATE scheduled_tasks SET repo_wait_key = ${repoProject.canonicalKey},
+              repo_wait_since = ${iso(NOW)} WHERE task_id = ${task.id}`;
+            yield* scenario.tick(NOW + MINUTE_MS + 15_000);
+            const runs = yield* finishedRuns(scenario.service, SHARED_TASK_ID);
+            expect(runs).toMatchObject([{ skipReason: "older_retry" }]);
+            expect(yield* Queue.size(scenario.launches)).toBe(0);
+          }),
+        { type: "interval", everyMs: MINUTE_MS },
+        yield* Ref.make(0),
+        undefined,
+        undefined,
+        enforcedAdmission,
       );
     }),
 );

@@ -3,6 +3,7 @@ import * as NodeBuffer from "node:buffer";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeChildProcess from "node:child_process";
+import * as NodeOS from "node:os";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeUtil from "node:util";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -18,7 +19,9 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
@@ -66,18 +69,25 @@ import {
   type TrackedFiles,
 } from "./worktreeModes.ts";
 import {
+  allCompleted,
   BackupLinks,
+  createEntryBudget,
   discardCopies,
+  isWorktreeEntryError,
+  namingEntry,
   inodeKey,
   preserveGroup,
   verifyCopies,
   verifySavedPair,
   type BackupGroup,
   type SavedCopy,
+  type WorktreeEntryError,
 } from "./worktreeBackup.ts";
 import { gitErrorLines } from "../vcs/GitVcsDriverCore.ts";
+import { checkError, type CheckFix } from "../../../../scripts/lib/check-error.ts";
 import { matchesFilesystemIdentity } from "../../../../scripts/lib/worktree-identity.ts";
 import {
+  canGiveGroup,
   inspectPosixMetadata,
   octalMode,
 } from "../../../../scripts/lib/posix-worktree-metadata.ts";
@@ -88,6 +98,7 @@ import {
   sameSetupFile,
   setupProofName,
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
+import { SETUP_STEP_LIMIT_MS } from "../../../../scripts/lib/worktree-setup-progress.ts";
 import {
   checkWindowsWorktreeFiles,
   WindowsWorktreeInspectionError,
@@ -744,10 +755,12 @@ export const readReleasedBranchBase = Effect.fn("WorktreeRelease.readBranchBase"
       });
     return values[0]!;
   });
-  const [name, ref, legacyName] = yield* Effect.all(
-    [read("t3-merge-base"), read("t3-merge-base-ref"), read("gh-merge-base")],
-    { concurrency: "unbounded" },
-  );
+  // One at a time, so that a retry names the same key when several are wrong.
+  const [name, ref, legacyName] = yield* Effect.all([
+    read("t3-merge-base"),
+    read("t3-merge-base-ref"),
+    read("gh-merge-base"),
+  ]);
   return { name, ref, ...(legacyName ? { legacyName } : {}) };
 });
 
@@ -1002,27 +1015,945 @@ type BackupCapture = {
   allocatedBytes: number;
 };
 
-async function allCompleted<A>(tasks: Promise<A>[]) {
-  const results = await Promise.allSettled(tasks);
-  return results.map((result) => {
-    if (result.status === "rejected") throw result.reason;
-    return result.value;
-  });
+export const WorktreeBackupInventoryLimit = Context.Reference<number>(
+  "t3/workspace/WorktreeBackupInventoryLimit",
+  { defaultValue: () => 2_000_000 },
+);
+
+export const WorktreeBackupBatchTimeout = Context.Reference<Duration.Input>(
+  "t3/workspace/WorktreeBackupBatchTimeout",
+  { defaultValue: () => "30 seconds" },
+);
+
+export const WorktreeBackupInventoryTimeout = Context.Reference<Duration.Input>(
+  "t3/workspace/WorktreeBackupInventoryTimeout",
+  { defaultValue: () => "10 minutes" },
+);
+
+export const WorktreeBackupCacheTimeout = Context.Reference<Duration.Input>(
+  "t3/workspace/WorktreeBackupCacheTimeout",
+  { defaultValue: () => "10 minutes" },
+);
+
+const normalizeRelative = (relative: string, sep: string = NodePath.sep) =>
+  sep === "/" ? relative : relative.split(sep).join("/");
+
+const displayRelativePath = (relative: string) => {
+  const trimmed =
+    relative.length <= 720 ? relative : `${relative.slice(0, 360)}...${relative.slice(-360)}`;
+  const escaped = JSON.stringify(trimmed).replace(
+    /[^\x20-\x7e]/g,
+    (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+  return escaped.length <= 360 ? escaped : `${escaped.slice(0, 140)}...${escaped.slice(-217)}`;
+};
+
+const displayToken = (value: string) => {
+  const singleLine = value
+    .replace(/[\r\n\t]+/g, " ")
+    .trim()
+    .replace(/[^\x20-\x7e]/g, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return singleLine.length <= 200
+    ? singleLine
+    : `${singleLine.slice(0, 120)}...${singleLine.slice(-77)}`;
+};
+
+type PathApi = Pick<typeof NodePath.posix, "dirname" | "relative" | "sep">;
+
+const toRelativePosix = (base: string, target: string, pathApi: PathApi = NodePath) =>
+  normalizeRelative(pathApi.relative(base, target), pathApi.sep);
+
+const GNU_TAR_NAMED_ESCAPES: Readonly<Record<number, string>> = {
+  0x07: "\\a",
+  0x08: "\\b",
+  0x09: "\\t",
+  0x0a: "\\n",
+  0x0b: "\\v",
+  0x0c: "\\f",
+  0x0d: "\\r",
+  0x3a: "\\:",
+  0x5c: "\\\\",
+};
+
+// Matches GNU tar's C-locale quotearg escaping (named control escapes + octal non-ASCII) for matching only.
+const gnuTarCQuote = (value: string) => {
+  const bytes = Buffer.from(value, "utf8");
+  let out = "";
+  for (const byte of bytes) {
+    const named = GNU_TAR_NAMED_ESCAPES[byte];
+    if (named !== undefined) out += named;
+    else if (byte < 0x20 || byte >= 0x7f) out += `\\${byte.toString(8).padStart(3, "0")}`;
+    else out += String.fromCharCode(byte);
+  }
+  return out;
+};
+
+// Matches GNU tar's UTF-8 locale quoting where control characters, colons and backslashes are escaped while UTF-8 stays literal.
+const gnuTarControlQuote = (value: string) => {
+  let out = "";
+  for (const ch of value) {
+    const code = ch.charCodeAt(0);
+    const named = GNU_TAR_NAMED_ESCAPES[code];
+    if (named !== undefined) out += named;
+    else if (code < 0x20 || code === 0x7f) out += `\\${code.toString(8).padStart(3, "0")}`;
+    else out += ch;
+  }
+  return out;
+};
+
+// GNU tar formats member errors as `<prog>: <escaped-path>: <detail>`, escaping every `:` as `\:` and `\` as `\\`.
+const parseGnuTarStderrLine = (
+  line: string,
+): { readonly encodedPath: string; readonly suffix: string } | undefined => {
+  const progSep = line.indexOf(": ");
+  if (progSep === -1) return undefined;
+  const rest = line.slice(progSep + 2);
+  let backslashes = 0;
+  for (let index = 0; index < rest.length - 1; index++) {
+    const ch = rest[index];
+    if (ch === "\\") {
+      backslashes++;
+      continue;
+    }
+    if (ch === ":" && rest[index + 1] === " " && backslashes % 2 === 0) {
+      const encodedPath = rest.slice(0, index);
+      const suffix = rest.slice(index + 2);
+      return encodedPath && suffix ? { encodedPath, suffix } : undefined;
+    }
+    backslashes = 0;
+  }
+  return undefined;
+};
+
+const errorStderrLines = (error: unknown): string[] => {
+  if (!(error instanceof Error) || !("stderr" in error)) return [];
+  const raw = Buffer.isBuffer(error.stderr)
+    ? error.stderr.toString("utf8")
+    : typeof error.stderr === "string"
+      ? error.stderr
+      : "";
+  return raw
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+};
+
+// Matches a complete path field in POSIX tool stderr (`<tool>: <path>: <msg>` or `<tool>: <msg>: '<path>'`)
+// and returns ONLY the non-empty associated diagnostic clause, never the path itself.
+const matchStderrPathField = (line: string, needle: string): string | undefined => {
+  if (!needle) return undefined;
+  const firstSep = line.indexOf(": ");
+  let from = 0;
+  while (from <= line.length - needle.length) {
+    const index = line.indexOf(needle, from);
+    if (index === -1) return undefined;
+    const end = index + needle.length;
+    const before = line.slice(0, index);
+    if (before.endsWith(": '") || before.endsWith(': "')) {
+      const quote = before.at(-1)!;
+      if (line[end] === quote) {
+        const afterQuote = end + 1;
+        if (afterQuote === line.length) {
+          const prefix = before.slice(0, -3);
+          const firstColon = prefix.indexOf(": ");
+          const clause = firstColon === -1 ? prefix : prefix.slice(firstColon + 2);
+          if (clause) return clause;
+        }
+        if (line.startsWith(": ", afterQuote)) {
+          const clause = line.slice(afterQuote + 2);
+          if (clause) return clause;
+        }
+      }
+    } else if (index === 0 || (firstSep !== -1 && index === firstSep + 2)) {
+      if (line.startsWith(": ", end)) {
+        const clause = line.slice(end + 2);
+        if (clause) return clause;
+      }
+    }
+    from = index + 1;
+  }
+  return undefined;
+};
+
+const matchUnambiguousStderrEntry = <K extends string>(
+  stderrLines: readonly string[],
+  candidates: ReadonlyArray<{ readonly key: K; readonly needle: string }>,
+  options: { readonly preferSingleClause: boolean },
+): { readonly key?: K; readonly suffix?: string } => {
+  for (const line of stderrLines) {
+    const matchesByKey = new Map<K, string>();
+    for (const candidate of candidates) {
+      if (matchesByKey.has(candidate.key)) continue;
+      const suffix = matchStderrPathField(line, candidate.needle);
+      if (suffix !== undefined) matchesByKey.set(candidate.key, suffix);
+    }
+    if (matchesByKey.size === 0) continue;
+    const entries = [...matchesByKey.entries()];
+    if (entries.length === 1) {
+      return { key: entries[0]![0], suffix: entries[0]![1] };
+    }
+    if (options.preferSingleClause) {
+      // Darwin `ls` and `ln` format `<prog>: <path>: <strerror>` with a single terminal clause; resolve path boundaries without relying on reason recognition.
+      const singleClause = entries.filter(([, suffix]) => !suffix.includes(": "));
+      if (singleClause.length === 1) {
+        return { key: singleClause[0]![0], suffix: singleClause[0]![1] };
+      }
+    }
+    return { suffix: stderrDiagnosticClause(line) };
+  }
+  return {};
+};
+
+const stderrDiagnosticClause = (line: string) => {
+  const lastSeparator = line.lastIndexOf(": ");
+  return lastSeparator === -1 ? line : line.slice(lastSeparator + 2);
+};
+
+const RECOGNIZED_POSIX_REASONS: ReadonlyArray<
+  readonly [pattern: RegExp, label: string, code?: string]
+> = [
+  [/operation not permitted/i, "Operation not permitted", "EPERM"],
+  [/permission denied/i, "Permission denied", "EACCES"],
+  [/no such file or directory/i, "No such file or directory", "ENOENT"],
+  [/file exists/i, "File exists", "EEXIST"],
+  [/not a directory/i, "Not a directory", "ENOTDIR"],
+  [/is a directory/i, "Is a directory", "EISDIR"],
+  [/too many links/i, "Too many links", "EMLINK"],
+  [/no space left on device/i, "No space left on device", "ENOSPC"],
+  [/dis[ck] quota exceeded/i, "Disk quota exceeded", "EDQUOT"],
+  [/read-only file system/i, "Read-only file system", "EROFS"],
+  [/input\/output error/i, "Input/output error", "EIO"],
+  [/cross-device link/i, "Cross-device link", "EXDEV"],
+  [/too many levels of symbolic links/i, "Too many levels of symbolic links", "ELOOP"],
+  [/file name too long/i, "File name too long", "ENAMETOOLONG"],
+  [/device or resource busy/i, "Device or resource busy", "EBUSY"],
+  [/resource busy/i, "Resource busy", "EBUSY"],
+  [/attribute not found|no such xattr|no data available/i, "Attribute not found"],
+  [/operation not supported|not supported/i, "Operation not supported"],
+  [/invalid argument/i, "Invalid argument"],
+  [/directory not empty/i, "Directory not empty"],
+  [/text file busy/i, "Text file busy", "ETXTBSY"],
+  [/function not implemented/i, "Function not implemented"],
+  [/cannot stat/i, "Cannot stat entry"],
+  [/cannot open/i, "Cannot open entry"],
+];
+
+const findStderrReason = (text: string) =>
+  RECOGNIZED_POSIX_REASONS.find(([pattern]) => pattern.test(text));
+const recognizedStderrReason = (text: string) => findStderrReason(text)?.[1];
+
+const errnoNames = new Map(
+  Object.entries(NodeOS.constants.errno).map(([name, value]) => [-value, name]),
+);
+
+const errnoCode = (error: object): string | undefined => {
+  if (
+    "code" in error &&
+    typeof error.code === "string" &&
+    /^[A-Z][A-Z0-9_]{1,48}$/.test(error.code)
+  )
+    return error.code;
+  // libuv has no name for some system errors, such as a reached quota, and gives only the number.
+  return "errno" in error && typeof error.errno === "number"
+    ? errnoNames.get(error.errno)
+    : undefined;
+};
+
+function* causeChain(error: unknown) {
+  for (let current = error, depth = 0; current instanceof Object && depth < 8; depth++) {
+    yield current;
+    current = "cause" in current ? current.cause : undefined;
+  }
 }
 
-class BackupError extends Schema.TaggedError<BackupError>()("WorktreeBackupError", {
-  operation: Schema.Literals(["inventory", "capture", "verification"]),
-  cause: Schema.Defect(),
+const findInCauses = <A>(error: unknown, find: (current: object) => A | undefined) => {
+  for (const current of causeChain(error)) {
+    const found = find(current);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+};
+
+const errorErrnoCode = (error: unknown) => findInCauses(error, errnoCode);
+
+const failedEntry = (error: unknown) =>
+  findInCauses(error, (current) => (isWorktreeEntryError(current) ? current : undefined));
+
+// The metadata inspector reports its own limit as a DOMException, not as Effect's error.
+const isTimedOut = (error: unknown) =>
+  findInCauses(
+    error,
+    (current) =>
+      Cause.isTimeoutError(current) ||
+      (current instanceof Error && current.name === "TimeoutError") ||
+      undefined,
+  ) === true;
+
+const recognizedErrorReason = (error: unknown, diagnosticText?: string): string => {
+  if (isTimedOut(error)) return "timed out";
+  for (const current of causeChain(error)) {
+    if (current instanceof Error) {
+      if ("safeReason" in current && typeof current.safeReason === "string")
+        return current.safeReason;
+      if (isGitCommandError(current))
+        return `Git failed in ${current.operation} (${current.reason ?? `exit code ${current.exitCode ?? "unknown"}`})`;
+      const code = errnoCode(current);
+      if (code) {
+        const prefix = current.message.split(", ")[0] ?? "";
+        if (prefix.startsWith(`${code}:`) && /^[A-Z][A-Z0-9_]{1,48}: [a-zA-Z0-9 _-]+$/.test(prefix))
+          return prefix;
+        return code;
+      }
+      if (diagnosticText !== undefined) {
+        const matched = diagnosticText ? recognizedStderrReason(diagnosticText) : undefined;
+        if (matched) return matched;
+      } else {
+        for (const line of errorStderrLines(current)) {
+          const matched = recognizedStderrReason(stderrDiagnosticClause(line));
+          if (matched) return matched;
+        }
+      }
+      if ("cmd" in current || current.message.startsWith("Command failed:")) {
+        if (
+          "signal" in current &&
+          typeof current.signal === "string" &&
+          /^[A-Z0-9_]{1,24}$/.test(current.signal)
+        ) {
+          return `terminated by ${current.signal}`;
+        }
+        if ("code" in current && typeof current.code === "number") {
+          return `exited with code ${current.code}`;
+        }
+        if ("killed" in current && current.killed === true) {
+          return "process killed or timed out";
+        }
+        return "command failed";
+      }
+      if (current instanceof SyntaxError) {
+        return "malformed JSON";
+      }
+    }
+  }
+  if (diagnosticText !== undefined) {
+    return (
+      (diagnosticText ? recognizedStderrReason(diagnosticText) : undefined) ??
+      "unexpected tool output"
+    );
+  }
+  return "unexpected error";
+};
+
+const setupProofFailureReason = (error: unknown): string =>
+  isTimedOut(error)
+    ? "verification timed out"
+    : findInCauses(error, (current) => current instanceof SyntaxError || undefined)
+      ? "setup proof is malformed"
+      : recognizedErrorReason(error);
+
+const retryAfterClearing = (saveIgnored: boolean) =>
+  saveIgnored
+    ? "retry release-worktree with --save-ignored (or omit --save-ignored / pass --no-save-ignored only if the remaining checkout has no ignored files outside verified setup output)"
+    : "retry release-worktree";
+
+const retrySameRelease = (saveIgnored: boolean) =>
+  saveIgnored ? "retry release-worktree with --save-ignored" : "retry release-worktree";
+
+const specialFileKind = (stat: NodeFS.BigIntStats) =>
+  stat.isFIFO()
+    ? "FIFO"
+    : stat.isSocket()
+      ? "socket"
+      : stat.isBlockDevice()
+        ? "block device"
+        : stat.isCharacterDevice()
+          ? "character device"
+          : "special entry";
+
+class InventoryIssue extends Schema.TaggedError<InventoryIssue>()("WorktreeInventoryIssue", {
+  check: Schema.String,
+  detail: Schema.String,
+  remedy: Schema.String,
+  relativePath: Schema.optional(Schema.String),
+  cause: Schema.optional(Schema.Defect()),
 }) {
   override get message() {
-    if (this.operation === "inventory")
-      return "Could not safely inspect all ignored files. Move any nested repositories or special files outside the checkout, check permissions and retry release-worktree with --save-ignored.";
-    return this.operation === "capture"
-      ? "Could not preserve ignored files by hard link or independent copy. Check disk space and file permissions, stop writers and retry release-worktree with --save-ignored."
-      : "Independent backup no longer matches the original files. Stop writers and retry release-worktree with --save-ignored.";
+    return this.detail;
+  }
+}
+const isInventoryIssue = Schema.is(InventoryIssue);
+
+const findInventoryIssue = (error: unknown) =>
+  findInCauses(error, (current) => (isInventoryIssue(current) ? current : undefined));
+
+const backupOperation = Schema.Literals(["inventory", "capture", "verification"]);
+type BackupOperation = typeof backupOperation.Type;
+
+const annotateRefusalSpan = (operation: BackupOperation, issue: InventoryIssue) =>
+  Effect.annotateCurrentSpan({
+    "worktreeRelease.refusal.operation": operation,
+    "worktreeRelease.refusal.check": issue.check,
+    ...(issue.relativePath === undefined
+      ? {}
+      : { "worktreeRelease.refusal.path": displayRelativePath(issue.relativePath) }),
+  });
+
+const nestedRepositoryIssue = (relative: string, retry: string) => {
+  const shown = displayRelativePath(relative);
+  return new InventoryIssue({
+    check: "nested-repository",
+    relativePath: relative,
+    detail: `nested repository at ${shown}`,
+    remedy: `Move ${shown} outside the checkout (or remove it if it is regenerable dev state), then ${retry}.`,
+  });
+};
+
+const backupRefusal: Record<BackupOperation, string> = {
+  inventory: "Could not safely inspect all ignored files",
+  capture: "Could not preserve ignored files by hard link or independent copy",
+  verification: "Independent backup no longer matches the original files",
+};
+
+// Every refusal names its check, so its cause is an issue and never a raw error.
+class BackupError extends Schema.TaggedError<BackupError>()("WorktreeBackupError", {
+  operation: backupOperation,
+  cause: InventoryIssue,
+}) {
+  override get message() {
+    return `${backupRefusal[this.operation]}: ${this.cause.detail}. ${this.cause.remedy}`;
   }
 }
 const isBackupError = Schema.is(BackupError);
+
+// What the system reports when a writer replaced, removed or locked an entry between two steps.
+const CHANGED_ENTRY_CODES: ReadonlySet<string> = new Set([
+  "EAGAIN",
+  "EBUSY",
+  "EEXIST",
+  "EISDIR",
+  "ELOOP",
+  "ENOENT",
+  "ENOTDIR",
+  "ETXTBSY",
+]);
+
+const outOfSpaceRemedy = (error: unknown, retrySame: string) => {
+  const code = errorErrnoCode(error);
+  return code === "ENOSPC" || code === "EDQUOT"
+    ? `Free disk space on the volume that holds the T3 home, then ${retrySame}.`
+    : undefined;
+};
+
+/**
+ * Makes an entry and its saved copy agree on their owner. A copy in a group that this account
+ * cannot give to the entry took it from the T3 home. The home can take the entry's group instead,
+ * unless the account is not in that one either or the user differs as well.
+ */
+const ownerRemedy = (
+  shown: string,
+  { owner, currentOwner }: { readonly owner: string; readonly currentOwner: string | undefined },
+  retryMoved: string,
+) => {
+  if (canGiveGroup(owner))
+    return `Change the owner of ${shown} to ${owner} with chown -h, or move it outside the checkout, then ${retryMoved}.`;
+  const [user, group] = currentOwner?.split(":") ?? [];
+  return currentOwner !== undefined && user === owner.split(":")[0] && canGiveGroup(currentOwner)
+    ? `Change the group of the T3 home release directory to ${group} with chgrp, or move ${shown} outside the checkout, then ${retryMoved}.`
+    : `Move ${shown} outside the checkout, then ${retryMoved}.`;
+};
+
+/**
+ * The step that clears a failure on an entry or on its saved copy. Moving the entry outside the
+ * checkout clears any refusal about it. A narrower step is offered only when it is enough alone.
+ */
+const entryRemedy = (
+  error: unknown,
+  { relativePath, onSavedCopy }: Partial<Pick<WorktreeEntryError, "relativePath" | "onSavedCopy">>,
+  retrySame: string,
+  retryMoved: string,
+) => {
+  const shown = relativePath === undefined ? "ignored files" : displayRelativePath(relativePath);
+  // A new copy takes its metadata from the T3 home, so nothing in the checkout needs a change.
+  const place = onSavedCopy ? "the T3 home release directory" : shown;
+  const orMove = onSavedCopy
+    ? `, then ${retrySame}.`
+    : `, or move it outside the checkout, then ${retryMoved}.`;
+  const fix = (name: keyof CheckFix) =>
+    findInCauses(error, (current) => {
+      const value = (current as CheckFix)[name];
+      return typeof value === "string" ? value : undefined;
+    });
+  if (isTimedOut(error))
+    return `Check for a slow disk or mount, or move ${relativePath === undefined ? "large files" : shown} outside the checkout, then ${retryMoved}.`;
+  const tool = fix("tool");
+  if (tool !== undefined) return `Check that ${tool} runs on this machine, then ${retrySame}.`;
+  const clearing = fix("clearing");
+  if (clearing !== undefined) return `Clear the ${clearing} on ${place}${orMove}`;
+  const owner = fix("owner");
+  if (owner !== undefined)
+    return ownerRemedy(shown, { owner, currentOwner: fix("currentOwner") }, retryMoved);
+  const outOfSpace = outOfSpaceRemedy(error, retrySame);
+  if (outOfSpace !== undefined) return outOfSpace;
+  const code = errorErrnoCode(error);
+  if (code === undefined || CHANGED_ENTRY_CODES.has(code))
+    return `Stop writers modifying ${place}, then ${retrySame}.`;
+  switch (code) {
+    case "EPERM":
+    case "EACCES":
+      if (windowsSetupHost)
+        return `Give ${place} to the account that runs this command with takeown (add /A in an elevated shell) and icacls /reset${orMove}`;
+      return code === "EPERM"
+        ? `Give ${place} to the user and group that run this command with chown -h and clear any immutable flag${orMove}`
+        : `Give the account that runs this command access to ${place} with chmod, or with chown if another account owns it${orMove}`;
+    case "EXDEV":
+      return `Use a T3 home on the checkout's filesystem, or move ${shown} outside the checkout if only it is on another one, then ${retryMoved}.`;
+  }
+  return onSavedCopy
+    ? `Check the volume that holds the T3 home, or move ${shown} outside the checkout, then ${retryMoved}.`
+    : `Move ${shown} outside the checkout, then ${retryMoved}.`;
+};
+
+/**
+ * Creates a private folder and its missing parents. Node's recursive `mkdir` reports a reached
+ * quota, a read-only volume or a disk error as `ENOENT`, so this creates one level at a time.
+ */
+const makePrivateFolder = async (
+  folder: string,
+  mayCreateParent = NodePath.dirname(folder) !== folder,
+): Promise<void> => {
+  try {
+    await NodeFSP.mkdir(folder, { mode: 0o700 });
+  } catch (error) {
+    const code = errorErrnoCode(error);
+    if (code === "EEXIST" && (await NodeFSP.stat(folder)).isDirectory()) return;
+    if (code !== "ENOENT" || !mayCreateParent) throw error;
+    await makePrivateFolder(NodePath.dirname(folder));
+    await makePrivateFolder(folder, false);
+  }
+};
+
+/** Names the file, reason and remedy for a failure while saving files or checking their copies. */
+const savedFileIssue = (
+  operation: "capture" | "verification",
+  error: unknown,
+  saveIgnored: boolean,
+) => {
+  const entry = failedEntry(error);
+  const relativePath = entry?.relativePath;
+  const shown = relativePath === undefined ? "ignored files" : displayRelativePath(relativePath);
+  const reason = `${entry?.onSavedCopy ? "saved copy: " : ""}${recognizedErrorReason(error)}`;
+  const retrySame = retrySameRelease(saveIgnored);
+  // Verification follows the symlink links, which already changed what the setup proof sealed.
+  const retryMoved = operation === "capture" ? retryAfterClearing(saveIgnored) : retrySame;
+  return new InventoryIssue({
+    check: operation === "capture" ? "file-backup" : "independent-copy",
+    ...(relativePath === undefined ? {} : { relativePath }),
+    detail:
+      operation === "capture"
+        ? `could not back up ${shown} (${reason})`
+        : `independent copy of ${shown} could not be verified (${reason})`,
+    remedy: entryRemedy(error, entry ?? {}, retrySame, retryMoved),
+    cause: error,
+  });
+};
+
+export function parseDarwinDirectoryListing(
+  stdout: string,
+  relativePaths: readonly string[],
+  saveIgnored = true,
+): string[] {
+  const trimmed = stdout.trimEnd();
+  const lines = trimmed === "" ? [] : trimmed.split("\n");
+  let line = 0;
+  const retryClear = retryAfterClearing(saveIgnored);
+  const retrySame = retrySameRelease(saveIgnored);
+  const parseEntry = (relative: string, side: "source" | "backup") => {
+    const shown = displayRelativePath(relative);
+    const subject = side === "backup" ? `saved backup of ${shown}` : shown;
+    // A backup folder is new, so metadata on it comes from the T3 home, not from the checkout.
+    const remedyFor = (source: string, inherited: string) =>
+      side === "backup"
+        ? `${inherited} on the T3 home release directory, then ${retrySame}.`
+        : `${source}, then ${retryClear}.`;
+    const header = lines[line++];
+    const match =
+      header === undefined ? null : /^d[rwxstST-]{9}([@+]?) +\d+ +\d+ +\d+ +(\S+) +/.exec(header);
+    if (!match) {
+      throw new InventoryIssue({
+        check: "directory-listing",
+        relativePath: relative,
+        detail: `unexpected directory listing for ${subject}`,
+        remedy: `Move ${shown} outside the checkout, then ${retrySame}.`,
+      });
+    }
+    const indicator = match[1]!;
+    const flags = match[2]!;
+    const attrs: Array<{ name: string; size: string }> = [];
+    while (line < lines.length && lines[line]!.startsWith("\t")) {
+      const attrMatch = /^\t(.+)\t *(\d+) *$/.exec(lines[line++]!);
+      if (!attrMatch) {
+        throw new InventoryIssue({
+          check: "directory-extended-attribute",
+          relativePath: relative,
+          detail: `unreadable extended attribute on ${subject}`,
+          remedy: remedyFor(`Move ${shown} outside the checkout`, "Check extended attributes"),
+        });
+      }
+      attrs.push({ name: attrMatch[1]!, size: attrMatch[2]! });
+    }
+    let hasAcl = indicator === "+";
+    while (line < lines.length && /^ \d+: /.test(lines[line]!)) {
+      hasAcl = true;
+      line++;
+    }
+    if (flags !== "-") {
+      const safeFlags = displayToken(flags);
+      throw new InventoryIssue({
+        check: "directory-flags",
+        relativePath: relative,
+        detail: `directory flags (${safeFlags}) on ${subject}`,
+        remedy: remedyFor(
+          `Move ${shown} outside the checkout (or clear its BSD flags with chflags)`,
+          "Clear BSD flags with chflags",
+        ),
+      });
+    }
+    if (hasAcl) {
+      throw new InventoryIssue({
+        check: "directory-acl",
+        relativePath: relative,
+        detail: `directory ACL on ${subject}`,
+        remedy: remedyFor(
+          `Move ${shown} outside the checkout (or remove its ACL with chmod -N)`,
+          "Remove the inherited ACL with chmod -N",
+        ),
+      });
+    }
+    const extraAttrs = attrs.filter((attr) => attr.name !== "com.apple.provenance");
+    if (extraAttrs.length > 0) {
+      const safeNames = extraAttrs.slice(0, 5).map((attr) => displayToken(attr.name));
+      const plural = extraAttrs.length === 1 ? "attribute" : "attributes";
+      const isExclusionOnly = extraAttrs.every(
+        (attr) =>
+          attr.name === "com.apple.metadata:com_apple_backup_excludeItem" ||
+          attr.name === "com.apple.fileprovider.ignore#P",
+      );
+      throw new InventoryIssue({
+        check: "directory-extended-attribute",
+        relativePath: relative,
+        detail: `extra extended ${plural} ${safeNames.join(", ")} on ${subject}`,
+        remedy: remedyFor(
+          isExclusionOnly
+            ? `Move ${shown} outside the checkout (or remove it if it is a regenerable build cache, or strip the listed extended ${plural} with xattr -d to back it up)`
+            : `Move ${shown} outside the checkout (or strip the listed extended ${plural} with xattr -d to back it up)`,
+          `Strip the listed extended ${plural} with xattr -d`,
+        ),
+      });
+    }
+    if (indicator === "@" && attrs.length === 0) {
+      throw new InventoryIssue({
+        check: "directory-extended-attribute",
+        relativePath: relative,
+        detail: `unverified extended attribute on ${subject}`,
+        remedy: remedyFor(`Move ${shown} outside the checkout`, "Check extended attributes"),
+      });
+    }
+    if (attrs.length > 1) {
+      throw new InventoryIssue({
+        check: "directory-extended-attribute",
+        relativePath: relative,
+        detail: `duplicate provenance attribute on ${subject}`,
+        remedy: remedyFor(`Move ${shown} outside the checkout`, "Check extended attributes"),
+      });
+    }
+    return attrs[0]?.size ?? null;
+  };
+  const stamped: string[] = [];
+  for (const relative of relativePaths) {
+    const size = parseEntry(relative, "source");
+    if (parseEntry(relative, "backup") !== size) {
+      const shown = displayRelativePath(relative);
+      throw new InventoryIssue({
+        check: "directory-provenance",
+        relativePath: relative,
+        detail: `saved directory provenance size differs at ${shown}`,
+        remedy: `Move ${shown} outside the checkout (or recreate it inside this session), then ${retryClear}.`,
+      });
+    }
+    if (size !== null) stamped.push("./" + relative);
+  }
+  if (line !== lines.length) {
+    const last = relativePaths.at(-1);
+    throw new InventoryIssue({
+      check: "directory-listing",
+      ...(last === undefined ? {} : { relativePath: last }),
+      detail:
+        last !== undefined
+          ? `unexpected directory listing entries after ${displayRelativePath(last)}`
+          : "unexpected directory listing",
+      remedy: `${last !== undefined ? `Move ${displayRelativePath(last)} outside the checkout, then ` : ""}${retrySame}.`,
+    });
+  }
+  return stamped;
+}
+
+export function parseLinuxPaxDirectoryArchive(
+  stdout: Buffer,
+  relativePaths: readonly string[],
+  saveIgnored = true,
+): void {
+  const end = relativePaths.length * 512;
+  if (
+    stdout.length >= end + 512 &&
+    relativePaths.every((_, index) => stdout[index * 512 + 156] === 53) &&
+    stdout.subarray(end, end + 512).every((byte) => byte === 0)
+  ) {
+    return;
+  }
+  const retryClear = retryAfterClearing(saveIgnored);
+  const retrySame = retrySameRelease(saveIgnored);
+  let offset = 0;
+  let dirIndex = 0;
+  while (offset + 512 <= stdout.length) {
+    const header = stdout.subarray(offset, offset + 512);
+    if (header.every((byte) => byte === 0)) break;
+    const typeflag = header[156];
+    const sizeField = header.subarray(124, 136).toString("ascii").replace(/\0.*$/, "").trim();
+    const size = sizeField ? Number.parseInt(sizeField, 8) : 0;
+    const dataBlocks = Number.isFinite(size) && size > 0 ? Math.ceil(size / 512) * 512 : 0;
+    if (typeflag === 120) {
+      const relative = relativePaths[dirIndex] ?? relativePaths[0] ?? ".";
+      const payload = stdout.subarray(offset + 512, offset + 512 + Math.max(0, size));
+      const keys: string[] = [];
+      let pos = 0;
+      while (pos < payload.length) {
+        const space = payload.indexOf(0x20, pos);
+        if (space === -1) break;
+        const len = Number.parseInt(payload.subarray(pos, space).toString("ascii"), 10);
+        if (!Number.isInteger(len) || len <= space - pos || pos + len > payload.length) break;
+        const record = payload.subarray(space + 1, pos + len);
+        const eq = record.indexOf(0x3d);
+        // Only record PAX keys; never decode or expose extended attribute values.
+        if (eq !== -1) keys.push(record.subarray(0, eq).toString("utf8"));
+        pos += len;
+      }
+      const xattrs: string[] = [];
+      let hasAcl = false;
+      let hasSelinux = false;
+      for (const key of keys) {
+        if (
+          key.startsWith("SCHILY.acl.") ||
+          key === "SCHILY.xattr.system.posix_acl_access" ||
+          key === "SCHILY.xattr.system.posix_acl_default"
+        ) {
+          hasAcl = true;
+        } else if (key === "RHT.security.selinux" || key === "SCHILY.xattr.security.selinux") {
+          hasSelinux = true;
+        } else if (key.startsWith("SCHILY.xattr.")) {
+          xattrs.push(displayToken(key.slice("SCHILY.xattr.".length)));
+        }
+      }
+      const shown = displayRelativePath(relative);
+      if (xattrs.length > 0) {
+        const listed = xattrs.slice(0, 5).join(", ");
+        const plural = xattrs.length === 1 ? "attribute" : "attributes";
+        throw new InventoryIssue({
+          check: "directory-extended-attribute",
+          relativePath: relative,
+          detail: `extra extended ${plural} ${listed} on ${shown}`,
+          remedy: `Move ${shown} outside the checkout (or remove the listed extended ${plural} to back it up), then ${retryClear}.`,
+        });
+      }
+      if (hasAcl) {
+        throw new InventoryIssue({
+          check: "directory-acl",
+          relativePath: relative,
+          detail: `POSIX ACL on ${shown}`,
+          remedy: `Move ${shown} outside the checkout (or clear its POSIX ACL with setfacl -b), then ${retryClear}.`,
+        });
+      }
+      if (hasSelinux) {
+        throw new InventoryIssue({
+          check: "directory-selinux",
+          relativePath: relative,
+          detail: `SELinux label on ${shown}`,
+          remedy: `Move ${shown} outside the checkout (or clear its SELinux label), then ${retryClear}.`,
+        });
+      }
+      const listedKeys = keys.map(displayToken).filter(Boolean).slice(0, 5).join(", ");
+      throw new InventoryIssue({
+        check: "directory-metadata",
+        relativePath: relative,
+        detail: listedKeys
+          ? `unverified directory metadata (${listedKeys}) on ${shown}`
+          : `unverified directory metadata on ${shown}`,
+        remedy: `Move ${shown} outside the checkout, then ${retryClear}.`,
+      });
+    }
+    if (typeflag === 53) dirIndex++;
+    offset += 512 + dataBlocks;
+  }
+  const fallbackRelative = dirIndex < relativePaths.length ? relativePaths[dirIndex] : undefined;
+  throw new InventoryIssue({
+    check: "directory-metadata",
+    ...(fallbackRelative === undefined ? {} : { relativePath: fallbackRelative }),
+    detail:
+      fallbackRelative !== undefined
+        ? `unverified directory archive metadata for ${displayRelativePath(fallbackRelative)}`
+        : "unexpected directory archive output",
+    remedy: `${fallbackRelative !== undefined ? `Move ${displayRelativePath(fallbackRelative)} outside the checkout, then ` : ""}${retrySame}.`,
+  });
+}
+
+export function formatDarwinSymlinkLinkFailure(input: {
+  readonly cwd: string;
+  readonly saved: string;
+  readonly parent: string;
+  readonly sources: readonly string[];
+  readonly error: unknown;
+  readonly missingTargets?: readonly string[];
+  readonly saveIgnored?: boolean;
+  readonly allowOrdinaryRetry?: boolean;
+}) {
+  const {
+    cwd,
+    saved,
+    parent,
+    sources,
+    error,
+    missingTargets,
+    saveIgnored = true,
+    allowOrdinaryRetry = true,
+  } = input;
+  // Darwin stderr and paths are always POSIX regardless of the host running unit tests.
+  const posix = NodePath.posix;
+  const stderrLines = errorStderrLines(error);
+  const missingSet =
+    missingTargets && missingTargets.length > 0 ? new Set(missingTargets) : undefined;
+  const candidateSources = missingSet
+    ? sources.filter((source) => missingSet.has(source))
+    : sources;
+  const candidates = candidateSources
+    .flatMap((source) => [
+      { key: source, needle: posix.join(parent, posix.basename(source)) },
+      { key: source, needle: source },
+    ])
+    .sort((left, right) => right.needle.length - left.needle.length);
+  const matched = matchUnambiguousStderrEntry(stderrLines, candidates, {
+    preferSingleClause: true,
+  });
+  const failedSource =
+    matched.key ??
+    (sources.length === 1
+      ? sources[0]
+      : missingTargets?.length === 1
+        ? missingTargets[0]
+        : undefined);
+  const failedRelative =
+    failedSource !== undefined
+      ? toRelativePosix(cwd, failedSource, posix)
+      : toRelativePosix(saved, parent, posix) || ".";
+  const fallbackSuffix =
+    matched.suffix === undefined && stderrLines[0] !== undefined
+      ? stderrDiagnosticClause(stderrLines[0])
+      : matched.suffix;
+  const finalReason = recognizedErrorReason(error, fallbackSuffix);
+  const shown = displayRelativePath(failedRelative);
+  const retrySame = retrySameRelease(saveIgnored);
+  // An unknown reason has no step of its own.
+  const code = errorErrnoCode(error) ?? findStderrReason(fallbackSuffix ?? "")?.[2] ?? "UNKNOWN";
+  return new InventoryIssue({
+    check: "symlink-hard-link",
+    relativePath: failedRelative,
+    detail: `could not hard-link symlink at ${shown} (${finalReason})`,
+    remedy: entryRemedy(
+      { code, cause: error },
+      { relativePath: failedRelative },
+      retrySame,
+      allowOrdinaryRetry ? retryAfterClearing(saveIgnored) : retrySame,
+    ),
+    cause: error,
+  });
+}
+
+export function formatDirectoryMetadataProbeFailure(input: {
+  readonly probe: string;
+  readonly pairs: ReadonlyArray<{ readonly source: string; readonly target: string }>;
+  readonly relativePaths: readonly string[];
+  readonly rawStderr?: string;
+  readonly cause?: unknown;
+  readonly saveIgnored?: boolean;
+}) {
+  const { probe, pairs, relativePaths, rawStderr, cause, saveIgnored = true } = input;
+  const stderrLines = [
+    ...(rawStderr
+      ? rawStderr
+          .split("\n")
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : []),
+    ...errorStderrLines(cause),
+  ];
+  let matchedRelative: string | undefined;
+  let matchedSuffix: string | undefined;
+  if (probe === "directory metadata inspection") {
+    const tarByEncodedPath = new Map<string, Set<string>>();
+    for (let index = 0; index < pairs.length; index++) {
+      const { source } = pairs[index]!;
+      const relative = relativePaths[index]!;
+      for (const encoded of ["." + gnuTarCQuote(source), "." + gnuTarControlQuote(source)]) {
+        const matches = tarByEncodedPath.get(encoded) ?? new Set<string>();
+        matches.add(relative);
+        tarByEncodedPath.set(encoded, matches);
+      }
+    }
+    for (const line of stderrLines) {
+      const parsed = parseGnuTarStderrLine(line);
+      if (!parsed) continue;
+      const relatives = tarByEncodedPath.get(parsed.encodedPath);
+      if (!relatives || relatives.size === 0) continue;
+      if (relatives.size === 1) {
+        matchedRelative = [...relatives][0];
+      }
+      matchedSuffix = parsed.suffix;
+      break;
+    }
+  } else {
+    const candidates = pairs
+      .flatMap(({ source, target }, index) => {
+        const relative = relativePaths[index]!;
+        const needles =
+          probe === "directory listing"
+            ? new Set([target, source])
+            : new Set(["./" + relative, relative, target, source]);
+        return [...needles].map((needle) => ({ key: relative, needle }));
+      })
+      .sort((left, right) => right.needle.length - left.needle.length);
+    const matched = matchUnambiguousStderrEntry(stderrLines, candidates, {
+      preferSingleClause: probe === "directory listing",
+    });
+    matchedRelative = matched.key;
+    matchedSuffix = matched.suffix;
+  }
+  const mentioned = matchedRelative ?? (relativePaths.length === 1 ? relativePaths[0] : undefined);
+  const diagnosticClause =
+    matchedSuffix !== undefined
+      ? matchedSuffix
+      : stderrLines[0] !== undefined
+        ? ((probe === "directory metadata inspection"
+            ? parseGnuTarStderrLine(stderrLines[0])?.suffix
+            : undefined) ?? stderrDiagnosticClause(stderrLines[0]))
+        : undefined;
+  const reason = recognizedErrorReason(cause, diagnosticClause);
+  const location = mentioned !== undefined ? ` for ${displayRelativePath(mentioned)}` : "";
+  const retrySame = retrySameRelease(saveIgnored);
+  return new InventoryIssue({
+    check: "directory-metadata-probe",
+    ...(mentioned === undefined ? {} : { relativePath: mentioned }),
+    detail: `${probe}${location} failed (${reason})`,
+    remedy: `${mentioned !== undefined ? `Check permissions on ${displayRelativePath(mentioned)} or move it outside the checkout, then ` : ""}${retrySame}.`,
+    ...(cause === undefined ? {} : { cause }),
+  });
+}
 
 async function saveGroups(
   cwd: string,
@@ -1031,24 +1962,49 @@ async function saveGroups(
   links: typeof BackupLinks.Service,
   capture: BackupCapture,
   signal: AbortSignal,
+  saveIgnored: boolean,
 ) {
-  const capacity = { limit: await links.limit(cwd, signal), link: links.link };
-  const pending = groups.values();
+  const limit = await links.limit(cwd, signal).catch((cause: unknown) => {
+    throw new InventoryIssue({
+      check: "hard-link-limit",
+      detail: `the checkout's hard-link limit could not be read (${recognizedErrorReason(cause)})`,
+      remedy: `Check that getconf LINK_MAX answers in the checkout, then ${retrySameRelease(saveIgnored)}.`,
+      cause,
+    });
+  });
+  const capacity = { limit, link: links.link };
+  const ordered = [...groups.values()];
+  let next = 0;
+  // Groups start in order and each one that started finishes, so the earliest group that fails is
+  // always among these, whichever fails soonest.
+  const failures: Array<{ readonly position: number; readonly error: unknown }> = [];
   const worker = async () => {
-    for (const group of pending) {
-      signal.throwIfAborted();
-      const bytes = await preserveGroup(cwd, saved, group, capacity, capture.copies, signal);
-      capture.allocatedBytes += bytes;
+    while (!failures.length && next < ordered.length) {
+      const position = next++;
+      try {
+        signal.throwIfAborted();
+        const bytes = await preserveGroup(
+          cwd,
+          saved,
+          ordered[position]!,
+          capacity,
+          capture.copies,
+          signal,
+        );
+        capture.allocatedBytes += bytes;
+      } catch (error) {
+        failures.push({ position, error });
+      }
     }
   };
-  await allCompleted(
-    Array.from({ length: Math.min(groups.size, 16) }, () =>
-      worker().catch((error: unknown) => {
-        groups.clear();
-        throw error;
-      }),
-    ),
+  await Promise.all(Array.from({ length: Math.min(ordered.length, 16) }, worker));
+  // Copies are recorded as they are made. Whatever checks or discards them stops at the first bad one.
+  const positions = new Map(ordered.map(({ names }, position) => [names[0], position]));
+  capture.copies.sort(
+    (left, right) => positions.get(left.names[0])! - positions.get(right.names[0])!,
   );
+  const [earliest] = failures.sort((left, right) => left.position - right.position);
+  if (earliest) throw earliest.error;
 }
 
 async function verifySavedDirectories(
@@ -1057,54 +2013,84 @@ async function verifySavedDirectories(
   saved: string,
   pairs: ReadonlyArray<{ source: string; target: string }>,
   signal: AbortSignal,
+  saveIgnored = true,
 ) {
   if (pairs.length === 0 || platform === "win32") return;
   const options = { signal, timeout: 30_000 };
+  const relativePaths = pairs.map(({ source }) => toRelativePosix(cwd, source));
+  const retryClear = retryAfterClearing(saveIgnored);
+  const retrySame = retrySameRelease(saveIgnored);
+  const probeIssue = (probe: string, rawStderr?: string, cause?: unknown) =>
+    formatDirectoryMetadataProbeFailure({
+      probe,
+      pairs,
+      relativePaths,
+      ...(rawStderr === undefined ? {} : { rawStderr }),
+      ...(cause === undefined ? {} : { cause }),
+      saveIgnored,
+    });
   // Each mismatch names itself and a failed probe keeps its own error, so a kept checkout can be diagnosed.
   const verify = async () => {
     if (platform === "darwin") {
       // -f keeps source/backup pairs in argument order. -b escapes embedded newlines in names.
       const paths = pairs.flatMap(({ source, target }) => [source, target]);
-      const { stdout, stderr } = await runFile("/bin/ls", ["-ldfnObe@", ...paths], options);
-      if (stderr) throw new Error(`Directory listing reported: ${stderr.trimEnd()}`);
-      const lines = stdout.trimEnd().split("\n");
-      let line = 0;
-      const readProvenanceSize = () => {
-        const entry = /^d[rwxstST-]{9}(@?) +\d+ +\d+ +\d+ +- +/.exec(lines[line++] ?? "");
-        if (!entry) throw new Error("Unverified directory flags or ACL");
-        if (!entry[1]) return null;
-        // Darwin ls aligns the attribute size with the widest size in this batch.
-        const attr = /^\tcom\.apple\.provenance\t *(\d+) *$/.exec(lines[line++] ?? "");
-        if (!attr) throw new Error("Unverified directory attribute");
-        return attr[1];
-      };
-      const stamped: string[] = [];
-      for (const { source } of pairs) {
-        const size = readProvenanceSize();
-        if (readProvenanceSize() !== size)
-          throw new Error("Saved directory provenance size differs");
-        if (size !== null) stamped.push("./" + NodePath.relative(cwd, source));
-      }
-      if (line !== lines.length) throw new Error("Unexpected directory listing");
+      const { stdout, stderr } = await runFile("/bin/ls", ["-ldfnObe@", ...paths], options).catch(
+        (cause: unknown) => {
+          throw probeIssue("directory listing", undefined, cause);
+        },
+      );
+      if (stderr) throw probeIssue("directory listing", stderr.trimEnd());
+      const stamped = parseDarwinDirectoryListing(stdout, relativePaths, saveIgnored);
       if (!stamped.length) return;
       // macOS can give both new directories a provenance attribute. Compare all bytes at
       // identical relative names. A different stamp, an extra attribute or an ACL keeps the tree.
-      const readValues = (directory: string) =>
-        runFile("/usr/bin/xattr", ["-px", "com.apple.provenance", ...stamped], {
+      const readValues = (directory: string, targets: readonly string[]) =>
+        runFile("/usr/bin/xattr", ["-px", "com.apple.provenance", ...targets], {
           ...options,
           cwd: directory,
           encoding: "buffer",
         });
-      const [original, backup] = await Promise.all([readValues(cwd), readValues(saved)]);
+      const [original, backup] = await allCompleted([
+        readValues(cwd, stamped),
+        readValues(saved, stamped),
+      ]).catch((cause: unknown) => {
+        throw probeIssue("directory provenance read", undefined, cause);
+      });
       if (original.stderr.length || backup.stderr.length) {
         const readErrors = Buffer.concat([original.stderr, backup.stderr]).toString().trimEnd();
-        throw new Error(`Directory attribute read reported: ${readErrors || "blank output"}`);
+        throw probeIssue("directory provenance read", readErrors || "unexpected tool output");
       }
-      if (!original.stdout.equals(backup.stdout))
-        throw new Error("Saved directory provenance differs");
+      if (!original.stdout.equals(backup.stdout)) {
+        let mismatched = stamped[0]!.slice(2);
+        if (stamped.length > 1) {
+          for (const target of stamped) {
+            const [origSingle, backupSingle] = await Promise.all([
+              readValues(cwd, [target]),
+              readValues(saved, [target]),
+            ]).catch(() => [null, null] as const);
+            if (!origSingle || !backupSingle || !origSingle.stdout.equals(backupSingle.stdout)) {
+              mismatched = target.slice(2);
+              break;
+            }
+          }
+        }
+        const shown = displayRelativePath(mismatched);
+        throw new InventoryIssue({
+          check: "directory-provenance",
+          relativePath: mismatched,
+          detail: `saved directory provenance differs at ${shown}`,
+          remedy: `Move ${shown} outside the checkout (or recreate it inside this session), then ${retryClear}.`,
+        });
+      }
       return;
     }
-    if (platform !== "linux") throw new Error(`Unsupported platform ${platform}`);
+    if (platform !== "linux") {
+      throw new InventoryIssue({
+        check: "unsupported-platform",
+        detail: `unsupported platform ${platform}`,
+        remedy: `${retrySame}.`,
+      });
+    }
     const directories = pairs.map(({ source }) => source);
     // After dropping timestamps and long path records, any PAX header carries unsupported metadata.
     const { stdout, stderr } = await runFile(
@@ -1117,22 +2103,19 @@ async function verifySavedDirectories(
         "--acls",
         "--selinux",
         "--no-recursion",
+        "--no-unquote",
         "--pax-option=delete=atime,delete=ctime,delete=mtime,delete=path",
         "-C",
         "/",
         ...directories.map((directory) => "." + directory),
       ],
       { ...options, encoding: "buffer", env: { ...process.env, TAR_OPTIONS: "" } },
-    );
+    ).catch((cause: unknown) => {
+      throw probeIssue("directory metadata inspection", undefined, cause);
+    });
     if (stderr.length)
-      throw new Error(`Directory archive reported: ${stderr.toString().trimEnd()}`);
-    const end = directories.length * 512;
-    if (
-      stdout.length < end + 512 ||
-      !directories.every((_, index) => stdout[index * 512 + 156] === 53) ||
-      !stdout.subarray(end, end + 512).every((byte) => byte === 0)
-    )
-      throw new Error("Directory carries extended attributes, ACLs or SELinux labels");
+      throw probeIssue("directory metadata inspection", stderr.toString().trimEnd());
+    parseLinuxPaxDirectoryArchive(stdout, relativePaths, saveIgnored);
   };
   await verify().catch((cause: unknown) => {
     throw new Error("Ignored directory metadata cannot be preserved", { cause });
@@ -1140,28 +2123,82 @@ async function verifySavedDirectories(
 }
 
 // Only unlink a staged name while the source still owns the same inode. Never recursively remove a backup.
-async function discardUnpublished(source: string, saved: string): Promise<void> {
-  if ((await NodeFSP.realpath(saved)) !== saved || (await NodeFSP.realpath(source)) !== source)
-    throw new Error("Backup directory changed");
-  const entries = await NodeFSP.readdir(saved, { withFileTypes: true });
-  for (const entry of entries) {
-    if (entry.name.includes("\uFFFD")) throw new Error("Uninspectable backup name");
-    const original = NodePath.join(source, entry.name);
-    const target = NodePath.join(saved, entry.name);
-    if (entry.isDirectory()) await discardUnpublished(original, target);
-    else {
-      await verifySavedPair(original, target);
-      await NodeFSP.unlink(target);
+const discardUnpublished = (cwd: string, savedFiles: string, relative = "."): Promise<void> =>
+  namingEntry(relative, async (at) => {
+    const source = NodePath.join(cwd, relative);
+    const saved = NodePath.join(savedFiles, relative);
+    if ((await NodeFSP.realpath(saved)) !== saved || (await NodeFSP.realpath(source)) !== source)
+      throw checkError("Backup directory changed");
+    const entries = await NodeFSP.readdir(saved, { withFileTypes: true });
+    for (const entry of entries) {
+      const name = NodePath.join(relative, entry.name);
+      at(normalizeRelative(name));
+      if (entry.name.includes("\uFFFD")) throw checkError("Uninspectable backup name");
+      if (entry.isDirectory()) await discardUnpublished(cwd, savedFiles, name);
+      else {
+        const target = NodePath.join(savedFiles, name);
+        await verifySavedPair(NodePath.join(cwd, name), target);
+        await NodeFSP.unlink(target);
+      }
     }
-  }
-  await NodeFSP.rmdir(saved);
-}
+    at(normalizeRelative(relative));
+    await NodeFSP.rmdir(saved);
+  });
 
-const checkSavedCaches = <A>(saved: string, read: (signal: AbortSignal) => Promise<A>) =>
-  Effect.tryPromise({
+const setupCacheIssue = (
+  error: unknown,
+  saveIgnored: boolean,
+  context: "capture" | "verification",
+) => {
+  const retrySame = retrySameRelease(saveIgnored);
+  if (isTimedOut(error)) {
+    return new InventoryIssue({
+      check: "setup-cache-timeout",
+      detail: "preserved setup cache verification timed out",
+      remedy:
+        context === "capture"
+          ? `Check disk health or move large caches outside the checkout, then ${retrySame}.`
+          : `Inspect the checkout and ${retrySame}.`,
+      cause: error,
+    });
+  }
+  const failingPath = failedEntry(error)?.relativePath;
+  const reason = recognizedErrorReason(error);
+  return new InventoryIssue({
+    check: "setup-cache-verification",
+    ...(failingPath === undefined ? {} : { relativePath: failingPath }),
+    detail:
+      failingPath !== undefined
+        ? `preserved setup cache ${displayRelativePath(failingPath)} could not be verified (${reason})`
+        : `preserved setup caches could not be verified (${reason})`,
+    remedy:
+      context === "capture"
+        ? `Check the T3 home release directory and ${retrySame}.`
+        : `Inspect the checkout and ${retrySame}.`,
+    cause: error,
+  });
+};
+
+const checkSavedCaches = Effect.fn("WorktreeRelease.checkSavedCaches")(function* <A>(
+  saved: string,
+  read: (signal: AbortSignal) => Promise<A>,
+  options: { readonly saveIgnored: boolean; readonly context: "capture" | "verification" },
+) {
+  const timeout = yield* WorktreeBackupCacheTimeout;
+  return yield* Effect.tryPromise({
     try: read,
     catch: releaseIoError("check preserved setup caches", saved),
-  }).pipe(Effect.timeout("10 minutes"));
+  }).pipe(
+    Effect.timeout(timeout),
+    Effect.catchTags({
+      WorktreeReleaseIoError: (error) =>
+        Effect.fail(setupCacheIssue(error, options.saveIgnored, options.context)),
+    }),
+    Effect.catchIf(Cause.isTimeoutError, (timeoutError) =>
+      Effect.fail(setupCacheIssue(timeoutError, options.saveIgnored, options.context)),
+    ),
+  );
+});
 
 type IdleBackup = {
   proof: SetupProof;
@@ -1176,209 +2213,775 @@ const inspectIgnored = Effect.fn("WorktreeRelease.inspectIgnored")(function* (
   operation?: BackupCapture | "verify-original",
   idle?: IdleBackup,
   copies?: readonly SavedCopy[],
+  saveIgnored = true,
 ) {
   const capture = typeof operation === "object" ? operation : undefined;
   const platform = yield* HostProcess.Platform;
-  const saved = yield* existingWorkspacePath(savedFiles);
-  if (saved !== savedFiles || saved === cwd || saved.startsWith(cwd + NodePath.sep)) return false;
-  const pending: string[] = [];
-  const groups = new Map<string, BackupGroup>();
-  const symlinkInodes = new Set<string>();
-  const independent = new Set(copies?.flatMap((copy) => copy.names));
-  for (const record of status.split("\0").filter(Boolean)) {
-    if (!record.startsWith("!! ")) continue;
-    const name = record.slice(3).replace(/\/$/, "");
-    if (
-      name.includes("\uFFFD") ||
-      NodePath.isAbsolute(name) ||
-      name
-        .split(/[\\/]/)
-        .some((part) => !part || part === "." || part === ".." || part.toLowerCase() === ".git")
-    )
-      return false;
-    pending.push(name);
-  }
-  if (operation === "verify-original") {
-    const caches = idle?.caches;
-    if (idle && !pending.length && !caches?.roots.length) return false;
-    if (idle && caches) {
-      if (
-        !(yield* checkSavedCaches(saved, (signal) =>
-          matchesSavedCaches(saved, idle.proof, caches, signal),
-        ))
-      )
-        return false;
+  const maxEntries = yield* WorktreeBackupInventoryLimit;
+  const batchTimeout = yield* WorktreeBackupBatchTimeout;
+  const inventoryTimeout = yield* WorktreeBackupInventoryTimeout;
+  const retryClear = retryAfterClearing(saveIgnored);
+  const retrySame = retrySameRelease(saveIgnored);
+  const inventoryOperation: BackupOperation = capture ? "inventory" : "verification";
+  // What the overall time limit interrupts. Only the inventory works on one batch at a time, so
+  // only it can say which entry it was near.
+  let progress: { operation: BackupOperation; step: string; near?: string } = {
+    operation: inventoryOperation,
+    step: "ignored file inventory",
+  };
+  const failIssue = (issue: InventoryIssue, op: BackupOperation = inventoryOperation) => {
+    const wrapped =
+      capture || copies
+        ? new BackupError({ operation: op, cause: issue })
+        : releaseIoError("save ignored files", savedFiles)(issue);
+    return annotateRefusalSpan(op, issue).pipe(Effect.andThen(Effect.fail(wrapped)));
+  };
+  return yield* Effect.gen(function* () {
+    const saved = yield* existingWorkspacePath(savedFiles).pipe(
+      Effect.catchTags({
+        WorkspaceLeasePathError: (error) =>
+          failIssue(
+            new InventoryIssue({
+              check: "backup-directory-unavailable",
+              detail: `backup directory could not be inspected (${recognizedErrorReason(error.cause)})`,
+              remedy: `Ensure the T3 home release directory is accessible and ${retrySame}.`,
+              cause: error,
+            }),
+          ),
+      }),
+    );
+    if (saved !== savedFiles) {
+      return yield* failIssue(
+        new InventoryIssue({
+          check: "backup-directory-redirected",
+          detail: "backup directory path is redirected",
+          remedy: `Ensure the T3 home release directory is a real directory without symlinks and ${retrySame}.`,
+        }),
+      );
     }
-    // A whole captured root can disappear before Git removes its registration. Only compare
-    // backup names here: a parent created to hold a nested cache also contains installed files in cwd.
-    const parents = new Map<string, Set<string>>([[saved, new Set()]]);
-    for (const name of [...pending, ...(caches?.roots ?? [])]) {
-      let item = NodePath.join(saved, name);
-      while (item !== saved) {
-        const parent = NodePath.dirname(item);
-        const names = parents.get(parent) ?? new Set<string>();
-        const child = NodePath.basename(item);
-        if (names.has(child)) break;
-        names.add(child);
-        parents.set(parent, names);
-        item = parent;
+    if (saved === cwd || saved.startsWith(cwd + NodePath.sep)) {
+      return yield* failIssue(
+        new InventoryIssue({
+          check: "backup-directory-inside-checkout",
+          detail: "backup directory lies inside the checkout",
+          remedy: `Use a T3 home outside the checkout directory and ${retrySame}.`,
+        }),
+      );
+    }
+    const pending: string[] = [];
+    const groups = new Map<string, BackupGroup>();
+    const symlinkInodes = new Set<string>();
+    const deferredSymlinks: Array<{
+      readonly relative: string;
+      readonly source: string;
+      readonly target: string;
+      readonly targetParent: string;
+      readonly inode: string;
+      readonly stat: NodeFS.BigIntStats;
+    }> = [];
+    const independent = new Set(copies?.flatMap((copy) => copy.names));
+    for (const record of status.split("\0").filter(Boolean)) {
+      if (!record.startsWith("!! ")) continue;
+      const name = record.slice(3).replace(/\/$/, "");
+      if (name.includes("\uFFFD")) {
+        return yield* failIssue(
+          new InventoryIssue({
+            check: "undecodable-path",
+            relativePath: name,
+            detail: `undecodable ignored path at ${displayRelativePath(name)}`,
+            remedy: `Rename or move ${displayRelativePath(name)} outside the checkout, then ${retryClear}.`,
+          }),
+        );
+      }
+      if (NodePath.isAbsolute(name)) {
+        return yield* failIssue(
+          new InventoryIssue({
+            check: "absolute-ignored-path",
+            detail: "Git reported an absolute ignored path",
+            remedy: `Inspect git status --ignored in the checkout, then ${retrySame}.`,
+          }),
+        );
+      }
+      const parts = NodePath.sep === "/" ? name.split("/") : name.split(/[\\/]/);
+      const gitIndex = parts.findIndex((part) => part.toLowerCase() === ".git");
+      if (gitIndex !== -1) {
+        const repoPath = parts.slice(0, gitIndex).join("/") || name;
+        return yield* failIssue(nestedRepositoryIssue(repoPath, retryClear));
+      }
+      if (parts.some((part) => !part || part === "." || part === "..")) {
+        const shown = displayRelativePath(name);
+        return yield* failIssue(
+          new InventoryIssue({
+            check: "unsafe-path-segment",
+            relativePath: name,
+            detail: `unsafe path segment in ignored entry ${shown}`,
+            remedy: `Inspect git status --ignored, move or rename ${shown} outside the checkout, then ${retryClear}.`,
+          }),
+        );
+      }
+      pending.push(name);
+    }
+    if (operation === "verify-original") {
+      const caches = idle?.caches;
+      if (idle && !pending.length && !caches?.roots.length) {
+        return yield* failIssue(
+          new InventoryIssue({
+            check: "empty-idle-backup",
+            detail: "idle setup backup has no ignored files or preserved caches to verify",
+            remedy: `Inspect the checkout and ${retrySame}.`,
+          }),
+          "verification",
+        );
+      }
+      if (idle && caches) {
+        const matched = yield* checkSavedCaches(
+          saved,
+          (signal) => matchesSavedCaches(saved, idle.proof, caches, signal, maxEntries),
+          { saveIgnored, context: "verification" },
+        ).pipe(
+          Effect.catchTags({
+            WorktreeInventoryIssue: (issue) => failIssue(issue, "verification"),
+          }),
+        );
+        if (!matched) {
+          return yield* failIssue(
+            new InventoryIssue({
+              check: "setup-cache-mismatch",
+              detail: "preserved setup caches no longer match their recorded digest",
+              remedy: `Inspect the checkout and ${retrySame}.`,
+            }),
+            "verification",
+          );
+        }
+      }
+      // A whole captured root can disappear before Git removes its registration. Only compare
+      // backup names here: a parent created to hold a nested cache also contains installed files in cwd.
+      const parents = new Map<string, Set<string>>([[saved, new Set()]]);
+      for (const name of [...pending, ...(caches?.roots ?? [])]) {
+        let item = NodePath.join(saved, name);
+        while (item !== saved) {
+          const parent = NodePath.dirname(item);
+          const names = parents.get(parent) ?? new Set<string>();
+          const child = NodePath.basename(item);
+          if (names.has(child)) break;
+          names.add(child);
+          parents.set(parent, names);
+          item = parent;
+        }
+      }
+      for (const [parent, expected] of parents) {
+        const relativeParent = toRelativePosix(saved, parent) || ".";
+        const resolvedParent = yield* existingWorkspacePath(parent).pipe(
+          Effect.catchTags({
+            WorkspaceLeasePathError: (error) =>
+              failIssue(
+                new InventoryIssue({
+                  check: "backup-parent-unavailable",
+                  relativePath: relativeParent,
+                  detail: `saved backup parent directory ${displayRelativePath(relativeParent)} could not be inspected (${recognizedErrorReason(error.cause)})`,
+                  remedy: `Check the T3 home release directory and ${retrySame}.`,
+                  cause: error,
+                }),
+                "verification",
+              ),
+          }),
+        );
+        if (resolvedParent !== parent) {
+          return yield* failIssue(
+            new InventoryIssue({
+              check: "backup-parent-redirected",
+              relativePath: relativeParent,
+              detail: `saved backup parent directory ${displayRelativePath(relativeParent)} is redirected`,
+              remedy: `Check the T3 home release directory and ${retrySame}.`,
+            }),
+            "verification",
+          );
+        }
+        const actual = yield* Effect.tryPromise({
+          try: () => NodeFSP.readdir(parent),
+          catch: (cause) =>
+            new InventoryIssue({
+              check: "backup-directory-read",
+              relativePath: relativeParent,
+              detail: `could not read saved backup directory ${displayRelativePath(relativeParent)} (${recognizedErrorReason(cause)})`,
+              remedy: `Check the T3 home release directory and ${retrySame}.`,
+              cause,
+            }),
+        }).pipe(
+          Effect.catchTags({
+            WorktreeInventoryIssue: (issue) => failIssue(issue, "verification"),
+          }),
+        );
+        if (actual.length !== expected.size || actual.some((name) => !expected.has(name))) {
+          const actualSet = new Set(actual);
+          const diffName =
+            actual.find((name) => !expected.has(name)) ??
+            [...expected].find((name) => !actualSet.has(name));
+          const diffPath =
+            diffName === undefined
+              ? relativeParent
+              : relativeParent === "."
+                ? diffName
+                : `${relativeParent}/${diffName}`;
+          return yield* failIssue(
+            new InventoryIssue({
+              check: "backup-directory-entries",
+              relativePath: diffPath,
+              detail: `saved backup directory ${displayRelativePath(relativeParent)} no longer matches the checkout's ignored entries (${displayRelativePath(diffPath)})`,
+              remedy: `Stop writers and ${retrySame}.`,
+            }),
+            "verification",
+          );
+        }
       }
     }
-    for (const [parent, expected] of parents) {
-      if ((yield* existingWorkspacePath(parent)) !== parent) return false;
-      const actual = yield* Effect.tryPromise({
-        try: () => NodeFSP.readdir(parent),
-        catch: releaseIoError("read directory", parent),
-      });
-      if (actual.length !== expected.size || actual.some((name) => !expected.has(name)))
-        return false;
+    const stepOn =
+      (onSavedCopy: boolean) =>
+      async <A>(action: string, relative: string, run: () => Promise<A>): Promise<A> => {
+        try {
+          return await run();
+        } catch (cause) {
+          if (isInventoryIssue(cause)) throw cause;
+          throw new InventoryIssue({
+            check: "filesystem-error",
+            relativePath: relative,
+            detail: `could not ${action} ${displayRelativePath(relative)} (${recognizedErrorReason(cause)})`,
+            remedy: entryRemedy(
+              cause,
+              { relativePath: relative, onSavedCopy },
+              retrySame,
+              retrySame,
+            ),
+            cause,
+          });
+        }
+      };
+    const checkoutStep = stepOn(false);
+    const savedStep = stepOn(true);
+    const budget = createEntryBudget(maxEntries);
+    if (budget.seed(pending.length)) {
+      return yield* failIssue(
+        new InventoryIssue({
+          check: "entry-limit",
+          detail: `ignored file inventory exceeded the ${maxEntries.toLocaleString("en-US")}-entry limit`,
+          remedy: `Move or remove large regenerable directories (such as build caches or node_modules) outside the checkout, then ${retryClear}.`,
+        }),
+      );
     }
-  }
-  let count = 0;
-  while (pending.length) {
-    const batch = pending.splice(-64);
-    const results = yield* Effect.tryPromise({
-      try: (signal) => {
-        const symlinks = new Map<string, string[]>();
-        const directories: Array<{ source: string; target: string; stat: NodeFS.BigIntStats }> = [];
-        const work = allCompleted(
-          batch.map(async (name) => {
-            const source = NodePath.join(cwd, name);
-            const target = NodePath.join(saved, name);
-            const sourceParent = NodePath.dirname(source);
-            const targetParent = NodePath.dirname(target);
-            if ((await NodeFSP.realpath(sourceParent)) !== sourceParent)
-              throw new Error("Source directory changed");
-            if (capture) await NodeFSP.mkdir(targetParent, { recursive: true, mode: 0o700 });
-            if ((await NodeFSP.realpath(targetParent)) !== targetParent)
-              throw new Error("Saved directory changed");
-            const original = await NodeFSP.lstat(source, { bigint: true });
-            if (original.isDirectory()) {
-              if (capture) await NodeFSP.mkdir(target, { recursive: true, mode: 0o700 });
+    while (pending.length) {
+      const batch = pending.splice(-64);
+      const batchSample = normalizeRelative(batch[0] ?? "") || ".";
+      progress.near = batchSample;
+      const results = yield* Effect.tryPromise({
+        try: (signal) => {
+          const work = allCompleted(
+            batch.map(async (name) => {
+              const relative = normalizeRelative(name);
+              const shown = displayRelativePath(relative);
+              const source = NodePath.join(cwd, name);
+              const target = NodePath.join(saved, name);
+              const sourceParent = NodePath.dirname(source);
+              const targetParent = NodePath.dirname(target);
               if (
-                (await NodeFSP.realpath(target)) !== target ||
-                !(await NodeFSP.lstat(target)).isDirectory()
-              )
-                throw new Error("Missing saved directory");
-              directories.push({ source, target, stat: original });
-              const children = await NodeFSP.readdir(source);
-              if (operation === "verify-original") {
-                const savedChildren = new Set(await NodeFSP.readdir(target));
-                if (
-                  children.length !== savedChildren.size ||
-                  children.some((name) => !savedChildren.has(name))
-                )
-                  throw new Error("The original directory no longer matches its saved files");
+                (await checkoutStep("resolve parent directory of", relative, () =>
+                  NodeFSP.realpath(sourceParent),
+                )) !== sourceParent
+              ) {
+                throw new InventoryIssue({
+                  check: "redirected-source-parent",
+                  relativePath: relative,
+                  detail: `parent directory of ${shown} is symlinked or changed during inspection`,
+                  remedy: `Stop writers or replace symlinked parent directories for ${shown}, then ${retrySame}.`,
+                });
               }
-              return children.map((child) => {
-                if (child.includes("\uFFFD") || child.toLowerCase() === ".git")
-                  throw new Error("Uninspectable directory");
-                return NodePath.join(name, child);
-              });
-            }
-            if (!original.isFile() && !original.isSymbolicLink())
-              throw new Error("Special file requires its owner");
-            const relative = name.split(NodePath.sep).join("/");
-            if (capture && original.isFile()) {
-              const inode = inodeKey(original);
-              const group = groups.get(inode);
-              if (group) group.names.push(relative);
-              else groups.set(inode, { inode, names: [relative] });
-              return [];
-            }
-            if (independent.delete(relative)) return [];
-            if (capture && !symlinkInodes.has(inodeKey(original))) {
-              symlinkInodes.add(inodeKey(original));
-              capture.allocatedBytes += Number(original.blocks * 512n);
-            }
-            if (capture && platform === "darwin" && original.isSymbolicLink()) {
-              const siblings = symlinks.get(targetParent) ?? [];
-              siblings.push(source);
-              symlinks.set(targetParent, siblings);
-            } else {
-              if (capture) await NodeFSP.link(source, target);
-              await verifySavedPair(source, target);
-            }
-            return [];
-          }),
-        ).then(async (children) => {
-          await verifySavedDirectories(platform, cwd, saved, directories, signal);
-          if (platform !== "win32") {
-            await allCompleted(
-              directories.map(async ({ source, target, stat }) => {
-                const mode = Number(stat.mode & 0o7777n);
-                if (capture && (mode & 0o7700) === 0o700) await NodeFSP.chmod(target, mode);
-                const [current, saved] = await Promise.all([
-                  NodeFSP.lstat(source, { bigint: true }),
-                  NodeFSP.lstat(target, { bigint: true }),
-                ]);
-                if (
-                  !sameSetupFile(current, stat) ||
-                  !saved.isDirectory() ||
-                  current.mode !== saved.mode ||
-                  current.uid !== saved.uid ||
-                  current.gid !== saved.gid
-                )
-                  throw new Error(
-                    "Ignored directory metadata has changed or lacks a preserved copy",
+              if (capture) {
+                signal.throwIfAborted();
+                await savedStep("create backup parent directory for", relative, () =>
+                  makePrivateFolder(targetParent),
+                );
+              }
+              if (
+                (await savedStep("resolve saved parent directory for", relative, () =>
+                  NodeFSP.realpath(targetParent),
+                )) !== targetParent
+              ) {
+                throw new InventoryIssue({
+                  check: "redirected-backup-parent",
+                  relativePath: relative,
+                  detail: `saved backup parent directory for ${shown} changed or is redirected`,
+                  remedy: `Check the T3 home release directory and ${retrySame}.`,
+                });
+              }
+              const original = await checkoutStep("inspect", relative, () =>
+                NodeFSP.lstat(source, { bigint: true }),
+              );
+              if (original.isDirectory()) {
+                if (capture) {
+                  signal.throwIfAborted();
+                  await savedStep("create backup directory for", relative, () =>
+                    makePrivateFolder(target),
                   );
+                }
+                const realTarget = await savedStep("verify saved directory for", relative, () =>
+                  NodeFSP.realpath(target),
+                );
+                const savedTargetStat = await savedStep(
+                  "inspect saved directory for",
+                  relative,
+                  () => NodeFSP.lstat(target),
+                );
+                if (realTarget !== target || !savedTargetStat.isDirectory()) {
+                  throw new InventoryIssue({
+                    check: "missing-saved-directory",
+                    relativePath: relative,
+                    detail: `saved backup directory for ${shown} is missing or redirected`,
+                    remedy: `Check permissions and free space in the T3 home release directory and ${retrySame}.`,
+                  });
+                }
+                const children = await checkoutStep("read directory", relative, () =>
+                  NodeFSP.readdir(source),
+                );
+                if (operation === "verify-original") {
+                  const savedChildren = new Set(
+                    await savedStep("read saved directory for", relative, () =>
+                      NodeFSP.readdir(target),
+                    ),
+                  );
+                  if (
+                    children.length !== savedChildren.size ||
+                    children.some((childName) => !savedChildren.has(childName))
+                  ) {
+                    throw new InventoryIssue({
+                      check: "directory-entries-changed",
+                      relativePath: relative,
+                      detail: `directory ${shown} no longer matches its saved files`,
+                      remedy: `Stop writers modifying ${shown} and ${retrySame}.`,
+                    });
+                  }
+                }
+                return {
+                  relative,
+                  directory: { source, target, relative, stat: original },
+                  children: children.map((child) => {
+                    if (child.toLowerCase() === ".git") {
+                      throw nestedRepositoryIssue(relative, retryClear);
+                    }
+                    if (child.includes("\uFFFD")) {
+                      const childRelative = `${relative}/${child}`;
+                      const shownChild = displayRelativePath(childRelative);
+                      throw new InventoryIssue({
+                        check: "undecodable-filename",
+                        relativePath: childRelative,
+                        detail: `undecodable filename at ${shownChild}`,
+                        remedy: `Rename or move ${shownChild} outside the checkout, then ${retryClear}.`,
+                      });
+                    }
+                    return NodePath.join(name, child);
+                  }),
+                };
+              }
+              if (!original.isFile() && !original.isSymbolicLink()) {
+                const kind = specialFileKind(original);
+                throw new InventoryIssue({
+                  check: "special-file",
+                  relativePath: relative,
+                  detail: `special file (${kind}) at ${shown}`,
+                  remedy: `Stop any process using ${shown}, move or remove it outside the checkout, then ${retryClear}.`,
+                });
+              }
+              if (capture && original.isFile())
+                return { relative, file: inodeKey(original), children: [] as string[] };
+              if (capture && original.isSymbolicLink()) {
+                const symlink = {
+                  relative,
+                  source,
+                  target,
+                  targetParent,
+                  inode: inodeKey(original),
+                  stat: original,
+                };
+                return { relative, symlink, children: [] as string[] };
+              }
+              if (independent.delete(relative)) return { relative, children: [] as string[] };
+              await verifySavedPair(source, target).catch((cause: unknown) => {
+                throw new InventoryIssue({
+                  check: "saved-link-verification",
+                  relativePath: relative,
+                  detail: `saved link verification failed for ${shown} (${recognizedErrorReason(cause)})`,
+                  remedy: `Stop writers modifying ${shown} and ${retrySame}.`,
+                  cause,
+                });
+              });
+              return { relative, children: [] as string[] };
+            }),
+          ).then(async (entries) => {
+            const directories = entries.flatMap(({ directory }) => directory ?? []);
+            await verifySavedDirectories(platform, cwd, saved, directories, signal, saveIgnored);
+            if (platform !== "win32") {
+              await allCompleted(
+                directories.map(async ({ source, target, relative, stat }) => {
+                  const shown = displayRelativePath(relative);
+                  const mode = Number(stat.mode & 0o7777n);
+                  if (capture && (mode & 0o7700) === 0o700) {
+                    signal.throwIfAborted();
+                    await savedStep("set backup directory permissions for", relative, () =>
+                      NodeFSP.chmod(target, mode),
+                    );
+                  }
+                  const [current, savedStat] = await allCompleted([
+                    checkoutStep("re-inspect directory", relative, () =>
+                      NodeFSP.lstat(source, { bigint: true }),
+                    ),
+                    savedStep("re-inspect saved directory for", relative, () =>
+                      NodeFSP.lstat(target, { bigint: true }),
+                    ),
+                  ]);
+                  if (!sameSetupFile(current, stat)) {
+                    throw new InventoryIssue({
+                      check: "directory-changed",
+                      relativePath: relative,
+                      detail: `directory ${shown} changed during inspection`,
+                      remedy: `Stop writers modifying ${shown} and ${retrySame}.`,
+                    });
+                  }
+                  if (!savedStat.isDirectory()) {
+                    throw new InventoryIssue({
+                      check: "backup-directory-type",
+                      relativePath: relative,
+                      detail: `saved backup entry for ${shown} is not a directory`,
+                      remedy: `Check for concurrent modifications to the backup directory and ${retrySame}.`,
+                    });
+                  }
+                  if (current.mode !== savedStat.mode) {
+                    const actualMode = octalMode(Number(current.mode & 0o7777n));
+                    const backupMode = octalMode(Number(savedStat.mode & 0o7777n));
+                    throw new InventoryIssue({
+                      check: "directory-permissions",
+                      relativePath: relative,
+                      detail: `directory permissions ${actualMode} on ${shown} could not be preserved (backup has ${backupMode})`,
+                      remedy: `Set standard owner-accessible permissions without special bits (for example mode 0755 via chmod) or move ${shown} outside the checkout, then ${retryClear}.`,
+                    });
+                  }
+                  if (current.uid !== savedStat.uid || current.gid !== savedStat.gid) {
+                    const owner = `${savedStat.uid}:${savedStat.gid}`;
+                    const currentOwner = `${current.uid}:${current.gid}`;
+                    throw new InventoryIssue({
+                      check: "directory-owner",
+                      relativePath: relative,
+                      detail: `directory owner ${currentOwner} on ${shown} differs from backup owner ${owner}`,
+                      remedy: ownerRemedy(shown, { owner, currentOwner }, retryClear),
+                    });
+                  }
+                }),
+              );
+            }
+            return entries;
+          });
+          if (capture)
+            capture.pending = work.then(
+              () => undefined,
+              () => undefined,
+            );
+          return work;
+        },
+        catch: (cause) => {
+          if (!capture && !copies) return releaseIoError("save ignored files", saved)(cause);
+          return new BackupError({
+            operation: inventoryOperation,
+            cause:
+              findInventoryIssue(cause) ??
+              new InventoryIssue({
+                check: "inventory-error",
+                detail: recognizedErrorReason(cause),
+                remedy: `Move any nested repositories or special files outside the checkout, check permissions, then ${retrySame}.`,
+                cause,
               }),
-            );
+          });
+        },
+      }).pipe(
+        Effect.timeout(batchTimeout),
+        Effect.catchIf(Cause.isTimeoutError, (timeoutError) => {
+          const shown = displayRelativePath(batchSample);
+          return failIssue(
+            new InventoryIssue({
+              check: "inventory-batch-timeout",
+              relativePath: batchSample,
+              detail: `timed out inspecting ignored entries near ${shown}`,
+              remedy: `Check for slow mounts, hung processes, or very large ignored directories near ${shown}, then ${retrySame}.`,
+              cause: timeoutError,
+            }),
+          );
+        }),
+        Effect.tapError((error) => {
+          const issue = findInventoryIssue(error);
+          return issue ? annotateRefusalSpan(inventoryOperation, issue) : Effect.void;
+        }),
+      );
+      // Entries finish in any order. Listing them in the batch's order makes a refusal name the
+      // same one on every retry.
+      for (const { relative, file, symlink, children } of results) {
+        if (file !== undefined) {
+          const group = groups.get(file);
+          if (group) group.names.push(relative);
+          else groups.set(file, { inode: file, names: [relative] });
+        }
+        if (symlink) {
+          if (capture && !symlinkInodes.has(symlink.inode)) {
+            symlinkInodes.add(symlink.inode);
+            capture.allocatedBytes += Number(symlink.stat.blocks * 512n);
           }
-          // Darwin's link(2) follows the source symlink. ln -P links the inode and accepts siblings in one call.
-          for (const [parent, sources] of symlinks) {
-            await runFile("/bin/ln", ["-P", ...sources, parent], { signal, timeout: 30_000 });
-            await allCompleted(
-              sources.map((source) =>
-                verifySavedPair(source, NodePath.join(parent, NodePath.basename(source))),
-              ),
-            );
-          }
-          return children;
-        });
-        if (capture)
+          deferredSymlinks.push(symlink);
+        }
+        if (budget.add(children.length)) {
+          const shown = displayRelativePath(relative || ".");
+          return yield* failIssue(
+            new InventoryIssue({
+              check: "entry-limit",
+              relativePath: relative || ".",
+              detail: `ignored file inventory exceeded the ${maxEntries.toLocaleString("en-US")}-entry limit while inspecting ${shown}`,
+              remedy: `Move or remove large regenerable directories (such as build caches or node_modules) outside the checkout, then ${retryClear}.`,
+            }),
+          );
+        }
+        for (const child of children) pending.push(child);
+      }
+    }
+    // Capture regular files before linking symlinks: setup-proof hashes regular files without ctimeNs,
+    // whereas setup symlinks seal ctimeNs, so a limit/capture failure leaves setup proofs valid for retry.
+    const links = capture ? yield* BackupLinks : undefined;
+    if (capture && groups.size && links) {
+      progress = { operation: "capture", step: "saving ignored files" };
+      yield* Effect.tryPromise({
+        try: (signal) => {
+          const work = saveGroups(cwd, saved, groups, links, capture, signal, saveIgnored);
           capture.pending = work.then(
             () => undefined,
             () => undefined,
           );
-        return work;
-      },
-      catch: (cause) =>
-        capture || copies
-          ? new BackupError({ operation: capture ? "inventory" : "verification", cause })
-          : releaseIoError("save ignored files", saved)(cause),
-    }).pipe(Effect.timeout("30 seconds"));
-    for (const children of results) {
-      for (const child of children) pending.push(child);
+          return work;
+        },
+        catch: (cause) =>
+          findInventoryIssue(cause) ?? savedFileIssue("capture", cause, saveIgnored),
+      }).pipe(Effect.catch((issue) => failIssue(issue, "capture")));
     }
-    count += batch.length;
-    if (count + pending.length > 2_000_000) return false;
-  }
-  if (capture && groups.size) {
-    const links = yield* BackupLinks;
-    yield* Effect.tryPromise({
-      try: (signal) => {
-        const work = saveGroups(cwd, saved, groups, links, capture, signal);
-        capture.pending = work.then(
-          () => undefined,
-          () => undefined,
+    if (capture && deferredSymlinks.length && links) {
+      const lstat = links.lstat ?? NodeFSP.lstat;
+      // Link nested symlinks before top-level setup links (such as .env) so a first-batch failure leaves them untouched.
+      deferredSymlinks.sort(
+        (left, right) => right.relative.split("/").length - left.relative.split("/").length,
+      );
+      const linkedSymlinkInodes = new Set<string>();
+      let linkedAnySymlink = false;
+      const runSymlinkBatch = (
+        batchSample: string,
+        run: (signal: AbortSignal) => Promise<void>,
+      ) => {
+        progress = { operation: "inventory", step: "linking symlinks", near: batchSample };
+        return Effect.tryPromise({
+          try: (signal) => {
+            const work = run(signal);
+            capture.pending = work.then(
+              () => undefined,
+              () => undefined,
+            );
+            return work;
+          },
+          catch: (cause) =>
+            findInventoryIssue(cause) ??
+            new InventoryIssue({
+              check: "symlink-hard-link",
+              relativePath: batchSample,
+              detail: `could not hard-link symlink at ${displayRelativePath(batchSample)} (${recognizedErrorReason(cause)})`,
+              remedy: `Move ${displayRelativePath(batchSample)} outside the checkout, check permissions, then ${linkedAnySymlink ? retrySame : retryClear}.`,
+              cause,
+            }),
+        }).pipe(
+          Effect.timeout(batchTimeout),
+          Effect.catchIf(Cause.isTimeoutError, (timeoutError) => {
+            const shown = displayRelativePath(batchSample);
+            return Effect.fail(
+              new InventoryIssue({
+                check: "inventory-batch-timeout",
+                relativePath: batchSample,
+                detail: `timed out linking symlinks near ${shown}`,
+                remedy: `Check for slow mounts or hung processes near ${shown}, then ${retrySame}.`,
+                cause: timeoutError,
+              }),
+            );
+          }),
+          Effect.catch((issue) => failIssue(issue)),
         );
-        return work;
-      },
-      catch: (cause) => new BackupError({ operation: "capture", cause }),
-    });
-  }
-  const retained = capture?.copies ?? copies;
-  if (retained?.length) {
-    const live = (name: string) => !idle?.caches?.roots.some((root) => name.startsWith(root + "/"));
-    if ([...independent].some(live)) return false;
-    yield* Effect.tryPromise({
-      try: (signal) => verifyCopies(cwd, saved, retained, signal, live),
-      catch: (cause) => new BackupError({ operation: "verification", cause }),
-    });
-  }
-  return true;
-}, Effect.timeout("10 minutes"));
+      };
+      const sameAliasSymlink = (current: NodeFS.BigIntStats, original: NodeFS.BigIntStats) =>
+        current.isSymbolicLink() &&
+        current.dev === original.dev &&
+        current.ino === original.ino &&
+        current.birthtimeNs === original.birthtimeNs &&
+        current.mtimeNs === original.mtimeNs &&
+        current.mode === original.mode &&
+        current.uid === original.uid &&
+        current.gid === original.gid &&
+        current.size === original.size &&
+        current.ctimeNs >= original.ctimeNs;
+      const assertUnchangedSymlink = async (
+        entry: (typeof deferredSymlinks)[number],
+        signal: AbortSignal,
+      ) => {
+        signal.throwIfAborted();
+        const current = await checkoutStep("re-inspect symlink", entry.relative, () =>
+          lstat(entry.source, { bigint: true }),
+        );
+        signal.throwIfAborted();
+        const valid = linkedSymlinkInodes.has(entry.inode)
+          ? sameAliasSymlink(current, entry.stat)
+          : current.isSymbolicLink() && sameSetupFile(current, entry.stat);
+        if (!valid) {
+          const shown = displayRelativePath(entry.relative);
+          throw new InventoryIssue({
+            check: "symlink-changed",
+            relativePath: entry.relative,
+            detail: `symlink ${shown} changed during inspection`,
+            remedy: `Stop writers modifying ${shown} and ${retrySame}.`,
+          });
+        }
+      };
+      if (platform === "darwin") {
+        // Darwin's link(2) follows the source symlink. ln -P links the inode and accepts siblings in one call.
+        const byParent = new Map<string, Array<(typeof deferredSymlinks)[number]>>();
+        for (const entry of deferredSymlinks) {
+          const siblings = byParent.get(entry.targetParent) ?? [];
+          siblings.push(entry);
+          byParent.set(entry.targetParent, siblings);
+        }
+        for (const [parent, allEntries] of byParent) {
+          for (let index = 0; index < allEntries.length; index += 64) {
+            const entries = allEntries.slice(index, index + 64);
+            const sources = entries.map((entry) => entry.source);
+            const hadPriorLinks = linkedAnySymlink;
+            yield* runSymlinkBatch(entries[0]!.relative, async (signal) => {
+              await allCompleted(entries.map((entry) => assertUnchangedSymlink(entry, signal)));
+              signal.throwIfAborted();
+              try {
+                await runFile("/bin/ln", ["-P", ...sources, parent], { signal, timeout: 30_000 });
+              } catch (error) {
+                const missingTargets: string[] = [];
+                let createdAnyTarget = false;
+                if (sources.length > 1) {
+                  for (const source of sources) {
+                    const target = NodePath.join(parent, NodePath.basename(source));
+                    const exists = await NodeFSP.lstat(target).then(
+                      () => true,
+                      () => false,
+                    );
+                    if (exists) createdAnyTarget = true;
+                    else missingTargets.push(source);
+                  }
+                }
+                if (createdAnyTarget) linkedAnySymlink = true;
+                throw formatDarwinSymlinkLinkFailure({
+                  cwd,
+                  saved,
+                  parent,
+                  sources,
+                  error,
+                  missingTargets,
+                  saveIgnored,
+                  allowOrdinaryRetry: !hadPriorLinks && !createdAnyTarget,
+                });
+              }
+              linkedAnySymlink = true;
+              for (const entry of entries) linkedSymlinkInodes.add(entry.inode);
+              await allCompleted(
+                entries.map((entry) => {
+                  signal.throwIfAborted();
+                  return verifySavedPair(entry.source, entry.target).catch((cause: unknown) => {
+                    const shown = displayRelativePath(entry.relative);
+                    throw new InventoryIssue({
+                      check: "saved-link-verification",
+                      relativePath: entry.relative,
+                      detail: `saved symlink verification failed for ${shown} (${recognizedErrorReason(cause)})`,
+                      remedy: `Stop writers modifying ${shown} and ${retrySame}.`,
+                      cause,
+                    });
+                  });
+                }),
+              );
+            });
+          }
+        }
+      } else {
+        for (let index = 0; index < deferredSymlinks.length; index += 64) {
+          const entries = deferredSymlinks.slice(index, index + 64);
+          yield* runSymlinkBatch(entries[0]!.relative, async (signal) => {
+            // Verify every entry in the batch before linking any alias so sibling hard links do not skew ctimeNs.
+            await allCompleted(entries.map((entry) => assertUnchangedSymlink(entry, signal)));
+            signal.throwIfAborted();
+            for (const entry of entries) linkedSymlinkInodes.add(entry.inode);
+            await allCompleted(
+              entries.map(async (entry) => {
+                signal.throwIfAborted();
+                const shown = displayRelativePath(entry.relative);
+                await checkoutStep("hard-link symlink", entry.relative, () => {
+                  signal.throwIfAborted();
+                  return links.link(entry.source, entry.target);
+                });
+                linkedAnySymlink = true;
+                signal.throwIfAborted();
+                await verifySavedPair(entry.source, entry.target).catch((cause: unknown) => {
+                  throw new InventoryIssue({
+                    check: "saved-link-verification",
+                    relativePath: entry.relative,
+                    detail: `saved link verification failed for ${shown} (${recognizedErrorReason(cause)})`,
+                    remedy: `Stop writers modifying ${shown} and ${retrySame}.`,
+                    cause,
+                  });
+                });
+              }),
+            );
+          });
+        }
+      }
+    }
+    const retained = capture?.copies ?? copies;
+    if (retained?.length) {
+      const live = (name: string) =>
+        !idle?.caches?.roots.some((root) => name.startsWith(root + "/"));
+      const missing = [...independent].find(live);
+      if (missing !== undefined) {
+        const shown = displayRelativePath(missing);
+        return yield* failIssue(
+          new InventoryIssue({
+            check: "missing-independent-copy",
+            relativePath: missing,
+            detail: `independently copied ignored file ${shown} is missing from the checkout`,
+            remedy: `Stop writers and ${retrySame}.`,
+          }),
+          "verification",
+        );
+      }
+      progress = { operation: "verification", step: "checking independent copies" };
+      yield* Effect.tryPromise({
+        try: (signal) => verifyCopies(cwd, saved, retained, signal, live),
+        catch: (cause) => savedFileIssue("verification", cause, saveIgnored),
+      }).pipe(Effect.catch((issue) => failIssue(issue, "verification")));
+    }
+  }).pipe(
+    Effect.timeout(inventoryTimeout),
+    Effect.catchIf(Cause.isTimeoutError, (timeoutError) => {
+      const { operation: op, step, near } = progress;
+      return failIssue(
+        new InventoryIssue({
+          check: "inventory-timeout",
+          ...(near === undefined ? {} : { relativePath: near }),
+          detail: `${step} timed out${near === undefined ? "" : ` near ${displayRelativePath(near)}`}`,
+          remedy: `Move large regenerable directories outside the checkout or check disk health, then ${retrySame}.`,
+          cause: timeoutError,
+        }),
+        op,
+      );
+    }),
+  );
+});
 
 // Observe one SQLite snapshot, including archived threads. Resolve repeated bindings only once.
 const decodeReleaseMemberLineage = Schema.decodeUnknownEffect(
@@ -1418,7 +3021,7 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
           },
           catch: releaseIoError("read worktree paths", database),
         });
-        const matches = yield* Effect.forEach(
+        const checked = yield* Effect.forEach(
           paths,
           ({ storedPath }) =>
             Effect.gen(function* () {
@@ -1429,9 +3032,12 @@ const observeFamily = Effect.fn("WorktreeRelease.observeFamily")(function* (
               if ((yield* releaseReceiptPath(storedPath)) !== cwd)
                 return yield* hold("A thread points to an alias of the checkout directory itself.");
               return storedPath;
-            }),
+            }).pipe(Effect.exit),
           { concurrency: 16 },
         );
+        // Every path is checked before the first refusal in the list is reported, so a retry
+        // gives the same one.
+        const matches = yield* Effect.all(checked);
         const matchingPaths = yield* encodeCheckoutPaths(
           matches.filter((spelling) => spelling !== null),
         );
@@ -1579,7 +3185,15 @@ export const failureText = (error: unknown) => {
     const line = first && boundedLine(first);
     if (line && !parts.includes(line)) parts.push(line);
   };
-  for (let current = error, depth = 0; current instanceof Object && depth < 8; depth++) {
+  for (const current of causeChain(error)) {
+    if (isInventoryIssue(current)) {
+      add(current.detail);
+      break;
+    }
+    if (current instanceof SyntaxError) {
+      add("malformed JSON");
+      break;
+    }
     if (
       current instanceof Error &&
       !Cause.isUnknownError(current) &&
@@ -1587,14 +3201,16 @@ export const failureText = (error: unknown) => {
     )
       add(current.message);
     if ("stderr" in current) add(current.stderr);
-    current = "cause" in current ? current.cause : undefined;
   }
   return parts.slice(0, 4).join(": ") || "no error detail";
 };
 
-// A held checkout names what failed, so its owner can tell a slow disk from a changed file.
-const failedCheckHold = (reason: string, check: string, error: unknown) =>
-  Cause.isTimeoutError(error) ? `${check} timed out` : `${reason} (${failureText(error)})`;
+// A held checkout names what failed, so its owner can tell a slow disk from a changed file. A
+// timed-out backup check also names the entry it had reached.
+const failedCheckHold = (reason: string, check: string, error: unknown) => {
+  if (!isTimedOut(error)) return `${reason} (${failureText(error)})`;
+  return `${check} timed out${findInventoryIssue(error) ? ` (${failureText(error)})` : ""}`;
+};
 
 // A later cleanup cannot turn an unverified installation into an approved one.
 const verifiedSetup = (
@@ -1846,7 +3462,24 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       detail: "The durable ref must be separate from the worktree branch.",
     });
   const directory = path.join(input.stateDir, WORKTREE_RELEASE_DIRECTORY);
-  yield* fs.makeDirectory(directory, { recursive: true, mode: 0o700 });
+  const failBackupPrep = (error: unknown) => {
+    const retry = retrySameRelease(input.saveIgnored === true);
+    const issue = new InventoryIssue({
+      check: "backup-directory-unavailable",
+      detail: `backup directory could not be prepared (${recognizedErrorReason(error)})`,
+      remedy:
+        outOfSpaceRemedy(error, retry) ??
+        `Ensure the T3 home release directory is accessible and ${retry}.`,
+      cause: error,
+    });
+    return annotateRefusalSpan("inventory", issue).pipe(
+      Effect.andThen(Effect.fail(new BackupError({ operation: "inventory", cause: issue }))),
+    );
+  };
+  yield* Effect.tryPromise({
+    try: () => makePrivateFolder(directory),
+    catch: releaseIoError("create", directory),
+  }).pipe(Effect.catch(failBackupPrep));
   const branch = branchRef.slice("refs/heads/".length);
   const { family, linkedOwner } = input.dbPath
     ? yield* observeFamily(input.dbPath, cwd, input.threadId, input.runId, branch)
@@ -1933,7 +3566,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       ? { directoryIdentity: yield* checkoutDirectoryIdentity(cwd) }
       : {}),
   });
-  const backups = yield* existingWorkspacePath(directory);
+  const backups = yield* existingWorkspacePath(directory).pipe(Effect.catch(failBackupPrep));
   const modes = yield* checkModes(request, backups).pipe(Effect.mapError(modeFailure(cwd)));
   const extras = input.saveIgnored
     ? null
@@ -1941,8 +3574,8 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
         // Without the setup baseline nothing is preserved, so ignored output keeps the checkout.
         Effect.catch((cause) =>
           Effect.logError("Setup output could not be captured for a worktree release", {
-            cwd,
-            cause,
+            worktree: NodePath.basename(cwd),
+            reason: setupProofFailureReason(cause),
           }).pipe(Effect.as(null)),
         ),
       );
@@ -1961,6 +3594,7 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
             Effect.flatMap((parent) =>
               fs.makeTempDirectory({ directory: parent, prefix: "saved-" }),
             ),
+            Effect.catch(failBackupPrep),
           ),
           (saved) =>
             unpublished
@@ -1976,10 +3610,20 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
                     }),
                   ),
                   Effect.catch((cause) =>
-                    Effect.logWarning("Retained unpublished worktree backup", {
-                      threadId: input.threadId,
-                      savedFiles: saved,
-                      cause,
+                    Effect.gen(function* () {
+                      if (
+                        errorErrnoCode(cause) === "ENOENT" &&
+                        !(yield* fs.exists(saved).pipe(Effect.orElseSucceed(() => true)))
+                      ) {
+                        return;
+                      }
+                      const entry = failedEntry(cause)?.relativePath;
+                      yield* Effect.logWarning("Retained unpublished worktree backup", {
+                        threadId: input.threadId,
+                        backup: NodePath.basename(saved),
+                        ...(entry === undefined ? {} : { entry: displayRelativePath(entry) }),
+                        reason: recognizedErrorReason(cause),
+                      });
                     }),
                   ),
                 )
@@ -1988,18 +3632,42 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
       : undefined;
   if (savedFiles) {
     const records = extras?.records ?? (yield* worktreeStatus(cwd));
-    if (!(yield* inspectIgnored(cwd, savedFiles, records, capture)))
-      return yield* new BackupError({
-        operation: "inventory",
-        cause: new Error("Incomplete ignored file inventory"),
-      });
+    yield* inspectIgnored(
+      cwd,
+      savedFiles,
+      records,
+      capture,
+      undefined,
+      undefined,
+      input.saveIgnored === true,
+    ).pipe(
+      Effect.tapError((error) =>
+        isBackupError(error) ? annotateRefusalSpan(error.operation, error.cause) : Effect.void,
+      ),
+    );
   }
   const savedSetupCaches =
     savedFiles && extras?.caches.length
       ? {
           roots: extras.caches,
-          digest: yield* checkSavedCaches(savedFiles, (signal) =>
-            savedCacheDigest(savedFiles, extras.caches, signal),
+          digest: yield* Effect.gen(function* () {
+            const links = yield* BackupLinks;
+            const maxEntries = yield* WorktreeBackupInventoryLimit;
+            return yield* checkSavedCaches(
+              savedFiles,
+              (signal) =>
+                savedCacheDigest(savedFiles, extras.caches, signal, links.lstat, maxEntries),
+              { saveIgnored: input.saveIgnored === true, context: "capture" },
+            );
+          }).pipe(
+            Effect.catchTags({
+              WorktreeInventoryIssue: (issue) =>
+                annotateRefusalSpan("inventory", issue).pipe(
+                  Effect.andThen(
+                    Effect.fail(new BackupError({ operation: "inventory", cause: issue })),
+                  ),
+                ),
+            }),
           ),
         }
       : undefined;
@@ -2197,7 +3865,7 @@ const windowsInspectionHold = (
     try: (signal) => checkWindowsWorktreeFiles(root, { ...options, signal }),
     catch: releaseIoError("inspect Windows worktree files", root),
   }).pipe(
-    Effect.timeout("10 minutes"),
+    Effect.timeout(Duration.millis(SETUP_STEP_LIMIT_MS)),
     Effect.as(null),
     Effect.catch((error) =>
       Effect.succeed(
@@ -2244,12 +3912,13 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const refuse = (detail: string) =>
+  const refuse = (detail: string, cause?: unknown) =>
     new GitCommandError({
       operation: "WorktreeRelease.recoverCheckout",
       command: "restore",
       cwd,
       detail,
+      ...(cause === undefined ? {} : { cause }),
     });
   if (
     (yield* existingWorkspacePath(
@@ -2423,10 +4092,14 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
       let records = ignored;
       let idle: IdleBackup | undefined;
       if (verifySetup) {
-        const unverified = (error: unknown) =>
-          refuse(
-            `The original checkout's setup files could not be verified: ${failureText(error)}`,
-          );
+        const unverified = (error: unknown) => {
+          const reason = setupProofFailureReason(error);
+          const detail =
+            reason === "verification timed out" || reason === "setup proof is malformed"
+              ? `The original checkout's setup files could not be verified: ${reason}.`
+              : `The original checkout's setup files could not be verified (${reason}).`;
+          return refuse(detail, error);
+        };
         const proof = yield* readCheckoutSetupProof(cwd, admin, projectRoot).pipe(
           Effect.mapError(unverified),
         );
@@ -2441,18 +4114,27 @@ export const recoverInterruptedWorktree = Effect.fn("WorktreeRelease.recoverChec
         if (extras.absent && proof) idle = { proof, caches: original.savedSetupCaches };
         if (records && !saved) return yield* refuse("The original checkout has new ignored files.");
       }
-      if (
-        saved &&
-        !(yield* inspectIgnored(
+      if (saved) {
+        const recoveryIgnoredDetail = (error: unknown) => {
+          const issue = findInventoryIssue(error);
+          return `The original checkout no longer matches its saved files${issue ? `: ${issue.detail}` : ""}.`;
+        };
+        yield* inspectIgnored(
           cwd,
           saved,
           records,
           "verify-original",
           idle,
           original.savedCopiesV1,
-        ))
-      )
-        return yield* refuse("The original checkout no longer matches its saved files.");
+        ).pipe(
+          Effect.catchTags({
+            WorktreeBackupError: (error) =>
+              Effect.fail(refuse(recoveryIgnoredDetail(error), error)),
+            WorktreeReleaseIoError: (error) =>
+              Effect.fail(refuse(recoveryIgnoredDetail(error), error)),
+          }),
+        );
+      }
     }
   }
   if (!changes) return yield* finish();
@@ -2602,11 +4284,9 @@ const releaseHistory = Effect.fn("WorktreeRelease.inspectHistory")(function* (in
     if (name === setupProofName) {
       const read = yield* Effect.result(readCheckoutSetupProof(cwd, admin, projectRoot));
       if (Result.isFailure(read))
-        return failedCheckHold(
-          "worktree setup metadata requires its owner",
-          "reading worktree setup metadata",
-          read.failure,
-        );
+        return isTimedOut(read.failure)
+          ? "reading worktree setup metadata timed out"
+          : `worktree setup metadata requires its owner (${setupProofFailureReason(read.failure)})`;
       setupProof = read.success;
       if (!setupProof) return "worktree setup metadata requires its owner";
       continue;
@@ -2803,7 +4483,7 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
       idle,
       request.savedCopiesV1,
     ).pipe(
-      Effect.map((matches) => (matches ? null : IGNORED_COPY_HOLD)),
+      Effect.as(null),
       Effect.catch((error) =>
         Effect.succeed(
           failedCheckHold(
@@ -2826,7 +4506,9 @@ export const releaseHold = Effect.fn("WorktreeRelease.inspect")(function* (
       setupExtras(setupProof, cwd, status, verifiedSetup(request)),
     );
     if (Result.isFailure(checked))
-      return failedCheckHold(SETUP_OUTPUT_HOLD, "verifying standard setup output", checked.failure);
+      return isTimedOut(checked.failure)
+        ? "verifying standard setup output timed out"
+        : `${SETUP_OUTPUT_HOLD} (${setupProofFailureReason(checked.failure)})`;
     const extras = checked.success;
     if (extras === null) return SETUP_OUTPUT_HOLD;
     if (extras.records || request.savedCopiesV1 || (extras.absent && request.savedSetupExtras)) {

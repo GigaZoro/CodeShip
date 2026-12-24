@@ -777,7 +777,7 @@ jobs:
             const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
             // The action's built-in retries reuse the aborted request signal.
             const read = async (path, params = {}) => {
-              for (let retry = 0; ; retry++) {
+              for (let retry = 0; ;) {
                 try {
                   const { data } = await github.request(route + path, {
                     ...context.repo, run_id: context.runId, attempt_number: attempt, ...params,
@@ -785,10 +785,16 @@ jobs:
                   });
                   return data;
                 } catch (error) {
+                  // All workflows share GITHUB_TOKEN's hourly quota, which GitHub renews.
+                  if ([403, 429].includes(error.status) && /rate limit/i.test(error.message)) {
+                    core.warning("GitHub refused a request for its rate limit. Asking again in a minute.");
+                    await delay(60000);
+                    continue;
+                  }
                   const transient = error.name === "TimeoutError" || error.status >= 500;
                   if (!transient || retry === 3) throw error;
                   core.warning(`Could not read the status of ${peer}. Retrying (${retry + 1}/3).`);
-                  await delay(1000 * 2 ** retry);
+                  await delay(1000 * 2 ** retry++);
                 }
               }
             };
@@ -807,7 +813,8 @@ jobs:
                   throw new Error(`${peer} ended (${job.conclusion}) before ${step || "signing"} succeeded.`);
                 }
               }
-              await delay(15000);
+              // A Mac can take hours to arrive, and every build of a release waits like this.
+              await delay(job?.status === "in_progress" ? 15000 : 60000);
             }
 
       - name: Download signed Mac app

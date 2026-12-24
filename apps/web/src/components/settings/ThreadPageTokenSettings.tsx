@@ -19,7 +19,7 @@ import { t, tx } from "~/i18n";
 
 const CONNECTIONS_URL = "https://thread.page/app/settings/connections";
 
-function ThreadPageTokenForm(props: {
+export function ThreadPageTokenForm(props: {
   readonly environmentId: EnvironmentId;
   readonly machineLabel: string | null;
 }) {
@@ -37,6 +37,7 @@ function ThreadPageTokenForm(props: {
   const [draft, setDraft] = useState("");
   const [saving, setSaving] = useState(false);
   const save = async (apiToken: SettingsSecretValue) => {
+    if (saving) return;
     setSaving(true);
     const result = await updateSettings({
       environmentId: props.environmentId,
@@ -57,66 +58,69 @@ function ThreadPageTokenForm(props: {
         if (draft.trim()) void save(draft.trim());
       }}
     >
-      {/* Locked while saving: a successful save clears the draft, which would drop edits made mid-request. */}
-      <fieldset disabled={saving} className="contents">
-        <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
-          {tx(
-            "{manualSteps} lists the steps only you can do, which agents keep in ThreadPage's Machine inbox folder. Scheduled-task checks on this machine can also list threads, add notes and change a thread's description or status through it. This server keeps the token and never shows it to apps or checks. In ThreadPage, open Settings, Connections, then Connect an automation, Script or API: choose Read only, Can add notes when a check adds notes, or Can edit and organize when it changes threads, and Work or All threads.",
-            {
-              manualSteps: (
-                <InlineButton render={<Link to="/manual-steps" />}>
-                  {t("Manual steps")}
-                </InlineButton>
-              ),
-            },
-          )}{" "}
-          <InlineButton
-            render={<a href={CONNECTIONS_URL} target="_blank" rel="noreferrer noopener" />}
-          >
-            {t("Open ThreadPage connections")}
-            <ExternalLinkIcon aria-hidden className="size-3" />
-          </InlineButton>
+      <p className="max-w-2xl text-xs leading-relaxed text-muted-foreground">
+        {tx(
+          "{manualSteps} lists the steps only you can do, which agents keep in ThreadPage's Machine inbox folder. Scheduled-task checks on this machine can also list threads, add notes and change a thread's description or status through it. This server keeps the token and never shows it to apps or checks. In ThreadPage, open Settings, Connections, then Connect an automation, Script or API: choose Read only, Can add notes when a check adds notes, or Can edit and organize when it changes threads, and Work or All threads.",
+          {
+            manualSteps: (
+              <InlineButton render={<Link to="/manual-steps" />}>{t("Manual steps")}</InlineButton>
+            ),
+          },
+        )}{" "}
+        <InlineButton
+          render={<a href={CONNECTIONS_URL} target="_blank" rel="noreferrer noopener" />}
+        >
+          {t("Open ThreadPage connections")}
+          <ExternalLinkIcon aria-hidden className="size-3" />
+        </InlineButton>
+      </p>
+      <div className="grid gap-1.5">
+        <Label htmlFor={inputId}>
+          {props.machineLabel === null
+            ? t("ThreadPage token")
+            : t("ThreadPage token on {machine}", { machine: props.machineLabel })}
+        </Label>
+        <SecretSourceInput
+          id={inputId}
+          size="sm"
+          configured={reference === undefined && saved}
+          value={reference ?? draft}
+          sources={sources}
+          // A successful save clears the draft, which would drop edits made mid-request. Turning
+          // the form off instead would lose the keyboard's place.
+          readOnly={saving}
+          onChange={(event) => setDraft(event.target.value)}
+          onSecretChange={(secret) => void save(secret ?? "")}
+        />
+      </div>
+      <div className="flex items-center justify-between gap-3">
+        <p className="text-xs text-muted-foreground">
+          {reference !== undefined
+            ? t("The token is read from {source}.", {
+                source:
+                  sources.find((source) => source.id === reference.provider)?.label ??
+                  reference.provider,
+              })
+            : saved
+              ? t("A token is saved.")
+              : t("No token saved.")}
         </p>
-        <div className="grid gap-1.5">
-          <Label htmlFor={inputId}>
-            {props.machineLabel === null
-              ? t("ThreadPage token")
-              : t("ThreadPage token on {machine}", { machine: props.machineLabel })}
-          </Label>
-          <SecretSourceInput
-            id={inputId}
-            size="sm"
-            configured={reference === undefined && saved}
-            value={reference ?? draft}
-            sources={sources}
-            onChange={(event) => setDraft(event.target.value)}
-            onSecretChange={(secret) => void save(secret ?? "")}
-          />
-        </div>
-        <div className="flex items-center justify-between gap-3">
-          <p className="text-xs text-muted-foreground">
-            {reference !== undefined
-              ? t("The token is read from {source}.", {
-                  source:
-                    sources.find((source) => source.id === reference.provider)?.label ??
-                    reference.provider,
-                })
-              : saved
-                ? t("A token is saved.")
-                : t("No token saved.")}
-          </p>
-          <div className="flex shrink-0 gap-2">
-            {saved ? (
-              <Button size="xs" variant="outline" onClick={() => void save("")}>
-                {t("Remove")}
-              </Button>
-            ) : null}
-            <Button type="submit" size="xs" disabled={!draft.trim()}>
-              {t("Save")}
+        <div className="flex shrink-0 gap-2">
+          {saved ? (
+            <Button
+              size="xs"
+              variant="outline"
+              aria-disabled={saving}
+              onClick={() => void save("")}
+            >
+              {t("Remove")}
             </Button>
-          </div>
+          ) : null}
+          <Button type="submit" size="xs" aria-disabled={!draft.trim() || saving}>
+            {t("Save")}
+          </Button>
         </div>
-      </fieldset>
+      </div>
     </form>
   );
 }

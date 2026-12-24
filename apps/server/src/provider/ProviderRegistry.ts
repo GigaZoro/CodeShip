@@ -73,6 +73,10 @@ import type { ProviderSnapshotSource } from "./builtInProviderCatalog.ts";
 
 export type ProviderMaintenanceActionKind = "update";
 
+type WorkspaceFundingCheck = NonNullable<ProviderInstance["fundingForWorkspace"]>;
+type WorkspaceFundingInput = Parameters<WorkspaceFundingCheck>[0];
+type WorkspaceFunding = Effect.Success<ReturnType<WorkspaceFundingCheck>>;
+
 /** A fresh account check that did not finish says nothing about the account, so a retry can pass. */
 export class AutoStartAccountUnanswered extends Schema.TaggedError<AutoStartAccountUnanswered>()(
   "AutoStartAccountUnanswered",
@@ -101,9 +105,18 @@ export class ProviderRegistry extends Context.Service<
     readonly confirmAutoCredentialOwner?: (
       provider: ServerProvider,
     ) => Effect.Effect<boolean | undefined>;
-    readonly fundingForWorkspace?: NonNullable<ProviderInstance["fundingForWorkspace"]>;
+    /** Ranks accounts, where a check that gave no answer counts as "unknown". */
+    readonly fundingForWorkspace?: (
+      input: WorkspaceFundingInput,
+    ) => Effect.Effect<WorkspaceFunding>;
+    /** The chosen account's last check before its turn: one that gave no answer is not "unknown". */
+    readonly observeAutoStartFunding?: (
+      input: WorkspaceFundingInput,
+    ) => Effect.Effect<WorkspaceFunding, AutoStartAccountUnanswered>;
     /** Shadow comparisons can reuse a recent verdict on this exact snapshot without launching a probe. */
-    readonly observedWorkspaceFunding?: NonNullable<ProviderInstance["fundingForWorkspace"]>;
+    readonly observedWorkspaceFunding?: (
+      input: WorkspaceFundingInput,
+    ) => Effect.Effect<WorkspaceFunding>;
 
     readonly refresh: (
       provider?: ProviderDriverKind,
@@ -225,8 +238,8 @@ const hasModelCapabilities = (model: ServerProvider["models"][number]): boolean 
   (model.capabilities?.optionDescriptors?.length ?? 0) > 0;
 
 const MAX_WORKSPACE_SNAPSHOTS_PER_PROVIDER = 16;
-// The selected account's check is a full snapshot refresh, which can queue behind another refresh
-// and run well past 10 seconds on a loaded machine; a timeout fails the turn instead of waiting.
+// The selected account's checks start the provider's CLI and can queue behind another refresh, so
+// they run well past 10 seconds on a loaded machine; a timeout fails the turn instead of waiting.
 const AUTO_START_ACCOUNT_TIMEOUT = "60 seconds";
 
 function dropProviderWorkspaceSnapshot(provider: ServerProvider, cwd: string): ServerProvider {
@@ -2021,10 +2034,40 @@ export const layer = Layer.effect(
     type FundingObservation = {
       readonly cwd: string;
       readonly model: string;
-      readonly funding: NonNullable<ServerProvider["auth"]["funding"]>;
+      readonly funding: WorkspaceFunding;
       readonly observedAt: number;
     };
     const workspaceReadings = new WeakMap<ServerProvider, FundingObservation[]>();
+    const readWorkspaceFunding = Effect.fn("ProviderRegistry.readWorkspaceFunding")(function* <E>(
+      input: WorkspaceFundingInput,
+      bounded: (check: ReturnType<WorkspaceFundingCheck>) => Effect.Effect<WorkspaceFunding, E>,
+    ) {
+      const instance = yield* instanceRegistry.getInstance(input.provider.instanceId);
+      if (!instance?.enabled || !instance.fundingForWorkspace) return "unknown";
+      const funding = yield* bounded(instance.fundingForWorkspace(input));
+      const current = (yield* Ref.get(providersRef)).find(
+        (row) => row.instanceId === input.provider.instanceId,
+      );
+      const matches =
+        instance === (yield* instanceRegistry.getInstance(input.provider.instanceId)) &&
+        current?.enabled &&
+        current.status === "ready" &&
+        Equal.equals(current.auth, input.provider.auth) &&
+        Equal.equals(usageAccountIdentity(current), usageAccountIdentity(input.provider)) &&
+        current.models.some((model) => model.slug === input.model) &&
+        Equal.equals(
+          current.models.find((model) => model.slug === input.model),
+          input.provider.models.find((model) => model.slug === input.model),
+        );
+      if (!matches || !current) return "unknown";
+      const prior = workspaceReadings.get(current) ?? [];
+      const observedAt = DateTime.toEpochMillis(yield* DateTime.now);
+      workspaceReadings.set(current, [
+        { cwd: input.cwd, model: input.model, funding, observedAt },
+        ...prior.filter((row) => row.cwd !== input.cwd || row.model !== input.model).slice(0, 31),
+      ]);
+      return funding;
+    });
     type WorkspaceCatalogReading = {
       owner: ServerProvider;
       at: number;
@@ -2321,38 +2364,40 @@ export const layer = Layer.effect(
           );
         },
       ),
-      fundingForWorkspace: Effect.fn("ProviderRegistry.fundingForWorkspace")(function* (input) {
-        const instance = yield* instanceRegistry.getInstance(input.provider.instanceId);
-        if (!instance?.enabled || !instance.fundingForWorkspace) return "unknown";
-        const funding = yield* instance
-          .fundingForWorkspace(input)
-          .pipe(
+      fundingForWorkspace: Effect.fn("ProviderRegistry.fundingForWorkspace")((input) =>
+        readWorkspaceFunding(input, (check) =>
+          check.pipe(
+            // Its driver has logged this one.
+            Effect.catchTags({
+              WorkspaceFundingUnanswered: () => Effect.succeed("unknown" as const),
+            }),
             Effect.timeout("8 seconds"),
             Effect.catchCause(recoverAutoProbe("workspace_funding", "unknown")),
-          );
-        const current = (yield* Ref.get(providersRef)).find(
-          (row) => row.instanceId === input.provider.instanceId,
-        );
-        const matches =
-          instance === (yield* instanceRegistry.getInstance(input.provider.instanceId)) &&
-          current?.enabled &&
-          current.status === "ready" &&
-          Equal.equals(current.auth, input.provider.auth) &&
-          Equal.equals(usageAccountIdentity(current), usageAccountIdentity(input.provider)) &&
-          current.models.some((model) => model.slug === input.model) &&
-          Equal.equals(
-            current.models.find((model) => model.slug === input.model),
-            input.provider.models.find((model) => model.slug === input.model),
-          );
-        if (!matches || !current) return "unknown";
-        const prior = workspaceReadings.get(current) ?? [];
-        const observedAt = DateTime.toEpochMillis(yield* DateTime.now);
-        workspaceReadings.set(current, [
-          { cwd: input.cwd, model: input.model, funding, observedAt },
-          ...prior.filter((row) => row.cwd !== input.cwd || row.model !== input.model).slice(0, 31),
-        ]);
-        return funding;
-      }),
+          ),
+        ),
+      ),
+      observeAutoStartFunding: Effect.fn("ProviderRegistry.observeAutoStartFunding")((input) =>
+        readWorkspaceFunding(input, (check) =>
+          check.pipe(
+            Effect.timeout(AUTO_START_ACCOUNT_TIMEOUT),
+            Effect.catchCause((cause) => {
+              if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+              return Effect.logWarning("provider auto-start funding check unanswered", {
+                instanceId: input.provider.instanceId,
+                reason: autoProbeFailureReason(cause),
+              }).pipe(
+                Effect.andThen(
+                  Effect.fail(
+                    new AutoStartAccountUnanswered({
+                      detail: "its funding check did not finish.",
+                    }),
+                  ),
+                ),
+              );
+            }),
+          ),
+        ),
+      ),
       refresh: (provider?: ProviderDriverKind) =>
         refresh(provider).pipe(
           Effect.catchCause(recoverRefreshFailure),

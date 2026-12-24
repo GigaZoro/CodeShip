@@ -29,8 +29,11 @@ export interface AgentScopeShape {
    * descendants outside its process group. Preserves systemd OOM diagnosis.
    */
   readonly stop: (unit: string) => Effect.Effect<void>;
-  /** True only when a command scope is verified empty, inactive or unloaded. */
-  readonly stopCommand: (unit: string) => Effect.Effect<boolean>;
+  /**
+   * True only when a command scope is verified empty, inactive or unloaded; `killed` when systemd
+   * had to kill what was left once the scope's stop timeout passed.
+   */
+  readonly stopCommand: (unit: string) => Effect.Effect<boolean | "killed">;
   /** CPU seconds the unit's cgroup has used so far; undefined once the cgroup is gone or unreadable. */
   readonly cpuSeconds: (unit: string) => Effect.Effect<number | undefined>;
   /**

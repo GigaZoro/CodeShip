@@ -27,21 +27,11 @@ type SubagentWorkspaceKind = ReturnType<
   typeof resolveSubagentMetadata
 >["workspace"][number]["kind"];
 
-type SubagentRowSubagent = Pick<
-  OrchestrationV2Subagent,
-  | "threadId"
-  | "childThreadId"
-  | "model"
-  | "modelSelection"
-  | "driver"
-  | "providerInstanceId"
-  | "title"
-  | "prompt"
-  | "status"
-  | "progress"
-  | "result"
-  | "remoteChild"
->;
+type SubagentRowSubagent = Parameters<typeof resolveSubagentRowPresentation>[0] &
+  Pick<
+    OrchestrationV2Subagent,
+    "threadId" | "model" | "modelSelection" | "driver" | "providerInstanceId"
+  >;
 
 export function SubagentRow(props: {
   readonly environmentId: EnvironmentId;
@@ -92,7 +82,16 @@ export function SubagentRow(props: {
             <SymbolView name="chevron.right" size={12} tintColorClassName="accent-icon-subtle" />
           ) : null}
         </View>
-        <SubagentMetadata environmentId={props.environmentId} subagent={props.subagent} />
+        {presentation.isCommand ? (
+          <View className="min-w-0 flex-row items-center gap-1.5">
+            <SymbolView name="terminal" size={11} tintColorClassName="accent-icon-muted" />
+            <Text className="min-w-0 shrink text-xs text-foreground-muted" numberOfLines={1}>
+              {t("Background command")}
+            </Text>
+          </View>
+        ) : (
+          <SubagentMetadata environmentId={props.environmentId} subagent={props.subagent} />
+        )}
         {detail ? (
           <Text
             numberOfLines={3}

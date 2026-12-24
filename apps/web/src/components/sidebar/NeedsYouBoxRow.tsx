@@ -1,3 +1,4 @@
+import { threadDisplayTitle } from "@t3tools/client-runtime/state/side-chat-title";
 import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import {
   AuthOrchestrationOperateScope,
@@ -7,6 +8,7 @@ import {
 } from "@t3tools/contracts";
 import { oneTapUserInputAnswers } from "@t3tools/client-runtime/state/pending-user-input";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
+import type { ThreadPendingApproval } from "@t3tools/client-runtime/state/thread-requests";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import {
   isAtomCommandInterrupted,
@@ -143,19 +145,46 @@ function ApprovalRequest(props: {
   const approval =
     useAtomValue(environmentThreadDetails.pendingRequestsAtom(props.threadRef))?.approvals[0] ??
     null;
+  const summary = approval ? firstLine(approval.detail || approval.requestKind) : props.fallback;
+  return (
+    <>
+      <RequestLine icon={props.icon}>
+        <RequestSummary mono={approval?.detail !== undefined}>{summary}</RequestSummary>
+      </RequestLine>
+      {props.answerable && approval?.responseCapability === "live" ? (
+        // Keyed so a late answer to one request never unlocks or explains the next.
+        <ApprovalAnswer
+          key={approval.requestId}
+          threadRef={props.threadRef}
+          approval={approval}
+          handle={props.handle}
+          onAnswered={props.onAnswered}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function ApprovalAnswer(props: {
+  threadRef: ScopedThreadRef;
+  approval: ThreadPendingApproval;
+  handle: Ref<ApprovalHandle>;
+  onAnswered: (decision: ProviderApprovalDecision) => void;
+}) {
+  const { approval } = props;
   const canRespond = useEnvironmentScope(
     props.threadRef.environmentId,
     AuthOrchestrationOperateScope,
   );
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
+  // Stays set after a success: the request lingers until the pending list drops it.
   const [responding, setResponding] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const summary = approval ? firstLine(approval.detail || approval.requestKind) : props.fallback;
-  const live = props.answerable && approval?.responseCapability === "live";
-  // Stays set after a success: the request lingers until the pending list drops it.
-  const answeredRef = useRef<RuntimeRequestId | null>(null);
+  // Two keys pressed before a render must not announce two decisions.
+  const answeredRef = useRef(false);
   const answer = async (requestId: RuntimeRequestId, decision: ProviderApprovalDecision) => {
-    if (!canRespond || responding || answeredRef.current === requestId) return;
+    if (!canRespond || answeredRef.current) return;
+    answeredRef.current = true;
     setResponding(true);
     setError(null);
     const result = await respond({
@@ -163,48 +192,41 @@ function ApprovalRequest(props: {
       input: { threadId: props.threadRef.threadId, requestId, decision },
     });
     if (result._tag === "Success") {
-      answeredRef.current = requestId;
       props.onAnswered(decision);
-    } else if (!isAtomCommandInterrupted(result)) {
+      return result;
+    }
+    if (!isAtomCommandInterrupted(result)) {
       const failure = squashAtomCommandFailure(result);
       setError(
         failure instanceof Error ? failure.message : t("Failed to submit approval decision."),
       );
     }
+    answeredRef.current = false;
     setResponding(false);
     return result;
   };
   useImperativeHandle(props.handle, () => ({
     decide: (decision) => {
-      if (live && approvalOffersDecision(approval.options, decision)) {
+      if (approvalOffersDecision(approval.options, decision)) {
         void answer(approval.requestId, decision);
       }
     },
   }));
   return (
     <>
-      <RequestLine icon={props.icon}>
-        <RequestSummary mono={approval?.detail !== undefined}>{summary}</RequestSummary>
-      </RequestLine>
-      {live ? (
-        // Buttons answer the request; the row's own click opens the thread.
-        <div className={REQUEST_ACTIONS_CLASS} onClick={stopRowActivation}>
-          <ComposerPendingApprovalActions
-            presentation="inline"
-            requestId={approval.requestId}
-            isResponding={responding}
-            canRespond
-            disabled={!canRespond}
-            options={approval.options}
-            onRespondToApproval={answer}
-          />
-        </div>
-      ) : null}
-      {error !== null ? (
-        <p role="alert" className="ps-5 pt-1 text-xs text-destructive-foreground">
-          {error}
-        </p>
-      ) : null}
+      {/* Buttons answer the request; the row's own click opens the thread. */}
+      <div className={REQUEST_ACTIONS_CLASS} onClick={stopRowActivation}>
+        <ComposerPendingApprovalActions
+          presentation="inline"
+          requestId={approval.requestId}
+          isResponding={responding}
+          canRespond
+          disabled={!canRespond}
+          options={approval.options}
+          onRespondToApproval={answer}
+        />
+      </div>
+      <RequestError message={error} />
     </>
   );
 }
@@ -219,6 +241,33 @@ function QuestionRequest(props: {
   const userInput =
     useAtomValue(environmentThreadDetails.pendingRequestsAtom(props.threadRef))?.userInputs[0] ??
     null;
+  const question = userInput?.questions[0]?.question;
+  const answers =
+    props.answerable && userInput !== null && userInput.responseCapability !== "not_resumable"
+      ? oneTapUserInputAnswers(userInput.questions)
+      : null;
+  return (
+    <>
+      <RequestLine icon={props.icon}>
+        <RequestSummary>{question ? firstLine(question) : props.fallback}</RequestSummary>
+      </RequestLine>
+      {answers !== null && userInput !== null ? (
+        <QuestionAnswer
+          key={userInput.requestId}
+          threadRef={props.threadRef}
+          requestId={userInput.requestId}
+          answers={answers}
+        />
+      ) : null}
+    </>
+  );
+}
+
+function QuestionAnswer(props: {
+  threadRef: ScopedThreadRef;
+  requestId: RuntimeRequestId;
+  answers: NonNullable<ReturnType<typeof oneTapUserInputAnswers>>;
+}) {
   const canRespond = useEnvironmentScope(
     props.threadRef.environmentId,
     AuthOrchestrationOperateScope,
@@ -226,17 +275,12 @@ function QuestionRequest(props: {
   const respond = useAtomCommand(threadEnvironment.respondToUserInput, { reportFailure: false });
   const [responding, setResponding] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const question = userInput?.questions[0]?.question;
-  const answers =
-    props.answerable && userInput !== null && userInput.responseCapability !== "not_resumable"
-      ? oneTapUserInputAnswers(userInput.questions)
-      : null;
-  const submit = async (requestId: RuntimeRequestId, answer: Record<string, string>) => {
+  const submit = async (answers: Record<string, string>) => {
     setResponding(true);
     setError(null);
     const result = await respond({
       environmentId: props.threadRef.environmentId,
-      input: { threadId: props.threadRef.threadId, requestId, answers: answer },
+      input: { threadId: props.threadRef.threadId, requestId: props.requestId, answers },
     });
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const failure = squashAtomCommandFailure(result);
@@ -246,30 +290,29 @@ function QuestionRequest(props: {
   };
   return (
     <>
-      <RequestLine icon={props.icon}>
-        <RequestSummary>{question ? firstLine(question) : props.fallback}</RequestSummary>
-      </RequestLine>
-      {answers !== null && userInput !== null ? (
-        // Buttons answer the question; the row's own click opens the thread.
-        <div className={REQUEST_ACTIONS_CLASS} onClick={stopRowActivation}>
-          {answers.map((answer, index) => (
-            <InlineButton
-              key={answer.value}
-              tone={index === 0 ? "default" : "muted"}
-              disabled={!canRespond || responding}
-              onClick={() => void submit(userInput.requestId, answer.answers)}
-            >
-              {answer.label}
-            </InlineButton>
-          ))}
-        </div>
-      ) : null}
-      {error !== null ? (
-        <p role="alert" className="ps-5 pt-1 text-xs text-destructive-foreground">
-          {error}
-        </p>
-      ) : null}
+      {/* Buttons answer the question; the row's own click opens the thread. */}
+      <div className={REQUEST_ACTIONS_CLASS} onClick={stopRowActivation}>
+        {props.answers.map((answer, index) => (
+          <InlineButton
+            key={answer.value}
+            tone={index === 0 ? "default" : "muted"}
+            disabled={!canRespond || responding}
+            onClick={() => void submit(answer.answers)}
+          >
+            {answer.label}
+          </InlineButton>
+        ))}
+      </div>
+      <RequestError message={error} />
     </>
+  );
+}
+
+function RequestError(props: { message: string | null }) {
+  return props.message === null ? null : (
+    <p role="alert" className="ps-5 pt-1 text-xs text-destructive-foreground">
+      {props.message}
+    </p>
   );
 }
 
@@ -337,7 +380,7 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
   const statusLine =
     failureSummary === undefined ? reasonLabel : `${reasonLabel}: ${failureSummary}`;
   const accessibility = resolveSidebarRowAccessibility({
-    title: thread.title,
+    title: threadDisplayTitle(thread),
     statusLabel: statusLine,
     projectDisplayName: props.projectDisplayName,
     isActive: props.isOpen,
@@ -417,7 +460,7 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
           {props.project ? (
             <ProjectFavicon project={props.project} className="size-3.5 shrink-0" />
           ) : null}
-          <span className="min-w-0 flex-1 truncate text-sm">{thread.title}</span>
+          <span className="min-w-0 flex-1 truncate text-sm">{threadDisplayTitle(thread)}</span>
           {props.isOpen ? (
             <span className="shrink-0 text-xs text-muted-foreground">{t("This thread")}</span>
           ) : null}
@@ -470,8 +513,8 @@ export const NeedsYouBoxRow = memo(function NeedsYouBoxRow(props: {
             onAnswered={(decision) =>
               announce(
                 decision === "decline"
-                  ? t("Declined: {title}", { title: thread.title })
-                  : t("Approved: {title}", { title: thread.title }),
+                  ? t("Declined: {title}", { title: threadDisplayTitle(thread) })
+                  : t("Approved: {title}", { title: threadDisplayTitle(thread) }),
                 "needs-you-triage",
               )
             }
@@ -514,7 +557,7 @@ export const FinishedNotSeenRow = memo(function FinishedNotSeenRow(props: {
   const floating = use(NeedsYouFloatingContext);
   const threadRef = scopeThreadRef(thread.environmentId, thread.id);
   const accessibility = resolveSidebarRowAccessibility({
-    title: thread.title,
+    title: threadDisplayTitle(thread),
     statusLabel: t("Finished, not seen"),
     projectDisplayName: props.projectDisplayName,
     isActive: props.isOpen,
@@ -547,7 +590,7 @@ export const FinishedNotSeenRow = memo(function FinishedNotSeenRow(props: {
         {props.project ? (
           <ProjectFavicon project={props.project} className="size-3.5 shrink-0" />
         ) : null}
-        <span className="min-w-0 flex-1 truncate text-sm">{thread.title}</span>
+        <span className="min-w-0 flex-1 truncate text-sm">{threadDisplayTitle(thread)}</span>
         <span className="shrink-0 text-xs text-muted-foreground tabular-nums">
           <WaitingSinceLabel since={completedAt} />
         </span>

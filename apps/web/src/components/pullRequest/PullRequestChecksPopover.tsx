@@ -175,7 +175,10 @@ export function PullRequestChecksPopover({
             <span
               role="button"
               tabIndex={0}
-              className={cn("inline-flex shrink-0 cursor-pointer items-center", className)}
+              className={cn(
+                "relative hit-area inline-flex shrink-0 cursor-pointer items-center",
+                className,
+              )}
             />
           )
         }

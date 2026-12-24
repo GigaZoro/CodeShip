@@ -31,6 +31,7 @@ export function AboutVersionTitle() {
           render={
             <InlineButton
               tone="muted"
+              touchTarget="minimum"
               aria-label={t("Copy version {version}", { version: APP_VERSION })}
               onClick={() => copyToClipboard(APP_VERSION, undefined)}
             >

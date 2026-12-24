@@ -14,6 +14,7 @@ import { t } from "../../lib/i18n";
 import { useEnvironmentScope } from "../../state/session";
 import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import type { PendingApproval } from "../../lib/threadActivity";
 import { defaultApprovalOptions } from "./PendingApprovalCard";
 
 /**
@@ -32,10 +33,22 @@ export function NeedsYouRowApproval(props: {
     props.threadRef.environmentId,
     AuthOrchestrationOperateScope,
   );
+  if (approval === null || approval.responseCapability !== "live" || !canRespond) return null;
+  // Keyed so a late answer to one request never unlocks or explains the next.
+  return <ApprovalAnswer key={approval.requestId} approval={approval} {...props} />;
+}
+
+function ApprovalAnswer(props: {
+  readonly threadRef: ScopedThreadRef;
+  readonly title: string;
+  readonly sidebarPane: boolean;
+  readonly approval: PendingApproval;
+}) {
+  const { approval } = props;
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
+  // Stays set after a success: the row is shown until the thread drops the request.
   const [responding, setResponding] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  if (approval === null || approval.responseCapability !== "live" || !canRespond) return null;
   const options = (approval.options ?? defaultApprovalOptions()).filter(
     (option) => option.decision === "decline" || option.decision === "accept",
   );
@@ -69,7 +82,8 @@ export function NeedsYouRowApproval(props: {
                   decision: option.decision,
                 },
               }).then((result) => {
-                if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
+                if (result._tag === "Success") return;
+                if (!isAtomCommandInterrupted(result)) {
                   const failure = squashAtomCommandFailure(result);
                   setError(
                     failure instanceof Error

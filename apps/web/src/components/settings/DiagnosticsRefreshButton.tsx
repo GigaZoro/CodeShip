@@ -17,8 +17,10 @@ export function DiagnosticsRefreshButton({
         <Button
           size="icon-xs"
           variant="ghost-muted"
-          disabled={isPending}
-          onClick={onClick}
+          aria-disabled={isPending}
+          onClick={() => {
+            if (!isPending) onClick();
+          }}
           aria-label={label}
         >
           <RefreshIcon refreshing={isPending} />

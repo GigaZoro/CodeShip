@@ -95,12 +95,10 @@ export function isActiveSubagentStatus(status: RuntimeSubagentStatus): boolean {
   return isOrchestrationV2WorkActive(status);
 }
 
-export function isLiveSubagentTurnItem(item: OrchestrationV2TurnItem): boolean {
-  return item.type === "subagent" && isOrchestrationV2WorkActive(item.status);
-}
+export type SubagentTurnItem = Extract<OrchestrationV2TurnItem, { readonly type: "subagent" }>;
 
-export function waitingOnSubagentsLabel(count: number): string {
-  return tn(count, "Waiting on a subagent", "Waiting on {count} subagents");
+export function isLiveSubagentTurnItem(item: OrchestrationV2TurnItem): item is SubagentTurnItem {
+  return item.type === "subagent" && isOrchestrationV2WorkActive(item.status);
 }
 
 export interface SubagentWorkflowGroup {

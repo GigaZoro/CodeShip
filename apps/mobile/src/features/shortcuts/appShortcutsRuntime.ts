@@ -119,8 +119,13 @@ const activeThreadRefAtom = Atom.make<ScopedThreadRef | null>(null).pipe(
 const activeThreadShortcutAtom = Atom.make((get): RecentThreadShortcut | null => {
   const ref = get(activeThreadRefAtom);
   if (ref === null) return null;
-  const title = get(environmentThreadShells.threadShellAtom(ref))?.title ?? "";
-  return { environmentId: ref.environmentId, threadId: ref.threadId, title };
+  const shell = get(environmentThreadShells.threadShellAtom(ref));
+  return {
+    environmentId: ref.environmentId,
+    threadId: ref.threadId,
+    title: shell?.title ?? "",
+    ...(shell?.lineage.sideChat === true ? { sideChat: true } : {}),
+  };
 }).pipe(
   Atom.withEquality(
     (left: RecentThreadShortcut | null, right: RecentThreadShortcut | null) =>
@@ -129,7 +134,8 @@ const activeThreadShortcutAtom = Atom.make((get): RecentThreadShortcut | null =>
         right !== null &&
         left.environmentId === right.environmentId &&
         left.threadId === right.threadId &&
-        left.title === right.title),
+        left.title === right.title &&
+        left.sideChat === right.sideChat),
   ),
 );
 
