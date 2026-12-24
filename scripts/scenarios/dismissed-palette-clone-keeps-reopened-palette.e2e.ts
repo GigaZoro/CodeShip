@@ -3,6 +3,7 @@
 import * as NodeHttp from "node:http";
 import { expect } from "e2e";
 
+import { receiveWholeSocketFrames } from "./app-steps.ts";
 import { test, WEB } from "./t3.ts";
 
 test(
@@ -17,6 +18,7 @@ test(
       const address = remote.address();
       if (!address || typeof address === "string") throw new Error("No Git fixture port");
 
+      await receiveWholeSocketFrames(browser);
       await browser.addInitScript(() => {
         const starts = new WeakMap<WebSocket, string>();
         let released = false;

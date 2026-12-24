@@ -12,7 +12,7 @@ test(
     await screen.getByText("Українська", { exact: true }).tap();
     await screen.getByLabel("Мова", { exact: true }).waitFor();
 
-    await t3.open("/settings/appearance");
+    await t3.open("/settings/chat");
     await screen
       .getByRole("button", /^Відомості про чат: увімкнено \d+ із \d+$/)
       .tap({ timeout: 120_000 });

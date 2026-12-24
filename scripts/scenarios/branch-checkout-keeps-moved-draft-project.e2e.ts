@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 import { expect } from "e2e";
 
+import { receiveWholeSocketFrames } from "./app-steps.ts";
 import { run } from "./shell.ts";
 import { runPromise, test, WEB } from "./t3.ts";
 
@@ -12,6 +13,7 @@ test(
     const project = await t3.project("demo", settings);
     await t3.project("other-project", settings);
     await runPromise(run("git", ["branch", "feature"], { cwd: project }));
+    await receiveWholeSocketFrames(browser);
     await browser.addInitScript(() => {
       const starts = new WeakMap<WebSocket, string>();
       const send = WebSocket.prototype.send;

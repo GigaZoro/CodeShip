@@ -22,7 +22,7 @@ test(
         .waitFor();
       return browser.evaluate(() => {
         const toggle = document.querySelector(
-          '[data-slot="toggle"][aria-label="Toggle thread details panel"][aria-pressed="true"]',
+          'button[aria-label="Toggle thread details panel"][aria-pressed="true"]',
         );
         if (!toggle) throw new Error("No open thread details toggle");
         return getComputedStyle(toggle).backgroundColor;

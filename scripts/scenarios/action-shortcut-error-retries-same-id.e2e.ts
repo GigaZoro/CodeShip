@@ -71,7 +71,8 @@ test(
     const firstActions = matchingActions(firstSettings);
     expect(firstActions).toHaveLength(1);
     const actionId = firstActions[0]!.id;
-    await save.tap();
+    // The first save stored the action, so the dialog now edits it.
+    await editor.getByRole("button", "Save changes", { exact: true }).tap();
     await editor.waitFor({ state: "hidden" });
     await screen.getByRole("button", "More project actions", { exact: true }).tap();
     await screen
