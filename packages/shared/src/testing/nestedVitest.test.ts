@@ -61,12 +61,19 @@ it.live(
     return Effect.gen(function* () {
       const pipe = yield* processPipe;
       vi.stubEnv("PIPE_PATH", pipe.path);
-      const stopped = expect(waiting.run(limit.signal)).rejects.toThrow(
-        /^The nested Vitest run was stopped: Test timed out in 60000ms\.\nIt had printed:\n[^]*the config was read/,
+      const run = waiting.run(limit.signal);
+      const endedEarly = Effect.promise(() => run).pipe(
+        Effect.flatMap(({ terminal }) =>
+          Effect.die(new Error(`The run ended before its child started. It printed:\n${terminal}`)),
+        ),
       );
-      yield* pipe.started;
+      yield* Effect.raceFirst(pipe.started, endedEarly);
       limit.abort(new Error("Test timed out in 60000ms.\nWhat its processes were doing."));
-      yield* Effect.promise(() => stopped);
+      yield* Effect.promise(() =>
+        expect(run).rejects.toThrow(
+          /^The nested Vitest run was stopped: Test timed out in 60000ms\.\nIt had printed:\n[^]*the config was read/,
+        ),
+      );
       yield* pipe.ended;
       yield* Effect.promise(() =>
         expect(waiting.run(signal)).rejects.toThrow("timed out in 60000ms"),

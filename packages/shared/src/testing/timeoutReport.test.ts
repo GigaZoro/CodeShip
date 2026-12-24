@@ -108,7 +108,7 @@ const nested = nestedVitest({
 
 afterAll(nested.end);
 
-/** What the run printed, and each fixture test's failure text, empty when it passed. */
+/** What the run printed, and a fixture test's failure text, empty when it passed. */
 const fixtures = async (signal: AbortSignal) => {
   const { folder, terminal } = await nested.run(signal);
   const report = NodePath.join(folder, REPORT);
@@ -126,7 +126,14 @@ const fixtures = async (signal: AbortSignal) => {
       assertionResults.map(({ title, failureMessages }) => [title, failureMessages.join("\n")]),
     ),
   );
-  return { terminal, failures };
+  const failureOf = (title: string): string => {
+    const failure = failures.get(title);
+    if (failure === undefined) {
+      throw new Error(`The nested run has no result for "${title}". It printed:\n${terminal}`);
+    }
+    return failure;
+  };
+  return { terminal, failureOf };
 };
 
 const childLine = isWindowsHost
@@ -134,10 +141,10 @@ const childLine = isWindowsHost
   : / {2}- node \(pid \d+\): running for \d+ s, CPU time [\d.]+ s, state \S+\n/;
 
 /** The numbers a failure's report gives for the test's own process, in seconds. */
-const reported = (failure: string | undefined) => {
+const reported = (failure: string) => {
   const [, elapsed, late, idle, busy, cpu] =
     /When the limit fired, ([\d.]+) s after the test began \(at most ([\d.]+) s late\):\n- test process: event loop idle ([\d.]+) s, busy ([\d.]+) s, CPU time ([\d.]+) s\n/.exec(
-      failure ?? "",
+      failure,
     ) ?? [];
   return {
     elapsed: Number(elapsed),
@@ -151,8 +158,8 @@ const reported = (failure: string | undefined) => {
 it("names the child a timed out test waited for, in the terminal and in a saved report", async ({
   signal,
 }) => {
-  const { terminal, failures } = await fixtures(signal);
-  const failure = failures.get("a test waits for a child");
+  const { terminal, failureOf } = await fixtures(signal);
+  const failure = failureOf("a test waits for a child");
   expect(failure).toContain("Test timed out in 1000ms.");
   expect(failure).toMatch(/- child processes alive: 1 \(listed in [\d.]+ s\)\n/);
   expect(failure).toMatch(childLine);
@@ -163,8 +170,8 @@ it("names the child a timed out test waited for, in the terminal and in a saved 
 it("shows an idle process and no child when a test with a fake clock waited for nothing", async ({
   signal,
 }) => {
-  const { failures } = await fixtures(signal);
-  const failure = failures.get("a test with a fake clock waits for nothing");
+  const { failureOf } = await fixtures(signal);
+  const failure = failureOf("a test with a fake clock waits for nothing");
   const { elapsed, idle, busy } = reported(failure);
   expect(elapsed).toBeGreaterThanOrEqual(1);
   expect(idle).toBeGreaterThan(busy);
@@ -174,8 +181,8 @@ it("shows an idle process and no child when a test with a fake clock waited for 
 it("shows a busy event loop, little CPU time and a late limit when a test blocked its process", async ({
   signal,
 }) => {
-  const { failures } = await fixtures(signal);
-  const { late, idle, busy, cpu } = reported(failures.get("a test blocks its process"));
+  const { failureOf } = await fixtures(signal);
+  const { late, idle, busy, cpu } = reported(failureOf("a test blocks its process"));
   expect(late).toBeGreaterThanOrEqual(1);
   expect(busy).toBeGreaterThanOrEqual(2);
   expect(busy).toBeGreaterThan(idle);
@@ -183,15 +190,15 @@ it("shows a busy event loop, little CPU time and a late limit when a test blocke
 });
 
 it("reports a beforeEach hook that timed out", async ({ signal }) => {
-  const { failures } = await fixtures(signal);
-  const failure = failures.get("a hook waits");
+  const { failureOf } = await fixtures(signal);
+  const failure = failureOf("a hook waits");
   expect(failure).toContain("Hook timed out in 1000ms.");
   expect(failure).toMatch(childLine);
 });
 
 it("does not call a hook's limit late for the time the test took before it", async ({ signal }) => {
-  const { failures } = await fixtures(signal);
-  const failure = failures.get("a cleanup hook waits");
+  const { failureOf } = await fixtures(signal);
+  const failure = failureOf("a cleanup hook waits");
   expect(failure).toContain("Hook timed out in 1000ms.");
   expect(failure).toMatch(/When the limit fired, [\d.]+ s after the test began:\n/);
 });
@@ -199,9 +206,9 @@ it("does not call a hook's limit late for the time the test took before it", asy
 it("adds nothing to another failure and starts nothing for a test that passes", async ({
   signal,
 }) => {
-  const { failures } = await fixtures(signal);
-  expect(failures.get("a test fails before its limit")).not.toContain("When the limit fired");
-  expect(failures.get("each timeout listed the processes once")).toBe("");
-  expect(failures.get("a test passes")).toBe("");
-  expect(failures.get("the passing test started no process")).toBe("");
+  const { failureOf } = await fixtures(signal);
+  expect(failureOf("a test fails before its limit")).not.toContain("When the limit fired");
+  expect(failureOf("each timeout listed the processes once")).toBe("");
+  expect(failureOf("a test passes")).toBe("");
+  expect(failureOf("the passing test started no process")).toBe("");
 });

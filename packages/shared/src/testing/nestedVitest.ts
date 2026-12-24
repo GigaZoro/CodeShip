@@ -30,7 +30,7 @@ interface NestedVitestResult {
 }
 
 interface NestedVitestOptions {
-  /** The package whose installed modules the fixtures use. */
+  /** The package whose installed vite-plus runs the fixtures, the only package they can import. */
   readonly packageDir: string;
   /** Fixture files by name, with the run's Vite config. */
   readonly files: Readonly<Record<string, string>>;
@@ -56,8 +56,11 @@ export const nestedVitest = ({ packageDir, files, args = [] }: NestedVitestOptio
     for (const [name, content] of Object.entries(files)) {
       NodeFS.writeFileSync(NodePath.join(root, name), content);
     }
-    const modules = NodePath.join(packageDir, "node_modules");
-    NodeFS.symlinkSync(modules, NodePath.join(root, "node_modules"), "junction");
+    const vitePlus = NodeFS.realpathSync(NodePath.join(packageDir, "node_modules/vite-plus"));
+    NodeFS.mkdirSync(NodePath.join(root, "node_modules"));
+    // Not the whole node_modules: pnpm's links in it are relative, and through a junction Windows
+    // resolves those against this folder.
+    NodeFS.symlinkSync(vitePlus, NodePath.join(root, "node_modules/vite-plus"), "junction");
 
     const printed = { stdout: "", stderr: "" };
     const terminal = () =>
@@ -73,13 +76,7 @@ export const nestedVitest = ({ packageDir, files, args = [] }: NestedVitestOptio
           process.execPath,
           // Vitest's own choice of reporter differs under an agent and in a GitHub job, where it
           // would add the fixtures' failures to the job's summary.
-          [
-            NodePath.join(modules, "vite-plus/bin/vp"),
-            "test",
-            "run",
-            "--reporter=default",
-            ...args,
-          ],
+          [NodePath.join(vitePlus, "bin/vp"), "test", "run", "--reporter=default", ...args],
           { cwd: root, extendEnv: true, stdin: "ignore", forceKillAfter: STOP_GRACE },
         ),
       );
