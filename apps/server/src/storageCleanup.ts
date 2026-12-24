@@ -2082,6 +2082,28 @@ const make = Effect.gen(function* () {
     });
     return ok ? null : withdrawn;
   });
+  /** Only its owner can finish a release. Once that chat is deleted, the checkout follows the ordinary rules. */
+  const withdrawDeletedOwnersRelease = (release: PendingReleaseRecord, workspaceRoot: string) =>
+    withWorkspaceLease(
+      release.canonicalPath,
+      threadCommands.withLock(
+        release.request.threadId,
+        Effect.gen(function* () {
+          if ((yield* withdrawRelease(release)) !== null) return false;
+          yield* retireSavedWorkPin(release.request, workspaceRoot, config.stateDir).pipe(
+            Effect.provideService(WorktreeOwnershipStore, ownershipStore),
+          );
+          return true;
+        }),
+      ),
+    ).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("Could not withdraw a deleted chat's worktree release", {
+          threadId: release.request.threadId,
+          error,
+        }).pipe(Effect.as(false)),
+      ),
+    );
 
   const finishedSupersedingRun = (
     owner: OrchestrationV2ThreadShell,
@@ -2904,16 +2926,27 @@ const make = Effect.gen(function* () {
           group.some((member) =>
             invalidRequests.has(worktreeReleaseName(path.resolve(member.worktreePath!))),
           ));
-      const release = !invalid ? (releases.get(releaseKey) ?? releases.get(namedKey)) : undefined;
-      if (release?.request.threadId === thread.id) matchedReleaseKeys.add(release.key);
-      if (!invalid && !release && (requestsOnly || !worktreeCleanupEnabled(settings))) continue;
+      const pending = !invalid ? (releases.get(releaseKey) ?? releases.get(namedKey)) : undefined;
+      if (pending?.request.threadId === thread.id) matchedReleaseKeys.add(pending.key);
+      if (!invalid && !pending && (requestsOnly || !worktreeCleanupEnabled(settings))) continue;
+      const deleted = "workspaceRoot" in thread;
+      const deletedOwner =
+        pending && (pending.stage === "queued" || pending.stage === "reconciling")
+          ? deletedThreads.find((owner) => owner.id === pending.request.threadId)
+          : undefined;
+      const freed =
+        pending !== undefined &&
+        deletedOwner !== undefined &&
+        (!deleted || settings.worktreeOnDelete) &&
+        (yield* withdrawDeletedOwnersRelease(pending, deletedOwner.workspaceRoot));
+      if (freed) matchedReleaseKeys.add(pending.key);
+      const release = freed ? undefined : pending;
       // No project threads have no branch; their folders sit directly in the scratch root.
       const scratch =
         thread.branch === null &&
         scratchRoot !== null &&
         pathKey(path.dirname(worktreeKey)) === pathKey(scratchRoot);
       const activityAt = Math.max(...group.map(storageCleanupActivityAt));
-      const deleted = "workspaceRoot" in thread;
       if (trigger === "automatic" && !release && !deleted && !scratch && !invalid) continue;
       const settlementChain = deleted
         ? []
@@ -3193,14 +3226,19 @@ const make = Effect.gen(function* () {
           return keep(
             release ? "worktree cleanup on thread deletion is disabled" : "no rules apply",
           );
+        if (release && deleted)
+          return keep(
+            release.stage === "releasing"
+              ? "removal was interrupted and the chat is deleted. Delete the folder, then run cleanup again"
+              : withdrawn,
+          );
         if (
           release &&
-          (deleted ||
-            (release.request.family
-              ? group.length < 2 ||
-                thread.lineage.parentThreadId !== null ||
-                thread.lineage.rootThreadId !== thread.id
-              : group.length !== 1) ||
+          ((release.request.family
+            ? group.length < 2 ||
+              thread.lineage.parentThreadId !== null ||
+              thread.lineage.rootThreadId !== thread.id
+            : group.length !== 1) ||
             release.request.threadId !== thread.id ||
             (release.request.savedWork?.detached
               ? thread.branch !== null
