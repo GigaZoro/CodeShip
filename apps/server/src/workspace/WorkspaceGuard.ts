@@ -158,6 +158,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       );
   });
 
+  /** True when the archived dependencies were damaged, so only setup can bring them back. */
   const restoreDependencies = Effect.fn("WorkspaceGuard.restoreDependencies")(function* (
     projectRoot: string,
     worktreePath: string,
@@ -186,11 +187,11 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       try: () => restoreIdleInstall(projectRoot, worktreePath),
       catch: failed,
     }).pipe(Effect.uninterruptible);
-    if (restored === false)
-      yield* Effect.logWarning(
-        "the archived dependencies were damaged and are gone; setup installs them again",
-        { worktreePath },
-      );
+    if (restored !== false) return false;
+    yield* Effect.logWarning("the archived dependencies were damaged and are gone", {
+      worktreePath,
+    });
+    return true;
   }, HostResources.withWorkspaceDiskReservation);
 
   const ensureManaged = Effect.fn("WorkspaceGuard.ensureManaged")(function* (
@@ -321,6 +322,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
     if (project === undefined) return yield* fail("project_missing");
     const live = yield* recovery.inspectWorktree(worktreePath, project.workspaceRoot);
     if (live !== null) {
+      let needsSetup = false;
       if (
         !options.readOnly &&
         (options.entryPoint === "turn-start" ||
@@ -328,7 +330,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
           options.entryPoint === "session")
       ) {
         const restore = restoreDependencies(project.workspaceRoot, worktreePath, branch);
-        yield* options.entryPoint === "terminal"
+        needsSetup = yield* options.entryPoint === "terminal"
           ? restore.pipe(
               Effect.catch((cause) =>
                 Effect.logWarning(
@@ -338,7 +340,7 @@ const makeWorkspaceGuard = Effect.gen(function* () {
                     worktreePath,
                     cause,
                   },
-                ),
+                ).pipe(Effect.as(false)),
               ),
             )
           : restore;
@@ -346,6 +348,8 @@ const makeWorkspaceGuard = Effect.gen(function* () {
       yield* recordHead(thread, worktreePath, live);
       // A checkout repaired by hand at the same commit must not stay behind a tripped breaker.
       if ((yield* readBreaker(worktreePath)) !== null) yield* writeBreaker(worktreePath, null);
+      if (needsSetup)
+        return { _tag: "recovered", project, worktreePath, notice: undefined } as const;
       return { _tag: "live" } as const;
     }
     if (options.readOnly) return yield* fail("read_only");

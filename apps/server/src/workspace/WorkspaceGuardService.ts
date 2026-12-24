@@ -187,6 +187,7 @@ export type WorkspaceGuardOutcome =
   | { readonly _tag: "unmanaged" }
   /** A release record owns this checkout; only turn start may restore it. */
   | { readonly _tag: "reserved" }
+  /** Recreated, or back without its dependencies: the project's setup has to run. */
   | ({ readonly _tag: "recovered" } & RecoveredWorktree);
 
 export interface EnsureOptions {
