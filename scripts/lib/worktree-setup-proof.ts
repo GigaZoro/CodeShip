@@ -297,7 +297,12 @@ const scan = function (
         }
         if (!alias && stat.isFile()) uniqueBytes += Number(stat.blocks * 512n);
         peakBytes += 4096 + (stat.isFile() && !alias ? Number(stat.size) : 0);
-        if ((stat.mode & 0o7000n) !== 0n || (stat.isSymbolicLink() && stat.nlink !== 1n))
+        if (
+          (stat.mode & 0o7000n) !== 0n ||
+          (stat.isSymbolicLink() && stat.nlink !== 1n) ||
+          // Nothing can be moved out of or deleted from such a folder.
+          (stat.isDirectory() && (stat.mode & 0o700n) !== 0o700n)
+        )
           reversible = false;
         replay.update(
           JSON.stringify([
