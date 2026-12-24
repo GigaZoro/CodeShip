@@ -103,8 +103,11 @@ const reasonOf = (home: CodexLoginHome, error: unknown): string => {
       : notStarted(error.reason._tag);
   if (isCodexStartError(error)) return notStarted(error.code);
   // Codex refuses a home that does not exist, except its default one.
-  if (!NodeFS.existsSync(home.directory))
+  if (!NodeFS.existsSync(home.directory)) {
+    if (home.directory.split(NodePath.sep).includes("~"))
+      return "codex does not expand the ~ in CODEX_HOME. Set it to the full path of the home";
     return "that folder does not exist. Create it, then run codex login with CODEX_HOME set to it";
+  }
   // The tag alone: the text of these errors can hold what codex printed or answered.
   const tag = error instanceof Error ? error.name : "unknown error";
   return `codex could not read its account (${tag})`;

@@ -1,5 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off - scans the repository's Vite configs on disk.
-import { loadConfigFromFile } from "vite-plus";
+import { loadConfigFromFile, type ViteUserConfig } from "vite-plus";
 import { describe, expect, it } from "vite-plus/test";
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -21,6 +21,39 @@ describe("resolveTestMaxWorkers", () => {
     expect(resolveTestMaxWorkers(env, cores)).toBe(expected);
   });
 });
+
+const timeoutReport = NodePath.join(root, "packages/shared/src/testing/timeoutReport.ts");
+
+/** The config a test script names, "" for one named in a way this cannot read. */
+const configOf = (script: string) => {
+  const option = / (?:--config|-c)(?:(?:=| +)(\S+)|(?=\s|$))/.exec(script);
+  return option ? (option[1] ?? "") : "vite.config.ts";
+};
+
+type VitestConfig = NonNullable<ViteUserConfig["test"]>;
+
+/**
+ * The projects of `folder`'s tests that do not set up the timeout report, and those this cannot read. A
+ * project named by one of `packages` is checked with that package's own config. Browser projects run
+ * outside Node, where the setup file cannot work.
+ */
+const unexplainedProjects = async (
+  folder: string,
+  { projects, setupFiles = [], ...test }: VitestConfig,
+  packages: ReadonlyArray<string>,
+) => {
+  const all = await Promise.all(projects ?? [{ test: { ...test, setupFiles } }]);
+  return all.flatMap((project) => {
+    if (typeof project === "string" && packages.includes(project)) return [];
+    if (typeof project !== "object") return [`${folder}: cannot read the project ${project}`];
+    if (project.test?.browser?.enabled) return [];
+    const inherited = "extends" in project && project.extends === true ? setupFiles : [];
+    const files = [inherited, project.test?.setupFiles ?? []]
+      .flat()
+      .map((file) => NodePath.resolve(root, folder, file));
+    return files.includes(timeoutReport) ? [] : [`${folder} ${project.test?.name ?? ""}`];
+  });
+};
 
 describe("vitest configs", () => {
   // A config without `maxWorkers: TEST_MAX_WORKERS` lets vitest start one worker per core, and
@@ -53,10 +86,28 @@ describe("vitest configs", () => {
     expect(unguarded).toEqual([]);
   });
 
-  // Browser projects run outside Node, where the setup file cannot work. A project named by its folder
-  // is that package's own config.
+  it.each([
+    ["vp test run", "vite.config.ts"],
+    ["vp test run --config ../vite.config.ts --dir .", "../vite.config.ts"],
+    ["vp test run --config=../vite.config.ts", "../vite.config.ts"],
+    ["vp test run -c ../vite.config.ts", "../vite.config.ts"],
+    ["vp test run --dir . -c", ""],
+  ])("reads the config of %j as %j", (script, config) => {
+    expect(configOf(script)).toBe(config);
+  });
+
+  it.each([
+    ["a path", "test/vite.config.ts"],
+    ["a glob", "apps/*"],
+    ["a function", () => ({ test: { setupFiles: [timeoutReport] } })],
+  ])("reports a project given as %s, which it cannot read", async (_kind, project) => {
+    const projects = ["apps/web", project, { test: { setupFiles: [timeoutReport] } }];
+    expect(await unexplainedProjects("apps/desktop", { projects }, ["apps/web"])).toEqual([
+      `apps/desktop: cannot read the project ${project}`,
+    ]);
+  });
+
   it("every package whose test script runs vitest explains its timeouts", async () => {
-    const timeoutReport = NodePath.join(root, "packages/shared/src/testing/timeoutReport.ts");
     const manifests = NodeFS.globSync(
       "{evals,oxlint-plugin-t3code,scripts,apps/*,infra/*,packages/*}/package.json",
       { cwd: root },
@@ -65,25 +116,16 @@ describe("vitest configs", () => {
       const { scripts } = JSON.parse(NodeFS.readFileSync(NodePath.join(root, file), "utf8"));
       const script: string = scripts?.test ?? "";
       if (!/\bvp test run\b/.test(script)) return [];
-      const [, config = "vite.config.ts"] = / --config (\S+)/.exec(script) ?? [];
-      return [{ folder: NodePath.dirname(file), config }];
+      return [{ folder: NodePath.dirname(file), config: configOf(script) }];
     });
+    const packages = tested.map(({ folder }) => folder);
     const unexplained = await Promise.all(
       tested.map(async ({ folder, config }) => {
         const loaded = await loadConfigFromFile(
           { command: "serve", mode: "test" },
           NodePath.join(root, folder, config),
         );
-        const { projects, setupFiles = [], ...test } = loaded?.config.test ?? {};
-        const all = await Promise.all(projects ?? [{ test: { ...test, setupFiles } }]);
-        return all.flatMap((project) => {
-          if (typeof project !== "object" || project.test?.browser?.enabled) return [];
-          const inherited = "extends" in project && project.extends === true ? setupFiles : [];
-          const files = [inherited, project.test?.setupFiles ?? []]
-            .flat()
-            .map((file) => NodePath.resolve(root, folder, file));
-          return files.includes(timeoutReport) ? [] : [`${folder} ${project.test?.name ?? ""}`];
-        });
+        return unexplainedProjects(folder, loaded?.config.test ?? {}, packages);
       }),
     );
     expect(tested.length).toBeGreaterThan(30);

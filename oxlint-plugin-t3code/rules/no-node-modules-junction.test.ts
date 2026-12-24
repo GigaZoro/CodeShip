@@ -25,6 +25,25 @@ describe("t3code/no-node-modules-junction", () => {
     },
   );
 
+  rule.invalid(
+    "reports a path read with await or yield*, one closed by a separator, and a folder of links inside node_modules",
+    `
+      const modules = NodePath.join(packageDir, "node_modules");
+      await NodeFSP.symlink(await NodeFSP.realpath(modules), link, "junction");
+      NodeFS.symlinkSync(\`\${modules}/\`, link, "junction");
+      NodeFS.symlinkSync(\`\${modules}\${NodePath.sep}\`, link, "junction");
+      NodeFS.symlinkSync(NodePath.join(root, "node_modules") + "/", link, "junction");
+      NodeFS.symlinkSync(NodePath.join(root, "node_modules/@t3tools"), link, "junction");
+      function* fixture() {
+        yield* linkDirectory(yield* fs.realPath(modules), link);
+        yield* linkDirectory(NodePath.join(modules, ".bin"), link);
+      }
+    `,
+    (output) => {
+      assert.equal(output.match(/no-node-modules-junction/g)?.length, 7);
+    },
+  );
+
   rule.valid(
     "allows a junction to one package, one named node_modules, and a plain symlink",
     `
@@ -35,7 +54,8 @@ describe("t3code/no-node-modules-junction", () => {
       NodeFS.symlinkSync(NodePath.join(root, "node_modules"), link, "dir");
       NodeFS.symlinkSync(NodePath.join(root, "old_node_modules"), link, "junction");
       function* fixture() {
-        yield* linkDirectory(NodePath.join(root, "node_modules/.bin"), link);
+        yield* linkDirectory(yield* fs.realPath(NodePath.join(modules, "@t3tools/shared")), link);
+        yield* linkDirectory(\`\${root}/\`, link);
         yield* linkDirectory(outside, NodePath.join(root, "node_modules"));
       }
     `,

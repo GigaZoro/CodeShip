@@ -225,12 +225,15 @@ describe("a Codex login that cannot be used", () => {
     ),
   );
 
-  it.live.each(["~/.codex", "homes/eval-login"])(
+  it.live.each([
+    ["~/.codex", "codex does not expand the ~ in CODEX_HOME. Set it to the full path of the home"],
+    ["homes/eval-login", "that folder does not exist."],
+  ] as const)(
     "names the folder that codex reads for CODEX_HOME=%s, which no shell expanded",
-    (home) =>
+    ([home, reason]) =>
       Effect.gen(function* () {
         const messages = yield* stops("codex", home);
-        expectReason(messages, "that folder does not exist.", NodePath.resolve(home));
+        expectReason(messages, reason, NodePath.resolve(home));
       }).pipe(
         running((directory) => writeExitingAppServer(directory, "secret stderr")),
         Effect.provide(NodeServices.layer),
