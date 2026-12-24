@@ -4377,6 +4377,7 @@ effectIt.effect.each([
       scenario === "still-running process proof left after restart" ? "running" : "stopped";
     const setupProcessProbe: SetupProcessProbeShape = {
       hostname: () => "test-host",
+      machineId: Effect.succeed("test-machine"),
       captureStartTime: () => Effect.succeed("Mon Dec 21 10:00:00 2026"),
       checkStopped: () => Effect.succeed(probeState),
     };
@@ -4406,6 +4407,7 @@ effectIt.effect.each([
           expect(parseSetupProcessProof(inDb?.releaseClaimToken)).toMatchObject({
             token: input.setupAttemptToken,
             host: "test-host",
+            machine: "test-machine",
             pid: 4321,
             terminalId: "setup-install",
             worktreePath: expect.any(String),
@@ -4624,6 +4626,7 @@ effectIt.effect.each([
     let attempts = 0;
     const setupProcessProbe: SetupProcessProbeShape = {
       hostname: () => "test-host",
+      machineId: Effect.succeed("test-machine"),
       captureStartTime: () => Effect.succeed("Mon Dec 21 10:00:00 2026"),
       checkStopped: () => Effect.succeed("stopped"),
     };
@@ -4822,6 +4825,7 @@ effectIt.effect(
         gitWorkflow,
         setupProcessProbe: {
           hostname: () => "test-host",
+          machineId: Effect.succeed("test-machine"),
           captureStartTime: () => Effect.succeed("Mon Dec 21 10:00:00 2026"),
           checkStopped: () => Effect.succeed("stopped"),
         },
@@ -4966,6 +4970,7 @@ effectIt.effect.each([
         closeAndConfirmStopped: () => Effect.succeed(terminalConfirmedStopped),
         setupProcessProbe: {
           hostname: () => "test-host",
+          machineId: Effect.succeed("test-machine"),
           captureStartTime: () => Effect.succeed("Mon Dec 21 10:00:00 2026"),
           checkStopped: () => Effect.succeed(processState),
         },
