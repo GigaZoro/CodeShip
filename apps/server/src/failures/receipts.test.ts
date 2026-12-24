@@ -91,9 +91,15 @@ it("exports uncoded failed tool calls and background commands as metrics, not on
     INSERT INTO command_runs VALUES
       ('one','chat','running',NULL,'${at}',NULL,NULL),
       ('two','chat','running',NULL,'${at}',NULL,NULL),
-      ('runner','chat','running',NULL,'${at}',NULL,NULL);
-    UPDATE command_runs SET status='exited',exit_code=1 WHERE task_id<>'runner';
-    UPDATE command_runs SET status='unstarted' WHERE task_id='runner'`);
+      ('deadline','chat','running',NULL,'${at}',NULL,NULL),
+      ('unstarted','chat','running',NULL,'${at}',NULL,NULL),
+      ('lost','chat','running',NULL,'${at}',NULL,NULL),
+      ('missing','chat','running',NULL,'${at}',NULL,NULL);
+    UPDATE command_runs SET status='exited',exit_code=1 WHERE task_id IN ('one','two');
+    UPDATE command_runs SET status='timed_out' WHERE task_id='deadline';
+    UPDATE command_runs SET status='unstarted' WHERE task_id='unstarted';
+    UPDATE command_runs SET status='lost' WHERE task_id='lost';
+    UPDATE command_runs SET status='exited' WHERE task_id='missing'`);
   const { receipts } = receiptPage(db, 0);
   expect(receipts.map((r) => r.kind)).toEqual([
     "metric",
@@ -102,6 +108,9 @@ it("exports uncoded failed tool calls and background commands as metrics, not on
     "runtime",
     "metric",
     "metric",
+    "metric",
+    "runtime",
+    "runtime",
     "runtime",
   ]);
 });
