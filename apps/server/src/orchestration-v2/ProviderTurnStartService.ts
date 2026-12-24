@@ -1398,6 +1398,7 @@ export const layer: Layer.Layer<
                         v: 1,
                         token: claimToken.slice(SETUP_PREPARING_PREFIX.length),
                         host: setupProcessProbe.hostname(),
+                        machine: yield* setupProcessProbe.machineId,
                         pid,
                         recordedAt,
                         startTime,

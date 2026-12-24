@@ -28,6 +28,7 @@ describe("setupClaimProof", () => {
       v: 1,
       token: "abc123",
       host: "host-a",
+      machine: "machine-a",
       pid: 4242,
       recordedAt: 1_700_000_000_000,
       startTime: "Mon Dec 21 10:00:00 2026",
@@ -43,6 +44,7 @@ describe("setupClaimProof", () => {
       v: 1,
       token: "abc123",
       host: "host-a",
+      machine: "machine-a",
       pid: 4242,
       recordedAt: 1_700_000_000_000,
       startTime: "Mon Dec 21 10:00:00 2026",
@@ -167,6 +169,18 @@ describe("setupClaimProof", () => {
       yield* Effect.promise(() => exited);
 
       assert.strictEqual(yield* probe.checkStopped(proof), "stopped");
+
+      // A rename or another network changes the hostname, and another machine can share it.
+      const machine = yield* probe.machineId;
+      assert.match(machine ?? "", /^[0-9a-f]{64}$/);
+      assert.strictEqual(
+        yield* probe.checkStopped({ ...proof, machine, host: `${host}-before-rename` }),
+        "stopped",
+      );
+      assert.strictEqual(
+        yield* probe.checkStopped({ ...proof, machine: "0".repeat(64) }),
+        "unknown",
+      );
 
       // A proof without an inherited per-attempt env marker cannot rule out detached descendants.
       assert.strictEqual(
