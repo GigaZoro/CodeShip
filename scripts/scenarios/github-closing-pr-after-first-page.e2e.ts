@@ -12,7 +12,7 @@ import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import { APP_DIR, T3_HOME } from "../e2e.config.ts";
 import { addMachine } from "./app-steps.ts";
 import { run, ScenarioError } from "./shell.ts";
-import { prepareHome, SCENARIO_MACHINE_ENV, start } from "./start-app.ts";
+import { prepareHome, start } from "./start-app.ts";
 import { makeState, runPromise, test, WEB } from "./t3.ts";
 
 const HOST = "github.scenario.invalid";
@@ -105,12 +105,10 @@ function startFixtureServer(webOrigin: string) {
   const ready = Promise.withResolvers<{ origin: string; token: string }>();
   const server = Effect.runFork(
     Effect.gen(function* () {
-      yield* prepareHome(HOME);
+      const scenarioEnv = yield* prepareHome(HOME);
       const port = yield* (yield* NetService.NetService).reserveLoopbackPort();
       const origin = `http://127.0.0.1:${port}`;
       const token = yield* Deferred.make<string>();
-      const path = yield* Path.Path;
-      const searchPath = (yield* HostProcess.Environment).PATH ?? "";
       const node = yield* HostProcess.ExecutablePath;
       const child = yield* start({
         cwd: APP_DIR,
@@ -129,12 +127,11 @@ function startFixtureServer(webOrigin: string) {
           webOrigin,
         ],
         env: {
-          PATH: `${path.join(HOME, "bin")}:${searchPath}`,
+          ...scenarioEnv,
           HOME,
           GH_HOST: HOST,
           GH_ENTERPRISE_TOKEN: "scenario-only-token",
           T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-          ...SCENARIO_MACHINE_ENV,
         },
         onLine: (line) => {
           const value = /^Token:\s*(\S+)/.exec(line)?.[1];
