@@ -157,12 +157,17 @@ it.layer(layerTest)("Git repository status", (it) => {
       yield* git(cwd, ["init"]);
       yield* git(cwd, ["config", "user.email", "test@test.com"]);
       yield* git(cwd, ["config", "user.name", "Test"]);
-      // Selected paths add up to more than Linux's default 2 MiB argument limit.
-      const dir = "d".repeat(200);
-      yield* fs.makeDirectory(path.join(cwd, dir));
+      // The selected paths, each listed twice, add up to more than Linux's default 2 MiB argument
+      // limit. Git opens every file several times, so long paths keep the file count low; macOS
+      // allows 1,024 characters in one.
+      const argumentLimit = 2 * 1024 * 1024;
+      const dir = Array.from({ length: 3 }, () => "d".repeat(200)).join("/");
+      yield* fs.makeDirectory(path.join(cwd, dir), { recursive: true });
+      const fileAt = (index: number) =>
+        `${dir}/file-${String(index).padStart(5, "0")}-${"x".repeat(160)}.txt`;
       const files = Array.from(
-        { length: 6_000 },
-        (_, index) => `${dir}/file-${String(index).padStart(5, "0")}-${"x".repeat(160)}.txt`,
+        { length: Math.ceil(argumentLimit / 2 / fileAt(0).length) + 1 },
+        (_, index) => fileAt(index),
       );
       yield* Effect.forEach(files, (file) => fs.writeFileString(path.join(cwd, file), "before\n"), {
         concurrency: 16,
@@ -188,7 +193,8 @@ it.layer(layerTest)("Git repository status", (it) => {
       assert.isNotNull(context);
       assert.isAbove(context!.stagedSummary.length, 1_000_000);
       assert.lengthOf(context!.stagedSummary.split("\n"), files.length);
-      const selected = files.slice(1);
+      const selected = [...files.slice(1), ...files.slice(1)];
+      assert.isAbove(selected.join("\0").length, argumentLimit);
       yield* driver.commit(cwd, "selected", "", { stage: { filePaths: selected } });
       assert.equal(yield* git(cwd, ["log", "-1", "--pretty=%s"]), "selected");
       assert.equal(yield* git(cwd, ["status", "--porcelain"]), `M ${files[0]}`);
