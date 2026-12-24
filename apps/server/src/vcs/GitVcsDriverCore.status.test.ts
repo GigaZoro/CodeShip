@@ -408,20 +408,40 @@ it.layer(layerTest)("Git repository status", (it) => {
     land,
     run("switch", "main"),
   ];
+  const reapplyOn = (branch: string) => [
+    land,
+    revert,
+    run("switch", "-c", branch),
+    revert,
+    run("switch", "main"),
+    write({ "main.txt": "main\n" }),
+  ];
   it.effect.each<[state: string, expected: number, main: ReadonlyArray<HistoryStep>]>([
     ["reverted", 1, [land, revert, edit]],
     ["reverted, then landed again", 0, [land, revert, land, edit]],
-    ["reverted, then that revert reverted", 0, [land, revert, revert, edit]],
-    ["reverted, with its revert undone and redone", 1, [land, revert, revert, revert, edit]],
+    // A message cannot prove that the work came back, and holding finished work is the safe mistake.
+    ["reverted, then that revert reverted", 1, [land, revert, revert, edit]],
     [
-      "reverted, with its revert undone and redone twice",
+      "reverted, then reapplied by a commit that restores nothing",
       1,
-      [land, revert, revert, revert, revert, revert, edit],
+      [
+        land,
+        revert,
+        revert,
+        run("checkout", "HEAD~1", "--", "."),
+        run("commit", "--amend", "--allow-empty", "--no-edit"),
+        edit,
+      ],
     ],
     [
-      "reverted again after that revert was reverted",
+      "reverted, then reapplied on a branch whose merge left that out",
       1,
-      [land, revert, revert, run("revert", "--no-edit", "HEAD~2"), edit],
+      [...reapplyOn("side"), run("merge", "--no-ff", "-s", "ours", "side"), edit],
+    ],
+    [
+      "reverted, then reapplied on a branch whose merge kept main's lines",
+      1,
+      [...reapplyOn("side"), edit, run("merge", "--no-ff", "-X", "ours", "side")],
     ],
     [
       "reverted, reapplied, reverted and landed again, then that reapply reverted",
@@ -484,42 +504,19 @@ it.layer(layerTest)("Git repository status", (it) => {
       [land, run("rm", "code.py"), run("commit", "-m", 'revert: "code.py" (#12) (#13)')],
     ],
     [
-      "reverted by title, then reapplied by a title other commits can share",
+      "reverted by its pull request's title, which main gave a number",
       1,
       [
         land,
+        run("commit", "--amend", "-m", "Return two (#12)"),
         run("rm", "code.py"),
-        run("commit", "-m", 'Revert "code.py (#12)" (#13)'),
-        edit,
-        run("commit", "--allow-empty", "-m", 'Reapply "code.py (#12)" (#14)'),
+        run("commit", "-m", 'Revert "Return two" (#13)'),
       ],
     ],
     [
-      "reverted, then an older revert of the same title reverted",
-      1,
-      [
-        ...sameTitle,
-        revert,
-        run("switch", "-C", "feature"),
-        write({ "code.py": codeReturning("    return 2") }),
-        run("switch", "main"),
-        write({ "more.txt": "more\n" }),
-        land,
-        revert,
-        run("revert", "--no-edit", "HEAD~3"),
-      ],
-    ],
-    [
-      "reverted, then another commit of the same title reapplied by title",
-      1,
-      [
-        ...sameTitle,
-        revert,
-        land,
-        revert,
-        write({ "dep.txt": "new\n" }),
-        run("commit", "--amend", "-m", 'Reapply "code.py" (#7)'),
-      ],
+      "left alone by a commit that only speaks of reverting its file",
+      0,
+      [land, edit, run("commit", "--allow-empty", "-m", "Stop reverting code.py on save")],
     ],
     // Main never says which "code.py" went, and holding finished work is the safe mistake.
     [
@@ -534,18 +531,6 @@ it.layer(layerTest)("Git repository status", (it) => {
         land,
         run("revert", "--no-edit", "HEAD~2"),
         edit,
-      ],
-    ],
-    [
-      "reverted by title, with its reapply reverted by title",
-      1,
-      [
-        land,
-        run("rm", "code.py"),
-        run("commit", "-m", 'Revert "code.py"'),
-        edit,
-        run("commit", "--allow-empty", "-m", 'Reapply "code.py"'),
-        run("commit", "--allow-empty", "-m", 'Revert "Reapply "code.py""'),
       ],
     ],
     [
@@ -620,19 +605,36 @@ it.layer(layerTest)("Git repository status", (it) => {
     }),
   );
 
-  it.effect.each([
-    ["short id", "HEAD"],
-    ["short id on the branch", "feature"],
-  ])("counts a landed commit a later message calls reverted by its %s", ([, named]) =>
+  it.effect.each<[named: string, main: ReadonlyArray<HistoryStep>, message: string]>([
+    ["short id", [land], "Take it out\n\nThis reverts commit <HEAD>."],
+    ["short id on the branch", [land], "Take it out\n\nThis reverts commit <feature>."],
+    [
+      "title, beside the ids of other commits",
+      [land],
+      `Revert "code.py" (#12)\n\nThis reverts commit <HEAD~1>.\n\nThis reverts commit ${"f".repeat(40)}.`,
+    ],
+    [
+      "merge, with no word on which side was kept",
+      [...landOn("side").filter((step) => step !== land), land, run("merge", "--no-ff", "side")],
+      "Take it out\n\nThis reverts commit <HEAD>.",
+    ],
+    [
+      "revert, which a later message only quotes",
+      [land, revert],
+      "Explain reverts\n\nGit writes:\n\nThis reverts commit <HEAD>.",
+    ],
+    [
+      "revert, in a squashed pull request that reapplied it and backed out",
+      [land, revert],
+      `Add a file (#14)\n\n* Reapply "code.py"\n\nThis reverts commit <HEAD>.\n\n* Revert "Reapply "code.py""\n\nThis reverts commit ${"f".repeat(40)}.`,
+    ],
+  ])("counts a landed commit main's history calls reverted by its %s", ([, main, message]) =>
     Effect.gen(function* () {
       const { cwd, play, count } = yield* divergedLanding;
-      yield* play([land]);
-      const landed = (yield* git(cwd, ["rev-parse", "--short", named!])).trim();
-      yield* play([
-        run("rm", "code.py"),
-        run("commit", "-m", `Take it out\n\nThis reverts commit ${landed}.`),
-        edit,
-      ]);
+      yield* play(main);
+      const [quoted, ref] = /<(.+)>/.exec(message)!;
+      const id = (yield* git(cwd, ["rev-parse", "--short", ref!])).trim();
+      yield* play([run("rm", "code.py"), run("commit", "-m", message.replace(quoted, id)), edit]);
 
       assert.equal(yield* count(true), 1);
     }),
