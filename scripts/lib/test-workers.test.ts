@@ -26,7 +26,7 @@ const timeoutReport = NodePath.join(root, "packages/shared/src/testing/timeoutRe
 
 /** The config a test script names, "" for one named in a way this cannot read. */
 const configOf = (script: string) => {
-  const option = / (?:--config|-c)(?:(?:=| +)(\S+)|(?=\s|$))/.exec(script);
+  const option = / (?:--config|-c)(?:(?:=| +)(\S+)|(?=[=\s]|$))/.exec(script);
   return option ? (option[1] ?? "") : "vite.config.ts";
 };
 
@@ -92,6 +92,7 @@ describe("vitest configs", () => {
     ["vp test run --config=../vite.config.ts", "../vite.config.ts"],
     ["vp test run -c ../vite.config.ts", "../vite.config.ts"],
     ["vp test run --dir . -c", ""],
+    ["vp test run --config= --dir .", ""],
   ])("reads the config of %j as %j", (script, config) => {
     expect(configOf(script)).toBe(config);
   });

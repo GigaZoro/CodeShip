@@ -3669,6 +3669,13 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
     "server/Clock.ts": "export const clock = 1;\n",
     "server/Lib/timer.ts": 'import { clock } from "../Clock.ts";\n',
     "server/lib/timer.test.ts": "",
+    "server/testkit/child.ts": "process.exit(0);\n",
+    "server/testkit/start.ts": 'spawn(NodePath.join(import.meta.dirname, "child.ts"));\n',
+    "server/testkit/legacy.cjs": 'fork(path.join(__dirname, "child.ts"));\n',
+    "server/Start.test.ts": 'import { start } from "./testkit/start.ts";\n',
+    "server/Legacy.test.ts": 'import { start } from "./testkit/legacy.cjs";\n',
+    "server/plugins/index.ts": "export const plugins = [];\n",
+    "server/Plugins.test.ts": 'readdirSync(join(import.meta.dirname, "plugins"));\n',
   };
   it.each([
     ["server/Adapter.ts", ["server/Service.test.ts", "server/testkit/Replay.integration.test.ts"]],
@@ -3688,6 +3695,10 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
     // Every file the import's key holds, not the first.
     ["server/caf\u00e9-i.ts", ["server/Menu.test.ts"]],
     ["server/Clock.ts", ["server/lib/timer.test.ts"]],
+    // A process starts the file by its path, so nothing imports it.
+    ["server/testkit/child.ts", ["server/Legacy.test.ts", "server/Start.test.ts"]],
+    // The name of a folder is no reference to its index file.
+    ["server/plugins/index.ts", []],
   ])("selects the tests that reach %s", (changed, expected) => {
     assert.deepStrictEqual(
       testsReaching({

@@ -5,8 +5,10 @@ import * as NodePath from "node:path";
 
 import { nameKey } from "./cached-tests.ts";
 
-// Relative paths in any string count, so `new URL("./x.ndjson", import.meta.url)` reaches data files.
-export const RELATIVE_REFERENCE = /["'`](\.\.?\/[^"'`\s$]+)["'`]/g;
+// Relative paths in any string count, so `new URL("./x.ndjson", import.meta.url)` reaches data files, and
+// so does a file named after the folder of its importer, as in `join(import.meta.dirname, "x.ts")`.
+export const RELATIVE_REFERENCE =
+  /["'`](\.\.?\/[^"'`\s$]+|(?<=(?:import\.meta\.dirname|__dirname),\s*["'`])[^."'`\s$][^"'`\s$]*\.\w+)["'`]/g;
 export const PACKAGE_IMPORT = /\b(?:from|import|import\s*\(|vi\.mock\()\s*["']([^"'./][^"']*)["']/g;
 const SOURCE_SUFFIXES = ["", ".ts", ".tsx", ".mts", ".cts", ".js", ".mjs", ".cjs", "/index.ts"];
 
