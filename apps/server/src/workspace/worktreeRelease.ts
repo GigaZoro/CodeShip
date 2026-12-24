@@ -3818,7 +3818,10 @@ export const queueWorktreeRelease = Effect.fn("WorktreeRelease.queue")(function*
   const backups = yield* existingWorkspacePath(directory).pipe(Effect.catch(failBackupPrep));
   const modes = yield* checkModes(request, backups).pipe(Effect.mapError(modeFailure(cwd)));
   const admin =
-    registration?.admin ?? gitOutputLine(yield* readGit(cwd, ["rev-parse", "--absolute-git-dir"]));
+    registration?.admin ??
+    (yield* existingWorkspacePath(
+      gitOutputLine(yield* readGit(cwd, ["rev-parse", "--absolute-git-dir"])),
+    ));
   const extras = input.saveIgnored
     ? null
     : yield* captureSetupExtras(cwd, admin).pipe(

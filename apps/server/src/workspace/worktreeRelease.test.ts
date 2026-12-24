@@ -1092,6 +1092,7 @@ it.live.each([
   "reuse during verification",
   "unique reflog",
   "custom config",
+  "path in use",
 ] as const)("binds a disposable branch to the checkout the app created (%s)", (scenario) =>
   Effect.gen(function* () {
     const fixture = yield* sealedCheckout({ disposableOwner: "thread" });
@@ -1127,6 +1128,8 @@ it.live.each([
       yield* git(project, "symbolic-ref", "refs/heads/alias", "refs/heads/feature");
     } else if (scenario === "another branch base") {
       yield* git(project, "config", "branch.another.t3-merge-base", "feature");
+    } else if (scenario === "path in use") {
+      yield* git(project, "worktree", "add", "--detach", checkout, head);
     }
     const first = yield* retireDeliveredBranch(request, project).pipe(
       Effect.updateService(GitVcsDriver.GitVcsDriver, (driver) => ({

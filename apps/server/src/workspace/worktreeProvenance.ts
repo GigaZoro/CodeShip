@@ -239,9 +239,14 @@ export const retireSavedWorkPin = Effect.fn("WorktreeProvenance.retireSavedWorkP
     const rows = new Set(gitOutputLine(refs.stdout).split(/\r?\n/));
     const exists = compact !== null ? rows.delete(compact + "\0" + head + "\0\0") : false;
     const expectedRows = (branch ? 1 : 0) + (origin ? 1 : 0) + 2;
+    // Git prints a checkout's path with forward slashes on Windows, and none for an unused branch.
+    const branchCheckout = [...rows]
+      .find((row) => row.startsWith(branch + "\0" + head + "\0\0"))
+      ?.split("\0")[3];
     if (
       rows.size !== expectedRows ||
-      (branch !== null && !rows.has(branch + "\0" + head + "\0\0" + worktreePath)) ||
+      (branch !== null &&
+        (!branchCheckout || path.relative(branchCheckout, worktreePath) !== "")) ||
       !rows.has(claim + "\0" + hash + "\0\0") ||
       (origin !== null && !rows.has(origin + "\0" + head + "\0\0")) ||
       !rows.has(durableRef + "\0" + head + "\0\0") ||
@@ -332,6 +337,7 @@ export const retireDeliveredBranch = Effect.fn("WorktreeProvenance.retireDeliver
       ["main", "master", "trunk"].includes(request.branch)
     )
       return false;
+    const path = yield* Path.Path;
     const run = localRefs(yield* GitVcsDriver.GitVcsDriver, projectRoot);
     const common = yield* run(["rev-parse", "--path-format=absolute", "--git-common-dir"]);
     if (!complete(common)) return false;
@@ -395,7 +401,10 @@ export const retireDeliveredBranch = Effect.fn("WorktreeProvenance.retireDeliver
       worktrees.stdout
         .split("\0")
         .some(
-          (field) => field === "branch " + branch || field === "worktree " + request.worktreePath,
+          (field) =>
+            field === "branch " + branch ||
+            (field.startsWith("worktree ") &&
+              path.relative(field.slice("worktree ".length), request.worktreePath) === ""),
         )
     )
       return false;
