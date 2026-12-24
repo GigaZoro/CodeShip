@@ -57,6 +57,7 @@ import {
   keepModuleCache,
   makeScopedTempDir,
   movesRenderBudget,
+  RUN_SCOPED_ENV,
   runSpawner,
   runSteps,
   noticingSleep,
@@ -3629,15 +3630,7 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         const withoutControlEnv = envs.map((env) =>
           Object.fromEntries(
             Object.entries(env ?? {}).filter(
-              ([key]) =>
-                ![
-                  "CHECK_CHANGED_METRICS_FILE",
-                  "CHECK_CHANGED_FAIL_FAST",
-                  "CHECK_CHANGED_PROMOTION_FILE",
-                  "CHECK_CHANGED_SLOT_BUDGET",
-                  "CHECK_CHANGED_SLOT_PRIORITY",
-                  "T3_WINDOWS_CHECK_PART",
-                ].includes(key.toUpperCase()),
+              ([key]) => !RUN_SCOPED_ENV.includes(key.toUpperCase()),
             ),
           ),
         );
