@@ -97,6 +97,21 @@ describe("changedWebScenarios", () => {
       '<Button onClick={send}><Icon /><span>{busy ? t("Sending") : t("Send")}</span></Button>',
       '<Button onClick={() => send(id)}><Icon /><span>{busy ? t("Sending") : t("Send")}</span></Button>',
     ],
+    [
+      "its name is in a text component",
+      '<MenuItem onClick={send}><MenuItemLabel>{t("Send")}</MenuItemLabel></MenuItem>',
+      '<MenuItem onClick={send} aria-disabled={busy}><MenuItemLabel>{t("Send")}</MenuItemLabel></MenuItem>',
+    ],
+    [
+      "the label around it names it",
+      '<label><span>{t("Send")}</span>{ready && <Switch checked={a} />}</label>',
+      '<label><span>{t("Send")}</span>{ready && <Switch checked={b} />}</label>',
+    ],
+    [
+      "only a comma differs",
+      '<Button onClick={() => go(a, -b)}>{t("Send")}</Button>',
+      '<Button onClick={() => go(a - b)}>{t("Send")}</Button>',
+    ],
   ])("runs the scenario that names a control whose props the change edits, when %s", (_, a, b) => {
     const page = (control: string) => `export const View = () => <div>${control}</div>;\n`;
     expect(select({ [SETTINGS]: page(a) }, { [SETTINGS]: page(b) })).toEqual({
@@ -184,6 +199,22 @@ export const boot = () => run({ command });
       {
         [SETTINGS]:
           '<p>\n<Button\n// why\nclassName="b"\nonClick={go(\n1,\n2,\n)}\n>\n{t("Send")}\n</Button><New id={1} /></p>;',
+      },
+    ],
+    [
+      "an icon beside a control's text",
+      { [SETTINGS]: '<Button><PlusIcon />{t("Send")}</Button>;' },
+      { [SETTINGS]: '<Button><PlusIcon strokeWidth={1.5} />{t("Send")}</Button>;' },
+    ],
+    [
+      "the look, comments and layout of an element in a control's prop",
+      {
+        [SETTINGS]:
+          '<Field label={t("Send")} iconClassName="a" end={<b className="a">Or <i>so</i></b>} />;',
+      },
+      {
+        [SETTINGS]:
+          '<Field label={t("Send")} iconClassName="b" end={/** why */ (\n<b className="b">\n{/* why */}\nOr{" "}\n<i>so</i>\n</b>\n)} />;',
       },
     ],
     [

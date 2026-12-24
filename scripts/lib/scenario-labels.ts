@@ -456,9 +456,12 @@ export function sourceLiteralCounts(fileName: string, text: string): Map<string,
   return counts;
 }
 
+/** Elements that only show the text in them, so it names the control they are in. */
+const TEXT_WRAPPER = /^(?:span|div|Badge)$|(?:Label|Text)$/;
+
 /**
  * How often each control occurs in one TSX file, once per text that names it, keyed by that text and
- * the control's tag and props. Its look (`className`), formatting and comments are no part of it.
+ * the control's tag and props. Class names, formatting and comments are no part of it.
  */
 export function namedControlCounts(
   fileName: string,
@@ -466,20 +469,38 @@ export function namedControlCounts(
 ): Map<`${string}\u0000${string}`, number> {
   const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
   const counts = new Map<`${string}\u0000${string}`, number>();
-  const isProp = (node: ts.JsxAttributeLike, matches: (name: string) => boolean) =>
-    ts.isJsxAttribute(node) && matches(node.name.getText(source));
+  const tagOf = (element: ts.JsxElement) => element.openingElement.tagName.getText(source);
+  const shownText = (node: ts.JsxText) => node.getText(source).replace(/\s+/g, " ").trim();
+  /** `{" "}`, which the formatter adds where it breaks a line, or a comment between elements. */
+  const isBlankChild = (node: ts.Node) =>
+    ts.isJsxExpression(node) &&
+    !ts.isJsxAttribute(node.parent) &&
+    (!node.expression || (ts.isStringLiteral(node.expression) && !node.expression.text.trim()));
   const code = (node: ts.Node): string => {
-    // The formatter ends a list it breaks over lines with one more comma.
-    if (node.kind === ts.SyntaxKind.CommaToken) return "";
+    if (ts.isJsxAttribute(node) && /className$/i.test(node.name.getText(source))) return "";
+    if (ts.isJSDoc(node) || isBlankChild(node)) return "";
+    if (ts.isJsxText(node)) return shownText(node);
+    // The formatter puts JSX that takes several lines in parentheses.
+    if (
+      ts.isParenthesizedExpression(node) &&
+      (ts.isJsxElement(node.expression) ||
+        ts.isJsxSelfClosingElement(node.expression) ||
+        ts.isJsxFragment(node.expression))
+    ) {
+      return code(node.expression);
+    }
     const parts = node.getChildren(source);
-    return parts.length === 0 ? node.getText(source) : parts.map(code).filter(Boolean).join(" ");
+    if (parts.length === 0) return node.getText(source);
+    // It also ends a list it breaks over lines with one more comma.
+    const end = parts.at(-1)?.kind === ts.SyntaxKind.CommaToken ? -1 : undefined;
+    return parts.slice(0, end).map(code).filter(Boolean).join(" ");
   };
-  /** The text `node` shows, a `span`'s included, but not that of another element inside it. */
+  /** The text `node` shows itself or through a `TEXT_WRAPPER`, not through another element. */
   const collectNames = (node: ts.Node, names: Set<string>) => {
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) return;
-    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) !== "span") return;
+    if (ts.isJsxElement(node) && !TEXT_WRAPPER.test(tagOf(node))) return;
     if (ts.isStringLiteralLike(node)) names.add(node.text);
-    if (ts.isJsxText(node)) names.add(node.getText(source).replace(/\s+/g, " ").trim());
+    if (ts.isJsxText(node)) names.add(shownText(node));
     ts.forEachChild(node, (child) => collectNames(child, names));
   };
   const visit = (node: ts.Node) => {
@@ -487,16 +508,19 @@ export function namedControlCounts(
       const props = node.attributes.properties;
       const names = new Set<string>();
       for (const prop of props) {
-        if (isProp(prop, (name) => JSX_TEXT_PROPS.has(name))) collectNames(prop, names);
+        if (ts.isJsxAttribute(prop) && JSX_TEXT_PROPS.has(prop.name.getText(source))) {
+          collectNames(prop, names);
+        }
       }
-      if (ts.isJsxElement(node.parent)) {
-        for (const child of node.parent.children) collectNames(child, names);
+      const label = ts.findAncestor(
+        node,
+        (outer): outer is ts.JsxElement => ts.isJsxElement(outer) && /^label$/i.test(tagOf(outer)),
+      );
+      for (const element of [ts.isJsxOpeningElement(node) ? node.parent : undefined, label]) {
+        for (const child of element?.children ?? []) collectNames(child, names);
       }
       names.delete("");
-      const control = [
-        node.tagName.getText(source),
-        ...props.filter((prop) => !isProp(prop, (name) => name === "className")).map(code),
-      ].join(" ");
+      const control = [node.tagName.getText(source), ...props.map(code).filter(Boolean)].join(" ");
       for (const name of names) {
         const key = `${name}\u0000${control}` as const;
         counts.set(key, (counts.get(key) ?? 0) + 1);
