@@ -1,8 +1,6 @@
 import { EnvironmentId } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
-// Loads the module graph before the tests' time limit starts. Each session imports it again after a reset.
-import "./GitHubStarPrompt";
 import type { toastManager } from "./ui/toast";
 
 const { add, update, openExternal, commands, starred, page } = vi.hoisted(() => ({
