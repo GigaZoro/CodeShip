@@ -3194,10 +3194,20 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       Effect.orElseSucceed(() => false),
     );
 
+  const readPushUrls = (cwd: string, remoteName: string) =>
+    runGitStdout("GitVcsDriver.readPushUrls", cwd, [
+      "remote",
+      "get-url",
+      "--push",
+      "--all",
+      "--",
+      remoteName,
+    ]);
+
   // A fetch reads only the remote's first url, while a push writes every push URL (pushurl, else
   // each url). A fetched ref is evidence of the push destination only when those are the same one.
   const pushesOnlyToFetchUrl = Effect.fn("GitVcsDriver.pushesOnlyToFetchUrl")(
-    function* (cwd: string, remoteName: string, urlDigest?: string) {
+    function* (cwd: string, remoteName: string) {
       const [fetchUrl, pushUrls] = yield* Effect.all([
         runGitStdout("GitVcsDriver.pushesOnlyToFetchUrl.fetchUrl", cwd, [
           "remote",
@@ -3205,21 +3215,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           "--",
           remoteName,
         ]),
-        runGitStdout("GitVcsDriver.pushesOnlyToFetchUrl.pushUrls", cwd, [
-          "remote",
-          "get-url",
-          "--push",
-          "--all",
-          "--",
-          remoteName,
-        ]),
+        readPushUrls(cwd, remoteName),
       ]);
       // Preserve whitespace in URLs and reject ambiguous multiline fetch URLs.
       return (
-        fetchUrl.endsWith("\n") &&
-        !fetchUrl.slice(0, -1).includes("\n") &&
-        pushUrls === fetchUrl &&
-        (urlDigest === undefined || releaseDigest(fetchUrl) === urlDigest)
+        fetchUrl.endsWith("\n") && !fetchUrl.slice(0, -1).includes("\n") && pushUrls === fetchUrl
       );
     },
     Effect.orElseSucceed(() => false),
@@ -5151,7 +5151,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         details.branch !== fallbackBranch ||
         destination?.remoteName !== automatic.remoteName ||
         destination.branchName !== automatic.branchName ||
-        !(yield* pushesOnlyToFetchUrl(cwd, automatic.remoteName, automatic.urlDigest)) ||
+        releaseDigest(yield* readPushUrls(cwd, automatic.remoteName)) !== automatic.urlDigest ||
         (yield* runGitStdout("GitVcsDriver.pushCurrentBranch.checkHead", cwd, [
           "rev-parse",
           "--verify",

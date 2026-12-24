@@ -12,7 +12,7 @@ import {
 } from "./GitVcsDriverCore.testkit.ts";
 
 it.layer(layerTest)("Git branch publishing", (it) => {
-  it.effect.each(["head", "destination", "url", "unchanged"] as const)(
+  it.effect.each(["head", "destination", "url", "unchanged", "separate push URL"] as const)(
     "binds an automatic push to its approved revision and destination (%s)",
     (scenario) =>
       Effect.gen(function* () {
@@ -20,7 +20,12 @@ it.layer(layerTest)("Git branch publishing", (it) => {
         const remote = yield* makeTmpDir("git-remote-");
         yield* initRepoWithCommit(cwd);
         yield* git(remote, ["init", "--bare"]);
+        const pushes = scenario === "unchanged" || scenario === "separate push URL";
         yield* git(cwd, ["remote", "add", "origin", remote]);
+        if (scenario === "separate push URL") {
+          yield* git(cwd, ["remote", "set-url", "origin", yield* makeTmpDir("git-fetch-")]);
+          yield* git(cwd, ["remote", "set-url", "--push", "origin", remote]);
+        }
         yield* git(cwd, ["checkout", "-b", "feature"]);
         const head = yield* git(cwd, ["rev-parse", "HEAD"]);
         if (scenario === "head") yield* git(cwd, ["commit", "--allow-empty", "-m", "private"]);
@@ -36,8 +41,8 @@ it.layer(layerTest)("Git branch publishing", (it) => {
           }),
         );
         const refs = yield* git(remote, ["--git-dir=.", "for-each-ref", "--format=%(objectname)"]);
-        assert.equal(refs, scenario === "unchanged" ? head : "");
-        assert.equal(outcome._tag, scenario === "unchanged" ? "Success" : "Failure");
+        assert.equal(refs, pushes ? head : "");
+        assert.equal(outcome._tag, pushes ? "Success" : "Failure");
       }),
   );
 
