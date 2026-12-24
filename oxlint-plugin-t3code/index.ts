@@ -29,6 +29,7 @@ import noPlatformEarlyReturnInTests from "./rules/no-platform-early-return-in-te
 import noPollingLoopInTests from "./rules/no-polling-loop-in-tests.ts";
 import noLayoutCommandApprovalWrites from "./rules/no-layout-command-approval-writes.ts";
 import noControlOnlyShortcut from "./rules/no-control-only-shortcut.ts";
+import noRawDisabledState from "./rules/no-raw-disabled-state.ts";
 import noRawMcpRegistration from "./rules/no-raw-mcp-registration.ts";
 import noRawProcessGroupSignal from "./rules/no-raw-process-group-signal.ts";
 import noRawPowerShellScriptWrite from "./rules/no-raw-powershell-script-write.ts";
@@ -98,6 +99,7 @@ export default definePlugin({
     "no-polling-loop-in-tests": noPollingLoopInTests,
     "no-layout-command-approval-writes": noLayoutCommandApprovalWrites,
     "no-control-only-shortcut": noControlOnlyShortcut,
+    "no-raw-disabled-state": noRawDisabledState,
     "no-raw-mcp-registration": noRawMcpRegistration,
     "no-raw-process-group-signal": noRawProcessGroupSignal,
     "no-raw-powershell-script-write": noRawPowerShellScriptWrite,
