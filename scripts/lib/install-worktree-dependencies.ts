@@ -686,9 +686,11 @@ const lockOfflineInstall = async (folder: string, create = false) => {
 const isPermissionError = (error: unknown) =>
   ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "");
 
+// A recursive rm reports its first error while it still deletes the rest, so folders vanish here.
 const unlockFolders = async (folder: string): Promise<void> => {
-  await NodeFSP.chmod(folder, 0o700);
-  for (const entry of await NodeFSP.readdir(folder, { withFileTypes: true }))
+  await NodeFSP.chmod(folder, 0o700).catch(missingSetupPath);
+  const entries = await NodeFSP.readdir(folder, { withFileTypes: true }).catch(missingSetupPath);
+  for (const entry of entries ?? [])
     if (entry.isDirectory()) await unlockFolders(NodePath.join(folder, entry.name));
 };
 
@@ -1064,6 +1066,10 @@ export const restoreIdleInstall = async (projectRoot: string, worktree: string) 
     const receipt = await readIdleReceipt(folder);
     const archive = NodePath.join(folder, archiveName);
     if (!receipt || (await archiveDigest(archive)) !== receipt.hash) {
+      // Setup refuses to install over a folder it once sealed, even one with only a cache in it now.
+      // It judges anything else there, and a proof that cannot be read, itself.
+      const sealed = await readSetupProof(admin, projectRoot, worktree).catch(() => null);
+      for (const name of Object.keys(sealed?.modules ?? {})) await clearSetupTarget(worktree, name);
       await discardIdleFolder(admin, folder);
       return false;
     }
