@@ -183,9 +183,12 @@ providers. Nor does it count when fixed work needs all that is left of a longer 
 turn draws on that window too. One decision cannot show this: test such a rule with a sequence of
 jobs, against a provider with ordinary allowance.
 
-An account whose last job failed gets no priority from a reset until a job works there or an hour
-passes. A start that fails uses no allowance, so its readings stay good and the reset order would
-send it every job.
+When the newest result of Auto's jobs on an account is a failure, that account gets no priority from
+a reset until one of those jobs works there or an hour passes. A start that fails uses no allowance,
+so its readings stay good and the reset order would send it every job. A refused start is such a
+failure even though its run moved: the run then names the account it moved to, and only
+`autoRouteRefusals` still names the one that refused. Anything that judges an account by its past
+jobs must read both.
 
 Save the provider's original measurement in quota history. Repeated events for a different meter
 must never extend a reset or hold.

@@ -94,6 +94,7 @@ interface QuotaRunRow {
   readonly work_class: "interactive" | "scheduled" | "delegated" | "text";
   readonly delegated_role: DelegatedTaskRole | null;
   readonly auto_decided: string | null;
+  readonly refusals: string | null;
   readonly native_id: string | null;
   readonly native_start: string | null;
   readonly native_end: string | null;
@@ -118,6 +119,7 @@ export const readQuotaRuns = Effect.fn("AutoQuotaHistory.readQuotaRuns")(functio
     json_extract(r.payload_json, '$.autoRoute.entitlement') AS owner,
     json_extract(r.payload_json, '$.autoRoute.driver') AS driver,
     json_extract(r.payload_json, '$.autoRoute.decidedAt') AS auto_decided,
+    json_extract(r.payload_json, '$.autoRouteRefusals') AS refusals,
     COALESCE(json_extract(r.payload_json, '$.autoRoute.workClass'), CASE
       WHEN json_extract(r.payload_json, '$.delegatedTaskId') IS NOT NULL
         OR json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'subagent' THEN 'delegated'
