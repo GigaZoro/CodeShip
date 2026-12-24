@@ -33,9 +33,9 @@ const MACOS_POOLS = [
   { runner: "macos-15", signRunner: "macos-15-intel" },
   { runner: "xcode-27", signRunner: "macos-26-intel" },
 ];
-// Only one build of a round reaches Sign, so a new app gets one signing request, and it must go to
-// the image that has Macs: in December 2026 this one served 10 of 10 and macos-15-intel 2 of 6.
-const MACOS_FIRST_SIGN_RUNNER = "macos-26-intel";
+// Only one build of a round reaches Sign, so a new app gets one signing request. It must go to the
+// Intel image that rarely lacks a Mac, so that image belongs in the first pool.
+const MACOS_FIRST_SIGN_RUNNER = MACOS_POOLS[0].signRunner;
 const MACOS_LABELS = MACOS_POOLS.flatMap(({ runner, signRunner }) => [runner, signRunner]);
 // All workflows share the 1,000 requests an hour that GitHub allows GITHUB_TOKEN. Waiting for a
 // Mac takes under half of them: 6 a look here, and 60 an hour in each build's "Wait for Mac stage".

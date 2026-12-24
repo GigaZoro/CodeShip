@@ -65,8 +65,10 @@ it runs on that release's tag. `Sign` runs no packaged code and uses a hosted In
 ARM64 job keeps its runner for the launch check: a Linux job watches for the staged app, the isolated
 signer signs it, and the ARM64 job downloads the signed DMG and launches it. Signing secrets stay
 isolated from build scripts and packaged code. The app is attached only after a successful launch.
-Only one build of a round reaches `Sign`, so a new app is always signed on `macos-26-intel`, the Intel
-image that rarely lacks a Mac. If it has none, the next round asks `macos-15-intel` as well.
+Only one build of a round reaches `Sign`, so the first signing request for a new app always goes to
+`macos-26-intel`, the Intel image that rarely lacks a Mac. If it has none, the next round asks
+`macos-15-intel` as well, but like every round it starts only while the release is the latest and the
+three hours last.
 
 Every new build starts from the furthest stage an earlier build of the same tag finished: `Sign` from
 `desktop-stage-mac-arm64`, `Verify` from `desktop-mac-arm64`, and otherwise the publisher's JS bundle.
