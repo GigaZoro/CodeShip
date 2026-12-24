@@ -8334,6 +8334,7 @@ function makeUsageLimitFailoverHarness(input: {
         Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
           open,
           detach,
+          forgetLoadedProviderThread: () => Effect.void,
           releaseIfSilent: () => Effect.succeed(false),
           isLive: () => Effect.succeed(false),
           get: () => Effect.succeedNone,
