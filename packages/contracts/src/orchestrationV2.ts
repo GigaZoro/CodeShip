@@ -1955,6 +1955,8 @@ export const OrchestrationV2UndeliveredResultSummary = Schema.Struct({
     }),
   ),
   oldestCompletedAt: Schema.optional(Schema.DateTimeUtc),
+  /** Set when a run that owns one has a wake reserved, so the thread continues by itself. */
+  wakeReserved: Schema.optional(Schema.Literal(true)),
   items: Schema.Array(OrchestrationV2UndeliveredResultItem),
 });
 export type OrchestrationV2UndeliveredResultSummary =

@@ -136,7 +136,7 @@ import {
   resolveSelectableModel,
   pinnedModelSelection,
 } from "@t3tools/shared/model";
-import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { threadWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveScheduledTaskDefaultModelSelection } from "@t3tools/shared/projectSettings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
@@ -1567,15 +1567,15 @@ function threadPullRequests(
   };
 }
 
-// Awaited background work keeps a thread live after its turn ends, as auto-settle and the sidebar treat it.
+// Awaited background work and a reserved wake keep a thread live after its turn ends.
 function threadStatus(
   activeStatus: OrchestratorMcpThreadListItem["status"] | null | undefined,
   settledStatus: OrchestratorMcpThreadListItem["status"],
-  pendingBackgroundTasks: OrchestrationV2ThreadShell["pendingBackgroundTasks"],
+  shell: Pick<OrchestrationV2ThreadShell, "pendingBackgroundTasks" | "undeliveredResults">,
 ) {
   if (activeStatus != null) return activeStatus;
   if (settledStatus === "failed") return settledStatus;
-  return backgroundWorkHoldsCompletion(pendingBackgroundTasks ?? []) ? "waiting" : settledStatus;
+  return threadWorkHoldsCompletion(shell) ? "waiting" : settledStatus;
 }
 
 const LIVE_LISTED_THREAD_STATUSES: ReadonlySet<OrchestratorMcpThreadListItem["status"]> = new Set([
@@ -1587,7 +1587,7 @@ const LIVE_LISTED_THREAD_STATUSES: ReadonlySet<OrchestratorMcpThreadListItem["st
 ]);
 
 function listedThreadStatus(shell: OrchestrationV2ThreadShell) {
-  return threadStatus(shell.activityRunStatus, shell.status, shell.pendingBackgroundTasks);
+  return threadStatus(shell.activityRunStatus, shell.status, shell);
 }
 
 function listItemFromShell(
@@ -1651,7 +1651,7 @@ function threadDetail(
     link: threadLinkFor(scope, projection.thread.id, projection.thread.title),
     createdBy: projection.thread.createdBy,
     creationSource: projection.thread.creationSource,
-    status: threadStatus(active?.status, latest?.status ?? "idle", shell.pendingBackgroundTasks),
+    status: threadStatus(active?.status, latest?.status ?? "idle", shell),
     latestRunId: latest?.id ?? null,
     activeRunId: active?.id ?? null,
     providerInstanceId: projection.thread.modelSelection.instanceId,

@@ -14227,6 +14227,11 @@ describe("OrchestratorMcpService thread list", () => {
         { taskId: "sleep-600", kind: "command" as const, awaited: true as const },
       ],
     },
+    {
+      ...shell("thread:d-owed-result", "project:d", false),
+      activityRunStatus: null,
+      undeliveredResults: { count: 1, wakeReserved: true as const, items: [] },
+    },
   ];
   const archivedShells = [
     { ...shell("thread:a-archived", "project:a", false), settledOverride: "settled" as const },
@@ -14434,16 +14439,19 @@ describe("OrchestratorMcpService thread list", () => {
     }).pipe(Effect.provide(service)),
   );
 
-  it.effect("counts a thread holding awaited background work as live in the status filter", () =>
+  it.effect.each([
+    ["awaited background work", "project:a", "thread:a-awaiting-command"],
+    ["a delegate's result with a wake reserved", "project:d", "thread:d-owed-result"],
+  ] as const)("counts a thread holding %s as live in the status filter", ([, project, threadId]) =>
     Effect.gen(function* () {
       const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
       const listed = yield* mcp.listThreads(client, {
-        projectId: ProjectId.make("project:a"),
+        projectId: ProjectId.make(project),
         statuses: ["preparing", "queued", "starting", "running", "waiting"],
       });
       assert.deepStrictEqual(
-        listed.threads.map((thread) => thread.threadId),
-        ["thread:a-awaiting-command"],
+        listed.threads.map((thread) => [String(thread.threadId), thread.status]),
+        [[threadId, "waiting"]],
       );
     }).pipe(Effect.provide(service)),
   );

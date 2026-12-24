@@ -675,6 +675,7 @@ describe("derivePendingBackgroundWork kinds", () => {
       count: 2,
       counts: { subagent: 1, command: 1 },
       oldestCompletedAt: completedFirst,
+      wakeReserved: true,
       items: [
         {
           taskId: "node:rethink",
@@ -702,6 +703,16 @@ describe("derivePendingBackgroundWork kinds", () => {
       }),
     ).toBe(true);
 
+    // Without a reserved wake the results stay owed, but nothing promises to resume the thread.
+    const unreserved = deriveUndeliveredDelegatedResults({
+      runs: [
+        { ...openOwner, delegatedCompletion: { disposition: "open" as const, delivery: null } },
+      ],
+      subagents,
+    });
+    expect(unreserved?.count).toBe(2);
+    expect(unreserved?.wakeReserved).toBeUndefined();
+
     // Still retained when a later run is queued (update drain) or rolled back.
     for (const laterStatus of ["queued", "rolled_back"] as const) {
       expect(
@@ -725,6 +736,7 @@ describe("derivePendingBackgroundWork kinds", () => {
       count: 1,
       counts: { subagent: 0, command: 1 },
       oldestCompletedAt: completedSecond,
+      wakeReserved: true,
       items: [
         {
           taskId: "node:cmd",

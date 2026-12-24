@@ -9,8 +9,8 @@ import type { ThreadNotificationLevel } from "@t3tools/contracts/threadPreferenc
 import * as DateTime from "effect/DateTime";
 
 import {
-  backgroundWorkHoldsCompletion,
   monitorHoldsWakeCompletion,
+  threadWorkHoldsCompletion,
 } from "./orchestrationV2PendingBackgroundWork.ts";
 
 export type AgentAwarenessPhase =
@@ -104,6 +104,7 @@ export interface ProjectThreadAwarenessV2Input {
     | "snoozedUntil"
     | "status"
     | "title"
+    | "undeliveredResults"
     | "updatedAt"
   >;
   /** What a live subagent below this thread is waiting on the user for. */
@@ -137,7 +138,7 @@ export function projectThreadAwarenessV2(
     (phase === "completed" ||
       phase === "failed" ||
       (phase === "running" && runStatus === "completed")) &&
-    !backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? [])
+    !threadWorkHoldsCompletion(thread)
   ) {
     return null;
   }
@@ -215,8 +216,7 @@ function resolveThreadAwarenessPhaseV2(
     case "waiting":
       return "running";
     case "completed":
-      return backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ||
-        monitorHoldsWakeCompletion(thread)
+      return threadWorkHoldsCompletion(thread) || monitorHoldsWakeCompletion(thread)
         ? "running"
         : "completed";
     case "failed":

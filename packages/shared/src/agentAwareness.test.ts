@@ -34,6 +34,7 @@ describe("projectThreadAwarenessV2", () => {
         | "lineage"
         | "settledOverride"
         | "title"
+        | "undeliveredResults"
         | "updatedAt"
       >
     > = {},
@@ -286,6 +287,25 @@ describe("projectThreadAwarenessV2", () => {
       }),
     ).toMatchObject({ phase });
   });
+
+  it.each([null, "settled"] as const)(
+    "reports a completed run as running only while a wake for its delegate is reserved (settled: %s)",
+    (settledOverride) => {
+      const publish = (reserved: { readonly wakeReserved?: true }) =>
+        projectThreadAwarenessV2({
+          environmentId: "env-1" as EnvironmentId,
+          nowMs: 0,
+          project,
+          thread: v2Thread({
+            status: "completed",
+            settledOverride,
+            undeliveredResults: { count: 1, items: [], ...reserved },
+          }),
+        })?.phase;
+      expect(publish({ wakeReserved: true })).toBe("running");
+      expect(publish({})).toBe(settledOverride === "settled" ? undefined : "completed");
+    },
+  );
 
   it("reports an async question as input while the run keeps working", () => {
     const input = {

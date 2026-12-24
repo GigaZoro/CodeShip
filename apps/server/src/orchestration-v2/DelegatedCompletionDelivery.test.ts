@@ -32,6 +32,7 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { threadWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { assert, it, vi } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -365,11 +366,11 @@ const seedParentWithTerminalTask = (input: {
 it.layer(layerTest)("delegated completion delivery repairs", (it) => {
   it.effect.each([
     // The delivery run has ended, but the successor delivery is not claimed yet.
-    { name: "reserved", reserved: true, held: ["subagent"], parentRunStatus: "completed" as const },
+    { name: "reserved", reserved: true, held: true, parentRunStatus: "completed" as const },
     // No delivery will claim it, so it must not hold the parent forever.
-    { name: "unreserved", reserved: false, held: [], parentRunStatus: "completed" as const },
+    { name: "unreserved", reserved: false, held: false, parentRunStatus: "completed" as const },
     // A checkpoint rollback hides the run's items but keeps its cohort open, and a later run settles.
-    { name: "rolled back", reserved: true, held: [], parentRunStatus: "rolled_back" as const },
+    { name: "rolled back", reserved: true, held: false, parentRunStatus: "rolled_back" as const },
   ])(
     "holds an idle parent on a pending finished task only while $name",
     ({ name, reserved, held, parentRunStatus }) =>
@@ -419,10 +420,7 @@ it.layer(layerTest)("delegated completion delivery repairs", (it) => {
         });
         const shell = yield* orchestrator.getThreadShell(threadId);
         assert.equal(shell?.status, "completed");
-        assert.deepEqual(
-          shell?.pendingBackgroundTasks?.map((task) => task.kind),
-          held,
-        );
+        assert.equal(threadWorkHoldsCompletion(shell!), held);
       }),
   );
   it.effect(
@@ -3412,12 +3410,15 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           parentRunStatus: "completed",
           now,
         });
+        // Working children, then finished ones whose result the parent was not handed: a child
+        // in both lists shows twice.
         const roster = Effect.map(orchestrator.getThreadShell(threadId), (shell) =>
-          (
-            shell?.pendingBackgroundTasks?.map((task) =>
+          [
+            ...(shell?.pendingBackgroundTasks ?? []).map((task) =>
               task.kind === "subagent" ? task.childThreadId : task.kind,
-            ) ?? []
-          ).toSorted(),
+            ),
+            ...(shell?.undeliveredResults?.items ?? []).map((item) => item.childThreadId),
+          ].toSorted(),
         );
         const complete = (run: OrchestrationV2Run) =>
           sink.write({

@@ -11624,28 +11624,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         AND i.status NOT IN ('completed', 'interrupted', 'failed', 'cancelled')
         AND (i.run_id IS NULL OR r.status <> 'rolled_back')
         ${threadIds === undefined ? sql`` : sql`AND i.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))`}
-      -- A finished delegate's result commits before its wake run exists, and a delivery run ends
-      -- before the next delivery is claimed, so an owed task holds the parent while its open
-      -- cohort has a delivery reserved. Without an owning instance it holds completion, not
-      -- caller access.
-      UNION ALL
-      SELECT i.thread_id, json_set(${sql.literal(turnItemPayloadSql("i"))}, '$.status', 'waiting') AS payload_json,
-        NULL AS owning_provider_instance_id
-      -- Pinned: without stats the planner walks every turn item of the thread instead.
-      FROM orchestration_v2_projection_subagents task
-        INDEXED BY orchestration_v2_projection_subagents_settled_idx
-      CROSS JOIN orchestration_v2_projection_runs r ON r.run_id = task.run_id
-      CROSS JOIN orchestration_v2_projection_turn_items i
-        INDEXED BY orchestration_v2_projection_turn_items_node_ordinal_idx
-        ON i.node_id = task.subagent_id AND i.thread_id = task.thread_id AND i.type = 'subagent'
-      WHERE task.status IN ('completed', 'interrupted', 'failed', 'cancelled')
-        AND r.status <> 'rolled_back'
-        AND task.completion_delivery_state IN ('claimed', 'pending')
-        AND task.origin = 'app_owned'
-        ${threadIds === undefined ? sql`` : sql`AND task.thread_id IN (SELECT value FROM json_each(${encodeIdList(threadIds)}))`}
-        AND i.status IN ('completed', 'interrupted', 'failed', 'cancelled')
-        AND json_extract(r.payload_json, '$.delegatedCompletion.disposition') = 'open'
-        AND json_extract(r.payload_json, '$.delegatedCompletion.delivery.messageId') IS NOT NULL
       ${
         activeRunIds.length === 0
           ? sql``
@@ -11671,6 +11649,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       readonly command_preview: string | null;
       readonly command_type: string | null;
       readonly remote_child_json: string | null;
+      readonly reserved_wake_message_id: string | null;
     }
 
     const decodeUndeliveredRemoteChild = Schema.decodeUnknownOption(
@@ -11697,7 +11676,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         CASE WHEN json_valid(s.payload_json)
           THEN json_type(s.payload_json, '$.command') END AS command_type,
         CASE WHEN json_valid(s.payload_json)
-          THEN json_extract(s.payload_json, '$.remoteChild') END AS remote_child_json
+          THEN json_extract(s.payload_json, '$.remoteChild') END AS remote_child_json,
+        CASE WHEN json_valid(r.payload_json)
+          THEN json_extract(r.payload_json, '$.delegatedCompletion.delivery.messageId')
+          END AS reserved_wake_message_id
       FROM orchestration_v2_projection_subagents s
       LEFT JOIN orchestration_v2_projection_runs r
         ON r.run_id = s.run_id
@@ -11751,6 +11733,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           readonly items: Array<OrchestrationV2UndeliveredResultItem>;
           readonly seenChildThreadIds: Set<ThreadId>;
           oldestCompletedAt: DateTime.Utc | undefined;
+          wakeReserved: boolean;
           subagentCount: number;
           commandCount: number;
         }
@@ -11763,11 +11746,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             items: [],
             seenChildThreadIds: new Set(),
             oldestCompletedAt: undefined,
+            wakeReserved: false,
             subagentCount: 0,
             commandCount: 0,
           };
           grouped.set(threadId, entry);
         }
+        if (row.reserved_wake_message_id !== null) entry.wakeReserved = true;
         const kind =
           row.command_type !== null && row.command_type !== "null"
             ? ("command" as const)
@@ -11823,6 +11808,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ...(entry.oldestCompletedAt === undefined
             ? {}
             : { oldestCompletedAt: entry.oldestCompletedAt }),
+          ...(entry.wakeReserved ? { wakeReserved: true } : {}),
           items: entry.items.slice(0, UNDELIVERED_RESULTS_SAMPLE_LIMIT),
         });
       }
@@ -13972,44 +13958,53 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const getAgentAwarenessSnapshot = Effect.fn("ProjectionStore.getAgentAwarenessSnapshot")(
       function* (threadId?: ThreadId) {
-        const { threadRows, providerThreadRows, pendingTurnItemRows, sequenceRows } =
-          yield* sql.withTransaction(
-            Effect.gen(function* () {
-              const threadRows = yield* selectShellThreadRows(
-                threadId,
-                threadId === undefined ? { location: "active", listedOnly: true } : {},
-              );
-              const ids = threadRows.map((row) => ThreadId.make(row.thread_id));
-              const providerThreadRows =
-                ids.length === 0 ? [] : yield* selectShellProviderThreadRows(ids);
-              const pendingTurnItemRows =
-                ids.length === 0
-                  ? []
-                  : yield* selectShellPendingTurnItemRows(
-                      ids,
-                      threadRows.flatMap((row) =>
-                        row.active_run_id !== null && row.active_run_status === "running"
-                          ? [row.active_run_id]
-                          : [],
-                      ),
-                    );
-              const sequenceRows = yield* sql<{ readonly snapshot_sequence: number | null }>`
+        const {
+          threadRows,
+          providerThreadRows,
+          pendingTurnItemRows,
+          undeliveredSubagentRows,
+          sequenceRows,
+        } = yield* sql.withTransaction(
+          Effect.gen(function* () {
+            const threadRows = yield* selectShellThreadRows(
+              threadId,
+              threadId === undefined ? { location: "active", listedOnly: true } : {},
+            );
+            const ids = threadRows.map((row) => ThreadId.make(row.thread_id));
+            const providerThreadRows =
+              ids.length === 0 ? [] : yield* selectShellProviderThreadRows(ids);
+            const pendingTurnItemRows =
+              ids.length === 0
+                ? []
+                : yield* selectShellPendingTurnItemRows(
+                    ids,
+                    threadRows.flatMap((row) =>
+                      row.active_run_id !== null && row.active_run_status === "running"
+                        ? [row.active_run_id]
+                        : [],
+                    ),
+                  );
+            const undeliveredSubagentRows =
+              ids.length === 0 ? [] : yield* selectShellUndeliveredSubagentRows(ids);
+            const sequenceRows = yield* sql<{ readonly snapshot_sequence: number | null }>`
               SELECT MAX(sequence) AS snapshot_sequence FROM orchestration_events
               WHERE application_event_version = 2 AND aggregate_kind = 'thread'
             `;
-              return {
-                threadRows,
-                providerThreadRows,
-                pendingTurnItemRows,
-                sequenceRows,
-              };
-            }),
-          );
+            return {
+              threadRows,
+              providerThreadRows,
+              pendingTurnItemRows,
+              undeliveredSubagentRows,
+              sequenceRows,
+            };
+          }),
+        );
         const { providerThreadsByThreadId, pendingTurnItemsByThreadId } =
           yield* pendingBackgroundDataByThreadId({
             providerThreadRows,
             pendingTurnItemRows,
           });
+        const undeliveredByThreadId = undeliveredResultsByThreadId(undeliveredSubagentRows);
         const threads = yield* Effect.forEach(threadRows, (row) =>
           shellThreadStateFromRow({
             row,
@@ -14019,6 +14014,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             shellItemCountsByThreadId: new Map(),
             providerThreadsByThreadId,
             pendingTurnItemsByThreadId,
+            undeliveredByThreadId,
           }).pipe(
             Effect.map((state): AgentAwarenessThread => ({
               id: state.thread.id,
@@ -14043,6 +14039,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               latestRunBackgroundWake: state.latestRunBackgroundWake,
               pendingRuntimeRequest: state.pendingRuntimeRequest,
               pendingBackgroundTasks: state.pendingBackgroundTasks,
+              undeliveredResults: state.undeliveredResults,
             })),
           ),
         );

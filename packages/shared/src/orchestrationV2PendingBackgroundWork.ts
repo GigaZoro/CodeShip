@@ -144,6 +144,20 @@ export function backgroundWorkHoldsCompletion(
   return tasks.some((task) => backgroundTaskHoldsCompletion(task));
 }
 
+/**
+ * A chat's finished turn is not its last word: work it waits on still runs, or a wake is reserved
+ * to hand its agent a finished delegate's result. An owed result without a reserved wake may never
+ * be claimed, so it holds nothing.
+ */
+export function threadWorkHoldsCompletion(
+  thread: Pick<RunningChildThreadInput, "pendingBackgroundTasks" | "undeliveredResults">,
+): boolean {
+  return (
+    backgroundWorkHoldsCompletion(thread.pendingBackgroundTasks ?? []) ||
+    thread.undeliveredResults?.wakeReserved === true
+  );
+}
+
 const CHILD_RUN_ACTIVE_STATUSES: ReadonlySet<OrchestrationV2ThreadShell["status"]> = new Set([
   "queued",
   "preparing",
@@ -204,7 +218,9 @@ export interface RunningChildThreadInput {
   readonly pendingBackgroundTasks?:
     | ReadonlyArray<Pick<PendingBackgroundWorkTask, "kind" | "awaited">>
     | undefined;
-  readonly undeliveredResults?: Pick<OrchestrationV2UndeliveredResultSummary, "count"> | undefined;
+  readonly undeliveredResults?:
+    | Pick<OrchestrationV2UndeliveredResultSummary, "count" | "wakeReserved">
+    | undefined;
 }
 
 /** A request the run stops for; auth refreshes resolve themselves and async questions do not block. */
@@ -523,6 +539,7 @@ export function deriveUndeliveredDelegatedResults(input: {
     }
   }
 
+  let wakeReserved = false;
   const candidates: Array<{
     readonly completedAt: DateTime.Utc;
     readonly completedMs: number;
@@ -541,6 +558,7 @@ export function deriveUndeliveredDelegatedResults(input: {
         if (ownerRun.status === "rolled_back") continue;
         const disposition = ownerRun.delegatedCompletion?.disposition;
         if (disposition === "stopped" || disposition === "disposed") continue;
+        if (ownerRun.delegatedCompletion?.delivery != null) wakeReserved = true;
       }
     }
     const kind = task.command !== undefined ? ("command" as const) : ("subagent" as const);
@@ -598,6 +616,7 @@ export function deriveUndeliveredDelegatedResults(input: {
     count: items.length,
     counts: { subagent: subagentCount, command: commandCount },
     ...(oldestCompletedAt === undefined ? {} : { oldestCompletedAt }),
+    ...(wakeReserved ? { wakeReserved } : {}),
     items: items.slice(0, UNDELIVERED_RESULTS_SAMPLE_LIMIT),
   };
 }
