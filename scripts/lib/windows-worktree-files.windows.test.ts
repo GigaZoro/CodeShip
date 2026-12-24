@@ -49,6 +49,47 @@ const holdPermitFiles = (
     },
   );
 
+// A batch oplock makes another process's open of the file wait until its holder exits. It is
+// refused while anything else, such as a virus scanner, has the file open.
+const OPLOCK_SOURCE = `
+using System;
+using System.ComponentModel;
+using System.Runtime.InteropServices;
+using System.Threading;
+public static class Oplock {
+  [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+  static extern IntPtr CreateFileW(string path, uint access, uint share, IntPtr security,
+    uint disposition, uint flags, IntPtr template);
+  [DllImport("kernel32.dll", SetLastError = true)]
+  static extern bool DeviceIoControl(IntPtr file, uint code, IntPtr input, uint inputSize,
+    IntPtr output, uint outputSize, IntPtr returned, IntPtr overlapped);
+  [DllImport("kernel32.dll")]
+  static extern bool CloseHandle(IntPtr handle);
+  public static void Hold(string path) {
+    const uint GenericRead = 0x80000000, ShareAll = 7, OpenExisting = 3, Overlapped = 0x40000000;
+    const uint RequestBatchOplock = 0x00090008;
+    const int IoPending = 997, OplockNotGranted = 300;
+    IntPtr overlapped = Marshal.AllocHGlobal(Marshal.SizeOf(typeof(NativeOverlapped)));
+    Marshal.StructureToPtr(new NativeOverlapped(), overlapped, false);
+    while (true) {
+      IntPtr file = CreateFileW(path, GenericRead, ShareAll, IntPtr.Zero, OpenExisting, Overlapped, IntPtr.Zero);
+      if (file == new IntPtr(-1)) throw new Win32Exception(Marshal.GetLastWin32Error());
+      bool finished = DeviceIoControl(file, RequestBatchOplock, IntPtr.Zero, 0, IntPtr.Zero, 0, IntPtr.Zero, overlapped);
+      int error = finished ? 0 : Marshal.GetLastWin32Error();
+      if (error == IoPending) return;
+      if (error != OplockNotGranted) throw new Win32Exception(error);
+      CloseHandle(file);
+      Thread.Sleep(20);
+    }
+  }
+}`;
+
+const holdOpens = (dir: string) =>
+  spawnWindowsHelper(
+    "$ErrorActionPreference = 'Stop'; Add-Type -TypeDefinition $env:T3_TEST_SOURCE; foreach ($file in [IO.Directory]::GetFiles($env:T3_TEST_DIR)) { [Oplock]::Hold($file) }; [Console]::WriteLine('ready'); [Console]::Out.Flush(); [void][Console]::In.ReadLine()",
+    { T3_TEST_SOURCE: OPLOCK_SOURCE, T3_TEST_DIR: dir },
+  );
+
 async function spawnWindowsHelper(command: string, env: Record<string, string>) {
   const systemRoot = process.env.SystemRoot;
   if (!systemRoot) throw new Error("SystemRoot is not set");
@@ -204,7 +245,56 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     });
   });
 
-  it("runs concurrent opens in parallel, reports progress and entries/s, and picks deterministic earliest refusal", async () => {
+  it.each<{
+    name: string;
+    walk: (
+      dir: string,
+      options: Parameters<typeof checkWindowsWorktreeFiles>[1],
+    ) => Promise<unknown>;
+  }>([
+    {
+      name: "inspection",
+      walk: (dir, options) => checkWindowsWorktreeFiles(dir, { ...options, privateStage: true }),
+    },
+    {
+      name: "removal",
+      walk: async (dir, options) => {
+        const stat = await NodeFSP.lstat(dir, { bigint: true });
+        return removeWindowsDependencyStage(dir, stat.ino, stat.mtimeNs + 60_000_000_000n, {
+          ...options,
+          expectedVolumeSerial: stat.dev,
+        });
+      },
+    },
+  ])("opens files in parallel during $name", async ({ walk }) => {
+    const parallelOpens = 4;
+    const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-worktree-open-"));
+    onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
+    const root = NodePath.join(await NodeFSP.realpath(temp), "root");
+    await NodeFSP.mkdir(root);
+    await Promise.all(
+      Array.from({ length: parallelOpens }, (_, index) =>
+        NodeFSP.writeFile(NodePath.join(root, `held-${index}.txt`), "held"),
+      ),
+    );
+
+    // Every open waits until the walk itself reports them all in flight, so a slow machine only
+    // takes longer, and a walk that opens one file at a time ends with scan-timeout.
+    const holder = await holdOpens(root);
+    let released: Promise<void> | undefined;
+    await walk(root, {
+      hostConcurrencyNamespace: uniqueConcurrencyNamespace("open"),
+      progressIntervalMs: 10,
+      scanTimeoutMs: 120_000,
+      onProgress: (event) => {
+        if (event.peakInFlight >= parallelOpens) released ??= holder.release();
+      },
+    });
+    expect(released).toBeDefined();
+    await released;
+  });
+
+  it("reports progress and entries/s, and picks deterministic earliest refusal", async () => {
     const temp = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "windows-worktree-par-"));
     onTestFinished(() => NodeFSP.rm(temp, { recursive: true, force: true }));
     const root = await NodeFSP.realpath(temp);
@@ -234,7 +324,6 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     expect(done).toBeDefined();
     expect(done!.entries).toBe(1 + 48 + 24 * (2 + 35));
     expect(done!.rate).toBeGreaterThan(0);
-    expect(done!.peakInFlight).toBeGreaterThanOrEqual(4);
     expect(done!.openDirs).toBe(0);
 
     // Plant both a deep earlier refusal and a shallow later refusal; every concurrency level must
@@ -674,7 +763,6 @@ describe.runIf(isWindowsHost)("Windows worktree file inspection (NTFS)", () => {
     expect(done).toBeDefined();
     expect(done!.entries).toBe(1 + 32 + 16 * (2 + 25) + 2);
     expect(done!.rate).toBeGreaterThan(0);
-    expect(done!.peakInFlight).toBeGreaterThanOrEqual(4);
   });
 
   it("refuses an inherited write ACE from a foreign folder that parent does not grant", async () => {
