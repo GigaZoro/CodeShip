@@ -48,8 +48,8 @@ const revertLinesOf = (message: string) =>
     .join("\n");
 
 /**
- * Finds the `copies` in `history` (parents first) that no later commit speaks of reverting. A
- * message cannot prove that reverted work came back, so only landing it again clears a revert.
+ * Finds the `copies` (in branch order) that no later commit in `history` (parents first) speaks of
+ * reverting. A message cannot prove that reverted work came back, so only landing it again does.
  */
 export const findStandingCopies = (
   history: ReadonlyArray<ListedCommit>,
@@ -74,23 +74,26 @@ export const findStandingCopies = (
     const sides = (kept.length > 0 ? kept : parents).map(upTo);
     return [...upTo(sha)].filter((it) => sides.some((side) => !side.has(it)));
   };
-  // A revert the branch made itself landed with the rest of its work.
-  const own = new Set(copies.map(({ copy }) => copy.sha));
   const reverts = history.flatMap(({ sha, message }) => {
-    const text = own.has(sha) ? "" : revertLinesOf(message);
+    const text = revertLinesOf(message);
     if (text === "") return [];
     const ids = text.match(/\b[0-9a-f]{7,64}\b/g) ?? [];
     const named = history.filter((commit) => ids.some((id) => commit.sha.startsWith(id)));
     const removed = new Set(named.flatMap((commit) => removedWith(commit, message)));
     return [{ sha, message, text, ids, removed }];
   });
-  return Array.from(new Set(copies.map(({ commit }) => commit))).flatMap((commit) => {
+  const commits = Array.from(new Set(copies.map(({ commit }) => commit)));
+  return commits.flatMap((commit, at) => {
+    // The branch itself reverts this commit in a later one, which landed with the rest of its work.
+    const later = new Set(commits.slice(at + 1));
+    const own = new Set(copies.flatMap((it) => (later.has(it.commit) ? [it.copy.sha] : [])));
     const landings = copies.filter((it) => it.commit === commit);
     const work: Array<Pick<ListedCommit, "sha" | "message">> = [
       commit,
       ...landings.map(({ copy }) => copy),
     ];
     const against = reverts.filter((revert) => {
+      if (own.has(revert.sha)) return false;
       const isOfWork = work.some(
         ({ sha, message }) =>
           revert.removed.has(sha) ||

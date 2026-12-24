@@ -401,6 +401,13 @@ it.layer(layerTest)("Git repository status", (it) => {
     run("switch", "main"),
     landAll,
   ];
+  const landRedone = [
+    run("switch", "feature"),
+    revert,
+    run("cherry-pick", "HEAD~1"),
+    run("switch", "main"),
+    landAll,
+  ];
   const sameTitle = [write({ "dep.txt": "new\n" }), run("commit", "--amend", "-m", "code.py")];
   const landOn = (branch: string) => [
     run("switch", "-c", branch),
@@ -587,6 +594,12 @@ it.layer(layerTest)("Git repository status", (it) => {
       "landed with the branch's own revert of it",
       0,
       [run("switch", "feature"), revert, ...addNote, run("rm", "note.md"), edit],
+    ],
+    ["landed with the branch's own revert and redo of it", 0, [...landRedone, edit]],
+    [
+      "landed with the branch's own revert and redo of it, then that revert again",
+      1,
+      [...landRedone, run("cherry-pick", "feature~1"), edit],
     ],
     ["left with its file deleted", 0, [land, run("rm", "code.py"), run("commit", "-m", "delete")]],
     ["landed on a branch main merged", 0, [...landOn("side"), run("merge", "side"), edit]],
