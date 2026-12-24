@@ -6,7 +6,7 @@ import {
   ModelSelection,
   type AutoRoutingConstraints,
 } from "@t3tools/contracts/modelSelection";
-import { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
+import { type AutoRouteDecision, AutoRouteRefusal } from "@t3tools/contracts/orchestrationV2";
 import {
   bindWorkflowParticipant,
   type ProviderWorkflowParticipation,
@@ -409,12 +409,13 @@ const decodeRefusals = Schema.decodeUnknownOption(
   Schema.fromJsonString(
     Schema.Array(
       Schema.Struct(
-        Struct.pick(AutoRouteDecision.fields, [
+        Struct.pick(AutoRouteRefusal.fields, [
           "driver",
           "selection",
           "entitlement",
           "accountBinding",
           "decidedAt",
+          "refusedAt",
         ]),
       ),
     ),
@@ -763,16 +764,15 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     return at >= since && at <= now ? [{ ...run, at }] : [];
   });
   // A refused job moves to another account, so only its refusals still name the first one.
-  // Auto chose the next account as soon as the one before it refused.
   const refusals = jobs.flatMap((run) => {
     const refused =
       run.refusals === null ? [] : Option.getOrElse(decodeRefusals(run.refusals), () => []);
-    return refused.map((decision, i) => ({
+    return refused.map((decision) => ({
       driver: decision.driver,
       owner: decision.entitlement,
       account: decision.selection.instanceId,
       binding: decision.accountBinding ?? null,
-      at: Date.parse(refused[i + 1]?.decidedAt ?? run.auto_decided ?? decision.decidedAt),
+      at: Date.parse(decision.refusedAt ?? decision.decidedAt),
     }));
   });
   const arrivals = decisions.filter((run) => run.at >= now - 24 * hourMs).length / 24;

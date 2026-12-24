@@ -6,7 +6,7 @@ import {
   type AutoRoutingConstraints,
   type ModelSelection,
 } from "@t3tools/contracts/modelSelection";
-import { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
+import { AutoRouteDecision, type AutoRouteRefusal } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ProviderWorkflowParticipant } from "@t3tools/contracts/providerWorkflow";
 import type { ServerProvider } from "@t3tools/contracts/server";
@@ -1658,7 +1658,7 @@ const saveClaudeRun = Effect.fn(function* (
     readonly endedAt: number | null;
     readonly turn?: false;
     /** What Auto chose first, when those accounts refused to start this job. */
-    readonly refused?: readonly AutoRouteDecision[];
+    readonly refused?: readonly AutoRouteRefusal[];
   },
 ) {
   const sql = yield* SqlClient.SqlClient;
@@ -1815,7 +1815,7 @@ it.effect.each<[string, ClaudeReading]>([
         status: "completed",
         startedAt: refusedAt,
         endedAt: refusedAt + 5,
-        refused: [{ ...refusal, decidedAt: time(decidedAt) }],
+        refused: [{ ...refusal, decidedAt: time(decidedAt), refusedAt: time(refusedAt) }],
       });
     const worked = (id: string, startedAt: number, endedAt: number) =>
       saveClaudeRun(broken!, { id, status: "completed", startedAt, endedAt, turn: false });
@@ -1828,6 +1828,98 @@ it.effect.each<[string, ClaudeReading]>([
     expect((yield* pick).selection.instanceId).toBe("works");
     yield* worked("after-the-refusal", -72, -10);
     expect((yield* pick).selection.instanceId).toBe("broken");
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect.each<
+  [
+    string,
+    {
+      /** When the account was chosen, and when it refused. Older records have no second time. */
+      readonly refusals: readonly { readonly on: string; readonly at: readonly number[] }[];
+      /** When Auto last chose an account for the job that moved. */
+      readonly decided: number;
+      readonly workedAt?: number;
+      readonly picks: string;
+    },
+  ]
+>([
+  [
+    "the job got a new decision later",
+    { refusals: [{ on: "broken", at: [-180, -175] }], decided: -1, picks: "broken" },
+  ],
+  [
+    "the job got a new decision after another one worked there",
+    { refusals: [{ on: "broken", at: [-180, -175] }], decided: -1, workedAt: -90, picks: "broken" },
+  ],
+  [
+    "the job was refused again much later, elsewhere",
+    {
+      refusals: [
+        { on: "broken", at: [-180, -175] },
+        { on: "other", at: [-12, -10] },
+      ],
+      decided: -9,
+      picks: "broken",
+    },
+  ],
+  [
+    "the refusal is recent",
+    { refusals: [{ on: "broken", at: [-70, -30] }], decided: -30, picks: "works" },
+  ],
+  [
+    "an older record holds only when the account was chosen",
+    { refusals: [{ on: "broken", at: [-180] }], decided: -1, picks: "broken" },
+  ],
+  [
+    "an older record of a recent choice",
+    { refusals: [{ on: "broken", at: [-30] }], decided: -1, picks: "works" },
+  ],
+])("dates a refusal by when the account refused: %s", ([, job]) =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
+    const context = contextOf(
+      yield* streamedClaudeAccounts({
+        broken: { used: 60, resetHours: 20 },
+        works: { used: 20, resetHours: 100 },
+        other: { used: 90, resetHours: 110 },
+      }),
+    );
+    const accounts = new Map(
+      autoQuotaCapacities(context).map((a) => [`${a.routes[0]!.selection.instanceId}`, a]),
+    );
+    const pick = chooseQuotaDestination(context, "interactive").pipe(
+      Effect.map((chosen) =>
+        chosen.kind === "selected" ? chosen.decision : expect.fail(chosen.kind),
+      ),
+    );
+    const first = yield* pick;
+    expect(first.selection.instanceId).toBe("broken");
+    if (job.workedAt !== undefined)
+      yield* saveClaudeRun(accounts.get("broken")!, {
+        id: "worked",
+        status: "completed",
+        startedAt: job.workedAt - 10,
+        endedAt: job.workedAt,
+        turn: false,
+      });
+    yield* saveClaudeRun(accounts.get("works")!, {
+      id: "moved",
+      status: "running",
+      startedAt: job.decided,
+      endedAt: null,
+      refused: job.refusals.map(({ on, at: [decidedAt, refusedAt] }) => ({
+        ...first,
+        selection: accounts.get(on)!.routes[0]!.selection,
+        entitlement: accounts.get(on)!.key,
+        decidedAt: time(decidedAt!),
+        ...(refusedAt === undefined ? {} : { refusedAt: time(refusedAt) }),
+      })),
+    });
+    expect((yield* pick).selection.instanceId).toBe(job.picks);
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
@@ -2057,7 +2149,15 @@ it.effect("keeps a refused account's turn in the rotation when its job moved", (
           workClass: "delegated",
         },
         ...(refused
-          ? { autoRouteRefusals: [{ ...chosen.decision, decidedAt: time(2 * job - 21) }] }
+          ? {
+              autoRouteRefusals: [
+                {
+                  ...chosen.decision,
+                  decidedAt: time(2 * job - 21),
+                  refusedAt: time(2 * job - 20.5),
+                },
+              ],
+            }
           : {}),
       };
       const account = refused ? "b" : driver;
@@ -2065,6 +2165,13 @@ it.effect("keeps a refused account's turn in the rotation when its job moved", (
         VALUES (${`moved-${job}`},'thread',${job + 1},${account},${account},'pending',${time(2 * job - 20)},${JSON.stringify(payload)})`;
     }
     expect(picks).toEqual(["a", "c", "a", "c", "a", "c"]);
+    // `a` refused the fifth job before `c` got the sixth. A new decision for that job is no turn of `a`.
+    yield* sql`UPDATE orchestration_v2_projection_runs
+      SET payload_json=json_set(payload_json,'$.autoRoute.decidedAt',${time(-1)}) WHERE run_id='moved-4'`;
+    expect(yield* chooseQuotaDestination(unknownMeters, "delegated")).toMatchObject({
+      kind: "selected",
+      decision: { driver: "a" },
+    });
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 

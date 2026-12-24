@@ -1555,6 +1555,7 @@ it.effect("fails the run when its ownership check cannot be read before calling 
 
 it.effect.each([
   { beforePrompt: true, auto: true, established: false, retry: true },
+  { beforePrompt: true, auto: true, established: false, retry: true, alone: true },
   { beforePrompt: false, auto: true, established: false, retry: false },
   { beforePrompt: false, auto: true, established: false, retry: true, optionRefusal: true },
   { beforePrompt: true, auto: true, established: false, retry: true, failedOver: true },
@@ -1563,8 +1564,8 @@ it.effect.each([
   // Offline, every account fails the same check: no reroute, no refusal, a network failure (AB#13127).
   { beforePrompt: true, auto: true, established: false, retry: false, offline: true },
 ])(
-  "reroutes only a fresh Auto provider-confirmed pre-prompt refusal ($beforePrompt, $auto, $established, $optionRefusal, $failedOver, $offline)",
-  ({ beforePrompt, auto, established, retry, optionRefusal, failedOver, offline }) =>
+  "reroutes only a fresh Auto provider-confirmed pre-prompt refusal ($beforePrompt, $auto, $established, $optionRefusal, $failedOver, $offline, $alone)",
+  ({ beforePrompt, auto, established, retry, optionRefusal, failedOver, offline, alone }) =>
     Effect.gen(function* () {
       const retried = yield* Ref.make(0);
       const sentProfile = yield* Ref.make<unknown>(undefined);
@@ -1584,7 +1585,7 @@ it.effect.each([
               captureBaseline: () => Effect.void,
             }),
             layerTurnItemPositionsTest,
-            Layer.mock(EventSink.EventSinkV2)({
+            mockEventSink({
               writeIfRunCurrent: (input) =>
                 Ref.update(writes, (current) => [...current, ...input.events]).pipe(
                   Effect.as({ committed: true, storedEvents: [] }),
@@ -1673,7 +1674,10 @@ it.effect.each([
           providerTurnOrdinal: 1,
           startFailure: recordStartFailure,
           retryRefusedAutoStart: () =>
-            Ref.update(retried, (count) => count + 1).pipe(Effect.as(true)),
+            Ref.update(retried, (count) => count + 1).pipe(
+              Effect.andThen(TestClock.adjust("1 minute")),
+              Effect.as(alone !== true),
+            ),
           nativeThreadHasTurns: established,
           message: {
             messageId: MessageId.make("message:run-execution-start-guard-read"),
@@ -1709,8 +1713,24 @@ it.effect.each([
       const runUpdate = written.find((event) => event.type === "run.updated");
       assert.equal(
         runUpdate?.type === "run.updated" ? runUpdate.payload.status : undefined,
-        retry ? undefined : "failed",
+        retry && !alone ? undefined : "failed",
       );
+      if (alone) {
+        assert.deepEqual(
+          runUpdate?.type === "run.updated"
+            ? runUpdate.payload.autoRouteRefusals?.map(({ decidedAt, refusedAt }) => ({
+                decidedAt,
+                refusedAt,
+              }))
+            : "no update",
+          [
+            {
+              decidedAt: "2026-11-01T00:00:00Z",
+              refusedAt: DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { minutes: 1 })),
+            },
+          ],
+        );
+      }
       if (offline) {
         assert.isUndefined(
           runUpdate?.type === "run.updated" ? runUpdate.payload.autoRouteRefusals : "no update",
