@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - Replaces Node's own synchronous file functions.
 import type * as NodeFS from "node:fs";
 import * as NodeModule from "node:module";
+import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as Effect from "effect/Effect";
 
@@ -13,6 +14,13 @@ const functionsOf = (target: object, names: ReadonlyArray<string>) =>
       names.includes(entry[0]) && typeof entry[1].value === "function",
   );
 
+/** Follows every link in a path. The part that does not exist yet keeps its name. */
+const realPath = (path: string): string => {
+  if (fs.existsSync(path)) return fs.realpathSync.native(path);
+  const parent = NodePath.dirname(path);
+  return parent === path ? path : NodePath.join(realPath(parent), NodePath.basename(path));
+};
+
 /**
  * Names each synchronous file call and SQLite database this thread uses on a path that starts with
  * `prefix` while the scope is open. Such a call stops the server for as long as the disk holds it.
@@ -21,8 +29,12 @@ export const recordSyncDiskCalls = (prefix: string) =>
   Effect.acquireRelease(
     Effect.sync(() => {
       const calls: string[] = [];
+      // SQLite names a database by its real path, which the prefix does not match behind a link.
+      const spellings = [prefix, realPath(prefix)];
       const record = (name: string, target: unknown) => {
-        if (String(target).startsWith(prefix)) calls.push(`${name} ${String(target)}`);
+        const path = String(target);
+        const spelling = spellings.find((start) => path.startsWith(start));
+        if (spelling !== undefined) calls.push(`${name} ${prefix}${path.slice(spelling.length)}`);
       };
       const originalFs = functionsOf(
         fs,

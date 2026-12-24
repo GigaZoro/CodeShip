@@ -11,11 +11,16 @@ import { makeFixtureDirectory } from "./fixtureDirectory.ts";
 import { recordSyncDiskCalls } from "./syncDiskCalls.ts";
 
 describe("recordSyncDiskCalls", () => {
-  it.effect(
-    "names file calls and database use under the prefix, only while its scope is open",
-    () =>
+  // SQLite names a database by its real path. On macOS the temp folder itself is behind a link.
+  it.effect.each([{ folder: "a folder" }, { folder: "a link to a folder" }])(
+    "names file calls and database use under $folder, only while its scope is open",
+    ({ folder }) =>
       Effect.gen(function* () {
-        const directory = yield* makeFixtureDirectory({ prefix: "t3-sync-calls-" });
+        const root = yield* makeFixtureDirectory({ prefix: "t3-sync-calls-" });
+        const directory = NodePath.join(root, "used");
+        const target = folder === "a folder" ? directory : NodePath.join(root, "target");
+        NodeFS.mkdirSync(target);
+        if (target !== directory) NodeFS.symlinkSync(target, directory, "junction");
         const file = NodePath.join(directory, "log");
         const database = NodePath.join(directory, "state.sqlite");
         const useDisk = Effect.sync(() => {
