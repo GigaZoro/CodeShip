@@ -69,6 +69,17 @@ writes a line at least every minute while it works, so only a setup that stopped
 making progress goes quiet that long. Worktree delegates
 without an explicit commit follow the project's action settings.
 
+A delegate with `role: "implementation"`, or `kind: "fix"` without a more specific
+role, must deliver work: a file change, a commit, a landing, or a blocker handed
+back (its reply starts with "Blocked:", or it set a work item it started back to
+another state). When its first task ends normally with none of these, the same child
+is asked once to carry out its plan, and the task stays open meanwhile. If that turn
+delivers nothing either, the task ends as `interrupted`, and its result starts with
+`no_progress` and names the work items it left Active. The check counts records that
+cannot be read as work, so it stops only a delegate whose whole record shows none.
+Plan mode, every other role, follow-up tasks, and a child a person wrote to are
+exempt. A delegate on a linked machine is not checked.
+
 Each independent delegated review round uses a new `delegate_task` call with the
 original brief, prior findings, responses, and unresolved objections. Track each
 reviewer by its own `taskId` and give each reviewer call its own

@@ -18599,6 +18599,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           type: "command_execution",
           input: "/bin/zsh -lc \"sed -i 's/1/2/' index.ts\"",
           cwd: "/home/u/codex-workdir-repo",
+          exitCode: 1,
         },
         {
           type: "dynamic_tool",
@@ -18647,17 +18648,15 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const activity = yield* store.getThreadScratchActivity(threadId);
 
       assert.isFalse(activity.capped);
-      assert.sameDeepMembers(
-        [...activity.commandExecutions],
-        [
-          { command: "sed -i 's/1/2/' /home/u/repo/src/index.ts", cwd: null },
-          {
-            command: "/bin/zsh -lc \"sed -i 's/1/2/' index.ts\"",
-            cwd: "/home/u/codex-workdir-repo",
-          },
-          { command: "git -C /home/u/cmd-repo status", cwd: "/home/u/cmd-repo" },
-        ],
-      );
+      assert.deepEqual(activity.commandExecutions, [
+        { command: "sed -i 's/1/2/' /home/u/repo/src/index.ts", cwd: null, exitCode: null },
+        {
+          command: "/bin/zsh -lc \"sed -i 's/1/2/' index.ts\"",
+          cwd: "/home/u/codex-workdir-repo",
+          exitCode: 1,
+        },
+        { command: "git -C /home/u/cmd-repo status", cwd: "/home/u/cmd-repo", exitCode: null },
+      ]);
       assert.deepEqual(activity.dynamicTools, [
         {
           toolName: "filesystem_write_file",
@@ -18732,7 +18731,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
 
       assert.deepEqual(activity, {
         capped: false,
-        commandExecutions: [{ command: longestText, cwd: null }],
+        commandExecutions: [{ command: longestText, cwd: null, exitCode: null }],
         dynamicTools: [],
       });
       assert.isFalse(toolActivity.capped);

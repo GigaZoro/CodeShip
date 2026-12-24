@@ -1247,7 +1247,7 @@ export interface ProjectionStoreV2Shape {
   readonly getThreadEditedFiles: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionThreadEditedFiles, ProjectionStoreV2Error>;
-  /** The commands, command tasks and tool calls a thread recorded; sets `capped` on truncation or a row it cannot read. */
+  /** The commands, command tasks and tool calls a thread recorded, items in their order; sets `capped` on truncation or a row it cannot read. */
   readonly getThreadScratchActivity: (
     threadId: ThreadId,
   ) => Effect.Effect<ProjectionScratchActivity, ProjectionStoreV2Error>;
@@ -2423,6 +2423,8 @@ export interface ProjectionScratchActivity {
   readonly commandExecutions: ReadonlyArray<{
     readonly command: string;
     readonly cwd: string | null;
+    /** Null while unknown: a provider may report none, and a command task keeps none. */
+    readonly exitCode: number | null;
   }>;
   readonly dynamicTools: ReadonlyArray<{
     readonly toolName: string | null;
@@ -13044,6 +13046,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           readonly unreadable: number;
           readonly command: string | null;
           readonly cwd: string | null;
+          readonly exitCode: number | null;
           readonly toolName: string | null;
           readonly toolInputJson: string | null;
         }>`
@@ -13054,6 +13057,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             END AS unreadable,
             CASE type WHEN 'command_execution' THEN ${readableText("$.input")} END AS command,
             CASE type WHEN 'command_execution' THEN ${readableText("$.cwd")} END AS cwd,
+            CASE
+              WHEN json_valid(payload_json) AND json_type(payload_json, '$.exitCode') = 'integer'
+                THEN json_extract(payload_json, '$.exitCode')
+            END AS exitCode,
             CASE type WHEN 'dynamic_tool' THEN ${readableText("$.toolName")} END AS toolName,
             CASE
               WHEN type != 'dynamic_tool' OR NOT json_valid(payload_json) THEN NULL
@@ -13063,6 +13070,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           FROM orchestration_v2_projection_turn_items
           WHERE thread_id = ${threadId}
             AND type IN ('command_execution', 'dynamic_tool')
+          ORDER BY ordinal, turn_item_id
           LIMIT ${SCRATCH_ACTIVITY_ITEMS_LIMIT + 1}
         `,
         commandTasks: sql<{ readonly command: string | null; readonly cwd: string | null }>`
@@ -13080,10 +13088,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           let capped =
             turnItems.length > SCRATCH_ACTIVITY_ITEMS_LIMIT ||
             commandTasks.length > SCRATCH_ACTIVITY_ITEMS_LIMIT;
-          const commandExecutions: Array<{
-            readonly command: string;
-            readonly cwd: string | null;
-          }> = [];
+          const commandExecutions: Array<ProjectionScratchActivity["commandExecutions"][number]> =
+            [];
           const dynamicTools: Array<{
             readonly toolName: string | null;
             readonly inputJson: string;
@@ -13092,7 +13098,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             if (item.unreadable === 1) {
               capped = true;
             } else if (item.command !== null) {
-              commandExecutions.push({ command: item.command, cwd: item.cwd });
+              commandExecutions.push({
+                command: item.command,
+                cwd: item.cwd,
+                exitCode: item.exitCode,
+              });
             } else if (item.toolInputJson !== null) {
               dynamicTools.push({ toolName: item.toolName, inputJson: item.toolInputJson });
             } else {
@@ -13103,7 +13113,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             if (command === null || cwd === null) {
               capped = true;
             } else {
-              commandExecutions.push({ command, cwd });
+              commandExecutions.push({ command, cwd, exitCode: null });
             }
           }
           return { capped, commandExecutions, dynamicTools };

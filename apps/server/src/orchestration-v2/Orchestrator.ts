@@ -1,3 +1,5 @@
+import * as NodeOS from "node:os";
+
 import { threadWork } from "@t3tools/contracts/orchestrationV2";
 import {
   CommandId,
@@ -133,6 +135,7 @@ import {
   threadPullRequestKeysEqual,
   legacyThreadPullRequestKey,
 } from "../sourceControl/threadPullRequests.ts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
   composerModelPicksEqual,
@@ -247,6 +250,15 @@ import {
 } from "./RecoveryResumeGuard.ts";
 import { ABORT_WAKE_WINDOW_MS, ABORT_WAKE_MAX_CHARS } from "./RunAbort.ts";
 import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
+import {
+  delegateWork,
+  mustDeliverWork,
+  noProgressContinuationMessageId,
+  noProgressContinuationText,
+  noProgressResult,
+  workspaceUnchanged,
+  type DelegateHost,
+} from "./DelegateProgress.ts";
 import { commonSource, notificationTurnItem } from "@t3tools/provider-core/server/notification";
 import {
   backgroundWorkStoppedNoticeId,
@@ -366,6 +378,7 @@ import {
 import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { isCodexWorkspaceRoutingFailure } from "../provider/CodexWorkspaceRouting.ts";
+import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -2862,6 +2875,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  const delegateHost: DelegateHost = {
+    path,
+    // Providers keep their scratch folders under the state folder.
+    scratchRoots: [stateDir, NodeOS.tmpdir(), "/tmp", "/private/tmp", "/dev"],
+    powerShell: yield* HostProcess.isWindows,
+  };
   const git = yield* GitVcsDriver.GitVcsDriver;
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
@@ -21741,6 +21761,103 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   );
 
   /**
+   * Checks a delegate that must deliver work and ended its turn. One that shows none is asked once
+   * to carry out its plan; a second such end returns the result its stopped task reports.
+   * Callers hold the parent's lock, so this sends under the child's alone.
+   */
+  const checkDelegateDelivered = Effect.fn("Orchestrator.checkDelegateDelivered")(function* (
+    childThreadId: ThreadId,
+    task: OrchestrationV2Subagent,
+    childRun: OrchestrationV2Run,
+    reply: string,
+  ) {
+    const messageId = noProgressContinuationMessageId(task.id);
+    const continuation = (yield* projectionStore.getMessagesById(childThreadId, [messageId])).get(
+      messageId,
+    );
+    const continuationRun =
+      continuation?.runId == null
+        ? undefined
+        : yield* projectionStore.getRun(childThreadId, continuation.runId);
+    if (
+      continuationRun !== undefined &&
+      delegatedTaskTerminalStatus(continuationRun.status) === null
+    )
+      return { type: "pending" } as const;
+    // Read before the records, so a capture that settles in between is not missed.
+    const capturePending = yield* awaitsCheckpointCapture(childRun);
+    const [records, editedFiles, activity] = yield* Effect.all([
+      projectionStore.getThreadRecords(
+        childThreadId,
+        ["runs", "messages", "checkpoints", "checkpointScopes", "subagents"],
+        { messageRoles: ["user"] },
+      ),
+      projectionStore.getThreadEditedFiles(childThreadId),
+      projectionStore.getThreadScratchActivity(childThreadId),
+    ]);
+    const work = delegateWork(
+      {
+        scopes: records.checkpointScopes,
+        subagents: records.subagents,
+        editedFiles,
+        activity,
+        reply,
+      },
+      delegateHost,
+    );
+    if (
+      work.delivered ||
+      // A person's message can change what the delegate should do.
+      records.messages.some(
+        (message) => message.createdBy === "user" && message.notification === undefined,
+      )
+    )
+      return { type: "delivered" } as const;
+    // The capture repeats the run's update, and with it this check.
+    if (capturePending) return { type: "pending" } as const;
+    if (!workspaceUnchanged(records.runs, records.checkpoints))
+      return { type: "delivered" } as const;
+    const stopped = {
+      type: "stopped",
+      result: noProgressResult(work.startedItems, reply),
+    } as const;
+    // Nobody waits for a dismissed task, so nothing continues it.
+    if (continuation !== undefined || task.completionDelivery?.state === "disposed") return stopped;
+    return yield* threadDispatch
+      .withLock(
+        childThreadId,
+        dispatchWithReceiptEffect({
+          type: "message.dispatch",
+          commandId: CommandId.make(messageId),
+          messageId,
+          threadId: childThreadId,
+          demandSourceRunId: childRun.id,
+          text: noProgressContinuationText(work.startedItems),
+          notification: {
+            source: { kind: "system" },
+            outcome: "updated",
+            summary: "The task ended with nothing done, so it was asked to carry out its plan",
+          },
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+        }),
+      )
+      .pipe(
+        Effect.as({ type: "pending" } as const),
+        // The first refusal is raw; its receipt makes the next one permanent.
+        Effect.retry({ times: 1 }),
+        // A child that can no longer take a message still has to end its task.
+        Effect.catchTags({
+          OrchestratorSendTargetUnavailableError: () => Effect.succeed(stopped),
+          OrchestratorRuntimeModeAboveCeilingError: () => Effect.succeed(stopped),
+          OrchestratorCommandPreviouslyRejectedError: () => Effect.succeed(stopped),
+        }),
+      );
+  });
+
+  /**
    * Callers must hold the parent thread's dispatch lock: wake-policy updates the same
    * subagent row with full-row payloads, so unserialized writers clobber policy or terminal status.
    */
@@ -21942,15 +22059,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return;
       }
 
-      const now = yield* DateTime.now;
       const result = subagentResultForRun(childProjection, { ...childRun, status: outcome });
-      const resultText =
+      let resultText =
         !childRun.abort?.resumeBlocked &&
         isCodexWorkspaceRoutingFailure(
           latestRootProviderFailure(childRun, childProjection.turnItems),
         )
           ? `${result.text}\n\nResume the child with continuationOfRunId: ${childRun.id}`
           : result.text;
+      if (
+        terminalStatus === "completed" &&
+        taskRuns.length === 0 &&
+        mustDeliverWork(task, childControls.thread)
+      ) {
+        const check = yield* checkDelegateDelivered(childThreadId, task, childRun, result.text);
+        if (check.type === "pending") return;
+        if (check.type === "stopped") {
+          outcome = terminalStatus = "interrupted";
+          resultText = check.result;
+        }
+      }
+      const now = yield* DateTime.now;
       const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
         parentThreadId,
         task,
@@ -24385,7 +24514,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const progress = delegatedTaskProgress(child);
       if (progress.state !== "result_available") return true;
       if (progress.resultRun === undefined) return false;
-      return yield* childAwaitsRestartContinuation(child.runs, progress.resultRun);
+      if (yield* childAwaitsRestartContinuation(child.runs, progress.resultRun)) return true;
+      // A delegate that ended with nothing done is asked to go on before its task ends.
+      const { forkedFrom, lineage } = child.thread;
+      if (forkedFrom?.type !== "node" || lineage.parentThreadId === null) return false;
+      const parent = yield* projectionStore
+        .getThreadRecords(lineage.parentThreadId, ["subagents"], {
+          subagentIds: [forkedFrom.nodeId],
+        })
+        .pipe(Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }));
+      return (
+        parent?.subagents.some(
+          (task) => isOrchestrationV2WorkActive(task.status) && mustDeliverWork(task, child.thread),
+        ) ?? false
+      );
     },
     (effect, childThreadId, _taskId?) =>
       effect.pipe(
@@ -24809,6 +24951,7 @@ export const layer: Layer.Layer<
   | ProviderSwitchServiceV2
   | ProjectionStoreV2
   | RuntimePolicyV2
+  | ServerConfig.ServerConfig
   | ServerSettings.ServerSettingsService
   | TaskFolderStore.TaskFolderStore
   | ThreadForkServiceV2

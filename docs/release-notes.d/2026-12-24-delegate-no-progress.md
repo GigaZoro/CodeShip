@@ -1,0 +1,3 @@
+## 2026-12-24 — A subagent that only plans no longer counts as done
+
+- A subagent asked to implement or fix something could print its plan, end its turn without changing anything, and be reported to its parent as completed. The work items it had started then stayed active with nobody working on them. CodeShip now asks such a subagent once to carry out its plan. If it still delivers nothing and names no blocker, its task is reported as stopped with the reason `no_progress` and the work items it left active, so the parent can act. Research, review and plan-only subagents work as before. (AB#14160)
