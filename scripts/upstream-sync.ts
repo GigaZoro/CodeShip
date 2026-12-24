@@ -18,6 +18,7 @@ import {
   release,
   scenarioDriftCheck,
   status,
+  versionCollisionCheck,
   writeReleaseNote,
 } from "./lib/upstream-sync.ts";
 
@@ -50,9 +51,11 @@ if (command === "lockfile") {
   const now = new Date();
   if (command === "check") {
     const { args: checkArgs, env, covers } = checkCommand(process.cwd(), process.env);
-    const drift = scenarioDriftCheck(process.cwd());
-    if (!drift.ok) {
-      console.error(drift.output);
+    const failed = [scenarioDriftCheck(process.cwd()), versionCollisionCheck(process.cwd())].filter(
+      (result) => !result.ok,
+    );
+    if (failed.length > 0) {
+      console.error(failed.map((result) => result.output).join("\n\n"));
       process.exit(1);
     }
     // Not spawnSync, which would hold back the lease's heartbeat until the check ends.

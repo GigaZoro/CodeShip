@@ -28,6 +28,7 @@ import {
   scenarioDriftCheck,
   status,
   toScenarioRunnerPath,
+  versionCollisionCheck,
   writeReleaseNote,
 } from "./upstream-sync.ts";
 
@@ -1302,6 +1303,35 @@ it("blocks upstream-sync check when a merged scenario uses an upstream-only labe
     ].join("\n"),
   );
   expect(scenarioDriftCheck(sync).ok).toBe(true);
+});
+
+it("blocks upstream-sync check when both sides raised the same format version", () => {
+  const cache = "apps/server/src/cache.ts";
+  const version = (value: number) => `export const CACHE_VERSION = ${value} as const;\n`;
+  const oneSided = "export const UPSTREAM_VERSION = 1;\n";
+  const { sync, advanceMain } = fixture({
+    seed: { [cache]: version(17), "one-sided.ts": oneSided },
+    upstream: { [cache]: version(18), "one-sided.ts": oneSided.replace("1", "2") },
+  });
+  advanceMain({ [cache]: version(18) });
+  git(sync, "pull", "-q", "--ff-only", "origin", "main");
+  // Both sides made the same edit, so git merges it without a conflict.
+  expect(begin(sync, START).status).toBe("merged");
+  const failed = versionCollisionCheck(sync);
+  expect(failed.ok).toBe(false);
+  expect(failed.output).toContain(`${cache} CACHE_VERSION is 18; main has 18 and upstream 18`);
+  expect(failed.output).not.toContain("UPSTREAM_VERSION");
+
+  const cli = NodePath.resolve(import.meta.dirname, "../upstream-sync.ts");
+  const blocked = NodeChildProcess.spawnSync(process.execPath, [cli, "check"], {
+    cwd: sync,
+    encoding: "utf8",
+  });
+  expect(blocked.status, blocked.stdout + blocked.stderr).toBe(1);
+  expect(blocked.stderr).toContain("CACHE_VERSION");
+
+  writeFiles(sync, { [cache]: version(19) });
+  expect(versionCollisionCheck(sync)).toEqual({ ok: true, output: "" });
 });
 
 function launchesWithoutQuotaAwareAuto(prompt: string) {

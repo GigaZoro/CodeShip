@@ -642,6 +642,66 @@ export function scenarioDriftCheck(worktree: string): {
   return checkUpstreamScenarioDrift(worktree, state.upstream);
 }
 
+const VERSION_CONSTANT = /^(.*):(?:export )?const ([A-Z0-9_]*VERSION) = (\d[\d_]*)/;
+
+/** Each `const …VERSION = <number>` in the TypeScript of `commit`, or of the checkout, by `<file> <name>`. */
+function formatVersions(worktree: string, commit?: string): ReadonlyMap<string, number> {
+  const found = git(
+    worktree,
+    "grep",
+    "-E",
+    "^(export )?const [A-Z0-9_]*VERSION = [0-9]",
+    ...(commit === undefined ? [] : [commit]),
+    "--",
+    "*.ts",
+    "*.tsx",
+    ":!.repos",
+  );
+  // git grep fails without output when nothing matches.
+  if (!found.ok && found.stderr !== "") throw new Error(`git grep failed: ${found.stderr}`);
+  const versions = new Map<string, number>();
+  for (const line of found.stdout.split("\n")) {
+    const match = VERSION_CONSTANT.exec(line);
+    if (match === null) continue;
+    const file = commit === undefined ? match[1]! : match[1]!.slice(commit.length + 1);
+    versions.set(`${file} ${match[2]}`, Number(match[3]!.replaceAll("_", "")));
+  }
+  return versions;
+}
+
+/**
+ * Finds format versions both sides raised since they last shared a commit that the merge did not raise above both.
+ * Two sides that raise 17 to 18 make the same edit, so Git merges it silently, and data either side saved as 18 then
+ * passes for the merged format.
+ */
+export function versionCollisionCheck(worktree: string): {
+  readonly ok: boolean;
+  readonly output: string;
+} {
+  const { base, upstream } = readState(worktree);
+  const shared = formatVersions(worktree, gitOrThrow(worktree, "merge-base", base, upstream));
+  const ours = formatVersions(worktree, base);
+  const theirs = formatVersions(worktree, upstream);
+  const collisions: Array<string> = [];
+  for (const [key, value] of formatVersions(worktree)) {
+    const before = shared.get(key);
+    const main = ours.get(key);
+    const incoming = theirs.get(key);
+    if (before === undefined || main === undefined || incoming === undefined) continue;
+    if (main > before && incoming > before && value <= Math.max(main, incoming)) {
+      collisions.push(`${key} is ${value}; main has ${main} and upstream ${incoming}`);
+    }
+  }
+  if (collisions.length === 0) return { ok: true, output: "" };
+  return {
+    ok: false,
+    output: [
+      "Main and upstream both raised these versions, for different formats. Raise each above both, and read or migrate what either side saved:",
+      ...collisions.map((collision) => `- ${collision}`),
+    ].join("\n"),
+  };
+}
+
 /** Records a pass of `checkCommand`'s command, which covers its commit only if the checkout is still on it. */
 export function recordCheck(worktree: string, covers: CheckedCommit): void {
   const head = cleanHead(worktree);
