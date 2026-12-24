@@ -90,6 +90,7 @@ import {
   decodeReleaseRequest,
   encodeRequest,
   releaseDigest,
+  savedWorkRef,
   layer as worktreeOwnershipStoreLayer,
 } from "./workspace/WorktreeOwnershipStore.ts";
 import { retireSavedWorkPin } from "./workspace/worktreeProvenance.ts";
@@ -8524,25 +8525,53 @@ describe("deleted thread worktrees", () => {
       }).pipe(Effect.provide(cleanupTestLayer)),
   );
 
-  it.live.each([
-    ["queued by its only chat", "removed", "Thread was deleted"],
-    ["waiting for its folder's return", "removed", "Thread was deleted"],
-    ["shared with a native subagent", "removed", "Thread was deleted"],
-    ["followed by a local change", "kept", "Has uncommitted changes"],
-    ["shared with a live fork", "kept", null],
-    [
-      "interrupted during removal",
-      "kept",
-      "Removal was interrupted and the chat is deleted. Delete the folder, then run cleanup again",
-    ],
-  ] as const)("frees a deleted chat's checkout from a release %s", ([scenario, outcome, reason]) =>
+  const deletedReason = "Thread was deleted";
+  const interruptedReason =
+    "Removal was interrupted and the chat is deleted. Delete the folder, then run cleanup again";
+  it.live.each<{
+    release: string;
+    reason?: string;
+    detached?: true;
+    cleanupOff?: true;
+    stage?: "queued" | "releasing";
+  }>([
+    { release: "queued by its only chat", reason: deletedReason },
+    { release: "waiting for its folder's return", reason: deletedReason },
+    { release: "shared with a native subagent", reason: deletedReason },
+    { release: "shared with a deleted fork", reason: deletedReason },
+    { release: "followed by a local change", reason: "Has uncommitted changes" },
+    { release: "shared with a live fork" },
+    { release: "queued before its chat left the folder" },
+    { release: "interrupted during removal", reason: interruptedReason, stage: "releasing" },
+    { release: "queued by its only chat", detached: true, reason: "Thread has no branch" },
+    {
+      release: "queued by its only chat",
+      detached: true,
+      cleanupOff: true,
+      reason: "Worktree cleanup on thread deletion is disabled",
+      stage: "queued",
+    },
+    { release: "shared with a live fork", detached: true },
+    { release: "shared with a live fork", detached: true, cleanupOff: true },
+    {
+      release: "interrupted during removal",
+      detached: true,
+      reason: interruptedReason,
+      stage: "releasing",
+    },
+  ])("frees a deleted chat's release $release, detached $detached, off $cleanupOff", (scenario) =>
     runCleanupTest(
       Effect.gen(function* () {
-        const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup);
+        const { release, reason, detached = false, stage = null } = scenario;
+        const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup, true);
+        if (scenario.cleanupOff) fixture.disable();
         const { ownershipStore, worktree } = fixture;
+        if (detached) yield* fixture.command(worktree, ["checkout", "-q", "--detach"]);
+        const branch = detached ? null : "feature";
         const runId = RunId.make("finished");
         const owner = {
           ...parent(worktree),
+          branch,
           status: "completed" as const,
           latestRunId: runId,
           latestRunCompletedAt: at(-DAY_MS),
@@ -8550,66 +8579,78 @@ describe("deleted thread worktrees", () => {
         const child = subagent(owner);
         const fork = shell({
           id: ThreadId.make("fork"),
-          branch: "feature",
+          branch,
           worktreePath: worktree,
           lineage: { ...child.lineage, relationshipToParent: "fork" },
         });
+        const checkout = yield* inspectQueueCheckout(worktree, branch);
+        if (!checkout) return yield* Effect.die("missing checkout");
+        const generation = "a".repeat(64);
         yield* queueWorktreeRelease({
           stateDir: fixture.config.stateDir,
           threadId: owner.id,
           runId,
           worktreePath: worktree,
-          durableRef: "refs/heads/main",
+          durableRef: savedWorkRef({ automatic: true, generation }, checkout.head),
+          save: {
+            ...checkout,
+            automatic: true,
+            detached,
+            branch,
+            generation,
+            projectRoot: fixture.repo,
+            projectId: owner.projectId,
+          },
+          ...(release === "shared with a native subagent" && {
+            family: [owner, child].map((member) => ({
+              threadId: member.id,
+              runId,
+              projectId: member.projectId,
+              lineage: member.lineage,
+            })),
+          }),
         });
-        if (scenario === "shared with a native subagent") {
-          const request = yield* decodeReleaseRequest(
-            (yield* ownershipStore.getWorkspace(worktree))!.requestJson!,
-          );
-          yield* ownershipStore.queueRelease({
-            request: {
-              ...request,
-              family: [owner, child].map((member) => ({
-                threadId: member.id,
-                runId,
-                projectId: member.projectId,
-                lineage: member.lineage,
-              })),
-            },
-          });
-        }
-        if (scenario === "waiting for its folder's return")
+        if (release === "waiting for its folder's return")
           yield* ownershipStore.setReleaseStage({
             worktreePath: worktree,
             state: "active",
             releaseStage: "reconciling",
           });
-        if (scenario === "interrupted during removal")
+        if (release === "interrupted during removal")
           yield* ownershipStore.setReleaseStage({
             worktreePath: worktree,
             state: "quarantined",
             releaseStage: "releasing",
           });
-        if (scenario === "followed by a local change")
+        if (release === "followed by a local change")
           yield* fixture.fs.writeFileString(NodePath.join(worktree, "draft.md"), "keep");
-        fixture.setDeletedThreads([owner]);
+        fixture.setDeletedThreads(
+          release === "shared with a deleted fork"
+            ? [owner, fork]
+            : release === "queued before its chat left the folder"
+              ? [{ ...owner, worktreePath: null }]
+              : [owner],
+        );
         fixture.setThreads(
-          scenario === "shared with a native subagent"
+          release === "shared with a native subagent"
             ? [child]
-            : scenario === "shared with a live fork"
+            : release === "shared with a live fork"
               ? [fork]
               : [],
         );
 
-        const entry = (yield* fixture.service.runNow).entries[0];
+        const { entries } = yield* fixture.service.runNow;
 
-        expect(entry, entry?.reason).toMatchObject({
-          outcome,
-          ...(reason !== null && { reason: expect.stringContaining(reason) }),
-        });
-        expect(yield* fixture.fs.exists(worktree)).toBe(outcome === "kept");
-        expect((yield* ownershipStore.getWorkspace(worktree))?.releaseStage ?? null).toBe(
-          scenario === "interrupted during removal" ? "releasing" : null,
-        );
+        const removed = reason === deletedReason;
+        if (reason !== undefined)
+          expect(entries).toEqual([
+            expect.objectContaining({
+              outcome: removed ? "removed" : "kept",
+              reason: expect.stringContaining(reason),
+            }),
+          ]);
+        expect(yield* fixture.fs.exists(worktree)).toBe(!removed);
+        expect((yield* ownershipStore.getWorkspace(worktree))?.releaseStage ?? null).toBe(stage);
       }),
     ),
   );

@@ -2793,11 +2793,19 @@ const make = Effect.gen(function* () {
           JOIN projection_projects p ON p.project_id = t.project_id
           WHERE t.deleted_at IS NOT NULL
         `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-    const deletedThreads = (yield* Effect.forEach(deletedRows, (row) =>
-      decodeCleanupThread(row.payload_json).pipe(
-        Effect.map((thread) => ({ ...thread, workspaceRoot: row.workspaceRoot })),
-      ),
-    )).filter((thread) => thread.worktreePath !== null && thread.branch !== null);
+    const deletedChats = new Map(
+      (yield* Effect.forEach(deletedRows, (row) =>
+        decodeCleanupThread(row.payload_json).pipe(
+          Effect.map((thread) => ({ ...thread, workspaceRoot: row.workspaceRoot })),
+        ),
+      )).map((thread) => [thread.id, thread]),
+    );
+    const releaseOwners = new Set([...releases.values()].map(({ request }) => request.threadId));
+    // A deleted chat without a branch has nothing to remove, but its release still needs an answer.
+    const deletedThreads = [...deletedChats.values()].filter(
+      (thread) =>
+        thread.worktreePath !== null && (thread.branch !== null || releaseOwners.has(thread.id)),
+    );
     const snapshot = inventory ?? (yield* readThreads());
     const threadsById = new Map(snapshot.threads.map((thread) => [thread.id, thread]));
     // Failures are cached too, so one broken repository costs one fetch per sweep.
@@ -2866,6 +2874,19 @@ const make = Effect.gen(function* () {
       canonical(groupPath(thread.worktreePath!)),
     );
     const groups = Map.groupBy(liveThreads, (_thread, index) => liveKeys[index]!);
+    // Before the rules below choose which chat speaks for a checkout, so no choice can miss it.
+    for (const release of releases.values()) {
+      const owner = deletedChats.get(release.request.threadId);
+      if (!owner || (release.stage !== "queued" && release.stage !== "reconciling")) continue;
+      if (
+        !groups.has(yield* canonical(groupPath(release.canonicalPath))) &&
+        !resolveWorktreeCleanup(serverSettings, owner.projectId).worktreeOnDelete
+      )
+        continue;
+      if (!(yield* withdrawDeletedOwnersRelease(release, owner.workspaceRoot))) continue;
+      releases.delete(release.key);
+      releaseHolds.delete(release.canonicalPath);
+    }
     const deletedKeys = yield* Effect.forEach(deletedThreads, (thread) =>
       canonical(groupPath(thread.worktreePath!)),
     );
@@ -2926,21 +2947,10 @@ const make = Effect.gen(function* () {
           group.some((member) =>
             invalidRequests.has(worktreeReleaseName(path.resolve(member.worktreePath!))),
           ));
-      const pending = !invalid ? (releases.get(releaseKey) ?? releases.get(namedKey)) : undefined;
-      if (pending?.request.threadId === thread.id) matchedReleaseKeys.add(pending.key);
-      if (!invalid && !pending && (requestsOnly || !worktreeCleanupEnabled(settings))) continue;
+      const release = !invalid ? (releases.get(releaseKey) ?? releases.get(namedKey)) : undefined;
+      if (release?.request.threadId === thread.id) matchedReleaseKeys.add(release.key);
+      if (!invalid && !release && (requestsOnly || !worktreeCleanupEnabled(settings))) continue;
       const deleted = "workspaceRoot" in thread;
-      const deletedOwner =
-        pending && (pending.stage === "queued" || pending.stage === "reconciling")
-          ? deletedThreads.find((owner) => owner.id === pending.request.threadId)
-          : undefined;
-      const freed =
-        pending !== undefined &&
-        deletedOwner !== undefined &&
-        (!deleted || settings.worktreeOnDelete) &&
-        (yield* withdrawDeletedOwnersRelease(pending, deletedOwner.workspaceRoot));
-      if (freed) matchedReleaseKeys.add(pending.key);
-      const release = freed ? undefined : pending;
       // No project threads have no branch; their folders sit directly in the scratch root.
       const scratch =
         thread.branch === null &&
@@ -4236,7 +4246,7 @@ const make = Effect.gen(function* () {
         owner?.projectId ??
         request.family?.find((member) => member.threadId === request.threadId)?.projectId;
       const projectRoot =
-        deletedThreads.find((thread) => thread.id === request.threadId)?.workspaceRoot ??
+        deletedChats.get(request.threadId)?.workspaceRoot ??
         snapshot.projects.find((project) => project.id === projectId)?.workspaceRoot;
       const hold = yield* withWorkspaceLease(
         target,
