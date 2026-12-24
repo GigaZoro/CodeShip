@@ -40,10 +40,11 @@ test(
     await screen.getByText("Excluded", { exact: true }).waitFor();
     await screen.getByPlaceholder("Leave empty to auto-generate").fill("Commit the first change");
     await screen.getByRole("button", "Commit on new branch", { exact: true }).tap();
-    const failure = screen.getByText("Action failed", { exact: true });
+    // The scenario server is shared: another scenario's notification can be open too.
+    const failure = screen.getByRole("dialog", "Action failed");
     await failure.waitFor();
     await screen.getByRole("combobox", /Branch: feature\//).waitFor();
-    await screen.getByRole("button", "Dismiss notification", { exact: true }).tap();
+    await failure.getByRole("button", "Dismiss notification", { exact: true }).tap();
     await failure.waitFor({ state: "detached" });
 
     await openCommit();
