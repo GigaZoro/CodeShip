@@ -207,7 +207,7 @@ const CHECK_PROMOTION_FILE_ENV = "CHECK_CHANGED_PROMOTION_FILE";
 const CHECK_SLOT_BUDGET_ENV = "CHECK_CHANGED_SLOT_BUDGET";
 const CHECK_SLOT_PRIORITY_ENV = "CHECK_CHANGED_SLOT_PRIORITY";
 // Every variable that is this run's own, in upper case.
-const RUN_SCOPED_ENV: ReadonlyArray<string> = [
+export const RUN_SCOPED_ENV: ReadonlyArray<string> = [
   CHECK_METRICS_FILE_ENV,
   CHECK_FAIL_FAST_ENV,
   CHECK_PROMOTION_FILE_ENV,
