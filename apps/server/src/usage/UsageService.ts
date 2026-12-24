@@ -122,7 +122,7 @@ import {
   releaseRecords,
   retainedSuperseded,
   settleTailGroups,
-  PREVIOUS_SCAN_CACHE_DIRECTORY_NAME,
+  PREVIOUS_SCAN_CACHE_DIRECTORY_NAMES,
   SCAN_CACHE_DIRECTORY_NAME,
   scanCacheDocumentPieces,
   scanCacheSnapshotName,
@@ -272,6 +272,7 @@ const decodeCacheShape = Schema.decodeUnknownOption(
     version: Schema.Int.check(Schema.isBetween({ minimum: 4, maximum: USAGE_SCAN_CACHE_VERSION })),
     models: Schema.Array(Schema.String),
     sessions: Schema.Array(Schema.String),
+    /** Covered snapshots of every older store: the name dates from when v11 was the only one. */
     importedV11: Schema.optionalKey(Schema.Array(Schema.String)),
     importedClaims: Schema.optionalKey(Schema.Array(Schema.String)),
     evictedReads: Schema.optionalKey(Schema.Record(Schema.String, EvictedRead)),
@@ -774,7 +775,10 @@ export const make = Effect.gen(function* () {
   });
 
   const storeDir = path.join(config.stateDir, SCAN_CACHE_DIRECTORY_NAME);
-  const previousStoreDir = path.join(config.stateDir, PREVIOUS_SCAN_CACHE_DIRECTORY_NAME);
+  const previousStoreDirs = PREVIOUS_SCAN_CACHE_DIRECTORY_NAMES.map((name) =>
+    path.join(config.stateDir, name),
+  );
+  const inPreviousStore = (file: string) => previousStoreDirs.includes(path.dirname(file));
   const writerId = yield* random.uuidV4().pipe(Effect.orDie);
   // The store sits on this process's disk, whichever host platform a test says the scan reads
   // transcripts for; Windows locks renames and cannot fsync a directory.
@@ -790,9 +794,9 @@ export const make = Effect.gen(function* () {
   const retirable = new Set<string>();
   /** Retirable names in an older format: their rows are saved again, so a full save retires them. */
   const olderFormatInputs = new Set<string>();
-  // A still-running v11 writer owns these immutable snapshots. Remember which ones a v12
+  // A still-running older writer owns these immutable snapshots. Remember which ones a current
   // snapshot covers so a restart cannot reimport rows after their missing time expires.
-  const importedV11 = new Set<string>();
+  const importedPrevious = new Set<string>();
   const unsavedImports = new Set<string>();
   /**
    * Claimed older caches merged complete. Every full save names them, so after a stop between
@@ -959,43 +963,39 @@ export const make = Effect.gen(function* () {
     }
     unreadInputs.delete(file);
     const decoded = yield* decodeDocument(raw.success);
-    if (currentStore && decoded.version === USAGE_SCAN_CACHE_VERSION) {
-      for (const [filePath, incoming] of Object.entries(decoded.metadata?.evictedReads ?? {})) {
-        const previous = evictedReads.get(filePath);
-        const merged = mergeEviction(previous, incoming);
-        if (coversEviction(incoming, merged)) unsavedEvictions.delete(filePath);
-        if (merged === previous) continue;
-        evictedReads.set(filePath, merged);
-        const throughMs = evictedThrough(merged);
-        const held = fileCache.get(filePath);
-        if (held !== undefined && throughMs > evictedThrough(previous)) {
-          const retained = afterEvictedRead(held, throughMs);
-          if (retained === undefined) fileCache.delete(filePath);
-          else if (retained !== held) fileCache.set(filePath, retained);
-        }
-        generation += 1;
+    const currentFormat = currentStore && decoded.version === USAGE_SCAN_CACHE_VERSION;
+    for (const [filePath, incoming] of Object.entries(decoded.metadata?.evictedReads ?? {})) {
+      const previous = evictedReads.get(filePath);
+      const merged = mergeEviction(previous, incoming);
+      if (currentFormat && coversEviction(incoming, merged)) unsavedEvictions.delete(filePath);
+      if (merged === previous) continue;
+      evictedReads.set(filePath, merged);
+      if (!currentFormat) unsavedEvictions.set(filePath, merged);
+      const throughMs = evictedThrough(merged);
+      const held = fileCache.get(filePath);
+      if (held !== undefined && throughMs > evictedThrough(previous)) {
+        const retained = afterEvictedRead(held, throughMs);
+        if (retained === undefined) fileCache.delete(filePath);
+        else if (retained !== held) fileCache.set(filePath, retained);
       }
+      generation += 1;
     }
-    mergeIntoMemory(
-      decoded.entries,
-      decoded.sources,
-      currentStore && decoded.version === USAGE_SCAN_CACHE_VERSION,
-    );
-    if (currentStore && decoded.complete && decoded.version === USAGE_SCAN_CACHE_VERSION) {
+    mergeIntoMemory(decoded.entries, decoded.sources, currentFormat);
+    if (currentFormat && decoded.complete) {
       for (const [key, since] of Object.entries(decoded.coveredSince ?? {})) {
         coveredSince.set(key, Math.min(since, coveredSince.get(key) ?? Infinity));
       }
     }
     if (decoded.complete) {
       mergedInputs.set(file, "complete");
-      // A v11 writer may still append deltas that depend on its earlier snapshots.
+      // An older writer may still append deltas that depend on its earlier snapshots.
       if (currentStore) {
         retirable.add(file);
-        if (decoded.version !== USAGE_SCAN_CACHE_VERSION) olderFormatInputs.add(file);
+        if (!currentFormat) olderFormatInputs.add(file);
         storedChars.set(file, raw.success.length);
-        if (decoded.version === USAGE_SCAN_CACHE_VERSION) {
+        if (currentFormat) {
           for (const name of decoded.metadata?.importedV11 ?? []) {
-            if (isScanCacheInput(name)) importedV11.add(name);
+            if (isScanCacheInput(name)) importedPrevious.add(name);
           }
           for (const name of decoded.metadata?.importedClaims ?? []) {
             if (isClaimedLegacyScanCacheName(name)) importedClaims.add(name);
@@ -1004,9 +1004,16 @@ export const make = Effect.gen(function* () {
           importedClaims.add(path.basename(file));
         }
       } else {
-        const name = path.basename(file);
-        importedV11.add(name);
-        unsavedImports.add(name);
+        // Its rows include those of the snapshots and claims it names.
+        for (const name of [
+          path.basename(file),
+          ...(decoded.metadata?.importedV11 ?? []),
+          ...(decoded.metadata?.importedClaims ?? []),
+        ]) {
+          if (!isScanCacheInput(name)) continue;
+          importedPrevious.add(name);
+          unsavedImports.add(name);
+        }
         generation += 1;
       }
       yield* recoverGap("read", file);
@@ -1300,7 +1307,7 @@ export const make = Effect.gen(function* () {
       return true;
     }
     const covered = [...retirable];
-    const imports = [...(full ? importedV11 : unsavedImports)];
+    const imports = [...(full ? importedPrevious : unsavedImports)];
     const evictions = new Map(full ? evictedReads : unsavedEvictions);
     for (const [filePath, read] of retiredCutoffs) {
       const recordMs = evictedRecordTime(read);
@@ -1439,7 +1446,7 @@ export const make = Effect.gen(function* () {
     const listStores = Effect.gen(function* () {
       const inputs: string[] = [];
       const claims: string[] = [];
-      for (const dir of [storeDir, previousStoreDir]) {
+      for (const dir of [storeDir, ...previousStoreDirs]) {
         const names = yield* list(dir);
         if (names === undefined) continue;
         listedStores.add(dir);
@@ -1494,9 +1501,9 @@ export const make = Effect.gen(function* () {
 
     for (let relists = 0; ; relists += 1) {
       for (const name of pending) {
-        if (path.dirname(name) === previousStoreDir) {
+        if (inPreviousStore(name)) {
           if (missing) break;
-          if (importedV11.has(path.basename(name))) continue;
+          if (importedPrevious.has(path.basename(name))) continue;
         }
         if (ownSnapshots.has(name) || mergedInputs.has(name)) continue;
         if (path.dirname(name) === storeDir && importedClaims.has(path.basename(name))) {
@@ -1544,9 +1551,11 @@ export const make = Effect.gen(function* () {
       }
     }
 
-    if (listedStores.has(previousStoreDir)) {
-      for (const name of importedV11) {
-        if (!present.has(path.join(previousStoreDir, name))) importedV11.delete(name);
+    if (previousStoreDirs.every((dir) => listedStores.has(dir))) {
+      for (const name of importedPrevious) {
+        if (!previousStoreDirs.some((dir) => present.has(path.join(dir, name)))) {
+          importedPrevious.delete(name);
+        }
       }
     }
     if (listedStores.has(storeDir)) {
@@ -1556,13 +1565,13 @@ export const make = Effect.gen(function* () {
     }
     // A full save after this sync retires every saved input, so nothing but its own rows remains.
     const retiresEveryInput =
-      listedStores.size === 2 &&
+      listedStores.size === 1 + previousStoreDirs.length &&
       mergedAllComplete &&
       savedUsageGaps.size === 0 &&
       failedDeletes.size === 0 &&
       [...present].every((name) =>
-        path.dirname(name) === previousStoreDir
-          ? importedV11.has(path.basename(name))
+        inPreviousStore(name)
+          ? importedPrevious.has(path.basename(name))
           : ownSnapshots.has(name) || retirable.has(name),
       );
     const retiringListedAtMs = retiresEveryInput ? listedAtMs : undefined;

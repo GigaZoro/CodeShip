@@ -74,7 +74,7 @@ import {
   isLegacyScanCacheFileName,
   isScanCacheInput,
   packedRecordDecodes,
-  PREVIOUS_SCAN_CACHE_DIRECTORY_NAME,
+  PREVIOUS_SCAN_CACHE_DIRECTORY_NAMES,
   SCAN_CACHE_DIRECTORY_NAME,
   SCAN_CACHE_PIECE_CHARS,
   scanCacheDocumentPieces,
@@ -2356,7 +2356,7 @@ describe("UsageService", () => {
           layerService({
             prefix: "usage-service-cursor-invalid-login",
             home,
-            settings,
+            settings: withDefaultInstances(settings, "cursor"),
             secretStore: { get: () => Effect.succeedSome(invalidCredentials) },
           }),
         ),
@@ -2404,7 +2404,7 @@ describe("UsageService", () => {
           layerService({
             prefix: "usage-service-shared-followup",
             home,
-            settings,
+            settings: withDefaultInstances(settings, "cursor"),
             environment: { CURSOR_API_KEY: "cursor-test-key" },
           }),
         ),
@@ -2468,7 +2468,7 @@ describe("UsageService", () => {
             layerService({
               prefix: "usage-service-source-deadline",
               home,
-              settings,
+              settings: withDefaultInstances(settings, "cursor"),
               environment: { CURSOR_API_KEY: "cursor-test-key" },
             }),
           ),
@@ -2657,7 +2657,7 @@ describe("UsageService", () => {
           layerService({
             prefix: "usage-service-cursor-credential-deadline",
             home,
-            settings,
+            settings: withDefaultInstances(settings, "cursor"),
             environment: { CURSOR_API_KEY: "cursor-test-key" },
           }),
         ),
@@ -5186,9 +5186,9 @@ describe("UsageService", () => {
         );
       }),
   );
-  it.effect(
-    "copies deleted transcript usage from a legacy snapshot store without retiring it",
-    () =>
+  it.effect.each([18, 12, 11])(
+    "copies deleted transcript usage from a v%i snapshot store without retiring it",
+    (version) =>
       Effect.gen(function* () {
         yield* TestClock.setTime(CURSOR_NOW);
         const { transcript, settings, home } = yield* setup;
@@ -5199,13 +5199,13 @@ describe("UsageService", () => {
           assert.strictEqual(totalOutputTokens(yield* first.readSummary(WINDOW)), 5);
           yield* first.awaitPersisted;
           const snapshot = yield* onlySnapshot(stateDir);
-          const legacyDir = NodePath.join(stateDir, PREVIOUS_SCAN_CACHE_DIRECTORY_NAME);
+          const legacyDir = NodePath.join(stateDir, `usage-scan-cache-v${version}`);
           const legacyFile = NodePath.join(legacyDir, NodePath.basename(snapshot.path));
           yield* Effect.promise(async () => {
             await NodeFSP.mkdir(legacyDir, { recursive: true });
             await NodeFSP.writeFile(
               legacyFile,
-              encodeUnknownJsonString({ ...snapshot.document, version: 11 }),
+              encodeUnknownJsonString({ ...snapshot.document, version }),
             );
             await NodeFSP.rm(snapshot.path);
             await NodeFSP.rm(transcript);
@@ -5219,6 +5219,50 @@ describe("UsageService", () => {
           Effect.provide(layerService({ prefix: "usage-legacy-snapshot-store", home, settings })),
         );
       }),
+  );
+
+  it.effect.each([
+    {
+      reason: "a v18 snapshot had imported",
+      v18: (_transcript: string, v11Name: string) => ({ importedV11: [v11Name] }),
+    },
+    {
+      reason: "a v18 snapshot had expired",
+      v18: (transcript: string) => ({ evictedReads: { [transcript]: [CURSOR_NOW, CURSOR_NOW] } }),
+    },
+  ])("does not revive v11 usage $reason", ({ v18 }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(CURSOR_NOW);
+      const { transcript, settings, home } = yield* setup;
+      yield* writeTranscriptAtCursorNow(transcript, 5);
+      yield* Effect.gen(function* () {
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        assert.strictEqual(yield* outputTokensAfterRestart, 5);
+        const { document, path } = yield* onlySnapshot(stateDir);
+        const v11Name = NodePath.basename(path);
+        yield* Effect.promise(async () => {
+          await NodeFSP.rm(path);
+          await NodeFSP.rm(transcript);
+          for (const [version, name, contents] of [
+            [11, v11Name, document],
+            [
+              18,
+              scanCacheSnapshotName("00000000-0000-4000-8000-000000000018", 1),
+              { ...document, files: {}, ...v18(transcript, v11Name) },
+            ],
+          ] as const) {
+            const dir = NodePath.join(stateDir, `usage-scan-cache-v${version}`);
+            await NodeFSP.mkdir(dir, { recursive: true });
+            await NodeFSP.writeFile(
+              NodePath.join(dir, name),
+              encodeUnknownJsonString({ ...contents, version }),
+            );
+          }
+        });
+        assert.strictEqual(yield* outputTokensAfterRestart, 0);
+        assert.strictEqual(yield* outputTokensAfterRestart, 0);
+      }).pipe(Effect.provide(layerService({ prefix: "usage-v18-covers-v11", home, settings })));
+    }),
   );
 
   it.effect("re-parses a clean v10 Codex rollout that grew after an interrupted request", () =>
@@ -5928,7 +5972,7 @@ describe("UsageService", () => {
           NodePath.basename(live).replace(/^[0-9a-f-]{36}/, deadWriter),
         );
         const deadFolders = [`${deadWriter}-1.json.Xq3fZ9`, "t3-write-Xq3fZ9"].map((name) =>
-          NodePath.join(stateDir, PREVIOUS_SCAN_CACHE_DIRECTORY_NAME, name),
+          NodePath.join(stateDir, PREVIOUS_SCAN_CACHE_DIRECTORY_NAMES[0], name),
         );
         const hourSeconds = 60 * 60;
         const pastADay = CURSOR_NOW / 1000 - 25 * hourSeconds;
@@ -9728,6 +9772,8 @@ describe("UsageService", () => {
         ...settings.providerInstances,
         [codex]: {
           driver: ProviderDriverKind.make("codex"),
+          enabled: true,
+          usageAccess: "allowed" as const,
           config: { homePath: NodePath.join(home, "codex") },
           environment: [{ name: "OPENAI_API_KEY", value, sensitive: true }],
         },

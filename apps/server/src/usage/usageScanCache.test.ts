@@ -17,10 +17,12 @@ import {
   packedRecordDecodes,
   packedRecordStats,
   packRecords,
+  PREVIOUS_SCAN_CACHE_DIRECTORY_NAMES,
   releaseRecords,
   SCAN_CACHE_PIECE_CHARS,
   scanCacheDocumentPieces,
   settleTailGroups,
+  USAGE_SCAN_CACHE_VERSION,
   type CachedFile,
   type CachedSource,
   type ScanCache,
@@ -420,29 +422,37 @@ describe("scan cache round trip", () => {
     expect(decodeScanCache(JSON.parse(encode(restored, {})), TEST_FORMAT_MAP)).toEqual(restored);
   });
 
-  it.each(["s:p:grok-4.5", "s:p:1786000000000:grok-4.5"])(
-    "re-parses v16 Grok transcripts with key %s",
-    (dedupeKey) => {
-      const original = cacheWith([
-        ["/grok/updates.jsonl", 100, [record({ provider: "grok", model: "grok-4.5", dedupeKey })]],
-      ]);
-      original.set("/grok/updates.jsonl", {
-        ...original.get("/grok/updates.jsonl")!,
-        provider: "grok",
-      });
-      const encoded = JSON.parse(encode(original));
-      const restored = decodeScanCache({ ...encoded, version: 16 }, TEST_FORMAT_MAP);
-      expect(restored.get("/grok/updates.jsonl")).toEqual({
-        ...original.get("/grok/updates.jsonl"),
-        needsReparse: true,
-        legacy: true,
-        position: { resumeOffset: 0, guardLength: 0, guardHash: 0, state: null },
-        records: [
-          record({ provider: "grok", model: "grok-4.5", dedupeKey: "s:p:1786000000000:grok-4.5" }),
-        ],
-      });
-    },
-  );
+  it("reads the store of the format before this one", () => {
+    expect(PREVIOUS_SCAN_CACHE_DIRECTORY_NAMES[0]).toBe(
+      `usage-scan-cache-v${USAGE_SCAN_CACHE_VERSION - 1}`,
+    );
+  });
+
+  // Before the 2026-12-14 upstream sync, this fork's v18 saved Grok rows without their model calls.
+  it.each([
+    [16, "s:p:grok-4.5"],
+    [16, "s:p:1786000000000:grok-4.5"],
+    [18, "s:p:1786000000000:grok-4.5"],
+  ])("re-parses v%i Grok transcripts with key %s", (version, dedupeKey) => {
+    const original = cacheWith([
+      ["/grok/updates.jsonl", 100, [record({ provider: "grok", model: "grok-4.5", dedupeKey })]],
+    ]);
+    original.set("/grok/updates.jsonl", {
+      ...original.get("/grok/updates.jsonl")!,
+      provider: "grok",
+    });
+    const encoded = JSON.parse(encode(original));
+    const restored = decodeScanCache({ ...encoded, version }, TEST_FORMAT_MAP);
+    expect(restored.get("/grok/updates.jsonl")).toEqual({
+      ...original.get("/grok/updates.jsonl"),
+      needsReparse: true,
+      legacy: true,
+      position: { resumeOffset: 0, guardLength: 0, guardHash: 0, state: null },
+      records: [
+        record({ provider: "grok", model: "grok-4.5", dedupeKey: "s:p:1786000000000:grok-4.5" }),
+      ],
+    });
+  });
 
   it("encodes a large cache in pieces of bounded size that restore the whole cache", () => {
     const cache = cacheWith(

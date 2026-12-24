@@ -17,18 +17,22 @@ import {
 } from "./usageRetentionIdentity.ts";
 import { GUARD_LENGTH, type TranscriptParsePosition } from "./usageTranscriptReader.ts";
 
-export const USAGE_SCAN_CACHE_VERSION = 18 as const;
+export const USAGE_SCAN_CACHE_VERSION = 19 as const;
 const SPEED_COMPATIBLE_SINCE_VERSION = 4;
 
 /**
- * Snapshots here are written once and never changed, so processes sharing a state directory need
- * no lock. A save holds the rows changed since its writer's last save; only a full save, which
- * holds every live row, deletes what it covers. A newer format only reads these: a running
- * writer's later saves hold just the rows they changed and need its earlier snapshots beside them.
+ * Every older format that shipped, newest first: a snapshot names the older ones it covers. Snapshots
+ * never change, so sharing processes need no lock. Only a full save deletes what it covers, and a newer
+ * format only reads these: a running writer's later saves need its earlier snapshots beside them.
  */
-export const PREVIOUS_SCAN_CACHE_DIRECTORY_NAME = "usage-scan-cache-v11";
+export const PREVIOUS_SCAN_CACHE_DIRECTORY_NAMES = [
+  "usage-scan-cache-v18",
+  "usage-scan-cache-v12",
+  "usage-scan-cache-v11",
+] as const;
 export const SCAN_CACHE_DIRECTORY_NAME = `usage-scan-cache-v${USAGE_SCAN_CACHE_VERSION}`;
 const LEGACY_SCAN_CACHE_FILE_NAMES = [
+  "usage-scan-cache-v18.json",
   "usage-scan-cache-v17.json",
   "usage-scan-cache-v16.json",
   "usage-scan-cache-v15.json",
@@ -1327,12 +1331,12 @@ export function decodeScanCache(
     }
     // Keep history for deleted rollouts, but re-parse incompatible reducer state:
     // v13 1h cache writes, v14 Codex ledgers, v15 rewound Codex counters,
-    // v17 time-keyed Grok turns, v18 Grok modelCalls for per-call context tiers.
+    // v17 time-keyed Grok turns, v19 Grok modelCalls for per-call context tiers.
     const needsReparse =
       undated ||
       entry.nr === true ||
       (entry.p === "claude" && version < 13) ||
-      (entry.p === "grok" && version < 18) ||
+      (entry.p === "grok" && version < 19) ||
       (format.state !== undefined &&
         (version < 6 ||
           (entry.p === "codex" && (version < 14 || (version < 15 && malformedCount > 0)))));
