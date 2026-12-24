@@ -86,6 +86,25 @@ describe("changedWebScenarios", () => {
     });
   });
 
+  it.each([
+    [
+      "its name is a prop",
+      '<Button aria-label={t("Send")} disabled={busy} />',
+      '<Button aria-label={t("Send")} aria-disabled={busy} />',
+    ],
+    [
+      "its name is its text",
+      '<Button onClick={send}><Icon /><span>{busy ? t("Sending") : t("Send")}</span></Button>',
+      '<Button onClick={() => send(id)}><Icon /><span>{busy ? t("Sending") : t("Send")}</span></Button>',
+    ],
+  ])("runs the scenario that names a control whose props the change edits, when %s", (_, a, b) => {
+    const page = (control: string) => `export const View = () => <div>${control}</div>;\n`;
+    expect(select({ [SETTINGS]: page(a) }, { [SETTINGS]: page(b) })).toEqual({
+      run: [{ file: OTHER, reason: 'names "Send", a control the change edits' }],
+      left: [],
+    });
+  });
+
   it("matches a label by substring and in any case only when the scenario asks for that", () => {
     const loose = "scripts/scenarios/loose.e2e.ts";
     const after = {
@@ -156,6 +175,21 @@ export const boot = () => run({ command });
       "an edit that keeps every label",
       { [SETTINGS]: view("Display name") },
       { [SETTINGS]: `${view("Display name")}// why\n` },
+    ],
+    [
+      "a control's look, layout in the source or neighbours",
+      {
+        [SETTINGS]: '<p><Button className="a" onClick={go(1, 2)}>{t("Send")}</Button><Old /></p>;',
+      },
+      {
+        [SETTINGS]:
+          '<p>\n<Button\n// why\nclassName="b"\nonClick={go(\n1,\n2,\n)}\n>\n{t("Send")}\n</Button><New id={1} /></p>;',
+      },
+    ],
+    [
+      "a control the change removes",
+      { [SETTINGS]: '<p><Button onClick={go}>{t("Send")}</Button></p>;' },
+      { [SETTINGS]: "<p />;" },
     ],
     [
       "a label moved to another file",

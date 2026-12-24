@@ -456,6 +456,58 @@ export function sourceLiteralCounts(fileName: string, text: string): Map<string,
   return counts;
 }
 
+/**
+ * How often each control occurs in one TSX file, once per text that names it, keyed by that text and
+ * the control's tag and props. Its look (`className`), formatting and comments are no part of it.
+ */
+export function namedControlCounts(
+  fileName: string,
+  text: string,
+): Map<`${string}\u0000${string}`, number> {
+  const source = ts.createSourceFile(fileName, text, ts.ScriptTarget.Latest, true);
+  const counts = new Map<`${string}\u0000${string}`, number>();
+  const isProp = (node: ts.JsxAttributeLike, matches: (name: string) => boolean) =>
+    ts.isJsxAttribute(node) && matches(node.name.getText(source));
+  const code = (node: ts.Node): string => {
+    // The formatter ends a list it breaks over lines with one more comma.
+    if (node.kind === ts.SyntaxKind.CommaToken) return "";
+    const parts = node.getChildren(source);
+    return parts.length === 0 ? node.getText(source) : parts.map(code).filter(Boolean).join(" ");
+  };
+  /** The text `node` shows, a `span`'s included, but not that of another element inside it. */
+  const collectNames = (node: ts.Node, names: Set<string>) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) return;
+    if (ts.isJsxElement(node) && node.openingElement.tagName.getText(source) !== "span") return;
+    if (ts.isStringLiteralLike(node)) names.add(node.text);
+    if (ts.isJsxText(node)) names.add(node.getText(source).replace(/\s+/g, " ").trim());
+    ts.forEachChild(node, (child) => collectNames(child, names));
+  };
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      const props = node.attributes.properties;
+      const names = new Set<string>();
+      for (const prop of props) {
+        if (isProp(prop, (name) => JSX_TEXT_PROPS.has(name))) collectNames(prop, names);
+      }
+      if (ts.isJsxElement(node.parent)) {
+        for (const child of node.parent.children) collectNames(child, names);
+      }
+      names.delete("");
+      const control = [
+        node.tagName.getText(source),
+        ...props.filter((prop) => !isProp(prop, (name) => name === "className")).map(code),
+      ].join(" ");
+      for (const name of names) {
+        const key = `${name}\u0000${control}` as const;
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  return counts;
+}
+
 /** Exact string literals and trimmed JSX text in one TypeScript/TSX file (never comments). */
 export function sourceStringLiterals(fileName: string, text: string): Set<string> {
   return new Set(sourceLiteralCounts(fileName, text).keys());
