@@ -407,6 +407,16 @@ describe("workspace space policy", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("gives a test without a disk of its own the same space on every host", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { bavail, bsize } = yield* Effect.flatMap(HostResources.WorkspaceStatFs, (read) =>
+        Effect.promise(() => read(path.resolve("."))),
+      );
+      assert.equal(bavail * bsize, 1024 * GiB);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("uses live volume measurements without importing the cleanup threshold", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
