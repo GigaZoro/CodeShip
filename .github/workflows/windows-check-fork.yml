@@ -43,7 +43,7 @@ jobs:
   check:
     name: Windows ${{ matrix.part }}
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         part: [checks, 1/8, 2/8, 3/8, 4/8, 5/8, 6/8, 7/8, 8/8]
     if: github.repository != 'pingdotgg/t3code'
