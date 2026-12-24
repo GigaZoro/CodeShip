@@ -107,7 +107,10 @@ export const readQuotaRuns = Effect.fn("AutoQuotaHistory.readQuotaRuns")(functio
   if (!aliases.length) return [];
   const sql = yield* SqlClient.SqlClient;
   return yield* sql<QuotaRunRow>`SELECT r.run_id, r.provider_instance_id AS account,
-    r.requested_at AS requested, r.completed_at AS completed, r.status,
+    r.requested_at AS requested,
+    -- A rollback puts its own status and time on the run. The last attempt keeps how the job ended.
+    COALESCE(last.status, r.status) AS status,
+    COALESCE(json_extract(last.payload_json, '$.completedAt'), r.completed_at) AS completed,
     t.deleted_at, a.attempt_id,
     CASE WHEN a.provider_instance_id = r.provider_instance_id AND a.thread_id = r.thread_id
       AND json_extract(a.payload_json, '$.quotaCalibrationBinding') IS NOT NULL
@@ -133,6 +136,9 @@ export const readQuotaRuns = Effect.fn("AutoQuotaHistory.readQuotaRuns")(functio
     FROM orchestration_v2_projection_runs r
     JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
     LEFT JOIN orchestration_v2_projection_run_attempts a ON a.run_id = r.run_id
+    LEFT JOIN orchestration_v2_projection_run_attempts last ON r.status = 'rolled_back'
+      AND last.run_id = r.run_id AND last.attempt_ordinal = (
+        SELECT MAX(attempt_ordinal) FROM orchestration_v2_projection_run_attempts WHERE run_id = r.run_id)
     LEFT JOIN orchestration_v2_projection_provider_turns p ON p.run_attempt_id = a.attempt_id
     WHERE r.provider_instance_id IN ${sql.in(aliases)} AND
       (r.completed_at IS NULL OR r.completed_at >= ${since})

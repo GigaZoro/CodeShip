@@ -35,7 +35,7 @@ export interface QuotaRow {
   readonly provider: number;
   /** Jobs Auto gave its account in the last hour. */
   readonly starts: number;
-  /** The last of those jobs to be given and finished has failed. */
+  /** The newest result of Auto's jobs here in the last hour, a refused start included, is a failure. */
   readonly lastJobFailed: boolean;
   readonly last: number | null;
   readonly tie: number;

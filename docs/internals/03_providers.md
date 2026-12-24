@@ -189,7 +189,8 @@ so its readings stay good and the reset order would send it every job. A refused
 failure even though its run moved: the run then names the account it moved to, and only
 `autoRouteRefusals` still names the one that refused. Anything that judges an account by its past
 jobs must read both. Date a refusal only by its own `refusedAt`: a running job can get a new
-decision hours later, so no other time on the run says when an account refused.
+decision hours later, so no other time on the run says when an account refused. A rollback replaces
+the run's status and end with its own, so take both from the run's last attempt.
 
 Save the provider's original measurement in quota history. Repeated events for a different meter
 must never extend a reset or hold.

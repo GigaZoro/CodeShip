@@ -1679,7 +1679,7 @@ const saveClaudeRun = Effect.fn(function* (
   yield* sql`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,completed_at,payload_json)
     VALUES (${id},'thread',${-run.startedAt},'claudeAgent',${selection.instanceId},${status},${started},${ended},${payload})`;
   yield* sql`INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
-    VALUES (${id},'thread',${id},1,${id},'claudeAgent',${id},${status},'{}')`;
+    VALUES (${id},'thread',${id},1,${id},'claudeAgent',${id},${status},${JSON.stringify({ completedAt: ended })})`;
   if (run.turn === false) return;
   yield* sql`INSERT INTO orchestration_v2_projection_provider_turns(provider_turn_id,thread_id,provider_thread_id,node_id,run_attempt_id,ordinal,status,started_at,completed_at,payload_json)
     VALUES (${id},'thread',${id},${id},${id},1,${status},${started},${ended},'{}')`;
@@ -1785,6 +1785,49 @@ it.effect.each([36, 20])(
       yield* save({ id: "stopped", status: "cancelled", startedAt: -8, endedAt: -7, turn: false });
       expect(yield* pick).toBe("later");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("judges a Claude account by how its last job ended, also after a rollback", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql`INSERT INTO orchestration_v2_projection_threads(thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      VALUES ('thread','local','test','claudeAgent','full-access','default','today','today','{}')`;
+    const context = contextOf(
+      yield* streamedClaudeAccounts({
+        soon: { used: 60, resetHours: 20 },
+        later: { used: 20, resetHours: 100 },
+      }),
+    );
+    const [soon] = autoQuotaCapacities(context);
+    const pick = chooseQuotaDestination(context, "interactive").pipe(
+      Effect.map((chosen) =>
+        chosen.kind === "selected" ? chosen.decision.selection.instanceId : chosen.kind,
+      ),
+    );
+    const save = (id: string, status: string, endedAt: number) =>
+      saveClaudeRun(soon!, { id, status, startedAt: endedAt - 1, endedAt });
+    const rollBack = (id: string) =>
+      sql`UPDATE orchestration_v2_projection_runs SET status = 'rolled_back', completed_at = ${time(-5)} WHERE run_id = ${id}`;
+    // Rolled back minutes ago, but it failed over an hour ago.
+    yield* save("old-failure", "failed", -80);
+    yield* rollBack("old-failure");
+    expect(yield* pick).toBe("soon");
+    yield* save("failure", "failed", -40);
+    expect(yield* pick).toBe("later");
+    yield* rollBack("failure");
+    expect(yield* pick).toBe("later");
+    yield* save("works", "completed", -30);
+    expect(yield* pick).toBe("soon");
+    yield* rollBack("works");
+    expect(yield* pick).toBe("soon");
+    // A job that was tried again ended as its last try did.
+    yield* save("retried", "superseded", -20);
+    yield* sql`INSERT INTO orchestration_v2_projection_run_attempts(attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+      VALUES ('second-try','thread','retried',2,'retried','claudeAgent','retried','failed',${JSON.stringify({ completedAt: time(-15) })})`;
+    yield* rollBack("retried");
+    expect(yield* pick).toBe("later");
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
 it.effect.each<[string, ClaudeReading]>([

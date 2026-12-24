@@ -39,6 +39,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
@@ -1183,6 +1184,11 @@ layer("ProviderEventIngestorV2", (it) => {
         ],
       });
 
+      const attempts = projectionStore
+        .getThreadProjection(threadId)
+        .pipe(Effect.map((projection) => projection.attempts));
+      const ended = yield* attempts;
+      yield* TestClock.adjust("1 minute");
       yield* ingestor.ingestNormalized({
         providerSessionId,
         providerInstanceId: modelSelection.instanceId,
@@ -1227,6 +1233,9 @@ layer("ProviderEventIngestorV2", (it) => {
         runIds.map((runId) => projection.runs.find((run) => run.id === runId)?.status),
         ["completed", "completed", "rolled_back", "rolled_back", "running"],
       );
+      // Auto judges an account by how its jobs ended, which only the attempts still say.
+      assert.lengthOf(ended, 5);
+      assert.deepEqual(yield* attempts, ended);
       assert.deepEqual(
         runIds.map((runId) => projection.nodes.find((node) => node.runId === runId)?.status),
         ["completed", "completed", "rolled_back", "rolled_back", "running"],
