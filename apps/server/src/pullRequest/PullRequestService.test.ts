@@ -391,6 +391,7 @@ it.effect(
       const identities: Record<string, ReturnType<typeof identityOf>> = {
         "/ws/web": identityOf("acme/web"),
         "/ws/api": identityOf("acme/api"),
+        "/api": identityOf("acme/api"),
       };
       const detailCwds: Array<string> = [];
       const service = yield* makeService({
