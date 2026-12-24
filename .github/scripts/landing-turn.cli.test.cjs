@@ -282,6 +282,43 @@ test("a landing without space for its writes ends before taking a turn", async (
   }
 });
 
+test("a landing from a partial clone that lacks file versions reserves its space without them", async (t) => {
+  const { root, origin, git, clone, commit } = setup();
+  try {
+    git(origin, "config", "uploadpack.allowFilter", "true");
+    const seed = clone("history");
+    commit(seed, "elsewhere.txt");
+    git(seed, "push", "-q", "origin", "HEAD:main");
+    const lander = path.join(root, "lander");
+    const url = pathToFileURL(origin).href;
+    git(root, "clone", "-q", "--filter=blob:none", "--no-checkout", url, lander);
+    git(lander, "sparse-checkout", "set", "--no-cone", "/*", "!/elsewhere.txt");
+    git(lander, "checkout", "-q", "main");
+    commit(lander, "change.txt");
+    // The file itself, without its version in the clone: Git then no longer counts it as left out.
+    fs.copyFileSync(path.join(seed, "elsewhere.txt"), path.join(lander, "elsewhere.txt"));
+    const sizes = spawnSync(
+      "git",
+      ["-C", lander, "ls-tree", "-r", "--format=%(objectsize)", "HEAD"],
+      {
+        env: { ...process.env, GIT_NO_LAZY_FETCH: "1" },
+      },
+    );
+    assert.notEqual(sizes.status, 0, "the clone lacks a file version of its own commit");
+    const output = [];
+    for (const method of ["error", "log"])
+      t.mock.method(console, method, (line) => output.push(line));
+
+    const statfs = () => ({ bavail: 50 * 1024 ** 2, bsize: 1024 });
+    const code = await main(["land", "--local"], { cwd: lander, statfs, check: () => true });
+
+    assert.equal(code, 0, output.join("\n"));
+    assert.equal(git(origin, "rev-parse", "main"), git(lander, "rev-parse", "HEAD"));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("`push` reports the commit it names as landed only once main holds it", async (t) => {
   const { root, origin, git, clone, commit } = setup();
   try {
