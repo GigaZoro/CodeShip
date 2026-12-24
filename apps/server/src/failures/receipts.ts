@@ -35,9 +35,29 @@ interface LocalRow {
   recovered: string | null;
 }
 
+const TOOL_ITEMS = new Set([
+  "command_execution",
+  "dynamic_tool",
+  "file_change",
+  "file_search",
+  "web_search",
+  "mcp_tool_call",
+  "subagent",
+]);
+
 function category(row: LocalRow, effortRefusal: boolean) {
   if (row.recovered) return row.recovered === "usage_limit" ? "rotation" : row.class;
   if (row.class === "tool_not_executed") return "metric";
+  // An unexplained tool call or background command belongs to the chat that saw it. Exported as a cause, each
+  // attempt would be its own.
+  if (
+    row.class === "command_failed" ||
+    (row.class === "turn_failed" &&
+      TOOL_ITEMS.has(row.stage) &&
+      row.code == null &&
+      row.masked_template === "[masked]")
+  )
+    return "metric";
   if (effortRefusal || row.code === "option_not_supported") return "contract";
   if (row.code === "mcp_is_error") return "mcp";
   if (row.class === "required_operation_failed")
@@ -118,8 +138,7 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
     const input = {
       component: refusal ? "delegation" : row.producer,
       operation: refusal ? "delegate_task" : row.stage,
-      // An exit status alone is not a shared cause across unrelated commands.
-      code: row.class === "command_failed" ? local("command", row.cause_id) : row.code,
+      code: row.code,
       catalogAdvertised:
         row.advertised === "true" ? true : row.advertised === "false" ? false : null,
       message,
@@ -132,7 +151,8 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       time: row.occurred_at,
       evidence: row.attempt_id,
     };
-    // Opaque fallback keys stay unique even when masking removes every useful character.
+    // A failure with no code or usable text is one cause per component, operation and class, never per attempt.
+    // A recovery keys on the class of the failure it recovered, so it shares that failure's cause.
     const exported =
       exportFailure(
         input,
@@ -143,7 +163,7 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       ) ??
       exportFailure({
         ...input,
-        code: digest("unknown", row.cause_id),
+        code: digest("unknown", row.recovered ?? row.class),
         message: null,
       });
     if (!exported) {
