@@ -1922,7 +1922,7 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
     }).pipe(Effect.provide(layerGuardWithStore)),
   );
 
-  it.effect("starts a turn whose archived dependencies were damaged", () =>
+  it.effect("asks for setup, once, when the archived dependencies were damaged", () =>
     Effect.gen(function* () {
       const root = makeRepo();
       const { worktreesDir } = yield* ServerConfig.ServerConfig;
@@ -1933,12 +1933,16 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
       NodeFS.rmSync(NodePath.join(folder, "receipt.json"));
       const guard = yield* WorkspaceGuard.WorkspaceGuard;
 
-      const outcome = yield* guard.ensure(threadAt(worktreePath, "feat/damaged-restore"), {
-        entryPoint: "turn-start",
-      });
+      const thread = threadAt(worktreePath, "feat/damaged-restore");
 
-      assert.strictEqual(outcome._tag, "live");
+      const outcome = yield* guard.ensure(thread, { entryPoint: "turn-start" });
+
       assert.isFalse(NodeFS.existsSync(folder));
+      // Turn start runs the project's setup for a recovered checkout.
+      assert.strictEqual(outcome._tag, "recovered");
+      assert.strictEqual(outcome._tag === "recovered" && outcome.notice, undefined);
+      const again = yield* guard.ensure(thread, { entryPoint: "turn-start" });
+      assert.strictEqual(again._tag, "live");
     }).pipe(Effect.provide(layerGuardWithStore)),
   );
 

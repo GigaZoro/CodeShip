@@ -683,6 +683,36 @@ const lockOfflineInstall = async (folder: string, create = false) => {
   }
 };
 
+const isPermissionError = (error: unknown) =>
+  ["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "");
+
+const unlockFolders = async (folder: string): Promise<void> => {
+  await NodeFSP.chmod(folder, 0o700);
+  for (const entry of await NodeFSP.readdir(folder, { withFileTypes: true }))
+    if (entry.isDirectory()) await unlockFolders(NodePath.join(folder, entry.name));
+};
+
+// Nothing can be deleted from a folder its owner cannot write to, and a package may ship one.
+const removeInstallCopy = async (copy: string) => {
+  try {
+    await NodeFSP.rm(copy, { recursive: true, force: true });
+  } catch (error) {
+    // Changing the permissions of a link would change the folder it leads to.
+    if (!isPermissionError(error) || !(await NodeFSP.lstat(copy)).isDirectory()) throw error;
+    await unlockFolders(copy);
+    await NodeFSP.rm(copy, { recursive: true, force: true });
+  }
+};
+
+// A leftover only takes up disk, so it must not stop the turn that found it. Each entry tries again.
+const removeLeftover = async (leftover: string) => {
+  try {
+    await removeInstallCopy(leftover);
+  } catch (error) {
+    process.stderr.write(`Could not delete unused dependencies at ${leftover}: ${String(error)}\n`);
+  }
+};
+
 const sweepAbandonedIdleStaging = async (admin: string) => {
   const entries = (await NodeFSP.readdir(admin).catch(missingSetupPath)) ?? [];
   for (const name of entries) {
@@ -698,7 +728,8 @@ const sweepAbandonedIdleStaging = async (admin: string) => {
     }
     // The lock is the first file in a stage, so other files without it are a half-finished deletion.
     let lock: NodeSqlite.DatabaseSync | undefined;
-    if (contents.includes(lockName)) {
+    const lockFile = await NodeFSP.lstat(NodePath.join(stage, lockName)).catch(missingSetupPath);
+    if (lockFile?.isFile()) {
       try {
         lock = await lockOfflineInstall(stage);
       } catch {
@@ -707,7 +738,7 @@ const sweepAbandonedIdleStaging = async (admin: string) => {
       }
     }
     try {
-      await NodeFSP.rm(stage, { recursive: true, force: true });
+      await removeLeftover(stage);
     } finally {
       lock?.close();
     }
@@ -715,11 +746,13 @@ const sweepAbandonedIdleStaging = async (admin: string) => {
 };
 
 // Dying while deleting the folder in place would leave an archive that no later entry can explain.
+// Safe to repeat: a folder that is gone was discarded on an earlier attempt.
 const discardIdleFolder = async (admin: string, folder: string) => {
+  if (!(await hasSetupEntry(folder))) return;
   const discarded = NodePath.join(admin, `${idleStagePrefix}${NodeCrypto.randomUUID()}`);
   await NodeFSP.rename(folder, discarded);
   await syncSetupPath(admin);
-  await NodeFSP.rm(discarded, { recursive: true, force: true });
+  await removeLeftover(discarded);
 };
 
 // @effect-diagnostics-next-line extendsNativeError:off - runs before workspace dependencies are installed without an Effect runtime.
@@ -756,14 +789,14 @@ const clearSetupTarget = async (root: string, name: string) => {
   if (!stat.isDirectory()) return false;
   const entries = await NodeFSP.readdir(target);
   if (!entries.every(isSetupCache)) return false;
-  for (const entry of entries)
-    await NodeFSP.rm(NodePath.join(target, entry), { recursive: true, force: true });
   try {
+    for (const entry of entries) await removeInstallCopy(NodePath.join(target, entry));
     await NodeFSP.rmdir(target);
     return true;
   } catch (error) {
-    // Something else arrived since the listing.
-    if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY") return false;
+    // Something else arrived since the listing, or a person has to move it.
+    if ((error as NodeJS.ErrnoException).code === "ENOTEMPTY" || isPermissionError(error))
+      return false;
     throw error;
   }
 };
@@ -797,11 +830,11 @@ const reconcileLockedIdleFolder = async (
     await discardIdleFolder(admin, folder);
     return "removed";
   }
-  await NodeFSP.rm(trial, { recursive: true, force: true });
+  await discardIdleFolder(admin, trial);
   if (!journal) return "present";
   const detached = NodePath.join(admin, `${idleName}-original`);
   if (journal.phase === "removing-original") {
-    await NodeFSP.rm(detached, { recursive: true, force: true });
+    await discardIdleFolder(admin, detached);
     await NodeFSP.rm(NodePath.join(folder, journalName));
     await syncSetupPath(folder);
     return "present";
@@ -811,7 +844,7 @@ const reconcileLockedIdleFolder = async (
     if (!stat.isDirectory() || (stat.mode & 0o077) !== 0)
       throw new Error("Unverified offline setup backup");
     await putBackInstall(detached, worktree, journal.names);
-    await NodeFSP.rm(detached, { recursive: true, force: true });
+    await discardIdleFolder(admin, detached);
   }
   await discardIdleFolder(admin, folder);
   return "removed";
@@ -914,6 +947,9 @@ export const releaseIdleInstall = async (
   await reconcileIdleInstall(projectRoot, worktree);
   const folder = NodePath.join(ctx.admin, idleName);
   if (await hasSetupEntry(folder)) return false;
+  // Every sweep would add a copy next to a leftover that cannot be deleted.
+  if ((await NodeFSP.readdir(ctx.admin)).some((name) => name.startsWith(idleStagePrefix)))
+    return false;
   const proof = await readSetupProof(ctx.admin, projectRoot, worktree);
   if (
     !proof ||
@@ -955,11 +991,12 @@ export const releaseIdleInstall = async (
     if (Number(archiveStamp.blocks) * 512 + 4096 >= 0.8 * copy.uniqueBytes) return false;
     const hash = await archiveDigest(stagingArchive);
     if (hash === null) return false;
-    await NodeFSP.mkdir(trial);
+    await NodeFSP.mkdir(trial, { mode: 0o700 });
     await archiveStep(trial, ["-xpf", stagingArchive], signal);
     if ((await inspectInstallCopy(trial, proof, signal, false))?.digest !== copy.digest)
       return false;
-    await NodeFSP.rm(trial, { recursive: true });
+    // What cannot be deleted here could not be deleted from the checkout either.
+    await removeInstallCopy(trial);
     const receipt: IdleReceipt = {
       v: 1,
       digest: copy.digest,
@@ -1010,7 +1047,7 @@ export const releaseIdleInstall = async (
     try {
       // The journal says whether the release is finished here or undone.
       if (published) await reconcileLockedIdleFolder(ctx.admin, worktree, folder);
-      else await NodeFSP.rm(staging, { recursive: true, force: true });
+      else await removeLeftover(staging);
     } finally {
       lock.close();
     }
@@ -1018,8 +1055,8 @@ export const releaseIdleInstall = async (
 };
 
 /**
- * Null when nothing is archived. False when the archive was damaged: it is gone, and setup installs
- * the dependencies again as if they had been deleted.
+ * Null when nothing is archived. False when the archive was damaged: it is gone, and the caller has
+ * to run setup, which installs the dependencies again.
  */
 export const restoreIdleInstall = async (projectRoot: string, worktree: string) =>
   withIdleInstall(projectRoot, worktree, async (admin, folder) => {
@@ -1039,7 +1076,7 @@ export const restoreIdleInstall = async (projectRoot: string, worktree: string) 
 
     const trial = NodePath.join(folder, trialName);
     try {
-      await NodeFSP.mkdir(trial);
+      await NodeFSP.mkdir(trial, { mode: 0o700 });
       await archiveStep(trial, ["-xpf", archive], signal);
       if ((await inspectInstallCopy(trial, proof, signal, false))?.digest !== receipt.digest) {
         await discardIdleFolder(admin, folder);
@@ -1049,8 +1086,7 @@ export const restoreIdleInstall = async (projectRoot: string, worktree: string) 
       await writeIdleJournal(folder, { v: 1, phase: "restoring", next });
     } catch (error) {
       // Once journaled, the unpacked copy is the install. Before that it only takes up the disk.
-      if (!(await hasSetupEntry(NodePath.join(folder, journalName))))
-        await NodeFSP.rm(trial, { recursive: true, force: true });
+      if (!(await hasSetupEntry(NodePath.join(folder, journalName)))) await removeLeftover(trial);
       throw error;
     }
     await reconcileLockedIdleFolder(admin, worktree, folder);
