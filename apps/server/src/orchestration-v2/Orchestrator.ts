@@ -535,7 +535,7 @@ export class OrchestratorReviewRunningError extends Schema.TaggedError<Orchestra
   { commandId: CommandId, threadId: ThreadId },
 ) {
   override get message(): string {
-    return "This review is still open and takes no messages, because one would void its verdict. To add or correct something, cancel this review and start a new one.";
+    return "This review is still open and takes no messages or answers, because one would void its verdict. To add or correct something, cancel this review and start a new one.";
   }
 }
 
@@ -11039,15 +11039,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: command.threadId,
       });
     }
-    if (
-      command.creationSource !== "server" &&
-      command.creationSource !== "provider" &&
-      (yield* hasOpenReview(thread))
-    )
-      return yield* new OrchestratorReviewRunningError({
-        commandId: command.commandId,
-        threadId: command.threadId,
-      });
+    if (command.creationSource !== "server" && command.creationSource !== "provider")
+      yield* refuseDuringOpenReview(command.commandId, thread);
     return thread;
   });
 
@@ -11094,6 +11087,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (opening === undefined || !(yield* isPinnedReviewRun(thread, opening))) return false;
     // A remote review's task is on the machine that asked, so here only its run says it is open.
     return !isRemoteReview || opening.status === "queued" || isActiveRun(opening);
+  });
+
+  const refuseDuringOpenReview = Effect.fnUntraced(function* (
+    commandId: CommandId,
+    thread: OrchestrationV2AppThread,
+  ) {
+    if (yield* hasOpenReview(thread))
+      return yield* new OrchestratorReviewRunningError({ commandId, threadId: thread.id });
   });
 
   /* dispatchMessage owns the span; this creates the run in whichever branch fits the thread. */
@@ -23108,6 +23109,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         break;
       }
       case "runtime-request.respond":
+        // Accepting, declining or cancelling adds no text to the review, so only a reply is refused.
+        if (
+          command.answers !== undefined ||
+          command.feedback !== undefined ||
+          command.attachmentsByQuestionId !== undefined
+        ) {
+          yield* refuseDuringOpenReview(
+            command.commandId,
+            yield* projectionStore
+              .getThread(command.threadId)
+              .pipe(
+                Effect.mapError(
+                  (cause) => new OrchestratorProjectionError({ threadId: command.threadId, cause }),
+                ),
+              ),
+          );
+        }
         yield* dispatchRuntimeRequestRespond(command, events, effects);
         break;
       case "thread.user-input.dismiss":
