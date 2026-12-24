@@ -3444,7 +3444,9 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
           let wake = yield* requests.take;
           while (wake.threadId !== threadId) wake = yield* requests.take;
           const delivery = wake.delegatedCompletion!;
-          assert.equal((yield* orchestrator.getThreadShell(threadId))?.status, "completed");
+          const shell = yield* orchestrator.getThreadShell(threadId);
+          assert.equal(shell?.status, "completed");
+          assert.isTrue(threadWorkHoldsCompletion(shell!));
           const held = yield* roster;
           yield* orchestrator.dispatch({
             type: "message.dispatch",
