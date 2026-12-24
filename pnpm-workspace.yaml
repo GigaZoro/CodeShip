@@ -278,6 +278,8 @@ patchedDependencies:
   # host pid, which a Windows tree stop starts from.
   "@muse-code/sdk@1.4.6": patches/@muse-code__sdk@1.4.6.patch
   app-builder-lib@26.16.1: patches/app-builder-lib@26.16.1.patch
+  # A macOS release waits about 170 s, not 12 s, for a busy disk image to eject before it fails.
+  dmg-builder@26.16.1: patches/dmg-builder@26.16.1.patch
   # The spawner takes an injected spawn function so Windows launches can run on worker threads
   # (apps/server/src/process/SpawnWorker.ts). On Windows its kill ends only the leader: taskkill /T
   # ends descendants by pid from a snapshot and can end a program that took a pid meanwhile;

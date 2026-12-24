@@ -27,6 +27,7 @@ const PACKAGING_PREFIXES = [
   "apps/desktop/resources/",
   "patches/app-builder-lib",
   "patches/builder-util",
+  "patches/dmg-builder",
   "patches/electron-builder",
 ];
 const LOCKFILE = "pnpm-lock.yaml";

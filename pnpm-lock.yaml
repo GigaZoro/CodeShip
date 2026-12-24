@@ -383,6 +383,7 @@ patchedDependencies:
   alchemy@2.0.0-beta.85: 07cc8c7e14b3b9af143ddd40a059f117c27e55139fbf20bd5dde2eb30509cedd
   app-builder-lib@26.16.1: 0fbe9ae51783f5768ebe197d12d1fdb7d477a08c92e5db2f6356bcce62613c53
   dbus-next@0.10.2: cfff57561b0ee59b5addb3b2e6c6f20906e967507a530ab67e8db8108e520ba4
+  dmg-builder@26.16.1: 042624e90acc3fca444cb9092bf2a2e311a33294a81664741d699e00af691670
   effect@4.1.5: 14a7acd734809d8dddbf2c19c4ec01fdd2ffae60a612de42b5ed29860216052a
   electron-updater@6.8.9: 91b5648a7eed42761523ef542ebb7e548b037eda41d66533c8152ac65ac72155
   expo-audio@58.0.12: ba2ac6874680097b41e03051641696887cc84e875ca157075aa7aeb33e200cb2
@@ -17856,7 +17857,7 @@ snapshots:
       chromium-pickle-js: 0.2.0
       ci-info: 4.3.1
       debug: 4.4.3(supports-color@8.1.1)
-      dmg-builder: 26.16.1(electron-builder-squirrel-windows@26.16.1)(supports-color@8.1.1)
+      dmg-builder: 26.16.1(patch_hash=042624e90acc3fca444cb9092bf2a2e311a33294a81664741d699e00af691670)(electron-builder-squirrel-windows@26.16.1)(supports-color@8.1.1)
       dotenv: 16.6.1
       dotenv-expand: 11.0.7
       ejs: 3.1.10
@@ -18698,7 +18699,7 @@ snapshots:
       minimatch: 3.1.5
       p-limit: 3.1.0
 
-  dmg-builder@26.16.1(electron-builder-squirrel-windows@26.16.1)(supports-color@8.1.1):
+  dmg-builder@26.16.1(patch_hash=042624e90acc3fca444cb9092bf2a2e311a33294a81664741d699e00af691670)(electron-builder-squirrel-windows@26.16.1)(supports-color@8.1.1):
     dependencies:
       app-builder-lib: 26.16.1(patch_hash=0fbe9ae51783f5768ebe197d12d1fdb7d477a08c92e5db2f6356bcce62613c53)(dmg-builder@26.16.1)(electron-builder-squirrel-windows@26.16.1)(supports-color@8.1.1)
       builder-util: 26.16.0(supports-color@8.1.1)
@@ -18821,7 +18822,7 @@ snapshots:
       builder-util-runtime: 9.7.0(supports-color@8.1.1)
       chalk: 4.1.2
       ci-info: 4.4.0
-      dmg-builder: 26.16.1(electron-builder-squirrel-windows@26.16.1)(supports-color@8.1.1)
+      dmg-builder: 26.16.1(patch_hash=042624e90acc3fca444cb9092bf2a2e311a33294a81664741d699e00af691670)(electron-builder-squirrel-windows@26.16.1)(supports-color@8.1.1)
       fs-extra: 10.1.0
       lazy-val: 1.0.5
       simple-update-notifier: 2.0.0
