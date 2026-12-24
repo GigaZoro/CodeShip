@@ -401,6 +401,7 @@ it.layer(layerTest)("Git repository status", (it) => {
     run("switch", "main"),
     landAll,
   ];
+  const sameTitle = [write({ "dep.txt": "new\n" }), run("commit", "--amend", "-m", "code.py")];
   const landOn = (branch: string) => [
     run("switch", "-c", branch),
     write({ [`${branch}.txt`]: "own\n" }),
@@ -413,9 +414,19 @@ it.layer(layerTest)("Git repository status", (it) => {
     ["reverted, then that revert reverted", 0, [land, revert, revert, edit]],
     ["reverted, with its revert undone and redone", 1, [land, revert, revert, revert, edit]],
     [
+      "reverted, with its revert undone and redone twice",
+      1,
+      [land, revert, revert, revert, revert, revert, edit],
+    ],
+    [
       "reverted again after that revert was reverted",
       1,
       [land, revert, revert, run("revert", "--no-edit", "HEAD~2"), edit],
+    ],
+    [
+      "reverted, reapplied, reverted and landed again, then that reapply reverted",
+      1,
+      [land, revert, revert, revert, land, run("revert", "--no-edit", "HEAD~2"), edit],
     ],
     [
       "reverted after its file was renamed",
@@ -473,14 +484,56 @@ it.layer(layerTest)("Git repository status", (it) => {
       [land, run("rm", "code.py"), run("commit", "-m", 'revert: "code.py" (#12) (#13)')],
     ],
     [
-      "reverted by title, then reapplied by title",
-      0,
+      "reverted by title, then reapplied by a title other commits can share",
+      1,
       [
         land,
         run("rm", "code.py"),
         run("commit", "-m", 'Revert "code.py (#12)" (#13)'),
         edit,
         run("commit", "--allow-empty", "-m", 'Reapply "code.py (#12)" (#14)'),
+      ],
+    ],
+    [
+      "reverted, then an older revert of the same title reverted",
+      1,
+      [
+        ...sameTitle,
+        revert,
+        run("switch", "-C", "feature"),
+        write({ "code.py": codeReturning("    return 2") }),
+        run("switch", "main"),
+        write({ "more.txt": "more\n" }),
+        land,
+        revert,
+        run("revert", "--no-edit", "HEAD~3"),
+      ],
+    ],
+    [
+      "reverted, then another commit of the same title reapplied by title",
+      1,
+      [
+        ...sameTitle,
+        revert,
+        land,
+        revert,
+        write({ "dep.txt": "new\n" }),
+        run("commit", "--amend", "-m", 'Reapply "code.py" (#7)'),
+      ],
+    ],
+    // Main never says which "code.py" went, and holding finished work is the safe mistake.
+    [
+      "kept, while an older commit of the same title is reverted",
+      1,
+      [
+        ...sameTitle,
+        run("switch", "-C", "feature"),
+        write({ "code.py": codeReturning("    return 2") }),
+        run("switch", "main"),
+        write({ "more.txt": "more\n" }),
+        land,
+        run("revert", "--no-edit", "HEAD~2"),
+        edit,
       ],
     ],
     [

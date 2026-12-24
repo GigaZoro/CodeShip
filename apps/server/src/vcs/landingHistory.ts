@@ -49,10 +49,7 @@ const titleOf = (message: string) =>
     .replace(/^revert:? "(.*)"$/i, 'Revert "$1"')
     .replace(/^Reapply "(.*)"$/, 'Revert "Revert "$1""');
 
-/**
- * Finds which of `copies` still stand in `history` (parents first): those no revert undid, and those
- * that landed after every revert that undid a copy of the same commit.
- */
+/** Finds the `copies` in `history` (parents first) whose work no revert took back after they landed. */
 export const findStandingCopies = (
   history: ReadonlyArray<ListedCommit>,
   copies: ReadonlyArray<LandedCopy>,
@@ -73,7 +70,7 @@ export const findStandingCopies = (
   const titles = history.map(({ message }) => titleOf(message));
 
   // What a revert removed, one set for each commit it names.
-  const removedBy = (message: string, at: number): ReadonlyArray<ReadonlySet<string>> => {
+  const removedBy = (message: string, at: number) => {
     const byId = [...message.matchAll(REVERTED)].flatMap(([, name = "", kept]) => {
       const undone = named(name);
       if (undone !== undefined)
@@ -85,32 +82,42 @@ export const findStandingCopies = (
       const landed = copies.filter(({ commit }) => commit.sha.startsWith(name));
       return landed.length === 0 ? [] : [new Set(landed.map(({ copy }) => copy.sha))];
     });
-    if (byId.length > 0) return byId;
+    if (byId.length > 0) return byId.map((removed) => ({ removed, isGuess: false }));
     // A squash drops the id, and a rebase leaves it naming a commit the base never got.
     const title = /^Revert "(.*)"$/.exec(titles[at]!)?.[1];
     if (title === undefined) return [];
     const reverted = titleOf(title);
-    return [
-      new Set(history.slice(0, at).flatMap(({ sha }, i) => (titles[i] === reverted ? [sha] : []))),
-    ];
+    const removed = history.slice(0, at).filter((_, i) => titles[i] === reverted);
+    return [{ removed: new Set(removed.map(({ sha }) => sha)), isGuess: true }];
   };
   // A revert the branch made itself landed with the rest of its work.
   const own = new Set(copies.map(({ copy }) => copy.sha));
   const reverts = history.flatMap(({ sha, message }, at) =>
-    own.has(sha) ? [] : removedBy(message, at).map((removed) => ({ sha, at, removed })),
+    own.has(sha) ? [] : removedBy(message, at).map((undone) => ({ sha, ...undone })),
   );
-  const isInForce = (revert: (typeof reverts)[number]): boolean =>
-    !reverts.some(
-      (later) => later.at > revert.at && later.removed.has(revert.sha) && isInForce(later),
-    );
-  const inForce = reverts.filter(isInForce);
-
+  // Other commits can share a title, so a match by title may keep work counted but never clears it.
+  const isUndone = (sha: string) =>
+    reverts.some(({ removed, isGuess }) => !isGuess && removed.has(sha));
+  // Reverting a copy takes its work back, reverting that revert restores it, and so on.
+  const takingBack = (commit: ListedCommit) => {
+    const present = new Set(copies.flatMap((it) => (it.commit === commit ? [it.copy.sha] : [])));
+    const absent = new Set<string>();
+    return reverts.filter(({ sha, removed }) => {
+      const takesBack = !removed.isDisjointFrom(present);
+      if (!removed.isDisjointFrom(absent)) present.add(sha);
+      if (takesBack) absent.add(sha);
+      return takesBack;
+    });
+  };
+  const landed = new Set(copies.map(({ commit }) => commit));
+  const against = new Map(
+    Array.from(landed, (commit) => [
+      commit,
+      takingBack(commit).filter(({ sha }) => !isUndone(sha)),
+    ]),
+  );
   return copies.filter(({ commit, copy }) => {
-    const against = inForce.filter(({ removed }) =>
-      copies.some((other) => other.commit === commit && removed.has(other.copy.sha)),
-    );
-    if (against.length === 0) return true;
     const before = upTo(copy.sha);
-    return against.every(({ sha }) => before.has(sha));
+    return against.get(commit)!.every(({ sha }) => before.has(sha));
   });
 };
