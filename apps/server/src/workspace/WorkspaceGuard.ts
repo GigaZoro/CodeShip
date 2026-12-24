@@ -617,33 +617,23 @@ export const makePrepareTerminalLaunch = Effect.fn("WorkspaceGuard.makePrepareTe
         );
       const exists = (target: string) =>
         fileSystem.exists(target).pipe(Effect.orElseSucceed(() => false));
-      const present = yield* exists(worktreePath);
-      if (
-        (yield* guard.isReservedCheckout(worktreePath)) ||
-        (present && (yield* exists(path.join(worktreePath, ".git"))))
-      ) {
-        yield* withWorkspaceLease(
-          path.resolve(worktreePath),
-          guard.ensure(thread, { entryPoint: "terminal" }),
-        ).pipe(Effect.mapError((cause) => new TerminalCwdStatError({ cwd: worktreePath, cause })));
-      } else if (present) {
-        // An unregistered leftover can still be inspected if ordinary recovery fails.
+      if ((yield* guard.isReservedCheckout(worktreePath)) || (yield* exists(worktreePath))) {
         yield* withWorkspaceLease(
           path.resolve(worktreePath),
           guard.ensure(thread, { entryPoint: "terminal" }),
         ).pipe(
-          Effect.catchIf(
-            isWorkspaceGitTimeout,
-            (cause) =>
-              Effect.logWarning("Git timed out while recovering an existing terminal workspace", {
-                threadId: thread.id,
-                cause,
-              }),
-            (cause) =>
-              Effect.logWarning("failed to recover a worktree folder without its checkout", {
-                threadId: thread.id,
-                cause,
-              }),
+          Effect.catch((cause) =>
+            Effect.gen(function* () {
+              if (yield* guard.isReservedCheckout(worktreePath))
+                return yield* new TerminalCwdStatError({ cwd: worktreePath, cause });
+              // The terminal is where a person inspects a present folder that recovery cannot repair.
+              yield* Effect.logWarning(
+                isWorkspaceGitTimeout(cause)
+                  ? "Git timed out while recovering an existing terminal workspace"
+                  : "failed to recover the worktree folder of a terminal",
+                { threadId: thread.id, cause },
+              );
+            }),
           ),
         );
       }
