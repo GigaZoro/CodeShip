@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalFetch:off
+// @effect-diagnostics nodeBuiltinImport:off globalTimers:off globalFetch:off globalDate:off
 /**
  * A fake ACP provider CLI for ./harness.ts, steered by the directives in ./protocol.ts. It appends
  * milestones to `events.ndjson` and, as its wire-capture hook, the exact session `_meta` and
@@ -95,10 +95,12 @@ function appMcpServer(servers: unknown): HttpMcpServer | undefined {
 function runAgent(): void {
   const stateDir = argument("--state-dir");
   NodeFS.mkdirSync(stateDir, { recursive: true });
+  // Tells this process from one that gets its pid later; the pid is only for signalling it.
+  const agentId = NodeCrypto.randomUUID();
   const record = (file: string, entry: Record<string, unknown>) =>
     NodeFS.appendFileSync(
       NodePath.join(stateDir, file),
-      `${JSON.stringify({ pid: process.pid, ...entry })}\n`,
+      `${JSON.stringify({ agentId, pid: process.pid, at: Date.now(), ...entry })}\n`,
     );
   const event = (name: string, fields: Record<string, unknown> = {}) =>
     record("events.ndjson", { event: name, ...fields });
