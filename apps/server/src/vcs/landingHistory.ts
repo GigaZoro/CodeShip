@@ -48,8 +48,9 @@ const revertLinesOf = (message: string) =>
     .join("\n");
 
 /**
- * Finds the `copies` (in branch order) that no later commit in `history` (parents first) speaks of
- * reverting. A message cannot prove that reverted work came back, so only landing it again does.
+ * Finds the `copies` that no later commit in `history` (parents first) speaks of reverting. Not even
+ * the branch's own revert is ignored: main can apply it again. A message cannot prove that reverted
+ * work came back, so only landing it again does.
  */
 export const findStandingCopies = (
   history: ReadonlyArray<ListedCommit>,
@@ -83,17 +84,13 @@ export const findStandingCopies = (
     return [{ sha, message, text, ids, removed }];
   });
   const commits = Array.from(new Set(copies.map(({ commit }) => commit)));
-  return commits.flatMap((commit, at) => {
-    // The branch itself reverts this commit in a later one, which landed with the rest of its work.
-    const later = new Set(commits.slice(at + 1));
-    const own = new Set(copies.flatMap((it) => (later.has(it.commit) ? [it.copy.sha] : [])));
+  return commits.flatMap((commit) => {
     const landings = copies.filter((it) => it.commit === commit);
     const work: Array<Pick<ListedCommit, "sha" | "message">> = [
       commit,
       ...landings.map(({ copy }) => copy),
     ];
     const against = reverts.filter((revert) => {
-      if (own.has(revert.sha)) return false;
       const isOfWork = work.some(
         ({ sha, message }) =>
           revert.removed.has(sha) ||

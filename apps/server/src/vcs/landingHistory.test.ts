@@ -79,10 +79,27 @@ describe.each(["bump deps", 'Revert "bump deps"', 'Revert "Reapply "bump deps""'
         const landings = onMain.filter(({ kind }) => kind === "land");
         const reverts = onMain.filter(({ kind }) => kind === "revert");
 
+        const other = {
+          ...main.commit,
+          sha: "c".repeat(40),
+          parents: [main.commit.sha],
+          message: "Add a file",
+        };
+        const otherReverted = {
+          ...other,
+          sha: "d".repeat(40),
+          parents: [other.sha],
+          message: `Revert "Add a file"\n\nThis reverts commit ${other.sha}.`,
+        };
+        // Every revert may as well be one the branch made itself, which must not excuse it.
+        const own = { ...commit, sha: UNKNOWN_ID };
         const found = findStandingCopies(
-          onMain.map((step) => step.commit),
-          landings.map((step) => ({ commit, copy: step.commit })),
-        );
+          [...onMain.map((step) => step.commit), other, otherReverted],
+          [
+            ...landings.map((step) => ({ commit, copy: step.commit })),
+            ...reverts.map((step) => ({ commit: own, copy: step.commit })),
+          ],
+        ).filter((it) => it.commit === commit);
         const expected = landings.filter(({ before }) => reverts.every((it) => before.has(it)));
 
         seen[expected.length > 0 ? "standing" : "reverted"]++;

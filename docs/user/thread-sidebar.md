@@ -670,9 +670,10 @@ merged once they or the same changes reach the base branch, for example by
 cherry-pick or a rebase shipped from another worktree, or the branch's pull
 request merges into it. When each commit arrived on its own and unchanged, later edits,
 moves or deletions on the base branch do not undo that. A commit that `git revert`
-took back there counts as unmerged until it lands there again. Commits that were
-squashed, or changed to resolve a conflict, can count as unmerged once the base
-branch changes the same lines.
+took back there counts as unmerged until it lands there again, even when the
+revert came from the thread's own branch. Commits that were squashed, or changed
+to resolve a conflict, can count as unmerged once the base branch changes the
+same lines.
 When Git cannot read the worktree, settling says its work could not be checked,
 and automatic settlement leaves the thread active until a later check succeeds.
 

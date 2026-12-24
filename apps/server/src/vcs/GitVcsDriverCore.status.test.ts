@@ -401,10 +401,10 @@ it.layer(layerTest)("Git repository status", (it) => {
     run("switch", "main"),
     landAll,
   ];
-  const landRedone = [
+  const landUndoneAnd = (redo: HistoryStep) => [
     run("switch", "feature"),
     revert,
-    run("cherry-pick", "HEAD~1"),
+    redo,
     run("switch", "main"),
     landAll,
   ];
@@ -590,16 +590,40 @@ it.layer(layerTest)("Git repository status", (it) => {
       0,
       [...addNote, run("rm", "note.md"), write({ "notes.txt": "old\nnote\n" })],
     ],
+    // Main can apply the branch's own revert again, so that one counts as well.
+    ["landed with the branch's own revert and reapply of it", 1, [...landUndoneAnd(revert), edit]],
     [
-      "landed with the branch's own revert of it",
-      0,
-      [run("switch", "feature"), revert, ...addNote, run("rm", "note.md"), edit],
-    ],
-    ["landed with the branch's own revert and redo of it", 0, [...landRedone, edit]],
-    [
-      "landed with the branch's own revert and redo of it, then that revert again",
+      "landed with the branch's own revert and reapply of it, then that revert again",
       1,
-      [...landRedone, run("cherry-pick", "feature~1"), edit],
+      [...landUndoneAnd(revert), run("cherry-pick", "feature~1"), edit],
+    ],
+    [
+      "landed with the branch's own revert of it and more work, then that revert again",
+      1,
+      [
+        ...landUndoneAnd(
+          write({ "code.py": codeReturning("    return 2"), "test.py": "assert True\n" }),
+        ),
+        run("cherry-pick", "feature~1"),
+        edit,
+      ],
+    ],
+    [
+      "landed with a revert the branch took from another branch, which main then merged",
+      1,
+      [
+        land,
+        run("switch", "-c", "undo"),
+        revert,
+        run("switch", "feature"),
+        run("cherry-pick", "undo"),
+        revert,
+        run("switch", "main"),
+        write({ "main.txt": "main\n" }),
+        run("cherry-pick", "feature~1", "feature"),
+        run("merge", "--no-ff", "undo"),
+        edit,
+      ],
     ],
     ["left with its file deleted", 0, [land, run("rm", "code.py"), run("commit", "-m", "delete")]],
     ["landed on a branch main merged", 0, [...landOn("side"), run("merge", "side"), edit]],
