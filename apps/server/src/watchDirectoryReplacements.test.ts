@@ -27,6 +27,19 @@ const silent = vi.hoisted(() => ({
   listeners: new Map<string, (event: string, filename: string | null) => void>(),
 }));
 
+/**
+ * Keeps real file events out of a test that counts probes: macOS can report that a folder was
+ * created after the watch on it began, which reads as a replacement.
+ */
+const silenceWatchesUnder = (
+  root: string,
+  links: ReadonlyArray<readonly [string, string]> = [],
+) => {
+  silent.root = root;
+  silent.links = new Map(links);
+  silent.missing.clear();
+};
+
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   const watch = (...args: Parameters<typeof actual.watch>) => {
@@ -64,6 +77,7 @@ it.live.each(["linked", "plain"] as const)(
       yield* fs.makeDirectory(second, { recursive: true });
       if (kind === "linked" && !symlinksSupported) return;
       yield* kind === "linked" ? fs.symlink(first, entry) : fs.makeDirectory(entry);
+      silenceWatchesUnder(base, kind === "linked" ? [[entry, first]] : []);
       const firstIdentity = yield* fs.stat(first);
       const secondIdentity = yield* fs.stat(second);
       let identity = firstIdentity;
@@ -119,6 +133,7 @@ it.live.skipIf(!symlinksSupported)(
       yield* fs.makeDirectory(first);
       yield* fs.makeDirectory(second);
       yield* fs.symlink(first, entry);
+      silenceWatchesUnder(base, [[entry, first]]);
       const a = yield* fs.stat(first);
       const b = yield* fs.stat(second);
       // Probe A, acquire A, probe B, swap back and acquire A, then B returns for the next probe.
@@ -157,7 +172,7 @@ it.effect.each([
       const path = yield* Path.Path;
       const plain = yield* fs.stat(yield* fs.makeTempDirectoryScoped());
       const other = yield* fs.stat(yield* fs.makeTempDirectoryScoped());
-      silent.root = path.resolve("/silent-watch", folder);
+      silenceWatchesUnder(path.resolve("/silent-watch", folder));
       const entry = path.join(silent.root, "userdata", "themes");
       const target = path.join(silent.root, folder, "themes");
       let linked = false;
@@ -171,8 +186,6 @@ it.effect.each([
             pathOrDescriptor: entry,
           }),
         );
-      silent.links.clear();
-      silent.missing.clear();
 
       yield* watchDirectoryPath(
         entry,
