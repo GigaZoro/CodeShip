@@ -1060,6 +1060,29 @@ it.live("keeps a private origin after the saved pin rotates", () =>
   }).pipe(Effect.provide(layerWorktreeReleaseTest), withGitFileProtocol, Effect.scoped),
 );
 
+it.live.each(["pushurl", "pushInsteadOf", "remote name with a slash"] as const)(
+  "publishes a branch without saved work to any push destination, and saved work only where it can check (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const { checkout, save, git, root, path, project } = yield* savedCheckout();
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const name = scenario === "remote name with a slash" ? "my-org/upstream" : "origin";
+      const [fetched, pushed] = [path.join(root, "fetched.git"), path.join(root, "pushed.git")];
+      for (const remote of [fetched, pushed]) yield* git(root, "init", "--bare", remote);
+      yield* git(project, "remote", "add", name, fetched);
+      if (scenario === "pushurl") yield* git(project, "remote", "set-url", "--push", name, pushed);
+      if (scenario === "pushInsteadOf")
+        yield* git(project, "config", `url.${pushed}.pushInsteadOf`, fetched);
+      const publish = canAutomaticallyPublish(driver, checkout, "feature", name);
+
+      expect(yield* publish).toBe(true);
+      yield* save;
+      expect(yield* publish).toBe(false);
+      yield* git(checkout, "push", name, "HEAD:refs/heads/feature");
+      expect(yield* publish).toBe(scenario === "remote name with a slash");
+    }).pipe(Effect.provide(layerWorktreeReleaseTest), withGitFileProtocol, Effect.scoped),
+);
+
 it.live.each([
   "delivered",
   "renamed",
