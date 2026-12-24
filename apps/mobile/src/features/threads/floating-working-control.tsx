@@ -267,6 +267,7 @@ export function FloatingWorkingControl(props: {
           accessibilityHint={t(TASK_GROUP_COPY[agents.kind].hint)}
           onPress={props.onOpenAgents}
           onLayout={(event) => setAgentsWidth(settleWidth(event.nativeEvent.layout.width))}
+          style={{ maxWidth: Math.min(overlayWidth, windowWidth) * 0.6 }}
           className="h-11 flex-row items-center gap-1.5 px-3 active:opacity-70"
         >
           {hasStatus || hasPreview ? <View className="absolute left-0 h-4 w-px bg-border" /> : null}
@@ -275,7 +276,7 @@ export function FloatingWorkingControl(props: {
             size={13}
             tintColorClassName="accent-foreground"
           />
-          <Text className="font-t3-medium text-xs tabular-nums" numberOfLines={1}>
+          <Text className="shrink font-t3-medium text-xs tabular-nums" numberOfLines={1}>
             {agents.label}
           </Text>
         </Pressable>
