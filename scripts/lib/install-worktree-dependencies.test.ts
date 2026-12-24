@@ -352,6 +352,8 @@ it.skipIf(isWindowsHost)(
     ]) {
       expect(await install.releaseIdleInstall(project, cwd, async () => true)).toBe(true);
       await damage();
+      // Setup installs nothing where a folder is left, even one that holds only a tool's cache.
+      await NodeFSP.mkdir(NodePath.join(rootModules, ".cache/tool"), { recursive: true });
       expect(await install.restoreIdleInstall(project, cwd)).toBe(false);
       expect(await install.idleEntries()).toEqual([]);
       expect(await install.restoreIdleInstall(project, cwd)).toBeNull();
@@ -360,6 +362,24 @@ it.skipIf(isWindowsHost)(
     }
   },
 );
+
+it.skipIf(isWindowsHost).each([
+  ["a folder with files of its own", async () => undefined],
+  ["a setup proof it cannot read", (proof: string) => NodeFSP.writeFile(proof, "{}")],
+])("leaves %s to setup when the archive is damaged", async (_name, change) => {
+  const install = await twoRootInstall();
+  const { project, cwd, admin, rootModules } = install;
+  expect(await install.releaseIdleInstall(project, cwd, async () => true)).toBe(true);
+  await NodeFSP.unlink(NodePath.join(admin, "t3-idle-install-v1/receipt.json"));
+  await NodeFSP.mkdir(rootModules);
+  await NodeFSP.writeFile(NodePath.join(rootModules, "own.js"), "mine");
+  await change(NodePath.join(admin, setup.setupProofName));
+
+  expect(await install.restoreIdleInstall(project, cwd)).toBe(false);
+
+  expect(await install.idleEntries()).toEqual([]);
+  expect(await NodeFSP.readFile(NodePath.join(rootModules, "own.js"), "utf8")).toBe("mine");
+});
 
 // Two halves, because each death takes a whole archive to reach.
 it.skipIf(isWindowsHost).each([1, 2])(
@@ -651,6 +671,43 @@ it.skipIf(isWindowsHost)("deletes a leftover copy whose folders are read-only", 
 
   expect(await idleEntries()).toEqual([]);
 });
+
+it.skipIf(isWindowsHost)(
+  "clears a returned cache although its folders vanish while they are unlocked",
+  async () => {
+    const install = await twoRootInstall();
+    const { project, cwd, rootModules } = install;
+    expect(await install.releaseIdleInstall(project, cwd, async () => true)).toBe(true);
+    const cache = NodePath.join(rootModules, ".cache");
+    for (const name of ["before-unlock", "before-listing", "stays"])
+      await NodeFSP.mkdir(NodePath.join(cache, name), { recursive: true });
+    // Node reports the first folder it may not delete while it is still deleting the others.
+    const { chmod, rm } = NodeFS.promises;
+    let refused = false;
+    NodeFS.promises.rm = async (target, options) => {
+      if (refused || target !== cache) return rm(target, options);
+      refused = true;
+      throw Object.assign(new Error("permission denied"), { code: "EACCES" });
+    };
+    NodeFS.promises.chmod = async (target, mode) => {
+      const vanish = () => rm(target, { recursive: true });
+      if (target === NodePath.join(cache, "before-unlock")) await vanish();
+      await chmod(target, mode);
+      if (target === NodePath.join(cache, "before-listing")) await vanish();
+    };
+    NodeModule.syncBuiltinESMExports();
+    try {
+      expect(await install.restoreIdleInstall(project, cwd)).toBe(true);
+    } finally {
+      Object.assign(NodeFS.promises, { chmod, rm });
+      NodeModule.syncBuiltinESMExports();
+    }
+
+    expect(refused).toBe(true);
+    await install.expectInstalled();
+    expect(await install.idleEntries()).toEqual([]);
+  },
+);
 
 /** Runs `step` while the system refuses to delete any copy of the dependencies `refuses` picks. */
 const whileUndeletable = async <T>(refuses: () => boolean, step: () => Promise<T>) => {
