@@ -65,6 +65,8 @@ while each run caps its own take at one worker per two cores and per 6 GiB of av
 with a typecheck per affected package and the test step's workers counted too.
 Runs in every worktree and clone on the host share that slot set, so several agents checking at once
 take turns instead of overloading the machine; a run that finds every slot taken says so and waits.
+A step keeps the slots it starts with, so the test step first waits for its own run's static checks and
+then takes every slot no other run holds.
 On a large machine a run takes about as long as its slowest step, usually
 knip's exports pass at about 10 s.
 Pass `--concurrency <n>` or set `CHECK_CHANGED_CONCURRENCY` to
@@ -137,13 +139,12 @@ Editing a changed file during checks fails the run because tests keep the first 
 load. Editing and restoring a file during a run, or changing an installed package in place, can
 invalidate even an uncached verdict. A generated declaration that the checks themselves rewrite
 keeps the whole-run pass out of the cache, and fails a run that reused an earlier pass, because
-only its tests saw the new file. Each test step's limit (Vitest and `node --test`; React Compiler stays at the default) grows by two minutes
-per selected test file, because each server chain runs its test files one at a time. A landing passes
-its own test-step budget instead (`CHECK_CHANGED_TEST_STEP_MAX`: the turn's maximum before it holds the
-turn, what the lease has left under it), and every test step gets all of it: a few heavy files on a
-loaded machine outlast any per-file allowance, and a timeout there fails the landing with no failing
-test. A hung `node --test` file, which has no per-test timeout, can use that whole budget; under the
-turn, a lost lease also stops it.
+only its tests saw the new file. Each test step may take as long as a landing turn (3 hours), however many
+files it runs: a few heavy files on a loaded machine outlast any per-file allowance, and a timeout fails
+the run with no failing test. `--timeout` and `CHECK_CHANGED_TIMEOUT` set another limit, and so does
+`CHECK_CHANGED_TEST_STEP_MAX`, with which a landing that holds the turn passes what its lease has left. A hung
+`node --test` file, which has no per-test timeout, can use that whole time; under the turn, a lost lease
+also stops it.
 
 The checks select their files from the tree a commit of the checkout would get under Git's own
 settings: tracked changes and untracked files that are not ignored. Each pass, a cached one

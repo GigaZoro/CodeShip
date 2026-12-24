@@ -90,6 +90,7 @@ import {
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { recordPass, workingTree } from "../.github/scripts/check-changed-receipt.cjs";
+import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
 
 vi.mock("node:fs/promises", { spy: true });
 
@@ -426,7 +427,7 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         const fiber = yield* runSteps(
           [
             step("light 1", 1),
-            // Wants more than the budget, so it starts on what is free instead of waiting for all of it.
+            // Wants more than the budget, so it waits for the steps ahead of it and takes every slot.
             step("heavy", 3, { workers: 5 }),
             step("pair", 1, { workers: 2 }),
             step("light 2", 1),
@@ -445,8 +446,8 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         assert.strictEqual(maxActive, 3);
         assert.deepStrictEqual(slotsGiven, {
           "light 1": 1,
-          heavy: 2,
-          pair: 1,
+          heavy: 3,
+          pair: 2,
           "light 2": 1,
           "test 1": 1,
           "test 2": 1,
@@ -454,11 +455,11 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         // A step waiting for a slot is never overtaken by one later in the list.
         assert.deepStrictEqual(startedAt, {
           "light 1": 0,
-          heavy: 0,
-          pair: 1,
-          "light 2": 2,
-          "test 1": 3,
-          "test 2": 4,
+          heavy: 1,
+          pair: 4,
+          "light 2": 4,
+          "test 1": 5,
+          "test 2": 6,
         });
         assert.strictEqual(maxSerial, 1);
       }),
@@ -1543,6 +1544,50 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
             ["failing-static", "FAIL"],
           ],
         );
+      }),
+  );
+
+  // A step keeps the slots it starts with, so one that starts while its own run's static checks hold the
+  // rest runs a suite of an hour on one slot.
+  it.effect.each([
+    { machine: "without a check policy", policy: {}, heldByOthers: 0, slots: 4 },
+    { machine: "with a check policy", policy: { maxWorkers: 9 }, heldByOthers: 0, slots: 4 },
+    { machine: "without a check policy", policy: {}, heldByOthers: 3, slots: 1 },
+    { machine: "with a check policy", policy: { maxWorkers: 9 }, heldByOthers: 3, slots: 1 },
+  ])(
+    "gives the test step $slots of 4 slots $machine when other runs hold $heldByOthers",
+    ({ policy, heldByOthers, slots }) =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const options = { concurrency: 4, timeoutSeconds: 600, slotDirectory: directory };
+        const step = (name: string, seconds: number, onStart?: (slots: number) => void) => ({
+          name,
+          run: (held: number) =>
+            Effect.sync(() => onStart?.(held)).pipe(
+              Effect.andThen(Effect.sleep(`${seconds} seconds`)),
+              Effect.as({ ok: true, output: "" }),
+            ),
+        });
+        const others = yield* runSteps(
+          Array.from({ length: heldByOthers }, (_, index) => step(`other ${index}`, 300)),
+          options,
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        const given: Array<number> = [];
+        const run = yield* runSteps(
+          [
+            ...Array.from({ length: 10 }, (_, index) => step(`static ${index}`, index + 1)),
+            { ...step("tests", 1, (held) => given.push(held)), workers: 49, serial: true },
+          ],
+          { ...options, ...policy },
+        ).pipe(Effect.forkChild);
+        for (let second = 0; second < 100; second++) yield* TestClock.adjust("1 second");
+        const results = yield* Fiber.join(run);
+        yield* TestClock.adjust("300 seconds");
+        yield* Fiber.join(others);
+
+        assert.deepStrictEqual(new Set(results.map((result) => result.outcome)), new Set(["pass"]));
+        assert.deepStrictEqual(given, [slots]);
       }),
   );
 
@@ -3161,36 +3206,21 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
       }),
   );
 
-  it("bounds the test step by an explicit timeout and caps its per-file growth otherwise", () => {
-    assert.strictEqual(testStepTimeoutSeconds(3, 900, false), 900);
-    assert.strictEqual(testStepTimeoutSeconds(20, 900, false), 2400);
-    assert.strictEqual(testStepTimeoutSeconds(34, 900, false), 3600);
-    assert.strictEqual(testStepTimeoutSeconds(5000, 900, false), 3600);
-    assert.strictEqual(testStepTimeoutSeconds(5000, 600, true), 600);
+  it("limits a test step by the timeout, else the caller's budget, else what a landing gives it", () => {
+    const none = Option.none<number>();
+    // landing-turn.hardening.test.cjs holds a landing to the same constant.
+    assert.strictEqual(testStepTimeoutSeconds(none, none), TURN_MAX_MS / 1000);
+    assert.strictEqual(testStepTimeoutSeconds(none, Option.some(1200)), 1200);
+    assert.strictEqual(testStepTimeoutSeconds(Option.some(600), Option.some(1200)), 600);
+    assert.strictEqual(testStepTimeoutSeconds(Option.some(600), none), 600);
   });
 
-  it("gives a landing's test steps its whole budget, before its turn as under it", () => {
-    // What a landing passes before its turn: CHECK_CHANGED_TEST_STEP_MAX, no timeout, no T3_LANDING_TURN.
-    const preTurn = Option.some(10_800);
-    assert.strictEqual(testStepTimeoutSeconds(4, 900, false, preTurn), 10_800);
-    assert.strictEqual(testStepTimeoutSeconds(34, 900, false, preTurn), 10_800);
-    assert.strictEqual(testStepTimeoutSeconds(4, 900, false, Option.some(1200)), 1200);
-    assert.strictEqual(testStepTimeoutSeconds(4, 600, true, preTurn), 600);
-    // The React Compiler step: no per-file growth, so 900 s outside a landing and the budget inside one.
-    assert.strictEqual(testStepTimeoutSeconds(0, 900, false), 900);
-    assert.strictEqual(testStepTimeoutSeconds(0, 900, false, preTurn), 10_800);
-  });
-
-  it("gives each node --test batch the test step's time limit for its file count", () => {
+  it("gives each node --test batch the test step's time limit", () => {
     const files = Array.from(
       { length: 36 },
       (_, index) => `.github/scripts/case-${index}.test.cjs`,
     );
-    const steps = nodeTestSteps(
-      files,
-      (count) => testStepTimeoutSeconds(count, 900, false),
-      () => () => Effect.never,
-    );
+    const steps = nodeTestSteps(files, 10_800, () => () => Effect.never);
     assert.deepStrictEqual(
       steps.map(({ name, workers, serial, timeoutSeconds }) => ({
         name,
@@ -3198,7 +3228,7 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
         serial,
         timeoutSeconds,
       })),
-      [{ name: "node --test (36 files)", workers: 36, serial: true, timeoutSeconds: 3600 }],
+      [{ name: "node --test (36 files)", workers: 36, serial: true, timeoutSeconds: 10_800 }],
     );
   });
 

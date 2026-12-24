@@ -75,6 +75,7 @@ import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { checkNodeRuntime } from "../.github/scripts/check-node-runtime.cjs";
 import { FAILURE_MARKER, parseTestFailures } from "../.github/scripts/check-test-failures.cjs";
 import { awakeNow } from "../.github/scripts/awake-clock.cjs";
+import { TURN_MAX_MS } from "../.github/scripts/worktree-lock.cjs";
 import { vitePlusCommand } from "./check-changed-command.ts";
 import { changedWebScenarios, isComparedForScenarios } from "./lib/changed-scenarios.ts";
 import {
@@ -124,26 +125,17 @@ import {
 } from "./lib/staged-test-cache.ts";
 
 const GiB = 1024 ** 3;
-// A test step's limit grows by this much per selected file: with one slot, a step runs its files one at a time.
-const TEST_FILE_SECONDS = 120;
-// Without an explicit timeout or a caller's budget, a test step stops growing here, so a run selecting thousands
-// of files ends.
-const TEST_STEP_MAX_SECONDS = 3600;
-
-// A landing budgets its test steps (CHECK_CHANGED_TEST_STEP_MAX) before and under its turn, and they get all of it:
-// on a loaded machine a few heavy files outlast any per-file allowance, and a timeout fails the landing with no
-// failing test.
+// The number of files does not tell how long a test step takes: on a loaded machine a few heavy ones outlast any
+// per-file allowance, and a timeout fails the run with no failing test. So a run before a review gets what a landing
+// gives its own (CHECK_CHANGED_TEST_STEP_MAX), both from TURN_MAX_MS.
 export const testStepTimeoutSeconds = (
-  files: number,
-  timeoutSeconds: number,
-  explicit: boolean,
-  budgetSeconds: Option.Option<number> = Option.none(),
+  timeout: Option.Option<number>,
+  budget: Option.Option<number>,
 ) =>
-  explicit
-    ? timeoutSeconds
-    : Option.getOrElse(budgetSeconds, () =>
-        Math.min(Math.max(timeoutSeconds, TEST_FILE_SECONDS * files), TEST_STEP_MAX_SECONDS),
-      );
+  Option.getOrElse(
+    Option.orElse(timeout, () => budget),
+    () => Math.floor(TURN_MAX_MS / 1000),
+  );
 
 export const argumentBatches = (
   items: ReadonlyArray<string>,
@@ -278,7 +270,6 @@ const sharedBudget = (
   size: number,
   startsUnderTurn: boolean,
   platform: NodeJS.Platform,
-  maxHolding: number,
   prioritySlots: boolean,
 ) => {
   let landing = startsUnderTurn;
@@ -483,8 +474,6 @@ const sharedBudget = (
       try: () => {
         const held: Array<NodeSqlite.DatabaseSync> = [];
         const warnNotADb: Array<string> = [];
-        const limit = Math.min(max, maxHolding - holding);
-        if (limit <= 0) return { held, warnNotADb };
         if (
           !landing &&
           (landingWaits() || (!priority && (priorityWaits() || olderWaiterExists())))
@@ -493,7 +482,7 @@ const sharedBudget = (
         }
         try {
           for (const file of files) {
-            if (held.length === limit) break;
+            if (held.length === max) break;
             let db: NodeSqlite.DatabaseSync | undefined;
             try {
               db = new NodeSqlite.DatabaseSync(file);
@@ -737,8 +726,8 @@ export interface Step<R> {
     never,
     R
   >;
-  // The most workers the step can run in parallel. It starts once one slot is
-  // free and takes as many free ones as it can use, so other runs never wait on it.
+  // The most workers the step can run in parallel. It keeps the slots it starts with, so it first waits for the
+  // steps of its own run that hold them, then takes those no other run holds: one is enough to start.
   readonly workers?: number;
   // Vitest runs started together race to rebuild node_modules/.vitest-cache (ENOTEMPTY).
   readonly serial?: boolean;
@@ -753,7 +742,7 @@ export interface Step<R> {
 // before a fast node:test failure stops the rest.
 export const nodeTestSteps = <R>(
   files: ReadonlyArray<string>,
-  timeoutSeconds: (files: number) => number,
+  timeoutSeconds: number,
   run: (batch: ReadonlyArray<string>) => Step<R>["run"],
 ): Array<Step<R>> =>
   batched(files, (batch, part) => ({
@@ -761,7 +750,7 @@ export const nodeTestSteps = <R>(
     workers: batch.length,
     serial: true,
     slowTest: true,
-    timeoutSeconds: timeoutSeconds(batch.length),
+    timeoutSeconds,
     run: run(batch),
   }));
 
@@ -810,17 +799,12 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     slotBudget,
     options.landing ?? false,
     yield* HostProcess.Platform,
-    maxWorkers,
     options.prioritySlots ?? false,
   );
   // Steps claim budget one at a time, in order, so a step later in the list
   // never starts ahead of one still waiting for a slot.
   const admission = yield* Semaphore.make(1);
-  // Under a machine check policy (`maxWorkers`), a multi-worker step waits for its full share of
-  // this run's own worker cap before taking host slots, so preceding static checks do not pin it
-  // to a single worker for its entire lifetime.
-  const workerLimit =
-    options.maxWorkers === undefined ? undefined : yield* Semaphore.make(maxWorkers);
+  const workerLimit = yield* Semaphore.make(maxWorkers);
   const serial = yield* Semaphore.make(1);
   const slowTestCount = steps.filter((candidate) => candidate.slowTest).length;
   const stopSignalFor = (step: Step<R>) =>
@@ -909,13 +893,11 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
           const slots = yield* untilStopped(
             admission.withPermit(
               Effect.gen(function* () {
-                if (workerLimit !== undefined) {
-                  yield* Effect.acquireRelease(
-                    workerLimit.take(requested),
-                    () => workerLimit.release(requested),
-                    { interruptible: true },
-                  );
-                }
+                yield* Effect.acquireRelease(
+                  workerLimit.take(requested),
+                  () => workerLimit.release(requested),
+                  { interruptible: true },
+                );
                 return yield* budget.take(requested);
               }),
             ),
@@ -2651,13 +2633,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     Option.none(),
     "CHECK_CHANGED_TEST_STEP_MAX",
   );
-  // For a step whose length its number of files does not tell: a whole suite, or the web scenarios.
-  const testStepMaxSeconds = testStepTimeoutSeconds(
-    Number.POSITIVE_INFINITY,
-    timeoutSeconds,
-    explicitTimeout,
-    testStepBudget,
-  );
+  const testStepMaxSeconds = testStepTimeoutSeconds(timeoutOverride, testStepBudget);
 
   if (input.suites.length > 0) {
     for (const directory of input.suites) {
@@ -3297,8 +3273,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
 
   const cacheDirectory = yield* budgetDirectory(root);
   const slotDirectory = yield* hostBudgetDirectory();
-  const testStepLimit = (files: number) =>
-    testStepTimeoutSeconds(files, timeoutSeconds, explicitTimeout, testStepBudget);
   const testStep: Step<never> = {
     name: `test (${vitestTests.length} files)`,
     run: (slots, collect) =>
@@ -3399,12 +3373,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     workers: testWorkers,
     serial: true,
     slowTest: true,
-    timeoutSeconds: testStepLimit(vitestTests.length),
+    timeoutSeconds: testStepMaxSeconds,
   };
 
   const nodeSteps = nodeTestSteps(
     nodeTests,
-    testStepLimit,
+    testStepMaxSeconds,
     (batch) => (slots, collect) =>
       spawnVpIsolated(
         fs,
@@ -3488,8 +3462,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         ),
         serial: true,
         slowTest: true,
-        // One Vitest process for every compiler file: no per-file growth, the landing's budget when it gives one.
-        timeoutSeconds: testStepLimit(0),
+        timeoutSeconds: testStepMaxSeconds,
       }),
     ),
   ];
