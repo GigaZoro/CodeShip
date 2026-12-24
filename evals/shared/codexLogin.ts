@@ -1,8 +1,33 @@
+// @effect-diagnostics nodeBuiltinImport:off
+import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
+import * as NodePath from "node:path";
+import { makeResolvedCommand, resolveSpawnCommand } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
+import type { ChildProcess } from "effect/process";
 import { openAiConnection } from "./openAiConnection.ts";
+
+const DEFAULT_HOME = "~/.codex";
+
+/** The Codex home whose login the evals use, as their messages name it. */
+export const codexLoginHome = (codexHome: string | undefined) => codexHome || DEFAULT_HOME;
+
+/** The folder of a home from `codexLoginHome`. */
+export const codexHomeDirectory = (home: string) =>
+  home === DEFAULT_HOME ? NodePath.join(NodeOS.homedir(), ".codex") : home;
+
+/** The command that starts `codex app-server`, also where npm installed codex as a Windows batch file. */
+export const codexAppServer = Effect.fn("evals.codexAppServer")(function* (
+  codex: string,
+  flags: ReadonlyArray<string>,
+  options: ChildProcess.CommandOptions,
+) {
+  const launch = yield* resolveSpawnCommand(codex, ["app-server", ...flags]);
+  return makeResolvedCommand(launch, { forceKillAfter: "1 second", ...options });
+});
 
 /** Why the evals cannot use the Codex login in `home`. */
 export class CodexLoginError extends Schema.TaggedError<CodexLoginError>()("CodexLoginError", {
@@ -14,18 +39,22 @@ export class CodexLoginError extends Schema.TaggedError<CodexLoginError>()("Code
   }
 }
 
-export const signedOut = (home: string) =>
+/** Codex reports no account in `home`. A model provider that takes no OpenAI sign-in hides one that is there. */
+export const noAccount = (home: string, requiresOpenaiAuth: boolean | null) =>
   new CodexLoginError({
     home,
-    reason: `it is signed out. Run codex login with CODEX_HOME set to ${home}`,
+    reason:
+      requiresOpenaiAuth === false
+        ? "the model_provider in its config.toml takes no OpenAI sign-in. Set CODEX_HOME to a home without it"
+        : `it is signed out. Run codex login with CODEX_HOME set to ${home}`,
   });
 
 /** The connection that the login in `home` gives, from its answer to `getAuthStatus`. */
 export const codexLoginConnection = Effect.fn("evals.codexLoginConnection")(function* (
   home: string,
-  auth: Parameters<typeof openAiConnection>[0],
+  auth: Parameters<typeof openAiConnection>[0] & { readonly requiresOpenaiAuth: boolean | null },
 ) {
-  if (!auth.authToken) return yield* signedOut(home);
+  if (!auth.authToken) return yield* noAccount(home, auth.requiresOpenaiAuth);
   const connection = yield* Effect.try({
     try: () => openAiConnection(auth),
     // The parser's error quotes the token, so it is dropped.
@@ -40,10 +69,15 @@ export const codexLoginConnection = Effect.fn("evals.codexLoginConnection")(func
 
 const isCodexLoginError = Schema.is(CodexLoginError);
 
-const reasonOf = (error: unknown): string => {
+const reasonOf = (home: string, error: unknown): string => {
   if (Cause.isTimeoutError(error)) return "codex did not answer within 20 seconds";
-  if (error instanceof PlatformError.PlatformError && error.reason._tag === "NotFound")
-    return "codex was not found. Put it on your PATH, or set CODEX_BIN to it";
+  if (error instanceof PlatformError.PlatformError)
+    return error.reason._tag === "NotFound"
+      ? "codex was not found. Put it on your PATH, or set CODEX_BIN to it"
+      : `codex could not be started (${error.reason._tag}). Check CODEX_BIN, or the codex on your PATH`;
+  // Codex refuses a home that does not exist, except its default one.
+  if (!NodeFS.existsSync(codexHomeDirectory(home)))
+    return "that folder does not exist. Create it, then run codex login with CODEX_HOME set to it";
   // The tag alone: the text of these errors can hold what codex printed or answered.
   const tag = error instanceof Error ? error.name : "unknown error";
   return `codex could not read its account (${tag})`;
@@ -55,6 +89,8 @@ export const readCodexLogin = <A, E, R>(home: string, read: Effect.Effect<A, E, 
     // Sign-in's 15 seconds plus the usage read's own 5, so a slow read cannot cost the sign-in.
     Effect.timeout("20 seconds"),
     Effect.mapError((error) =>
-      isCodexLoginError(error) ? error : new CodexLoginError({ home, reason: reasonOf(error) }),
+      isCodexLoginError(error)
+        ? error
+        : new CodexLoginError({ home, reason: reasonOf(home, error) }),
     ),
   );

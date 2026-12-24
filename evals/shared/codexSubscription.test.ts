@@ -38,6 +38,21 @@ it("names a home that signs in with an API key", async () => {
   );
 });
 
+it("names a home whose model provider hides its login", async () => {
+  writeFakeAppServer(directory, { authMethod: null, authToken: null, requiresOpenaiAuth: false });
+  await expect(connect()).rejects.toThrow(
+    `The Codex login in ${HOME} cannot be used: the model_provider in its config.toml takes no OpenAI sign-in.`,
+  );
+});
+
+it("uses codex's default home when CODEX_HOME is empty", async () => {
+  vi.stubEnv("CODEX_HOME", "");
+  writeFakeAppServer(directory, { authMethod: null, authToken: null });
+  await expect(connect()).rejects.toThrow(
+    "The Codex login in ~/.codex cannot be used: it is signed out.",
+  );
+});
+
 it("says that codex was not found", async () => {
   vi.stubEnv("CODEX_BIN", NodePath.join(directory, "codex"));
   await expect(connect()).rejects.toThrow(

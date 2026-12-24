@@ -4,11 +4,14 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { afterEach, assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as PlatformError from "effect/PlatformError";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import {
@@ -17,7 +20,12 @@ import {
   selectEvalProvider,
   publicResponsesRequest,
 } from "./providers.ts";
-import { writeFakeAppServer } from "../shared/fakeCodexAppServer.ts";
+import {
+  type FakeLogin,
+  writeExitingAppServer,
+  writeFakeAppServer,
+  writeRefusingAppServer,
+} from "../shared/fakeCodexAppServer.ts";
 import { openAiConnection } from "../shared/openAiConnection.ts";
 
 it("uses the sole available provider and requires a choice when both are available", () => {
@@ -141,10 +149,10 @@ describe("a Codex login that cannot be used", () => {
   const withEnvironment = (env: Record<string, string>) =>
     Effect.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env })));
   /** What the run prints when it stops, with OpenAI asked for and with no provider left. */
-  const stops = (codexBin = "codex") =>
+  const stops = (codexBin = "codex", home = HOME) =>
     Effect.forEach([{ requested: "openai" as const }, {}], (choice) =>
       resolveEvalProvider({ ...choice, anthropic: false }).pipe(
-        withEnvironment({ CODEX_HOME: HOME, CODEX_BIN: codexBin }),
+        withEnvironment({ CODEX_HOME: home, CODEX_BIN: codexBin }),
         Effect.exit,
         Effect.map((exit) => {
           assert.isTrue(Exit.isFailure(exit));
@@ -152,24 +160,24 @@ describe("a Codex login that cannot be used", () => {
         }),
       ),
     );
-  /** Starts the fake app-server in place of codex. */
-  const signedInAs = (login: Parameters<typeof writeFakeAppServer>[1]) =>
+  /** Starts the app-server that `write` makes in place of codex. */
+  const running = (write: (directory: string) => string) =>
     Effect.provideServiceEffect(
       ChildProcessSpawner.ChildProcessSpawner,
       Effect.map(ChildProcessSpawner.ChildProcessSpawner, (spawner) =>
         ChildProcessSpawner.make(() =>
-          spawner.spawn(
-            ChildProcess.make(process.execPath, [writeFakeAppServer(temporaryDirectory(), login)]),
-          ),
+          spawner.spawn(ChildProcess.make(process.execPath, [write(temporaryDirectory())])),
         ),
       ),
     );
-  const expectReason = (messages: ReadonlyArray<string>, reason: string) => {
+  const signedInAs = (login: FakeLogin) =>
+    running((directory) => writeFakeAppServer(directory, login));
+  const expectReason = (messages: ReadonlyArray<string>, reason: string, home = HOME) => {
     const [asked, none] = messages;
     assert.include(asked, "The selected openai provider is not available.");
     assert.include(none, "No eval provider is available.");
     for (const message of messages) {
-      assert.include(message, `The Codex login in ${HOME} cannot be used: ${reason}`);
+      assert.include(message, `The Codex login in ${home} cannot be used: ${reason}`);
     }
   };
 
@@ -180,12 +188,94 @@ describe("a Codex login that cannot be used", () => {
     }).pipe(signedInAs({ authMethod: null, authToken: null }), Effect.provide(NodeServices.layer)),
   );
 
+  it.live("does not call a home signed out when its model provider hides the login", () =>
+    Effect.gen(function* () {
+      const messages = yield* stops();
+      expectReason(
+        messages,
+        "the model_provider in its config.toml takes no OpenAI sign-in. Set CODEX_HOME to a home without it",
+      );
+    }).pipe(
+      signedInAs({ authMethod: null, authToken: null, requiresOpenaiAuth: false }),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
+  it.live("names a sign-in method the evals do not support", () =>
+    Effect.gen(function* () {
+      const messages = yield* stops();
+      expectReason(messages, "the evals do not support its sign-in method, personalAccessToken");
+      for (const message of messages) assert.notInclude(message, "secret");
+    }).pipe(
+      signedInAs({ authMethod: "personalAccessToken", authToken: "secret-token" }),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
+  it.live("says that the home does not exist, and how to make it one", () =>
+    Effect.gen(function* () {
+      const messages = yield* stops();
+      expectReason(
+        messages,
+        "that folder does not exist. Create it, then run codex login with CODEX_HOME set to it",
+      );
+    }).pipe(
+      running((directory) => writeExitingAppServer(directory, "secret stderr")),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
+  it.live.each([
+    ["exits", writeExitingAppServer, "CodexAppServerProcessExitedError"],
+    ["answers with an error", writeRefusingAppServer, "CodexAppServerRequestError"],
+  ] as const)("keeps what codex printed out of the message when it %s", ([, write, tag]) =>
+    Effect.gen(function* () {
+      const home = temporaryDirectory();
+      const messages = yield* stops("codex", home);
+      expectReason(messages, `codex could not read its account (${tag})`, home);
+      for (const message of messages) assert.notInclude(message, "secret");
+    }).pipe(
+      running((directory) => write(directory, "secret text")),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
+
+  it.live("points at CODEX_BIN when codex cannot be started", () =>
+    Effect.gen(function* () {
+      const messages = yield* stops(temporaryDirectory());
+      for (const message of messages)
+        assert.match(
+          message,
+          /cannot be used: codex could not be started \(\w+\)\. Check CODEX_BIN/,
+        );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.live("says that codex was not found", () =>
     Effect.gen(function* () {
       const messages = yield* stops(NodePath.join(temporaryDirectory(), "codex"));
       expectReason(messages, "codex was not found. Put it on your PATH, or set CODEX_BIN to it");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect("starts the batch file that npm installs codex as on Windows", () => {
+    const started: Array<string> = [];
+    return stops().pipe(
+      Effect.map(() => assert.deepEqual(started, ["C:\\Windows\\cmd.exe", "C:\\Windows\\cmd.exe"])),
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(HostProcess.Environment, { ComSpec: "C:\\Windows\\cmd.exe" }),
+      Effect.provideService(SpawnExecutableResolution, (command) => `C:\\npm\\${command}.cmd`),
+      Effect.provideService(
+        ChildProcessSpawner.ChildProcessSpawner,
+        ChildProcessSpawner.make((command) => {
+          if (command._tag === "StandardCommand") started.push(command.command);
+          return Effect.fail(
+            PlatformError.systemError({ _tag: "Unknown", module: "test", method: "spawn" }),
+          );
+        }),
+      ),
+    );
+  });
 
   it.effect("says that codex did not answer in time", () =>
     Effect.gen(function* () {

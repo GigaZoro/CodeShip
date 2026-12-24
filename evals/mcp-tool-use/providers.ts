@@ -1,15 +1,19 @@
-// @effect-diagnostics nodeBuiltinImport:off
 import * as Config from "effect/Config";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { ChildProcessSpawner } from "effect/process";
 import * as CodexClient from "../../packages/effect-codex-app-server/src/client.ts";
 import {
   type CodexRateLimitSnapshot,
   codexRateLimitsToWindows,
   codexUsageLimitResetAt,
 } from "../../apps/server/src/provider/codexUsageLimits.ts";
-import { codexLoginConnection, readCodexLogin } from "../shared/codexLogin.ts";
+import {
+  codexAppServer,
+  codexLoginConnection,
+  codexLoginHome,
+  readCodexLogin,
+} from "../shared/codexLogin.ts";
 import type { OpenAiConnection } from "../shared/openAiConnection.ts";
 
 export type EvalProvider = "openai" | "anthropic";
@@ -62,10 +66,10 @@ const readCodexConnection = Effect.fn("evals.readCodexConnection")(
   function* (login: string) {
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const child = yield* spawner.spawn(
-      ChildProcess.make(
+      yield* codexAppServer(
         yield* Config.String("CODEX_BIN").pipe(Config.withDefault("codex")),
-        ["app-server"],
-        { shell: false, forceKillAfter: "1 second" },
+        [],
+        {},
       ),
     );
     return yield* Effect.gen(function* () {
@@ -120,8 +124,7 @@ export const resolveEvalProvider = Effect.fn("evals.resolveEvalProvider")(functi
       provider: selectEvalProvider({ available, requested, preferred }),
       connection: undefined,
     };
-  const home =
-    (yield* Config.String("CODEX_HOME").pipe(Config.withDefault(""))).trim() || "~/.codex";
+  const home = codexLoginHome(yield* Config.String("CODEX_HOME").pipe(Config.withDefault("")));
   const openAi = input.openAi
     ? Result.succeed(input.openAi)
     : yield* Effect.result(readCodexConnection(home));

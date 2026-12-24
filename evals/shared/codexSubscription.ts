@@ -1,12 +1,18 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import { ChildProcessSpawner } from "effect/process";
 import * as Codex from "../../packages/effect-codex-app-server/src/client.ts";
-import { codexLoginConnection, CodexLoginError, readCodexLogin, signedOut } from "./codexLogin.ts";
+import {
+  codexAppServer,
+  codexHomeDirectory,
+  codexLoginConnection,
+  CodexLoginError,
+  codexLoginHome,
+  noAccount,
+  readCodexLogin,
+} from "./codexLogin.ts";
 
 export interface CodexEvalOptions {
   readonly client: { readonly name: string; readonly title: string };
@@ -30,12 +36,10 @@ function withCodex<A, E>(
         .filter((entry): entry is readonly [string, string] => entry[1] !== undefined),
     );
     const child = yield* spawner.spawn(
-      ChildProcess.make(executable, ["app-server", "--stdio", ...flags], {
+      yield* codexAppServer(executable, ["--stdio", ...flags], {
         cwd,
         env: { ...env, CODEX_HOME: home },
         extendEnv: false,
-        shell: false,
-        forceKillAfter: "1 second",
       }),
     );
     return yield* Effect.gen(function* () {
@@ -56,15 +60,17 @@ function withCodex<A, E>(
  * temporary home with the access token in memory, and refuses an account that could bill.
  */
 export async function codexSubscription(cwd: string, options: CodexEvalOptions) {
-  const loginHome = process.env.CODEX_HOME ?? NodePath.join(NodeOS.homedir(), ".codex");
+  const loginHome = codexLoginHome(process.env.CODEX_HOME);
   const notSubscription = new CodexLoginError({
     home: loginHome,
     reason: "it is not a ChatGPT subscription login",
   });
   const source = Effect.gen(function* () {
     const client = yield* Codex.CodexAppServerClient;
-    const { account } = yield* client.request("account/read", { refreshToken: false });
-    if (!account) return yield* signedOut(loginHome);
+    const { account, requiresOpenaiAuth } = yield* client.request("account/read", {
+      refreshToken: false,
+    });
+    if (!account) return yield* noAccount(loginHome, requiresOpenaiAuth);
     if (account.type !== "chatgpt") return yield* notSubscription;
     const auth = yield* client.request("getAuthStatus", {
       includeToken: true,
@@ -80,7 +86,7 @@ export async function codexSubscription(cwd: string, options: CodexEvalOptions) 
     };
   });
   const credentials = await Effect.runPromise(
-    readCodexLogin(loginHome, withCodex(options, loginHome, cwd, source)),
+    readCodexLogin(loginHome, withCodex(options, codexHomeDirectory(loginHome), cwd, source)),
   );
 
   return {
