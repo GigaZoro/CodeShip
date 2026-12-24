@@ -109,6 +109,11 @@ export const startsWorkOfItsOwn = (
   automaticContinuationSource(command) === undefined &&
   !isBufferedProviderNotification(command);
 
+/** Work nobody typed and no earlier run owes, so it can wait for a turn a usage limit stopped. */
+export const isUnattendedWork = (
+  message: Parameters<typeof typedByPersonInClient>[0] & Parameters<typeof startsWorkOfItsOwn>[0],
+): boolean => !typedByPersonInClient(message) && startsWorkOfItsOwn(message);
+
 export function isNativeMaintenanceCommand(message: {
   readonly text: string;
   readonly attachments: ReadonlyArray<ChatAttachment>;

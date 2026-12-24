@@ -22806,6 +22806,10 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           readonly resuming?: boolean;
           /** An Auto chat, whose stopped turn ran on the account Auto chose. */
           readonly auto?: boolean;
+          /** The stopped turn is this task's own run. */
+          readonly scheduledTaskId?: ScheduledTaskId;
+          /** An agent's message, sent to another account while the turn still ran. */
+          readonly queueOnAlternate?: boolean;
         } = {},
       ) {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -22869,6 +22873,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           createdBy: "user",
           creationSource: "web",
           modelSelection,
+          ...(options.scheduledTaskId && { scheduledTaskId: options.scheduledTaskId }),
           ...(options.auto === true && {
             requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
             autoRoute: autoDecision,
@@ -22886,6 +22891,20 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             createdBy: "user",
             creationSource: "web",
             modelSelection,
+            dispatchMode: { type: "queue_after_active" },
+          });
+        }
+        if (options.queueOnAlternate) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:queued-alternate`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:queued-alternate`),
+            text: "Queued agent message",
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "mcp",
+            modelSelection: { ...modelSelection, instanceId: alternateInstanceId },
             dispatchMode: { type: "queue_after_active" },
           });
         }
@@ -23313,6 +23332,152 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             assert.equal(thread.limitRecovery?.runId, failedRun.id);
             assert.isTrue(thread.limitRecovery?.autoResume);
           }).pipe(Effect.ensuring(Effect.sync(() => (codexPaysPerUse = false)))),
+      );
+
+      const ownTask = ScheduledTaskId.make("sched:ab18307-own");
+      const otherTask = ScheduledTaskId.make("sched:ab18307-other");
+      const taskSend = {
+        createdBy: "user",
+        creationSource: "web",
+        scheduledTaskId: otherTask,
+        scheduledContinuation: {},
+      } as const;
+
+      it.effect.each([
+        {
+          name: "a scheduled task's message, although another account of the provider has room",
+          id: "task",
+          roomOn: alternateInstanceId,
+          sent: taskSend,
+          queuedOn: modelSelection.instanceId,
+        },
+        {
+          name: "a message that names another account",
+          id: "names-account",
+          roomOn: alternateInstanceId,
+          sent: {
+            createdBy: "agent",
+            creationSource: "mcp",
+            modelSelection: { ...modelSelection, instanceId: alternateInstanceId },
+          },
+          queuedOn: alternateInstanceId,
+        },
+        {
+          name: "a scheduled task's message whose limits exclude the Auto chat's provider",
+          id: "excluded-vendor",
+          auto: true,
+          roomOn: claudeInstanceId,
+          sent: { ...taskSend, routingConstraints: { excludeVendorFamily: "openai" } },
+          queuedOn: claudeInstanceId,
+        },
+        {
+          name: "a message queued on another account while the turn still ran",
+          id: "queued-before-the-stop",
+          roomOn: alternateInstanceId,
+          sent: null,
+          queuedOn: alternateInstanceId,
+        },
+      ] as const)("the stopped turn keeps its continuation ahead of $name", (row) =>
+        Effect.gen(function* () {
+          recordedLimits.clear();
+          codexAlternateHasRoom = row.roomOn === alternateInstanceId;
+          claudeHasRoom = row.roomOn === claudeInstanceId;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make(`ab18307:waits:${row.id}`);
+          const { failedRun } = yield* setupLimitedThread(threadId, {
+            auto: "auto" in row,
+            queueOnAlternate: row.sent === null,
+          });
+
+          if (row.sent === null) yield* orchestrator.resumeQueuedRuns;
+          else yield* sendToChat(threadId, row.sent);
+
+          const { runs, thread } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => [run.status, run.providerInstanceId, run.queueWaitingForQuota]),
+            [
+              ["failed", modelSelection.instanceId, undefined],
+              ["queued", row.queuedOn, true],
+            ],
+          );
+          assert.equal(thread.limitRecovery?.runId, failedRun.id);
+          assert.isTrue(thread.limitRecovery?.autoResume);
+        }),
+      );
+
+      it.effect("a task's next occurrence replaces its own stopped run on another account", () =>
+        Effect.gen(function* () {
+          recordedLimits.clear();
+          codexAlternateHasRoom = true;
+          claudeHasRoom = false;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("ab18307:own-task");
+          yield* setupLimitedThread(threadId, { scheduledTaskId: ownTask });
+
+          yield* sendToChat(threadId, { ...taskSend, scheduledTaskId: ownTask });
+
+          const { runs, thread } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => [run.status, run.providerInstanceId]),
+            [
+              ["failed", modelSelection.instanceId],
+              ["starting", alternateInstanceId],
+            ],
+          );
+          assert.isNull(thread.limitRecovery);
+        }),
+      );
+
+      it.effect("a chat whose queued work waits for the stopped turn can be snoozed", () =>
+        Effect.gen(function* () {
+          recordedLimits.clear();
+          codexAlternateHasRoom = true;
+          claudeHasRoom = false;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("ab18307:snooze");
+          yield* setupLimitedThread(threadId);
+          yield* sendToChat(threadId, {
+            createdBy: "agent",
+            creationSource: "mcp",
+            modelSelection: { ...modelSelection, instanceId: alternateInstanceId },
+          });
+
+          const snoozedUntil = DateTime.formatIso(DateTime.add(yield* DateTime.now, { hours: 1 }));
+          yield* orchestrator.dispatch({
+            type: "thread.snooze",
+            commandId: CommandId.make(`${threadId}:snooze`),
+            threadId,
+            snoozedUntil,
+          });
+
+          const { runs, thread } = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(DateTime.formatIso(thread.snoozedUntil!), snoozedUntil);
+          assert.equal(runs[1]?.status, "queued");
+        }),
+      );
+
+      it.effect("a person's message goes ahead of work that waits for the stopped turn", () =>
+        Effect.gen(function* () {
+          recordedLimits.clear();
+          codexAlternateHasRoom = true;
+          claudeHasRoom = false;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("ab18307:person-first");
+          yield* setupLimitedThread(threadId, { queueOnAlternate: true });
+          yield* orchestrator.resumeQueuedRuns;
+
+          yield* sendToChat(threadId, { createdBy: "user", creationSource: "web" });
+
+          const { runs } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => [run.status, run.providerInstanceId]),
+            [
+              ["failed", modelSelection.instanceId],
+              ["queued", alternateInstanceId],
+              ["starting", alternateInstanceId],
+            ],
+          );
+        }),
       );
 
       it.effect("a message starts at once while automatic resume is off", () =>

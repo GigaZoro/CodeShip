@@ -5350,6 +5350,13 @@ type LaunchCommand =
       /** Only the server can wake the chat which launched a stopped run. */
       readonly abortWake?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
+      /**
+       * Server-only: a task's own occurrence, which may leave a limited account for another of its
+       * provider, else for these saved fallbacks.
+       */
+      readonly scheduledContinuation?: {
+        readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+      };
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;

@@ -856,7 +856,10 @@ the provider reports no reset time, because nothing continues the turn on its ow
 Queued messages stay saved while the limit blocks the thread. They run after
 the continuation finishes. If a turn did some work and the provider gave no
 reset time, there is no automatic continuation. With account switching enabled,
-queued messages can start on another available account.
+queued messages can start on another available account. While the stopped turn is
+due to continue by itself, messages from other threads, scheduled tasks and
+finished commands wait for it whichever account they use. A message you type
+starts at once when its account has usage left.
 
 When the provider reports a reset time, choose **Resume at reset** to schedule a
 continuation. You can cancel it from the thread. When the limit holds only one model,

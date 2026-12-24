@@ -1,4 +1,9 @@
-import { CommandId, MessageId, type RunId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  MessageId,
+  type RunId,
+  type ScheduledTaskId,
+} from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2ServerCommand,
@@ -35,6 +40,7 @@ import {
 import type { DispatchCommand } from "./CommandPolicy.ts";
 import { hashUnit } from "./NetworkRecoveryPlan.ts";
 import type * as ProjectionStore from "./ProjectionStore.ts";
+import { continuationSource } from "./RestartBackgroundNote.ts";
 import { waitingRunId } from "./ResumeEligibility.ts";
 import { boundedCandidates, evidenceKey } from "./StopDecisionEvidence.ts";
 
@@ -568,20 +574,29 @@ export function usageLimitHoldsQueue(
 }
 
 /**
- * Automatic work for this account waits for the turn a usage limit stopped, so recovery can still
- * continue that turn. Account routing asks this too: a message moved to another account first
- * would start there and drop the stopped turn. With automatic recovery off, nothing would start
- * the waiting work again.
+ * Automatic work waits for the turn a usage limit stopped, whatever account its message names:
+ * starting it anywhere would drop the claim recovery has on that turn. A task's next occurrence
+ * replaces its own stopped run instead, which recovery then skips. With automatic recovery off,
+ * nothing would start the waiting work again.
  */
 export function limitedTurnGoesFirst(
-  projection: Parameters<typeof usageLimitHoldsQueue>[0],
-  providerInstanceId: ProviderInstanceId,
+  projection: Parameters<typeof usageLimitHoldsQueue>[0] &
+    Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
+  scheduledTaskId: ScheduledTaskId | undefined,
   settings: Pick<ServerSettingsValue, "autoResumeLimitedThreads">,
-  now: DateTime.Utc,
 ): boolean {
+  const stopped = latestExecutedRun(projection.runs);
+  if (
+    !settings.autoResumeLimitedThreads ||
+    stopped?.status !== "failed" ||
+    stopped.providerInstanceId !== projection.thread.providerInstanceId ||
+    !usageLimitHoldsQueue(projection, stopped.providerInstanceId)
+  )
+    return false;
+  if (scheduledTaskId === undefined) return true;
+  const { userMessageId } = continuationSource(stopped, projection);
   return (
-    settings.autoResumeLimitedThreads &&
-    latestExecutedRun(projection.runs)?.status === "failed" &&
-    usageLimitHoldsQueue(projection, providerInstanceId, now)
+    projection.messages.find((message) => message.id === userMessageId)?.scheduledTaskId !==
+    scheduledTaskId
   );
 }

@@ -4393,7 +4393,14 @@ it.effect.each([
         makeClaude(claudeB),
       ]);
       const boundThreadId = ThreadId.make("thread:bound-auto-ab10745");
-      const boundSends = yield* Ref.make<ReadonlyArray<ProviderInstanceId>>([]);
+      const boundSends = yield* Ref.make<
+        ReadonlyArray<ThreadManagementService.ThreadManagementSendInput>
+      >([]);
+      const boundChoices = Ref.get(boundSends).pipe(
+        Effect.map((sends) =>
+          sends.map((sent) => [sent.modelSelection, sent.scheduledContinuation]),
+        ),
+      );
       const boundSelection = yield* Ref.make<ModelSelection>(autoSelection);
       const pickedRoutes = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
       const weeklyReading = yield* Ref.make<ServerProvider["usageLimits"]>(undefined);
@@ -4528,13 +4535,7 @@ it.effect.each([
             providerThreads: [],
           } as never),
         sendToThread: (input) =>
-          Ref.get(boundSelection).pipe(
-            Effect.flatMap((selection) =>
-              Ref.update(boundSends, (sent) => [
-                ...sent,
-                (input.modelSelection ?? selection).instanceId,
-              ]),
-            ),
+          Ref.update(boundSends, (sent) => [...sent, input]).pipe(
             Effect.as({ commandId: "cmd", threadId: boundThreadId } as never),
           ),
       });
@@ -4753,6 +4754,10 @@ it.effect.each([
 
         if (scenario !== "auto") {
           const pinned = { instanceId: agB, model: "gemini-4-neon" };
+          const saved =
+            scenario === "sibling"
+              ? { fallbackModelSelections: [{ instanceId: codex, model: "gpt-6.1-terra" }] }
+              : {};
           yield* Ref.set(boundSelection, pinned);
           yield* Ref.set(providersRef, [makeAntigravity(agB), makeAntigravity(agA)]);
           const refusedAt = yield* DateTime.now;
@@ -4775,6 +4780,7 @@ it.effect.each([
               placement: "pinned",
               threadMode: "continue",
               modelSelection: pinned,
+              ...saved,
             }),
             ScheduledTaskService.CHANGED_IN_APP,
           );
@@ -4783,7 +4789,9 @@ it.effect.each([
           yield* TestClock.adjust("1 hour");
           yield* Fiber.join(first);
           if (scenario === "sibling") {
-            expect(yield* Ref.get(boundSends)).toEqual([agA]);
+            // The send names no account: only thread routing sees a turn the limit stopped, which
+            // goes first.
+            expect(yield* boundChoices).toEqual([[undefined, saved]]);
             expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
               { outcome: "succeeded", scheduledFor: task.nextRunAt },
             ]);
@@ -4812,7 +4820,7 @@ it.effect.each([
           const resumed = yield* waitRuns(task.id, 7);
           yield* TestClock.adjust("1 hour");
           yield* Fiber.join(resumed);
-          expect(yield* Ref.get(boundSends)).toEqual([agB]);
+          expect(yield* boundChoices).toEqual([[undefined, saved]]);
           expect((yield* service.listRuns({ id: task.id })).runs[0]).toMatchObject({
             outcome: "succeeded",
             scheduledFor: slot(7),

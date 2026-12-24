@@ -105,8 +105,9 @@ import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import {
+  type DispatchCommand,
   isNativeMaintenanceCommand,
-  startsWorkOfItsOwn,
+  isUnattendedWork,
   typedByPersonInClient,
 } from "./CommandPolicy.ts";
 import { limitedTurnGoesFirst } from "./LimitRecoveryDecision.ts";
@@ -261,6 +262,7 @@ export interface ThreadManagementSendInput {
   readonly threadId: ThreadId;
   readonly messageId: MessageId;
   readonly scheduledTaskId?: ScheduledTaskId;
+  readonly scheduledContinuation?: DispatchCommand["scheduledContinuation"];
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: OrchestrationV2LinkedSender;
   readonly text: string;
@@ -1445,18 +1447,16 @@ const make = Effect.gen(function* () {
     return routed === command.modelSelection ? command : { ...command, modelSelection: routed };
   });
 
-  /** Queue admission will hold this message on `instanceId`, so routing must not move it away. */
+  /** Queue admission will hold this message, so routing must not move it to another account. */
   const waitsForLimitedTurn = Effect.fn("ThreadManagementService.waitsForLimitedTurn")(function* (
     command: OrchestrationV2ServerCommand,
     thread: OrchestrationV2ThreadShell,
-    instanceId: ProviderInstanceId,
   ) {
     if (
       command.type !== "message.dispatch" ||
       thread.latestRunId === null ||
       thread.activeRunId !== null ||
-      typedByPersonInClient(command) ||
-      !startsWorkOfItsOwn(command)
+      !isUnattendedWork(command)
     )
       return false;
     const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
@@ -1465,7 +1465,13 @@ const make = Effect.gen(function* () {
       ["runs", "turnItems", "providerSessions"],
       { turnItemTypes: ["error"] },
     );
-    return limitedTurnGoesFirst(records, instanceId, settings, yield* DateTime.now);
+    const { messages } =
+      command.scheduledTaskId === undefined
+        ? { messages: [] }
+        : yield* orchestrator.getThreadRecords(command.threadId, ["messages"], {
+            messageRoles: ["user"],
+          });
+    return limitedTurnGoesFirst({ ...records, messages }, command.scheduledTaskId, settings);
   });
 
   const recoveryAccountFilter = Effect.fn("ThreadManagementService.recoveryAccountFilter")(
@@ -1687,7 +1693,7 @@ const make = Effect.gen(function* () {
           // Admission refuses an Auto message with neither a route owner nor a new decision.
           if (
             thread.autoRouteOwnerRunId !== undefined &&
-            (yield* waitsForLimitedTurn(command, thread, owner.instanceId))
+            (yield* waitsForLimitedTurn(command, thread))
           )
             return stayOn(owner);
           const recoveryTarget =
@@ -1816,7 +1822,7 @@ const make = Effect.gen(function* () {
       const checkLaunch = fresh && command.launchAlreadyRouted !== true;
       // A retried command keeps the account its first attempt chose.
       if (yield* hasReceipt(command.commandId)) return command;
-      if (yield* waitsForLimitedTurn(command, thread, selection.instanceId)) return command;
+      if (yield* waitsForLimitedTurn(command, thread)) return command;
       if (checkLaunch) {
         const launch = yield* routing.failoverLaunch({
           selection,
@@ -1896,6 +1902,9 @@ const make = Effect.gen(function* () {
         scheduled: input.scheduled,
         ...(background && !input.scheduled ? { background: true } : {}),
         requesterThreadId: input.threadId,
+        ...(command.type === "message.dispatch" && command.scheduledContinuation && !fresh
+          ? { scheduledContinuation: { ...command.scheduledContinuation, runtimeMode } }
+          : {}),
       };
       const routed = yield* routing.route(routeInput);
       // A recorded continuation pins the account it was routed to, so the evidence names where it ran.
@@ -2338,6 +2347,9 @@ const make = Effect.gen(function* () {
           ...(input.scheduledTaskId === undefined
             ? {}
             : { scheduledTaskId: input.scheduledTaskId }),
+          ...(input.scheduledContinuation === undefined
+            ? {}
+            : { scheduledContinuation: input.scheduledContinuation }),
           ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
           ...(input.demandSourceRunId === undefined
             ? {}

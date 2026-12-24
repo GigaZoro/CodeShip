@@ -191,8 +191,10 @@ const layerDispatchChokepointTest =
         parentThreadId: null,
       },
       ...(options.autoRouteOwnerRunId ? { autoRouteOwnerRunId: options.autoRouteOwnerRunId } : {}),
+      archivedAt: null,
       deletedAt: null,
       modelSelection,
+      runtimeMode: "full-access",
     };
     return ThreadManagementService.layer.pipe(
       Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
@@ -1166,6 +1168,58 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
     }).pipe(Effect.provide(layerTest));
   },
 );
+
+it.effect.each([
+  { name: "offers a task's saved fallbacks to routing for a chat that already ran", started: true },
+  { name: "leaves a task's first run in a new chat to the launch check", started: false },
+])("$name", ({ started }) => {
+  const current = ProviderInstanceId.make("codex_work");
+  const fallbackModelSelections = [
+    { instanceId: ProviderInstanceId.make("claude_max"), model: "claude-sonnet-5-5" },
+  ];
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const offered: Array<unknown> = [];
+  const layerTest = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: { [current]: { driver: "codex", enabled: true } },
+    }),
+    {
+      started,
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
+        route: (input) =>
+          Effect.sync(() => {
+            offered.push(input.scheduledContinuation);
+            return input.selection;
+          }),
+      }),
+    },
+  )(dispatched);
+
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    // The fake orchestrator stores no run, so the send fails once it is routed.
+    yield* threads
+      .sendToThread({
+        projectId: ProjectId.make("project:thread-management:chokepoint"),
+        commandId: CommandId.make("command:thread-management:task-occurrence"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:thread-management:task-occurrence"),
+        scheduledTaskId: ScheduledTaskId.make("scheduled-task:fallbacks"),
+        scheduledContinuation: { fallbackModelSelections },
+        text: "Run the task.",
+        attachments: [],
+        mode: "queue",
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(Effect.flip);
+
+    expect(offered).toEqual([
+      started ? { fallbackModelSelections, runtimeMode: "full-access" } : undefined,
+    ]);
+  }).pipe(Effect.provide(layerTest));
+});
 
 it.effect.each([
   { history: "thinking this account produced", recorded: true },

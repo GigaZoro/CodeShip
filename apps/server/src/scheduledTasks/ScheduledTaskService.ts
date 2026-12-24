@@ -3034,26 +3034,6 @@ export const layer = Layer.effect(
     const readBoundThread = (threadId: ThreadId) =>
       threadManagement.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null));
 
-    const boundFailover = Effect.fn("ScheduledTaskService.boundFailover")(function* (
-      task: ScheduledTask,
-      threadId: ThreadId,
-    ) {
-      if (Option.isNone(accountRouting)) return undefined;
-      const thread = yield* readBoundThread(threadId);
-      if (thread === null) return undefined;
-      const continuation = continuationRouting(thread, task);
-      if (continuation === undefined) return undefined;
-      const selection = yield* accountRouting.value.route({
-        selection: thread.modelSelection,
-        projectId: thread.projectId,
-        requesterThreadId: thread.id,
-        currentInstanceId: continuation.currentInstanceId,
-        scheduled: true,
-        scheduledContinuation: continuation,
-      });
-      return selection === thread.modelSelection ? undefined : selection;
-    });
-
     // Settings decide the launch model, and a limited account can hand the launch to another.
     const launchSelectionFor = Effect.fn("ScheduledTaskService.launchSelectionFor")(function* (
       task: ScheduledTask,
@@ -3729,41 +3709,47 @@ export const layer = Layer.effect(
           text: string,
           retries: number,
         ): ReturnType<typeof threadManagement.sendToThread> =>
-          (trigger === "scheduled" ? boundFailover(active, threadId) : Effect.undefined).pipe(
-            Effect.flatMap((modelSelection) =>
-              threadManagement.sendToThread({
-                projectId,
-                commandId,
-                threadId,
-                messageId,
-                scheduledTaskId: active.id,
-                ...(modelSelection === undefined ? {} : { modelSelection }),
-                ...demand,
-                ...(active.routingConstraints == null
-                  ? {}
-                  : { routingConstraints: active.routingConstraints }),
-                text,
-                attachments: [],
-                mode: "queue",
-                ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
-                createdBy: active.createdBy,
-                creationSource: active.creationSource,
-              }),
-            ),
-            Effect.catchTags({
-              ThreadManagementThreadNotFoundError: (error) =>
-                retries === 0
-                  ? Effect.fail(error)
-                  : threadManagement.getThreadShell(threadId).pipe(
-                      Effect.orElseSucceed(() => null),
-                      Effect.flatMap((shell) =>
-                        shell === null || shell.projectId === projectId
-                          ? Effect.fail(error)
-                          : sendBound(threadId, shell.projectId, text, retries - 1),
+          threadManagement
+            .sendToThread({
+              projectId,
+              commandId,
+              threadId,
+              messageId,
+              scheduledTaskId: active.id,
+              ...(trigger === "scheduled"
+                ? {
+                    scheduledContinuation:
+                      active.fallbackModelSelections === undefined
+                        ? {}
+                        : { fallbackModelSelections: active.fallbackModelSelections },
+                  }
+                : {}),
+              ...demand,
+              ...(active.routingConstraints == null
+                ? {}
+                : { routingConstraints: active.routingConstraints }),
+              text,
+              attachments: [],
+              mode: "queue",
+              ...(threadMode === "fresh_session" ? { freshContext: true } : {}),
+              createdBy: active.createdBy,
+              creationSource: active.creationSource,
+            })
+            .pipe(
+              Effect.catchTags({
+                ThreadManagementThreadNotFoundError: (error) =>
+                  retries === 0
+                    ? Effect.fail(error)
+                    : threadManagement.getThreadShell(threadId).pipe(
+                        Effect.orElseSucceed(() => null),
+                        Effect.flatMap((shell) =>
+                          shell === null || shell.projectId === projectId
+                            ? Effect.fail(error)
+                            : sendBound(threadId, shell.projectId, text, retries - 1),
+                        ),
                       ),
-                    ),
-            }),
-          );
+              }),
+            );
 
         const target = automaticTarget ?? (yield* selectTarget);
         // Capture defects and interrupts too so dispatch failures still reach markCompleted.

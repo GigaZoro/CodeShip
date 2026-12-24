@@ -230,6 +230,7 @@ import {
   providerTurnCapabilities,
   resolveMessageDispatch,
   resolveMessageDispatchIntent,
+  isUnattendedWork,
   startsWorkOfItsOwn,
   typedByPersonInClient,
 } from "./CommandPolicy.ts";
@@ -2176,6 +2177,24 @@ function queuedRunModelSelection(
     return pinnedModelSelection(run.modelSelection);
   }
   return resolvedThreadModelSelection(projection);
+}
+
+/** Whether a queued run waits for the turn a usage limit stopped, on whatever account it runs. */
+function queuedBehindLimitedTurn(
+  projection: Parameters<typeof limitedTurnGoesFirst>[0],
+  run: OrchestrationV2Run,
+  settings: ServerSettingsValue,
+): boolean {
+  const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+  return (
+    message !== undefined &&
+    isUnattendedWork({
+      ...run,
+      ...message,
+      delegatedCompletion: message.delegatedCompletion,
+    }) &&
+    limitedTurnGoesFirst(projection, message.scheduledTaskId, settings)
+  );
 }
 
 /** When a run stopped working: its end or when its background work was first stopped, or the start of the usage-limit hold that keeps it. */
@@ -4443,10 +4462,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // continuation. Behind a stop that cannot continue for days, the queue moves on instead.
         const limitRecoveryCandidate =
           !wake &&
-          threadLimited &&
           failedRun?.status === "failed" &&
-          failedRun.providerInstanceId === originalRun.providerInstanceId &&
-          projection.thread.providerInstanceId === failedRun.providerInstanceId
+          projection.thread.providerInstanceId === failedRun.providerInstanceId &&
+          ((threadLimited && failedRun.providerInstanceId === originalRun.providerInstanceId) ||
+            (options?.userStarted !== true &&
+              queuedBehindLimitedTurn(projection, originalRun, settings)))
             ? yield* limitRecoveryCandidateFor(
                 projection.thread,
                 failedRun.id,
@@ -7781,14 +7801,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const limitRecords =
         userRuns.length === 0 || latest?.status !== "failed"
           ? null
-          : yield* loadProjectionForCommand(command, ["turnItems", "providerSessions"], {
-              turnItemTypes: ["error"],
-              turnItemRunIds: [latest.id],
-            });
+          : {
+              ...(yield* loadProjectionForCommand(
+                command,
+                ["turnItems", "providerSessions", "messages"],
+                {
+                  turnItemTypes: ["error"],
+                  turnItemRunIds: [latest.id],
+                  messageRoles: ["user"],
+                },
+              )),
+              runs: projection.runs,
+            };
+      const limitSettings =
+        limitRecords === null
+          ? null
+          : yield* serverSettings.getSettings.pipe(mapDispatchError(command));
       const heldBehindLimit =
         limitRecords !== null &&
-        userRuns.every((run) =>
-          usageLimitHoldsQueue({ ...limitRecords, runs: projection.runs }, run.providerInstanceId),
+        limitSettings !== null &&
+        userRuns.every(
+          (run) =>
+            usageLimitHoldsQueue(limitRecords, run.providerInstanceId) ||
+            queuedBehindLimitedTurn(limitRecords, run, limitSettings),
         );
       if (userRuns.length > 0 && !heldBehindLimit) {
         return yield* new OrchestratorDispatchError({
@@ -12425,6 +12460,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true)
         : [];
     const nowForQueue = yield* DateTime.now;
+    const queueSettings =
+      queueBehindRun === undefined && startsOrQueuesRun && latestRun?.status === "failed"
+        ? yield* serverSettings.getSettings.pipe(mapDispatchError(command))
+        : null;
     // Queue admission sees the dispatch and its mutations together, including a watch's new head.
     const waitsForQueue =
       queueBehindRun === undefined &&
@@ -12433,10 +12472,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.runs.some((run) => {
         if (run.status !== "queued" || (run.queueHeld === true && heldRunsToRelease.length === 0))
           return false;
-        const queuedProvider = queuedRunModelSelection(projection, run).instanceId;
+        const waitsOn =
+          queueSettings !== null && queuedBehindLimitedTurn(projection, run, queueSettings)
+            ? projection.thread.providerInstanceId
+            : queuedRunModelSelection(projection, run).instanceId;
         return (
-          queuedProvider === modelSelection.instanceId ||
-          !usageLimitHoldsQueue(projection, queuedProvider, nowForQueue)
+          waitsOn === modelSelection.instanceId ||
+          !usageLimitHoldsQueue(projection, waitsOn, nowForQueue)
         );
       });
     // A recovering thread drains its own queue. An independent cap wake would move it past
@@ -12452,10 +12494,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       latestRun !== null &&
       interruptedAtToolLimit(latestRun) &&
       !queueReleasedForStop(projection.runs, latestRun);
-    const queueSettings =
-      unattendedStart && latestRun?.status === "failed"
-        ? yield* serverSettings.getSettings.pipe(mapDispatchError(command))
-        : null;
     const queueForProviderRecovery =
       unattendedStart &&
       latestRun?.status === "failed" &&
@@ -12471,7 +12509,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const queueForUsageLimit =
       unattendedStart &&
       queueSettings !== null &&
-      limitedTurnGoesFirst(projection, modelSelection.instanceId, queueSettings, nowForQueue);
+      (limitedTurnGoesFirst(projection, command.scheduledTaskId, queueSettings) ||
+        (queueSettings.autoResumeLimitedThreads &&
+          usageLimitHoldsQueue(projection, modelSelection.instanceId, nowForQueue)));
     const shouldQueue =
       queueForToolLimit ||
       queueForProviderRecovery ||
