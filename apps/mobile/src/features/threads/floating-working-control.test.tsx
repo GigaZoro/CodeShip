@@ -4,7 +4,7 @@ import {
   resolveSubagentPillSegment,
 } from "@t3tools/client-runtime/state/thread-subagents";
 import * as DateTime from "effect/DateTime";
-import { act, type ReactNode } from "react";
+import { act, type ReactNode, useEffect } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, onTestFinished, vi } from "vite-plus/test";
 
@@ -13,16 +13,31 @@ type PressableProps = Children & {
   accessibilityLabel?: string;
   accessibilityHint?: string;
   onPress?: () => void;
+  onLayout?: (event: { nativeEvent: { layout: { width: number } } }) => void;
+  style?: { maxWidth: number };
 };
 
+const WINDOW_WIDTH = 390;
+const MEASURED_BUTTON_WIDTH = 160;
+
 vi.mock("react-native", () => ({
-  Pressable: ({ children, accessibilityLabel, accessibilityHint, onPress }: PressableProps) => (
-    <button aria-label={accessibilityLabel} aria-description={accessibilityHint} onClick={onPress}>
-      {children}
-    </button>
-  ),
+  Pressable: (props: PressableProps) => {
+    useEffect(() => {
+      props.onLayout?.({ nativeEvent: { layout: { width: MEASURED_BUTTON_WIDTH } } });
+    });
+    return (
+      <button
+        aria-label={props.accessibilityLabel}
+        aria-description={props.accessibilityHint}
+        onClick={props.onPress}
+        style={props.style}
+      >
+        {props.children}
+      </button>
+    );
+  },
   View: ({ children }: Children) => children,
-  useWindowDimensions: () => ({ width: 390, height: 844 }),
+  useWindowDimensions: () => ({ width: WINDOW_WIDTH, height: 844 }),
 }));
 vi.mock("react-native-reanimated", () => {
   const animation = { duration: () => animation, delay: () => animation, reduceMotion: () => null };
@@ -66,6 +81,7 @@ const command = {
 function renderControl(
   tasks: ReadonlyArray<object>,
   statuses: ReadonlyArray<OrchestrationV2TurnItemStatus>,
+  queuedCount = 0,
 ) {
   (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
   const onOpenAgents = vi.fn();
@@ -93,7 +109,7 @@ function renderControl(
         onScrollToEnd={() => {}}
         agents={resolveSubagentPillSegment(turn)}
         onOpenAgents={onOpenAgents}
-        queuedCount={0}
+        queuedCount={queuedCount}
         onOpenQueue={() => {}}
       />,
     ),
@@ -123,4 +139,12 @@ it("counts the commands still running", () => {
 
   expect(button.textContent).toBe("1/2");
   expect(button.getAttribute("aria-label")).toBe("Open commands, 1 of 2 commands running");
+});
+
+it("leaves the queue button its room", () => {
+  const { button } = renderControl([command, command], ["completed", "failed"], 1);
+
+  expect(Number.parseFloat(button.style.maxWidth)).toBeLessThanOrEqual(
+    WINDOW_WIDTH - MEASURED_BUTTON_WIDTH,
+  );
 });
