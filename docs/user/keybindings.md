@@ -184,6 +184,8 @@ a shortcut.
 
 ## Commands with special behavior
 
+`mod+alt+b` opens and closes the right panel. `mod+alt+shift+b` maximizes it, opening it first when it is closed.
+
 `mod+alt+z` snoozes the open thread by opening the command palette on its Snooze options, and
 `mod+alt+e` archives it. `thread.reopenLastArchived` (`mod+alt+shift+e`) unarchives the most recently
 archived thread on any connected machine and opens it; the command palette has the same action as

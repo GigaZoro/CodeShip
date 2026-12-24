@@ -1,7 +1,7 @@
 import type { VcsListRefsInput, VcsListRefsResult, VcsRef } from "@t3tools/contracts";
 import { RegistryContext } from "@effect/atom-react";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
-import { act, type ReactNode } from "react";
+import { act, useLayoutEffect, type ReactNode } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vite-plus/test";
 
@@ -19,11 +19,24 @@ const harness = vi.hoisted(() => ({
   holds: (_input: VcsListRefsInput): boolean => false,
 }));
 
+// Holds what is mounted: a control whose props did not change is not rendered again.
+function useShown(shown: Map<string, PressProps>, props: PressProps) {
+  useLayoutEffect(() => {
+    shown.set(props.label, props);
+    return () => {
+      shown.delete(props.label);
+    };
+  });
+}
+
 vi.mock("@react-navigation/native", () => ({
   useFocusEffect: () => {},
   useNavigation: () => ({ goBack: () => {}, isFocused: () => true }),
 }));
 vi.mock("../../../components/ui/SheetHeader", () => ({ SheetHeader: () => null }));
+vi.mock("../../../components/ui/AppText", () => ({
+  AppText: ({ children }: { children: ReactNode }) => <span>{children}</span>,
+}));
 vi.mock("../../../components/ui/FitSheet", () => ({
   FitSheet: ({ children }: { children: ReactNode }) => children,
 }));
@@ -39,13 +52,13 @@ vi.mock("../../../components/ui/ListSection", () => ({
 }));
 vi.mock("../../../components/ui/ListChoiceRow", () => ({
   ListChoiceRow: (props: PressProps) => {
-    harness.rows.set(props.label, props);
+    useShown(harness.rows, props);
     return null;
   },
 }));
 vi.mock("./gitSheetComponents", () => ({
   SheetActionButton: (props: PressProps) => {
-    harness.buttons.set(props.label, props);
+    useShown(harness.buttons, props);
     return null;
   },
 }));
@@ -145,8 +158,6 @@ function setup() {
   const registry = AtomRegistry.make();
   const root = createRoot(document.createElement("div"));
   const render = () => {
-    harness.rows.clear();
-    harness.buttons.clear();
     act(() =>
       root.render(
         <RegistryContext.Provider value={registry}>

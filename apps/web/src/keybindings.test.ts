@@ -709,10 +709,10 @@ describe("resolveShortcutCommand", () => {
     );
   });
 
-  it("maximizes the right panel with mod+alt+e by default", () => {
-    // macOS reports Option+E as the dead key "´", so the physical key decides.
-    const mac = event({ key: "´", code: "KeyE", metaKey: true, altKey: true });
-    const linux = event({ key: "e", code: "KeyE", ctrlKey: true, altKey: true });
+  it("maximizes the right panel with mod+alt+shift+b by default", () => {
+    // macOS reports Option+Shift+B as "ı", so the physical key decides.
+    const mac = event({ key: "ı", code: "KeyB", metaKey: true, altKey: true, shiftKey: true });
+    const linux = event({ key: "B", code: "KeyB", ctrlKey: true, altKey: true, shiftKey: true });
     assert.strictEqual(
       resolveShortcutCommand(mac, DEFAULT_RESOLVED_KEYBINDINGS, { platform: "MacIntel" }),
       "rightPanel.toggleMaximized",
