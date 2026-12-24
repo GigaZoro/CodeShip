@@ -173,6 +173,15 @@ describe("withNoticeLog", () => {
     expect(log.getSnapshot()).toHaveLength(2);
   });
 
+  it("keeps two loading notices apart so closing one leaves the other to finish", () => {
+    const { log, manager } = setup();
+    const first = manager.add({ type: "loading", title: "Preparing the checkout" });
+    const second = manager.add({ type: "loading", title: "Preparing the checkout" });
+    manager.close(first);
+    expect(second).not.toBe(first);
+    expect([log.get(first)?.outcome, log.get(second)?.outcome]).toEqual(["closed", "open"]);
+  });
+
   it("keeps the same message on different threads apart", () => {
     const { log, manager } = setup();
     manager.add({ title: "Done", data: { source: "thread-notification", threadId: "a" } });

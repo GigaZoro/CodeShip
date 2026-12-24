@@ -100,6 +100,8 @@ function threadKeyOf(data: NoticeData | undefined): string | null {
 function coalesceKeyOf(record: NoticeRecord): string | null {
   // Different messages from one emitter stay apart; only a string title can be compared.
   if (typeof record.title !== "string") return null;
+  // A loading notice is its caller's handle: merged, one caller's close would end the other's.
+  if (record.type === "loading") return null;
   return JSON.stringify([
     record.channel,
     record.delivery,
