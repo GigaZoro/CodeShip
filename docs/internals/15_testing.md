@@ -24,6 +24,7 @@ Rules for writing tests, and for asking for them in review.
   - No per-test timeout argument or `retry`. The project timeout is the ceiling, and flaky tests are fixed, not retried.
   - Give a live test over real processes a few checks, not every case in one body. A stalled Windows runner takes seconds over each process start, so a test that starts hundreds reaches the ceiling while its neighbours pass. Share the setup in a helper and split by what is checked.
   - A test that runs Vitest on fixture files uses [`nestedVitest`](../../packages/shared/src/testing/nestedVitest.ts). A `spawnSync` limit ends only the `vp` it started: Vitest and its browser keep running, and the failure does not say what they were doing.
+  - A test that imports a module with a large graph after `vi.resetModules()` also imports it statically at the top of the file, as `useTheme.test.ts` does. Otherwise the first test loads that graph inside its own time limit, which a busy machine runs past, and the setup it leaves running breaks the next test.
   - Read a line log that another process still writes, such as a mock agent's request log, with `readFinishedLines` (`@t3tools/shared/testing/finishedLines`). On Linux a read during an append can end mid-line.
   - No `performance.now()` or `Date.now()` deltas. Assert on events and counts, not elapsed time.
   - Browser tests assert through `expect.element` or `vi.waitFor`, never `requestAnimationFrame` or `transitionend`.
