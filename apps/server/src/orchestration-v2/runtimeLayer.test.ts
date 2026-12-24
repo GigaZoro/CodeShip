@@ -23480,6 +23480,117 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         }),
       );
 
+      const chatWithWaitingAgentMessage = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        queuedOn: ProviderInstanceId,
+        sentBeforeTheStop = false,
+      ) {
+        recordedLimits.clear();
+        codexAlternateHasRoom = true;
+        claudeHasRoom = false;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { failedRun } = yield* setupLimitedThread(threadId, {
+          switching: false,
+          queueOnAlternate: sentBeforeTheStop,
+        });
+        if (sentBeforeTheStop) yield* orchestrator.resumeQueuedRuns;
+        else
+          yield* sendToChat(threadId, {
+            commandId: CommandId.make(`${threadId}:agent`),
+            messageId: MessageId.make(`${threadId}:agent`),
+            createdBy: "agent",
+            creationSource: "mcp",
+            modelSelection: { ...modelSelection, instanceId: queuedOn },
+          });
+        const { runs, thread } = yield* orchestrator.getThreadProjection(threadId);
+        assert.deepEqual(
+          runs.map((run) => [run.status, run.providerInstanceId]),
+          [
+            ["failed", modelSelection.instanceId],
+            ["queued", queuedOn],
+          ],
+        );
+        assert.equal(thread.limitRecovery?.runId, failedRun.id);
+        return { failedRun, waitingRun: runs[1]! };
+      });
+
+      it.effect.each([
+        { name: "on another account", id: "other", queuedOn: alternateInstanceId },
+        {
+          name: "on another account since before the stop",
+          id: "other-before",
+          queuedOn: alternateInstanceId,
+          sentBeforeTheStop: true,
+        },
+        { name: "on the same account", id: "same", queuedOn: modelSelection.instanceId },
+      ])("a typed message does not start an agent's message that waits $name", (row) =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make(`ab18307:typed-behind:${row.id}`);
+          const { failedRun } = yield* chatWithWaitingAgentMessage(
+            threadId,
+            row.queuedOn,
+            row.sentBeforeTheStop,
+          );
+
+          // With switching off, routing leaves the message on the chat's own account. The routing
+          // layer of `sendToChat` always switches, so this goes to admission directly.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`${threadId}:typed`),
+            threadId,
+            messageId: MessageId.make(`${threadId}:typed`),
+            text: "Go on.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+            modelSelection,
+            dispatchMode: { type: "queue_after_active" },
+          });
+
+          const { runs, thread } = yield* orchestrator.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => [run.status, run.providerInstanceId]),
+            [
+              ["failed", modelSelection.instanceId],
+              ["queued", row.queuedOn],
+              ["queued", modelSelection.instanceId],
+            ],
+          );
+          assert.equal(thread.limitRecovery?.runId, failedRun.id);
+          assert.isTrue(thread.limitRecovery?.autoResume);
+        }),
+      );
+
+      it.effect.each(["queue.resume", "queued-run.start"] as const)(
+        "a person can start the message that waits for the stopped turn with %s",
+        (type) =>
+          Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make(`ab18307:${type}`);
+            const { waitingRun } = yield* chatWithWaitingAgentMessage(
+              threadId,
+              alternateInstanceId,
+            );
+
+            const command = { commandId: CommandId.make(`${threadId}:start`), threadId };
+            yield* orchestrator.dispatch(
+              type === "queue.resume"
+                ? { type, ...command }
+                : { type, ...command, runId: waitingRun.id },
+            );
+
+            const { runs } = yield* orchestrator.getThreadProjection(threadId);
+            assert.deepEqual(
+              runs.map((run) => [run.status, run.providerInstanceId]),
+              [
+                ["failed", modelSelection.instanceId],
+                ["starting", alternateInstanceId],
+              ],
+            );
+          }),
+      );
+
       it.effect("a message starts at once while automatic resume is off", () =>
         Effect.gen(function* () {
           recordedLimits.clear();

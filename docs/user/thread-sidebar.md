@@ -859,7 +859,7 @@ reset time, there is no automatic continuation. With account switching enabled,
 queued messages can start on another available account. While the stopped turn is
 due to continue by itself, messages from other threads, scheduled tasks and
 finished commands wait for it whichever account they use. A message you type
-starts at once when its account has usage left.
+starts at once when its account has usage left, and otherwise waits in line.
 
 When the provider reports a reset time, choose **Resume at reset** to schedule a
 continuation. You can cancel it from the thread. When the limit holds only one model,

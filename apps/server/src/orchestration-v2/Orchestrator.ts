@@ -4139,7 +4139,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly queuedRunId?: RunId;
       /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
       readonly latestRunEnded?: boolean;
-      readonly userStarted?: boolean;
+      /**
+       * How a person let the queue go on. Both ways lift its holds, but only a queue action asks
+       * for the run at its head: a message they send says nothing about work queued before it.
+       */
+      readonly releasedBy?: "queue-action" | "message";
       readonly admitRepoCapRun?: boolean;
       readonly onUpdateDrainRefused?: () => void;
       readonly onAdmitted?: () => void;
@@ -4287,7 +4291,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const originalRun = withQueuedModel(storedQueuedRun);
         const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
         const switching = usageLimitRecoveryChoice(settings) === "switch-and-resume";
-        const nowForLimits = options?.userStarted === true ? undefined : yield* DateTime.now;
+        const nowForLimits = options?.releasedBy === undefined ? yield* DateTime.now : undefined;
         const threadLimited = usageLimitHoldsQueue(
           projection,
           originalRun.providerInstanceId,
@@ -4305,7 +4309,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // this failure owned the send, including a fresh send in the same clock tick.
         const recoverFailure =
           options?.admitRepoCapRun !== true &&
-          options?.userStarted !== true &&
+          options?.releasedBy === undefined &&
           options?.endedRunId === undefined &&
           failedRun?.status === "failed" &&
           runPredatedOrAccompanied(originalRun, failedRun);
@@ -4332,7 +4336,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             instanceId,
           );
         const providerFailed =
-          options?.userStarted !== true &&
+          options?.releasedBy === undefined &&
           failure !== null &&
           !releasedForFailure(originalRun, failedRun) &&
           failure.class !== "validation_error" &&
@@ -4342,7 +4346,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           worktreeMissing || instanceDisabledForProject(originalRun.providerInstanceId);
         // Resume can only target the last executed run, including after a server restart.
         const stoppedAtToolLimit =
-          options?.userStarted !== true && interruptedAtToolLimit(failedRun) ? failedRun : null;
+          options?.releasedBy === undefined && interruptedAtToolLimit(failedRun) ? failedRun : null;
         const startsRetry =
           stoppedAtToolLimit !== null && answersStop(originalRun.abortRecovery, stoppedAtToolLimit);
         const toolLimitHold =
@@ -4465,7 +4469,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           failedRun?.status === "failed" &&
           projection.thread.providerInstanceId === failedRun.providerInstanceId &&
           ((threadLimited && failedRun.providerInstanceId === originalRun.providerInstanceId) ||
-            (options?.userStarted !== true &&
+            (options?.releasedBy !== "queue-action" &&
               queuedBehindLimitedTurn(projection, originalRun, settings)))
             ? yield* limitRecoveryCandidateFor(
                 projection.thread,
@@ -23445,7 +23449,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     yield* mapDispatchError(command)(
       startNextQueuedRun(threadId, {
         latestRunEnded: true,
-        userStarted: command.type === "message.dispatch" && typedByPersonInClient(command),
+        ...(command.type === "message.dispatch" && typedByPersonInClient(command)
+          ? { releasedBy: "message" }
+          : {}),
       }),
     );
   });
@@ -23486,7 +23492,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, {
-          userStarted: true,
+          releasedBy: "queue-action",
           ...(command.type === "queued-run.start" ? { queuedRunId: command.runId } : {}),
         }),
       );
@@ -23839,7 +23845,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           let repoCapAdmitted = false;
           yield* mapDispatchError(command)(
             startNextQueuedRun(command.threadId, {
-              userStarted: false,
               admitRepoCapRun: true,
               queuedRunId: command.runId,
               onUpdateDrainRefused: () => {
@@ -23901,7 +23906,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, {
-          userStarted: command.type !== "thread.runtime-mode.set",
+          ...(command.type === "thread.runtime-mode.set" ? {} : { releasedBy: "queue-action" }),
           ...(command.type === "queued-run.start" ? { queuedRunId: command.runId } : {}),
         }),
       );
