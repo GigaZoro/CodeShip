@@ -1,4 +1,4 @@
-import { MessageId, type NodeId } from "@t3tools/contracts/baseSchemas";
+import { MessageId, type NodeId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2Checkpoint,
@@ -23,20 +23,37 @@ export interface DelegateHost {
   readonly powerShell: boolean;
 }
 
+/** What one thread recorded: the delegate's own, or that of a subagent it started. */
 export interface DelegateRecords {
   readonly scopes: ReadonlyArray<Pick<OrchestrationV2CheckpointScope, "cwd">>;
   readonly subagents: ReadonlyArray<
-    Pick<OrchestrationV2Subagent, "command" | "origin" | "status" | "workflowRole">
+    Pick<
+      OrchestrationV2Subagent,
+      "childThreadId" | "command" | "origin" | "status" | "workflowRole"
+    >
   >;
   readonly editedFiles: ProjectionThreadEditedFiles;
   readonly activity: ProjectionScratchActivity;
-  /** What the delegate said last. */
-  readonly reply: string;
+  /** The thread belongs to a subagent its provider runs. */
+  readonly providerNative: boolean;
 }
+
+export interface DelegateWork {
+  readonly delivered: boolean;
+  /** The work items it left started. */
+  readonly startedItems: ReadonlyArray<string>;
+  /** The threads that hold the rest of its work. */
+  readonly subagentThreadIds: ReadonlyArray<ThreadId>;
+}
+
+const CONTINUATION_ID_PREFIX = "no-progress-continuation:";
 
 /** The one message that asks a delegate to carry out its plan: its id allows no second one. */
 export const noProgressContinuationMessageId = (taskId: NodeId) =>
-  MessageId.make(`no-progress-continuation:${taskId}`);
+  MessageId.make(`${CONTINUATION_ID_PREFIX}${taskId}`);
+
+export const isNoProgressContinuation = (messageId: MessageId): boolean =>
+  messageId.startsWith(CONTINUATION_ID_PREFIX);
 
 /** Whether a task's first result must be work done, not a plan, a report or a review. */
 export const mustDeliverWork = (
@@ -82,16 +99,31 @@ const PROGRAM_WRITES =
   /\b(?:append|copy|write)(?:_text|_bytes|All|File)|\bopen\([^)]*,\s*["'][wax]|\bgit\b.*\b(?:commit|push)\b/u;
 const NAMED_HOME = /^(?:~|\$HOME|\$\{HOME\}|\$env:USERPROFILE)(?=$|[/\\])/u;
 const NO_FILE = /^(?:\$null|nul)$/iu;
+const RUNS_SCRIPT = /^(?:bash|bun|deno|node|powershell|pwsh|python[\d.]*|ruby|sh|tsx|zsh)$/u;
+const RUNS_TASK =
+  /^(?:bun|cargo|deno|dotnet|eas|firebase|fly|flyctl|gradle|just|make|netlify|npm|npx|pnpm|rake|task|vercel|vp|vpr|wrangler|yarn)$/u;
+const SCRIPT_FILE = /^[^\s-]\S*\.[a-z][a-z\d]*$/iu;
+const TEST_FILE = /\.(?:spec|test)\.\w+$/iu;
+/** A script or task named for bringing work to where it is used, as in `land-main.mjs`. */
+const NAMES_LANDING = /(?:^|[-._:/\\])(?:deploy|land|publish|release|ship)(?=$|[-._:])/iu;
+const RUNS_NOTHING = /^(?:-h|--help|--dry-run)$/u;
 
 // Tools that read or arrange the chat. Commands and delegates count by what they did.
 const TOOL_WITHOUT_WORK =
   /(?:^|_)(?:capabilities|find|get|guide|links?|list|logs|query|read|receipts|records|search|status|unlink|wait)(?:_|$)|^(?:ask_user|comment_on_issue|delegate_task|request_secret|send_to_user|set_issue_state|t3_command_run|t3_thread_(?:configure|organize|update)|task_cancel)$/iu;
+// Some providers record all a subagent did as tools of their own, named freely, such as `Edit a.ts`.
+const OWN_TOOL_WITHOUT_WORK =
+  /^(?!.*replace)(?:fetch|find|glob|grep|list|ls|manage_task|monitor|read|search|send_message|skill|structuredoutput|task(?:output|stop)|think|todo|toolsearch|view|web)/iu;
 const MCP_TOOL = /^(?:mcp__.+?__|[\w-]+\.)(?<tool>[\w-]+)$/u;
 
 const STARTED_STATE = /^(?:active|committed|doing|in[ -]?progress|started)$/iu;
 const BLOCKED_REPLY = /^\W*blocked\b/iu;
 
-type ItemState = readonly [id: string, state: string];
+type ItemState = readonly [item: string, state: string];
+
+/** An id the shell fills in, as in `--id $ID`: its item changed state, but has no name here. */
+const EXPANSION = /[$`]/u;
+const itemName = (id: string) => (/^\d+$/u.test(id) ? `AB#${id}` : id);
 
 /** Where a write goes: to scratch, to the workspace, whose changes checkpoints show, or elsewhere. */
 function placeOf(
@@ -104,6 +136,19 @@ function placeOf(
   if (!path.isAbsolute(target)) return "workspace";
   if (workspaces.some((root) => isWithinRoot(path, target, root))) return "workspace";
   return scratchRoots.some((root) => isWithinRoot(path, target, root)) ? "scratch" : "elsewhere";
+}
+
+function runsLanding({ name, args }: ShellCommand): boolean {
+  const words = args.map(({ value }) => value);
+  if (words.some((word) => RUNS_NOTHING.test(word))) return false;
+  if (NAMES_LANDING.test(name)) return true;
+  const script = RUNS_SCRIPT.test(name) ? words.find((word) => SCRIPT_FILE.test(word)) : undefined;
+  if (script !== undefined)
+    return !TEST_FILE.test(script) && NAMES_LANDING.test(script.split(/[/\\]/u).at(-1) ?? "");
+  return (
+    RUNS_TASK.test(name) &&
+    words.some((word) => /^[\w:-]+$/u.test(word) && NAMES_LANDING.test(word))
+  );
 }
 
 function didWork(
@@ -144,24 +189,25 @@ function itemStateFrom({ name, args }: ShellCommand): ItemState | undefined {
     const id = words[words.indexOf("--id") + 1];
     const state = words[words.indexOf("--state") + 1];
     return words.includes("--id") && words.includes("--state") && id && state
-      ? [id, state]
+      ? [itemName(id), state]
       : undefined;
   }
   const script = words.findIndex((word) => /\.[cm]?js$/u.test(word));
   const [verb, item = "", state] = words.slice(script + 1);
-  const id = /^(?:AB#)?(?<id>\d+)$/u.exec(item)?.groups?.id;
-  if (script === -1 || id === undefined) return undefined;
+  const id = item.replace(/^AB#/u, "");
+  if (script === -1 || !(/^\d+$/u.test(id) || EXPANSION.test(id))) return undefined;
+  const named = itemName(id);
   switch (verb) {
     case "set":
-      return state === undefined || state.startsWith("-") ? undefined : [id, state];
+      return state === undefined || state.startsWith("-") ? undefined : [named, state];
     case "claim":
     case "start":
-      return [id, "Active"];
+      return [named, "Active"];
     case "release":
     case "requeue":
-      return [id, "New"];
+      return [named, "New"];
     case "close":
-      return [id, "Closed"];
+      return [named, "Closed"];
     default:
       return undefined;
   }
@@ -170,26 +216,33 @@ function itemStateFrom({ name, args }: ShellCommand): ItemState | undefined {
 // Providers wrap a tool's arguments differently, so its fields are read wherever they are.
 function toolItemState(inputJson: string): ItemState | undefined {
   const state = /"state"\s*:\s*"([^"]+)"/u.exec(inputJson)?.[1];
-  const id = /"(?:key|url)"\s*:\s*"[^"]*?(\d+)"/u.exec(inputJson)?.[1];
-  return id === undefined || state === undefined ? undefined : [id, state];
+  const issue = /"(?:key|url)"\s*:\s*"([^"]+)"/u.exec(inputJson)?.[1];
+  if (issue === undefined || state === undefined) return undefined;
+  const workItem = /(?:^AB#|^|\/_workitems\/edit\/)(\d+)$/u.exec(issue)?.[1];
+  return [workItem === undefined ? issue : itemName(workItem), state];
 }
 
-function toolDidWork(toolName: string | null): boolean {
+function toolDidWork(toolName: string | null, providerNative: boolean): boolean {
   if (toolName === null) return true;
   const tool = resolveT3McpToolId(toolName) ?? MCP_TOOL.exec(toolName)?.groups?.tool;
-  // A provider's own tools leave their own records: file changes, commands and subagents.
-  return tool === undefined ? toolName === "Artifact" : !TOOL_WITHOUT_WORK.test(tool);
+  if (tool !== undefined) return !TOOL_WITHOUT_WORK.test(tool);
+  // On a delegate's own thread, these leave file changes, commands and subagents of their own.
+  return providerNative ? !OWN_TOOL_WITHOUT_WORK.test(toolName) : toolName === "Artifact";
 }
 
+/** Whether a reply says that something blocks the work. */
+export const handsBackBlocker = (reply: string): boolean => BLOCKED_REPLY.test(reply);
+
 /**
- * Whether a delegate changed, committed or landed anything, or handed back a blocker, and the work
- * items it left started. What cannot be read counts as work, so only a delegate whose whole record
- * shows none has delivered nothing. `workspaceUnchanged` judges the checkpoints.
+ * Whether a thread's records show that it changed, committed or landed anything, the work items it
+ * left started, and where the rest of its work is. What cannot be read counts as work, so only a
+ * delegate whose whole record shows none has delivered nothing. `workspaceUnchanged` judges the
+ * checkpoints.
  */
 export function delegateWork(
-  { scopes, subagents, editedFiles, activity, reply }: DelegateRecords,
+  { scopes, subagents, editedFiles, activity, providerNative }: DelegateRecords,
   host: DelegateHost,
-): { readonly delivered: boolean; readonly startedItems: ReadonlyArray<string> } {
+): DelegateWork {
   const workspaces = scopes.map(({ cwd }) => cwd);
   const place = (target: string) => placeOf(target, host, workspaces);
   const reading = { powerShell: host.powerShell };
@@ -207,25 +260,32 @@ export function delegateWork(
       ),
     ].filter((item) => item !== undefined),
   );
-  const startedItems = [...itemStates].flatMap(([id, state]) =>
-    STARTED_STATE.test(state) ? [`AB#${id}`] : [],
+  const started = [...itemStates].flatMap(([item, state]) =>
+    STARTED_STATE.test(state) ? [item] : [],
+  );
+  // Commands have records of their own, and a review or research is no work done.
+  const helpers = subagents.filter(
+    ({ command, workflowRole }) =>
+      command === undefined && workflowRole !== "research" && workflowRole !== "review",
   );
 
   const delivered =
     editedFiles.capped ||
     activity.capped ||
-    startedItems.length < itemStates.size ||
-    BLOCKED_REPLY.test(reply) ||
+    started.length < itemStates.size ||
     editedFiles.paths.some((path) => place(path) !== "scratch") ||
-    subagents.some(
-      ({ origin, command, status, workflowRole }) =>
-        origin === "app_owned" &&
-        command === undefined &&
-        status === "completed" &&
-        workflowRole !== "research" &&
-        workflowRole !== "review",
+    helpers.some(
+      ({ childThreadId, origin, status }) =>
+        childThreadId === null || (origin === "app_owned" && status === "completed"),
     ) ||
-    activity.dynamicTools.some(({ toolName }) => toolDidWork(toolName)) ||
+    // A provider that does not stream a subagent's work leaves a thread without any of it.
+    (providerNative &&
+      editedFiles.paths.length +
+        activity.commandExecutions.length +
+        activity.dynamicTools.length +
+        helpers.length ===
+        0) ||
+    activity.dynamicTools.some(({ toolName }) => toolDidWork(toolName, providerNative)) ||
     scripts.some(({ input, commands, incomplete }) => {
       const passesToGit = commands.some(
         ({ name, args }) =>
@@ -235,10 +295,14 @@ export function delegateWork(
         isLandCommand(input) ||
         isPushCommand(input, reading) ||
         (incomplete && NAMES_WORK.test(input)) ||
-        commands.some((command) => didWork(command, passesToGit, place))
+        commands.some((command) => runsLanding(command) || didWork(command, passesToGit, place))
       );
     });
-  return { delivered, startedItems };
+  return {
+    delivered,
+    startedItems: started.filter((item) => !EXPANSION.test(item)),
+    subagentThreadIds: helpers.flatMap(({ childThreadId }) => childThreadId ?? []),
+  };
 }
 
 /** Whether checkpoints on both sides of every turn prove that none of them changed a file. */

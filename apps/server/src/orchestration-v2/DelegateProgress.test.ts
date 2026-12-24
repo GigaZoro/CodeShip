@@ -1,12 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { CheckpointId, NodeId, RunId } from "@t3tools/contracts/baseSchemas";
+import { CheckpointId, NodeId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Path from "effect/Path";
 
 import {
   delegateWork,
+  handsBackBlocker,
   mustDeliverWork,
   workspaceUnchanged,
   type DelegateRecords,
@@ -18,8 +19,16 @@ const idle: DelegateRecords = {
   subagents: [],
   editedFiles: { paths: [], capped: false },
   activity: { capped: false, commandExecutions: [], dynamicTools: [] },
-  reply: "Plan uncritiqued.",
+  providerNative: false,
 };
+const helper = {
+  childThreadId: ThreadId.make("thread:helper"),
+  command: undefined,
+  origin: "app_owned",
+  status: "completed",
+  workflowRole: "implementation",
+} as const;
+const native = { ...helper, origin: "provider_native", workflowRole: undefined } as const;
 const commands = (...inputs: ReadonlyArray<string>): Partial<DelegateRecords> => ({
   activity: {
     capped: false,
@@ -96,23 +105,40 @@ describe("delegateWork", () => {
     ["a tool that writes", tool("mcp__t3-code__pull_request_create")],
     ["another server's tool that writes", tool("mcp__files__write_file")],
     ["a tool without a name", tool(null)],
-    ["a blocker as its reply", { reply: "**Blocked:** the API is down." }],
-    [
-      "a delegate of its own that did work",
-      {
-        subagents: [
-          {
-            origin: "app_owned",
-            command: undefined,
-            status: "completed",
-            workflowRole: "implementation",
-          },
-        ],
-      },
-    ],
+    ["a landing helper", commands("node ~/.agents/tools/land-main.mjs --branch fix")],
+    ["a deploy task", commands("npm run deploy")],
+    ["a deploy script", commands("./scripts/deploy.sh --prod")],
+    ["a deploy script run by a shell", commands("bash scripts/deploy-prod.sh")],
+    ["a publish by a tool", commands("dotnet publish -c Release")],
+    ["a delegate of its own that did work", { subagents: [helper] }],
+    ["a subagent without a thread to read", { subagents: [{ ...native, childThreadId: null }] }],
+    ["an edit by a subagent", { ...tool("Edit a.ts"), providerNative: true }],
+    ["a replacement by a subagent", { ...tool("find_and_replace"), providerNative: true }],
+    ["a subagent's thread that records nothing", { providerNative: true }],
   ])("counts %s as work", ([, records]) =>
     Effect.gen(function* () {
       assert.isTrue((yield* judge(records)).delivered);
+    }),
+  );
+
+  it.effect("names the threads of the subagents whose own records decide", () =>
+    Effect.gen(function* () {
+      const research = { ...helper, childThreadId: ThreadId.make("thread:research") };
+      const failed = { ...helper, childThreadId: ThreadId.make("thread:failed") };
+      assert.deepEqual(
+        yield* judge({
+          subagents: [
+            native,
+            { ...failed, status: "failed" },
+            { ...research, workflowRole: "research" },
+          ],
+        }),
+        {
+          delivered: false,
+          startedItems: [],
+          subagentThreadIds: [native.childThreadId, failed.childThreadId],
+        },
+      );
     }),
   );
 
@@ -127,14 +153,11 @@ describe("delegateWork", () => {
     ["a note in a scratch folder", commands("mkdir -p /tmp/n && echo plan > /tmp/n/plan.md")],
     ["a read of a pull request", commands("gh pr view 12 --json state")],
     ["a chat tool", tool("mcp__t3-code__send_to_user")],
-    [
-      "a review it asked for",
-      {
-        subagents: [
-          { origin: "app_owned", command: undefined, status: "completed", workflowRole: "review" },
-        ],
-      },
-    ],
+    ["a landing helper it read", commands("cat ~/.agents/tools/land-main.mjs")],
+    ["a landing helper's usage", commands("node ~/.agents/tools/land-main.mjs --help")],
+    ["a landing helper's test", commands("node ~/.agents/tools/land-main.test.mjs")],
+    ["a review it asked for", { subagents: [{ ...helper, workflowRole: "review" }] }],
+    ["a read by a subagent", { ...tool("Read"), providerNative: true }],
   ])("does not count %s as work", ([, records]) =>
     Effect.gen(function* () {
       assert.isFalse((yield* judge(records)).delivered);
@@ -155,10 +178,24 @@ describe("delegateWork", () => {
       false,
       ["AB#12"],
     ],
+    [
+      "set Active in another tracker",
+      tool("mcp__t3-code__set_issue_state", { key: "ENG-12", state: "In Progress" }),
+      false,
+      ["ENG-12"],
+    ],
     ["named by a review", commands("node review-dispatch.mjs start --item 12"), false, []],
+    [
+      "closed through a variable",
+      commands('ID=12; az boards work-item update --id "$ID" --state Closed'),
+      true,
+      [],
+    ],
+    ["set back through a variable", commands("node fix.mjs set $ID New"), true, []],
+    ["set Active through a variable", commands("node fix.mjs set $ID Active"), false, []],
   ])("reads an item that was %s", ([, records, delivered, startedItems]) =>
     Effect.gen(function* () {
-      assert.deepEqual(yield* judge(records), { delivered, startedItems });
+      assert.deepEqual(yield* judge(records), { delivered, startedItems, subagentThreadIds: [] });
     }),
   );
 
@@ -171,6 +208,16 @@ describe("delegateWork", () => {
       assert.isFalse(delivered);
     }),
   );
+});
+
+describe("handsBackBlocker", () => {
+  it.each([
+    ["Blocked: the API is down.", true],
+    ["**Blocked:** the API is down.", true],
+    ["Nothing is blocked. Plan uncritiqued.", false],
+  ])("reads %s", (reply, expected) => {
+    assert.equal(handsBackBlocker(reply), expected);
+  });
 });
 
 describe("mustDeliverWork", () => {

@@ -252,12 +252,15 @@ import { ABORT_WAKE_WINDOW_MS, ABORT_WAKE_MAX_CHARS } from "./RunAbort.ts";
 import { runningTaskForScopeKey, supersedingTaskId, tasksReplacedBy } from "./DelegatedWorkKey.ts";
 import {
   delegateWork,
+  handsBackBlocker,
+  isNoProgressContinuation,
   mustDeliverWork,
   noProgressContinuationMessageId,
   noProgressContinuationText,
   noProgressResult,
   workspaceUnchanged,
   type DelegateHost,
+  type DelegateRecords,
 } from "./DelegateProgress.ts";
 import { commonSource, notificationTurnItem } from "@t3tools/provider-core/server/notification";
 import {
@@ -1918,6 +1921,13 @@ function withQueueHold(run: OrchestrationV2Run, queueHeld: boolean): Orchestrati
   };
 }
 
+/** A hold only a person lifts: a restart's resume or a free repository slot lifts its own. */
+const awaitsPersonsRelease = (run: OrchestrationV2Run): boolean =>
+  run.status === "queued" &&
+  run.queueHeld === true &&
+  run.queueHeldByRestart !== true &&
+  run.queueHeldByRepoCap !== true;
+
 function interruptedAtToolLimit(run: OrchestrationV2Run | null | undefined) {
   return run?.status === "interrupted" && run.interruptedAtToolLimit === true;
 }
@@ -2515,6 +2525,8 @@ function runForSourcePoint(
 }
 
 const DELEGATED_CHILD_RUN_WINDOW = 20;
+/** Past this many subagents a delegate counts as having worked, so a check never reads them all. */
+const DELEGATE_SUBAGENTS_READ = 50;
 
 type DelegatedChildControls = ProjectionRecords<
   "runs" | "messages" | "subagents" | "providerThreads"
@@ -20043,13 +20055,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       // Stop makes a restart's hold the user's, so a later run cannot release it. Wakes were
       // cancelled above: Stop's runtime restart ends the turns they came from.
-      if (
-        run.queueHeld === true &&
-        run.queueHeldByRestart !== true &&
-        run.queueHeldByRepoCap !== true &&
-        run.queueHeldByFailure === undefined
-      )
-        continue;
+      if (awaitsPersonsRelease(run) && run.queueHeldByFailure === undefined) continue;
       yield* emitEvent({
         type: "run.updated",
         threadId: thread.id,
@@ -21760,53 +21766,92 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const readDelegateRecords = Effect.fn("Orchestrator.readDelegateRecords")(function* (
+    threadId: ThreadId,
+  ) {
+    const [records, editedFiles, activity] = yield* Effect.all([
+      projectionStore.getThreadRecords(
+        threadId,
+        ["runs", "messages", "checkpoints", "checkpointScopes", "subagents"],
+        { messageRoles: ["user"] },
+      ),
+      projectionStore.getThreadEditedFiles(threadId),
+      projectionStore.getThreadScratchActivity(threadId),
+    ]);
+    return {
+      ...records,
+      scopes: records.checkpointScopes,
+      editedFiles,
+      activity,
+      providerNative: isProviderNativeSubagentThread(records.thread),
+    };
+  });
+
+  /** What the subagents a delegate started did, and those they started: each works on its own thread. */
+  const readSubagentWork = Effect.fn("Orchestrator.readSubagentWork")(function* (
+    delegate: Pick<DelegateRecords, "scopes">,
+    subagentThreadIds: ReadonlyArray<ThreadId>,
+  ) {
+    const startedItems: Array<string> = [];
+    // Grows with the threads each one names; a set visits what is added while it is read.
+    const threadIds = new Set(subagentThreadIds);
+    for (const threadId of threadIds) {
+      const records = yield* readDelegateRecords(threadId).pipe(
+        Effect.catchTags({ ProjectionStoreThreadNotFoundError: () => Effect.succeed(null) }),
+      );
+      if (records === null || threadIds.size > DELEGATE_SUBAGENTS_READ)
+        return { delivered: true, startedItems };
+      // Subagents of a provider work in the delegate's folder and name none of their own.
+      const work = delegateWork(
+        { ...records, scopes: [...records.scopes, ...delegate.scopes] },
+        delegateHost,
+      );
+      if (work.delivered || !workspaceUnchanged(records.runs, records.checkpoints))
+        return { delivered: true, startedItems };
+      startedItems.push(...work.startedItems);
+      for (const id of work.subagentThreadIds) threadIds.add(id);
+    }
+    return { delivered: false, startedItems };
+  });
+
   /**
    * Checks a delegate that must deliver work and ended its turn. One that shows none is asked once
-   * to carry out its plan; a second such end returns the result its stopped task reports.
+   * to carry out its plan; a second such end returns how its task ends and the result it reports.
    * Callers hold the parent's lock, so this sends under the child's alone.
    */
   const checkDelegateDelivered = Effect.fn("Orchestrator.checkDelegateDelivered")(function* (
     childThreadId: ThreadId,
     task: OrchestrationV2Subagent,
     childRun: OrchestrationV2Run,
-    reply: string,
+    result: Pick<ReturnType<typeof subagentResultForRun>, "reply" | "text">,
   ) {
     const messageId = noProgressContinuationMessageId(task.id);
-    const continuation = (yield* projectionStore.getMessagesById(childThreadId, [messageId])).get(
-      messageId,
-    );
-    const continuationRun =
-      continuation?.runId == null
-        ? undefined
-        : yield* projectionStore.getRun(childThreadId, continuation.runId);
-    if (
-      continuationRun !== undefined &&
-      delegatedTaskTerminalStatus(continuationRun.status) === null
-    )
-      return { type: "pending" } as const;
+    const readContinuation = Effect.gen(function* () {
+      const message = (yield* projectionStore.getMessagesById(childThreadId, [messageId])).get(
+        messageId,
+      );
+      const run =
+        message?.runId == null
+          ? undefined
+          : yield* projectionStore.getRun(childThreadId, message.runId);
+      return {
+        sent: message !== undefined,
+        run,
+        open:
+          run !== undefined &&
+          delegatedTaskTerminalStatus(run.status) === null &&
+          !awaitsPersonsRelease(run),
+      };
+    });
+    const continuation = yield* readContinuation;
+    if (continuation.open) return { type: "pending" } as const;
     // Read before the records, so a capture that settles in between is not missed.
     const capturePending = yield* awaitsCheckpointCapture(childRun);
-    const [records, editedFiles, activity] = yield* Effect.all([
-      projectionStore.getThreadRecords(
-        childThreadId,
-        ["runs", "messages", "checkpoints", "checkpointScopes", "subagents"],
-        { messageRoles: ["user"] },
-      ),
-      projectionStore.getThreadEditedFiles(childThreadId),
-      projectionStore.getThreadScratchActivity(childThreadId),
-    ]);
-    const work = delegateWork(
-      {
-        scopes: records.checkpointScopes,
-        subagents: records.subagents,
-        editedFiles,
-        activity,
-        reply,
-      },
-      delegateHost,
-    );
+    const records = yield* readDelegateRecords(childThreadId);
+    const work = delegateWork(records, delegateHost);
     if (
       work.delivered ||
+      handsBackBlocker(result.reply) ||
       // A person's message can change what the delegate should do.
       records.messages.some(
         (message) => message.createdBy === "user" && message.notification === undefined,
@@ -21817,12 +21862,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (capturePending) return { type: "pending" } as const;
     if (!workspaceUnchanged(records.runs, records.checkpoints))
       return { type: "delivered" } as const;
+    const subagentWork = yield* readSubagentWork(records, work.subagentThreadIds);
+    if (subagentWork.delivered) return { type: "delivered" } as const;
+    const startedItems = [...new Set([...work.startedItems, ...subagentWork.startedItems])];
+    // Its turn never began, so what stopped the delegate is that failure, not its plan.
+    if (continuation.run?.status === "failed" && continuation.run.startedAt === null) {
+      const { turnItems } = yield* projectionStore.getThreadRecords(childThreadId, ["turnItems"], {
+        turnItemRunIds: [continuation.run.id],
+        turnItemTypes: ["error"],
+      });
+      return {
+        type: "ended",
+        status: "failed",
+        result: subagentResultForRun(
+          { messages: [], turnItems, providerTurns: [] },
+          continuation.run,
+        ).text,
+      } as const;
+    }
     const stopped = {
-      type: "stopped",
-      result: noProgressResult(work.startedItems, reply),
+      type: "ended",
+      status: "interrupted",
+      result: noProgressResult(startedItems, result.text),
     } as const;
     // Nobody waits for a dismissed task, so nothing continues it.
-    if (continuation !== undefined || task.completionDelivery?.state === "disposed") return stopped;
+    if (continuation.sent || task.completionDelivery?.state === "disposed") return stopped;
     return yield* threadDispatch
       .withLock(
         childThreadId,
@@ -21832,7 +21896,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageId,
           threadId: childThreadId,
           demandSourceRunId: childRun.id,
-          text: noProgressContinuationText(work.startedItems),
+          text: noProgressContinuationText(startedItems),
           notification: {
             source: { kind: "system" },
             outcome: "updated",
@@ -21845,7 +21909,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }),
       )
       .pipe(
-        Effect.as({ type: "pending" } as const),
+        // It joins a queue that is held without an update of its own.
+        Effect.andThen(readContinuation),
+        Effect.map(({ open }) => (open ? ({ type: "pending" } as const) : stopped)),
         // The first refusal is raw; its receipt makes the next one permanent.
         Effect.retry({ times: 1 }),
         // A child that can no longer take a message still has to end its task.
@@ -22072,10 +22138,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         taskRuns.length === 0 &&
         mustDeliverWork(task, childControls.thread)
       ) {
-        const check = yield* checkDelegateDelivered(childThreadId, task, childRun, result.text);
+        const check = yield* checkDelegateDelivered(childThreadId, task, childRun, result);
         if (check.type === "pending") return;
-        if (check.type === "stopped") {
-          outcome = terminalStatus = "interrupted";
+        if (check.type === "ended") {
+          outcome = terminalStatus = check.status;
           resultText = check.result;
         }
       }
@@ -24242,6 +24308,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (stored.event.payload.status === "queued" ||
               stored.event.payload.status === "starting" ||
               stored.event.payload.status === "waiting")) ||
+            (stored.event.payload.status === "queued" &&
+              isNoProgressContinuation(stored.event.payload.userMessageId)) ||
             stored.event.payload.status === "completed" ||
             stored.event.payload.status === "interrupted" ||
             stored.event.payload.status === "failed" ||

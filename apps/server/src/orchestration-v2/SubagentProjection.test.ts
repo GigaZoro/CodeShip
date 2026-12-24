@@ -708,13 +708,15 @@ it("orders a task's assistant messages and proposed plans by turn item, not by t
   assert.equal(result.messageId, report.message.id);
   assert.equal(result.turnItemId, report.turnItem.id);
   const reported = { runAttemptId: run.activeAttemptId, ordinal: 1, model: "gpt-5.4-mini" };
+  const noted = subagentResultForRun(
+    { ...projection, messages: [report.message], providerTurns: [reported as never] },
+    run,
+  );
   assert.equal(
-    subagentResultForRun(
-      { ...projection, messages: [report.message], providerTurns: [reported as never] },
-      run,
-    ).text,
+    noted.text,
     "Requested model gpt-5.4; the provider reported running gpt-5.4-mini.\n\nAll steps passed.",
   );
+  assert.equal(noted.reply, "All steps passed.");
 
   // A plan-mode child can end with only a proposed plan, as Codex does; the plan is what it delivers.
   const plan = {
