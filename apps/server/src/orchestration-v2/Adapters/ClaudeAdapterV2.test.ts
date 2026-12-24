@@ -25330,6 +25330,18 @@ describe("ClaudeAdapterV2 background wake turns", () => {
             if (preservesService)
               yield* harness.offerAndWait(claudeSdkFrame({ ...wakeNotification }));
             if (completedBeforeHook) {
+              yield* harness.offerAndWait(
+                claudeSdkFrame({
+                  type: "user",
+                  uuid: "00000000-0000-4000-8000-000000000624",
+                  session_id: WAKE_NATIVE_SESSION,
+                  parent_tool_use_id: null,
+                  message: {
+                    role: "user",
+                    content: [{ type: "tool_result", tool_use_id: caller, content: text }],
+                  },
+                }),
+              );
               for (const frame of [
                 claudeSdkFrame({
                   ...wakeTaskStarted,

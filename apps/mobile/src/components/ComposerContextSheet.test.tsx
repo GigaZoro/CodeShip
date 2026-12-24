@@ -22,6 +22,7 @@ vi.mock("./ui/FilePreviewModal", async () => {
     ),
   };
 });
+vi.mock("../state/entities", () => ({ useThreadTitle: () => null }));
 vi.mock("../state/assets", () => ({
   refreshAssetUrl: async () => "https://signed.test/image.png",
   useRefreshAssetUrl: () => async () => "https://signed.test/image.png",

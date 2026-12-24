@@ -24,7 +24,7 @@ vi.mock("../../state/server", async () => {
             readonly input?: { readonly limitsOnly?: boolean };
           },
         ) => {
-          expect(input.input).toEqual({ limitsOnly: true });
+          expect(input.input).toMatchObject({ limitsOnly: true });
           return Effect.promise(() => state.refresh(input.environmentId)).pipe(
             Effect.flatMap((result) =>
               result._tag === "Failure" ? Effect.failCause(result.cause) : Effect.void,

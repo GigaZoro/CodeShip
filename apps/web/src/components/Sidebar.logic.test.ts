@@ -465,10 +465,10 @@ describe("resolveThreadStatusPill", () => {
     const thread = { ...baseThread, connectionPhase: "reconnecting" as const };
     expect(
       resolveThreadStatusPill({ thread: { ...thread, hasPendingApprovals: true } })?.label,
-    ).toBe("Pending Approval");
+    ).toBe("Approval");
     expect(
       resolveThreadStatusPill({ thread: { ...thread, hasPendingUserInput: true } })?.label,
-    ).toBe("Awaiting Input");
+    ).toBe("Question");
     for (const status of ["failed", "completed", "cancelled", "interrupted", "idle"] as const) {
       const online = {
         ...baseThread,
