@@ -1835,13 +1835,22 @@ const make = Effect.gen(function* () {
     });
     yield* preparation.pipe(
       Effect.onError((cause) =>
-        failPreparedRun(
-          input,
-          threadId,
-          runId,
-          Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
-          { cancelledByPerson },
-        ),
+        // The next start prepares a run that shutdown cut again, but only while it is still
+        // "preparing". A person's cancel is recorded even then.
+        preparationScope.state._tag === "Closed" && !cancelledByPerson
+          ? Effect.logInfo("Server stop cut a run's workspace preparation", {
+              commandId: input.commandId,
+              threadId,
+              runId,
+              cause,
+            })
+          : failPreparedRun(
+              input,
+              threadId,
+              runId,
+              Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+              { cancelledByPerson },
+            ),
       ),
       Effect.ignoreCause,
       Effect.ensuring(releasePreparation(input.commandId, runId)),
