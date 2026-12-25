@@ -3,9 +3,13 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import { RuleTester } from "vite-plus/lint/plugins-dev";
 
 import { NO_ADHOC_SSE_OR_MCP_FRAMING_ALLOWLIST } from "../allowlists.ts";
 import { createOxlintRuleHarness } from "../test/utils.ts";
+import { countReferenceScans } from "../utils.ts";
+import sseRule from "./no-adhoc-sse-or-mcp-framing.ts";
+import wallClockDurationRule from "./no-wall-clock-duration.ts";
 
 const rule = createOxlintRuleHarness("t3code/no-adhoc-sse-or-mcp-framing");
 
@@ -737,6 +741,407 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
       }
     `,
   );
+
+  rule.invalid(
+    "reports streaming readers locating boundaries with buffer.search(/\\r?\\n\\r?\\n/)",
+    `
+      export function* parseSearch(buffer: string) {
+        let at: number;
+        while ((at = buffer.search(/\\r?\\n\\r?\\n/)) !== -1) {
+          const frame = buffer.slice(0, at);
+          buffer = buffer.slice(at + 2);
+          if (frame.startsWith("data: ")) yield JSON.parse(frame.slice(6));
+        }
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports newline boundary loops using regex exec, match, and string lastIndexOf",
+    `
+      export function parseExec(buffer: string) {
+        const out: Array<unknown> = [];
+        const re = /\\r?\\n/g;
+        let match: RegExpExecArray | null;
+        while ((match = re.exec(buffer)) !== null) {
+          const line = buffer.slice(0, match.index);
+          if (line.startsWith("data: ")) out.push(JSON.parse(line.slice(6)));
+        }
+        return out;
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports newline scanning via string.match(/[^\\r\\n]+/g)",
+    `
+      export function parseMatchLines(buffer: string) {
+        const lines = buffer.match(/[^\\r\\n]+/g) ?? [];
+        return lines.filter((line) => line.startsWith("data: "));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports newline scanning via string.lastIndexOf('\\n')",
+    `
+      export function parseLastIndexOf(buffer: string) {
+        const at = buffer.lastIndexOf("\\n");
+        const tail = at === -1 ? buffer : buffer.slice(at + 1);
+        return tail.startsWith("data: ") ? JSON.parse(tail.slice(6)) : null;
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports multiline regexes matching data: after an embedded newline",
+    `
+      export function parseEventAndData(body: string) {
+        return Array.from(body.matchAll(/^event: (.*)\\ndata: (.*)$/gm), (m) => ({
+          event: m[1],
+          data: m[2],
+        }));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports newline-alternation data: regexes even without the m flag",
+    `
+      export function parseAfterNewlineRegex(body: string) {
+        return body.match(/(?:^|\\r?\\n)data: ?([^\\r\\n]+)/g);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports streaming class using a #private method called via this.#handle(line)",
+    `
+      export class PrivateMethodSseReader {
+        #buffer = "";
+        push(chunk: string) {
+          this.#buffer += chunk;
+          let idx: number;
+          while ((idx = this.#buffer.indexOf("\\n")) !== -1) {
+            const line = this.#buffer.slice(0, idx);
+            this.#buffer = this.#buffer.slice(idx + 1);
+            this.#handle(line);
+          }
+        }
+        #handle(line: string) {
+          if (line.startsWith("data: ")) return JSON.parse(line.slice(6));
+          return null;
+        }
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports streaming class using a #private arrow field called via this.#handle(line)",
+    `
+      export class PrivateFieldSseReader {
+        #buffer = "";
+        push(chunk: string) {
+          this.#buffer += chunk;
+          for (const line of this.#buffer.split("\\n")) {
+            this.#handle(line);
+          }
+        }
+        #handle = (line: string) => {
+          if (line.startsWith("data: ")) return JSON.parse(line.slice(6));
+          return null;
+        };
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports static class methods splitting and handling SSE frames",
+    `
+      export class StaticSseReader {
+        static parse(body: string) {
+          return body.split("\\n").map((line) => StaticSseReader.handle(line));
+        }
+        static handle(line: string) {
+          return line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+        }
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports object-literal methods splitting and handling SSE frames",
+    `
+      export const objectParser = {
+        push(body: string) {
+          return body.split("\\n").map((line) => this.handle(line));
+        },
+        handle(line: string) {
+          return line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+        },
+      };
+    `,
+  );
+
+  rule.invalid(
+    "reports object-literal helper method passed by property reference",
+    `
+      const helpers = {
+        handle(line: string) {
+          return line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+        },
+      };
+      export function decodeViaObjectHelper(body: string) {
+        return body.split("\\n").map(helpers.handle);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports two separate helper functions linked through a shared caller",
+    `
+      function splitLines(body: string) {
+        return body.split("\\n");
+      }
+      function parseLine(line: string) {
+        return line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+      }
+      export function decodeViaSharedCaller(body: string) {
+        return splitLines(body).map(parseLine);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports colon and SSE field-name helpers linked across separate functions",
+    `
+      export const ACCEPT_HEADER = { accept: "text/event-stream" };
+      function splitColon(line: string) {
+        const idx = line.indexOf(":");
+        return idx < 0 ? [line, ""] : [line.slice(0, idx), line.slice(idx + 1)];
+      }
+      function applyField(field: string, value: string) {
+        if (field === "event") return value;
+        if (field === "data") return value;
+        return null;
+      }
+      export function readEventStream(body: string) {
+        return body.split("\\n").map((line) => {
+          const [field, value] = splitColon(line);
+          return applyField(field!, value!);
+        });
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports Stream combinators not on a hardcoded allowlist (mapAccumEffect + filterEffect)",
+    `
+      import * as Effect from "effect/Effect";
+      import * as Stream from "effect/Stream";
+      export function parsePipeline(chunks: Stream.Stream<string>) {
+        return chunks.pipe(
+          Stream.mapAccumEffect("", (acc, chunk) =>
+            Effect.succeed(["", (acc + chunk).split("\\n")] as const),
+          ),
+          Stream.flatMap((lines) => Stream.fromIterable(lines)),
+          Stream.filterEffect((line) => Effect.succeed(line.startsWith("data: "))),
+        );
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports acceptedResponse.headers.get('content-type') checks that read the body",
+    `
+      export async function readAcceptedResponse(acceptedResponse: Response) {
+        if (acceptedResponse.headers.get("content-type")?.includes("text/event-stream")) {
+          return await acceptedResponse.text();
+        }
+        return "";
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports content-type event-stream branch that iterates response.body with for-await",
+    `
+      export async function consumeChunks(response: Response) {
+        if (response.headers.get("content-type")?.includes("text/event-stream") && response.body) {
+          for await (const chunk of response.body as unknown as AsyncIterable<Uint8Array>) {
+            void chunk;
+          }
+        }
+      }
+    `,
+  );
+
+  rule.valid(
+    "allows real repo data-URI regexes (grouped MIME, lookahead, bare ^data:) called from line-splitting helpers",
+    `
+      function mediaMimeType(source: string) {
+        return /^data:((?:image|video|audio)\\/[\\w.+-]+)[;,]/i.exec(source)?.[1] ?? null;
+      }
+      function parseInlineFavicon(url: string) {
+        return /^data:(image\\/[a-z0-9.+-]+)((?:;[^,]*)?),(.*)$/is.exec(url);
+      }
+      function isBlockedDataUri(uri: string) {
+        return /^data:(?!image\\/|video\\/)/i.test(uri);
+      }
+      function bareDataUrlCheck(url: string) {
+        return /^data:/i.test(url);
+      }
+      export function classifyLines(text: string) {
+        return text.split("\\n").map((line) => ({
+          mime: mediaMimeType(line),
+          fav: parseInlineFavicon(line),
+          blocked: isBlockedDataUri(line),
+          bare: bareDataUrlCheck(line),
+        }));
+      }
+    `,
+  );
+
+  rule.valid(
+    "allows Accept-header checks through ??, ||, and arbitrary const names even alongside JSON.parse",
+    `
+      export function handleRequest(headers: Headers, rawBody: string) {
+        const parsed = JSON.parse(rawBody);
+        const wantsSse = (headers.get("accept") ?? "").includes("text/event-stream");
+        const wanted = (headers.get("accept") || "").toLowerCase();
+        if (wantsSse || wanted.includes("text/event-stream")) {
+          return { sse: true, parsed };
+        }
+        return { sse: false, parsed };
+      }
+    `,
+  );
+
+  rule.valid(
+    "allows pass-through proxy forwarding response.body without reading or parsing it",
+    `
+      export async function proxyResponse(req: Request) {
+        const response = await fetch(req);
+        if (response.headers.get("content-type")?.includes("text/event-stream")) {
+          return new Response(response.body, {
+            status: response.status,
+            headers: { "x-no-compress": "1" },
+          });
+        }
+        return response;
+      }
+    `,
+  );
+
+  rule.valid(
+    "allows NDJSON line splitting followed by JSON.parse and data-URI checks on parsed fields",
+    `
+      function isDataUrl(url: string) {
+        return url.startsWith("data:");
+      }
+      function checkField(value: string) {
+        return value.startsWith("data:");
+      }
+      export function loadNdjson(raw: string) {
+        const kept: Array<unknown> = [];
+        for (const line of raw.split("\\n")) {
+          const record = JSON.parse(line) as { avatarUrl: string; value: string };
+          if (isDataUrl(record.avatarUrl) || checkField(record.value) || record.value.startsWith("data:")) {
+            continue;
+          }
+          kept.push(record);
+        }
+        return kept;
+      }
+      export function loadNdjsonChain(raw: string) {
+        return raw
+          .split("\\n")
+          .map((line) => JSON.parse(line) as { value: string })
+          .filter((record) => !checkField(record.value));
+      }
+    `,
+  );
+
+  describe("performance scaling", () => {
+    const referenceScansLinting = (
+      ruleName: string,
+      targetRule: typeof sseRule | typeof wallClockDurationRule,
+      source: string,
+    ) => {
+      const cases: Array<() => unknown> = [];
+      RuleTester.describe = (_name, run) => run();
+      RuleTester.it = (_name, run) => cases.push(run);
+      new RuleTester().run(ruleName, targetRule, {
+        valid: [{ code: source, filename: "fixture.ts" }],
+        invalid: [],
+      });
+      const before = countReferenceScans();
+      for (const run of cases) run();
+      return countReferenceScans() - before;
+    };
+
+    const generateNonSseSource = (count: number) => {
+      const lines: Array<string> = ["declare const seed: number;", "const id = (x: number) => x;"];
+      for (let i = 0; i < count; i += 1) {
+        lines.push(`const v${i} = id(${i === 0 ? "seed" : `v${i - 1}`});`);
+      }
+      lines.push(`export const tail = v${count - 1};`);
+      return lines.join("\n");
+    };
+
+    const generateWithSseCandidates = (count: number) =>
+      [
+        "export function splitUnrelated(s: string) { return s.split('\\n'); }",
+        "export function checkUnrelated(url: string) { return url.startsWith('data:'); }",
+        generateNonSseSource(count),
+      ].join("\n");
+
+    it("skips call-graph reference scans completely on files with no SSE candidates", () => {
+      const scans = referenceScansLinting(
+        "t3code/no-adhoc-sse-or-mcp-framing",
+        sseRule,
+        generateNonSseSource(400),
+      );
+      assert.strictEqual(scans, 0);
+    });
+
+    it("scales linearly with reference count when call-graph linking runs", () => {
+      const half = referenceScansLinting(
+        "t3code/no-adhoc-sse-or-mcp-framing",
+        sseRule,
+        generateWithSseCandidates(200),
+      );
+      const full = referenceScansLinting(
+        "t3code/no-adhoc-sse-or-mcp-framing",
+        sseRule,
+        generateWithSseCandidates(400),
+      );
+      const detail = `${half} scans for 200 refs, ${full} scans for 400 refs`;
+      assert.isAbove(half, 0, detail);
+      // Quadratic scope.references.find grows ~4x when doubling N; indexed lookups grow ~2x.
+      assert.isAtMost(full, 2.5 * half, detail);
+      assert.isAtMost(full, 12 * 400, detail);
+    });
+
+    it("keeps shared utils.ts variableReference lookups linear for other rules (no-wall-clock-duration)", () => {
+      const makeDateFile = (count: number) =>
+        Array.from({ length: count }, (_, i) => `export const t${i} = Date.now();`).join("\n");
+      const half = referenceScansLinting(
+        "t3code/no-wall-clock-duration",
+        wallClockDurationRule,
+        makeDateFile(200),
+      );
+      const full = referenceScansLinting(
+        "t3code/no-wall-clock-duration",
+        wallClockDurationRule,
+        makeDateFile(400),
+      );
+      const detail = `${half} scans for 200 refs, ${full} scans for 400 refs`;
+      assert.isAbove(half, 0, detail);
+      assert.isAtMost(full, 2.5 * half, detail);
+      assert.isAtMost(full, 8 * 400, detail);
+    });
+  });
 
   rule.invalid(
     "reports embedded template strings containing a hand-rolled SSE splitter",

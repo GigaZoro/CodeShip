@@ -47,7 +47,7 @@ const isBracketedKey = (node: AstNode): boolean => {
 };
 
 /** The string a literal holds: `"b"`, or `` `b` `` with nothing substituted into it. */
-const stringLiteralValue = (node: AstNode): Option.Option<string> => {
+export const stringLiteralValue = (node: AstNode): Option.Option<string> => {
   if (node.type === "Literal" && typeof node.value === "string") return Option.some(node.value);
   if (node.type === "TemplateLiteral" && node.expressions.length === 0) {
     return Option.fromNullishOr(node.quasis[0]?.value.cooked);
@@ -88,15 +88,38 @@ const isTypeOnlyDefinition = (def: Definition): boolean => {
   return false;
 };
 
+const scopeReferenceIndex = new WeakMap<Scope, Map<AstNode, Variable | undefined>>();
+let referenceScans = 0;
+
+/** How many scope reference entries `variableReference` has scanned so far, which tests bound to keep lookups linear. */
+export const countReferenceScans = () => referenceScans;
+
+const referenceMapForScope = (scope: Scope): Map<AstNode, Variable | undefined> | undefined => {
+  if (scope.references.length === 0) return undefined;
+  let map = scopeReferenceIndex.get(scope);
+  if (map === undefined) {
+    map = new Map();
+    for (const reference of scope.references) {
+      map.set(reference.identifier, reference.resolved ?? undefined);
+    }
+    referenceScans += scope.references.length;
+    scopeReferenceIndex.set(scope, map);
+  }
+  return map;
+};
+
 function variableReference(
   sourceCode: SourceCode,
   identifier: AstNode,
 ): { readonly found: boolean; readonly variable: Variable | undefined } {
   // getScope can return a scope nested in the reference's, as a switch's is for its discriminant.
   for (let scope: Scope | null = sourceCode.getScope(identifier); scope; scope = scope.upper) {
-    const reference = scope.references.find((candidate) => candidate.identifier === identifier);
-    if (reference !== undefined) {
-      return { found: true, variable: reference.resolved ?? undefined };
+    const map = referenceMapForScope(scope);
+    if (map !== undefined) {
+      referenceScans += 1;
+      if (map.has(identifier)) {
+        return { found: true, variable: map.get(identifier) };
+      }
     }
   }
   return { found: false, variable: undefined };
