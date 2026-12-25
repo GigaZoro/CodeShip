@@ -310,6 +310,8 @@ it.effect("keeps previously published tool inputs available", () =>
         };
       } else if (name === "orchestrator_capabilities") {
         publishedSchema = withoutOptionalFields(inputSchema, ["view"]);
+      } else if (name === "preview_evaluate") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["timeoutMs"]);
       } else if (name === "t3_command_run") {
         publishedSchema = withoutOptionalFields(inputSchema, ["expectedAssertion"]);
         // Pinned clients sent the same string before the label gained help text.
