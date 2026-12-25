@@ -189,10 +189,10 @@ const batched = <S>(
 // A typecheck or test step can take several cores and gigabytes of memory, so
 // allow one step per two cores and per 6 GiB of available memory.
 export const defaultConcurrency = (cores: number, availableBytes: number) =>
-  Math.max(1, Math.min(Math.floor(cores / 2), Math.floor(availableBytes / (6 * GiB))));
+  machineBudgetSlots(cores, availableBytes);
 
-// Every run on the machine shares one slot-file set sized by the host's check policy or hardware
-// constants, independent of any single run's cgroup available memory or --concurrency.
+// Every run on the machine shares one slot-file set sized by the host's check policy or total
+// host hardware, independent of a calling process's CPU affinity, cgroup memory, or --concurrency.
 export const hostSlotBudget = (cores: number, totalBytes: number, policyMaxWorkers?: number) =>
   policyMaxWorkers !== undefined
     ? Math.max(1, policyMaxWorkers)
@@ -276,11 +276,11 @@ const sharedBudget = (
   size: number,
   startsUnderTurn: boolean,
   platform: NodeJS.Platform,
-  maxHolding = size,
-  startsWithPriority = startsUnderTurn,
+  maxHolding: number,
+  prioritySlots: boolean,
 ) => {
   let landing = startsUnderTurn;
-  const priority = startsUnderTurn || startsWithPriority;
+  const priority = startsUnderTurn || prioritySlots;
   const files = Array.from({ length: size }, (_, index) =>
     NodePath.join(directory, `slot-${index}.sqlite`),
   );
@@ -814,6 +814,11 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   // Steps claim budget one at a time, in order, so a step later in the list
   // never starts ahead of one still waiting for a slot.
   const admission = yield* Semaphore.make(1);
+  // Under a machine check policy (`maxWorkers`), a multi-worker step waits for its full share of
+  // this run's own worker cap before taking host slots, so preceding static checks do not pin it
+  // to a single worker for its entire lifetime.
+  const workerLimit =
+    options.maxWorkers === undefined ? undefined : yield* Semaphore.make(maxWorkers);
   const serial = yield* Semaphore.make(1);
   const slowTestCount = steps.filter((candidate) => candidate.slowTest).length;
   const stopSignalFor = (step: Step<R>) =>
@@ -899,7 +904,20 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
       const limited = Effect.scoped(
         Effect.gen(function* () {
           const requested = Math.min(step.workers ?? 1, maxWorkers);
-          const slots = yield* untilStopped(admission.withPermit(budget.take(requested)));
+          const slots = yield* untilStopped(
+            admission.withPermit(
+              Effect.gen(function* () {
+                if (workerLimit !== undefined) {
+                  yield* Effect.acquireRelease(
+                    workerLimit.take(requested),
+                    () => workerLimit.release(requested),
+                    { interruptible: true },
+                  );
+                }
+                return yield* budget.take(requested);
+              }),
+            ),
+          );
           // A step whose slots came as the run stopped does not start.
           if (Option.isNone(slots) || (yield* isStopped)) return stoppedResult();
           const result = yield* timed(slots.value);
@@ -2582,7 +2600,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const landing =
     shard !== undefined || Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
   const prioritySlots =
-    landing ||
     Option.getOrElse(
       yield* Config.option(Config.String(CHECK_SLOT_PRIORITY_ENV)),
       () => "",
@@ -2608,10 +2625,10 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const { settings: checkPolicy } = yield* Effect.sync(() =>
     readMachineCheckPolicy(home, hostname),
   );
+  const hostCores = NodeOS.cpus().length || NodeOS.availableParallelism();
   const slotBudget = Option.getOrElse(
     yield* override("slot-budget", Option.none(), CHECK_SLOT_BUDGET_ENV),
-    () =>
-      hostSlotBudget(NodeOS.availableParallelism(), NodeOS.totalmem(), checkPolicy?.max_workers),
+    () => hostSlotBudget(hostCores, NodeOS.totalmem(), checkPolicy?.max_workers),
   );
   const workerOptions = checkPolicy !== null ? { maxWorkers: checkPolicy.max_workers } : {};
   const timeoutOverride = yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT");

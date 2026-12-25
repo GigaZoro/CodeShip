@@ -1580,6 +1580,67 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
   );
 
   it.effect(
+    "waits for a multi-worker step's full share of this run's worker cap after smaller steps on a managed host",
+    () =>
+      Effect.gen(function* () {
+        const allocations: Record<string, number> = {};
+        const step = (name: string, workers: number, seconds = 1): Step<never> => ({
+          name,
+          workers,
+          run: (slots) =>
+            Effect.gen(function* () {
+              allocations[name] = slots;
+              yield* Effect.sleep(`${seconds} seconds`);
+              return { ok: true, output: "" };
+            }),
+        });
+        const reversed = yield* runSteps([step("b", 1), step("a", 3)], {
+          concurrency: 4,
+          maxWorkers: 2,
+          timeoutSeconds: 60,
+          slotDirectory: yield* slotDirectory,
+        }).pipe(Effect.forkChild);
+        yield* TestClock.adjust("10 seconds");
+        assert.deepStrictEqual(
+          (yield* Fiber.join(reversed)).map((result) => result.outcome),
+          ["pass", "pass"],
+        );
+        assert.deepStrictEqual(allocations, { b: 1, a: 2 });
+
+        // Mirrors a managed host (concurrency 6, host pool 9, max_workers 9) running static steps before a multi-worker test step.
+        const managedAllocations: Record<string, number> = {};
+        const managedStep = (name: string, workers: number, seconds: number): Step<never> => ({
+          name,
+          workers,
+          run: (slots) =>
+            Effect.gen(function* () {
+              managedAllocations[name] = slots;
+              yield* Effect.sleep(`${seconds} seconds`);
+              return { ok: true, output: "" };
+            }),
+        });
+        const managed = yield* runSteps(
+          [
+            ...Array.from({ length: 10 }, (_, index) =>
+              managedStep(`static-${index}`, 1, (index % 3) + 1),
+            ),
+            managedStep("test", 20, 1),
+          ],
+          {
+            concurrency: 6,
+            slotBudget: 9,
+            maxWorkers: 9,
+            timeoutSeconds: 60,
+            slotDirectory: yield* slotDirectory,
+          },
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("20 seconds");
+        assert.isTrue((yield* Fiber.join(managed)).every((result) => result.outcome === "pass"));
+        assert.strictEqual(managedAllocations["test"], 6);
+      }),
+  );
+
+  it.effect(
     "gives the next free slot to the run holding the landing turn ahead of an earlier waiter",
     () =>
       Effect.gen(function* () {
@@ -5319,25 +5380,33 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     );
   // `vp run check:changed` puts the checkout's bin folder first.
   const budgetDir = NodePath.join(host, "check-budget");
-  const checkEnv = (checkout: string, extraEnv: Record<string, string> = {}) => ({
-    ...withoutCallerSettings({ ...env, ...caller }),
-    HOME: host,
-    USERPROFILE: host,
-    TEMP: NodeOS.tmpdir(),
-    [pathKey]: [
-      NodePath.join(checkout, "node_modules/.bin"),
-      NodePath.join(import.meta.dirname, "../node_modules/.bin"),
-      NodePath.join(checkout, "node_modules", "fixture-node-bin"),
-      env[pathKey] ?? "",
-    ].join(NodePath.delimiter),
-    RECORDS: records,
-    CHECK_CHANGED_BUDGET_DIR: budgetDir,
-    T3CODE_TEST_MAX_WORKERS: "6",
-    ...extraEnv,
-  });
+  const fixtureSlotBudget = (checkArgs: ReadonlyArray<string>) => {
+    const concurrencyIndex = checkArgs.indexOf("--concurrency");
+    return concurrencyIndex >= 0 ? (checkArgs[concurrencyIndex + 1] ?? "6") : "6";
+  };
+  const checkEnv = (checkout: string, extraEnv: Record<string, string | undefined> = {}) =>
+    Object.fromEntries(
+      Object.entries({
+        ...withoutCallerSettings({ ...env, ...caller }),
+        HOME: host,
+        USERPROFILE: host,
+        TEMP: NodeOS.tmpdir(),
+        [pathKey]: [
+          NodePath.join(checkout, "node_modules/.bin"),
+          NodePath.join(import.meta.dirname, "../node_modules/.bin"),
+          NodePath.join(checkout, "node_modules", "fixture-node-bin"),
+          env[pathKey] ?? "",
+        ].join(NodePath.delimiter),
+        RECORDS: records,
+        CHECK_CHANGED_BUDGET_DIR: budgetDir,
+        T3CODE_TEST_MAX_WORKERS: "6",
+        ...extraEnv,
+      }).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    );
   const worktrees: Array<string> = [];
   return {
     root,
+    home: host,
     budgetDir,
     source,
     capabilities,
@@ -5428,14 +5497,11 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       editStep = "",
       editFile = source,
       checkArgs: ReadonlyArray<string> = [],
-      extraEnv?: Record<string, string>,
+      extraEnv?: Record<string, string | undefined>,
       checkout = root,
       base: string | null = "HEAD",
     ) {
       countCheckRun();
-      const concurrencyIndex = checkArgs.indexOf("--concurrency");
-      const fixtureSlotBudget =
-        concurrencyIndex >= 0 ? (checkArgs[concurrencyIndex + 1] ?? "6") : "6";
       return spawnCheckRun(
         process.execPath,
         [
@@ -5448,7 +5514,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
           cwd: checkout,
           encoding: "utf8",
           env: checkEnv(checkout, {
-            CHECK_CHANGED_SLOT_BUDGET: fixtureSlotBudget,
+            CHECK_CHANGED_SLOT_BUDGET: fixtureSlotBudget(checkArgs),
             FAIL_STEP: failStep,
             EDIT_STEP: editStep,
             EDIT_FILE: NodePath.join(root, editFile),
@@ -5459,13 +5525,10 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     },
     spawn(
       checkArgs: ReadonlyArray<string> = [],
-      extraEnv?: Record<string, string>,
+      extraEnv?: Record<string, string | undefined>,
       checkout = root,
     ) {
       countCheckRun();
-      const concurrencyIndex = checkArgs.indexOf("--concurrency");
-      const fixtureSlotBudget =
-        concurrencyIndex >= 0 ? (checkArgs[concurrencyIndex + 1] ?? "6") : "6";
       return NodeChildProcess.spawn(
         process.execPath,
         [
@@ -5479,7 +5542,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
           stdio: ["ignore", "pipe", "pipe"],
           timeout: CHECK_RUN_MS,
           env: checkEnv(checkout, {
-            CHECK_CHANGED_SLOT_BUDGET: fixtureSlotBudget,
+            CHECK_CHANGED_SLOT_BUDGET: fixtureSlotBudget(checkArgs),
             FAIL_STEP: "",
             EDIT_STEP: "",
             EDIT_FILE: NodePath.join(root, source),
@@ -5843,17 +5906,52 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
   });
 });
 
-it("keeps different --concurrency invocations inside one host-sized slot pool", () => {
+it("keeps different --concurrency invocations inside one host-sized slot pool from machine check policy without CHECK_CHANGED_SLOT_BUDGET", () => {
   using project = launcherFixture();
+  const agentsDir = NodePath.join(project.home, ".agents");
+  NodeFS.mkdirSync(agentsDir, { recursive: true });
+  const hostname = NodeOS.hostname();
+  NodeFS.writeFileSync(
+    NodePath.join(agentsDir, "fleet.json"),
+    JSON.stringify({ machines: { [hostname]: { os: "macos", category: "personal-laptop" } } }),
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(agentsDir, "machine-config.json"),
+    JSON.stringify({
+      machines: {
+        [hostname]: {
+          check_slots: {
+            slots: 2,
+            nice: 10,
+            max_workers: 4,
+            min_available_memory_gib: 6,
+            workloads: ["node", "ts", "vitest"],
+          },
+        },
+      },
+    }),
+  );
   project.write(project.source, "export const value = 2;\n");
+  NodeFS.mkdirSync(project.budgetDir, { recursive: true });
+  const holdSlot = (index: number) => {
+    const db = new NodeSqlite.DatabaseSync(
+      NodePath.join(project.budgetDir, `slot-${index}.sqlite`),
+    );
+    db.exec("BEGIN EXCLUSIVE;");
+    return db;
+  };
+  {
+    using _slot0 = holdSlot(0);
+    using _slot1 = holdSlot(1);
+    const narrow = project.run("", "", project.source, ["--concurrency", "2"], {
+      CHECK_CHANGED_SLOT_BUDGET: undefined,
+    });
+    expect(narrow.status, narrow.stdout + narrow.stderr).toBe(0);
+  }
   const wide = project.run("", "", project.source, ["--concurrency", "6"], {
-    CHECK_CHANGED_SLOT_BUDGET: "4",
+    CHECK_CHANGED_SLOT_BUDGET: undefined,
   });
   expect(wide.status, wide.stdout + wide.stderr).toBe(0);
-  const narrow = project.run("", "", project.source, ["--concurrency", "2"], {
-    CHECK_CHANGED_SLOT_BUDGET: "4",
-  });
-  expect(narrow.status, narrow.stdout + narrow.stderr).toBe(0);
   const slotFiles = NodeFS.readdirSync(project.budgetDir)
     .filter((name) => /^slot-\d+\.sqlite$/.test(name))
     .toSorted();
