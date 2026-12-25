@@ -1987,14 +1987,17 @@ describe.skipIf(isWindowsHost)("SSH launch during desktop update", () => {
     }),
   );
 
-  it.effect("bounds the wait when the host clock jumps back", () =>
+  it.effect.each([
+    { to: "before the update", startedAt: 0, clockJump: -30_000, polls: 1 },
+    { to: "early in the update", startedAt: -3_600_000, clockJump: -3_600_000, polls: 60 },
+  ])("bounds the wait when the host clock jumps back to $to", ({ startedAt, clockJump, polls }) =>
     Effect.gen(function* () {
       const result = runLauncher(yield* captureLauncher, {
-        marker: { startedAt: 0, expiresAt: 60_000 },
-        clockJump: -30_000,
+        marker: { startedAt, expiresAt: 60_000 },
+        clockJump,
       });
       assert.deepEqual(result.output, { remotePort: 5999, serverKind: "managed" });
-      assert.isBelow(result.events.filter((event) => event.startsWith("runtime ")).length, 62);
+      assert.equal(result.now, clockJump + (polls - 1) * 1_000);
     }),
   );
 
@@ -2054,10 +2057,10 @@ describe.skipIf(isWindowsHost)("SSH launch during desktop update", () => {
   it.effect("starts a server when the marker expires without a replacement becoming ready", () =>
     Effect.gen(function* () {
       const result = runLauncher(yield* captureLauncher, {
-        marker: { startedAt: 0, expiresAt: 3_000 },
+        marker: { startedAt: 0, expiresAt: 60_000 },
       });
       assert.deepEqual(result.output, { remotePort: 5999, serverKind: "managed" });
-      assert.equal(result.now, 3_000);
+      assert.equal(result.now, 60_000);
       assert.isTrue(result.markerExists, "an expired marker is ignored, not deleted");
       assert.equal(result.events.filter((event) => event.startsWith("start ")).length, 1);
     }),
@@ -2078,7 +2081,7 @@ describe.skipIf(isWindowsHost)("SSH launch during desktop update", () => {
   );
 
   it.effect.each([
-    { clock: "the clock passes its deadline", clockJump: 60_000, polls: 1 },
+    { clock: "the clock passes its deadline", clockJump: 59_000, polls: 2 },
     { clock: "the clock was set back", clockJump: -3_600_000, polls: 60 },
   ])(
     "fails without starting a second server when the home's owner never answers and $clock",
