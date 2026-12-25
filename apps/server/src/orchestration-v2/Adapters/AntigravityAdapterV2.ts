@@ -865,10 +865,17 @@ export function makeAntigravityAcpAdapterFlavor(
             const resolved =
               model === ANTIGRAVITY_DEFAULT_MODEL ? yield* options.defaultModel : undefined;
             const log = yield* sessionLog(profileDirectory, sessionId).markPrompt();
-            return (
+            return Effect.fnUntraced(function* (
               result: EffectAcpSchema.PromptResponse,
               outcomeOptions?: { readonly retired?: boolean },
-            ) => log.outcome(result, resolved ?? model, outcomeOptions);
+            ) {
+              const failure = yield* log.outcome(result, resolved ?? model, outcomeOptions);
+              if (failure !== undefined) return failure;
+              // The reply finished in the native log but session/prompt never answered.
+              return outcomeOptions?.retired === true && (yield* log.answered)
+                ? ("completed" as const)
+                : undefined;
+            });
           }),
           subagentsOutlivingPrompt: ({ sessionId, nativeTaskIds }) =>
             readAntigravityChildrenAtWork({

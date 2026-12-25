@@ -832,6 +832,39 @@ describe("AntigravityAdapterV2 workspace changes", () => {
   );
 });
 
+// CORTEX_STEP_TYPE_PLANNER_RESPONSE / CORTEX_STEP_STATUS_DONE rows as Antigravity writes them.
+const PLANNER_RESPONSE_STEP = 15;
+const STEP_DONE = 3;
+const protoVarint = (value: number) => {
+  const bytes: Array<number> = [];
+  while (value >= 0x80) {
+    bytes.push((value & 0x7f) | 0x80);
+    value = Math.floor(value / 0x80);
+  }
+  bytes.push(value);
+  return Buffer.from(bytes);
+};
+const protoField = (field: number, body: Uint8Array) =>
+  Buffer.concat([protoVarint(field * 8 + 2), protoVarint(body.length), body]);
+const plannerStep = (text: string, toolCall?: string) =>
+  protoField(
+    20,
+    Buffer.concat([
+      protoField(1, Buffer.from(text)),
+      ...(toolCall === undefined
+        ? []
+        : [
+            protoField(
+              7,
+              Buffer.concat([
+                protoField(1, Buffer.from("call-1")),
+                protoField(2, Buffer.from(toolCall)),
+              ]),
+            ),
+          ]),
+    ]),
+  );
+
 describe("AntigravityAdapterV2 silent prompts", () => {
   // regression: #44286 agy finished the reply but never answered session/prompt
   it.effect("completes a silent prompt whose session log already records the finished reply", () =>
@@ -848,21 +881,23 @@ describe("AntigravityAdapterV2 silent prompts", () => {
       });
       const conversations = path.join(profileDirectory, "antigravity-acp", "conversations");
       yield* fileSystem.makeDirectory(conversations, { recursive: true });
-      const appendStep = (type: number, status: number, payload: string) => {
+      const appendStep = (type: number, status: number, payload: Uint8Array) => {
         const database = new NodeSqlite.DatabaseSync(path.join(conversations, "mock-session-1.db"));
         try {
           database.exec(
-            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_payload BLOB)",
+            "CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, step_format INTEGER, step_payload BLOB)",
           );
           database
-            .prepare("INSERT INTO steps (step_type, status, step_payload) VALUES (?, ?, ?)")
-            .run(type, status, Buffer.from(payload));
+            .prepare(
+              "INSERT INTO steps (step_type, status, step_format, step_payload) VALUES (?, ?, 0, ?)",
+            )
+            .run(type, status, payload);
         } finally {
           database.close();
         }
       };
       // USER_INPUT before the prompt, so the outcome check reads only this turn's steps.
-      appendStep(14, 3, "Summarize the README.");
+      appendStep(14, STEP_DONE, Buffer.from("Summarize the README."));
       type RuntimeService = AcpSessionRuntime.AcpSessionRuntime["Service"];
       let sessionUpdate: Parameters<RuntimeService["handleSessionUpdate"]>[0] | undefined;
       const replied = yield* Deferred.make<void>();
@@ -905,7 +940,11 @@ describe("AntigravityAdapterV2 silent prompts", () => {
                       },
                     }),
                   );
-                  appendStep(15, 3, "The README describes T3 Code.");
+                  appendStep(
+                    PLANNER_RESPONSE_STEP,
+                    STEP_DONE,
+                    plannerStep("The README describes T3 Code."),
+                  );
                   yield* Deferred.succeed(replied, undefined);
                   return yield* Fiber.join(fiber);
                 }),
@@ -3448,7 +3487,10 @@ describe("AntigravityAdapterV2 work after the prompt ends", () => {
           ),
           "pending runtime request must be cancelled when the agent exits",
         );
-        assert.deepEqual(yield* Fiber.join(question), { outcome: { outcome: "cancelled" } });
+        // Termination quarantines the dead runtime's transport so no reply is written to it.
+        yield* Effect.yieldNow;
+        assert.isUndefined(question.pollUnsafe());
+        yield* Fiber.interrupt(question);
       }).pipe(Effect.provide(layerSession)),
   );
 });
@@ -4457,39 +4499,6 @@ describe("AntigravityAdapterV2 stalled model requests", () => {
     assert.isAbove(minutes, 0);
     assert.isBelow(minutes, 55);
   });
-
-  // CORTEX_STEP_TYPE_PLANNER_RESPONSE / CORTEX_STEP_STATUS_DONE rows as Antigravity writes them.
-  const PLANNER_RESPONSE_STEP = 15;
-  const STEP_DONE = 3;
-  const protoVarint = (value: number) => {
-    const bytes: Array<number> = [];
-    while (value >= 0x80) {
-      bytes.push((value & 0x7f) | 0x80);
-      value = Math.floor(value / 0x80);
-    }
-    bytes.push(value);
-    return Buffer.from(bytes);
-  };
-  const protoField = (field: number, body: Uint8Array) =>
-    Buffer.concat([protoVarint(field * 8 + 2), protoVarint(body.length), body]);
-  const plannerStep = (text: string, toolCall?: string) =>
-    protoField(
-      20,
-      Buffer.concat([
-        protoField(1, Buffer.from(text)),
-        ...(toolCall === undefined
-          ? []
-          : [
-              protoField(
-                7,
-                Buffer.concat([
-                  protoField(1, Buffer.from("call-1")),
-                  protoField(2, Buffer.from(toolCall)),
-                ]),
-              ),
-            ]),
-      ]),
-    );
 
   // The session the mock agent opens; Antigravity names its log after it.
   const MOCK_SESSION_ID = "mock-session-1";

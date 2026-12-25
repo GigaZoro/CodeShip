@@ -74,7 +74,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { delegatedCompletionUpdated } from "./testkit/DelegatedCompletionCohort.ts";
 import { userFacingDispatchErrorMessage } from "./UserFacingErrors.ts";
-import { scratchWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import { checkpointWorkspace, scratchWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 
@@ -602,9 +602,10 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   ) => Effect.Effect<void, ProviderAdapter.ProviderAdapterV2Error> = () => Effect.void,
   extraAdapters: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]> = [],
   steerRequiresNewTurn = false,
+  realCheckpoints = false,
 ) {
   const driver = ProviderDriverKind.make(nativeGoals === undefined ? "codex" : "opencode");
-  const cwd = yield* scratchWorkspace(name);
+  const cwd = yield* realCheckpoints ? checkpointWorkspace(name) : scratchWorkspace(name);
   const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
   const started: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
   const steered: string[] = [];
@@ -756,7 +757,7 @@ const nextTurnSelectionHarness = Effect.fn("nextTurnSelectionHarness")(function*
   const layer = ProviderReplayHarness.layerWithRegistry(
     { name },
     ProviderAdapterRegistry.layerFromAdapters([adapter, ...extraAdapters]),
-    { runEffectWorker: false, inMemoryCheckpoints: true },
+    { runEffectWorker: false, inMemoryCheckpoints: !realCheckpoints },
   );
   const createThread = Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -3646,6 +3647,15 @@ it.effect.each([
   Effect.gen(function* () {
     const { cwd, events, started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
       `baseline-after-queued-${steered}`,
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      () => Effect.void,
+      [],
+      false,
+      true,
     );
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;

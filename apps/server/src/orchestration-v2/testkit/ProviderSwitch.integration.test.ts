@@ -76,6 +76,7 @@ import {
   GROK_MODEL_SELECTION,
 } from "./fixtures/shared.ts";
 import * as ProviderReplayHarness from "./ProviderReplayHarness.ts";
+import { delegatedCompletionUpdated } from "./DelegatedCompletionCohort.ts";
 import { checkpointWorkspace, scratchWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as EffectAcpErrors from "effect-acp/errors";
@@ -5733,21 +5734,17 @@ describe("orchestration v2 provider switching", () => {
         const now = yield* DateTime.now;
         yield* eventSink.write({
           events: [
-            {
-              id: EventId.make("event:scheduled-fresh-delegated-wake:cohort"),
-              type: "run.updated",
+            delegatedCompletionUpdated({
+              id: "event:scheduled-fresh-delegated-wake:cohort",
               threadId,
               runId: parentRun.id,
               occurredAt: now,
-              payload: {
-                ...parentRun,
-                delegatedCompletion: {
-                  disposition: "open",
-                  nextGeneration: 2,
-                  delivery: { generation: 1, messageId: wakeMessageId, taskIds: [taskId] },
-                },
+              delegatedCompletion: {
+                disposition: "open",
+                nextGeneration: 2,
+                delivery: { generation: 1, messageId: wakeMessageId, taskIds: [taskId] },
               },
-            },
+            }),
             {
               id: EventId.make("event:scheduled-fresh-delegated-wake:task"),
               type: "subagent.updated",
@@ -5873,21 +5870,17 @@ describe("orchestration v2 provider switching", () => {
             const now = yield* DateTime.now;
             yield* eventSink.write({
               events: [
-                {
-                  id: EventId.make(`event:scheduled-fresh-follow-up-wake:${name}:cohort`),
-                  type: "run.updated",
+                delegatedCompletionUpdated({
+                  id: `event:scheduled-fresh-follow-up-wake:${name}:cohort`,
                   threadId,
                   runId: parentRun.id,
                   occurredAt: now,
-                  payload: {
-                    ...parentRun,
-                    delegatedCompletion: {
-                      disposition: "open",
-                      nextGeneration: 2,
-                      delivery: { generation: 1, messageId: wakeMessageId, taskIds: [taskId] },
-                    },
+                  delegatedCompletion: {
+                    disposition: "open",
+                    nextGeneration: 2,
+                    delivery: { generation: 1, messageId: wakeMessageId, taskIds: [taskId] },
                   },
-                },
+                }),
                 {
                   id: EventId.make(`event:scheduled-fresh-follow-up-wake:${name}:task`),
                   type: "subagent.updated",
