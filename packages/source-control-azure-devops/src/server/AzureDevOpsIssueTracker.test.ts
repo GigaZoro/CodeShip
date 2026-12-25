@@ -357,10 +357,68 @@ describe("AzureDevOpsIssueTracker", () => {
       expect(bodies[2]).toContain("AND [System.State] NOT IN ('released')");
       workflowUnavailable = true;
       const refreshError = yield* Effect.flip(api.listIssues({ ...firstPage, refresh: true }));
-      expect(refreshError).toMatchObject({ operation: "listIssues", reason: "failed" });
+      expect(refreshError).toMatchObject({ operation: "workItemTypes", reason: "failed" });
       yield* api.listIssues(firstPage);
       expect(typeReads).toBe(3);
       expect(bodies[3]).toContain("AND [System.State] NOT IN ('released')");
+    }).pipe(Effect.provide(NodeFileSystem.layer)),
+  );
+
+  it.effect("reads many work items for their links with one request beside the workflow", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const resources: string[] = [];
+      const batches: Array<{ ids: number[]; errorPolicy: string }> = [];
+      const api = yield* AzureDevOpsIssueTracker.make.pipe(
+        Effect.provide(
+          Layer.mock(AzureDevOpsCli.AzureDevOpsCli)({
+            execute: ({ args }) => {
+              const resource = args[args.indexOf("--resource") + 1]!;
+              resources.push(resource);
+              if (resource !== "workitemsbatch")
+                return Effect.succeed(TestSourceControlHost.processOutput(answer(args)));
+              return fs.readFileString(args[args.indexOf("--in-file") + 1]!).pipe(
+                Effect.orDie,
+                Effect.map((body) => {
+                  batches.push(JSON.parse(body) as (typeof batches)[number]);
+                  const { relations: _relations, ...item } = WORK_ITEM;
+                  return TestSourceControlHost.processOutput(
+                    encode({
+                      count: 3,
+                      value: [
+                        { ...item, id: 9, fields: { ...item.fields, "System.State": "Active" } },
+                        item,
+                        // An id is the organization's, so another project's item answers as well.
+                        {
+                          ...item,
+                          id: 8,
+                          fields: { ...item.fields, "System.TeamProject": "Mobile App" },
+                        },
+                      ],
+                    }),
+                  );
+                }),
+              );
+            },
+          }),
+        ),
+      );
+      const scope = { cwd: "/w", host: "dev.azure.com", scope: "acme/Web App" };
+      const read = api.getIssueSummaries!({ ...scope, keys: ["7", "8", "9", "10", "not-an-id"] });
+      expect((yield* read).map((item) => [item.key, item.title, item.state])).toEqual([
+        ["9", "Composer loses focus", { category: "open", name: "Active" }],
+        ["7", "Composer loses focus", { category: "closed", name: "Shipped" }],
+      ]);
+      // One missing work item would fail the request for all of them without `omit`.
+      expect(batches).toMatchObject([{ ids: [7, 8, 9, 10], errorPolicy: "omit" }]);
+      yield* read;
+      expect(resources).toEqual(["workitemtypes", "workitemsbatch", "workitemsbatch"]);
+
+      // Reading a work item in full reuses the workflow too.
+      yield* api.getIssue({ ...scope, key: "7" });
+      expect(resources.filter((resource) => resource === "workitemtypes")).toHaveLength(1);
+      expect(yield* api.getIssueSummaries!({ ...scope, keys: ["not-an-id"] })).toEqual([]);
+      expect(batches).toHaveLength(2);
     }).pipe(Effect.provide(NodeFileSystem.layer)),
   );
 
@@ -507,6 +565,25 @@ describe("AzureDevOpsIssueTracker", () => {
       const own = { cwd: "/w", host: "dev.azure.com", scope: "acme/Web App", key: "7" };
       yield* api.setState!({ ...own, state: "Shipped" });
       expect(writes.map((args) => args[args.indexOf("--state") + 1])).toEqual(["Shipped"]);
+      // A state added after the workflow was read is found by reading it once more.
+      let typeReads = 0;
+      const moved: string[] = [];
+      const changed = yield* tracker((args) => {
+        if (args[0] === "boards" && args[2] !== "show") moved.push(args.join(" "));
+        if (args[args.indexOf("--resource") + 1] !== "workitemtypes") return answer(args);
+        const states = [{ name: "Shipped", category: "Completed" }];
+        if (typeReads++ > 0) states.push({ name: "Verified", category: "Completed" });
+        return encode({ value: [{ name: "Bug", states }] });
+      });
+      yield* changed.getIssue(own);
+      yield* changed.setState!({ ...own, state: "Verified" });
+      expect(typeReads).toBe(2);
+      expect(moved).toHaveLength(1);
+      expect(yield* Effect.flip(changed.setState!({ ...own, state: "Nowhere" }))).toMatchObject({
+        detail: 'This work item has no "Nowhere" state.',
+      });
+      expect(typeReads).toBe(3);
+      expect(moved).toHaveLength(1);
       // A type that reports no states falls back to the stock workflow, plus where the item is.
       const stock = yield* tracker((args) =>
         args[args.indexOf("--resource") + 1] === "workitemtypes"

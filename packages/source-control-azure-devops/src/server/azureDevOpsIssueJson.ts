@@ -46,8 +46,9 @@ const STOCK_STATES: ReadonlyArray<IssueState> = [
   { category: "closed", name: "Removed" },
 ];
 
-type WorkItemTypes = ReadonlyArray<{
+export type WorkItemTypes = ReadonlyArray<{
   readonly name: string;
+  readonly isDisabled?: boolean | undefined;
   readonly states?: ReadonlyArray<{ readonly name: string; readonly category: string }> | undefined;
 }>;
 

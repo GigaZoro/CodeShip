@@ -13,6 +13,7 @@ import {
   ThreadId,
   WS_METHODS,
   type IssueDetail,
+  type IssueSummary,
   type IssueRef,
   type ThreadIssueLink,
 } from "@t3tools/contracts";
@@ -208,10 +209,10 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
     { ...grouped, issues: [completed, issue] },
   ]);
   const liveTitle = "Add keyboard shortcuts to the sidebar";
-  using _detail = answerRpc(WS_METHODS.issuesDetail, (input: IssueRef) => {
+  const summary = (input: IssueRef) => {
     const isCompleted = input.key === completed.key;
     expect(input).toEqual({ ...issueRef, key: isCompleted ? completed.key : issue.key });
-    return Effect.succeed({
+    return {
       ...(isCompleted ? completed : issue),
       title: isCompleted ? completed.title : liveTitle,
       author: { login: "sam", name: null, avatarUrl: null },
@@ -224,6 +225,16 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
       assignees: [],
       labels: [],
       commentCount: 3,
+    } satisfies IssueSummary;
+  };
+  using _summary = answerRpc(WS_METHODS.issuesSummary, (input: IssueRef) =>
+    Effect.succeed(summary(input)),
+  );
+  const readInFull: string[] = [];
+  using _detail = answerRpc(WS_METHODS.issuesDetail, (input: IssueRef) => {
+    readInFull.push(input.key);
+    return Effect.succeed({
+      ...summary(input),
       projectTitle: "render",
       writable: false,
       capabilities: {
@@ -304,9 +315,12 @@ it("opens a linked Linear issue from an inactive thread's sidebar badge", async 
   await expect.element(issueRow.getByRole("img", { name: "3 comments" })).toBeVisible();
   await expect.element(issueRow.getByRole("img", { name: "Linear" })).toBeVisible();
   await expect.element(issueRow.getByText(issue.scope, { exact: true })).toBeVisible();
+  // Badges and rows never read a whole issue: that is a tracker request for each of them.
+  expect(readInFull).toEqual([]);
   await userEvent.click(issueRow);
   expect(router.history.location.pathname).toBe(`/${ENVIRONMENT_ID}/${linked.id}`);
   await expect.element(page.getByRole("heading", { name: liveTitle })).toBeVisible();
+  expect(readInFull).toEqual([issue.key]);
   await act(() => {
     useRightPanelStore.setState({ threadPanelInlineOpen: true });
     useRightPanelStore.getState().close(scopeThreadRef(ENVIRONMENT_ID, linked.id));

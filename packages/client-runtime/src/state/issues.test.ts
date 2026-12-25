@@ -6,20 +6,37 @@ import {
   EnvironmentId,
   IssueTrackerKind,
   ProjectId,
+  WS_METHODS,
   type IssueComment,
   type IssueCommentsPage,
   type IssueDetail,
   type IssueListEntry,
   type IssueListResult,
+  type IssueRef,
 } from "@t3tools/contracts";
+import { describe, expect, it } from "@effect/vitest";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
-import { describe, expect, it } from "vite-plus/test";
+import { vi } from "vite-plus/test";
 
 import {
+  AVAILABLE_CONNECTION_STATE,
+  PrimaryConnectionTarget,
+  type PreparedConnection,
+  type SupervisorConnectionState,
+} from "../connection/model.ts";
+import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
+import { EnvironmentRegistry } from "../connection/registry.ts";
+import { EnvironmentSupervisor } from "../connection/supervisor.ts";
+import type { RpcSession } from "../rpc/session.ts";
+import {
   createIssueCommentPager,
+  createIssueEnvironmentAtoms,
   createMergedIssueCandidatesAtoms,
   createMergedIssueListAtoms,
   issueEntryKey,
@@ -84,6 +101,95 @@ const comment = (id: string): IssueComment => ({
   body: id,
   createdAt: "2026-10-01T00:00:00.000Z",
   url: null,
+});
+
+describe("createIssueEnvironmentAtoms", () => {
+  it.effect("shows a row what the open issue just read, and reads no row nobody shows", () =>
+    Effect.gen(function* () {
+      const calls: string[] = [];
+      let title = "First title";
+      const answer = (method: string) => (input: IssueRef) =>
+        Effect.sync(() => {
+          calls.push(`${method} ${input.key}`);
+          return { ...entry({ key: input.key }), title };
+        });
+      const target = new PrimaryConnectionTarget({
+        environmentId: EnvironmentId.make("environment"),
+        label: "Environment",
+        httpBaseUrl: "http://localhost:3773",
+        wsBaseUrl: "ws://localhost:3773",
+      });
+      const client = {
+        [WS_METHODS.issuesSummary]: answer("summary"),
+        [WS_METHODS.issuesDetail]: answer("detail"),
+      };
+      const supervisor = EnvironmentSupervisor.of({
+        target,
+        state: yield* SubscriptionRef.make<SupervisorConnectionState>({
+          ...AVAILABLE_CONNECTION_STATE,
+          desired: true,
+          network: "online",
+          phase: "connected",
+          attempt: 1,
+          generation: 1,
+        }),
+        session: yield* SubscriptionRef.make(
+          Option.some({ client, closed: Effect.never } as unknown as RpcSession),
+        ),
+        prepared: yield* SubscriptionRef.make(Option.none<PreparedConnection>()),
+        connect: Effect.void,
+        disconnect: Effect.void,
+        retryNow: Effect.void,
+      });
+      const environments = {
+        entries: yield* SubscriptionRef.make<ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>>(
+          new Map([[target.environmentId, { target, profile: Option.none(), enabled: true }]]),
+        ),
+        run: (_id, effect) => Effect.provideService(effect, EnvironmentSupervisor, supervisor),
+        followStream: (_id, stream) =>
+          Stream.provideService(stream, EnvironmentSupervisor, supervisor),
+      } as Pick<
+        EnvironmentRegistry["Service"],
+        "entries" | "run" | "followStream"
+      > as EnvironmentRegistry["Service"];
+      const issues = createIssueEnvironmentAtoms(
+        Atom.runtime(Layer.succeed(EnvironmentRegistry, environments)),
+      );
+      const at = (key: string) => ({
+        environmentId: target.environmentId,
+        input: {
+          projectId: "project-1" as ProjectId,
+          tracker: "github" as IssueTrackerKind,
+          host: "github.com",
+          scope: "acme/app",
+          key,
+        },
+      });
+      const registry = yield* Effect.acquireRelease(Effect.sync(AtomRegistry.make), (registry) =>
+        Effect.sync(() => registry.dispose()),
+      );
+      const row = issues.summary(at("1"), "sidebar");
+      const shows = (expected: string) =>
+        Effect.promise(() =>
+          vi.waitFor(() =>
+            expect(Option.getOrNull(AsyncResult.value(registry.get(row)))?.title).toBe(expected),
+          ),
+        );
+      registry.mount(row);
+      yield* shows("First title");
+      expect(calls).toEqual(["summary 1"]);
+
+      title = "Edited title";
+      registry.mount(issues.detail(at("1")));
+      yield* shows("Edited title");
+      expect(calls).toEqual(["summary 1", "detail 1", "summary 1"]);
+
+      const unlinked = issues.detail(at("2"));
+      registry.mount(unlinked);
+      yield* AtomRegistry.getResult(registry, unlinked, { suspendOnWaiting: true });
+      expect(calls.slice(3)).toEqual(["detail 2"]);
+    }),
+  );
 });
 
 describe("createIssueCommentPager", () => {
