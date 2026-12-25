@@ -571,7 +571,7 @@ test("a sync lease taken while preWaitCheck and preWaitWindowsCheck run aborts b
   }
 });
 
-test("a sync lease aborts localSlotWait without running checks", async () => {
+test("a sync lease aborts localSlotWait and stops right after acquiring a waited slot without running checks", async () => {
   const { root, origin, clone, commit } = setup();
   try {
     const sync = clone("sync");
@@ -607,6 +607,40 @@ test("a sync lease aborts localSlotWait without running checks", async () => {
       assert.equal(checks, 0);
     } finally {
       heldSlot.release();
+    }
+
+    // Also cover the post-slot-wait sync-lease check when the slot frees before rebaseWhileWaiting polls.
+    assert.equal(
+      releaseSyncLease({ cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, run: RUN }),
+      true,
+    );
+    const heldSlot2 = await acquireCheckoutSlot({ cwd: lander, role: "preWait", warmLimit: 1 });
+    let checks2 = 0;
+    let releasedInWait = false;
+    try {
+      const afterWait = await land({
+        cwd: lander,
+        remote: origin,
+        warmLimit: 1,
+        localSlotPollMs: 10,
+        waitClock: () => 0,
+        waitSlot: async () => {
+          if (!releasedInWait) {
+            releasedInWait = true;
+            claimContested(sync, origin);
+            heldSlot2.release();
+          }
+        },
+        check: () => {
+          checks2 += 1;
+          return true;
+        },
+        report: () => {},
+      });
+      assert.equal(afterWait.status, "sync-lease");
+      assert.equal(checks2, 0);
+    } finally {
+      heldSlot2.release();
     }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
@@ -795,6 +829,134 @@ test("a sync lease taken during an under-turn check aborts it and releases main'
     assert.equal(underTurnAborted, true);
     assert.equal(result.status, "sync-lease");
     assert.equal(git(origin, "for-each-ref", "--format=%(refname)", LEASE_REF), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a sync lease taken during an under-turn Windows check aborts it and releases main's turn", async (t) => {
+  const { root, git, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const mover = clone("mover");
+    const lander = clone("lander");
+    commit(lander, "contested.txt");
+    let pushed = false;
+    let winCalls = 0;
+    let underTurnWinAborted = false;
+
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      conflictWatchMs: 20,
+      check: (turn) => {
+        if (turn === null && !pushed) {
+          pushed = true;
+          commit(mover, "unrelated.txt");
+          git(mover, "push", "-q", "origin", "HEAD:main");
+        }
+        return true;
+      },
+      windowsCheck: ({ signal }) => {
+        winCalls += 1;
+        if (winCalls === 1) {
+          return Promise.resolve({ status: "passed", url: null, reason: "ok" });
+        }
+        claimContested(sync, origin);
+        return new Promise((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              underTurnWinAborted = true;
+              resolve({ status: "aborted", url: null, reason: "Windows check aborted." });
+            },
+            { once: true },
+          );
+          t.signal.addEventListener(
+            "abort",
+            () => resolve({ status: "aborted", url: null, reason: "test aborted" }),
+            { once: true },
+          );
+        });
+      },
+      report: () => {},
+    });
+
+    assert.equal(winCalls, 2);
+    assert.equal(underTurnWinAborted, true);
+    assert.equal(result.status, "sync-lease");
+    assert.equal(git(origin, "for-each-ref", "--format=%(refname)", LEASE_REF), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a sync lease taken while a promoted speculative check runs under the turn aborts it and releases main's turn", async (t) => {
+  const { root, git, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const holder = clone("holder");
+    const lander = clone("lander");
+    commit(holder, "holder.txt");
+    const candidate = git(holder, "rev-parse", "HEAD");
+    commit(lander, "contested.txt");
+
+    const specStarted = Promise.withResolvers();
+    const promoted = Promise.withResolvers();
+    const pushHolder = Promise.withResolvers();
+    let abortedAfterPromotion = false;
+    t.signal.addEventListener("abort", () => pushHolder.resolve(), { once: true });
+
+    const holding = withTurn(
+      { cwd: holder, remote: origin, runId: "holder", machine: ELSEWHERE },
+      async (_turn, _signal, pushMain, publishCandidate) => {
+        assert.equal(publishCandidate(candidate), true);
+        await pushHolder.promise;
+        assert.equal(await pushMain("main", candidate), true);
+      },
+    );
+
+    const landing = land({
+      cwd: lander,
+      remote: origin,
+      pollMs: 1_500,
+      maxWaitMs: 30_000,
+      conflictWatchMs: 50,
+      check: (_turn, base, _budget, _dir, signal, checkoutContext) => {
+        if (base !== candidate) return true;
+        checkoutContext.onPromotion?.(() => promoted.resolve());
+        specStarted.resolve();
+        return new Promise((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              abortedAfterPromotion = true;
+              resolve(false);
+            },
+            { once: true },
+          );
+          t.signal.addEventListener("abort", () => resolve(false), { once: true });
+        });
+      },
+      report: () => {},
+    });
+    void landing.catch(() => {});
+
+    try {
+      await Promise.race([specStarted.promise, landing]);
+      pushHolder.resolve();
+      await holding;
+      await Promise.race([promoted.promise, landing]);
+      claimContested(sync, origin);
+      const result = await landing;
+      assert.equal(abortedAfterPromotion, true);
+      assert.equal(result.status, "sync-lease");
+      assert.equal(git(origin, "rev-parse", "main"), candidate);
+      assert.equal(git(origin, "for-each-ref", "--format=%(refname)", LEASE_REF), "");
+    } finally {
+      pushHolder.resolve();
+      await holding.catch(() => {});
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -395,11 +395,13 @@ function remoteRefs({ cwd, remote, callMs = LEASE_CALL_MS }, refs) {
 
 /** Event-loop-free `remoteRefs`, cancellable via `signal` so watchers and turns stay responsive. */
 async function remoteRefsAsync({ cwd, remote, callMs = LEASE_CALL_MS }, refs, { signal } = {}) {
+  if (signal?.aborted) return null;
   const result = await gitAsync(cwd, ["ls-remote", "--refs", remote, ...refs], {
     allowFailure: true,
     timeoutMs: callMs,
     signal,
   });
+  if (signal?.aborted) return null;
   if (!result.ok) {
     throw new RemoteFailure(`git ls-remote failed: ${result.stderr}`);
   }
@@ -449,6 +451,7 @@ async function readHolderAsync(
       timeoutMs: callMs,
       signal,
     });
+    if (signal?.aborted) return null;
     if (!fetched.ok) {
       throw new RemoteFailure(`git fetch failed: ${fetched.stderr}`);
     }
@@ -4067,6 +4070,7 @@ async function runLanding(
     rebased,
     branch = "main",
     mainCallMs = MAIN_CALL_MS,
+    failingMs = FAILING_MS,
     after = runAfter,
     turnClock = () => performance.now(),
     waitClock = () => performance.now(),
@@ -4155,23 +4159,55 @@ async function runLanding(
     });
   const clearFailedCheckRecord = () =>
     record.note({ failedStep: null, failedGroupHash: null, failedSteps: null });
-  // What the pre-push hook will ask, asked asynchronously so checks, watchers, and turn renewals stay responsive.
-  const checkSyncLeaseAsync = async (base, { signal } = {}) => {
-    if (branch !== "main" || signal?.aborted) return null;
-    const refs = await remoteRefsAsync(lease, [SYNC_LEASE_REF], { signal });
-    if (signal?.aborted) return null;
-    const syncSha = refs.get(SYNC_LEASE_REF) ?? null;
-    if (syncSha === null) return null;
-    const refusal = await syncLeaseRefusalAsync(lease, syncSha, {
-      base,
-      head: tip,
-      now: clockNow,
-      signal,
-      cache: syncLeaseCache,
-    });
-    return refusal ? syncLeaseResult(refusal, base) : null;
+  // Reads origin's sync lease (optionally alongside `refs/heads/${branch}` in one ls-remote) and returns any
+  // refusal for `base..tip`. `onRemoteFailure: "ignore"` treats RemoteFailure as unknown so early looks and
+  // watchers survive brief origin blips; under-turn, at-push, and wait polls stay strict (`"throw"`).
+  const readSyncLease = async (
+    base,
+    { signal, includeBranch = false, onRemoteFailure = "throw" } = {},
+  ) => {
+    if (signal?.aborted) return { refusal: null, branchSha: null, readOk: false };
+    const wantSync = branch === "main";
+    const wantedRefs = [
+      ...(includeBranch ? [`refs/heads/${branch}`] : []),
+      ...(wantSync ? [SYNC_LEASE_REF] : []),
+    ];
+    if (wantedRefs.length === 0) return { refusal: null, branchSha: null, readOk: true };
+    let refs;
+    try {
+      refs = await remoteRefsAsync(lease, wantedRefs, { signal });
+    } catch (error) {
+      if (onRemoteFailure === "ignore" && error instanceof RemoteFailure) {
+        return { refusal: null, branchSha: null, readOk: false };
+      }
+      throw error;
+    }
+    if (!refs || signal?.aborted) return { refusal: null, branchSha: null, readOk: false };
+    const branchSha = includeBranch ? (refs.get(`refs/heads/${branch}`) ?? null) : null;
+    const syncSha = wantSync ? (refs.get(SYNC_LEASE_REF) ?? null) : null;
+    if (syncSha === null) return { refusal: null, branchSha, readOk: true };
+    try {
+      const refusal = await syncLeaseRefusalAsync(lease, syncSha, {
+        base,
+        head: tip,
+        now: clockNow,
+        signal,
+        cache: syncLeaseCache,
+      });
+      return {
+        refusal: refusal ? syncLeaseResult(refusal, base) : null,
+        branchSha,
+        readOk: true,
+      };
+    } catch (error) {
+      if (onRemoteFailure === "ignore" && error instanceof RemoteFailure) {
+        return { refusal: null, branchSha, readOk: true };
+      }
+      throw error;
+    }
   };
-  // Watches origin's sync lease on `conflictWatchMs` while a check runs; unreadable or transient errors are ignored
+  const checkSyncLeaseAsync = async (base, options) => (await readSyncLease(base, options)).refusal;
+  // Watches origin's sync lease on `conflictWatchMs` while a check runs; transient remote errors are ignored
   // so a blip never aborts work that still has its authoritative check before the push.
   const watchSyncLease = ({ base, onRefusal }) => {
     if (branch !== "main") return async () => {};
@@ -4182,13 +4218,16 @@ async function runLanding(
         await sleepAbortable(conflictWatchMs, controller.signal);
         if (controller.signal.aborted) return;
         try {
-          const refusal = await checkSyncLeaseAsync(base, { signal: controller.signal });
+          const refusal = await checkSyncLeaseAsync(base, {
+            signal: controller.signal,
+            onRemoteFailure: "ignore",
+          });
           if (refusal && !controller.signal.aborted) {
             onRefusal(refusal);
             return;
           }
         } catch {
-          // A failed or unreadable look is retried on the next tick.
+          // A failed look is retried on the next tick.
         }
       }
     })();
@@ -4199,11 +4238,12 @@ async function runLanding(
       await watching;
     };
   };
-  // Waits outside main's queue, warm checkouts, and worktree lock until the sync lease clears or `syncWaitMaxMs`
-  // awake runs out. Transient remote errors fail closed (keep waiting within budget).
+  // Waits outside main's queue, warm checkouts, and worktree lock until the sync lease clears, `syncWaitMaxMs`
+  // awake runs out, or origin keeps failing for `failingMs` awake.
   const waitForSyncLeaseRelease = async (initialRefusal) => {
     let lastRefusal = initialRefusal;
     let lastAwake = awakeClock();
+    let failingSince = null;
     const accountAwake = () => {
       const nowAwake = awakeClock();
       const delta = nowAwake - lastAwake;
@@ -4245,12 +4285,50 @@ async function runLanding(
       const movedAfterSleep = movedFrom(tip);
       if (movedAfterSleep) return { done: false, result: movedAfterSleep };
       let currentRefusal;
+      let failure = null;
       try {
-        currentRefusal = await checkSyncLeaseAsync(lastRefusal._waitBase);
-      } catch {
-        currentRefusal = lastRefusal;
+        currentRefusal = await checkSyncLeaseAsync(lastRefusal._waitBase, {
+          onRemoteFailure: "throw",
+        });
+      } catch (error) {
+        if (!(error instanceof RemoteFailure)) throw error;
+        failure = error;
       }
-      if (!currentRefusal) return { done: true };
+      if (failure) {
+        accountAwake();
+        const checkedAt = awakeClock();
+        const first = failingSince === null;
+        failingSince ??= checkedAt;
+        const failingFor = checkedAt - failingSince;
+        if (failingFor >= failingMs) {
+          report(
+            `landing: origin kept failing while waiting for the sync lease (${Math.floor(failingFor / 60_000)} minutes awake); the wait ends.`,
+          );
+          throw failure;
+        }
+        if (first) {
+          report(`landing: ${failure.message}\nTrying again while waiting for the sync lease.`);
+        }
+        onSyncWaitPoll({
+          waitedMs: syncWaitedMs,
+          expiresAt: lastRefusal.expiresAt,
+          paths: lastRefusal.paths,
+        });
+        accountAwake();
+        if (syncWaitedMs >= syncWaitMaxMs) {
+          report(`landing: ${failure.message}`);
+          throw failure;
+        }
+        continue;
+      }
+      failingSince = null;
+      if (!currentRefusal) {
+        const endedAtClear = endedStarter();
+        if (endedAtClear) return { done: false, result: endedAtClear };
+        const movedAtClear = movedFrom(tip);
+        if (movedAtClear) return { done: false, result: movedAtClear };
+        return { done: true };
+      }
       lastRefusal = currentRefusal;
       onSyncWaitPoll({
         waitedMs: syncWaitedMs,
@@ -4340,7 +4418,7 @@ async function runLanding(
       report(formatCheckBackoff(tip, named));
       return { status: "check-backoff", head: tip, failures: named };
     }
-    const heldBeforeCheck = await checkSyncLeaseAsync(checked);
+    const heldBeforeCheck = await checkSyncLeaseAsync(checked, { onRemoteFailure: "ignore" });
     if (heldBeforeCheck) return heldBeforeCheck;
     const unformatted = formatFailure(cwd, checked, tip, report);
     if (unformatted) return unformatted;
@@ -4357,23 +4435,12 @@ async function runLanding(
       lastWaitPoll = waitClock();
       let latestBase;
       if (branch === "main") {
-        const refs = await remoteRefsAsync(lease, [`refs/heads/${branch}`, SYNC_LEASE_REF]);
-        const syncSha = refs.get(SYNC_LEASE_REF) ?? null;
-        if (syncSha !== null) {
-          let refusal = null;
-          try {
-            refusal = await syncLeaseRefusalAsync(lease, syncSha, {
-              base: checked,
-              head: tip,
-              now: clockNow,
-              cache: syncLeaseCache,
-            });
-          } catch {
-            // An unreadable sync lease commit does not abort local slot waiting.
-          }
-          if (refusal) throw new WaitAbortedError(syncLeaseResult(refusal, checked));
-        }
-        if (refs.get(`refs/heads/${branch}`) === checked) return;
+        const { refusal, branchSha, readOk } = await readSyncLease(checked, {
+          includeBranch: true,
+          onRemoteFailure: "ignore",
+        });
+        if (refusal) throw new WaitAbortedError(refusal);
+        if (readOk && branchSha === checked) return;
         latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
       } else {
         latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
@@ -4495,7 +4562,7 @@ async function runLanding(
           }
           checked = latestBase;
         }
-        const heldAfterSlotWait = await checkSyncLeaseAsync(checked);
+        const heldAfterSlotWait = await checkSyncLeaseAsync(checked, { onRemoteFailure: "ignore" });
         if (heldAfterSlotWait) return heldAfterSlotWait;
       }
       const preWinAlreadyPassed =
@@ -4613,7 +4680,7 @@ async function runLanding(
     } finally {
       preSlot.release();
     }
-    const heldAfterPreWait = await checkSyncLeaseAsync(checked);
+    const heldAfterPreWait = await checkSyncLeaseAsync(checked, { onRemoteFailure: "ignore" });
     if (heldAfterPreWait) return heldAfterPreWait;
     const checkHeadDrift = () => movedFrom(tip);
     // The pre-wait check's checkout holds this commit's install and caches.
@@ -4692,14 +4759,13 @@ async function runLanding(
           await prevPromise;
           if (specSignal.aborted || syncFound || checkHeadDrift()) return;
           if (branch === "main") {
-            try {
-              const refusal = await checkSyncLeaseAsync(checked, { signal: specSignal });
-              if (refusal) {
-                syncFound ??= refusal;
-                return;
-              }
-            } catch {
-              // Best-effort: an unreadable sync lease does not break speculative pre-checking.
+            const refusal = await checkSyncLeaseAsync(checked, {
+              signal: specSignal,
+              onRemoteFailure: "ignore",
+            });
+            if (refusal) {
+              syncFound ??= refusal;
+              return;
             }
           }
           if (specSignal.aborted || syncFound || checkHeadDrift()) return;
@@ -4836,51 +4902,40 @@ async function runLanding(
     let stopConflictWatch = () => {};
     const watchForConflict = () => {
       const controller = new AbortController();
+      let lastCheckedBranchSha = checked;
       const looking = (async () => {
         while (!controller.signal.aborted && !conflictFound && !syncFound) {
           await sleepAbortable(conflictWatchMs, controller.signal);
           if (controller.signal.aborted) return;
           try {
             // One ls-remote reads main and any sync lease; the turn stops an in-flight look at once.
-            const refs = await remoteRefsAsync(
-              lease,
-              branch === "main"
-                ? [`refs/heads/${branch}`, SYNC_LEASE_REF]
-                : [`refs/heads/${branch}`],
-              { signal: controller.signal },
-            );
+            const { refusal, branchSha, readOk } = await readSyncLease(checked, {
+              signal: controller.signal,
+              includeBranch: true,
+              onRemoteFailure: "ignore",
+            });
             if (controller.signal.aborted) return;
-            if (branch === "main") {
-              const syncSha = refs.get(SYNC_LEASE_REF) ?? null;
-              if (syncSha !== null) {
-                try {
-                  const refusal = await syncLeaseRefusalAsync(lease, syncSha, {
-                    base: checked,
-                    head: tip,
-                    now: clockNow,
-                    signal: controller.signal,
-                    cache: syncLeaseCache,
-                  });
-                  if (refusal && !controller.signal.aborted) {
-                    syncFound = syncLeaseResult(refusal, checked);
-                    if (specTask && !specTask.controller.signal.aborted) {
-                      specTask.controller.abort(new Error("sync lease active"));
-                    }
-                    onConflictLook();
-                    return;
-                  }
-                } catch {
-                  // An unreadable sync lease commit does not block conflict watching; try again on the next tick.
-                }
+            if (refusal) {
+              syncFound = refusal;
+              if (specTask && !specTask.controller.signal.aborted) {
+                specTask.controller.abort(new Error("sync lease active"));
               }
+              onConflictLook();
+              return;
             }
-            const branchSha = refs.get(`refs/heads/${branch}`) ?? null;
-            if (branchSha && branchSha !== checked && !holds(cwd, branchSha)) {
+            if (
+              readOk &&
+              branchSha &&
+              branchSha !== lastCheckedBranchSha &&
+              !holds(cwd, branchSha)
+            ) {
               const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), {
                 ...mainCall,
                 signal: controller.signal,
               });
-              if (controller.signal.aborted || holds(cwd, latestBase)) {
+              if (controller.signal.aborted) return;
+              lastCheckedBranchSha = latestBase;
+              if (holds(cwd, latestBase)) {
                 onConflictLook();
                 continue;
               }
@@ -4914,6 +4969,7 @@ async function runLanding(
           remote,
           now,
           mainCallMs,
+          failingMs,
           after,
           awakeClock,
           onWaitState,
@@ -5296,10 +5352,6 @@ async function runLanding(
           ? finishSyncLease(waitedSync.result)
           : waitedSync.result;
       }
-      const endedAfterSyncWait = endedStarter();
-      if (endedAfterSyncWait) return endedAfterSyncWait;
-      const movedAfterSyncWait = movedFrom(tip);
-      if (movedAfterSyncWait) return movedAfterSyncWait;
       const issueAfterSyncWait = checkLocalWorktree(cwd);
       if (issueAfterSyncWait) return issueAfterSyncWait;
       worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
