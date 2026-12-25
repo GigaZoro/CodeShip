@@ -16,6 +16,7 @@ export default Effect.gen(function* () {
       )
     )
     WHERE type = 'error' AND status = 'failed'
+      AND json_valid(payload_json)
       AND json_extract(payload_json, '$.failure.class') = 'usage_limit'
   `;
 });

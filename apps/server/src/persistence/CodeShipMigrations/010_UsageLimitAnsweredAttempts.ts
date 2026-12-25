@@ -11,12 +11,12 @@ export default Effect.gen(function* () {
     CREATE INDEX orchestration_v2_projection_run_attempts_account_started_idx
     ON orchestration_v2_projection_run_attempts(
       provider_instance_id,
-      json_extract(payload_json, '$.startedAt')
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.startedAt') END
     )
   `;
   yield* sql`
     CREATE INDEX orchestration_v2_projection_provider_turns_answered_attempt_idx
     ON orchestration_v2_projection_provider_turns(run_attempt_id)
-    WHERE json_extract(payload_json, '$.tokenUsage') IS NOT NULL
+    WHERE json_valid(payload_json) AND json_extract(payload_json, '$.tokenUsage') IS NOT NULL
   `;
 });

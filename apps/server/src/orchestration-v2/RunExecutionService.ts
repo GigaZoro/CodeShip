@@ -1872,7 +1872,8 @@ export const layer: Layer.Layer<
                     cause,
                   }),
               ),
-              Effect.forkIn(scope),
+              // A fork still waiting to start is dropped when the run ends and closes the scope.
+              Effect.forkIn(scope, { startImmediately: true }),
             );
         });
         const requestGuardInterrupt = Effect.fn("RunExecutionService.requestGuardInterrupt")(
@@ -2459,7 +2460,7 @@ export const layer: Layer.Layer<
                       { runId: input.run.id, cause },
                     ),
                 ),
-                Effect.forkIn(scope),
+                Effect.forkIn(scope, { startImmediately: true }),
               );
             }
           } else if (deliveredEvent) {

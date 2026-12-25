@@ -13,6 +13,8 @@ export default Effect.gen(function* () {
   `;
   yield* sql`
     CREATE INDEX IF NOT EXISTS orchestration_v2_projection_threads_root_idx
-    ON orchestration_v2_projection_threads (json_extract(payload_json, '$.lineage.rootThreadId'))
+    ON orchestration_v2_projection_threads (
+      CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.rootThreadId') END
+    )
   `;
 });

@@ -1707,6 +1707,7 @@ describe("deriveThreadPendingBackgroundTasks", () => {
       count: 1,
       counts: { subagent: 1, command: 0 },
       oldestCompletedAt: now,
+      wakeReserved: true,
       items: [
         {
           taskId: String(subagentId),

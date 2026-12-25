@@ -8,8 +8,8 @@ export default Effect.gen(function* () {
   const affected = sql`
     SELECT thread_id FROM orchestration_v2_projection_threads
     WHERE deleted_at IS NULL
-      AND json_extract(payload_json, '$.launchedFrom.threadId') IS NOT NULL
-      AND json_extract(payload_json, '$.lineage.parentThreadId') IS NOT NULL
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.launchedFrom.threadId') END IS NOT NULL
+      AND CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.lineage.parentThreadId') END IS NOT NULL
   `;
   // The unary `+` keeps SQLite on the per-stream index instead of walking every v2 event.
   yield* sql`

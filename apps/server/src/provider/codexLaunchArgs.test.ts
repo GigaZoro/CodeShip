@@ -14,20 +14,6 @@ import {
 import { PLUGIN_ENABLING_ARGS } from "./testFixtures/codexPluginSync.ts";
 
 describe("codexAppServerArgs", () => {
-  it("preserves escaped TOML quotes in config values", () => {
-    NodeAssert.deepStrictEqual(
-      codexAppServerArgs(String.raw`--config model=\"gpt-6.1-sol\" --strict-config`),
-      [
-        "app-server",
-        "-c",
-        "thread_unload_delay_secs=0",
-        "--config",
-        'model="gpt-6.1-sol"',
-        "--strict-config",
-      ],
-    );
-  });
-
   it.each([
     {
       name: "preserves escaped TOML quotes in config values",
@@ -143,15 +129,7 @@ describe("codexAppServerArgsForFolder", () => {
     (launchArgs) => {
       NodeAssert.deepStrictEqual(
         codexAppServerArgsForFolder(folder, `--strict-config ${launchArgs} -c model=a`),
-        [
-          "app-server",
-          "-c",
-          "thread_unload_delay_secs=0",
-          "--strict-config",
-          "-c",
-          "model=a",
-          ...trust,
-        ],
+        ["app-server", "--strict-config", "-c", "model=a", ...trust],
       );
     },
   );
@@ -252,8 +230,6 @@ describe.each(["", "="])("codex exec and mcp list launch args with -p%swork", (s
 it("keeps private MCP sign-ins in the account home", () => {
   NodeAssert.deepStrictEqual(codexAppServerArgs(withPrivateMcpSignIns("--strict-config", true)), [
     "app-server",
-    "-c",
-    "thread_unload_delay_secs=0",
     "--strict-config",
     "-c",
     'mcp_oauth_credentials_store="file"',

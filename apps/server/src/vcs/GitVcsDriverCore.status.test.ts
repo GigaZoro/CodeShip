@@ -1087,6 +1087,10 @@ it.layer(layerTest)("Git repository status", (it) => {
         yield* fileSystem.symlink(pathService.join(repo, "sub", "dir"), link);
 
         yield* initRepoWithCommit(repo);
+        // Worktrees are refused from a folder the repository does not track.
+        yield* writeTextFile(pathService.join(repo, "sub", "dir"), "package.json", "{}\n");
+        yield* git(repo, ["add", "sub"]);
+        yield* git(repo, ["commit", "-m", "track the package folder"]);
         yield* git(repo, ["checkout", "-b", "real-only"]);
 
         // The decoy must exist before the first lookup, which caches repository paths.

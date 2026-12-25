@@ -32,7 +32,7 @@ import * as Settings from "../../../serverSettings.ts";
 import * as SharedSettings from "../../../sharedSettings/SharedSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
-import { liveThreadShell } from "../../McpToolAccess.testkit.ts";
+import { liveThreadShell, threadRecordsFromShell } from "../../McpToolAccess.testkit.ts";
 import * as EnvironmentHandlers from "./handlers.ts";
 import { EnvironmentToolkit } from "./tools.ts";
 
@@ -70,9 +70,9 @@ const layerEnvironment = (overrides: {
       capabilities: new Set(["orchestration" as const]),
       issuedAt: 0,
     }),
-    Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: overrides.getThreadShell,
-    }),
+    Layer.mock(ThreadManagement.ThreadManagementService)(
+      threadRecordsFromShell(overrides.getThreadShell),
+    ),
     Layer.mock(Environment.ServerEnvironment)({
       getDescriptor: Effect.succeed({
         environmentId,

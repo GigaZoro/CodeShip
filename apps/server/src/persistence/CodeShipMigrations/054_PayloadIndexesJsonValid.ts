@@ -7,7 +7,7 @@ export default Effect.gen(function* () {
   // Upstream migration 94 covers the fork message index and includes the ordinal.
   yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_turn_items_message_idx`;
 
-  // Migrations 3, 10 and 13 indexed json_extract without json_valid, so writing a malformed
+  // Migrations 3, 10 and 13 first indexed json_extract without json_valid, so writing a malformed
   // payload failed. ProjectionStore and ProjectionMaintenance repeat each guarded expression.
   // Upstream's threads_root_thread_idx (migration 89) is the guarded copy of the root index.
   yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_threads_root_idx`;
@@ -35,7 +35,7 @@ export default Effect.gen(function* () {
     )
   `;
 
-  // Released migration 53 created the active launchedFrom index without json_valid. The guarded
+  // Released migration 53 first created the active launchedFrom index without json_valid. The guarded
   // launchedFrom term comes first, so a malformed payload never reaches the other extracts.
   // ProjectionStore's settlement query repeats this WHERE clause exactly.
   yield* sql`DROP INDEX IF EXISTS orchestration_v2_projection_threads_active_launched_from_idx`;

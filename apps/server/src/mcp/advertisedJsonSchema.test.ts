@@ -262,7 +262,7 @@ const advertisedOptions = (
 
 const optionObjectMap = {
   type: "object",
-  additionalProperties: { anyOf: [{ type: "string" }, { type: "boolean" }] },
+  additionalProperties: { type: ["string", "boolean"] },
 };
 
 it("advertises target.options and modelSelection.options as an object map, not an array-or-object union", () => {
