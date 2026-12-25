@@ -4872,11 +4872,17 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
         }),
     );
     it.effect.each([
-      ["the group its ended wrapper's pid names", "command-rebooted-orphaned", true],
-      ["a process of unknown start under its wrapper's pid", "command-rebooted-reused", false],
+      ["the group its ended wrapper's pid names", "command-rebooted-orphaned", true, false],
+      [
+        "a process of unknown start under its wrapper's pid",
+        "command-rebooted-reused",
+        false,
+        false,
+      ],
+      ["that process though its deadline passed too", "command-rebooted-overdue", false, true],
     ] as const)(
       "reports a command from before a reboot as lost and leaves alone %s",
-      ([, name, wrapperGone]) =>
+      ([, name, wrapperGone, overdue]) =>
         Effect.gen(function* () {
           const chat = yield* liveChat(name);
           const ready = awaitFile(NodePath.join(chat.workspace, "ready"));
@@ -4902,6 +4908,7 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
           UPDATE command_runs SET started_at = '2000-01-01T00:00:00.000Z', process_identity = NULL
           WHERE task_id = ${started.taskId}
         `;
+          if (overdue) yield* passDeadline(started.taskId);
           yield* withServer(() => nextWake(chat.threadId));
           const row = yield* commandRow(started.taskId);
           assert.equal(row?.status, "lost");
@@ -7784,7 +7791,29 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
     }),
   );
 
-  it.effect("enforces a deadline while the identity probe is unavailable", () =>
+  it.effect("enforces the deadline of a command it started without a probe", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("launch-deadline-started");
+      const fixture = yield* windowsFixture;
+      const taskId = yield* withServer((runner) =>
+        Effect.gen(function* () {
+          const run = yield* runner.run(
+            callerOf(chat.threadId),
+            keyed({ command: "echo timed", timeoutMinutes: 1 }),
+          );
+          fixture.state.unavailable = true;
+          fixture.state.now += 60_000;
+          yield* nextWake(chat.threadId);
+          return run.taskId;
+        }),
+      ).pipe(Effect.provide(fixture.layer));
+      assert.equal((yield* commandRow(taskId))?.status, "timed_out");
+      assert.equal(fixture.state.probeCalls, 0);
+      assert.isFalse(fixture.processes.get(2147483000)!.alive);
+    }),
+  );
+
+  it.effect("holds an overdue command after a restart for one probe's time at most", () =>
     Effect.gen(function* () {
       const chat = yield* liveChat("launch-deadline-probe");
       const fixture = yield* windowsFixture;
@@ -7796,10 +7825,17 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
       const delivered = yield* Deferred.make<void>();
       yield* withServer(() =>
         Effect.gen(function* () {
+          yield* Queue.take(fixture.probes);
+          fixture.state.now += 119_999;
+          // The first probe after these may have begun before the clock moved; the next one did not.
+          yield* Queue.clear(fixture.probes);
+          yield* Queue.take(fixture.probes);
+          yield* Queue.take(fixture.probes);
+          assert.equal((yield* commandRow(result.taskId))?.status, "running");
+          fixture.state.now += 1;
           yield* nextWake(chat.threadId);
           yield* Deferred.await(delivered);
           assert.equal((yield* commandRow(result.taskId))?.status, "timed_out");
-          assert.equal(fixture.state.probeCalls, 0);
           assert.isFalse(fixture.processes.get(2147483000)!.alive);
         }),
       ).pipe(
@@ -7809,6 +7845,57 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         ),
         Effect.provide(fixture.layer),
       );
+    }),
+  );
+
+  it.effect.each(["gone", "pid-reused"] as const)(
+    "reports a command that ended while no server ran as lost, though its deadline passed too: %s",
+    (reason) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(`launch-overdue-${reason}`);
+        const fixture = yield* windowsFixture;
+        const { taskId } = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: "echo cut", timeoutMinutes: 1 })),
+        ).pipe(Effect.provide(fixture.layer));
+        const entry = fixture.processes.get(2147483000)!;
+        if (reason === "gone") entry.alive = false;
+        else entry.identity += 5_000;
+        fixture.state.now += 3_600_000;
+        yield* withServer(() => nextWake(chat.threadId)).pipe(Effect.provide(fixture.layer));
+        const row = yield* commandRow(taskId);
+        assert.equal(row?.status, "lost");
+        assert.equal(row?.lost_reason, reason);
+        assert.match(
+          (yield* taskOf(chat.threadId, taskId))?.result ?? "",
+          /^Ended after at most 1h without an exit status/,
+        );
+        assert.equal(fixture.state.kills, 0);
+        assert.equal(entry.alive, reason === "pid-reused");
+        const sql = yield* SqlClient.SqlClient;
+        // Placed in a wave or waiting for one, so the losses log counts it.
+        assert.lengthOf(
+          yield* sql`SELECT task_id FROM command_runs WHERE task_id = ${taskId}
+            AND (loss_unplaced = 1 OR loss_wave_id IS NOT NULL)`,
+          1,
+        );
+      }),
+  );
+
+  it.effect("stops a command that still runs past its deadline when a server starts", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("launch-overdue-running");
+      const fixture = yield* windowsFixture;
+      const { taskId } = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command: "echo long", timeoutMinutes: 1 })),
+      ).pipe(Effect.provide(fixture.layer));
+      fixture.state.now += 3_600_000;
+      yield* withServer(() => nextWake(chat.threadId)).pipe(Effect.provide(fixture.layer));
+      assert.equal((yield* commandRow(taskId))?.status, "timed_out");
+      assert.match(
+        (yield* taskOf(chat.threadId, taskId))?.result ?? "",
+        /^Timed out and was stopped after 1h\./,
+      );
+      assert.isFalse(fixture.processes.get(2147483000)!.alive);
     }),
   );
 
