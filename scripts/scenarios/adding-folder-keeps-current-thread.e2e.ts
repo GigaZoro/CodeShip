@@ -28,7 +28,6 @@ test(
               request.payload.type === "project.create"
             ) {
               starts.set(this, String(request.id));
-              document.documentElement.dataset.scenarioCreateProjectId = request.payload.projectId;
             }
           }
         }
@@ -84,9 +83,7 @@ test(
     await palette.getByText("Local folder", { exact: true }).tap();
     await palette.getByRole("combobox").fill(`${project}/next`);
     await browser.keyboard.press("Enter");
-    const reply = browser.locator("html[data-scenario-create-reply=ready]");
-    await reply.waitFor();
-    t3.trackProject((await reply.getAttribute("data-scenario-create-project-id"))!);
+    await browser.locator("html[data-scenario-create-reply=ready]").waitFor();
     await browser.keyboard.press("Escape");
     await palette.waitFor({ state: "hidden" });
     await browser.keyboard.press("ControlOrMeta+k");

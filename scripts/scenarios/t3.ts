@@ -62,8 +62,6 @@ export interface T3Thread {
 }
 
 export interface T3 extends T3State {
-  /** Registers a project created through the UI for deletion during fixture teardown. */
-  readonly trackProject: (id: string) => void;
   /**
    * Opens the app, signed in, at a path or on a thread `t3.thread` returned. Opening the thread
    * by its link is the reliable way to reach it: a sidebar row covers its own title text.
@@ -162,7 +160,6 @@ export function makeState(home: string, env: NodeJS.ProcessEnv = {}) {
         Effect.mapError((cause) => new ScenarioError({ message: `${mutation.type}: ${cause}` })),
       );
   });
-  const projects: Array<ProjectId> = [];
 
   const project = Effect.fn("scenario.project")(function* (
     title: string,
@@ -188,14 +185,13 @@ export function makeState(home: string, env: NodeJS.ProcessEnv = {}) {
     yield* git(["init", "--quiet", "--initial-branch=main"]);
     yield* git(["add", "--all"]);
     yield* git([...author, "commit", "--quiet", "--message", "Initial commit"]);
-    const created = yield* mutate({
+    yield* mutate({
       type: "project.create",
       commandId: CommandId.make(yield* uuid),
       projectId: ProjectId.make(yield* uuid),
       title,
       workspaceRoot: workspace,
     });
-    projects.push(created.id);
     return workspace;
   });
 
@@ -218,27 +214,24 @@ export function makeState(home: string, env: NodeJS.ProcessEnv = {}) {
 
   return {
     cli,
-    trackProject: (id: string) => {
-      projects.push(ProjectId.make(id));
-    },
     state: {
       project: (title, files = {}) => runPromise(project(title, files)),
       thread: (input) => runPromise(thread(input)),
     } satisfies T3State,
-    // The server outlives the test, so the next one must not see this one's projects.
-    cleanup: Effect.forEach(
-      projects,
-      (projectId) =>
-        Effect.flatMap(uuid, (commandId) =>
-          mutate({
-            type: "project.delete",
-            commandId: CommandId.make(commandId),
-            projectId,
-            force: true,
-          }),
-        ),
-      { discard: true },
-    ),
+    // The server outlives the test, so the next one must not see this one's projects. Asked of the
+    // server, since a scenario also adds projects through the UI.
+    cleanup: Effect.gen(function* () {
+      const { client, headers } = yield* api;
+      const { projects } = yield* client.projects.snapshot({ headers });
+      for (const { id } of projects) {
+        yield* mutate({
+          type: "project.delete",
+          commandId: CommandId.make(yield* uuid),
+          projectId: id,
+          force: true,
+        });
+      }
+    }),
   };
 }
 
@@ -339,10 +332,9 @@ export const rpcClient: (
 
 export const test = base.extend<{ t3: T3 }>({
   t3: async ({ app, browser }, use) => {
-    const { state, cleanup, trackProject } = makeState(T3_HOME);
+    const { state, cleanup } = makeState(T3_HOME);
     await use({
       ...state,
-      trackProject,
       open: async (target = "/") => {
         const baseUrl = app.baseUrl ?? "";
         await browser.setCookies(await runPromise(signIn(baseUrl)));
