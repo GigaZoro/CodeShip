@@ -333,6 +333,91 @@ describe("server browser element refs", () => {
     expect(await page.locator("li").count()).toBe(5);
   });
 
+  it("never says nothing was clicked once the target was found", async () => {
+    const failure = (selector: string) =>
+      ServerBrowserPage.click(page, { selector, timeoutMs: 1_000 }).then(
+        () => expect.unreachable(),
+        ServerBrowserPage.toOperationError,
+      );
+    await page.setContent(
+      `<button disabled>Gone</button><script>setTimeout(() => document.querySelector("button").remove(), 300)</script>`,
+    );
+    expect((await failure("button")).message).toBe(
+      'The click may have happened and removed its target or navigated; check the page before retrying. No element matches "button" after the timeout; take a fresh snapshot and use its locator. Playwright last saw: element is not enabled.',
+    );
+
+    // The click lands, then waits for a page that never answers.
+    await page.route("**/never", () => {});
+    await page.setContent(
+      `<button onclick="this.remove(); location.href = 'http://t3.invalid/never'">Leave</button>`,
+    );
+    expect((await failure("button")).message).toMatch(/^The click may have happened/u);
+  });
+
+  it.each([
+    [
+      "upload",
+      (page: Page) =>
+        ServerBrowserPage.setInputFiles(page, {
+          locator: "input[type=file]",
+          paths: [import.meta.filename],
+          timeoutMs: 300,
+        }),
+      'No element matched "input[type=file]", so no file was uploaded. A page may add its file input only when its upload control is clicked: click that control, then upload without a locator.',
+    ],
+    [
+      "type",
+      (page: Page) =>
+        ServerBrowserPage.type(page, { locator: "#name", text: "Ada", timeoutMs: 300 }),
+      'No element matched "#name", so no text was typed. Take a fresh snapshot and use its locator.',
+    ],
+    [
+      "type with clear",
+      (page: Page) =>
+        ServerBrowserPage.type(page, {
+          locator: "#off",
+          text: "Ada",
+          clear: true,
+          timeoutMs: 300,
+        }),
+      'The field may have changed; check the page before retrying. "#off" still matches an element after the timeout. Playwright last saw: element is not enabled.',
+    ],
+    [
+      "hover",
+      (page: Page) => ServerBrowserPage.hover(page, { locator: "#menu", timeoutMs: 300 }),
+      'No element matched "#menu", so nothing was hovered. Take a fresh snapshot and use its locator.',
+    ],
+    [
+      "select",
+      (page: Page) =>
+        ServerBrowserPage.select(page, { locator: "select", values: ["Mars"], timeoutMs: 300 }),
+      'The choice may have changed; check the page before retrying. "select" still matches an element after the timeout. Playwright last saw: did not find some options.',
+    ],
+    [
+      "wait",
+      (page: Page) =>
+        ServerBrowserPage.waitFor(page, {
+          locator: "select",
+          text: "saved",
+          urlIncludes: "/done",
+          timeoutMs: 300,
+        }),
+      'Still not true: the page shows "saved" (case counts); the URL contains "/done". Take a snapshot to see what the page shows.',
+    ],
+  ] as const)("says what a timed-out %s did and why", async (_step, run, message) => {
+    await page.setContent(`<p>Saved</p><input id="off" disabled><select><option>Earth</select>`);
+    const failure = await run(page).then(
+      () => expect.unreachable(),
+      ServerBrowserPage.toOperationError,
+    );
+    expect(failure).toMatchObject({
+      tag: "PreviewAutomationTimeoutError",
+      message,
+      // The agent's answer carries only the detail's reason.
+      detail: { reason: message },
+    });
+  });
+
   it("tells a click target that matches nothing from one that never becomes clickable", async () => {
     await page.setContent(`<button hidden>hidden</button>`);
     const failure = (selector: string) =>
@@ -344,7 +429,7 @@ describe("server browser element refs", () => {
     const absent = await failure(".definitely-no-such-t3-target");
     expect(absent.tag).toBe("PreviewAutomationTimeoutError");
     expect(absent.message).toBe(
-      'The click may have happened and removed its target or navigated; check the page before retrying. No element matches ".definitely-no-such-t3-target" after the timeout; take a fresh snapshot and use its locator.',
+      'No element matched ".definitely-no-such-t3-target", so nothing was clicked. Take a fresh snapshot and use its locator.',
     );
     expect(absent.cause).toMatchObject({ name: "TimeoutError" });
     const hidden = await failure("button");
@@ -1091,7 +1176,10 @@ describe("server browser wait", () => {
         (error: unknown) => (failure = error),
       );
       await vi.advanceTimersByTimeAsync(300);
-      expect(failure).toMatchObject({ tag: "PreviewAutomationTimeoutError" });
+      expect(failure).toMatchObject({
+        tag: "PreviewAutomationTimeoutError",
+        message: expect.stringContaining('an element matches "button"'),
+      });
     } finally {
       vi.useRealTimers();
     }
