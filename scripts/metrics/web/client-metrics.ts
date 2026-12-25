@@ -53,7 +53,7 @@ import {
   type SwitchCase,
 } from "./report.ts";
 import { analyzeTrace, END_LABEL, MARK_PREFIX, Trace, type CallSite } from "./trace.ts";
-import { prepareHome, SCENARIO_MACHINE_ENV } from "../../scenarios/start-app.ts";
+import { prepareHome } from "../../scenarios/start-app.ts";
 import { run } from "../../scenarios/shell.ts";
 import { DIFF_FILES, pullRequestDetail, sourceFile } from "../core/fixture.ts";
 import { serveFakeGitHub } from "../core/forge.ts";
@@ -184,7 +184,7 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
   const serverDir = path.join(checkout, "apps/server");
   const home = yield* fs.makeTempDirectoryScoped({ directory: root, prefix: "run-" });
   const baseDir = path.join(home, "base");
-  yield* prepareHome(baseDir);
+  const scenarioEnv = yield* prepareHome(baseDir);
   // Every run shares one headless-shell install, so only the first run downloads it.
   yield* fs.makeDirectory(path.join(root, "tools"), { recursive: true });
   yield* fs.symlink(path.join(root, "tools"), path.join(baseDir, "tools"));
@@ -243,11 +243,10 @@ const startSeededApp = Effect.fn("clientMetrics.startSeededApp")(function* (
     ),
     HOME: home,
     USERPROFILE: home,
-    PATH: [path.join(baseDir, "bin"), hostEnvironment.PATH ?? ""].join(":"),
+    ...scenarioEnv,
     OTEL_SDK_DISABLED: "true",
     T3CODE_DEV_SEED: "0",
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-    ...SCENARIO_MACHINE_ENV,
     ...forge.env,
     // The fake GitHub's proxy only tunnels its host; the Browser case's headless shell downloads direct.
     NO_PROXY: `${forge.env.NO_PROXY},storage.googleapis.com`,

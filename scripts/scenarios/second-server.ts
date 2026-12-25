@@ -12,7 +12,7 @@ import * as Path from "effect/Path";
 
 import { APP_DIR, T3_HOME } from "../e2e.config.ts";
 import { ScenarioError } from "./shell.ts";
-import { prepareHome, SCENARIO_MACHINE_ENV, start } from "./start-app.ts";
+import { prepareHome, start } from "./start-app.ts";
 
 export const SECOND_HOME = `${T3_HOME}-second-environment`;
 
@@ -26,7 +26,7 @@ const runSecondServer = Effect.fn("scenario.secondServer")(function* (
   const node = yield* HostProcess.ExecutablePath;
   const hostEnvironment = yield* HostProcess.Environment;
   const port = yield* (yield* NetService.NetService).reserveLoopbackPort();
-  yield* prepareHome(SECOND_HOME);
+  const scenarioEnv = yield* prepareHome(SECOND_HOME);
   const token = yield* Deferred.make<string>();
   const server = yield* start({
     cwd: APP_DIR,
@@ -44,14 +44,11 @@ const runSecondServer = Effect.fn("scenario.secondServer")(function* (
       devUrl,
     ],
     env: {
-      PATH: [path.join(SECOND_HOME, "bin"), hostEnvironment.PATH ?? ""].join(
-        (yield* HostProcess.Platform) === "win32" ? ";" : ":",
-      ),
+      ...scenarioEnv,
       HOME: hostEnvironment.HOME,
       XDG_STATE_HOME: path.join(SECOND_HOME, "state"),
       LOCALAPPDATA: path.join(SECOND_HOME, "state"),
       T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-      ...SCENARIO_MACHINE_ENV,
     },
     onLine: (line) => {
       const value = /^Token:\s*(\S+)/.exec(line)?.[1];

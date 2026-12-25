@@ -39,21 +39,31 @@ const REAL_PROVIDERS = [
   "antigravity",
 ];
 
-/** Captures must not depend on, or show, the machine that made them. */
 /** Where a scenario serves a fake Linear API; nothing listens there unless one does. */
 export const SCENARIO_LINEAR_PORT = 13_997;
 
-export const SCENARIO_MACHINE_ENV = {
+/** Captures must not depend on, or show, the machine that made them. */
+const SCENARIO_MACHINE_ENV = {
   T3CODE_ENVIRONMENT_LABEL: "Scenario",
   T3CODE_ENVIRONMENT_MACHINE_KIND: "laptop",
   T3CODE_LINEAR_API_URL: `http://127.0.0.1:${SCENARIO_LINEAR_PORT}/graphql`,
 };
 
+// The server puts the PATH its login shell reports first, and on macOS its terminals are login shells.
+// A machine's own profile can list the machine's folders before a scenario's (`path_helper` does), so
+// its real `op` would run in place of the scenario's. This bash reads no profile.
+const SCENARIO_SHELL = `#!/bin/sh
+exec bash --noprofile --norc "$@"
+`;
+
 const encodeSettings = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
+/** Recreates `home` and returns what a server started on it needs in its environment. */
 export const prepareHome = Effect.fn("startApp.prepareHome")(function* (home: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const windows = (yield* HostProcess.Platform) === "win32";
+  const searchPath = (yield* HostProcess.Environment).PATH ?? "";
   yield* fs.remove(home, { recursive: true, force: true });
   yield* fs.makeDirectory(path.join(home, "userdata"), { recursive: true });
   yield* fs.makeDirectory(path.join(home, "bin"));
@@ -88,6 +98,16 @@ export const prepareHome = Effect.fn("startApp.prepareHome")(function* (home: st
       ),
     }),
   );
+  const env = {
+    PATH: [path.join(home, "bin"), searchPath].join(windows ? ";" : ":"),
+    ...SCENARIO_MACHINE_ENV,
+  };
+  if (windows) return env;
+  // The server and its terminals choose a shell's arguments by its name.
+  const shell = path.join(home, "shell", "bash");
+  yield* fs.makeDirectory(path.dirname(shell));
+  yield* fs.writeFileString(shell, SCENARIO_SHELL, { mode: 0o755 });
+  return { ...env, SHELL: shell };
 });
 
 /** Starts a process in the caller's scope and hands each line it prints to `onLine`. */
@@ -131,16 +151,12 @@ const startApp = Effect.fn("startApp")(function* (input: {
   const node = yield* HostProcess.ExecutablePath;
   const checkout = yield* HostProcess.WorkingDirectory;
   const hostEnvironment = yield* HostProcess.Environment;
-  yield* prepareHome(input.home);
   const env = {
     ...hostEnvironment,
-    PATH: [path.join(input.home, "bin"), hostEnvironment.PATH ?? ""].join(
-      (yield* HostProcess.Platform) === "win32" ? ";" : ":",
-    ),
+    ...(yield* prepareHome(input.home)),
     XDG_STATE_HOME: path.join(input.home, "state"),
     LOCALAPPDATA: path.join(input.home, "state"),
     T3CODE_AUTO_BOOTSTRAP_PROJECT_FROM_CWD: "0",
-    ...SCENARIO_MACHINE_ENV,
   };
   const devRunner = (mode: string, args: ReadonlyArray<string>) => [
     "scripts/dev-runner.ts",

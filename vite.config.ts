@@ -695,7 +695,10 @@ export default defineConfig({
       {
         // These run the whole app with its default shortcuts, on Macs and on Linux. Tests in src set their own.
         files: ["scripts/scenarios/**", "apps/web/test/**"],
-        rules: { "t3code/no-control-only-shortcut": "error" },
+        rules: {
+          "t3code/no-control-only-shortcut": "error",
+          "t3code/no-raw-disabled-state": "error",
+        },
       },
       {
         files: ["apps/web/src/**"],

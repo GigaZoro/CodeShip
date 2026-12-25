@@ -365,24 +365,27 @@ export function parseCatalogEntries(text: string): {
   return { keys, values, pluralKeys, entries };
 }
 
-/** The literals an expression can evaluate to, such as both branches of `on ? "A" : "B"`. */
-function resultLiterals(node: ts.Expression): ReadonlyArray<ts.StringLiteralLike> {
-  if (ts.isStringLiteralLike(node)) return [node];
-  if (ts.isParenthesizedExpression(node)) return resultLiterals(node.expression);
+/** What an expression can evaluate to, such as both branches of `on ? "A" : b`. */
+function resultExpressions(node: ts.Expression): ReadonlyArray<ts.Expression> {
+  if (ts.isParenthesizedExpression(node)) return resultExpressions(node.expression);
   if (ts.isConditionalExpression(node)) {
-    return [...resultLiterals(node.whenTrue), ...resultLiterals(node.whenFalse)];
+    return [...resultExpressions(node.whenTrue), ...resultExpressions(node.whenFalse)];
   }
-  if (!ts.isBinaryExpression(node)) return [];
+  if (!ts.isBinaryExpression(node)) return [node];
   switch (node.operatorToken.kind) {
     case ts.SyntaxKind.AmpersandAmpersandToken:
-      return resultLiterals(node.right);
+      return resultExpressions(node.right);
     case ts.SyntaxKind.BarBarToken:
     case ts.SyntaxKind.QuestionQuestionToken:
-      return [...resultLiterals(node.left), ...resultLiterals(node.right)];
+      return [...resultExpressions(node.left), ...resultExpressions(node.right)];
     default:
-      return [];
+      return [node];
   }
 }
+
+/** The literals an expression can evaluate to, such as both branches of `on ? "A" : "B"`. */
+const resultLiterals = (node: ts.Expression): ReadonlyArray<ts.StringLiteralLike> =>
+  resultExpressions(node).filter(ts.isStringLiteralLike);
 
 /** JSX text as the screen shows it, however the source wraps it. */
 const shownText = (node: ts.JsxText, source: ts.SourceFile) =>
@@ -470,6 +473,16 @@ const TEXT_WRAPPER = /^(?:span|div|Badge)$|(?:Label|Text)$/;
 /** The one text wrapper inside any other element, which may only lay out what is in it. */
 const INLINE_TEXT = /^span$/;
 
+/** The prop that takes a control's name from the element whose prop here holds the same id. */
+const LABEL_TIES: ReadonlyMap<string, string> = new Map([
+  ["htmlFor", "id"],
+  ["id", "aria-labelledby"],
+]);
+const NAMED_BY_TIE = new Set(LABEL_TIES.values());
+
+/** What a prop holds when it is left out, as in `aria-labelledby={shown ? id : undefined}`. */
+const NO_ID = /^(?:undefined|null|false)$/;
+
 /** Separators the formatter also puts, or leaves out, at an end of a list it breaks over lines. */
 const isListSeparator = ({ kind, parent }: ts.Node) =>
   kind === ts.SyntaxKind.CommaToken ||
@@ -515,19 +528,60 @@ export function namedControlCounts(
     if (ts.isJsxText(node)) names.add(shownText(node, source));
     ts.forEachChild(node, (child) => collectNames(child, names, wrapper));
   };
+  /** The text `node` states in its props and, unless another element shows it, inside. */
+  const ownNames = (node: ts.JsxOpeningElement | ts.JsxSelfClosingElement) => {
+    const wrapper = NAMED_BY_CONTENT.test(node.tagName.getText(source))
+      ? TEXT_WRAPPER
+      : INLINE_TEXT;
+    const names = new Set<string>();
+    for (const prop of node.attributes.properties) {
+      if (ts.isJsxAttribute(prop) && JSX_TEXT_PROPS.has(prop.name.getText(source))) {
+        collectNames(prop, names, wrapper);
+      }
+    }
+    if (ts.isJsxOpeningElement(node)) {
+      for (const child of node.parent.children) collectNames(child, names, wrapper);
+    }
+    return names;
+  };
+  /** The ids a prop can hold: the ones written out, and the code of each expression that makes one. */
+  const idsIn = ({ initializer }: ts.JsxAttribute): ReadonlyArray<string> => {
+    const value =
+      initializer && ts.isJsxExpression(initializer) ? initializer.expression : initializer;
+    return (value ? resultExpressions(value) : []).flatMap((id) => {
+      if (ts.isStringLiteralLike(id)) return id.text.split(/\s+/).filter(Boolean);
+      return NO_ID.test(id.getText(source)) ? [] : [`{${code(id)}}`];
+    });
+  };
+  /** The names other elements give a control, by the control's prop and the id in it. */
+  const tiedNames = new Map<string, Set<string>>();
+  const readTies = (node: ts.Node) => {
+    if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
+      for (const prop of node.attributes.properties) {
+        const end = ts.isJsxAttribute(prop) && LABEL_TIES.get(prop.name.getText(source));
+        if (!end) continue;
+        const names = ownNames(node);
+        for (const id of idsIn(prop)) {
+          const key = `${end}=${id}`;
+          tiedNames.set(key, new Set([...(tiedNames.get(key) ?? []), ...names]));
+        }
+      }
+    }
+    ts.forEachChild(node, readTies);
+  };
+  readTies(source);
   const visit = (node: ts.Node) => {
     if (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node)) {
       const tag = node.tagName.getText(source);
       const props = node.attributes.properties;
-      const wrapper = NAMED_BY_CONTENT.test(tag) ? TEXT_WRAPPER : INLINE_TEXT;
-      const names = new Set<string>();
+      const names = ownNames(node);
       for (const prop of props) {
-        if (ts.isJsxAttribute(prop) && JSX_TEXT_PROPS.has(prop.name.getText(source))) {
-          collectNames(prop, names, wrapper);
+        if (!ts.isJsxAttribute(prop)) continue;
+        const end = prop.name.getText(source);
+        if (!NAMED_BY_TIE.has(end)) continue;
+        for (const id of idsIn(prop)) {
+          for (const name of tiedNames.get(`${end}=${id}`) ?? []) names.add(name);
         }
-      }
-      if (ts.isJsxOpeningElement(node)) {
-        for (const child of node.parent.children) collectNames(child, names, wrapper);
       }
       const label = ts.findAncestor(
         node,
