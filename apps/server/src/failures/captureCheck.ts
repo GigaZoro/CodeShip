@@ -2,7 +2,9 @@
 import * as NodeSqlite from "node:sqlite";
 import * as DateTime from "effect/DateTime";
 import {
+  commandAuditFailureSql,
   commandFailureSql,
+  delegateSubagentSql,
   delegateTurnSql,
   failedTurnSql,
   failureSchema,
@@ -221,7 +223,7 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
     .prepare(`SELECT task_id,thread_id,${fields},
       ${command.landingOutcome} AS landing_outcome FROM command_runs c
     WHERE ended_at BETWEEN ? AND ? AND started_at>=?
-    AND (status IN ('lost','timed_out','unstarted') OR (status='exited' AND (exit_code IS NOT 0 OR (${declared})))) ORDER BY ended_at DESC LIMIT 256`)
+    AND ${commandAuditFailureSql(declared)} ORDER BY ended_at DESC LIMIT 256`)
     .all(since, until, installed)) {
     if (commands.size >= 256) break;
     // A null operation is a frozen classification too. Never reinterpret an old command.
@@ -233,17 +235,22 @@ export function checkCapture(db: NodeSqlite.DatabaseSync, now: number) {
   // and unresolved delegates take the sample first so newer recorded ones cannot push them out.
   // A failed item that later ended otherwise keeps standing for the failure it recorded.
   for (const child of db
-    .prepare(`SELECT own,attempt FROM (SELECT own,recorded,completed_at,CASE WHEN NOT recorded THEN (
-      SELECT ${turnAttemptSql} FROM orchestration_v2_projection_turn_items i
-      WHERE ${delegateTurnSql("a")} ORDER BY i.status='failed' DESC,i.rowid DESC LIMIT 1
-    ) END AS attempt FROM (SELECT thread_id,subagent_id,completed_at,${subagentAttemptSql("a")} AS own,
-      EXISTS(SELECT 1 FROM failure_events WHERE attempt_id=${subagentAttemptSql("a")} AND class<>'pipeline') AS recorded
-    FROM orchestration_v2_projection_subagents a
-    WHERE status='failed' AND completed_at BETWEEN ? AND ?
-      AND CASE WHEN origin='app_owned' AND child_thread_id IS NULL AND json_valid(payload_json)
-        THEN json_type(payload_json,'$.command')='object' AND json_extract(payload_json,'$.remoteChild') IS NULL
-      END IS NOT TRUE) a)
-    ORDER BY recorded OR EXISTS(SELECT 1 FROM failure_events WHERE attempt_id=attempt AND class<>'pipeline'),
+    .prepare(`WITH failed_delegates AS MATERIALIZED (
+      SELECT thread_id,subagent_id,completed_at,${subagentAttemptSql("a")} AS own,
+        EXISTS(SELECT 1 FROM failure_events WHERE attempt_id=${subagentAttemptSql("a")} AND class<>'pipeline') AS recorded
+      FROM orchestration_v2_projection_subagents a
+      WHERE a.status='failed' AND a.completed_at BETWEEN ? AND ?
+        AND ${delegateSubagentSql("a")}
+    ),
+    resolved AS MATERIALIZED (
+      SELECT own,recorded,completed_at,CASE WHEN NOT recorded THEN (
+        SELECT 'turn:'||i.turn_item_id FROM orchestration_v2_projection_turn_items i
+        WHERE ${delegateTurnSql("a")} ORDER BY i.status='failed' DESC,i.rowid DESC LIMIT 1
+      ) END AS attempt
+      FROM failed_delegates a
+    )
+    SELECT own,attempt FROM resolved
+    ORDER BY recorded OR (attempt IS NOT NULL AND EXISTS(SELECT 1 FROM failure_events WHERE attempt_id=attempt AND class<>'pipeline')),
       completed_at DESC LIMIT 100`)
     .all(from, until)) {
     const own = String(child.own);
