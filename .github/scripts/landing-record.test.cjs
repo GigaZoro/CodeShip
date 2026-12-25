@@ -159,6 +159,21 @@ test("a gate wait that took no time is measured as zero, while add still ignores
   assert.deepEqual(record.phases, { localSlotWait: 0, checkSlotWait: 250 });
 });
 
+test("phase reports accumulated phase time and carries it into a relaunched landing record", () => {
+  let elapsed = 0;
+  const first = startLandingRecord({ now: () => 0, clock: () => elapsed });
+  assert.equal(first.phase("syncLeaseWait"), 0);
+  first.add("syncLeaseWait", 1500);
+  first.add("syncLeaseWait", 500);
+  assert.equal(first.phase("syncLeaseWait"), 2000);
+
+  const carried = first.carry();
+  const second = startLandingRecord({ now: () => 0, clock: () => elapsed, carried });
+  assert.equal(second.phase("syncLeaseWait"), 2000);
+  second.add("syncLeaseWait", 750);
+  assert.equal(second.phase("syncLeaseWait"), 2750);
+});
+
 test("a check run's failure is its first failed step's kind, else a timeout, else the fallback", () => {
   const fail = (name) => ({ name, outcome: "FAIL" });
   const timeout = (name) => ({ name, outcome: "TIMEOUT" });

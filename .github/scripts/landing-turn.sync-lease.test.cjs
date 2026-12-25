@@ -11,9 +11,17 @@ const {
   claimSyncLease,
   releaseSyncLease,
   verifyPush,
+  testing: { acquireCheckoutSlot },
 } = require("./landing-turn.cjs");
-const { land, pushChecked, withTurn } = require("./landing-turn.api.testkit.cjs");
-const { ZERO } = require("./landing-turn.env.testkit.cjs");
+const {
+  land,
+  pushChecked,
+  release,
+  tryAcquire,
+  withTurn,
+} = require("./landing-turn.api.testkit.cjs");
+const { ELSEWHERE, EMPTY_TREE, QUEUE_PREFIX, ZERO } = require("./landing-turn.env.testkit.cjs");
+const { readLandings } = require("./landing-turn.records.testkit.cjs");
 const { setup, setupGatedRepo } = require("./landing-turn.repo.testkit.cjs");
 const { recordPass } = require("./check-changed-receipt.cjs");
 
@@ -376,6 +384,417 @@ test("a tranche of thousands of paths fits in the lease", () => {
       () => claimSyncLease({ cwd: broken, remote: origin, upstream, run: RUN, paths: manyMore }),
       /git commit-tree failed: .*landingturntest/s,
     );
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function claimContested(sync, origin, paths = ["contested.txt"], options = {}) {
+  assert.equal(
+    claimSyncLease({
+      cwd: sync,
+      remote: origin,
+      upstream: ELSEWHERE_UPSTREAM,
+      run: RUN,
+      paths,
+      now: () => LIVE,
+      ...options,
+    }).held,
+    true,
+  );
+}
+
+test("a queued lander leaves main's queue when a sync lease covers its path, while disjoint and unreadable leases keep its place", async () => {
+  const { root, git, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const holder = clone("holder");
+    const lander = clone("lander");
+    commit(lander, "contested.txt");
+    const holding = tryAcquire({
+      cwd: holder,
+      remote: origin,
+      runId: "holder",
+      machine: ELSEWHERE,
+    });
+    assert.ok(holding);
+
+    // Part 1: sync lease taken during preWaitCheck stops before queueing while holder still holds the turn.
+    let claimed = false;
+    const refused = await land({
+      cwd: lander,
+      remote: origin,
+      check: () => {
+        if (!claimed) {
+          claimed = true;
+          claimContested(sync, origin);
+        }
+        return true;
+      },
+      // The wait's poll blocks the event loop while it runs git; leave enough pause for watchForConflict.
+      pollMs: 1_000,
+      maxWaitMs: 30_000,
+      conflictWatchMs: 50,
+      report: () => {},
+    });
+    assert.equal(refused.status, "sync-lease");
+    assert.deepEqual(refused.paths, ["contested.txt"]);
+    assert.equal(git(origin, "rev-parse", LEASE_REF), holding);
+    assert.equal(git(origin, "for-each-ref", "--format=%(refname)", QUEUE_PREFIX), "");
+
+    // Part 2: sync lease taken *during* the queue wait itself aborts the wait and leaves main's queue.
+    assert.equal(
+      releaseSyncLease({ cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, run: RUN }),
+      true,
+    );
+    let looks = 0;
+    const abortedMidQueue = await land({
+      cwd: lander,
+      remote: origin,
+      check: () => true,
+      pollMs: 1_000,
+      maxWaitMs: 30_000,
+      conflictWatchMs: 50,
+      onConflictLook: () => {
+        looks += 1;
+        if (looks === 1) claimContested(sync, origin);
+      },
+      report: () => {},
+    });
+    assert.equal(abortedMidQueue.status, "sync-lease");
+    assert.deepEqual(abortedMidQueue.paths, ["contested.txt"]);
+    assert.equal(git(origin, "rev-parse", LEASE_REF), holding);
+    assert.equal(git(origin, "for-each-ref", "--format=%(refname)", QUEUE_PREFIX), "");
+    assert.equal(readLandings(lander, git).at(-1).stage, "waiting");
+
+    // Part 3: a disjoint sync lease and an unreadable sync lease commit both leave the queued lander waiting until the holder finishes.
+    assert.equal(
+      releaseSyncLease({ cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, run: RUN }),
+      true,
+    );
+    claimContested(sync, origin, ["other.txt"]);
+    let disjointLooks = 0;
+    const landed = await land({
+      cwd: lander,
+      remote: origin,
+      check: () => true,
+      pollMs: 1_000,
+      maxWaitMs: 30_000,
+      conflictWatchMs: 50,
+      onConflictLook: () => {
+        disjointLooks += 1;
+        if (disjointLooks === 1) {
+          // Replace the sync lease ref with a non-JSON commit to verify unreadable leases never abort the wait.
+          const corrupt = git(sync, "commit-tree", EMPTY_TREE, "-m", "not-json");
+          git(sync, "push", "-qf", "origin", `${corrupt}:${SYNC_LEASE_REF}`);
+        } else if (disjointLooks === 2) {
+          release({ cwd: holder, remote: origin }, holding);
+        }
+      },
+      report: () => {},
+    });
+    assert.equal(landed.status, "landed");
+    assert.ok(disjointLooks >= 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a sync lease taken while preWaitCheck and preWaitWindowsCheck run aborts both promptly and records sync-lease", async (t) => {
+  const { root, git, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const lander = clone("lander");
+    commit(lander, "contested.txt");
+    const localStarted = Promise.withResolvers();
+    const winStarted = Promise.withResolvers();
+    let localAborted = false;
+    let winAborted = false;
+    let claimed = false;
+    const maybeClaim = () => {
+      if (claimed) return;
+      claimed = true;
+      claimContested(sync, origin);
+    };
+
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      conflictWatchMs: 20,
+      check: (_turn, _base, _budget, _dir, signal, checkoutContext) =>
+        new Promise((resolve) => {
+          localStarted.resolve();
+          void winStarted.promise.then(maybeClaim);
+          signal.addEventListener(
+            "abort",
+            () => {
+              localAborted = true;
+              // Mirror executeCheck recording "stopped" on abort so we verify runLanding clears it for sync-lease.
+              checkoutContext.recordCheckFailure?.({ failedStep: "stopped" });
+              checkoutContext.recordFailedSteps?.([{ name: "suite apps/server", outcome: "FAIL" }]);
+              resolve(false);
+            },
+            { once: true },
+          );
+          t.signal.addEventListener("abort", () => resolve(false), { once: true });
+        }),
+      windowsCheck: ({ signal }) =>
+        new Promise((resolve) => {
+          winStarted.resolve();
+          void localStarted.promise.then(maybeClaim);
+          signal.addEventListener(
+            "abort",
+            () => {
+              winAborted = true;
+              resolve({ status: "aborted", url: null, reason: "Windows check aborted." });
+            },
+            { once: true },
+          );
+          t.signal.addEventListener(
+            "abort",
+            () => resolve({ status: "aborted", url: null, reason: "test aborted" }),
+            { once: true },
+          );
+        }),
+      report: () => {},
+    });
+
+    assert.equal(result.status, "sync-lease");
+    assert.equal(localAborted, true);
+    assert.equal(winAborted, true);
+    const [record] = readLandings(lander, git);
+    assert.equal(record.status, "sync-lease");
+    assert.equal(record.failedStep, "guard");
+    assert.equal(record.failedSteps, undefined);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a sync lease aborts localSlotWait without running checks", async () => {
+  const { root, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const lander = clone("lander");
+    commit(lander, "contested.txt");
+    const heldSlot = await acquireCheckoutSlot({ cwd: lander, role: "preWait", warmLimit: 1 });
+    let clock = 0;
+    let checks = 0;
+    let polls = 0;
+    try {
+      const result = await land({
+        cwd: lander,
+        remote: origin,
+        warmLimit: 1,
+        localSlotPollMs: 10,
+        waitClock: () => clock,
+        waitSlot: async () => {
+          polls += 1;
+          if (polls === 1) {
+            claimContested(sync, origin);
+            clock += 60_000;
+          } else if (polls >= 5) {
+            heldSlot.release();
+          }
+        },
+        check: () => {
+          checks += 1;
+          return true;
+        },
+        report: () => {},
+      });
+      assert.equal(result.status, "sync-lease");
+      assert.equal(checks, 0);
+    } finally {
+      heldSlot.release();
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a sync lease prevents a new speculative check and aborts an active one while leaving main's queue", async (t) => {
+  const { root, git, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const holder = clone("holder");
+    const lander = clone("lander");
+    commit(holder, "holder.txt");
+    const candidate = git(holder, "rev-parse", "HEAD");
+    commit(lander, "contested.txt");
+
+    let holding = null;
+    let holding2 = null;
+    let releaseHolder = null;
+    let releaseHolder2 = null;
+    t.signal.addEventListener(
+      "abort",
+      () => {
+        releaseHolder?.resolve();
+        releaseHolder2?.resolve();
+      },
+      { once: true },
+    );
+    try {
+      // Part 1: sync lease taken while speculative check is running aborts it promptly and leaves queue.
+      const specStarted = Promise.withResolvers();
+      const specAborted = Promise.withResolvers();
+      releaseHolder = Promise.withResolvers();
+      const specSettled = Promise.withResolvers();
+      let checkCalls = 0;
+
+      holding = withTurn(
+        { cwd: holder, remote: origin, runId: "holder", machine: ELSEWHERE },
+        async (_turn, _signal, _pushMain, publishCandidate) => {
+          assert.equal(publishCandidate(candidate), true);
+          await releaseHolder.promise;
+        },
+      );
+
+      const waiting = land({
+        cwd: lander,
+        remote: origin,
+        pollMs: 1_500,
+        maxWaitMs: 30_000,
+        conflictWatchMs: 50,
+        onSpeculativeSettled: (info) => specSettled.resolve(info),
+        check: (_turn, base, _budget, _dir, signal) => {
+          checkCalls += 1;
+          if (base !== candidate) return true;
+          specStarted.resolve();
+          return new Promise((resolve) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                specAborted.resolve(true);
+                resolve(false);
+              },
+              { once: true },
+            );
+            t.signal.addEventListener("abort", () => resolve(false), { once: true });
+          });
+        },
+        report: () => {},
+      });
+      void waiting.catch(() => {});
+
+      await Promise.race([specStarted.promise, waiting]);
+      claimContested(sync, origin);
+      const result = await waiting;
+      assert.equal(await specAborted.promise, true);
+      assert.equal(result.status, "sync-lease");
+      assert.equal((await specSettled.promise).passed, false);
+      assert.equal(checkCalls, 2);
+      assert.equal(git(origin, "for-each-ref", "--format=%(refname)", QUEUE_PREFIX), "");
+
+      // Part 2: sync lease taken before a candidate is published prevents speculativeCheck from starting at all.
+      releaseHolder.resolve();
+      await holding;
+      holding = null;
+      assert.equal(
+        releaseSyncLease({ cwd: sync, remote: origin, upstream: ELSEWHERE_UPSTREAM, run: RUN }),
+        true,
+      );
+      const lander2 = clone("lander2");
+      commit(lander2, "contested.txt");
+      const readyToPublish = Promise.withResolvers();
+      const published = Promise.withResolvers();
+      releaseHolder2 = Promise.withResolvers();
+      holding2 = withTurn(
+        { cwd: holder, remote: origin, runId: "holder-2", machine: ELSEWHERE },
+        async (_turn, _signal, _pushMain, publishCandidate) => {
+          await readyToPublish.promise;
+          assert.equal(publishCandidate(candidate), true);
+          published.resolve();
+          await releaseHolder2.promise;
+        },
+      );
+      let specChecks = 0;
+      let triggered = false;
+      const spec2Settled = Promise.withResolvers();
+      const result2 = await land({
+        cwd: lander2,
+        remote: origin,
+        pollMs: 1_500,
+        maxWaitMs: 30_000,
+        // Long conflictWatchMs so startSpeculative's own sync-lease check is what blocks speculation.
+        conflictWatchMs: 60_000,
+        onSpeculativeSettled: (info) => spec2Settled.resolve(info),
+        sleep: async () => {
+          if (!triggered) {
+            triggered = true;
+            claimContested(sync, origin);
+            readyToPublish.resolve();
+            await published.promise;
+            return;
+          }
+          await spec2Settled.promise;
+        },
+        check: (_turn, base) => {
+          if (base === candidate) specChecks += 1;
+          return true;
+        },
+        report: () => {},
+      });
+      releaseHolder2.resolve();
+      await holding2;
+      holding2 = null;
+      assert.equal(result2.status, "sync-lease");
+      assert.equal(specChecks, 0);
+      assert.equal((await spec2Settled.promise).checkingStarted, false);
+    } finally {
+      releaseHolder?.resolve();
+      releaseHolder2?.resolve();
+      await holding?.catch(() => {});
+      await holding2?.catch(() => {});
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a sync lease taken during an under-turn check aborts it and releases main's turn", async (t) => {
+  const { root, git, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const mover = clone("mover");
+    const lander = clone("lander");
+    commit(lander, "contested.txt");
+    let pushed = false;
+    let underTurnAborted = false;
+
+    const result = await land({
+      cwd: lander,
+      remote: origin,
+      conflictWatchMs: 20,
+      check: (turn, _base, _budget, _dir, signal) => {
+        if (turn === null) {
+          if (!pushed) {
+            pushed = true;
+            commit(mover, "unrelated.txt");
+            git(mover, "push", "-q", "origin", "HEAD:main");
+          }
+          return true;
+        }
+        claimContested(sync, origin);
+        return new Promise((resolve) => {
+          signal.addEventListener(
+            "abort",
+            () => {
+              underTurnAborted = true;
+              resolve(false);
+            },
+            { once: true },
+          );
+          t.signal.addEventListener("abort", () => resolve(false), { once: true });
+        });
+      },
+      report: () => {},
+    });
+
+    assert.equal(underTurnAborted, true);
+    assert.equal(result.status, "sync-lease");
+    assert.equal(git(origin, "for-each-ref", "--format=%(refname)", LEASE_REF), "");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

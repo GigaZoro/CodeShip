@@ -4,7 +4,13 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const kit = require("./landing-turn.api.testkit.cjs");
-const { LEASE_REF } = require("./landing-turn.cjs");
+const {
+  LEASE_REF,
+  SYNC_WAIT_MAX_MS,
+  claimSyncLease,
+  land: productionLand,
+  releaseSyncLease,
+} = require("./landing-turn.cjs");
 const { ZERO } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
 
@@ -178,4 +184,56 @@ test("landing tests take the landing API from the test kit, bound to its limits"
     ['const { main } = require("./release-notes.cjs");', []],
   ];
   for (const [source, names] of takes) assert.deepEqual(unboundLandingApi(source), names, source);
+});
+
+test("production land waits for a sync lease by default while the test kit returns sync-lease immediately", async () => {
+  assert.ok(SYNC_WAIT_MAX_MS > 0);
+  const { root, origin, clone, commit } = setup();
+  try {
+    const sync = clone("sync");
+    const lander = clone("lander");
+    commit(lander, "contested.txt");
+    const upstream = "a".repeat(40);
+    const epoch = Date.parse("2026-01-01T00:00:00Z");
+    assert.equal(
+      claimSyncLease({
+        cwd: sync,
+        remote: origin,
+        upstream,
+        run: "sync run",
+        paths: ["contested.txt"],
+        now: () => epoch,
+      }).held,
+      true,
+    );
+
+    const kitResult = await land({
+      cwd: lander,
+      remote: origin,
+      now: () => epoch,
+      check: () => assert.fail("kit default must not wait"),
+      report: () => {},
+    });
+    assert.equal(kitResult.status, "sync-lease");
+
+    let polls = 0;
+    const prodResult = await productionLand({
+      cwd: lander,
+      remote: origin,
+      now: () => epoch,
+      syncWaitPollMs: 10,
+      onSyncWaitPoll: () => {
+        polls += 1;
+        if (polls === 1) {
+          releaseSyncLease({ cwd: sync, remote: origin, upstream, run: "sync run" });
+        }
+      },
+      check: () => true,
+      report: () => {},
+    });
+    assert.equal(prodResult.status, "landed");
+    assert.equal(polls, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

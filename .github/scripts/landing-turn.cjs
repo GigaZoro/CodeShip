@@ -88,6 +88,8 @@ const SYNC_LEASE_REF = "refs/heads/landing-lease/sync";
 const SYNC_LEASE_TTL_MS = 90 * 60 * 1000;
 // How far a claimant's clock may run ahead: a lease expiring later than a fresh one would came from a wrong clock.
 const SYNC_LEASE_SKEW_MS = 10 * 60 * 1000;
+// How long `land` waits awake outside main's queue for an overlapping sync lease to clear before returning sync-lease.
+const SYNC_WAIT_MAX_MS = 4 * 60 * 60 * 1000;
 // Staging refs live outside refs/heads/landing-lease/ so lease/queue scans stay strictly scoped.
 const STAGING_REF_PREFIX = "refs/heads/landing-staging/";
 // Temporary branch pushed for pre-push Windows check:changed runs; deleted as soon as the check settles.
@@ -375,10 +377,33 @@ function remoteGit(cwd, args, callMs, { allowFailure = false } = {}) {
   return result;
 }
 
+function parseRemoteRefs(listing) {
+  const refs = new Map();
+  for (const line of listing.split("\n")) {
+    if (!line) continue;
+    const [sha, ref] = line.split("\t");
+    if (sha && ref) refs.set(ref, sha);
+  }
+  return refs;
+}
+
 /** The commit origin has each of `refs` at, by ref, read in one call; a ref it lacks has no entry. */
 function remoteRefs({ cwd, remote, callMs = LEASE_CALL_MS }, refs) {
   const listing = remoteGit(cwd, ["ls-remote", "--refs", remote, ...refs], callMs).stdout;
-  return new Map(listing.split("\n").map((line) => line.split("\t").toReversed()));
+  return parseRemoteRefs(listing);
+}
+
+/** Event-loop-free `remoteRefs`, cancellable via `signal` so watchers and turns stay responsive. */
+async function remoteRefsAsync({ cwd, remote, callMs = LEASE_CALL_MS }, refs, { signal } = {}) {
+  const result = await gitAsync(cwd, ["ls-remote", "--refs", remote, ...refs], {
+    allowFailure: true,
+    timeoutMs: callMs,
+    signal,
+  });
+  if (!result.ok) {
+    throw new RemoteFailure(`git ls-remote failed: ${result.stderr}`);
+  }
+  return parseRemoteRefs(result.stdout);
 }
 
 /** The commit origin's `ref` is at, or null. The lease calls take `{ cwd, remote, callMs }`; `callMs` bounds each one. */
@@ -405,6 +430,38 @@ function readHolder({ cwd, remote, callMs = LEASE_CALL_MS }, sha) {
   } catch {
     return null;
   }
+}
+
+/** Event-loop-free `readHolder`: reuses local objects and an optional per-run SHA cache before fetching from origin. */
+async function readHolderAsync(
+  { cwd, remote, callMs = LEASE_CALL_MS },
+  sha,
+  { signal, cache } = {},
+) {
+  if (signal?.aborted) return null;
+  const written = writtenLines.get(`${cwd}\0${sha}`);
+  if (written !== undefined) return JSON.parse(written);
+  if (cache?.has(sha)) return cache.get(sha);
+  const local = git(cwd, ["cat-file", "-e", `${sha}^{commit}`], { allowFailure: true });
+  if (!local.ok) {
+    const fetched = await gitAsync(cwd, [...FETCH_OBJECTS, remote, sha], {
+      allowFailure: true,
+      timeoutMs: callMs,
+      signal,
+    });
+    if (!fetched.ok) {
+      throw new RemoteFailure(`git fetch failed: ${fetched.stderr}`);
+    }
+  }
+  if (signal?.aborted) return null;
+  let holder;
+  try {
+    holder = JSON.parse(leaseLine(cwd, sha));
+  } catch {
+    holder = null;
+  }
+  cache?.set(sha, holder);
+  return holder;
 }
 
 /**
@@ -1412,23 +1469,17 @@ function releaseSyncLease({ upstream, run, ...lease }) {
 // Enough to tell which change to wait with; a tranche can lease hundreds of the paths one push touches.
 const SYNC_PATHS_SHOWN = 5;
 
-/**
- * Why the sync lease commit `held` (null: origin has none) refuses a push that moves main from `base` to `head`, as
- * `{ expiresAt, paths, message }`, or null when main takes it. `paths` are the leased ones the push touches.
- */
-function syncLeaseRefusal(lease, held, { base, head, now }) {
-  if (held === null) return null;
-  const holder = readHolder(lease, held);
+function syncLeaseRefusalFromHolder(cwd, holder, { base, head, now }) {
   if (!liveSyncLease(holder, now)) return null;
   // The tranche's own push carries the upstream commit it merges, which nothing else bound for main holds yet.
   const carries = ["merge-base", "--is-ancestor", holder.upstream, head];
-  if (git(lease.cwd, carries, { allowFailure: true }).ok) return null;
+  if (git(cwd, carries, { allowFailure: true }).ok) return null;
   const leased = new Set(holder.paths);
   // Without renames, so a leased file a push moves away is listed under its own name too.
   const diff = ["diff", "--name-only", "-z", "--no-renames", base, head, "--"];
   const paths = holder.block_all
     ? []
-    : git(lease.cwd, diff, { trimOutput: false })
+    : git(cwd, diff, { trimOutput: false })
         .stdout.split("\0")
         .filter((file) => leased.has(file));
   if (!holder.block_all && paths.length === 0) return null;
@@ -1440,8 +1491,26 @@ function syncLeaseRefusal(lease, held, { base, head, now }) {
   return {
     expiresAt: holder.expires_at,
     paths,
+    holds,
     message: `${holds} It renews that while it works and releases it when it ends: end your turn, and land again after that time.`,
   };
+}
+
+/**
+ * Why the sync lease commit `held` (null: origin has none) refuses a push that moves main from `base` to `head`, as
+ * `{ expiresAt, paths, holds, message }`, or null when main takes it. `paths` are the leased ones the push touches.
+ */
+function syncLeaseRefusal(lease, held, { base, head, now }) {
+  if (held === null) return null;
+  return syncLeaseRefusalFromHolder(lease.cwd, readHolder(lease, held), { base, head, now });
+}
+
+/** Async, cached `syncLeaseRefusal` for landing watchers, waits, and under-turn checks. */
+async function syncLeaseRefusalAsync(lease, held, { base, head, now, signal, cache } = {}) {
+  if (held === null || signal?.aborted) return null;
+  const holder = await readHolderAsync(lease, held, { signal, cache });
+  if (signal?.aborted) return null;
+  return syncLeaseRefusalFromHolder(lease.cwd, holder, { base, head, now });
 }
 
 /**
@@ -4010,6 +4079,9 @@ async function runLanding(
     onSpeculativeSettled = () => {},
     conflictWatchMs = SLOT_WAIT_REBASE_MS,
     onConflictLook = () => {},
+    syncWaitMaxMs = SYNC_WAIT_MAX_MS,
+    syncWaitPollMs = SLOT_WAIT_REBASE_MS,
+    onSyncWaitPoll = () => {},
     orphaned = () => false,
     starterPollMs = STARTER_POLL_MS,
     ...rest
@@ -4017,6 +4089,10 @@ async function runLanding(
   record,
 ) {
   const mainCall = { timeoutMs: mainCallMs, awakeClock, after };
+  const clockNow = now ?? Date.now;
+  const lease = { cwd, remote, callMs: rest.callMs };
+  const syncLeaseCache = new Map();
+  let syncWaitedMs = record.phase("syncLeaseWait");
   // Asked only before the turn: a landing that holds it goes on to its push, which its lease keeps safe.
   const endedStarter = () => {
     if (!orphaned()) return null;
@@ -4045,19 +4121,145 @@ async function runLanding(
       ? moved
       : { ...moved, expectedBranch: topic, actualBranch: current.stdout };
   };
-  // What the pre-push hook will ask, asked before a check or the push spends time on a change the sync holds back.
-  const heldBySync = (base) => {
-    if (branch !== "main") return null;
-    const lease = { cwd, remote };
-    const refusal = syncLeaseRefusal(lease, remoteRef(lease, SYNC_LEASE_REF), {
+  const syncLeaseResult = (refusal, waitBase) => ({
+    status: "sync-lease",
+    head: tip,
+    expiresAt: refusal.expiresAt,
+    paths: refusal.paths,
+    _holds: refusal.holds,
+    _message: refusal.message,
+    _waitBase: waitBase,
+  });
+  const publicSyncLeaseResult = (outcome) => ({
+    status: "sync-lease",
+    head: outcome.head,
+    expiresAt: outcome.expiresAt,
+    paths: outcome.paths,
+    ...(outcome.releaseConfirmed === false ? { releaseConfirmed: false } : {}),
+  });
+  const finishSyncLease = (outcome) => {
+    report(`landing: ${outcome._message}`);
+    return publicSyncLeaseResult(outcome);
+  };
+  const sleepAbortable = (ms, signal) =>
+    new Promise((resolve) => {
+      const timer = setTimeout(resolve, ms);
+      signal.addEventListener(
+        "abort",
+        () => {
+          clearTimeout(timer);
+          resolve();
+        },
+        { once: true },
+      );
+    });
+  const clearFailedCheckRecord = () =>
+    record.note({ failedStep: null, failedGroupHash: null, failedSteps: null });
+  // What the pre-push hook will ask, asked asynchronously so checks, watchers, and turn renewals stay responsive.
+  const checkSyncLeaseAsync = async (base, { signal } = {}) => {
+    if (branch !== "main" || signal?.aborted) return null;
+    const refs = await remoteRefsAsync(lease, [SYNC_LEASE_REF], { signal });
+    if (signal?.aborted) return null;
+    const syncSha = refs.get(SYNC_LEASE_REF) ?? null;
+    if (syncSha === null) return null;
+    const refusal = await syncLeaseRefusalAsync(lease, syncSha, {
       base,
       head: tip,
-      now: now ?? Date.now,
+      now: clockNow,
+      signal,
+      cache: syncLeaseCache,
     });
-    if (!refusal) return null;
-    report(`landing: ${refusal.message}`);
-    const { expiresAt, paths } = refusal;
-    return { status: "sync-lease", head: tip, expiresAt, paths };
+    return refusal ? syncLeaseResult(refusal, base) : null;
+  };
+  // Watches origin's sync lease on `conflictWatchMs` while a check runs; unreadable or transient errors are ignored
+  // so a blip never aborts work that still has its authoritative check before the push.
+  const watchSyncLease = ({ base, onRefusal }) => {
+    if (branch !== "main") return async () => {};
+    const controller = new AbortController();
+    let stopped = false;
+    const watching = (async () => {
+      while (!controller.signal.aborted) {
+        await sleepAbortable(conflictWatchMs, controller.signal);
+        if (controller.signal.aborted) return;
+        try {
+          const refusal = await checkSyncLeaseAsync(base, { signal: controller.signal });
+          if (refusal && !controller.signal.aborted) {
+            onRefusal(refusal);
+            return;
+          }
+        } catch {
+          // A failed or unreadable look is retried on the next tick.
+        }
+      }
+    })();
+    return async () => {
+      if (stopped) return;
+      stopped = true;
+      controller.abort();
+      await watching;
+    };
+  };
+  // Waits outside main's queue, warm checkouts, and worktree lock until the sync lease clears or `syncWaitMaxMs`
+  // awake runs out. Transient remote errors fail closed (keep waiting within budget).
+  const waitForSyncLeaseRelease = async (initialRefusal) => {
+    let lastRefusal = initialRefusal;
+    let lastAwake = awakeClock();
+    const accountAwake = () => {
+      const nowAwake = awakeClock();
+      const delta = nowAwake - lastAwake;
+      lastAwake = nowAwake;
+      if (delta > 0) {
+        syncWaitedMs += delta;
+        record.add("syncLeaseWait", delta);
+      }
+    };
+    const sleepWait = (ms) =>
+      new Promise((resolve) => {
+        let settled = false;
+        let stopStarter = () => {};
+        let timer = null;
+        const wake = () => {
+          if (settled) return;
+          settled = true;
+          stopStarter();
+          clearTimeout(timer);
+          resolve();
+        };
+        stopStarter = repeatEvery(starterPollMs, () => {
+          if (orphaned() || movedFrom(tip)) wake();
+        });
+        timer = setTimeout(wake, ms);
+      });
+    for (;;) {
+      const ended = endedStarter();
+      if (ended) return { done: false, result: ended };
+      const moved = movedFrom(tip);
+      if (moved) return { done: false, result: moved };
+      accountAwake();
+      const remaining = syncWaitMaxMs - syncWaitedMs;
+      if (remaining <= 0) return { done: false, result: lastRefusal };
+      await sleepWait(Math.min(syncWaitPollMs, remaining));
+      accountAwake();
+      const endedAfterSleep = endedStarter();
+      if (endedAfterSleep) return { done: false, result: endedAfterSleep };
+      const movedAfterSleep = movedFrom(tip);
+      if (movedAfterSleep) return { done: false, result: movedAfterSleep };
+      let currentRefusal;
+      try {
+        currentRefusal = await checkSyncLeaseAsync(lastRefusal._waitBase);
+      } catch {
+        currentRefusal = lastRefusal;
+      }
+      if (!currentRefusal) return { done: true };
+      lastRefusal = currentRefusal;
+      onSyncWaitPoll({
+        waitedMs: syncWaitedMs,
+        expiresAt: lastRefusal.expiresAt,
+        paths: lastRefusal.paths,
+      });
+      accountAwake();
+      if (syncWaitedMs >= syncWaitMaxMs) return { done: false, result: lastRefusal };
+    }
   };
   const reusedChecks = [];
   // A candidate is a tree against a base. One a landing's check already passed, this one's or an earlier one's, is not
@@ -4082,7 +4284,9 @@ async function runLanding(
   // Lock this worktree's git dir so foreign commits / HEAD moves are refused while this landing is active.
   // Always uses real wall-clock Date.now() for `startedAt` so hook processes agree on lock age even when tests
   // inject a simulated `now` clock for lease expiry.
-  const worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
+  let worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
+  let preTurnWindowsChecked = null;
+  let overlapsReported = false;
   // An earlier landing of this commit can have pushed it and died before it answered: nothing is left to land.
   const landedAlready = async (base) => {
     const commit = landedOnMain(cwd, base, tip);
@@ -4100,19 +4304,22 @@ async function runLanding(
   };
   // A relaunch after a rebase may follow an older lander's rebase, which kept no record.
   if (rebased) recordRemoteRebase(rebased.head);
-  try {
+
+  const attemptLanding = async (attemptRebased) => {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
-    let checked = rebased?.base ?? (await fetchMain(cwd, remote, branch, randomUUID(), mainCall));
+    let checked =
+      attemptRebased?.base ?? (await fetchMain(cwd, remote, branch, randomUUID(), mainCall));
     record.note({ base: checked });
     // Before the rebase, so a conflict still shows it; the relaunch after a rebase listed it already.
-    if (!rebased) {
+    if (!attemptRebased && !overlapsReported) {
+      overlapsReported = true;
       const overlap = formatOverlaps(overlappingWorktrees({ cwd, base: checked, report }));
       if (overlap) report(overlap);
     }
     // Another process can move the checkout at any moment; each check below covers what it is now.
     if (movedFrom(tip)) return { status: "head-moved" };
-    if (rebased && !holds(cwd, checked)) return { status: "head-moved" };
+    if (attemptRebased && !holds(cwd, checked)) return { status: "head-moved" };
     const landedBefore = await landedAlready(checked);
     if (landedBefore) return landedBefore;
     if (!holds(cwd, checked)) {
@@ -4133,7 +4340,7 @@ async function runLanding(
       report(formatCheckBackoff(tip, named));
       return { status: "check-backoff", head: tip, failures: named };
     }
-    const heldBeforeCheck = heldBySync(checked);
+    const heldBeforeCheck = await checkSyncLeaseAsync(checked);
     if (heldBeforeCheck) return heldBeforeCheck;
     const unformatted = formatFailure(cwd, checked, tip, report);
     if (unformatted) return unformatted;
@@ -4144,11 +4351,33 @@ async function runLanding(
     let preSlot;
     let scriptsMovedDuringWait = false;
     let lastWaitPoll = waitClock();
-    // Rebases onto a main that moved while the wait goes on, so a conflict ends the landing then, not after the wait.
+    // Rebases onto a main that moved while the wait goes on, so a conflict or sync lease ends the wait then.
     const rebaseWhileWaiting = async () => {
       if (waitClock() - lastWaitPoll < SLOT_WAIT_REBASE_MS) return;
       lastWaitPoll = waitClock();
-      const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
+      let latestBase;
+      if (branch === "main") {
+        const refs = await remoteRefsAsync(lease, [`refs/heads/${branch}`, SYNC_LEASE_REF]);
+        const syncSha = refs.get(SYNC_LEASE_REF) ?? null;
+        if (syncSha !== null) {
+          let refusal = null;
+          try {
+            refusal = await syncLeaseRefusalAsync(lease, syncSha, {
+              base: checked,
+              head: tip,
+              now: clockNow,
+              cache: syncLeaseCache,
+            });
+          } catch {
+            // An unreadable sync lease commit does not abort local slot waiting.
+          }
+          if (refusal) throw new WaitAbortedError(syncLeaseResult(refusal, checked));
+        }
+        if (refs.get(`refs/heads/${branch}`) === checked) return;
+        latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
+      } else {
+        latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
+      }
       if (latestBase === checked || movedFrom(tip) || stoppedRebase(cwd)) return;
       if (git(cwd, ["status", "--porcelain"]).stdout) return;
       record.note({ base: latestBase });
@@ -4201,7 +4430,6 @@ async function runLanding(
     } finally {
       endSlotWait?.();
     }
-    let preTurnWindowsChecked = null;
     const recordSlotWait = (ms, underTurnMs) => {
       record.measure("checkSlotWait", ms);
       record.measure("turnSlotWait", underTurnMs);
@@ -4267,15 +4495,26 @@ async function runLanding(
           }
           checked = latestBase;
         }
+        const heldAfterSlotWait = await checkSyncLeaseAsync(checked);
+        if (heldAfterSlotWait) return heldAfterSlotWait;
       }
-      const preWinPlan = planManagedWindowsCheck({
-        cwd,
-        remote,
-        commit: tip,
-        base: checked,
-        windowsCheck,
-        platform,
-      });
+      const preWinAlreadyPassed =
+        preTurnWindowsChecked?.commit === tip && preTurnWindowsChecked.base === checked;
+      const preWinPlan = preWinAlreadyPassed
+        ? {
+            run: false,
+            custom: false,
+            repository: null,
+            result: { status: "none", url: null, reason: "Windows check already passed." },
+          }
+        : planManagedWindowsCheck({
+            cwd,
+            remote,
+            commit: tip,
+            base: checked,
+            windowsCheck,
+            platform,
+          });
       const preWinController = preWinPlan.run ? new AbortController() : null;
       const localController = new AbortController();
       const stopWatchingStarter = repeatEvery(starterPollMs, () => {
@@ -4283,6 +4522,18 @@ async function runLanding(
         localController.abort();
         preWinController?.abort();
       });
+      let syncDuringChecks = null;
+      const stopSyncWatchPreWait =
+        preWinPlan.run || windowsCheckPassed(preWinPlan.result)
+          ? watchSyncLease({
+              base: checked,
+              onRefusal: (refusal) => {
+                syncDuringChecks = refusal;
+                localController.abort();
+                preWinController?.abort();
+              },
+            })
+          : async () => {};
       let preWinPromise = null;
       let preWinResult = preWinPlan.run ? null : preWinPlan.result;
       try {
@@ -4337,11 +4588,16 @@ async function runLanding(
         }
       } finally {
         stopWatchingStarter();
+        await stopSyncWatchPreWait();
         if (preWinController) preWinController.abort();
         if (preWinPromise) await preWinPromise.catch(() => {});
       }
       const endedDuringChecks = endedStarter();
       if (endedDuringChecks) return endedDuringChecks;
+      if (syncDuringChecks) {
+        clearFailedCheckRecord();
+        return syncDuringChecks;
+      }
       if (preWinResult?.observations) record.note({ windowsResults: preWinResult.observations });
       if (!windowsCheckPassed(preWinResult)) {
         reportWindowsCheckFailure(report, preWinResult);
@@ -4357,6 +4613,8 @@ async function runLanding(
     } finally {
       preSlot.release();
     }
+    const heldAfterPreWait = await checkSyncLeaseAsync(checked);
+    if (heldAfterPreWait) return heldAfterPreWait;
     const checkHeadDrift = () => movedFrom(tip);
     // The pre-wait check's checkout holds this commit's install and caches.
     const preferredIndex = preSlot.index;
@@ -4371,6 +4629,8 @@ async function runLanding(
       );
     let specTask = null;
     let lastSpecPromise = Promise.resolve();
+    let conflictFound = null;
+    let syncFound = null;
     const stopSpeculative = async (reason) => {
       const active = specTask;
       specTask = null;
@@ -4430,7 +4690,19 @@ async function runLanding(
       const runPromise = (async () => {
         try {
           await prevPromise;
-          if (specSignal.aborted || checkHeadDrift()) return;
+          if (specSignal.aborted || syncFound || checkHeadDrift()) return;
+          if (branch === "main") {
+            try {
+              const refusal = await checkSyncLeaseAsync(checked, { signal: specSignal });
+              if (refusal) {
+                syncFound ??= refusal;
+                return;
+              }
+            } catch {
+              // Best-effort: an unreadable sync lease does not break speculative pre-checking.
+            }
+          }
+          if (specSignal.aborted || syncFound || checkHeadDrift()) return;
           const specRef = `refs/worktree/landing-turn/spec-${randomUUID()}`;
           let fetchedSha = null;
           try {
@@ -4539,6 +4811,7 @@ async function runLanding(
       return task;
     };
     const onWaitState = ({ firstInQueue, holder }) => {
+      if (syncFound) return;
       const candidate =
         firstInQueue && typeof holder?.candidate === "string" && OBJECT_ID.test(holder.candidate)
           ? holder.candidate
@@ -4558,37 +4831,64 @@ async function runLanding(
       }
       specTask = startSpeculative(candidate);
     };
-    // The queue wait lasts hours when others land ahead, and main moves meanwhile: a conflict then showed only when the
-    // turn came, so the branch waited again and conflicted again. Looking while the wait goes on ends it at once.
-    let conflictFound = null;
+    // The queue wait lasts hours when others land ahead, and main or the sync lease moves meanwhile: a conflict or
+    // sync lease then showed only when the turn came. Looking while the wait goes on ends it at once.
     let stopConflictWatch = () => {};
     const watchForConflict = () => {
       const controller = new AbortController();
       const looking = (async () => {
-        while (!controller.signal.aborted && !conflictFound) {
-          await new Promise((resolve) => {
-            const timer = setTimeout(resolve, conflictWatchMs);
-            controller.signal.addEventListener(
-              "abort",
-              () => {
-                clearTimeout(timer);
-                resolve();
-              },
-              { once: true },
-            );
-          });
+        while (!controller.signal.aborted && !conflictFound && !syncFound) {
+          await sleepAbortable(conflictWatchMs, controller.signal);
           if (controller.signal.aborted) return;
           try {
-            // The turn stops the watch at once, so a look in flight is stopped with it rather than awaited.
-            const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), {
-              ...mainCall,
-              signal: controller.signal,
-            });
-            if (controller.signal.aborted || holds(cwd, latestBase)) continue;
-            const files = conflictsWith(cwd, latestBase);
-            if (files.length > 0 && !controller.signal.aborted) {
-              record.note({ base: latestBase, conflictFiles: files });
-              conflictFound = { status: "conflict", files };
+            // One ls-remote reads main and any sync lease; the turn stops an in-flight look at once.
+            const refs = await remoteRefsAsync(
+              lease,
+              branch === "main"
+                ? [`refs/heads/${branch}`, SYNC_LEASE_REF]
+                : [`refs/heads/${branch}`],
+              { signal: controller.signal },
+            );
+            if (controller.signal.aborted) return;
+            if (branch === "main") {
+              const syncSha = refs.get(SYNC_LEASE_REF) ?? null;
+              if (syncSha !== null) {
+                try {
+                  const refusal = await syncLeaseRefusalAsync(lease, syncSha, {
+                    base: checked,
+                    head: tip,
+                    now: clockNow,
+                    signal: controller.signal,
+                    cache: syncLeaseCache,
+                  });
+                  if (refusal && !controller.signal.aborted) {
+                    syncFound = syncLeaseResult(refusal, checked);
+                    if (specTask && !specTask.controller.signal.aborted) {
+                      specTask.controller.abort(new Error("sync lease active"));
+                    }
+                    onConflictLook();
+                    return;
+                  }
+                } catch {
+                  // An unreadable sync lease commit does not block conflict watching; try again on the next tick.
+                }
+              }
+            }
+            const branchSha = refs.get(`refs/heads/${branch}`) ?? null;
+            if (branchSha && branchSha !== checked && !holds(cwd, branchSha)) {
+              const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), {
+                ...mainCall,
+                signal: controller.signal,
+              });
+              if (controller.signal.aborted || holds(cwd, latestBase)) {
+                onConflictLook();
+                continue;
+              }
+              const files = conflictsWith(cwd, latestBase);
+              if (files.length > 0 && !controller.signal.aborted) {
+                record.note({ base: latestBase, conflictFiles: files });
+                conflictFound = { status: "conflict", files };
+              }
             }
             onConflictLook();
           } catch {
@@ -4617,7 +4917,7 @@ async function runLanding(
           after,
           awakeClock,
           onWaitState,
-          checkAbort: () => endedStarter() ?? checkHeadDrift() ?? conflictFound,
+          checkAbort: () => endedStarter() ?? checkHeadDrift() ?? conflictFound ?? syncFound,
           ...rest,
         },
         async (turn, signal, pushMain, publishCandidate, progress) => {
@@ -4665,12 +4965,36 @@ async function runLanding(
               return lostTurn();
             }
             // A sync that took its lease during the wait is waiting for this turn to end.
-            const heldUnderTurn = heldBySync(base);
-            if (heldUnderTurn) return heldUnderTurn;
+            const heldUnderTurn = await checkSyncLeaseAsync(base, { signal });
+            if (signal.aborted) {
+              await stopSpeculative("turn lost");
+              return lostTurn();
+            }
+            if (heldUnderTurn) {
+              await stopSpeculative("sync lease active");
+              return heldUnderTurn;
+            }
             let turnWinController = null;
             let onTurnAbortForWin = null;
             let turnWinPromise = null;
             let turnWinResult = null;
+            let turnLocalController = null;
+            let promotedSpecController = null;
+            let syncDuringTurn = null;
+            const noopAsync = async () => {};
+            let stopSyncWatchTurn = noopAsync;
+            const ensureTurnSyncWatch = () => {
+              if (stopSyncWatchTurn !== noopAsync) return;
+              stopSyncWatchTurn = watchSyncLease({
+                base,
+                onRefusal: (refusal) => {
+                  syncDuringTurn = refusal;
+                  promotedSpecController?.abort(new Error("sync lease active"));
+                  turnLocalController?.abort();
+                  turnWinController?.abort();
+                },
+              });
+            };
             try {
               let speculativeReused = false;
               let speculativeWindows = null;
@@ -4689,6 +5013,8 @@ async function runLanding(
                   activeSpec.checkingStarted &&
                   activeSpec.specTree === tipTree
                 ) {
+                  promotedSpecController = activeSpec.controller;
+                  ensureTurnSyncWatch();
                   if (activeSpec.promote && !signal.aborted) {
                     activeSpec.endTurnCheck = record.begin("underTurnCheck");
                     activeSpec.promote();
@@ -4710,10 +5036,15 @@ async function runLanding(
                   try {
                     await activeSpec.promise;
                   } finally {
+                    promotedSpecController = null;
                     signal.removeEventListener("abort", onTurnLost);
                   }
                   specTask = null;
                   if (signal.aborted) return lostTurn();
+                  if (syncDuringTurn) {
+                    clearFailedCheckRecord();
+                    return syncDuringTurn;
+                  }
                   speculativeReused =
                     activeSpec.passed &&
                     activeSpec.candidate === base &&
@@ -4747,14 +5078,22 @@ async function runLanding(
                     windowsCheck,
                     platform,
                   });
-              const turnLocalController = new AbortController();
+              turnLocalController = new AbortController();
+              if (syncDuringTurn) turnLocalController.abort();
               const turnLocalSignal = AbortSignal.any([signal, turnLocalController.signal]);
+              if (
+                turnWinPlan.run ||
+                Boolean(finalize) ||
+                (rebasedUnderTurn && !speculativeReused)
+              ) {
+                ensureTurnSyncWatch();
+              }
               if (turnWinPlan.run) {
                 const controller = new AbortController();
                 turnWinController = controller;
                 onTurnAbortForWin = () => controller.abort();
                 signal.addEventListener("abort", onTurnAbortForWin, { once: true });
-                if (signal.aborted) controller.abort();
+                if (signal.aborted || syncDuringTurn) controller.abort();
                 turnWinPromise = runManagedWindowsCheck({
                   cwd,
                   remote,
@@ -4830,6 +5169,10 @@ async function runLanding(
                   ),
                 );
                 if (signal.aborted) return lostTurn();
+                if (syncDuringTurn) {
+                  clearFailedCheckRecord();
+                  return syncDuringTurn;
+                }
                 if (!turnLocalSignal.aborted) {
                   if (!approved) {
                     return { status: "finalize-failed", commit: finalizedTip, base: finalizedBase };
@@ -4847,6 +5190,10 @@ async function runLanding(
                   ),
                 );
                 if (signal.aborted) return lostTurn();
+                if (syncDuringTurn) {
+                  clearFailedCheckRecord();
+                  return syncDuringTurn;
+                }
                 if (!turnLocalSignal.aborted) {
                   if (!passed) {
                     turnWinController?.abort(new LocalCheckFailed());
@@ -4865,6 +5212,10 @@ async function runLanding(
                 turnWinPromise = null;
               }
               if (signal.aborted) return lostTurn();
+              if (syncDuringTurn) {
+                clearFailedCheckRecord();
+                return syncDuringTurn;
+              }
               const observations = (turnWinResult ?? speculativeWindows)?.observations;
               if (observations) record.note({ windowsResults: observations });
               if (turnWinResult && !windowsCheckPassed(turnWinResult)) {
@@ -4877,12 +5228,15 @@ async function runLanding(
                   windowsCheck: turnWinResult,
                 };
               }
-              const heldAtPush = heldBySync(base);
+              await stopSyncWatchTurn();
+              const heldAtPush = await checkSyncLeaseAsync(base, { signal });
+              if (signal.aborted) return lostTurn();
               if (heldAtPush) return heldAtPush;
               if (!(await record.time("push", () => pushMain(branch, tip)))) return lostTurn();
               return { status: "landed", commit: tip };
             } finally {
               progress("ending");
+              await stopSyncWatchTurn();
               if (onTurnAbortForWin) signal.removeEventListener("abort", onTurnAbortForWin);
               if (turnWinController) turnWinController.abort();
               if (turnWinPromise) await turnWinPromise.catch(() => {});
@@ -4916,8 +5270,51 @@ async function runLanding(
     }
     record.note({ releaseConfirmed });
     return releaseConfirmed ? result : { ...result, releaseConfirmed };
+  };
+
+  try {
+    let attemptRebased = rebased;
+    for (;;) {
+      const outcome = await attemptLanding(attemptRebased);
+      if (outcome.status !== "sync-lease") return outcome;
+      if (
+        outcome.releaseConfirmed === false ||
+        syncWaitMaxMs <= 0 ||
+        syncWaitedMs >= syncWaitMaxMs
+      ) {
+        return finishSyncLease(outcome);
+      }
+      // Hold no worktree lock, warm checkout, queue entry, or turn while waiting for the upstream sync lease.
+      worktreeLock.release();
+      worktreeLock = null;
+      report(
+        `landing: ${outcome._holds} Waiting outside main's queue for the upstream sync lease to clear.`,
+      );
+      const waitedSync = await waitForSyncLeaseRelease(outcome);
+      if (!waitedSync.done) {
+        return waitedSync.result.status === "sync-lease"
+          ? finishSyncLease(waitedSync.result)
+          : waitedSync.result;
+      }
+      const endedAfterSyncWait = endedStarter();
+      if (endedAfterSyncWait) return endedAfterSyncWait;
+      const movedAfterSyncWait = movedFrom(tip);
+      if (movedAfterSyncWait) return movedAfterSyncWait;
+      const issueAfterSyncWait = checkLocalWorktree(cwd);
+      if (issueAfterSyncWait) return issueAfterSyncWait;
+      worktreeLock = acquireWorktreeLock({ cwd, branch: topic || null, head: tip });
+      attemptRebased = undefined;
+      record.note({
+        stage: "before-wait",
+        releaseConfirmed: null,
+        failedStep: null,
+        failedGroupHash: null,
+        failedSteps: null,
+      });
+      report("landing: upstream sync lease cleared; resuming landing");
+    }
   } finally {
-    worktreeLock.release();
+    worktreeLock?.release();
   }
 }
 
@@ -7276,6 +7673,9 @@ async function main(
     failingMs,
     callMs,
     mainCallMs,
+    syncWaitMaxMs,
+    syncWaitPollMs,
+    onSyncWaitPoll,
     check,
     finalize,
     execSsh,
@@ -7292,7 +7692,7 @@ async function main(
 ) {
   const [command, ...rest] = argv;
   // Left out, each takes its production default where the landing reads it.
-  const limits = { failingMs, callMs, mainCallMs };
+  const limits = { failingMs, callMs, mainCallMs, syncWaitMaxMs, syncWaitPollMs };
   if (command === "land" || command === "land-rebased") {
     const parsed = parseLandArgs(command, rest);
     if (!parsed) {
@@ -7370,6 +7770,7 @@ async function main(
         carried,
         orphaned,
         starterPollMs,
+        ...(onSyncWaitPoll === undefined ? {} : { onSyncWaitPoll }),
         onRebased: (state) => (carry = state),
         onCheckFailed: (failure) => (checkFailure = failure),
         finalize:
@@ -7528,6 +7929,7 @@ module.exports = {
   CANDIDATE_REF,
   SYNC_LEASE_REF,
   SYNC_LEASE_TTL_MS,
+  SYNC_WAIT_MAX_MS,
   claimSyncLease,
   releaseSyncLease,
   STAGING_REF_PREFIX,
