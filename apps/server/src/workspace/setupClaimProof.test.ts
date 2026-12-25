@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 
+import { layerLiftedProcessDeadlines } from "../testUtils/liftedProcessDeadlines.ts";
 import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import {
   SETUP_ATTEMPT_ENV_VAR,
@@ -205,7 +206,7 @@ describe("setupClaimProof", () => {
           "unknown",
         );
       }
-    }).pipe(Effect.scoped),
+    }).pipe(Effect.provide(layerLiftedProcessDeadlines), Effect.scoped),
   );
 
   it.live.skipIf(isWindowsHost)(
@@ -304,7 +305,7 @@ describe("setupClaimProof", () => {
           }),
           "stopped",
         );
-      }).pipe(Effect.scoped),
+      }).pipe(Effect.provide(layerLiftedProcessDeadlines), Effect.scoped),
   );
 
   it.live.skipIf(isWindowsHost)(
@@ -403,7 +404,7 @@ describe("setupClaimProof", () => {
           }),
           "stopped",
         );
-      }).pipe(Effect.scoped),
+      }).pipe(Effect.provide(layerLiftedProcessDeadlines), Effect.scoped),
   );
 
   it.live.runIf(isWindowsHost)(
@@ -479,7 +480,7 @@ describe("setupClaimProof", () => {
         process.kill(grandchildPid, "SIGKILL");
         yield* Effect.promise(() => grandchildPipeClosed);
         assert.strictEqual(yield* probe.checkStopped(proof), "stopped");
-      }).pipe(Effect.scoped),
+      }).pipe(Effect.provide(layerLiftedProcessDeadlines), Effect.scoped),
   );
 
   it.live.skipIf(isWindowsHost)(
@@ -601,7 +602,7 @@ describe("setupClaimProof", () => {
             `${label} Fish/Nushell after exit`,
           );
         }
-      }).pipe(Effect.scoped),
+      }).pipe(Effect.provide(layerLiftedProcessDeadlines), Effect.scoped),
   );
 
   it.live.runIf(isLinuxHost)("reads /proc without holding the server's thread", () =>
@@ -658,7 +659,7 @@ describe("setupClaimProof", () => {
       yield* Effect.promise(() => marked.stop);
       assert.strictEqual(yield* probe.checkStopped(proof), "stopped", "marker gone");
       assert.deepEqual(calls, []);
-    }).pipe(Effect.scoped),
+    }).pipe(Effect.provide(layerLiftedProcessDeadlines), Effect.scoped),
   );
 
   it.live.skipIf(isWindowsHost)("parses lsof stdout even when lsof exits 1 with empty stderr", () =>
@@ -703,7 +704,7 @@ exit 1
         v: 1 as const,
         token: "lsof-exit1-tok",
         host,
-        pid: 999_998,
+        pid: NodeChildProcess.spawnSync("true").pid,
         recordedAt: now,
         startTime: "Thu Jan 01 00:00:00 1970",
         terminalId: "setup-install",
@@ -731,7 +732,7 @@ exit 1
           ),
         "running",
       );
-    }).pipe(Effect.scoped),
+    }).pipe(Effect.provide(layerLiftedProcessDeadlines), Effect.scoped),
   );
 
   for (const slow of ["lock file holders", "process list", "checkout holders"] as const) {
@@ -748,8 +749,9 @@ exit 1
         NodeFS.writeFileSync(lockFile, "");
         NodeChildProcess.execFileSync("mkfifo", [asked, answer]);
         const slowTool = slow === "process list" ? "ps" : "lsof";
+        const pid = NodeChildProcess.spawnSync("true").pid;
         const output = {
-          ps: slow === "process list" ? "999999 1 999998" : "",
+          ps: slow === "process list" ? `999999 1 ${pid}` : "",
           lsof: slow === "lock file holders" ? "p999999" : `p999999\nn${dir}/file`,
         };
         for (const tool of ["ps", "lsof"] as const) {
@@ -766,7 +768,7 @@ exit 1
             v: 1,
             token: "slow-tool",
             host: probe.hostname(),
-            pid: 999_998,
+            pid,
             recordedAt: 0,
             startTime: null,
             terminalId: "setup-install",
@@ -792,7 +794,17 @@ exit 1
         const unanswered = yield* Effect.forkChild(ask);
         yield* Effect.promise(() => NodeFSP.readFile(asked));
         yield* TestClock.adjust("30 seconds");
+        assert.isDefined(unanswered.pollUnsafe(), "still waiting after the limit");
         assert.strictEqual(yield* Fiber.join(unanswered), "unknown");
+
+        const lifted = yield* Effect.forkChild(
+          ask.pipe(Effect.provide(layerLiftedProcessDeadlines)),
+        );
+        yield* Effect.promise(() => NodeFSP.readFile(asked));
+        yield* TestClock.adjust("1 hour");
+        assert.isUndefined(lifted.pollUnsafe(), "a live test's limit was not lifted");
+        yield* Effect.promise(() => NodeFSP.writeFile(answer, "\n"));
+        assert.strictEqual(yield* Fiber.join(lifted), "running");
       }).pipe(Effect.scoped),
     );
   }

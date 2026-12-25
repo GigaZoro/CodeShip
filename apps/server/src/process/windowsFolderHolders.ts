@@ -4,6 +4,9 @@ import * as NodeChildProcess from "node:child_process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
+import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
@@ -338,7 +341,10 @@ if ($null -ne $request.envMarker -and $request.envMarker -ne '') {
 `;
 
 // PowerShell's cold start and Add-Type take seconds on a loaded machine; the scan itself, well under one.
-const LOOKUP_TIMEOUT_MS = 60_000;
+export const FolderHoldersLookupTimeout = Context.Reference<Duration.Duration>(
+  "t3/process/FolderHoldersLookupTimeout",
+  { defaultValue: () => Duration.seconds(60) },
+);
 const MAX_OUTPUT_BYTES = 256 * 1024;
 const MAX_IMAGE_LENGTH = 260;
 const MAX_NAMED_HOLDERS = 5;
@@ -466,7 +472,7 @@ const runLookupPayload = (env: NodeJS.ProcessEnv, payload: Record<string, unknow
         "-EncodedCommand",
         Buffer.from(bootstrap, "utf16le").toString("base64"),
       ],
-      { windowsHide: true, signal, timeout: LOOKUP_TIMEOUT_MS, maxBuffer: MAX_OUTPUT_BYTES },
+      { windowsHide: true, signal, maxBuffer: MAX_OUTPUT_BYTES },
       (error, stdout) =>
         settle(
           error
@@ -479,7 +485,13 @@ const runLookupPayload = (env: NodeJS.ProcessEnv, payload: Record<string, unknow
     );
     // The C# source exceeds CreateProcess's command-line limit once encoded as UTF-16.
     child.stdin?.end(`${Buffer.from(holdersSource).toString("base64")}\n${asciiJson(payload)}`);
-  });
+  }).pipe(
+    (lookup) =>
+      Effect.flatMap(FolderHoldersLookupTimeout, (timeout) => Effect.timeout(lookup, timeout)),
+    Effect.catchIf(Cause.isTimeoutError, (cause) =>
+      Effect.fail(new WindowsFolderHoldersError({ reason: "lookup-failed", cause })),
+    ),
+  );
 
 const runLookup = (
   env: NodeJS.ProcessEnv,

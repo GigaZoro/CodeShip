@@ -12993,7 +12993,9 @@ const lifecycleFixture = Effect.fn("test.lifecycleFixture")(function* () {
 
 const lifecycleTestLayer = GitVcsDriver.layer.pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-lifecycle-" })),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(
+    Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, layerLiftedProcessDeadlines),
+  ),
 );
 
 const neverRun = {

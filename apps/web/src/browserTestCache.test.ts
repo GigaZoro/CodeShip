@@ -60,7 +60,7 @@ it("gives each server its own bundle outside the checkout and removes it on clos
     expect.stringMatching(/^codeship-browser-/),
   ]);
   // Vite reports paths with forward slashes on Windows too.
-  expect(NodePath.normalize(first.output)).toContain(scratch);
+  expect(NodePath.normalize(first.output)).toContain(scratch + NodePath.sep);
   expect(NodePath.dirname(first.output)).not.toBe(NodePath.dirname(second.output));
 
   await first.server.close();

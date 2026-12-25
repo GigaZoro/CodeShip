@@ -97,9 +97,17 @@ export const describeHeldSetupClaim = (claimToken: string | null | undefined): s
   return "An earlier setup of this checkout could not be confirmed stopped.";
 };
 
-// A probe that ends early answers "unknown", which refuses the chat's turn, so a stalled machine gets
-// the time the shared limit allows.
-const PROBE_TIMEOUT = Duration.millis(PROCESS_START_TIME_TIMEOUT_MS);
+/**
+ * How long one probe may take. One that ends early answers "unknown", which refuses the chat's turn, so
+ * a stalled machine gets the time the shared limit allows.
+ */
+export const SetupProbeTimeout = Context.Reference<Duration.Duration>(
+  "t3/workspace/SetupProbeTimeout",
+  { defaultValue: () => Duration.millis(PROCESS_START_TIME_TIMEOUT_MS) },
+);
+
+const withinProbeTimeout = <A>(probe: Effect.Effect<A>) =>
+  Effect.flatMap(SetupProbeTimeout, (timeout) => Effect.timeoutOption(probe, timeout));
 
 interface ProbeOutput {
   readonly pid: string | null;
@@ -128,7 +136,7 @@ const runProbe = (
     return Effect.sync(() => {
       child.kill();
     });
-  }).pipe(Effect.timeoutOption(PROBE_TIMEOUT), Effect.map(Option.getOrNull));
+  }).pipe(withinProbeTimeout, Effect.map(Option.getOrNull));
 
 type StartTimeProbeResult =
   | { readonly status: "ok"; readonly startTime: string }
@@ -235,12 +243,7 @@ const findLinuxProcess = (matches: (pid: string) => Promise<boolean>) =>
       if (/^\d+$/.test(pid) && (await matches(pid))) return "alive" as const;
     }
     return "dead" as const;
-  }).pipe(
-    Effect.timeoutOrElse({
-      duration: PROBE_TIMEOUT,
-      orElse: () => Effect.succeed("unknown" as const),
-    }),
-  );
+  }).pipe(withinProbeTimeout, Effect.map(Option.getOrElse(() => "unknown" as const)));
 
 const checkLinuxLockFileHolders = Effect.fnUntraced(function* (lockFile: string) {
   const target = yield* Effect.promise(() => orNull(NodeFSP.realpath(lockFile)));

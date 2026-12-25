@@ -579,7 +579,7 @@ describe.runIf(isWindowsHost)("windowsProcessTreeRunningArgs", () => {
     const child = NodeChildProcess.spawn(
       process.execPath,
       ["-e", "process.stdin.on('end', () => process.exit(0)).resume()"],
-      { stdio: ["pipe", "ignore", "ignore"] },
+      { stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
     );
     const exited = new Promise((resolve, reject) => {
       child.once("exit", resolve);
@@ -587,10 +587,11 @@ describe.runIf(isWindowsHost)("windowsProcessTreeRunningArgs", () => {
     });
     try {
       const root = rootOf(child.pid ?? 0);
-      assert.strictEqual(check(root), "running");
+      const unrecorded = { ...root, created: "unknown" as const };
+      assert.deepStrictEqual([check(root), check(unrecorded)], ["running", "running"]);
       child.stdin.end();
       await exited;
-      assert.strictEqual(check(root), "stopped");
+      assert.deepStrictEqual([check(root), check(unrecorded)], ["stopped", "stopped"]);
     } finally {
       child.kill();
     }
