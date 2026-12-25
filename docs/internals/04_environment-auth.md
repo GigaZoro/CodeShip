@@ -94,7 +94,10 @@ model.
   read webhook paths. Narrower callers can still read runs.
 
   Provider threads pin their first visible, name-sorted MCP tool catalog in SQLite so resuming
-  after a restart preserves the model's prompt prefix. A snapshot covers discovery only. Tool calls
+  after a restart preserves the model's prompt prefix. Output schemas are the exception: the list
+  carries those of the running server, because clients check each answer against them and report a
+  mismatch as a failed call after the tool did its work. Codex keeps the pinned ones, since it
+  writes them into its prompt and checks no answer. A snapshot covers discovery only. Tool calls
   still use current handlers and permission checks, so changes to input schemas must continue to
   accept arguments that an existing thread can produce. The catalog tests retain the original
   input fingerprints. Keep the existing entry point when introducing a changed input contract.
