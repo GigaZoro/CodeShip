@@ -122,6 +122,7 @@ const makeServerConfig = (
   providers: ReadonlyArray<unknown>,
   capabilities: {
     readonly issues?: boolean;
+    readonly issueSummaries?: boolean;
     readonly monitoringPages?: boolean;
     readonly monitoringFixChats?: boolean;
     readonly monitoringFixChatHistory?: boolean;
@@ -947,6 +948,7 @@ export function installFakeEnvironment(
   baseServerConfig = {
     ...makeServerConfig(options?.providers ?? [CODEX_PROVIDER], {
       issues: fixtures.some((thread) => (thread.issues?.length ?? 0) > 0),
+      issueSummaries: true,
       monitoringPages: options?.monitoring === true,
       monitoringFixChats: options?.monitoring === true,
       monitoringFixChatHistory: options?.monitoring === true,

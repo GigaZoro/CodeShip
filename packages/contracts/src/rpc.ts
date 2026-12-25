@@ -258,8 +258,10 @@ import {
   IssueListResult,
   IssueOperationError,
   IssueReactionInput,
+  IssueRef,
   IssueScopeRef,
   IssueSetStateInput,
+  IssueSummary,
   IssueTemplateList,
   IssueTrackerBindProjectInput,
   IssueTrackerConnectInput,
@@ -1611,13 +1613,20 @@ const WsIssuesDetailRpc = Rpc.make(WS_METHODS.issuesDetail, {
   error: IssueRpcError,
 });
 
-/** Older comments, one page at a time, past the cursor the detail handed over. */
+/** What a linked-issue row shows. The server reads the ones asked for together in one request. */
+const WsIssuesSummaryRpc = Rpc.make(WS_METHODS.issuesSummary, {
+  payload: IssueRef,
+  success: IssueSummary,
+  error: IssueRpcError,
+});
+
 const WsIssuesLinkedThreadsRpc = Rpc.make(WS_METHODS.issuesLinkedThreads, {
   payload: ThreadIssueKey,
   success: IssueLinkedThreadsResult,
   error: IssueRpcError,
 });
 
+/** Older comments, one page at a time, past the cursor the detail handed over. */
 const WsIssuesCommentsRpc = Rpc.make(WS_METHODS.issuesComments, {
   payload: IssueCommentsPageInput,
   success: IssueCommentsPage,
@@ -2783,6 +2792,7 @@ export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthori
 export const WsRpcGroup = RpcGroup.make(
   WsIssuesListRpc,
   WsIssuesDetailRpc,
+  WsIssuesSummaryRpc,
   WsIssuesCommentsRpc,
   WsIssuesTemplatesRpc,
   WsIssuesCandidatesRpc,

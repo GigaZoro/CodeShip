@@ -629,8 +629,11 @@ const makeAzureHarness = Effect.fn("makeAzureHarness")(function* (
         run: ({ args }) =>
           Effect.gen(function* () {
             yield* Ref.update(azRuns, (runs) => [...runs, args.join(" ")]);
-            yield* Queue.offer(starts, undefined);
-            yield* Deferred.await(gate);
+            // Every read of a project shares this one, so holding it would leave a slot free.
+            if (!args.includes("workitemtypes")) {
+              yield* Queue.offer(starts, undefined);
+              yield* Deferred.await(gate);
+            }
             return {
               stdout: JSON.stringify(azAnswer(args)),
               stderr: "",
