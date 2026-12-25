@@ -1,3 +1,101 @@
+## 2026-12-24 — A composer test no longer fails at random on a slow Windows runner
+
+- Some message box tests pressed End or an arrow key right after focusing the editor. On a slow machine the editor could put the caret back where it was before it noticed the key, so the test failed and held up unrelated changes. Those tests now let the editor finish focusing first, and a new lint rule, `t3code/require-settled-editor-focus`, rejects a browser test that skips that step. No change to the app.
+
+## 2026-12-24 — A subagent that only plans no longer counts as done
+
+- A subagent asked to implement or fix something could print its plan, end its turn without changing anything, and be reported to its parent as completed. The work items it had started then stayed active with nobody working on them. CodeShip now asks such a subagent once to carry out its plan. If it still delivers nothing and names no blocker, its task is reported as stopped with the reason `no_progress` and the work items it left active, so the parent can act. Research, review and plan-only subagents work as before. (AB#14160)
+
+## 2026-12-24 — Evals say why they cannot use a Codex login
+
+- An eval that could not use your Codex login stopped with "No eval provider is available", whatever was wrong. It now names the Codex home it tried and the reason: the home is signed out or does not exist, its model provider takes no OpenAI sign-in, or `codex` was not found, could not be started or did not answer in time. The eval guide also says that an account connected with ChatGPT in T3.CodeShip has no login the evals can use, and how to sign in to a home of its own.
+
+## 2026-12-24 — A relay client left by a crashed server is always stopped
+
+- On Linux a process that has just started shows no command line for a moment. When T3.CodeShip recorded a relay client in that moment and then crashed, the next start did not recognize the client and left it running. T3.CodeShip now waits until the command line is there before it records the client.
+- A desktop test had the same weakness and could stop an unrelated change from landing on a busy computer. It now waits until its helper programs run.
+
+## 2026-12-24 — A changed button is tested before it lands
+
+- The Refresh button on an issue stays focused while it works, since an earlier change, and two daily app tests still looked for the old state, so the daily run failed. Both tests now check the state people and screen readers get.
+- The check before landing now also runs the app tests that use a control, such as a button, whose behavior a change edits. Before, it ran them only when a change added a label, so a mismatch like this one showed up a day later.
+
+## 2026-12-24 — The code check catches a folder link that breaks tests on Windows
+
+- A test that linked a package's whole `node_modules` folder passed on macOS and Linux and failed on Windows, where the packages behind such a link cannot be found. This had happened three times, the last one while a finished change was being delivered. The code check now reports the line on any computer, before a Windows test runs.
+
+## 2026-12-24 — macOS releases sign where a Mac is free
+
+- A macOS release failed after its app was already built if the build ran on GitHub's macOS 15 image, because the app could then be signed only on an Intel image that seldom has a free Mac. New apps are now always signed on the image that usually has one, and the other is asked only if that fails.
+
+## 2026-12-24 — macOS releases wait for a busy disk image
+
+- Packaging the macOS app failed if macOS still held the new disk image open 12 seconds after the first try to eject it, and the release then built the whole app again on another Mac. Packaging now keeps trying for almost three minutes.
+
+## 2026-12-24 — When a macOS release asks the second signing image
+
+- This corrects the note "macOS releases sign where a Mac is free". An app that is already built can be signed on either Intel image, and that was so before the change as well. What changed is the first request for a new app: it now always goes to the image that usually has a free Mac. If that image has none, the same release run asks both images, but only while its release is the newest and within three hours of the start of that run. If signing itself fails, the app is built again and goes back to the first image.
+
+## 2026-12-24 — The marketing site builds again after an install of only its own packages
+
+- The commands that install and build only the marketing site stopped before the build with "Cannot find package '@t3tools/shared'". The repository's root config now loads without any workspace package being installed.
+
+## 2026-12-24 — A chat minimap test no longer fails at random on a slow Windows runner
+
+- The test that scrolls up from the end of a chat and checks the minimap's Next turn button could swallow a scroll the chat still had to make. The chat then kept counting itself as at its end, the button stayed off, and the failure held up unrelated changes. The test now scrolls the way a reader does. No change to the app.
+
+## 2026-12-24 — Ctrl+C on a test run also stops the test run it started
+
+- A few tests start a whole test run of their own. On macOS and Linux, interrupting the outer run left the inner one going and its temporary folder on the disk. Now both end with the outer run.
+- The web test of failed scripts keeps its fixtures inside the checkout, so on Windows it no longer depends on which drive holds the temporary folder.
+- The check that every package explains its test timeouts now fails on a test project or a config option it cannot read, instead of passing it.
+- The lint rule against linking a whole `node_modules` folder also reports a path read with `await` or `yield*`, one that ends in a separator, and a link to `node_modules/.bin` or to a scope's folder.
+- An edit to a file that others only start by its path, such as the process behind these inner test runs, now selects their tests too. The upstream sync leases such files the same way.
+- When `CODEX_HOME` holds a `~` that no shell expanded, the evals say so instead of advising to create that folder.
+
+## 2026-12-24 — A check that is already running moves up when its turn to land comes
+
+- While a change waits to land, its checks start early. When its turn came, those checks got more processor time but still queued behind other chats' checks for a place to run tests, so everyone behind them waited too. They now go to the front of that queue as soon as the turn arrives. The landing report also shows how long a landing waited for a test place during its turn.
+
+## 2026-12-24 — Three server tests give the right answer on a busy Mac
+
+- The check that a server path makes no blocking disk call missed every SQLite call on a Mac, because SQLite names a database by its real path and a Mac's temporary folder is a link. It now matches both names.
+- The folder watch tests counted a probe too many when macOS reported their own new folder late. They no longer listen to real file events.
+- The test of a large change set reached its time limit on a Mac. It now uses fewer files with longer names for the same amount of text.
+
+## 2026-12-24 — Failed background tasks are counted as failed
+
+- On mobile, the button above the composer says how many of a turn's agents and commands are done and how many failed, such as “1 done · 2 failed”, instead of counting failed ones as done. Screen readers hear the same counts.
+- On the web, the hover card of a background command without a label shows the same text as its row.
+
+## 2026-12-24 — A busy computer no longer fails the theme tests
+
+- The first theme test loaded all of the theme code inside its own 15-second limit. While other work kept the computer busy, that alone could run past the limit, fail two tests and stop an unrelated change from landing. The code now loads before the limit starts, and so does the code of one other test with the same weakness.
+
+## 2026-12-24 — Ordinary failed tool calls no longer flood fleet failure reports
+
+- Failure reports count a failed tool call or delegate that carries no error code or message as a metric, and so is a background command that exited nonzero or timed out, because the chat that saw it owns it. Before, each one became a separate cause in fleet reports, which kept almost every real failure from being grouped or filed. A command that CodeShip lost or never started still counts as a failure. Other failures without a code or usable message now share one cause for each kind of failure. Failures with a code keep their causes, and capture coverage still counts every receipt.
+
+## 2026-12-24 — The restart test no longer fails when Windows reuses a process number
+
+- The test that crashes and restarts T3.CodeShip in the middle of an agent's turn told agent processes apart by their process number. Windows can give a new process the number of one that just ended, so the test sometimes missed that the agent had come back and reported a failure on correct code. Every test agent now has an identity of its own. Its wait for a restarted server and its cleanup no longer rely on the process number alone either.
+
+## 2026-12-24 — The restart test also passes on a machine that is short of memory
+
+- The test that restarts T3.CodeShip in the middle of an agent's turn starts a real server, and that server held the test's own tasks back whenever the machine was short of memory. The test then timed out on correct code. Its server now ignores the machine's memory.
+
+## 2026-12-24 — A usage page test no longer runs out of time on a slow Windows runner
+
+- The test that opens every usage limit and reset credit by keyboard at phone width did all twelve accounts in one go and used most of its time limit even on a good day. It now runs as one case per provider and still checks every account. No change to the app.
+
+## 2026-12-24 — The tests for waking a chat no longer hang
+
+- About one run in ten of the tests that check how a scheduled wake finds its chat hung for four minutes and failed, so a landing could fail hours in over a change that had nothing to do with it. These tests started real commands with the test's own date and watched them with today's, so every command was stopped as overdue while it was still writing files. Commands are now started and watched on the same clock, and each test checks that its command ended normally.
+
+## 2026-12-24 — A Windows folder check test no longer depends on how fast the runner is
+
+- Two tests of the Windows dependency folder check expected at least four files to be open at the same moment, which a busy runner did not always reach, so an unrelated change could fail. A new test now holds four files until the check itself reports all four open at once, for both reading and removing a folder. A check that opens files one at a time still fails it. No change to the app.
+
 ## 2026-12-24 — Desktop test results are reused between checkouts
 
 - A desktop sign-in test left an empty folder in the source checkout. Git does not show empty folders, but the test cache noticed it, so 31 of 37 groups of desktop tests ran again for no reason. The test now keeps its folder in the system's temporary directory.
@@ -15,6 +113,39 @@
 ## 2026-12-24 — Checks before landing reuse most web test results
 
 - Every group of web tests compiled the whole app before it ran, which also made each release note count as something the tests had read. So every web test ran again after each landing, and a full check could run out of time without a single failure. Test runs no longer compile the app first, so most web test results are reused after a landing that only adds a release note. In two test files we measured, processor time fell by about a third.
+
+## 2026-12-23 — A finished task reaches a running Auto chat at once
+
+- When a delegated task or a background command finished while its Auto chat was still working, the message was refused and retried for as long as Auto preferred another account, often until the turn ended. It now joins the running turn on that turn's own account (AB#18198).
+- A finished task whose message is still refused after a minute is now logged as an error.
+
+## 2026-12-23 — Auto spends the Claude account that resets first
+
+- With several accounts of one provider, Auto now starts new chats on the account whose weekly allowance resets soonest. Before, it could run on an account with five days left while another account's unused allowance was about to expire.
+- Auto can now compare Claude accounts signed in with a setup token on plans that have only a weekly limit. It was waiting for a five-hour reading those plans never send, so it treated every such account as unknown and simply took turns between them.
+- Among accounts of one provider, one that has been idle for days is no longer passed over because its last reading is old.
+- When an account's weekly allowance has reset while it was idle, Auto gives it the next chat to find out when the new week ends, unless another subscription is in the last 24 hours of its week. Before, that whole week could pass unused.
+- Between providers, Auto compares the usage left across all of a provider's accounts, including used-up ones and those running on credits, so choosing the account that resets first does not change how much work each provider gets.
+- An account where Auto's last chat failed, or that refused to start one, gets no priority for its week until a chat Auto starts there works or an hour has passed, so one broken sign-in cannot take every new chat. When Auto takes turns between accounts because it does not know their usage, a refused chat now counts as that account's turn.
+
+## 2026-12-23 — A web browser test that does not load says which script failed and why
+
+- When a script of the web browser tests did not load, the run named only the test file and "Failed to fetch dynamically imported module". It now also prints the address of the script that failed, the network error or HTTP status, and what the server answers when asked for it again, so the cause of such a failure can be found from its log.
+
+## 2026-12-23 — The image preview's scroll and zoom test no longer fails by chance
+
+- The browser test for scrolling and zooming an image preview turned the wheel on an image that fits, then zoomed in at once. The browser still had a little of that scroll left and moved the zoomed image by a few pixels, so the test failed. It now checks that wheel last. The app did not change.
+
+## 2026-12-23 — Finished chats settle after later work changes the same lines
+
+- A chat whose commits reached the default branch by rebase or cherry-pick no longer counts as unmerged when a later commit edits, moves or deletes the same work. It can settle, and it stops holding a repository slot that other chats wait for.
+- This needs each commit to have arrived on its own and unchanged. Commits that were squashed, or changed to resolve a conflict, can still count as unmerged after such a change.
+- A commit that landed and that `git revert` then took back counts as unmerged until it lands again, and so does one the default branch holds only with other indentation.
+- Worktree cleanup is as careful as before: it removes a worktree for landed work only while the default branch still holds that work.
+
+## 2026-12-23 — A test that times out says what it was waiting for
+
+- A test stopped by its time limit used to say only that it had timed out, so a run that stalled once left nothing to find the cause with. Its failure now also says how late the limit fired, whether the test's own process was idle or busy, and which programs it had started were still running, with how long each had run and how much processor time it had used.
 
 ## 2026-12-23 — The raw agent log keeps every character
 
@@ -231,6 +362,16 @@
 ## 2026-12-23 — A slow Windows runner no longer times out the worktree release tests
 
 - Three tests of releasing a finished checkout each ran up to 460 Git commands in a row. On a test machine that was busy with its own updates, one of them passed the two-minute limit and held up an unrelated change. They are now smaller tests that check the same things, so one slow stretch no longer fails them.
+
+## 2026-12-22 — Chats move to another provider by themselves when yours is out of usage
+
+- With **Switch to another account, else resume when the limit resets** on, a chat you started on a named account continues on another provider's account with plan usage left once every account of its own provider is out of usage. Before, only **Auto** chats did, and this one waited for you to press **Continue on**.
+- A message you send to such a stopped chat starts on that other account too, instead of failing on the limit first.
+- Delegated chats keep the provider they were given, and scheduled runs whose task saves fallback models use only those. Their queued messages now follow the same rule; before, a queued message could move them to any provider.
+- **Continue on** still shows when another account could take a chat that will not move by itself: switching is off, or the chat has to keep its provider.
+- A chat moves only to an account whose plan CodeShip can confirm for the chat's folder. When it cannot confirm one, the chat waits and its notice says so.
+- A chat that names its account never moves onto another provider's prepaid credits, and that now holds for its queued messages as well.
+- A message from another chat, a scheduled task or a finished command now waits behind a turn that a usage limit stopped, whichever account the message would use, so that turn is continued first. Before, such a message could start at once on another account, and the stopped turn was never picked up again. A message you type still starts at once, unless it would use the limited account and other messages are already waiting. Then it joins the line, without starting the work ahead of it. A task's next run still replaces its own stopped one.
 
 ## 2026-12-22 — An answered approval stays answered while you move around
 
