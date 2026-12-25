@@ -288,6 +288,13 @@ read the last rows of its `steps` table, whose payloads are protobuf with readab
 not reach Google (an outage there, or this machine's connection), not a fault in the adapter.
 See [the step types](../../apps/server/src/provider/acp/AntigravityTurnOutcome.ts).
 
+CodeShip stops the Antigravity runtime with a signal, so SQLite never closes those databases and each
+keeps a write-ahead log (`<session>.db-wal`) far larger than itself. The driver opens and closes every
+database whose log has been idle for an hour, which folds the log in and deletes it.
+macOS's own `sqlite3 -readonly` cannot open a database without its log: use
+`sqlite3 "file:<path>?immutable=1"` for one that has none.
+See [the session files](../../apps/server/src/provider/acp/AntigravitySessionFiles.ts).
+
 ## Provider updates run only through the owning installer
 
 A package manager runs only when the resolved executable's path proves it owns the install. Homebrew
