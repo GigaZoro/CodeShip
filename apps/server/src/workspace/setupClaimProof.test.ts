@@ -1,6 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off -- spawns disposable child/PTY processes to verify live OS identity and survivor probing.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
@@ -9,6 +10,8 @@ import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform
 import { assert, describe, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as TestClock from "effect/testing/TestClock";
 
 import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import {
@@ -730,4 +733,67 @@ exit 1
       );
     }).pipe(Effect.scoped),
   );
+
+  for (const slow of ["lock file holders", "process list", "checkout holders"] as const) {
+    it.effect.skipIf(isWindowsHost)(`waits for a slow answer about the ${slow}`, () =>
+      Effect.gen(function* () {
+        const probe = yield* SetupProcessProbe;
+        const dir = yield* Effect.acquireRelease(
+          Effect.sync(() => NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-setup-slow-"))),
+          (created) => Effect.sync(() => NodeFS.rmSync(created, { recursive: true, force: true })),
+        );
+        const lockFile = NodePath.join(dir, "attempt.lock");
+        const asked = NodePath.join(dir, "asked");
+        const answer = NodePath.join(dir, "answer");
+        NodeFS.writeFileSync(lockFile, "");
+        NodeChildProcess.execFileSync("mkfifo", [asked, answer]);
+        const slowTool = slow === "process list" ? "ps" : "lsof";
+        const output = {
+          ps: slow === "process list" ? "999999 1 999998" : "",
+          lsof: slow === "lock file holders" ? "p999999" : `p999999\nn${dir}/file`,
+        };
+        for (const tool of ["ps", "lsof"] as const) {
+          const wait = tool === slowTool ? `echo > "${asked}"\nread _ < "${answer}"\n` : "";
+          NodeFS.writeFileSync(
+            NodePath.join(dir, tool),
+            `#!/bin/sh\n${wait}cat <<'END'\n${output[tool]}\nEND\n`,
+            { mode: 0o755 },
+          );
+        }
+        const hostEnv = yield* HostProcess.Environment;
+        const ask = probe
+          .checkStopped({
+            v: 1,
+            token: "slow-tool",
+            host: probe.hostname(),
+            pid: 999_998,
+            recordedAt: 0,
+            startTime: null,
+            terminalId: "setup-install",
+            lockFile: slow === "lock file holders" ? lockFile : null,
+            worktreePath: dir,
+            envMarker: true,
+          })
+          .pipe(
+            Effect.provideService(HostProcess.Platform, "freebsd"),
+            Effect.provideService(HostProcess.Environment, {
+              ...hostEnv,
+              PATH: `${dir}:${hostEnv.PATH ?? "/usr/bin:/bin"}`,
+            }),
+          );
+
+        const answered = yield* Effect.forkChild(ask);
+        yield* Effect.promise(() => NodeFSP.readFile(asked));
+        yield* TestClock.adjust("29 seconds");
+        assert.isUndefined(answered.pollUnsafe(), "gave up on a busy machine");
+        yield* Effect.promise(() => NodeFSP.writeFile(answer, "\n"));
+        assert.strictEqual(yield* Fiber.join(answered), "running");
+
+        const unanswered = yield* Effect.forkChild(ask);
+        yield* Effect.promise(() => NodeFSP.readFile(asked));
+        yield* TestClock.adjust("30 seconds");
+        assert.strictEqual(yield* Fiber.join(unanswered), "unknown");
+      }).pipe(Effect.scoped),
+    );
+  }
 });
