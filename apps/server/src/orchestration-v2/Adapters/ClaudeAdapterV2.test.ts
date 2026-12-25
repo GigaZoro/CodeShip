@@ -20323,6 +20323,58 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     ),
   );
 
+  it.effect.each([
+    { status: null, message: "Claude did not answer.", code: "unknown" },
+    { status: 418, message: "Claude answered with error 418.", code: "api_error_418" },
+  ])(
+    "says what happened when an API retry names no reason: status $status",
+    ({ status, message, code }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarness;
+        yield* harness.runtime.startTurn(
+          makeClaudeTestTurnInput({
+            threadId: harness.threadId,
+            providerThread: harness.providerThread,
+            now: yield* DateTime.now,
+            attemptId: RunAttemptId.make("attempt-claude-unnamed-retry"),
+            text: "Continue.",
+            attachments: [],
+          }),
+        );
+        yield* Queue.offer(
+          harness.sdkMessages,
+          claudeSdkFrame({
+            type: "system",
+            subtype: "api_retry",
+            attempt: 1,
+            max_retries: 10,
+            retry_delay_ms: 600,
+            error_status: status,
+            error: "unknown",
+            uuid: "00000000-0000-4000-8000-000000000205",
+            session_id: WAKE_NATIVE_SESSION,
+          }),
+        );
+        const failures = () =>
+          harness.events.flatMap((event) =>
+            event.type === "turn_item.updated" && event.turnItem.type === "error"
+              ? [{ message: event.turnItem.failure.message, code: event.turnItem.failure.code }]
+              : [],
+          );
+        yield* harness.until(() => failures().length === 1);
+        assert.deepEqual(failures(), [{ message, code }]);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
   const offerApiRetry = (harness: Effect.Success<typeof makeWakeHarness>, uuid: string) =>
     Effect.gen(function* () {
       yield* Queue.offer(

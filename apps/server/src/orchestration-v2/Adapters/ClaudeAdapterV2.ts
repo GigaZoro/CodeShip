@@ -6666,10 +6666,14 @@ function providerFailureFromApiRetry(
   message: SDKAPIRetryMessage,
   usageLimitResetAt: string | null,
 ): OrchestrationV2ProviderFailure {
-  const errorName = message.error.replaceAll("_", " ");
   const unstatedOverload = isUnstatedOverload(message.error_status, message.error === "overloaded");
   return makeProviderFailure({
-    message: `Claude API ${errorName}.`,
+    message:
+      message.error !== "unknown"
+        ? `Claude API ${message.error.replaceAll("_", " ")}.`
+        : message.error_status === null
+          ? "Claude did not answer."
+          : `Claude answered with error ${Math.trunc(message.error_status)}.`,
     code:
       message.error_status === null || unstatedOverload
         ? message.error
