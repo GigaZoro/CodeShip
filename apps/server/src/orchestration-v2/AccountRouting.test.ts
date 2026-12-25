@@ -120,6 +120,23 @@ const autoOpusModels = [
     },
   },
 ];
+const autoAstraModels = [
+  {
+    slug: "gpt-6.2-astra",
+    name: "GPT-6.2 Astra",
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: [
+        {
+          id: "reasoningEffort",
+          label: "Reasoning effort",
+          type: "select" as const,
+          options: [{ id: "xhigh", label: "Extra high" }],
+        },
+      ],
+    },
+  },
+];
 const settings = (order: ReadonlyArray<ProviderInstanceId>) => ({
   ...DEFAULT_SERVER_SETTINGS,
   providerInstances: Object.fromEntries(
@@ -3308,6 +3325,11 @@ describe("a thread whose provider has no account with room", () => {
       assert.isNull(stand(codexOut, { funding: "included" }));
     });
 
+    it("shows no limit when the only plan usage left is on an account that must sign in to an MCP server again", () => {
+      const limited = input(codexOut, { funding: "included" });
+      assert.isNull(threadLimitStand({ ...limited, mcpSignInsNeeded: signIns([primary]) }));
+    });
+
     it.each([
       ["account switching is off", { switching: false }, {}],
       ["the chat keeps its provider", {}, { reach: { kind: "own_provider" } }],
@@ -5292,6 +5314,29 @@ describe("prepaid Codex credits", () => {
     });
   });
 
+  it("moves a limited chat to plan usage behind an MCP sign-in before it spends credits", () => {
+    const own = ProviderInstanceId.make("codex_own");
+    const base = context(
+      [
+        codexAccount(own, { balance: null }),
+        codexAccount(paid),
+        codexAccount(spare, { weeklyUsed: 30 }),
+      ],
+      [paid],
+    );
+    const target = autoLimitFailoverTarget({
+      ...base,
+      settings: {
+        ...base.settings,
+        providerInstances: { ...base.settings.providerInstances, [own]: { driver: codexDriver } },
+      },
+      mcpSignInsNeeded: signIns([spare]),
+      selection: { instanceId: own, model, quotaAwareAuto: true },
+      ownProviderOnly: false,
+    });
+    assert.equal(target?.instanceId, spare);
+  });
+
   describe("plan usage on any provider before prepaid credits", () => {
     const muse = ProviderDriverKind.make("muse");
     const museMain = ProviderInstanceId.make("muse_main");
@@ -7274,23 +7319,7 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
     const codexAccount = provider(codexId, {
       auth: { status: "authenticated", funding: "included" },
       driver: ProviderDriverKind.make("codex"),
-      models: [
-        {
-          slug: "gpt-6.2-astra",
-          name: "GPT-6.2 Astra",
-          isCustom: false,
-          capabilities: {
-            optionDescriptors: [
-              {
-                id: "reasoningEffort",
-                label: "Reasoning effort",
-                type: "select",
-                options: [{ id: "xhigh", label: "Extra high" }],
-              },
-            ],
-          },
-        },
-      ],
+      models: autoAstraModels,
       supportedRuntimeModes: ["approval-required"],
       usageLimits: healthyReading,
     });
@@ -7324,6 +7353,49 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
       model: "gpt-6.2-astra",
       options: [{ id: "reasoningEffort", value: "xhigh" }],
       quotaAwareAuto: true,
+    });
+  });
+
+  describe("a limited Auto chat beside accounts that must sign in to an MCP server again", () => {
+    const codex = ProviderDriverKind.make("codex");
+    const codexPlan = ProviderInstanceId.make("codex_plan");
+
+    it.each([
+      ["its own provider's when nothing else has room", [second], [codexPlan], second],
+      ["another provider's when nothing else has room", [codexPlan], [second], codexPlan],
+      ["another provider's signed-in account before its own", [second], [], codexPlan],
+    ] as const)("uses %s", (_, needing, limited, expected) => {
+      const plan = (id: ProviderInstanceId, overrides: Partial<ServerProvider> = {}) =>
+        provider(id, {
+          auth: { status: "authenticated", funding: "included" },
+          usageLimits: [primary, ...limited].includes(id) ? limitedReading : healthyReading,
+          ...overrides,
+        });
+      const target = autoLimitFailoverTarget({
+        settings: {
+          ...settings([primary, second, codexPlan]),
+          providerInstances: {
+            [primary]: { driver: claude, enabled: true },
+            [second]: { driver: claude, enabled: true },
+            [codexPlan]: { driver: codex, enabled: true },
+          },
+        },
+        providers: [
+          plan(primary),
+          plan(second),
+          plan(codexPlan, {
+            driver: codex,
+            models: autoAstraModels,
+          }),
+        ],
+        recordedLimits: new Map(),
+        mcpSignInsNeeded: signIns(needing),
+        nowMs,
+        projectId,
+        ownProviderOnly: false,
+        selection: { instanceId: primary, model: "claude-opus-5-5", quotaAwareAuto: true },
+      });
+      assert.equal(target?.instanceId, expected);
     });
   });
 

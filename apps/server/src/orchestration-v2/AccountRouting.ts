@@ -1758,20 +1758,43 @@ function selectionForAccount(
   );
 }
 
+type LimitFailoverInput = AccountRoutingContext &
+  McpSignIns &
+  LaunchInput & {
+    readonly runtimeMode?: RuntimeMode | undefined;
+    readonly ownProviderOnly: boolean;
+  };
+
+interface LimitFailoverPick {
+  readonly selection: ModelSelection;
+  readonly onCredits: boolean;
+}
+
 /**
  * Failover target for an existing chat at a usage limit, never on a pay-per-use account. Plan usage
  * comes before prepaid credits: a same-provider account, then the Auto model nearest the task's tier.
  * A chat that names its provider keeps its model there and leaves only for another's plan usage.
+ * Plan usage on an account that must sign in to an MCP server again comes after signed-in accounts'.
  */
 export function autoLimitFailoverTarget(
-  context: AccountRoutingContext &
-    McpSignIns &
-    LaunchInput & {
-      readonly runtimeMode?: RuntimeMode | undefined;
-      readonly ownProviderOnly: boolean;
-    },
+  context: LimitFailoverInput,
   observe?: ObserveAccount,
 ): ModelSelection | undefined {
+  const signedIn = context.providers.filter(
+    (provider) => pendingSignIns(context, provider.instanceId).length === 0,
+  );
+  const ready = searchLimitFailover(context, signedIn, observe);
+  if ((ready && !ready.onCredits) || signedIn.length === context.providers.length)
+    return ready?.selection;
+  const widened = searchLimitFailover(context, context.providers, observe);
+  return (widened?.onCredits === false ? widened : (ready ?? widened))?.selection;
+}
+
+function searchLimitFailover(
+  context: LimitFailoverInput,
+  providers: ReadonlyArray<ServerProvider>,
+  observe?: ObserveAccount,
+): LimitFailoverPick | undefined {
   const current = context.providers.find(
     (provider) => provider.instanceId === context.selection.instanceId,
   );
@@ -1783,11 +1806,7 @@ export function autoLimitFailoverTarget(
     background: true,
     funding: "verified" as const,
     preferEarliestReset: context.scheduled === true,
-    providers: context.providers.filter(
-      (provider) =>
-        pendingSignIns(context, provider.instanceId).length === 0 &&
-        supportsRuntimeMode(provider, context.runtimeMode),
-    ),
+    providers: providers.filter((provider) => supportsRuntimeMode(provider, context.runtimeMode)),
   };
   const original = canonicalModel(current, input.selection.model);
   const named = input.recheck !== undefined && input.recheck.autoRunId === undefined;
@@ -1825,7 +1844,7 @@ export function autoLimitFailoverTarget(
       credit ??= selection;
       continue;
     }
-    if (sameModel) return selection;
+    if (sameModel) return { selection, onCredits: false };
     plan = { selection, tierDistance: profile.tierDistance };
     break;
   }
@@ -1837,10 +1856,14 @@ export function autoLimitFailoverTarget(
         { allowWhenFailoverOff: true, ...(observe ? { observe } : {}) },
       )[0];
   if (plan && (!cross || cross.onCredits || plan.tierDistance <= cross.tierDistance)) {
-    return plan.selection;
+    return { selection: plan.selection, onCredits: false };
   }
-  if (!cross || (cross.onCredits && (credit || named))) return credit;
-  return { ...cross.selection, quotaAwareAuto: true };
+  if (!cross || (cross.onCredits && (credit || named)))
+    return credit && { selection: credit, onCredits: true };
+  return {
+    selection: { ...cross.selection, quotaAwareAuto: true },
+    onCredits: cross.onCredits,
+  };
 }
 
 interface FailoverRoomInput extends AccountRoutingContext {
@@ -2516,8 +2539,8 @@ export function threadLimitStand(
       : null;
   const until = limitEndIso(Math.min(wait.end, nextRoom ?? Infinity));
   if (until === null) return null;
-  // A chat that may leave its provider can still wait out a near reset or a tool sign-in beside an
-  // account whose plan is confirmed. No reason describes that.
+  // A chat that may leave its provider can still wait out a near reset beside an account whose plan
+  // is confirmed. No reason describes that.
   const reason: ProviderThreadLimitWaitReason | undefined = !switching
     ? "switching_off"
     : alternatives.length === 0
