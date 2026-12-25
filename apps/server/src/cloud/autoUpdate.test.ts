@@ -893,6 +893,16 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layerMac))(
       }),
     );
 
+    // Every chat that agents or schedules start waits this long on a machine that is never idle. Four
+    // hours of it held 27 chats on one machine and 24 on another in the same night (AB#19504).
+    it("holds scheduled starts for at most 75 minutes", () => {
+      const held = Duration.sum(
+        AutoUpdate.AUTO_UPDATE_DRAIN_LIMIT,
+        AutoUpdate.AUTO_UPDATE_CUT_GRACE,
+      );
+      expect(Duration.toMinutes(held)).toBeLessThanOrEqual(75);
+    });
+
     it.effect("ends the wait when the schedule changes while releases are looked up", () =>
       Effect.gen(function* () {
         const harness = yield* makeHarness({ hold: [work("a")] });
