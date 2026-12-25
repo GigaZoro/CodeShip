@@ -1129,6 +1129,13 @@ export const OrchestratorMcpThreadInterruptResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadInterruptResult = typeof OrchestratorMcpThreadInterruptResult.Type;
 
+export const OrchestratorMcpCapabilitiesView = Schema.Literals([
+  "routing",
+  "fleet_capacity",
+  "full",
+]);
+export type OrchestratorMcpCapabilitiesView = typeof OrchestratorMcpCapabilitiesView.Type;
+
 export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   search: Schema.optional(
@@ -1142,6 +1149,12 @@ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
     Schema.Boolean.annotate({
       description:
         "Add available usage for enabled provider accounts: meters, credits, banked resets. Reads one older than 10 minutes again.",
+    }),
+  ),
+  view: Schema.optional(
+    OrchestratorMcpCapabilitiesView.annotate({
+      description:
+        "Payload detail. Default (fleet_capacity): providers and capacity, no admission log. routing: omit capacity. full: add recentAdmissionDecisions.",
     }),
   ),
 });
@@ -1321,6 +1334,8 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   displayName: Schema.NullOr(Schema.String),
+  /** Present and false when the provider instance is disabled. */
+  enabled: Schema.optional(Schema.Boolean),
   models: Schema.Array(
     Schema.Struct({
       id: Schema.String,
@@ -1495,6 +1510,8 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
 export type OrchestratorMcpMachineCapacity = typeof OrchestratorMcpMachineCapacity.Type;
 
 export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
+  /** UTC ISO-8601 time when this snapshot was built. */
+  generatedAt: Schema.optional(IsoDateTime),
   parentThreadId: Schema.NullOr(ThreadId),
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   inheritedModel: Schema.NullOr(Schema.String),

@@ -4631,6 +4631,9 @@ const make = Effect.gen(function* () {
     }),
 
     capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
+      const view = input.view ?? "fleet_capacity";
+      const includeCapacity = view !== "routing";
+      const includeRecentDecisions = view === "full";
       const { parent, limits } = yield* loadCaller(scope, []);
       const [
         {
@@ -4711,13 +4714,15 @@ const make = Effect.gen(function* () {
               publishedAtMs,
             };
           }),
-          readCapacityWithUnits().pipe(
-            Effect.map((read) => {
-              if (scope.thread === undefined) return read;
-              const { implementationSlotHoldersByRepo: _holders, ...rest } = read.capacity;
-              return { ...read, capacity: rest };
-            }),
-          ),
+          includeCapacity
+            ? readCapacityWithUnits().pipe(
+                Effect.map((read) => {
+                  if (scope.thread === undefined) return read;
+                  const { implementationSlotHoldersByRepo: _holders, ...rest } = read.capacity;
+                  return { ...read, capacity: rest };
+                }),
+              )
+            : Effect.undefined,
         ],
         { concurrency: "unbounded" },
       );
@@ -4732,6 +4737,7 @@ const make = Effect.gen(function* () {
               ?.optionDescriptors;
       const searchTerms = input.search?.toLowerCase().split(/\s+/).filter(Boolean) ?? [];
       return {
+        generatedAt: DateTime.formatIso(DateTime.makeUnsafe(publishedAtMs)),
         parentThreadId: parent?.thread.id ?? null,
         inheritedProviderInstanceId: inherited?.instanceId ?? null,
         inheritedModel: inherited?.model ?? null,
@@ -4766,6 +4772,18 @@ const make = Effect.gen(function* () {
           // A usable provider whose usage reading is still being taken stays usable.
           if (constraints.length > 0 && checking.has(provider.instanceId)) {
             constraints.push(STILL_CHECKING);
+          }
+          if (isProviderAvailable(provider) && !provider.enabled) {
+            return {
+              providerInstanceId: provider.instanceId,
+              driverKind: provider.driver,
+              displayName: provider.displayName ?? null,
+              enabled: false,
+              models: [],
+              canRunChildTask: false,
+              canRunCrossProviderChildTask: false,
+              constraints: [...constraints],
+            };
           }
           const limitedUntil = availability.accounts.get(provider.instanceId);
           const prepaidCredits = availability.credits.get(provider.instanceId);
@@ -4833,67 +4851,73 @@ const make = Effect.gen(function* () {
               redeemUsageResets: settings.redeemUsageResets,
             }
           : {}),
-        capacity: {
-          ...capacityRead.capacity,
-          bootId: ServerEnvironment.bootId,
-          ...(scope.client?.linked !== true &&
-          Option.isSome(repoConcurrencyAdmission) &&
-          repoConcurrencyAdmission.value.parkedImplementationSlots
-            ? {
-                parkedImplementationSlots:
-                  yield* repoConcurrencyAdmission.value.parkedImplementationSlots,
-              }
-            : {}),
-          ...(Option.isSome(repoConcurrencyAdmission) &&
-          repoConcurrencyAdmission.value.lastObservedFleetSeats
-            ? {
-                lastObservedFleetSeats:
-                  yield* repoConcurrencyAdmission.value.lastObservedFleetSeats,
-              }
-            : {}),
-          ...(Option.isSome(repoConcurrencyAdmission) &&
-          repoConcurrencyAdmission.value.recentDecisions
-            ? {
-                recentAdmissionDecisions: yield* repoConcurrencyAdmission.value.recentDecisions,
-              }
-            : {}),
-          // Linked machines read these too: their ordinary starts leave room for them.
-          ...(yield* Effect.gen(function* () {
-            if (slotReservations === undefined) return {};
-            const nowMs = yield* Clock.currentTimeMillis;
-            const waiting = (yield* slotReservations.list).filter((place) =>
-              RepoSlotReservations.isLive(place, nowMs),
-            );
-            if (waiting.length === 0) return {};
-            const seenWakeSlots = new Set<string>();
-            const published = yield* Effect.forEach(waiting, (place) =>
-              MachinePlacement.readRequesterWakeDelta({
-                requesterThreadId: place.requesterThreadId,
-                targetKeys: place.repositoryKeys,
-                unitsByHead: capacityRead.unitsByHead,
-                runningUnitsByHead: capacityRead.runningUnitsByHead,
-                projections,
-                projects,
-                readRepositoryIdentity,
-              }).pipe(
-                Effect.map((wake) => {
-                  const alreadyCounted = place.repositoryKeys.some((key) =>
-                    seenWakeSlots.has(`${place.requesterThreadId}\0${key}`),
-                  );
-                  let extraSlots = 0;
-                  if (wake.slots > 0 && !alreadyCounted) {
-                    extraSlots = wake.slots;
-                    for (const key of place.repositoryKeys) {
-                      seenWakeSlots.add(`${place.requesterThreadId}\0${key}`);
+        ...(capacityRead === undefined
+          ? {}
+          : {
+              capacity: {
+                ...capacityRead.capacity,
+                bootId: ServerEnvironment.bootId,
+                ...(scope.client?.linked !== true &&
+                Option.isSome(repoConcurrencyAdmission) &&
+                repoConcurrencyAdmission.value.parkedImplementationSlots
+                  ? {
+                      parkedImplementationSlots:
+                        yield* repoConcurrencyAdmission.value.parkedImplementationSlots,
                     }
-                  }
-                  return RepoSlotReservations.toWire(place, place.slots + extraSlots);
-                }),
-              ),
-            );
-            return { slotReservations: published };
-          })),
-        },
+                  : {}),
+                ...(Option.isSome(repoConcurrencyAdmission) &&
+                repoConcurrencyAdmission.value.lastObservedFleetSeats
+                  ? {
+                      lastObservedFleetSeats:
+                        yield* repoConcurrencyAdmission.value.lastObservedFleetSeats,
+                    }
+                  : {}),
+                ...(includeRecentDecisions &&
+                Option.isSome(repoConcurrencyAdmission) &&
+                repoConcurrencyAdmission.value.recentDecisions
+                  ? {
+                      recentAdmissionDecisions:
+                        yield* repoConcurrencyAdmission.value.recentDecisions,
+                    }
+                  : {}),
+                // Linked machines read these too: their ordinary starts leave room for them.
+                ...(yield* Effect.gen(function* () {
+                  if (slotReservations === undefined) return {};
+                  const nowMs = yield* Clock.currentTimeMillis;
+                  const waiting = (yield* slotReservations.list).filter((place) =>
+                    RepoSlotReservations.isLive(place, nowMs),
+                  );
+                  if (waiting.length === 0) return {};
+                  const seenWakeSlots = new Set<string>();
+                  const published = yield* Effect.forEach(waiting, (place) =>
+                    MachinePlacement.readRequesterWakeDelta({
+                      requesterThreadId: place.requesterThreadId,
+                      targetKeys: place.repositoryKeys,
+                      unitsByHead: capacityRead.unitsByHead,
+                      runningUnitsByHead: capacityRead.runningUnitsByHead,
+                      projections,
+                      projects,
+                      readRepositoryIdentity,
+                    }).pipe(
+                      Effect.map((wake) => {
+                        const alreadyCounted = place.repositoryKeys.some((key) =>
+                          seenWakeSlots.has(`${place.requesterThreadId}\0${key}`),
+                        );
+                        let extraSlots = 0;
+                        if (wake.slots > 0 && !alreadyCounted) {
+                          extraSlots = wake.slots;
+                          for (const key of place.repositoryKeys) {
+                            seenWakeSlots.add(`${place.requesterThreadId}\0${key}`);
+                          }
+                        }
+                        return RepoSlotReservations.toWire(place, place.slots + extraSlots);
+                      }),
+                    ),
+                  );
+                  return { slotReservations: published };
+                })),
+              },
+            }),
         features: {
           appOwnedSubagents: true,
           asyncPolling: true,

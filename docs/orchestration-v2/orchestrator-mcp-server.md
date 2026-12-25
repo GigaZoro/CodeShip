@@ -4,12 +4,19 @@ See [01 · architecture](../internals/01_architecture.md) for the shared archite
 
 ## `orchestrator_capabilities`
 
+- `generatedAt`: UTC ISO-8601 timestamp when the snapshot was built;
 - the inherited provider instance and model;
 - the parent runtime and interaction modes;
-- registered provider instances and advertised models;
+- registered provider instances and advertised models (disabled provider
+  instances remain in `providers[]` as compact model-less stubs with
+  `enabled: false` and `models: []`);
 - whether each provider can run a child task;
 - `limitedUntil` for each account a usage limit stopped: the latest reset it
-  reported; and
+  reported;
+- machine capacity telemetry controlled by the optional `view` parameter:
+  default (`fleet_capacity`) includes `capacity` without
+  `recentAdmissionDecisions`, `routing` omits `capacity` completely, and `full`
+  includes `capacity.recentAdmissionDecisions`; and
 - feature flags for polling, cancellation, batch thread creation, and the
   rebase review after round 3 (`postCapRebaseReview`; absent means not admitted).
 
