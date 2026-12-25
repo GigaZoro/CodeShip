@@ -1,5 +1,10 @@
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { type IssueDetail, IssueTrackerKind, type ThreadIssueLink } from "@t3tools/contracts/issue";
+import {
+  type IssueDetail,
+  IssueOperationError,
+  IssueTrackerKind,
+  type ThreadIssueLink,
+} from "@t3tools/contracts/issue";
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
@@ -520,6 +525,46 @@ describe("issue toolkit handlers", () => {
       expect(unlinked.wasLinked).toBe(true);
     }),
   );
+
+  it.effect.each([
+    ["read_issue", {}],
+    ["link_issue", {}],
+    ["comment_on_issue", { body: "Done." }],
+    ["set_issue_state", { state: "Closed" }],
+  ] as const)("says where %s looked for a key it could not find", ([name, rest]) =>
+    Effect.gen(function* () {
+      const missing = () =>
+        Effect.fail(
+          new IssueOperationError({
+            operation: "detail",
+            reason: "not-found",
+            detail: "GitHub could not find the requested issue.",
+          }),
+        );
+      const scope = { projectId: PROJECT_ID, tracker: GITHUB, host: "github.com", scope: "a/b" };
+      const harness = yield* makeHarness(
+        [],
+        Layer.mock(IssueService.IssueService)({
+          detail: missing,
+          linkMetadata: missing,
+          comment: missing,
+          setState: missing,
+          projectScope: () => Effect.succeed(scope),
+          resolveUrl: () => Effect.succeed({ ...scope, key: "10626", writable: true }),
+        }),
+      );
+      const call = (target: { readonly key: string } | { readonly url: string }) =>
+        harness.call(name, { ...target, ...rest } as never).pipe(Effect.flip);
+      const byKey = yield* call({ key: "10626" });
+      expect(byKey).toMatchObject({ _tag: "IssueOperationError", reason: "not-found" });
+      expect(byKey.message).toContain("GitHub could not find the requested issue.");
+      expect(byKey.message).toContain('"10626" in github.com/a/b');
+      expect(byKey.message).toContain("pass its web link as url");
+      // A link already names its tracker, so the advice would send the agent in a circle.
+      const byUrl = yield* call({ url: "https://github.com/a/b/issues/10626" });
+      expect(byUrl.message).not.toContain("web link");
+    }),
+  );
 });
 
 const AZURE = IssueTrackerKind.make("azure-devops");
@@ -714,6 +759,7 @@ describe("linking an Azure DevOps work item", () => {
         .call("link_issue", { url: azureUrl(FOREIGN_KEY) })
         .pipe(Effect.flip);
       expect(error).toMatchObject({ _tag: "IssueOperationError", reason: "not-found" });
+      expect(error.message).toContain('is in the project "Other Project"');
       expect(yield* Ref.get(harness.links)).toEqual([]);
     }).pipe(Effect.provide(FeatureFlags.layerTest())),
   );

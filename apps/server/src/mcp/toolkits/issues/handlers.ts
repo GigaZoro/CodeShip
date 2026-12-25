@@ -1,5 +1,11 @@
 import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { type IssueDetail, type IssueRef, threadIssueKeysEqual } from "@t3tools/contracts/issue";
+import {
+  type IssueDetail,
+  type IssueError,
+  IssueOperationError,
+  type IssueRef,
+  threadIssueKeysEqual,
+} from "@t3tools/contracts/issue";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import * as Cause from "effect/Cause";
@@ -31,6 +37,19 @@ interface ResolvedTarget extends IssueRef {
   /** Present when resolving the URL already read the issue. */
   readonly issue?: IssueDetail;
 }
+
+/** A key names no tracker, so a miss says where it was looked for and how to name another place. */
+const namingWhereAsked = (target: ResolvedTarget) =>
+  Effect.mapError((error: IssueError) =>
+    target.url === null && error._tag === "IssueOperationError" && error.reason === "not-found"
+      ? new IssueOperationError({
+          operation: error.operation,
+          reason: error.reason,
+          detail: `${error.detail} This looked for ${JSON.stringify(target.key)} in ${target.host}/${target.scope}. If the issue is in another tracker, repository or project, pass its web link as url.`,
+          cause: error,
+        })
+      : error,
+  );
 
 /** An agent waits on the answer, so the read does not yield to background quota limits. */
 const asInteractive = Effect.provideService(SourceControlRateLimit.Interactive, true);
@@ -145,7 +164,9 @@ const make = Effect.gen(function* () {
   });
 
   const readIssue = (target: ResolvedTarget) =>
-    target.issue === undefined ? issues.detail(refOf(target)) : Effect.succeed(target.issue);
+    target.issue === undefined
+      ? issues.detail(refOf(target)).pipe(namingWhereAsked(target))
+      : Effect.succeed(target.issue);
 
   /** A link needs the issue's URL, which a key-only reference does not carry; one read fills it. */
   const linkFailure = <E>(cause: Cause.Cause<E>) =>
@@ -251,17 +272,18 @@ const make = Effect.gen(function* () {
     comment_on_issue: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
         const target = yield* resolveTarget(input);
-        yield* issues.comment({ ...refOf(target), body: input.body });
+        yield* issues
+          .comment({ ...refOf(target), body: input.body })
+          .pipe(namingWhereAsked(target));
         return identityOf(target);
       }),
     ),
     set_issue_state: McpToolAccess.writesWithCapability((input) =>
       Effect.gen(function* () {
         const target = yield* resolveTarget(input);
-        yield* issues.setState({
-          ...refOf(target),
-          state: input.state,
-        });
+        yield* issues
+          .setState({ ...refOf(target), state: input.state })
+          .pipe(namingWhereAsked(target));
         return identityOf(target);
       }),
     ),
@@ -280,7 +302,9 @@ const make = Effect.gen(function* () {
             );
             if (existing !== undefined) return { target, existing };
             // Reading the issue proves it exists and names it for the thread's row.
-            const issue = target.issue ?? (yield* issues.linkMetadata(refOf(target)));
+            const issue =
+              target.issue ??
+              (yield* issues.linkMetadata(refOf(target)).pipe(namingWhereAsked(target)));
             return { target, issue };
           }),
         ).pipe(asInteractive);
