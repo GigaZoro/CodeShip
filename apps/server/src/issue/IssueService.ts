@@ -10,6 +10,8 @@ import * as Exit from "effect/Exit";
 import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Request from "effect/Request";
+import * as RequestResolver from "effect/RequestResolver";
 import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   type IssueCandidates,
@@ -30,6 +32,7 @@ import {
   type IssueRef,
   type IssueScopeRef,
   type IssueSetStateInput,
+  type IssueSummary,
   type IssueTemplateList,
   type IssueTrackerAccountId,
   issueTrackerBindingScopes,
@@ -43,6 +46,7 @@ import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestration
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
 import {
+  ISSUE_SUMMARY_BATCH_LIMIT,
   IssueTrackerError,
   isStandaloneIssueTracker,
   type IssueInvolvementFilter,
@@ -50,6 +54,7 @@ import {
   type StandaloneIssueTrackerApi,
   type TrackerIssueDetail,
   type TrackerIssueLink,
+  type TrackerIssueSummary,
 } from "@t3tools/source-control-core/server/IssueTracker";
 import { asIssueTrackerAccount } from "@t3tools/source-control-core/server/IssueTrackerHost";
 import { parseUrl } from "@t3tools/shared/url";
@@ -58,13 +63,16 @@ import * as IssueTrackerBindings from "../persistence/IssueTrackerBindings.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as IssueTrackerRegistry from "./IssueTrackerRegistry.ts";
 
 const DEFAULT_LIST_LIMIT = 50;
 const SCOPE_CONCURRENCY = 4;
 // Every client polls linked issues; one shared read per window keeps them off the tracker's quota.
-const DETAIL_CACHE_TTL = Duration.seconds(30);
-const DETAIL_CACHE_CAPACITY = 512;
+const ISSUE_CACHE_TTL = Duration.seconds(30);
+const ISSUE_CACHE_CAPACITY = 512;
+/** A window of chats asks for all its linked issues at once; one read can take seconds to start. */
+const SUMMARY_BATCH_WINDOW = Duration.millis(100);
 
 /** Leaves room to answer inside the 30 seconds some MCP clients allow a call. */
 const LINK_LOOKUP_TIMEOUT = Duration.seconds(20);
@@ -86,27 +94,74 @@ export const withLinkDeadline = <A, E, R>(lookup: Effect.Effect<A, E, R>) =>
   );
 
 /** Equal by `key` alone, so the cache can run the read it carries on a miss. */
-class DetailRead implements Equal.Equal {
+class IssueRead<A> implements Equal.Equal {
   readonly key: string;
-  readonly lookup: Effect.Effect<TrackerIssueDetail, IssueError>;
-  constructor(key: string, lookup: Effect.Effect<TrackerIssueDetail, IssueError>) {
+  readonly lookup: Effect.Effect<A, IssueError>;
+  constructor(key: string, lookup: Effect.Effect<A, IssueError>) {
     this.key = key;
     this.lookup = lookup;
   }
   [Equal.symbol](that: unknown): boolean {
-    return that instanceof DetailRead && that.key === this.key;
+    return that instanceof IssueRead && that.key === this.key;
   }
   [Hash.symbol](): number {
     return Hash.string(this.key);
   }
 }
 
-/** One issue as one tracker account sees it; the host's credential is the server's own. */
-function detailCacheKey(project: ProjectTrackerBinding, key: string): string {
-  return [project.tracker, project.host, project.accountId ?? "", project.scope, key]
+/** One scope as one tracker account sees it; the host's credential is the server's own. */
+function scopeCacheKey(project: ProjectTrackerBinding): string {
+  return [project.tracker, project.host, project.accountId ?? "", project.scope]
     .map((part) => part.toLowerCase())
     .join(" ");
 }
+
+function issueCacheKey(project: ProjectTrackerBinding, key: string): string {
+  return `${scopeCacheKey(project)} ${key.toLowerCase()}`;
+}
+
+/** One issue of a scope, waiting to be read with the others asked for at the same moment. */
+class SummaryRequest extends Request.Class<
+  {
+    readonly scope: string;
+    readonly key: string;
+    readonly read: (
+      keys: ReadonlyArray<string>,
+    ) => Effect.Effect<ReadonlyArray<TrackerIssueSummary>, IssueError>;
+  },
+  TrackerIssueSummary,
+  IssueError
+> {}
+
+const summaryResolver = RequestResolver.makeGrouped<SummaryRequest, string>({
+  key: ({ request }) => request.scope,
+  resolver: Effect.fn("IssueService.readSummaries")(
+    function* (entries) {
+      const keys = [...new Set(entries.map(({ request }) => request.key))];
+      yield* Effect.annotateCurrentSpan({ "issue.count": keys.length });
+      const issues = yield* entries[0].request.read(keys);
+      const byKey = new Map(issues.map((issue) => [issue.key.toLowerCase(), issue]));
+      for (const entry of entries) {
+        const issue = byKey.get(entry.request.key.toLowerCase());
+        entry.completeUnsafe(
+          issue === undefined
+            ? Exit.fail(
+                new IssueOperationError({
+                  operation: "summary",
+                  reason: "not-found",
+                  detail: "The issue tracker could not find this issue.",
+                }),
+              )
+            : Exit.succeed(issue),
+        );
+      }
+    },
+    Effect.provideService(VcsProcess.Background, true),
+  ),
+}).pipe(
+  RequestResolver.setDelay(SUMMARY_BATCH_WINDOW),
+  RequestResolver.batchN(ISSUE_SUMMARY_BATCH_LIMIT),
+);
 
 const interactive =
   <I, A>(call: (input: I) => Effect.Effect<A, IssueError>) =>
@@ -218,6 +273,8 @@ export class IssueService extends Context.Service<
   {
     readonly list: (input: IssueListInput) => Effect.Effect<IssueListResult, IssueError>;
     readonly detail: (input: IssueDetailInput) => Effect.Effect<IssueDetail, IssueError>;
+    /** An issue as a linked-issue row shows it, read together with the others asked for then. */
+    readonly summary: (input: IssueRef) => Effect.Effect<IssueSummary, IssueError>;
     readonly linkMetadata: (input: IssueRef) => Effect.Effect<TrackerIssueLink, IssueError>;
     readonly comments: (
       input: IssueCommentsPageInput,
@@ -261,13 +318,21 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const repositoryIdentities = yield* RepositoryIdentityResolver.RepositoryIdentityResolver;
   const bindings = yield* IssueTrackerBindings.IssueTrackerBindingsRepository;
-  const details = yield* Cache.makeWith((read: DetailRead) => read.lookup, {
-    capacity: DETAIL_CACHE_CAPACITY,
-    timeToLive: (exit) => (Exit.isSuccess(exit) ? DETAIL_CACHE_TTL : Duration.zero),
-  });
+  const makeIssueCache = <A>() =>
+    Cache.makeWith((read: IssueRead<A>) => read.lookup, {
+      capacity: ISSUE_CACHE_CAPACITY,
+      timeToLive: (exit) => (Exit.isSuccess(exit) ? ISSUE_CACHE_TTL : Duration.zero),
+    });
+  const details = yield* makeIssueCache<TrackerIssueDetail>();
+  const summaries = yield* makeIssueCache<TrackerIssueSummary>();
+  /** Only a finished read: one still queued would hold its caller behind it. */
+  const finishedDetail = (project: ProjectTrackerBinding, key: string) =>
+    Cache.getSuccess(details, new IssueRead(issueCacheKey(project, key), Effect.never));
   /** After a write, the next read must see it. */
-  const invalidateDetail = (project: ProjectTrackerBinding, key: string) =>
-    Cache.invalidate(details, new DetailRead(detailCacheKey(project, key), Effect.never));
+  const forgetIssue = (project: ProjectTrackerBinding, key: string) => {
+    const read = new IssueRead(issueCacheKey(project, key), Effect.never);
+    return Effect.andThen(Cache.invalidate(details, read), Cache.invalidate(summaries, read));
+  };
 
   const resolveStandaloneBindings = (
     binding: IssueTrackerProjectBinding | undefined,
@@ -619,26 +684,77 @@ const make = Effect.gen(function* () {
     capabilities: project.api.capabilities,
   });
 
+  const readDetail = (project: SupportedProject, key: string) =>
+    Cache.get(
+      details,
+      new IssueRead(
+        issueCacheKey(project, key),
+        project.api
+          .getIssue({
+            cwd: project.project.workspaceRoot,
+            host: project.host,
+            scope: project.scope,
+            key,
+          })
+          .pipe(Effect.mapError(toIssueError("detail"))),
+      ),
+    );
+
   const detail: IssueService["Service"]["detail"] = (input) =>
     requireProject(input).pipe(
       Effect.tap((project) =>
-        input.refresh === true ? invalidateDetail(project, input.key) : Effect.void,
+        input.refresh === true ? forgetIssue(project, input.key) : Effect.void,
       ),
       Effect.flatMap((project) =>
-        Cache.get(
-          details,
-          new DetailRead(
-            detailCacheKey(project, input.key),
-            project.api
-              .getIssue({
+        readDetail(project, input.key).pipe(Effect.map((issue) => toDetail(project, issue))),
+      ),
+    );
+
+  const readSummary = (
+    project: SupportedProject,
+    key: string,
+  ): Effect.Effect<TrackerIssueSummary, IssueError> => {
+    const { getIssueSummaries } = project.api;
+    if (getIssueSummaries === undefined) return readDetail(project, key);
+    return Cache.get(
+      summaries,
+      new IssueRead(
+        issueCacheKey(project, key),
+        Effect.request(
+          new SummaryRequest({
+            scope: scopeCacheKey(project),
+            key,
+            read: (keys) =>
+              getIssueSummaries({
                 cwd: project.project.workspaceRoot,
                 host: project.host,
                 scope: project.scope,
-                key: input.key,
-              })
-              .pipe(Effect.mapError(toIssueError("detail"))),
+                keys,
+              }).pipe(Effect.mapError(toIssueError("summary"))),
+          }),
+          summaryResolver,
+        ),
+      ),
+    );
+  };
+
+  const summary: IssueService["Service"]["summary"] = (input) =>
+    requireProject(input).pipe(
+      Effect.flatMap((project) =>
+        finishedDetail(project, input.key).pipe(
+          Effect.flatMap(
+            Option.match({
+              onSome: Effect.succeed<TrackerIssueSummary>,
+              onNone: () => readSummary(project, input.key),
+            }),
           ),
-        ).pipe(Effect.map((issue) => toDetail(project, issue))),
+          Effect.map((issue) => ({
+            ...issue,
+            tracker: project.tracker,
+            host: project.host,
+            scope: project.scope,
+          })),
+        ),
       ),
     );
 
@@ -646,11 +762,7 @@ const make = Effect.gen(function* () {
     requireProject(input).pipe(
       Effect.flatMap((project) => {
         const read = project.api.getIssueLink ?? project.api.getIssue;
-        // Only a finished read: one still queued would hold the link behind it.
-        return Cache.getSuccess(
-          details,
-          new DetailRead(detailCacheKey(project, input.key), Effect.never),
-        ).pipe(
+        return finishedDetail(project, input.key).pipe(
           Effect.flatMap(
             Option.match({
               onSome: Effect.succeed<TrackerIssueLink>,
@@ -754,7 +866,7 @@ const make = Effect.gen(function* () {
               })
               .pipe(
                 Effect.mapError(toIssueError("comment")),
-                Effect.ensuring(invalidateDetail(project, input.key)),
+                Effect.ensuring(forgetIssue(project, input.key)),
               );
       }),
     );
@@ -789,7 +901,7 @@ const make = Effect.gen(function* () {
           })
           .pipe(
             Effect.mapError(toIssueError("update")),
-            Effect.ensuring(invalidateDetail(project, input.key)),
+            Effect.ensuring(forgetIssue(project, input.key)),
           );
       }),
     );
@@ -809,7 +921,7 @@ const make = Effect.gen(function* () {
           })
           .pipe(
             Effect.mapError(toIssueError("setState")),
-            Effect.ensuring(invalidateDetail(project, input.key)),
+            Effect.ensuring(forgetIssue(project, input.key)),
           );
       }),
     );
@@ -831,7 +943,7 @@ const make = Effect.gen(function* () {
               })
               .pipe(
                 Effect.mapError(toIssueError("react")),
-                Effect.ensuring(invalidateDetail(project, input.key)),
+                Effect.ensuring(forgetIssue(project, input.key)),
               ),
       ),
     );
@@ -990,6 +1102,7 @@ const make = Effect.gen(function* () {
   return IssueService.of({
     list,
     detail: traced("detail", detail),
+    summary: traced("summary", summary),
     linkMetadata: interactive(traced("linkMetadata", linkMetadata)),
     comments: traced("comments", comments),
     templates: traced("templates", templates),

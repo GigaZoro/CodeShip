@@ -76,6 +76,9 @@ export interface IssueTarget extends IssueScopeTarget {
 export type TrackerIssueSummary = Omit<IssueSummary, "tracker" | "host" | "scope">;
 export type TrackerIssueLink = Pick<TrackerIssueSummary, "title" | "url" | "displayKey">;
 
+/** The most issues one `getIssueSummaries` call asks for, below every tracker's own page limit. */
+export const ISSUE_SUMMARY_BATCH_LIMIT = 100;
+
 export interface TrackerIssuePage {
   readonly items: ReadonlyArray<TrackerIssueSummary>;
   /** Where the next slice starts, or null once the tracker has nothing more. Opaque. */
@@ -135,6 +138,17 @@ export interface IssueTrackerApi {
 
   /** The issue with its first page of conversation, in one read where the tracker allows. */
   readonly getIssue: (input: IssueTarget) => Effect.Effect<TrackerIssueDetail, IssueTrackerError>;
+
+  /**
+   * Several issues of one scope as a list row shows them, in one read. A key the scope does not
+   * have is left out of the answer. Without it, a caller reads each issue with `getIssue`.
+   */
+  readonly getIssueSummaries?: (
+    input: IssueScopeTarget & {
+      /** At most `ISSUE_SUMMARY_BATCH_LIMIT` keys. */
+      readonly keys: ReadonlyArray<string>;
+    },
+  ) => Effect.Effect<ReadonlyArray<TrackerIssueSummary>, IssueTrackerError>;
 
   /** Confirms an issue exists and names it for a thread link. */
   readonly getIssueLink?: (

@@ -375,7 +375,7 @@ it.effect("shares the sidebar read for workstream labels when the linked issue t
       ref.key === "404"
         ? Effect.fail(
             new IssueOperationError({
-              operation: "detail",
+              operation: "summary",
               reason: "not-found",
               detail: "Issue unavailable",
             }),
@@ -383,13 +383,13 @@ it.effect("shares the sidebar read for workstream labels when the linked issue t
         : Effect.succeed({ ...ref, labels: [{ name: "Delivery-Speed" }] }),
     );
     const rpcSession = {
-      client: { [WS_METHODS.issuesDetail]: read },
+      client: { [WS_METHODS.issuesSummary]: read },
     } as unknown as RpcSession.RpcSession;
     const { runtime } = yield* makeEnvironmentQueryHarness(Effect.void, { rpcSession });
     const issues = createIssueEnvironmentAtoms(runtime);
     const labels = (title: string) =>
       issues.workstreamLabels(new Map([["linked", { environmentId, link: { ...input, title } }]]));
-    const badge = issues.detail({ environmentId, input }, "sidebar");
+    const badge = issues.summary({ environmentId, input }, "sidebar");
     const registry = yield* mountEnvironmentQuery(badge);
     yield* readEnvironmentQuery(registry, badge);
     const original = labels("Original");
@@ -404,7 +404,7 @@ it.effect("shares the sidebar read for workstream labels when the linked issue t
       ]),
     );
     registry.mount(partial);
-    const absent = issues.detail({ environmentId, input: missing }, "sidebar");
+    const absent = issues.summary({ environmentId, input: missing }, "sidebar");
     const result = yield* Effect.exit(readEnvironmentQuery(registry, absent));
     expect(Exit.isFailure(result)).toBe(true);
     expect([...registry.get(partial)]).toEqual([["linked", ["Delivery-Speed"]]]);

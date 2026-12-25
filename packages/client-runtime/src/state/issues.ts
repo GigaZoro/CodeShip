@@ -200,10 +200,30 @@ export function createIssueEnvironmentAtoms<R, E>(
       ),
     );
   });
+  const detailRef = ({ projectId, tracker, host, scope, key }: IssueRef): IssueRef => ({
+    projectId,
+    tracker,
+    ...(host === undefined ? {} : { host }),
+    scope,
+    key,
+  });
+  /** What a linked-issue row shows. The server reads the rows asked for together in one go. */
+  const summary = createEnvironmentRpcQueryAtomFamily(runtime, {
+    label: "environment-data:issues:summary",
+    tag: WS_METHODS.issuesSummary,
+    staleTimeMs: 60_000,
+  });
   type DetailRequest = ReturnType<typeof request<typeof WS_METHODS.issuesDetail>>;
   const detail = createEnvironmentQueryAtomFamily(runtime, {
     label: "environment-data:issues:detail",
     staleTimeMs: 30_000,
+    // The server answers a row from the detail it just read, so the row follows the open issue
+    // without another tracker read.
+    onAnswer: (
+      { environmentId, input }: { readonly environmentId: EnvironmentId; readonly input: IssueRef },
+      _value: IssueDetail,
+      registry,
+    ) => Effect.sync(() => registry.refresh(summary({ environmentId, input: detailRef(input) }))),
     execute: Effect.fnUntraced(function* (
       input: IssueRef,
     ): Effect.fn.Return<
@@ -219,13 +239,6 @@ export function createIssueEnvironmentAtoms<R, E>(
       );
     }),
   });
-  const detailRef = ({ projectId, tracker, host, scope, key }: IssueRef): IssueRef => ({
-    projectId,
-    tracker,
-    ...(host === undefined ? {} : { host }),
-    scope,
-    key,
-  });
   // Reuse a single subscription for the same set of scoped labels on either client.
   // Keep the cache key to the reference, so edits to a linked title never remount the read.
   type LabelTarget = readonly [string, EnvironmentId, IssueRef];
@@ -233,7 +246,7 @@ export function createIssueEnvironmentAtoms<R, E>(
     Atom.make((get): ReadonlyMap<string, readonly string[]> => {
       const result = new Map<string, readonly string[]>();
       for (const [id, environmentId, input] of JSON.parse(key) as LabelTarget[]) {
-        const issue = selectEnvironmentQueryData(get(detail({ environmentId, input }, "sidebar")));
+        const issue = selectEnvironmentQueryData(get(summary({ environmentId, input }, "sidebar")));
         if (issue)
           result.set(
             id,
@@ -316,6 +329,7 @@ export function createIssueEnvironmentAtoms<R, E>(
         key: ({ environmentId, input }) => JSON.stringify([environmentId, input]),
       },
     }),
+    summary,
     detail,
     workstreamLabels,
     /** Marks a detail atom so its next read skips the server's shared copy of the issue. */
