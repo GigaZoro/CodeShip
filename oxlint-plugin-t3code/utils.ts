@@ -1,4 +1,4 @@
-import type { ESTree, Reference, Scope, SourceCode, Variable } from "@oxlint/plugins";
+import type { Definition, ESTree, Reference, Scope, SourceCode, Variable } from "@oxlint/plugins";
 import * as Option from "effect/Option";
 
 type ExpressionWrapper =
@@ -68,6 +68,48 @@ export function getPropertyName(node: unknown): Option.Option<string> {
   });
 }
 
+const TYPE_ONLY_NODE_TYPES = new Set([
+  "TSTypeAliasDeclaration",
+  "TSInterfaceDeclaration",
+  "TSTypeParameter",
+]);
+
+const isTypeOnlyDefinition = (def: Definition): boolean => {
+  if (String(def.type) === "Type") return true;
+  if (TYPE_ONLY_NODE_TYPES.has(def.node.type)) return true;
+  if (def.type === "ImportBinding") {
+    if (def.parent?.type === "ImportDeclaration" && def.parent.importKind === "type") {
+      return true;
+    }
+    if (def.node.type === "ImportSpecifier" && def.node.importKind === "type") {
+      return true;
+    }
+  }
+  return false;
+};
+
+function variableReference(
+  sourceCode: SourceCode,
+  identifier: AstNode,
+): { readonly found: boolean; readonly variable: Variable | undefined } {
+  // getScope can return a scope nested in the reference's, as a switch's is for its discriminant.
+  for (let scope: Scope | null = sourceCode.getScope(identifier); scope; scope = scope.upper) {
+    const reference = scope.references.find((candidate) => candidate.identifier === identifier);
+    if (reference !== undefined) {
+      return { found: true, variable: reference.resolved ?? undefined };
+    }
+  }
+  return { found: false, variable: undefined };
+}
+
+/** The variable an identifier reference resolves to via Oxlint's scope manager, if any. */
+export function resolveVariableReference(
+  sourceCode: SourceCode,
+  identifier: AstNode,
+): Variable | undefined {
+  return variableReference(sourceCode, identifier).variable;
+}
+
 /**
  * The import a name resolves to where it is used. A value reference resolves only to a value, so a
  * parameter of that name hides the import and a local type of that name does not.
@@ -76,17 +118,12 @@ export function importBinding(
   sourceCode: SourceCode,
   identifier: AstNode,
 ): Option.Option<{ readonly source: string; readonly specifier: AstNode }> {
-  // getScope can return a scope nested in the reference's, as a switch's is for its discriminant.
-  for (let scope: Scope | null = sourceCode.getScope(identifier); scope; scope = scope.upper) {
-    const reference = scope.references.find((candidate) => candidate.identifier === identifier);
-    if (reference === undefined) continue;
-    // A type declared beside the import merges into its variable, so its definition can come first.
-    const def = reference.resolved?.defs.find((candidate) => candidate.type === "ImportBinding");
-    return def?.parent?.type === "ImportDeclaration"
-      ? Option.some({ source: def.parent.source.value, specifier: def.node })
-      : Option.none();
-  }
-  return Option.none();
+  const resolved = resolveVariableReference(sourceCode, identifier);
+  // A type declared beside the import merges into its variable, so its definition can come first.
+  const def = resolved?.defs.find((candidate) => candidate.type === "ImportBinding");
+  return def?.parent?.type === "ImportDeclaration"
+    ? Option.some({ source: def.parent.source.value, specifier: def.node })
+    : Option.none();
 }
 
 export function isIdentifier(node: Option.Option<AstNode>, name?: string): boolean {
@@ -108,10 +145,13 @@ export function findVariable(scope: Scope, name: string): Variable | undefined {
   return undefined;
 }
 
-/** Whether `node` names the global `name`, not a variable the file declares under that name. */
-export const isGlobal = (sourceCode: SourceCode, node: AstNode, name: string): boolean =>
-  isIdentifier(Option.some(node), name) &&
-  (findVariable(sourceCode.getScope(node), name)?.defs.length ?? 0) === 0;
+/** Whether `node` names the global `name`, not a value variable the file declares under that name. */
+export const isGlobal = (sourceCode: SourceCode, node: AstNode, name: string): boolean => {
+  if (!isIdentifier(Option.some(node), name)) return false;
+  const ref = variableReference(sourceCode, node);
+  const variable = ref.found ? ref.variable : findVariable(sourceCode.getScope(node), name);
+  return variable === undefined || variable.defs.every(isTypeOnlyDefinition);
+};
 
 type LogicalOperator = ESTree.LogicalExpression["operator"];
 
@@ -283,18 +323,24 @@ const isConstDeclarator = (node: AstNode | null | undefined): node is ESTree.Var
 function declaredOnce(
   sourceCode: SourceCode,
   node: AstNode,
-): Option.Option<{ readonly variable: Variable; readonly value: AstNode }> {
+): Option.Option<{
+  readonly variable: Variable;
+  readonly def: Definition;
+  readonly value: AstNode;
+}> {
   if (node.type !== "Identifier") return Option.none();
-  const variable = findVariable(sourceCode.getScope(node), node.name);
-  const def = variable?.defs.length === 1 ? variable.defs[0] : undefined;
+  const ref = variableReference(sourceCode, node);
+  const variable = ref.found ? ref.variable : findVariable(sourceCode.getScope(node), node.name);
+  const valueDefs = variable?.defs.filter((candidate) => !isTypeOnlyDefinition(candidate)) ?? [];
+  const def = valueDefs.length === 1 ? valueDefs[0] : undefined;
   if (variable === undefined || def === undefined) return Option.none();
   if (def.type === "Variable") {
     return isConstDeclarator(def.node) && def.node.init !== null
-      ? Option.some({ variable, value: def.node.init })
+      ? Option.some({ variable, def, value: def.node.init })
       : Option.none();
   }
   return def.type === "FunctionName" && variable.references.every((use) => !use.isWrite())
-    ? Option.some({ variable, value: def.node })
+    ? Option.some({ variable, def, value: def.node })
     : Option.none();
 }
 
@@ -434,8 +480,8 @@ function followConsts(
     const declared = Option.flatMap(current, (expression) => declaredOnce(sourceCode, expression));
     if (Option.isNone(declared)) break;
     // Only const names count against the depth: a function's ends the chain, as its declaration names no other.
-    const { variable } = declared.value;
-    if (variable.defs[0]?.type === "Variable" && aliases++ === MAX_ALIAS_DEPTH) break;
+    const { variable, def } = declared.value;
+    if (def.type === "Variable" && aliases++ === MAX_ALIAS_DEPTH) break;
     holder = variable;
     const value = unwrapExpression(declared.value.value);
     current = Option.orElse(

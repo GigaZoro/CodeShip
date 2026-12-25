@@ -3,18 +3,11 @@ import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
-import * as Schema from "effect/Schema";
-import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
-import * as NodeModule from "node:module";
 
+import { NO_ADHOC_SSE_OR_MCP_FRAMING_ALLOWLIST } from "../allowlists.ts";
 import { createOxlintRuleHarness } from "../test/utils.ts";
 
 const rule = createOxlintRuleHarness("t3code/no-adhoc-sse-or-mcp-framing");
-const encodeJson = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
-const oxlintPackageJsonPath = NodeModule.createRequire(
-  NodeModule.createRequire(import.meta.url).resolve("vite-plus/package.json"),
-).resolve("oxlint/package.json");
 
 describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   rule.valid(
@@ -87,13 +80,154 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
-    "reports content-type text/event-stream branching outside canonical SSE modules",
+    "reports streaming buffer.indexOf('\\n\\n') SSE framing loop",
+    `
+      export function* parseStreamFrames(buffer: string) {
+        let at: number;
+        while ((at = buffer.indexOf("\\n\\n")) !== -1) {
+          const frame = buffer.slice(0, at);
+          buffer = buffer.slice(at + 2);
+          if (frame.startsWith("data: ")) yield JSON.parse(frame.slice(6));
+        }
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports streaming buffer.indexOf('\\n') SSE framing loop",
+    `
+      export function* parseStreamLines(buffer: string) {
+        let at: number;
+        while ((at = buffer.indexOf("\\n")) !== -1) {
+          const line = buffer.slice(0, at);
+          buffer = buffer.slice(at + 1);
+          if (line.startsWith("data: ")) yield JSON.parse(line.slice(6));
+        }
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports multiline /^data: ?(.+)$/m regex exec without an explicit splitter",
+    `
+      export function extractFirstEvent(body: string) {
+        return /^data: ?(.+)$/m.exec(body)?.[1];
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports multiline matchAll(/^data: ?(.*)$/gm) extraction",
+    `
+      export function extractAllEvents(body: string) {
+        return Array.from(body.matchAll(/^data: ?(.*)$/gm), (match) => match[1]);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports new RegExp('^data: ?(.+)$', 'm') multiline extraction",
+    `
+      export function extractConstructedMultiline(body: string) {
+        return new RegExp("^data: ?(.+)$", "m").exec(body)?.[1];
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports parser split into a referenced sibling helper function",
+    `
+      function parseLine(line: string) {
+        if (line.startsWith("data:")) return JSON.parse(line.slice(5));
+        return undefined;
+      }
+      export function parseSse(body: string) {
+        return body.split("\\n").map(parseLine).filter(Boolean);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports parser split across class methods connected via this.handle()",
+    `
+      export class SseReader {
+        readonly out: Array<unknown> = [];
+        push(chunk: string) {
+          for (const line of chunk.split("\\n")) {
+            this.handle(line);
+          }
+        }
+        handle(line: string) {
+          if (line.startsWith("data:")) {
+            this.out.push(JSON.parse(line.slice(5)));
+          }
+        }
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports factory helper returned callback connected to Stream.splitLines (TanStack Source shape)",
+    `
+      import * as Stream from "effect/Stream";
+      export function frameReader(cursor: { lastEventId: string | undefined }) {
+        let reports = false;
+        return (line: string): boolean => {
+          if (line === "") {
+            const ended = reports;
+            reports = false;
+            return ended;
+          }
+          if (line.startsWith(":")) return false;
+          const colon = line.indexOf(":");
+          const field = colon < 0 ? line : line.slice(0, colon);
+          const value = colon < 0 ? "" : line.slice(colon + 1);
+          if (field === "id") cursor.lastEventId = value;
+          else if (field === "event" || field === "data") reports = true;
+          return false;
+        };
+      }
+      export function follow(stream: Stream.Stream<Uint8Array>, cursor: { lastEventId: string | undefined }) {
+        const headers = { accept: "text/event-stream" };
+        void headers;
+        const readLine = frameReader(cursor);
+        return stream.pipe(Stream.decodeText, Stream.splitLines, Stream.filter(readLine));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports content-type text/event-stream branching paired with response body parsing",
     `
       export function readBody(contentType: string, body: string) {
         if (contentType.includes("text/event-stream")) {
           return body;
         }
         return JSON.parse(body);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports content-type regex containing parameter semicolon delimiter",
+    `
+      export function readBody(contentType: string, body: string) {
+        if (/^text\\/event-stream\\s*(?:;|$)/i.test(contentType)) {
+          return body;
+        }
+        return JSON.parse(body);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports SSE data regex containing quantifier comma {0,1}",
+    `
+      export function parseQuantifier(text: string) {
+        return text
+          .split(/\\r?\\n/)
+          .map((line) => /^data:\\s{0,1}(.*)$/.exec(line)?.[1])
+          .filter(Boolean);
       }
     `,
   );
@@ -120,6 +254,31 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
+    "reports switch-statement and .split(': ') field parsing in an event-stream reader",
+    `
+      import * as Stream from "effect/Stream";
+      export const headers = { accept: "text/event-stream" };
+      export function readFrame(stream: Stream.Stream<Uint8Array>) {
+        return stream.pipe(
+          Stream.decodeText(),
+          Stream.splitLines,
+          Stream.map((line) => {
+            const [field, value] = line.split(": ");
+            switch (field) {
+              case "event":
+                return value;
+              case "data":
+                return value;
+              default:
+                return "";
+            }
+          }),
+        );
+      }
+    `,
+  );
+
+  rule.invalid(
     "reports regex /^data:(.*)$/ extraction paired with newline splitting",
     `
       export function parseFrames(text: string) {
@@ -127,6 +286,86 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
           .split(/\\r\\n|\\r|\\n/)
           .map((line) => /^data: ?(.*)$/.exec(line)?.[1])
           .filter(Boolean);
+      }
+    `,
+  );
+
+  rule.valid(
+    "isolates unrelated Effect.fn and Effect.fnUntraced functions from each other",
+    `
+      import * as Effect from "effect/Effect";
+      export const splitCommit = Effect.fn("Git.splitCommit")(function* (message: string) {
+        return message.split("\\n");
+      });
+      export const isDataValue = Effect.fn("Ui.isDataValue")(function* (value: string) {
+        return value.startsWith("data:");
+      });
+      export const isDataUrl = Effect.fnUntraced(function* (url: string) {
+        return url.startsWith("data:");
+      });
+      export const parsePayload = Effect.fn("Json.parse")(function* (raw: string) {
+        return JSON.parse(raw);
+      });
+    `,
+  );
+
+  rule.valid(
+    "isolates separate test cases in it() / it.effect() blocks from each other",
+    `
+      import * as Effect from "effect/Effect";
+      import { describe, it } from "@effect/vitest";
+      describe("unrelated tests", () => {
+        it("splits commit lines", () => {
+          return "a\\nb".split("\\n");
+        });
+        it("parses JSON", () => {
+          return JSON.parse("{}");
+        });
+        it.effect("checks data prefix", () =>
+          Effect.sync(() => {
+            const value = "data:image/png";
+            return value.startsWith("data:");
+          }),
+        );
+      });
+    `,
+  );
+
+  rule.valid(
+    "allows canonical Sse.decode() alongside a separate Effect.fn that splits stderr lines",
+    `
+      import * as Effect from "effect/Effect";
+      import * as Stream from "effect/Stream";
+      import * as Sse from "effect/encoding/Sse";
+      export const readSse = Effect.fn("Client.readSse")(function* (
+        contentType: string,
+        stream: Stream.Stream<Uint8Array>,
+      ) {
+        if (contentType.includes("text/event-stream")) {
+          return stream.pipe(Stream.decodeText(), Stream.pipeThroughChannel(Sse.decode()));
+        }
+        return stream;
+      });
+      export const readStderr = Effect.fn("Process.readStderr")(function* (stderr: string) {
+        return stderr.split("\\n");
+      });
+    `,
+  );
+
+  rule.valid(
+    "allows request Accept header negotiation and pass-through proxy header checks without body parsing",
+    `
+      export function negotiate(request: { headers: { accept?: string } }, rawBody: string) {
+        const wantsSse = request.headers.accept?.includes("text/event-stream") ?? false;
+        return { wantsSse, parsed: JSON.parse(rawBody) };
+      }
+      export function negotiateHeadersGet(headers: Headers) {
+        return headers.get("accept")?.includes("text/event-stream") ?? false;
+      }
+      export function proxyHeaders(contentType: string, out: Headers) {
+        if (contentType.includes("text/event-stream")) {
+          out.set("cache-control", "no-transform");
+        }
       }
     `,
   );
@@ -354,6 +593,16 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
+    "reports new RegExp wrapping a const RegExp literal",
+    `
+      const NEWLINE = /\\r?\\n/;
+      export function parseWrappedConstRegex(body: string) {
+        return body.split(new RegExp(NEWLINE, "g")).filter((line) => line.startsWith("data: "));
+      }
+    `,
+  );
+
+  rule.invalid(
     "reports RegExp() call without new using cooked newline characters",
     `
       export function parseRegExpCallNewline(body: string) {
@@ -363,10 +612,14 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
-    "reports new RegExp('text/event-stream') outside canonical SSE modules",
+    "reports new RegExp('text/event-stream') helper called from a body parser outside canonical SSE modules",
     `
-      export function isEventStream(contentType: string) {
+      function isEventStream(contentType: string) {
         return new RegExp("text/event-stream", "i").test(contentType);
+      }
+      export function readBody(contentType: string, body: string) {
+        if (isEventStream(contentType)) return body;
+        return JSON.parse(body);
       }
     `,
   );
@@ -434,6 +687,23 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
     `,
   );
 
+  rule.valid(
+    "allows RFC 2397 data-URI redaction regexes called from line-splitting helpers",
+    `
+      const withoutDataPayload = (url: string): string => {
+        const value = url.trim();
+        const parsed = /^data:([^,;]*)/i.exec(value);
+        if (!parsed) return url;
+        return \`data:\${parsed[1] ?? ""},…\`;
+      };
+      export const withoutTreeDataPayloads = (tree: string) =>
+        tree
+          .split("\\n")
+          .map((line) => withoutDataPayload(line))
+          .join("\\n");
+    `,
+  );
+
   rule.invalid(
     "reports module-level newline .split combined with startsWith('data:')",
     `
@@ -485,107 +755,103 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
     `,
   );
 
-  it.layer(NodeServices.layer)(
-    "allows configured allowlisted files under oxlint overrides on the current platform",
-    (it) => {
-      it.effect("passes on allowlisted paths and still reports non-allowlisted paths", () =>
-        Effect.scoped(
-          Effect.gen(function* () {
-            const fs = yield* FileSystem.FileSystem;
-            const path = yield* Path.Path;
-            const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-            const repoRoot = path.join(import.meta.dirname, "..", "..");
-            const oxlintBin = path.join(path.dirname(oxlintPackageJsonPath), "bin", "oxlint");
-            const pluginPath = path.join(repoRoot, "oxlint-plugin-t3code", "index.ts");
-            const tempDir = yield* fs.realPath(
-              yield* fs.makeTempDirectoryScoped({
-                prefix: "t3code-sse-allowlist-",
-              }),
-            );
-            const configPath = path.join(tempDir, ".oxlintrc.json");
-            yield* fs.writeFileString(
-              configPath,
-              yield* encodeJson({
-                jsPlugins: [{ name: "t3code", specifier: pluginPath }],
-                rules: { "t3code/no-adhoc-sse-or-mcp-framing": "error" },
-                overrides: [
-                  {
-                    files: [
-                      "packages/shared/src/mcpResponsePayloads.ts",
-                      "packages/source-control-tanstack-source/src/server/tanStackSourceEvents.ts",
-                      "packages/provider-pi/src/server/mcpExtensionSource.ts",
-                      "oxlint-plugin-t3code/rules/no-adhoc-sse-or-mcp-framing{,.test}.ts",
-                    ],
-                    rules: { "t3code/no-adhoc-sse-or-mcp-framing": "off" },
-                  },
-                ],
-              }),
-            );
-            const violatingSource =
-              'export const parse = (body: string) => body.split("\\n").filter((line) => line.startsWith("data:"));\n';
-            const allowlisted = [
-              path.join("packages", "shared", "src", "mcpResponsePayloads.ts"),
-              path.join(
-                "packages",
-                "source-control-tanstack-source",
-                "src",
-                "server",
-                "tanStackSourceEvents.ts",
-              ),
-              path.join("packages", "provider-pi", "src", "server", "mcpExtensionSource.ts"),
-              path.join("oxlint-plugin-t3code", "rules", "no-adhoc-sse-or-mcp-framing.ts"),
-              path.join("oxlint-plugin-t3code", "rules", "no-adhoc-sse-or-mcp-framing.test.ts"),
-            ];
-            const disallowed = path.join("packages", "shared", "src", "unauthorizedSse.ts");
-            for (const relative of [...allowlisted, disallowed]) {
-              const target = path.join(tempDir, relative);
-              yield* fs.makeDirectory(path.dirname(target), { recursive: true });
-              yield* fs.writeFileString(target, violatingSource);
-            }
-            const collect = <E>(stream: Stream.Stream<Uint8Array, E>): Effect.Effect<string, E> =>
-              stream.pipe(
-                Stream.decodeText(),
-                Stream.runFold(
-                  () => "",
-                  (acc, chunk) => acc + chunk,
-                ),
-              );
-            const runOxlint = (files: ReadonlyArray<string>) =>
+  describe("configured allowlist (shared with vite.config.ts)", () => {
+    const allowlistOverrides = [
+      {
+        files: [...NO_ADHOC_SSE_OR_MCP_FRAMING_ALLOWLIST],
+        rules: { "t3code/no-adhoc-sse-or-mcp-framing": "off" },
+      },
+    ];
+
+    const itWithNode = createOxlintRuleHarness("t3code/no-adhoc-sse-or-mcp-framing", {
+      overrides: allowlistOverrides,
+    });
+
+    it.layer(NodeServices.layer)(
+      "every real allowlist entry is necessary and suppressed while non-allowlisted paths fail",
+      (it) => {
+        it.effect(
+          "proves each real allowlist file triggers without overrides and passes with them",
+          () =>
+            Effect.scoped(
               Effect.gen(function* () {
-                const child = yield* spawner.spawn(
-                  ChildProcess.make(
-                    process.execPath,
-                    [oxlintBin, "--config", configPath, ...files],
-                    { cwd: tempDir },
-                  ),
-                );
-                const [stdout, stderr, exitCode] = yield* Effect.all(
-                  [
-                    collect(child.stdout),
-                    collect(child.stderr),
-                    child.exitCode.pipe(Effect.map(Number)),
-                  ],
-                  { concurrency: "unbounded" },
-                );
-                return { stdout, stderr, exitCode };
-              });
+                const fs = yield* FileSystem.FileSystem;
+                const path = yield* Path.Path;
+                const repoRoot = path.join(import.meta.dirname, "..", "..");
 
-            const allowedResult = yield* runOxlint(allowlisted);
-            assert.strictEqual(
-              allowedResult.exitCode,
-              0,
-              `Allowlist check failed:\n${allowedResult.stdout}\n${allowedResult.stderr}`,
-            );
+                // Prove the canonical shared decoder needs no allowlist entry.
+                const canonicalCheck = yield* rule.runFiles(
+                  ["packages/shared/src/mcpResponsePayloads.ts"],
+                  { cwd: repoRoot },
+                );
+                assert.strictEqual(
+                  canonicalCheck.exitCode,
+                  0,
+                  `Canonical shared decoder should pass without overrides:\n${canonicalCheck.stdout}\n${canonicalCheck.stderr}`,
+                );
 
-            const disallowedResult = yield* runOxlint([disallowed]);
-            assert.notStrictEqual(disallowedResult.exitCode, 0);
-            assert.match(
-              `${disallowedResult.stdout}\n${disallowedResult.stderr}`,
-              /t3code\(no-adhoc-sse-or-mcp-framing\)/,
-            );
-          }),
-        ),
-      );
-    },
-  );
+                // Prove every real file in NO_ADHOC_SSE_OR_MCP_FRAMING_ALLOWLIST actually triggers
+                // the rule without overrides (no dead allowlist entries).
+                for (const entry of NO_ADHOC_SSE_OR_MCP_FRAMING_ALLOWLIST) {
+                  const withoutOverride = yield* rule.runFiles([entry], { cwd: repoRoot });
+                  assert.notStrictEqual(
+                    withoutOverride.exitCode,
+                    0,
+                    `Dead allowlist entry "${entry}": passed even without override.`,
+                  );
+                  assert.match(
+                    `${withoutOverride.stdout}\n${withoutOverride.stderr}`,
+                    /t3code\(no-adhoc-sse-or-mcp-framing\)/,
+                  );
+                }
+
+                // Mirror the allowlisted real files into a temp root beside the generated
+                // config (never writing temp config into the checkout), and prove the real
+                // override list suppresses every allowlisted path on the current platform
+                // while still reporting a non-allowlisted violating file.
+                const tempDir = yield* fs.realPath(
+                  yield* fs.makeTempDirectoryScoped({ prefix: "t3code-sse-allowlist-" }),
+                );
+                const mirroredEntries: Array<string> = [];
+                for (const entry of NO_ADHOC_SSE_OR_MCP_FRAMING_ALLOWLIST) {
+                  const osRelative = path.join(...entry.split("/"));
+                  const sourceText = yield* fs.readFileString(path.join(repoRoot, osRelative));
+                  const targetPath = path.join(tempDir, osRelative);
+                  yield* fs.makeDirectory(path.dirname(targetPath), { recursive: true });
+                  yield* fs.writeFileString(targetPath, sourceText);
+                  mirroredEntries.push(osRelative);
+                }
+
+                const withOverride = yield* itWithNode.runFiles(mirroredEntries, {
+                  cwd: tempDir,
+                  configDir: tempDir,
+                });
+                assert.strictEqual(
+                  withOverride.exitCode,
+                  0,
+                  `Allowlist override failed:\n${withOverride.stdout}\n${withOverride.stderr}`,
+                );
+
+                const violatingSource =
+                  'export const parse = (body: string) => body.split("\\n").filter((line) => line.startsWith("data:"));\n';
+                const disallowed = path.join("packages", "shared", "src", "unauthorizedSse.ts");
+                const disallowedPath = path.join(tempDir, disallowed);
+                yield* fs.makeDirectory(path.dirname(disallowedPath), { recursive: true });
+                yield* fs.writeFileString(disallowedPath, violatingSource);
+
+                const disallowedResult = yield* itWithNode.runFiles([disallowed], {
+                  cwd: tempDir,
+                  configDir: tempDir,
+                });
+                assert.notStrictEqual(disallowedResult.exitCode, 0);
+                assert.match(
+                  `${disallowedResult.stdout}\n${disallowedResult.stderr}`,
+                  /t3code\(no-adhoc-sse-or-mcp-framing\)/,
+                );
+              }),
+            ),
+        );
+      },
+    );
+  });
 });

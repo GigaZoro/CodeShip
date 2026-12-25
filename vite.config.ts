@@ -2,6 +2,7 @@ import "vite-plus/test/config";
 import { defineConfig } from "vite-plus";
 import * as NodeURL from "node:url";
 import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
+import { NO_ADHOC_SSE_OR_MCP_FRAMING_ALLOWLIST } from "./oxlint-plugin-t3code/allowlists.ts";
 import { cachedTestTasks, repositoryCheckTasks } from "./scripts/lib/cached-tests.ts";
 import { TEST_MAX_WORKERS } from "./scripts/lib/test-workers.ts";
 
@@ -507,15 +508,10 @@ export default defineConfig({
         },
       },
       {
-        // Canonical shared MCP SSE decoder, TanStack Source's id-only cursor frames (which
-        // effect/encoding/Sse drops without recording), provider-pi's standalone extension
-        // template (covered by the differential conformance suite), and the rule's own files.
-        files: [
-          "packages/shared/src/mcpResponsePayloads.ts",
-          "packages/source-control-tanstack-source/src/server/tanStackSourceEvents.ts",
-          "packages/provider-pi/src/server/mcpExtensionSource.ts",
-          "oxlint-plugin-t3code/rules/no-adhoc-sse-or-mcp-framing{,.test}.ts",
-        ],
+        // TanStack Source's id-only cursor frames (which effect/encoding/Sse drops without
+        // recording), provider-pi's standalone extension template (covered by the differential
+        // conformance suite), and the rule's own test file.
+        files: [...NO_ADHOC_SSE_OR_MCP_FRAMING_ALLOWLIST],
         rules: { "t3code/no-adhoc-sse-or-mcp-framing": "off" },
       },
       {

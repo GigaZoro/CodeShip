@@ -39,6 +39,11 @@ class OxlintFixtureExpectedFailure extends Schema.TaggedError<OxlintFixtureExpec
 
 const encodeOxlintConfig = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
 
+interface OxlintOverride {
+  readonly files: ReadonlyArray<string>;
+  readonly rules: Readonly<Record<string, unknown>>;
+}
+
 interface RuleHarness {
   readonly run: (
     source: string,
@@ -54,6 +59,18 @@ interface RuleHarness {
     OxlintFixtureExpectedFailure | PlatformError.PlatformError | Schema.SchemaError,
     NodeServices.NodeServices
   >;
+  readonly runFiles: (
+    files: ReadonlyArray<string>,
+    runOptions?: {
+      readonly cwd?: string;
+      readonly configDir?: string;
+      readonly overrides?: ReadonlyArray<OxlintOverride>;
+    },
+  ) => Effect.Effect<
+    { readonly exitCode: number; readonly stdout: string; readonly stderr: string },
+    PlatformError.PlatformError | Schema.SchemaError,
+    NodeServices.NodeServices
+  >;
   readonly valid: (name: string, source: string) => void;
   readonly invalid: (name: string, source: string, assertion?: (output: string) => void) => void;
 }
@@ -61,6 +78,7 @@ interface RuleHarness {
 interface RuleHarnessOptions {
   readonly filename?: string;
   readonly ruleOptions?: ReadonlyArray<unknown>;
+  readonly overrides?: ReadonlyArray<OxlintOverride>;
 }
 
 const collectStreamAsString = <E>(stream: Stream.Stream<Uint8Array, E>): Effect.Effect<string, E> =>
@@ -97,34 +115,60 @@ export const createOxlintRuleHarness = (
     pluginName && shortRuleName ? `${pluginName}\\(${shortRuleName}\\)` : ruleName;
   const test = it.layer(NodeServices.layer);
 
-  const run: RuleHarness["run"] = Effect.fnUntraced(function* (source: string) {
+  const runFiles: RuleHarness["runFiles"] = Effect.fnUntraced(function* (
+    files: ReadonlyArray<string>,
+    runOptions?: {
+      readonly cwd?: string;
+      readonly configDir?: string;
+      readonly overrides?: ReadonlyArray<OxlintOverride>;
+    },
+  ) {
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const fixtureDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-oxlint-" });
-    const configPath = path.join(fixtureDir, ".oxlintrc.json");
-    const sourcePath = path.join(fixtureDir, options.filename ?? "fixture.ts");
+    const configDir =
+      runOptions?.configDir ??
+      (yield* fs.makeTempDirectoryScoped({ prefix: "t3code-oxlint-cfg-" }));
+    const configPath = path.join(configDir, ".oxlintrc.t3code-test.json");
     const repoRoot = path.join(import.meta.dirname, "..", "..");
     const oxlintBin = path.join(path.dirname(oxlintPackageJsonPath), "bin", "oxlint");
     const pluginPath = path.join(repoRoot, "oxlint-plugin-t3code", "index.ts");
+    const effectiveOverrides = runOptions?.overrides ?? options.overrides;
+
+    if (runOptions?.configDir !== undefined) {
+      yield* Effect.addFinalizer(() => fs.remove(configPath, { force: true }).pipe(Effect.ignore));
+    }
 
     yield* fs.writeFileString(
       configPath,
       yield* encodeOxlintConfig({
         jsPlugins: [{ name: "t3code", specifier: pluginPath }],
         rules: { [ruleName]: ["error", ...(options.ruleOptions ?? [])] },
+        ...(effectiveOverrides !== undefined && effectiveOverrides.length > 0
+          ? { overrides: effectiveOverrides }
+          : {}),
       }),
     );
-    yield* fs.makeDirectory(path.dirname(sourcePath), { recursive: true });
-    yield* fs.writeFileString(sourcePath, source);
 
     // Run through the current Node binary: oxlint's bin is an extensionless
     // shebang script, which Windows cannot spawn directly and which would
     // otherwise pick up whatever node is first on PATH.
-    const output = yield* spawnAndCollectOutput(
-      ChildProcess.make(process.execPath, [oxlintBin, "--config", configPath, sourcePath], {
-        cwd: repoRoot,
+    return yield* spawnAndCollectOutput(
+      ChildProcess.make(process.execPath, [oxlintBin, "--config", configPath, ...files], {
+        cwd: runOptions?.cwd ?? repoRoot,
       }),
     );
+  }, Effect.scoped);
+
+  const run: RuleHarness["run"] = Effect.fnUntraced(function* (source: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const fixtureDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-oxlint-" });
+    const sourcePath = path.join(fixtureDir, options.filename ?? "fixture.ts");
+
+    yield* fs.makeDirectory(path.dirname(sourcePath), { recursive: true });
+    yield* fs.writeFileString(sourcePath, source);
+
+    const output = yield* runFiles([sourcePath], { cwd: fixtureDir, configDir: fixtureDir });
 
     if (output.exitCode !== 0) {
       return yield* new OxlintFixtureFailure({
@@ -153,6 +197,7 @@ export const createOxlintRuleHarness = (
   return {
     run,
     runAndExpectFailure,
+    runFiles,
     valid(name, source) {
       test(name, (it) => {
         it.effect("passes", () => run(source));
