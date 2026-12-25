@@ -914,7 +914,8 @@ describe("command-line scripts", () => {
         ),
         HOME: sandbox,
         USERPROFILE: sandbox,
-        ...(file === gateReporter ? { T3CODE_HOME: sandbox, PATH: sandbox } : {}),
+        // The installed t3 names the developer's data folder itself, so a report sent through it leaves the sandbox.
+        T3CODE_CLI_PATH: NodePath.join(sandbox, "no-t3"),
         GIT_CEILING_DIRECTORIES: empty,
       };
       const path = commandPath(file, sandbox);
@@ -934,6 +935,10 @@ describe("command-line scripts", () => {
         },
       );
       expectRefusal(result, status, diagnostic);
+      expect(
+        NodeFS.existsSync(NodePath.join(sandbox, ".t3", "userdata", "gate-reports")),
+        "a refused argument was reported as a failed operation",
+      ).toBe(false);
     });
   });
 });

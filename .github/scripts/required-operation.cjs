@@ -62,7 +62,8 @@ function reportRequiredOutcome(
   if (exitCode === 0 || outcome === "rebased" || outcome === "orphaned" || insideLanding) return;
   const command = stage === "landing" && process.env.T3CODE_COMMAND_ATTEMPT;
   const tracked = command && /^[0-9a-f]{64}$/.test(command);
-  if (outcome === "conflict" && !tracked) return;
+  // The caller reads both on the spot. A tracked command still needs its report: the runner records one without it.
+  if ((outcome === "conflict" || outcome === "usage") && !tracked) return;
   const report = {
     attemptId: tracked
       ? (outcome === "conflict" ? "landing-conflict:" : "landing:") + command

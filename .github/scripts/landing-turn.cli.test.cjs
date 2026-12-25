@@ -539,6 +539,38 @@ function isolatedGateQueue(t) {
   return { folder: path.join(home, "userdata", "gate-reports"), errors };
 }
 
+test("a mistyped landing is reported only when a tracked command ran it", async (t) => {
+  const { reportRequiredOutcome } = require("./required-operation.cjs");
+  const { folder } = isolatedGateQueue(t);
+  t.mock.method(console, "error", () => {});
+  const sent = [];
+  const send = (_cmd, _args, options) => {
+    sent.push(JSON.parse(options.input));
+    return { status: 0 };
+  };
+  for (const argv of [
+    ["land", "--typo"],
+    ["land-rebased", "--typo"],
+  ]) {
+    let outcome;
+    const code = await main(argv, { terminalOutcome: (status) => (outcome = status) });
+    reportRequiredOutcome("landing", code, send, { outcome });
+    assert.equal(code, 2);
+  }
+  assert.deepEqual(sent, []);
+  assert.equal(fs.existsSync(folder), false);
+
+  // The runner records a tracked landing that ends without its report as a missing one.
+  const command = "c".repeat(64);
+  process.env.T3CODE_COMMAND_ATTEMPT = command;
+  t.after(() => delete process.env.T3CODE_COMMAND_ATTEMPT);
+  reportRequiredOutcome("landing", 2, send, { outcome: "usage" });
+  assert.deepEqual(
+    sent.map((report) => [report.attemptId, report.code]),
+    [["landing:" + command, "exit_2"]],
+  );
+});
+
 test("a missing CLI leaves the original gate report for the server without rerunning the gate", (t) => {
   const { reportRequiredOutcome } = require("./required-operation.cjs");
   const { folder, errors } = isolatedGateQueue(t);

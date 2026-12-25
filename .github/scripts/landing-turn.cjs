@@ -7984,6 +7984,7 @@ async function main(
   if (command === "land" || command === "land-rebased") {
     const parsed = parseLandArgs(command, rest);
     if (!parsed) {
+      terminalOutcome?.("usage");
       console.error(USAGE);
       return 2;
     }
