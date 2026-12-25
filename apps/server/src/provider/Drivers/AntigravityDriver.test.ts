@@ -1,3 +1,5 @@
+import * as NodeSqlite from "node:sqlite";
+
 import {
   EnvironmentId,
   MessageId,
@@ -1380,6 +1382,45 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       getUserInfoCalls: () => userInfoCalls,
     };
   };
+
+  it.effect("closes the session databases a stopped runtime left open", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const instanceId = ProviderInstanceId.make("agy-session-databases-test");
+      const directories = yield* resolveAntigravityInstanceDirectories(config.stateDir, instanceId);
+      const conversations = path.join(directories.profile, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const database = path.join(conversations, "f1f77bcf-86cd-4994-9cf9-91e5b8c4f2aa.db");
+      const live = new NodeSqlite.DatabaseSync(`${database}.live`);
+      live.exec("PRAGMA journal_mode = WAL; CREATE TABLE steps (text TEXT)");
+      yield* fs.copyFile(`${database}.live`, database);
+      yield* fs.copyFile(`${database}.live-wal`, `${database}-wal`);
+      live.close();
+      yield* fs.utimes(`${database}-wal`, 0, 0);
+
+      yield* AntigravityDriver.create({
+        instanceId,
+        displayName: "Session databases",
+        enabled: false,
+        config: AntigravityDriver.defaultConfig(),
+        environment: [],
+      }).pipe(
+        Effect.provideService(
+          AntigravityInstallation.AntigravityInstallation,
+          yield* makeManagedAntigravityInstallation(yield* fs.makeTempDirectoryScoped()),
+        ),
+      );
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* fs.exists(`${database}-wal`)).toBe(true);
+      yield* TestClock.adjust("2 hours");
+      for (let wait = 0; wait < 1_000 && (yield* fs.exists(`${database}-wal`)); wait++) {
+        yield* TestClock.adjust("1 minute");
+      }
+      expect(yield* fs.exists(`${database}-wal`)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
 
   it.effect(
     "removes a timed-out usage runtime's temporary directory and allows a manual retry during backoff",

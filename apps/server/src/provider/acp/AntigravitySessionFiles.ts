@@ -2,14 +2,20 @@
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Clock from "effect/Clock";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import { protoFields } from "./AntigravityChildWork.ts";
 import { antigravityManagedPath, antigravityProfileRoot } from "./AntigravityProfilePaths.ts";
+
+const LOG_SUFFIX = "-wal";
 
 const isNativeSessionId = Schema.is(Schema.String.check(Schema.isUUID(4)));
 const decodeSessionMetadata = Schema.decodeEffect(
@@ -190,6 +196,70 @@ export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySession
     });
   },
   Effect.catch(() => Effect.logWarning("Could not remove temporary Antigravity session files.")),
+);
+
+/** Longer than a running session goes without writing, so its own writes are never held up. */
+const SESSION_LOG_IDLE = Duration.hours(1);
+
+/**
+ * The runtime ends by a signal, so SQLite never closes its session databases: each keeps a
+ * write-ahead log of up to 32 MB beside a database a tenth of that size, gigabytes in all.
+ * Opening and closing one moves the log into the database and removes it. SQLite's own locks keep
+ * this safe beside a process that still has the database open.
+ */
+export const closeAntigravitySessionDatabases = Effect.fn("closeAntigravitySessionDatabases")(
+  function* (profileDirectory: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const conversations = ["antigravity-acp", "conversations"];
+    const root = yield* Effect.promise(() => antigravityProfileRoot(profileDirectory));
+    if (root === undefined) return;
+    const directory = yield* Effect.promise(() =>
+      antigravityManagedPath(root, conversations, "directory"),
+    );
+    if (directory === undefined) return;
+    const now = yield* Clock.currentTimeMillis;
+    let closed = 0;
+    let freedBytes = 0;
+    const failures: Array<unknown> = [];
+    for (const name of yield* fs.readDirectory(directory.path)) {
+      if (!name.endsWith(LOG_SUFFIX)) continue;
+      const databaseName = name.slice(0, -LOG_SUFFIX.length);
+      const [log, database] = yield* Effect.promise(() =>
+        Promise.all([
+          antigravityManagedPath(root, [...conversations, name], "file"),
+          antigravityManagedPath(root, [...conversations, databaseName], "file"),
+        ]),
+      );
+      if (log === undefined || database === undefined) continue;
+      if (now - log.info.mtimeMs < Duration.toMillis(SESSION_LOG_IDLE)) continue;
+      // A session deleted since it was listed must stay deleted, so this never creates a database.
+      const existing = NodeURL.pathToFileURL(database.path);
+      existing.searchParams.set("mode", "rw");
+      yield* SqlClient.SqlClient.use((sql) => sql`PRAGMA wal_checkpoint(TRUNCATE)`).pipe(
+        Effect.provide(NodeSqliteClient.layer({ filename: existing.href, writerWorker: true })),
+        Effect.map(() => {
+          closed++;
+          freedBytes += log.info.size;
+        }),
+        Effect.catch((error) => Effect.sync(() => failures.push(error))),
+      );
+    }
+    if (closed > 0) {
+      yield* Effect.logInfo("Closed Antigravity session databases a stopped process left open.", {
+        closed,
+        freedBytes,
+      });
+    }
+    if (failures.length > 0) {
+      yield* Effect.logWarning("Could not close some Antigravity session databases.", {
+        failed: failures.length,
+        firstCause: failures[0],
+      });
+    }
+  },
+  Effect.catch((error) =>
+    Effect.logWarning("Could not read Antigravity's session databases.", error),
+  ),
 );
 
 const warnRuntimeTempLeftovers = Effect.logWarning(
