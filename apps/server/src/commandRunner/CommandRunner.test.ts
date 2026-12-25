@@ -5743,6 +5743,15 @@ const windowsFixture = Effect.gen(function* () {
   return { ...fixture, state: fixture, layer };
 });
 
+/** How long a server holds the timeout of a command it adopts near or past its deadline. */
+const IDENTITY_HOLD_MS = 120_000;
+
+/** Waits until a server reads a command file of this name. */
+const nextRead = (fixture: { readonly reads: Queue.Dequeue<string> }, name: string) =>
+  Queue.take(fixture.reads).pipe(
+    Effect.repeat({ until: (file) => NodePath.basename(file) === name }),
+  );
+
 it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it) => {
   it.effect(
     "does not blame executable policy for an unrelated nonzero Windows launcher result",
@@ -6389,7 +6398,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         yield* withServer(() =>
           Effect.gen(function* () {
             yield* Queue.take(fixture.probes);
-            if (reason === "deadline") fixture.state.now += 60_000;
+            if (reason === "deadline") fixture.state.now += IDENTITY_HOLD_MS;
             else
               yield* Orchestrator.OrchestratorV2.pipe(
                 Effect.flatMap((orchestrator) =>
@@ -7397,7 +7406,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         yield* withServer(() =>
           Effect.gen(function* () {
             yield* Queue.take(fixture.probes);
-            if (reason === "deadline") fixture.state.now += 60_000;
+            if (reason === "deadline") fixture.state.now += IDENTITY_HOLD_MS;
             else
               yield* Orchestrator.OrchestratorV2.pipe(
                 Effect.flatMap((orchestrator) =>
@@ -7826,7 +7835,7 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
       yield* withServer(() =>
         Effect.gen(function* () {
           yield* Queue.take(fixture.probes);
-          fixture.state.now += 119_999;
+          fixture.state.now += IDENTITY_HOLD_MS - 1;
           // The first probe after these may have begun before the clock moved; the next one did not.
           yield* Queue.clear(fixture.probes);
           yield* Queue.take(fixture.probes);
@@ -7889,14 +7898,105 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
         runner.run(callerOf(chat.threadId), keyed({ command: "echo long", timeoutMinutes: 1 })),
       ).pipe(Effect.provide(fixture.layer));
       fixture.state.now += 3_600_000;
-      yield* withServer(() => nextWake(chat.threadId)).pipe(Effect.provide(fixture.layer));
+      const entry = fixture.processes.get(2147483000)!;
+      const release = yield* Deferred.make<void>();
+      fixture.state.beforeProbe = Deferred.await(release);
+      yield* withServer(() =>
+        Effect.gen(function* () {
+          yield* Queue.take(fixture.probes);
+          assert.equal((yield* commandRow(taskId))?.status, "running");
+          assert.isTrue(entry.alive);
+          yield* Deferred.succeed(release, undefined);
+          yield* nextWake(chat.threadId);
+        }),
+      ).pipe(Effect.provide(fixture.layer));
       assert.equal((yield* commandRow(taskId))?.status, "timed_out");
       assert.match(
         (yield* taskOf(chat.threadId, taskId))?.result ?? "",
         /^Timed out and was stopped after 1h\./,
       );
-      assert.isFalse(fixture.processes.get(2147483000)!.alive);
+      assert.isFalse(entry.alive);
     }),
+  );
+
+  it.effect("keeps the result of an overdue command that finishes during its identity check", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("launch-overdue-finishing");
+      const fixture = yield* windowsFixture;
+      const { taskId, logPath } = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command: "echo late", timeoutMinutes: 1 })),
+      ).pipe(Effect.provide(fixture.layer));
+      fixture.state.now += 3_600_000;
+      fixture.state.beforeProbe = Effect.sync(() =>
+        NodeFS.writeFileSync(NodePath.join(NodePath.dirname(logPath), "exit-status"), "0"),
+      );
+      yield* withServer(() => nextWake(chat.threadId)).pipe(Effect.provide(fixture.layer));
+      const row = yield* commandRow(taskId);
+      assert.equal(row?.status, "exited");
+      assert.equal(row?.exit_code, 0);
+      assert.equal((yield* taskOf(chat.threadId, taskId))?.status, "completed");
+      assert.isAbove(fixture.state.probeCalls, 0);
+      assert.equal(fixture.state.kills, 0);
+    }),
+  );
+
+  it.effect("reports a dead command as lost when its deadline passes before its first check", () =>
+    Effect.gen(function* () {
+      const chat = yield* liveChat("launch-overdue-adopting");
+      const fixture = yield* windowsFixture;
+      const { taskId } = yield* withServer((runner) =>
+        runner.run(callerOf(chat.threadId), keyed({ command: "echo cut", timeoutMinutes: 1 })),
+      ).pipe(Effect.provide(fixture.layer));
+      fixture.processes.get(2147483000)!.alive = false;
+      fixture.state.now += 59_999;
+      fixture.state.failRead = "exit-status";
+      yield* Queue.clear(fixture.reads);
+      yield* withServer(() =>
+        Effect.gen(function* () {
+          yield* nextRead(fixture, "exit-status");
+          fixture.state.failRead = "";
+          fixture.state.now += 1;
+          yield* nextWake(chat.threadId);
+        }),
+      ).pipe(Effect.provide(fixture.layer));
+      const row = yield* commandRow(taskId);
+      assert.equal(row?.status, "lost");
+      assert.equal(row?.lost_reason, "gone");
+    }),
+  );
+
+  it.effect.each(["pid-reused", "rebooted"] as const)(
+    "ends an overdue command known to be gone (%s) though its exit status stays unreadable",
+    (reason) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(`launch-overdue-unreadable-${reason}`);
+        const fixture = yield* windowsFixture;
+        const { taskId } = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: "echo cut", timeoutMinutes: 1 })),
+        ).pipe(Effect.provide(fixture.layer));
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`UPDATE command_runs SET lost_reason = ${reason} WHERE task_id = ${taskId}`;
+        fixture.state.now += 3_600_000;
+        fixture.state.failRead = "exit-status";
+        yield* Queue.clear(fixture.reads);
+        const delivered = yield* Deferred.make<void>();
+        yield* withServer(() =>
+          Effect.gen(function* () {
+            yield* nextRead(fixture, "exit-status");
+            assert.equal((yield* commandRow(taskId))?.status, "running");
+            fixture.state.now += IDENTITY_HOLD_MS;
+            yield* Deferred.await(delivered);
+          }),
+        ).pipe(
+          Effect.provideService(Statement.CurrentTransformer, observeDelivery(taskId, delivered)),
+          Effect.provide(fixture.layer),
+        );
+        const row = yield* commandRow(taskId);
+        assert.equal(row?.status, "timed_out");
+        assert.include(row?.exit_status_error ?? "", "PermissionDenied");
+        assert.equal(fixture.state.kills, 0);
+        assert.isTrue(fixture.processes.get(2147483000)!.alive);
+      }),
   );
 
   it.effect("allows new launches while a restart identity probe is held", () =>
@@ -8439,13 +8539,22 @@ it.layer(layerTest, { excludeTestServices: true })("launch reconciliation", (it)
           ),
         ).pipe(Effect.provide(fixture.layer));
         fixture.state.failRead = "exit-status";
+        yield* Queue.clear(fixture.reads);
         const delivered = yield* Deferred.make<void>();
         if (ending === "deadline") fixture.state.now += 60_000;
         else {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           yield* orchestrator.dispatch(cancellationOf(chat.threadId, result.taskId));
         }
-        yield* withServer(() => Deferred.await(delivered)).pipe(
+        yield* withServer(() =>
+          Effect.gen(function* () {
+            if (ending === "deadline") {
+              yield* nextRead(fixture, "exit-status");
+              fixture.state.now += IDENTITY_HOLD_MS;
+            }
+            yield* Deferred.await(delivered);
+          }),
+        ).pipe(
           Effect.provideService(
             Statement.CurrentTransformer,
             observeDelivery(result.taskId, delivered),
