@@ -763,13 +763,15 @@ test("dispatchWindowsCheck posts workflow_dispatch inputs, waits for the matchin
  * A fake GitHub for one landing's dispatches: `dispatches` are its answers in order, the last one repeated. Each is a
  * status, or an Error for an answer that got lost, and `created` says after which dispatch GitHub has the run.
  * `listings` are the statuses of the run listings in order, 200 once they are used up. `seconds` lists when each
- * dispatch was sent.
+ * dispatch was sent, and `bodies` what it sent.
  */
 function dispatching({ dispatches, created, listings = [] }) {
   let elapsed = 0;
   const seconds = [];
+  const bodies = [];
   return {
     seconds,
+    bodies,
     elapsed: () => elapsed / 1000,
     options: {
       repository: "example/app",
@@ -786,6 +788,7 @@ function dispatching({ dispatches, created, listings = [] }) {
         const { pathname } = new URL(url);
         if (init.method === "POST" && pathname.endsWith("/dispatches")) {
           seconds.push(elapsed / 1000);
+          bodies.push(JSON.parse(init.body));
           const answer = dispatches[Math.min(seconds.length, dispatches.length) - 1];
           if (answer instanceof Error) throw answer;
           return answer === 204
@@ -822,6 +825,13 @@ test("a dispatch GitHub fails to serve is sent again, but not while its run may 
     const result = await dispatchWindowsCheck(fake.options);
     assert.deepEqual(result, { status: "passed", url: RUN_URL }, name);
     assert.deepEqual(fake.seconds, seconds, name);
+    // A landing names no test files. GitHub refuses an input the commit's workflow does not declare.
+    const body = { ref: DISPATCH_BRANCH, inputs: { ref: COMMIT, base: "1".repeat(40) } };
+    assert.deepEqual(
+      fake.bodies,
+      seconds.map(() => body),
+      name,
+    );
   }
 });
 

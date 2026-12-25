@@ -31,6 +31,8 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 
+import { testing as landingTurn } from "../.github/scripts/landing-turn.cjs";
+
 import {
   argumentBatches,
   adjacentTests,
@@ -4434,7 +4436,7 @@ const fixtureConfig = {
 // job running these tests, such as a landing's test step limit, so its steps run the same for
 // whoever runs them and never write into that job's reports. Windows reads environment names in any
 // case, so they are left out whatever their case.
-const CALLER_SETTINGS = /^(?:CHECK_CHANGED_|T3_CI_|T3_LANDING_TURN)/iu;
+const CALLER_SETTINGS = /^(?:CHECK_CHANGED_|T3_CI_|T3_LANDING_TURN|T3_WINDOWS_CHECK_)/iu;
 const withoutCallerSettings = (from: Readonly<Record<string, string>>) =>
   Object.fromEntries(Object.entries(from).filter(([name]) => !CALLER_SETTINGS.test(name)));
 
@@ -5255,7 +5257,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     import { fileURLToPath, pathToFileURL } from 'node:url';
     const args = process.argv.slice(2);
     // Windows gives a finished step's pid to the next process at once, so a pid-named record could be replaced.
-    const settings = Object.fromEntries(Object.entries(process.env).filter(([name]) => /^(?:CHECK_CHANGED_|T3_LANDING_TURN)/i.test(name)));
+    const settings = Object.fromEntries(Object.entries(process.env).filter(([name]) => ${CALLER_SETTINGS}.test(name)));
     fs.writeFileSync(path.join(process.env.RECORDS, randomUUID() + '.json'), JSON.stringify({ args, cwd: process.cwd(), settings, workers: process.env.T3CODE_TEST_MAX_WORKERS }), { flag: 'wx' });
     const edit = args[0] === process.env.EDIT_STEP || args.includes(process.env.EDIT_STEP);
     if (edit && !args.includes('test-cache')) {
@@ -5562,13 +5564,15 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   };
 }
 
-// Its caller's check:changed and landing-turn settings, in either case, reach no step.
+// Its caller's check:changed, landing-turn and Windows job settings, in either case, reach no step.
 it("checks changed source paths through the Windows launcher with a fixed step budget", () => {
   using project = launcherFixture({
     check_changed_concurrency: "1",
     CHECK_CHANGED_BASE: "origin/main",
     t3_landing_turn: "turn",
     T3_LANDING_TURN_MAIN: "main",
+    t3_windows_check_part: "tests",
+    T3_WINDOWS_CHECK_TESTS: "scripts/check-changed.test.ts",
   });
   project.write(project.source, "export const value = 2;\n");
   project.write(".repos/vendor/index.ts", "export const vendored = 1;\n");
@@ -6025,7 +6029,7 @@ it("runs an unchanged test file a Windows job names, and records no push pass fo
     `import { it } from "vite-plus/test";\nit("passes", () => {});\n`,
   );
   project.commit("a test");
-  const named = windowsTests("packages/example/named.test.ts");
+  const named = windowsTests("packages/example/named.test.ts", "packages/example/named.test.ts");
   const result = project.run("", "", project.source, [], named);
   expect(result.status, result.stdout + result.stderr).toBe(0);
   expect(result.stdout).toContain("pass  test (1 files)");
@@ -6044,6 +6048,32 @@ it.each([
   expect(result.stderr).toContain("T3_WINDOWS_CHECK_TESTS");
   expect(result.stderr).toContain(name);
   expect(result.stdout).not.toContain("check:changed summary");
+});
+
+// A landing counts its check's pass as the whole change's.
+it.each([
+  ["tests", { CHECK_CHANGED_FAIL_FAST: "1" }],
+  ["checks", { CHECK_CHANGED_FAIL_FAST: "1" }],
+  ["1/8", { T3_LANDING_TURN: "turn" }],
+])("refuses to run only the Windows part %s for a landing", (part, landing) => {
+  using project = launcherFixture();
+  project.write("packages/example/named.test.ts", failingTest);
+  const result = project.run("", "", project.source, [], {
+    ...windowsTests("packages/example/named.test.ts"),
+    T3_WINDOWS_CHECK_PART: part,
+    ...landing,
+  });
+  expect(result.status, result.stdout + result.stderr).toBe(1);
+  expect(result.stderr).toContain("T3_WINDOWS_CHECK_PART");
+  expect(result.stdout).not.toContain("check:changed summary");
+});
+
+it("has a landing drop every setting of the run that starts it, apart from its share of the machine", () => {
+  const inherited = Object.fromEntries(RUN_SCOPED_ENV.map((name) => [name, "1"]));
+  expect(Object.keys(landingTurn.withoutManagedCheckEnv(inherited))).toEqual([
+    "CHECK_CHANGED_SLOT_BUDGET",
+    "CHECK_CHANGED_SLOT_PRIORITY",
+  ]);
 });
 
 it("fails a run whose files changed while its checks ran", () => {

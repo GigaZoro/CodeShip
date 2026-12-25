@@ -549,6 +549,14 @@ describe("upstream sync", () => {
     });
   });
 
+  // With either one the check would run part of the sync, and its pass would cover all of it.
+  it("drops an inherited Windows part from the sync check", () => {
+    const repo = fixture();
+    begin(repo.sync, START);
+    const inherited = { T3_Windows_Check_Part: "tests", T3_WINDOWS_CHECK_TESTS: "a.test.ts" };
+    expect(checkCommand(repo.sync, inherited).env).toEqual(checkCommand(repo.sync, {}).env);
+  });
+
   it("holds once three hours have passed, even when it could land", async () => {
     const repo = fixture();
     const frozen = repo.originMain();

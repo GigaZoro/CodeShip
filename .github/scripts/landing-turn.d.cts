@@ -24,3 +24,6 @@ export function releaseSyncLease(options: {
   upstream: string;
   run: string;
 }): boolean;
+export const testing: {
+  withoutManagedCheckEnv(source?: NodeJS.ProcessEnv): NodeJS.ProcessEnv;
+};

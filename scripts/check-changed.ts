@@ -2603,23 +2603,32 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   // No landing waits for the `tests` job (.github/scripts/windows-tests.cjs), whose caller wants every failure.
   const namedTests =
     shard === "tests"
-      ? (yield* Config.String("T3_WINDOWS_CHECK_TESTS").pipe(Config.withDefault("")))
-          .split("\n")
-          .map((file) => file.trim())
-          .filter((file) => file !== "")
+      ? [
+          ...new Set(
+            (yield* Config.String("T3_WINDOWS_CHECK_TESTS").pipe(Config.withDefault("")))
+              .split("\n")
+              .map((file) => file.trim())
+              .filter((file) => file !== ""),
+          ),
+        ]
       : undefined;
-  const landing =
-    (shard !== undefined && namedTests === undefined) ||
-    Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
+  const landingTurn = Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
+  const failFastSet =
+    Option.getOrElse(yield* Config.option(Config.String(CHECK_FAIL_FAST_ENV)), () => "").trim() ===
+    "1";
+  // A landing counts its check's pass as the whole change's, and a Windows part checks only some of it.
+  if (shard !== undefined && (landingTurn || failFastSet)) {
+    return yield* Effect.fail(
+      "T3_WINDOWS_CHECK_PART runs one part of the check, and a landing needs all of it. Unset it.",
+    );
+  }
+  const landing = landingTurn || (shard !== undefined && namedTests === undefined);
   const prioritySlots =
     Option.getOrElse(
       yield* Config.option(Config.String(CHECK_SLOT_PRIORITY_ENV)),
       () => "",
     ).trim() === "1";
-  const failFast =
-    landing ||
-    Option.getOrElse(yield* Config.option(Config.String(CHECK_FAIL_FAST_ENV)), () => "").trim() ===
-      "1";
+  const failFast = landing || failFastSet;
   metrics.onCheckMode(failFast ? "fail-fast" : "full");
   const promotionFile = Option.getOrUndefined(
     yield* Config.option(Config.String(CHECK_PROMOTION_FILE_ENV)),
@@ -3077,10 +3086,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     tests.add("apps/server/src/orchestration-v2/PhoneClientCompat.test.ts");
     tests.add("apps/server/src/orchestration-v2/SteeringCompletion.integration.test.ts");
   }
-  yield* requireOnDisk(tests);
+  const wantedTests = namedTests ?? [...tests];
+  yield* requireOnDisk(wantedTests);
   // A test the change deletes has nothing to run.
   const { vitestTests: selectedTests, nodeTests } = splitTests(
-    yield* Effect.filter([...(namedTests ?? tests)], isFile),
+    yield* Effect.filter(wantedTests, isFile),
   );
   const vitestTests =
     shard === undefined || namedTests !== undefined

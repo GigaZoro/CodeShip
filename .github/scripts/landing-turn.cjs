@@ -5601,8 +5601,7 @@ async function runTreeCommand(
 }
 
 /**
- * Shallow copy of `source` omitting managed check env vars (`CHECK_CHANGED_METRICS_FILE`, `CHECK_CHANGED_TEST_STEP_MAX`,
- * `CHECK_CHANGED_PROMOTION_FILE`, `T3_LANDING_TURN`, `T3_LANDING_ACTIVE_TOKEN`) under any case variant so outer
+ * Shallow copy of `source` without the settings a landing gives its own check, under any case variant, so outer
  * values never leak or collide on case-insensitive Windows envs.
  */
 function withoutManagedCheckEnv(source = process.env) {
@@ -5613,6 +5612,9 @@ function withoutManagedCheckEnv(source = process.env) {
     TEST_STEP_MAX_ENV,
     TURN_ENV,
     ACTIVE_TOKEN_ENV,
+    // With them the check runs one Windows job's part, whose pass the landing would count for the whole change.
+    "T3_WINDOWS_CHECK_PART",
+    "T3_WINDOWS_CHECK_TESTS",
     // A check or finalize command that lands a fixture must not write this landing's cleanup record.
     REMOTE_WORKER_ENV,
     REMOTE_RUN_DIR_ENV,

@@ -22,7 +22,7 @@ test("samples the newest 100 landing runs, past the pages other dispatches fill"
   // Every third run is a landing's, so 100 of them reach into the third page.
   const listed = Array.from({ length: 450 }, (_, id) => ({
     id,
-    display_title: id % 3 === 0 ? `Windows landing shards ${head}` : `Windows tests ${head}`,
+    display_title: id % 3 === 0 ? `Windows landing shards ${head}` : `Windows edited tests ${head}`,
   }));
   const read = [];
   const pages = (runs) => (page) => {
