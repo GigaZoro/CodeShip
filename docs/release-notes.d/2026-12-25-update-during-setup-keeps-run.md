@@ -1,3 +1,3 @@
-## 2026-12-25 — A chat that was still being set up when the server stopped starts again after the restart
+## 2026-12-25 — A chat that starts while the server is stopping runs after the restart
 
-- A chat whose folder or worktree was still being set up when the server stopped, for example for an automatic update, failed with "Worktree setup cancelled." although nobody cancelled it, and it stayed failed. A scheduled task that started just before the update lost its run that way. Such a chat now waits, and the restarted server sets it up again and starts it. A setup that you cancel yourself still ends as cancelled.
+- A chat that started while the server was already stopping, for example for an automatic update, was lost: it failed with "Worktree setup cancelled." although nobody cancelled it, or ended as "Server shut down", and the restarted server did not pick it up. A scheduled task that came due during an update could lose its run that way. When chats continue after an update, which is the default, the restarted server now sets such a chat up again and sends its message. A setup that you cancel yourself still ends as cancelled.

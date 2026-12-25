@@ -4454,7 +4454,9 @@ const withStoppableLaunches = <A, E>(
       memoMap,
       yield* Effect.scope,
     );
-    const launchScope = yield* Scope.make();
+    const launchScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
+      Scope.close(scope, Exit.void),
+    );
     const stoppable = yield* Layer.buildWithMemoMap(harness.layerLaunch, memoMap, launchScope);
     return yield* test({
       launches: Context.get(stoppable, ThreadLaunch.ThreadLaunchService),

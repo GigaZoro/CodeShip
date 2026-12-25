@@ -1835,15 +1835,13 @@ const make = Effect.gen(function* () {
     });
     yield* preparation.pipe(
       Effect.onError((cause) =>
-        // The next start prepares a run that shutdown cut again, but only while it is still
-        // "preparing". A person's cancel is recorded even then.
-        preparationScope.state._tag === "Closed" && !cancelledByPerson
-          ? Effect.logInfo("Server stop cut a run's workspace preparation", {
-              commandId: input.commandId,
-              threadId,
-              runId,
-              cause,
-            })
+        // The next start repeats a preparation the stopping server cut, but never one recorded as
+        // failed. A person's cancel is recorded even then.
+        preparationScope.state._tag === "Closed" && runId !== null && !cancelledByPerson
+          ? (Cause.hasInterruptsOnly(cause) ? Effect.logInfo : Effect.logWarning)(
+              "Workspace preparation ended with the server stopping",
+              { commandId: input.commandId, threadId, runId, cause },
+            )
           : failPreparedRun(
               input,
               threadId,

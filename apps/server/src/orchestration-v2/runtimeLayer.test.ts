@@ -16082,18 +16082,26 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each(
-    (["preparing", "starting", "running"] as const).flatMap((cutWhile) =>
-      (["recovery", "agent", "person"] as const).map((resumedBy) => ({ cutWhile, resumedBy })),
-    ),
+    (["preparing", "starting", "running"] as const).flatMap((cutWhile) => [
+      ...(["recovery", "agent", "person"] as const).map((resumedBy) => ({
+        cutWhile,
+        resumedBy,
+        cutBy: "a crash" as const,
+      })),
+      { cutWhile, resumedBy: "recovery" as const, cutBy: "a stop already under way" as const },
+    ]),
   )(
-    "sends a run cut while $cutWhile again after a restart, on $resumedBy, then the messages behind it",
-    ({ cutWhile, resumedBy }) =>
+    "sends a run cut while $cutWhile by $cutBy again after a restart, on $resumedBy, then the messages behind it",
+    ({ cutWhile, resumedBy, cutBy }) =>
       Effect.gen(function* () {
+        const stopping = cutBy === "a stop already under way";
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
         const eventSink = yield* EventSink.EventSinkV2;
         const outbox = yield* EffectOutbox.EffectOutboxV2;
-        const threadId = ThreadId.make(`restart-before-prompt-${cutWhile}-${resumedBy}`);
+        const threadId = ThreadId.make(
+          `restart-before-prompt-${cutWhile}-${resumedBy}${stopping ? "-stopping" : ""}`,
+        );
         const messageId = (key: string) => MessageId.make(`${threadId}:${key}`);
         yield* orchestrator.dispatch({
           type: "thread.create",
@@ -16128,10 +16136,17 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             modelSelection,
             dispatchMode,
           });
+        // The scheduler still launches after the stopping server has queued its restarts.
+        if (stopping) yield* recovery.prepareForShutdown;
         yield* send(
           "work",
           cutWhile === "preparing"
-            ? { type: "defer_start", workspaceStrategy: { type: "worktree", baseRef: "main" } }
+            ? {
+                type: "defer_start",
+                workspaceStrategy: stopping
+                  ? { type: "existing_worktree", worktreePath: process.cwd() }
+                  : { type: "worktree", baseRef: "main" },
+              }
             : { type: "start_immediately" },
         );
         const runFor = (key: string) =>
@@ -16162,6 +16177,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* send("queued", { type: "queue_after_active" });
         const queued = yield* runFor("queued");
 
+        if (stopping) yield* recovery.reconcile("shutdown");
         yield* recovery.reconcile("startup");
         const cut = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(cut.runs.find((run) => run.id === work.id)?.status, "cancelled");
