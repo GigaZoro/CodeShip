@@ -176,7 +176,11 @@ function transport(httpClient: HttpClient.HttpClient) {
   );
 }
 
-function tracker(onRequest: (variables: unknown) => void, templateRepository?: unknown) {
+function tracker(
+  onRequest: (variables: unknown) => void,
+  templateRepository?: unknown,
+  errors?: ReadonlyArray<unknown>,
+) {
   return GitHubIssueTracker.make.pipe(
     Effect.provide(
       transport(
@@ -189,7 +193,7 @@ function tracker(onRequest: (variables: unknown) => void, templateRepository?: u
           const body = statusRead
             ? JSON.stringify(NO_STATUSES)
             : templateRepository !== undefined
-              ? JSON.stringify({ data: { repository: templateRepository } })
+              ? JSON.stringify({ data: { repository: templateRepository }, errors })
               : "labelsCursor" in variables
                 ? JSON.stringify({
                     data: {
@@ -252,11 +256,21 @@ describe("GitHubIssueTracker", () => {
         url,
       });
 
-      const missing = yield* tracker((input) => requests.push(input), { issue: null });
-      expect(yield* Effect.flip(missing.getIssueLink(target))).toMatchObject({
+      const missing = yield* tracker((input) => requests.push(input), { issue: null }, [
+        {
+          type: "NOT_FOUND",
+          path: ["repository", "issue"],
+          message: "Could not resolve to an Issue with the number of 42.",
+        },
+      ]);
+      const absent = {
         reason: "not-found",
-      });
+        detail: "GitHub could not find the requested issue.",
+      };
+      expect(yield* Effect.flip(missing.getIssueLink(target))).toMatchObject(absent);
+      expect(yield* Effect.flip(missing.getIssue(target))).toMatchObject(absent);
       expect(requests).toEqual([
+        { owner: "acme", name: "web", number: 42 },
         { owner: "acme", name: "web", number: 42 },
         { owner: "acme", name: "web", number: 42 },
       ]);

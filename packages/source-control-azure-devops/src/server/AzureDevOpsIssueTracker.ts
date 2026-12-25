@@ -236,13 +236,10 @@ export const make: Effect.Effect<
   const unreadable = (operation: string, cause: unknown) =>
     refused(operation, `Azure DevOps returned an unreadable ${operation} response.`, cause);
 
-  const notFound = (operation: string) =>
-    new IssueTrackerError({
-      tracker: KIND,
-      operation,
-      reason: "not-found",
-      detail: "Azure DevOps could not find the requested work item.",
-    });
+  const notFound = (
+    operation: string,
+    detail = "Azure DevOps could not find the requested work item.",
+  ) => new IssueTrackerError({ tracker: KIND, operation, reason: "not-found", detail });
 
   const scoped = (
     operation: string,
@@ -422,7 +419,13 @@ export const make: Effect.Effect<
       // answers too; the scope names a project, and an item outside it is not this scope's.
       Effect.filterOrFail(
         (item) => item.project?.toLowerCase() === input.project.toLowerCase(),
-        () => notFound(input.operation),
+        (item) =>
+          item.project === null
+            ? notFound(input.operation)
+            : notFound(
+                input.operation,
+                `Work item ${input.number} is in the project ${JSON.stringify(item.project)}, not ${JSON.stringify(input.project)}. Its link is ${item.url}.`,
+              ),
       ),
     );
 
