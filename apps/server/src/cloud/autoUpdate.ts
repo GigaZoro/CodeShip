@@ -72,10 +72,15 @@ export const AUTO_UPDATE_IDLE_PATIENCE = Duration.hours(2);
 /**
  * A drain that has not emptied the machine by now cuts what still runs, like a user's "Update when
  * it finishes" does: it waits for background work and tool calls, and the cut turns resume.
+ * Every chat that agents or schedules start waits this long. 97% of running turns end within the
+ * hour, and the few longer ones used to hold the whole machine for three and be cut anyway.
  */
-export const AUTO_UPDATE_DRAIN_LIMIT = Duration.hours(3);
-/** Background work still listed this long after the cut no longer holds the install. */
-export const AUTO_UPDATE_CUT_GRACE = Duration.hours(1);
+export const AUTO_UPDATE_DRAIN_LIMIT = Duration.hours(1);
+/**
+ * Background work still listed this long after the cut no longer holds the install. An agent's
+ * foreground shell call runs for ten minutes at most, so it still ends by itself.
+ */
+export const AUTO_UPDATE_CUT_GRACE = Duration.minutes(15);
 /**
  * An installer that accepted the handoff stops this server within seconds. Scheduled starts stay
  * held until then; a server still running after this long lets them go again.

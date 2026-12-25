@@ -115,9 +115,11 @@ due again until the next day's time.
 
 The service waits up to two hours for a restart hold with no running turns or work, then
 [`UpdateDrain`](../../apps/server/src/cloud/updateDrain.ts) holds new scheduled starts for up to
-three more hours while existing chats finish. After that, the wait follows **Update when it
-finishes** and waits only for the listed background work and tool calls, for at most one hour so
-work that never ends cannot hold every later day. The log names the threads that may be cut;
+one more hour while existing chats finish. After that, the wait follows **Update when it
+finishes** and waits only for the listed background work and tool calls, for at most 15 minutes so
+work that never ends cannot hold every later day. Every chat that agents or schedules start waits
+this long: 97% of running turns end within an hour, and a longer hold (it was four hours) let one
+long turn stop a whole machine until morning, and then cut that turn anyway. The log names the threads that may be cut;
 they resume according to the server's restart-continuation setting. Timed and webhook runs share
 the drain admission check: accepted webhook deliveries stay in the persisted dispatch queue, and
 manual task starts remain available. A fixed-time occurrence held during the drain is recorded in
@@ -212,7 +214,7 @@ the orchestrator also enforces the drain barrier alongside scheduled starts:
   runs queue with `queueHeldByUpdateDrain: true` rather than `queueHeld`).
 - Each drain names what it holds (`DrainHolds`), and the desktop's drain links to its other
   backends carry it. The automatic update's patience drain holds only those automatic starts: it
-  lasts up to three hours, and holding a person for that long reads as a stuck chat. A message a
+  lasts up to 75 minutes, and holding a person for that long reads as a stuck chat. A message a
   person types in a client and their Retry still start, and a queued run whose head message a
   person typed starts when the queue moves. A manual update's drain, the automatic update's
   handoff and the lease after it hold those too, since the server stops within minutes. When a
