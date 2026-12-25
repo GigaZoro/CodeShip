@@ -18,8 +18,6 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import {
   OrchestratorMcpCapabilitiesResult,
-  OrchestratorMcpModelOption,
-  OrchestratorMcpProviderCapability,
   OrchestratorMcpThreadReadResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -3666,492 +3664,460 @@ it.effect(
   },
 );
 
-it.effect(
-  "orchestrator_capabilities trims recentAdmissionDecisions by default, supports view modes, keeps disabled stubs compact, and stays within the MCP envelope byte budget (AB#12633)",
-  () =>
-    Effect.gen(function* () {
-      const GIB = 1024 ** 3;
-      const projectId = ProjectId.make("project:capabilities-budget");
-      const parentThreadId = ThreadId.make("thread:capabilities-budget-parent");
-      const activeImplThreadId = ThreadId.make("thread:capabilities-budget-impl");
-      const repoKey = "github.com/gigazoro/codeship";
-      const providerCheckedAt = "2026-10-28T00:00:00.000Z";
-      const makeProvider = ({
-        instanceId,
-        driver,
-        displayName,
-        enabled = true,
-        models,
-      }: {
-        readonly instanceId: string;
-        readonly driver: string;
-        readonly displayName: string;
-        readonly enabled?: boolean;
-        readonly models: ServerProvider["models"];
-      }): ServerProvider => ({
-        instanceId: ProviderInstanceId.make(instanceId),
-        driver: ProviderDriverKind.make(driver),
-        displayName,
-        enabled,
-        installed: true,
-        version: "1.0.0",
-        status: enabled ? "ready" : "disabled",
-        auth: { status: "authenticated" },
-        checkedAt: providerCheckedAt,
-        supportedRuntimeModes: ["approval-required", "full-access"],
-        models,
-        slashCommands: [],
-        skills: [],
-      });
-      const richModels = (prefix: string): ServerProvider["models"] => [
-        {
-          slug: `${prefix}-frontier`,
-          name: `${prefix} Frontier`,
-          isCustom: false,
-          capabilities: {
-            optionDescriptors: [
-              {
-                id: "effort",
-                label: "Effort",
-                type: "select",
-                options: [
-                  { id: "low", label: "Low" },
-                  { id: "high", label: "High", isDefault: true },
-                  { id: "xhigh", label: "Extra high" },
-                ],
-              },
-            ],
-          },
-        },
-        {
-          slug: `${prefix}-fast`,
-          name: `${prefix} Fast`,
-          isCustom: false,
-          capabilities: null,
-        },
-      ];
-      const unavailableShadow = yield* buildUnavailableProviderSnapshot({
-        driverKind: "forkOnly",
-        instanceId: ProviderInstanceId.make("forkOnly_shadow"),
-        reason: "Driver 'forkOnly' is not registered in this build.",
-        checkedAt: providerCheckedAt,
-      });
-      const providers: ReadonlyArray<ServerProvider> = [
-        makeProvider({
-          instanceId: "claudeAgent",
-          driver: "claudeAgent",
-          displayName: "Claude Primary",
-          models: richModels("claude"),
-        }),
-        makeProvider({
-          instanceId: "claudeAgent_alt",
-          driver: "claudeAgent",
-          displayName: "Claude Alt",
-          models: richModels("claude"),
-        }),
-        makeProvider({
-          instanceId: "codex",
-          driver: "codex",
-          displayName: "Codex Primary",
-          models: richModels("gpt"),
-        }),
-        makeProvider({
-          instanceId: "antigravity",
-          driver: "antigravity",
-          displayName: "Antigravity",
-          models: richModels("gemini"),
-        }),
-        makeProvider({
-          instanceId: "pi",
-          driver: "pi",
-          displayName: "Pi",
-          models: richModels("pi"),
-        }),
-        makeProvider({
-          instanceId: "codex_project_off",
-          driver: "codex",
-          displayName: "Codex Project Off",
-          models: richModels("gpt"),
-        }),
-        makeProvider({
-          instanceId: "claudeAgent_disabled_1",
-          driver: "claudeAgent",
-          displayName: "Claude Disabled 1",
-          enabled: false,
-          models: richModels("claude-placeholder"),
-        }),
-        makeProvider({
-          instanceId: "claudeAgent_disabled_2",
-          driver: "claudeAgent",
-          displayName: "Claude Disabled 2",
-          enabled: false,
-          models: richModels("claude-placeholder"),
-        }),
-        makeProvider({
-          instanceId: "codex_disabled_1",
-          driver: "codex",
-          displayName: "Codex Disabled 1",
-          enabled: false,
-          models: richModels("gpt-placeholder"),
-        }),
-        makeProvider({
-          instanceId: "antigravity_disabled_1",
-          driver: "antigravity",
-          displayName: "Antigravity Disabled 1",
-          enabled: false,
-          models: richModels("gemini-placeholder"),
-        }),
-        unavailableShadow,
-      ];
-      const recentDecisions = Array.from(
-        { length: AdmissionJournal.RECENT_DECISIONS },
-        (_, index) => ({
-          time: `2026-12-25T03:${String(index).padStart(2, "0")}:00.000Z`,
-          decision: index % 2 === 0 ? "admitted" : "held",
-          reason:
-            index % 2 === 0
-              ? "repository_capacity_available"
-              : "repository_implementation_cap_reached",
-          repoKey,
-          threadId: `thread:decision-${String(index).padStart(2, "0")}`,
-          requesterThreadId: parentThreadId,
-          activeLocal: 1,
-          activeFleet: 2,
-          cap: 2,
-          effectiveSeats: 4,
-          reservedForBlockers: 0,
-          peerStates: {
-            "env-peer-alpha": "reachable",
-            "env-peer-beta": "reachable",
-          },
-          detail: `Admission decision ${index} evaluated across local and linked fleet capacity probes.`,
-        }),
-      );
-      const parked = [
-        {
-          environmentId: EnvironmentId.make("env-peer-alpha"),
-          label: "Alpha",
-          repoKey,
-          count: 1,
-          threadIds: [ThreadId.make("thread:parked-alpha")],
-          lastAnswerAgeMs: 600_000,
-        },
-      ];
-      let recentDecisionsReads = 0;
-      let activeWorkspaceReads = 0;
-      let parkedReads = 0;
-      let fleetSeatReads = 0;
+const CAPABILITIES_BUDGET_TIME = "2026-12-25T04:00:00.000Z";
+const DISABLED_ACCOUNTS = [
+  "claudeAgent_disabled_1",
+  "claudeAgent_disabled_2",
+  "codex_disabled_1",
+  "antigravity_disabled_1",
+];
 
-      // Pre-change peer schema: omits generatedAt and enabled, proving reverse peer compatibility.
-      const { enabled: _enabled, ...preChangeProviderFields } =
-        OrchestratorMcpProviderCapability.fields as Record<string, Schema.Top>;
-      const { generatedAt: _generatedAt, ...preChangeResultFields } =
-        OrchestratorMcpCapabilitiesResult.fields as Record<string, Schema.Top>;
-      const preChangeCapabilitiesSchema = Schema.Struct({
-        ...preChangeResultFields,
-        providers: Schema.Array(
-          Schema.Struct({
-            ...preChangeProviderFields,
-            models: Schema.Array(
-              Schema.Struct({
-                id: Schema.String,
-                label: Schema.optional(Schema.String),
-                options: Schema.optional(Schema.Array(OrchestratorMcpModelOption)),
-                usageLimited: Schema.optional(Schema.Literal(true)),
-              }),
-            ),
-          }),
-        ),
-      });
-      const decodePreChangePeer = Schema.decodeUnknownEffect(preChangeCapabilitiesSchema);
-      const decodeCurrent = Schema.decodeUnknownEffect(OrchestratorMcpCapabilitiesResult);
+const decodeCapabilitiesResult = Schema.decodeUnknownEffect(OrchestratorMcpCapabilitiesResult);
+const decodeCapabilities = (result: McpSchema.CallToolResult) =>
+  decodeCapabilitiesResult(result.structuredContent);
+const envelopeBytes = (result: McpSchema.CallToolResult) =>
+  Buffer.byteLength(JSON.stringify(result), "utf8");
 
-      const parentShell = {
-        ...McpToolAccessTestkit.liveThreadShell(parentThreadId),
-        projectId,
-        modelSelection: {
-          instanceId: ProviderInstanceId.make("codex"),
-          model: "gpt-frontier",
+/** Calls the tool on a machine with eleven accounts and a full admission journal. */
+const withCapabilitiesMachine = <A, E, R>(
+  use: (machine: {
+    readonly call: (
+      args: Record<string, unknown>,
+    ) => Effect.Effect<
+      McpSchema.CallToolResult,
+      Effect.Error<ReturnType<McpServer.McpServer["Service"]["callTool"]>>
+    >;
+    readonly parked: ReadonlyArray<unknown>;
+    readonly reads: {
+      readonly decisions: number;
+      readonly workspaces: number;
+      readonly parked: number;
+      readonly fleetSeats: number;
+    };
+  }) => Effect.Effect<A, E, R>,
+) =>
+  Effect.gen(function* () {
+    const GIB = 1024 ** 3;
+    const projectId = ProjectId.make("project:capabilities-budget");
+    const parentThreadId = ThreadId.make("thread:capabilities-budget-parent");
+    const activeImplThreadId = ThreadId.make("thread:capabilities-budget-impl");
+    const repoKey = "github.com/gigazoro/codeship";
+    const providerCheckedAt = "2026-10-28T00:00:00.000Z";
+    const makeProvider = ({
+      instanceId,
+      driver,
+      displayName,
+      enabled = true,
+      models,
+    }: {
+      readonly instanceId: string;
+      readonly driver: string;
+      readonly displayName: string;
+      readonly enabled?: boolean;
+      readonly models: ServerProvider["models"];
+    }): ServerProvider => ({
+      instanceId: ProviderInstanceId.make(instanceId),
+      driver: ProviderDriverKind.make(driver),
+      displayName,
+      enabled,
+      installed: true,
+      version: "1.0.0",
+      status: enabled ? "ready" : "disabled",
+      auth: { status: "authenticated" },
+      checkedAt: providerCheckedAt,
+      supportedRuntimeModes: ["approval-required", "full-access"],
+      models,
+      slashCommands: [],
+      skills: [],
+    });
+    const richModels = (prefix: string): ServerProvider["models"] => [
+      {
+        slug: `${prefix}-frontier`,
+        name: `${prefix} Frontier`,
+        isCustom: false,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select",
+              options: [
+                { id: "low", label: "Low" },
+                { id: "high", label: "High", isDefault: true },
+                { id: "xhigh", label: "Extra high" },
+              ],
+            },
+          ],
         },
-      };
-      const parentProjection = McpToolAccessTestkit.idleThreadProjection(parentShell);
-      const adapterIds = providers
-        .filter((provider) => provider.instanceId !== unavailableShadow.instanceId)
-        .map((provider) => provider.instanceId);
-      const capabilitiesScope: McpInvocationContext.McpInvocationScope = {
-        ...scope,
-        thread: {
-          threadId: parentThreadId,
-          providerSessionId: "mcp-core-session",
-          providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+      {
+        slug: `${prefix}-fast`,
+        name: `${prefix} Fast`,
+        isCustom: false,
+        capabilities: null,
+      },
+    ];
+    const unavailableShadow = yield* buildUnavailableProviderSnapshot({
+      driverKind: "forkOnly",
+      instanceId: ProviderInstanceId.make("forkOnly_shadow"),
+      reason: "Driver 'forkOnly' is not registered in this build.",
+      checkedAt: providerCheckedAt,
+    });
+    const providers: ReadonlyArray<ServerProvider> = [
+      makeProvider({
+        instanceId: "claudeAgent",
+        driver: "claudeAgent",
+        displayName: "Claude Primary",
+        models: richModels("claude"),
+      }),
+      makeProvider({
+        instanceId: "claudeAgent_alt",
+        driver: "claudeAgent",
+        displayName: "Claude Alt",
+        models: richModels("claude"),
+      }),
+      makeProvider({
+        instanceId: "codex",
+        driver: "codex",
+        displayName: "Codex Primary",
+        models: richModels("gpt"),
+      }),
+      makeProvider({
+        instanceId: "antigravity",
+        driver: "antigravity",
+        displayName: "Antigravity",
+        models: richModels("gemini"),
+      }),
+      makeProvider({
+        instanceId: "pi",
+        driver: "pi",
+        displayName: "Pi",
+        models: richModels("pi"),
+      }),
+      makeProvider({
+        instanceId: "codex_project_off",
+        driver: "codex",
+        displayName: "Codex Project Off",
+        models: richModels("gpt"),
+      }),
+      makeProvider({
+        instanceId: "claudeAgent_disabled_1",
+        driver: "claudeAgent",
+        displayName: "Claude Disabled 1",
+        enabled: false,
+        models: richModels("claude-placeholder"),
+      }),
+      makeProvider({
+        instanceId: "claudeAgent_disabled_2",
+        driver: "claudeAgent",
+        displayName: "Claude Disabled 2",
+        enabled: false,
+        models: richModels("claude-placeholder"),
+      }),
+      makeProvider({
+        instanceId: "codex_disabled_1",
+        driver: "codex",
+        displayName: "Codex Disabled 1",
+        enabled: false,
+        models: richModels("gpt-placeholder"),
+      }),
+      makeProvider({
+        instanceId: "antigravity_disabled_1",
+        driver: "antigravity",
+        displayName: "Antigravity Disabled 1",
+        enabled: false,
+        models: richModels("gemini-placeholder"),
+      }),
+      unavailableShadow,
+    ];
+    const recentDecisions = Array.from(
+      { length: AdmissionJournal.RECENT_DECISIONS },
+      (_, index) => ({
+        time: `2026-12-25T03:${String(index).padStart(2, "0")}:00.000Z`,
+        decision: index % 2 === 0 ? "admitted" : "held",
+        reason:
+          index % 2 === 0
+            ? "repository_capacity_available"
+            : "repository_implementation_cap_reached",
+        repoKey,
+        threadId: `thread:decision-${String(index).padStart(2, "0")}`,
+        requesterThreadId: parentThreadId,
+        activeLocal: 1,
+        activeFleet: 2,
+        cap: 2,
+        effectiveSeats: 4,
+        reservedForBlockers: 0,
+        peerStates: {
+          "env-peer-alpha": "reachable",
+          "env-peer-beta": "reachable",
         },
-      };
-      const layerCapabilities = layerOrchestratorToolkit.pipe(
-        Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-        Layer.provide(NodeCrypto.layer),
-        Layer.provide(
-          Layer.mock(ThreadManagement.ThreadManagementService)({
-            getThreadEventSequence: () => Effect.succeed(0),
-            getThreadRecords: () => Effect.succeed(parentProjection as never),
-          }),
-        ),
-        Layer.provide(
-          ServerSettings.layerTest({
-            providerInstances: Object.fromEntries(
-              providers.map((provider) => [
-                provider.instanceId,
-                { driver: provider.driver, enabled: provider.enabled },
-              ]),
-            ),
-            projectSettingsOverrides: {
-              [projectId]: {
-                providerInstances: {
-                  [ProviderInstanceId.make("codex_project_off")]: { enabled: false },
-                },
+        detail: `Admission decision ${index} evaluated across local and linked fleet capacity probes.`,
+      }),
+    );
+    const parked = [
+      {
+        environmentId: EnvironmentId.make("env-peer-alpha"),
+        label: "Alpha",
+        repoKey,
+        count: 1,
+        threadIds: [ThreadId.make("thread:parked-alpha")],
+        lastAnswerAgeMs: 600_000,
+      },
+    ];
+    const reads = { decisions: 0, workspaces: 0, parked: 0, fleetSeats: 0 };
+
+    const parentShell = {
+      ...McpToolAccessTestkit.liveThreadShell(parentThreadId),
+      projectId,
+      modelSelection: {
+        instanceId: ProviderInstanceId.make("codex"),
+        model: "gpt-frontier",
+      },
+    };
+    const parentProjection = McpToolAccessTestkit.idleThreadProjection(parentShell);
+    const adapterIds = providers
+      .filter((provider) => provider.instanceId !== unavailableShadow.instanceId)
+      .map((provider) => provider.instanceId);
+    const capabilitiesScope: McpInvocationContext.McpInvocationScope = {
+      ...scope,
+      thread: {
+        threadId: parentThreadId,
+        providerSessionId: "mcp-core-session",
+        providerInstanceId: ProviderInstanceId.make("codex"),
+      },
+    };
+    const layerCapabilities = layerOrchestratorToolkit.pipe(
+      Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+      Layer.provide(NodeCrypto.layer),
+      Layer.provide(
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadEventSequence: () => Effect.succeed(0),
+          getThreadRecords: () => Effect.succeed(parentProjection as never),
+        }),
+      ),
+      Layer.provide(
+        ServerSettings.layerTest({
+          providerInstances: Object.fromEntries(
+            providers.map((provider) => [
+              provider.instanceId,
+              { driver: provider.driver, enabled: provider.enabled },
+            ]),
+          ),
+          projectSettingsOverrides: {
+            [projectId]: {
+              providerInstances: {
+                [ProviderInstanceId.make("codex_project_off")]: { enabled: false },
               },
             },
+          },
+        }),
+      ),
+      Layer.provide(MemoryAdmission.layerTest()),
+      Layer.provide(
+        Layer.mock(ProviderRegistry.ProviderRegistry)({
+          getProviders: Effect.succeed(providers),
+          refreshUsageIfStale: () => Effect.succeed(providers),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed(adapterIds),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(RepoConcurrencyAdmission.RepoConcurrencyAdmission)({
+          parkedImplementationSlots: Effect.sync(() => {
+            reads.parked += 1;
+            return parked;
           }),
-        ),
-        Layer.provide(MemoryAdmission.layerTest()),
-        Layer.provide(
-          Layer.mock(ProviderRegistry.ProviderRegistry)({
-            getProviders: Effect.succeed(providers),
-            refreshUsageIfStale: () => Effect.succeed(providers),
+          lastObservedFleetSeats: Effect.sync(() => {
+            reads.fleetSeats += 1;
+            return 3;
           }),
-        ),
-        Layer.provide(
-          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
-            list: () => Effect.succeed(adapterIds),
+          recentDecisions: Effect.sync(() => {
+            reads.decisions += 1;
+            return recentDecisions;
           }),
-        ),
-        Layer.provide(
-          Layer.mock(RepoConcurrencyAdmission.RepoConcurrencyAdmission)({
-            parkedImplementationSlots: Effect.sync(() => {
-              parkedReads += 1;
-              return parked;
+        }),
+      ),
+      Layer.provide(
+        Layer.succeed(HostResources.HostResources, {
+          read: Effect.succeed({
+            sampledAt: 1_000,
+            cpuUtilization: 0.25,
+            cpuCount: 8,
+            availableMemoryBytes: 24 * GIB,
+            totalMemoryBytes: 32 * GIB,
+            loadAverage: [2.0, 1.5, 1.0] as const,
+          }),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getActiveTurnWorkspaces: () =>
+            Effect.sync(() => {
+              reads.workspaces += 1;
+              return [{ threadId: activeImplThreadId, projectId, worktreePath: "/wt/impl" }];
             }),
-            lastObservedFleetSeats: Effect.sync(() => {
-              fleetSeatReads += 1;
-              return 3;
-            }),
-            recentDecisions: Effect.sync(() => {
-              recentDecisionsReads += 1;
-              return recentDecisions;
-            }),
-          }),
+          getOpenCommandTasks: Effect.succeed([]),
+          getThread: () =>
+            Effect.succeed({
+              projectId,
+              interactionMode: "default",
+            } as never),
+        }),
+      ),
+      Layer.provide(
+        Layer.mock(ProjectService.ProjectService)({
+          getById: () => Effect.succeedNone,
+          getWithRepositoryIdentity: () =>
+            Effect.succeedSome({
+              id: projectId,
+              title: "CodeShip",
+              workspaceRoot: "/workspace/codeship",
+              repositoryIdentity: {
+                canonicalKey: repoKey,
+                aliasKeys: [repoKey],
+              },
+            } as never),
+        }),
+      ),
+      Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+      Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
+          Layer.mock(SettlementRequests)({}),
+          Layer.mock(PeerLinkBack.PeerLinkBack)({}),
+          Layer.mock(SharedSettings.SharedSettings)({}),
         ),
-        Layer.provide(
-          Layer.succeed(HostResources.HostResources, {
-            read: Effect.succeed({
-              sampledAt: 1_000,
-              cpuUtilization: 0.25,
-              cpuCount: 8,
-              availableMemoryBytes: 24 * GIB,
-              totalMemoryBytes: 32 * GIB,
-              loadAverage: [2.0, 1.5, 1.0] as const,
-            }),
-          }),
+      ),
+      Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
+      Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
+      Layer.provide(
+        Layer.merge(
+          Layer.mock(RemoteDelegation.RemoteDelegation)({}),
+          Layer.mock(CommandRunner.CommandRunner)({}),
         ),
-        Layer.provide(
-          Layer.mock(ProjectionStore.ProjectionStoreV2)({
-            getActiveTurnWorkspaces: () =>
-              Effect.sync(() => {
-                activeWorkspaceReads += 1;
-                return [{ threadId: activeImplThreadId, projectId, worktreePath: "/wt/impl" }];
-              }),
-            getOpenCommandTasks: Effect.succeed([]),
-            getThread: () =>
-              Effect.succeed({
-                projectId,
-                interactionMode: "default",
-              } as never),
-          }),
-        ),
-        Layer.provide(
-          Layer.mock(ProjectService.ProjectService)({
-            getById: () => Effect.succeedNone,
-            getWithRepositoryIdentity: () =>
-              Effect.succeedSome({
-                id: projectId,
-                title: "CodeShip",
-                workspaceRoot: "/workspace/codeship",
-                repositoryIdentity: {
-                  canonicalKey: repoKey,
-                  aliasKeys: [repoKey],
-                },
-              } as never),
-          }),
-        ),
-        Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
-        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
-        Layer.provide(
-          Layer.mergeAll(
-            Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
-            Layer.mock(SettlementRequests)({}),
-            Layer.mock(PeerLinkBack.PeerLinkBack)({}),
-            Layer.mock(SharedSettings.SharedSettings)({}),
-          ),
-        ),
-        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
-        Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
-        Layer.provide(
-          Layer.merge(
-            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-            Layer.mock(CommandRunner.CommandRunner)({}),
-          ),
-        ),
-      );
+      ),
+    );
 
-      const t0 = Date.parse("2026-12-25T04:00:00.000Z");
-      yield* TestClock.setTime(t0);
-
-      yield* Effect.gen(function* () {
-        const server = yield* McpServer.McpServer;
-        const callCapabilities = (args: Record<string, unknown>) =>
+    yield* TestClock.setTime(Date.parse(CAPABILITIES_BUDGET_TIME));
+    return yield* Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      return yield* use({
+        call: (args) =>
           server
             .callTool({ name: "orchestrator_capabilities", arguments: args })
             .pipe(
               Effect.provideService(McpInvocationContext.McpInvocationContext, capabilitiesScope),
               Effect.provideService(McpSchema.McpServerClient, client),
-            );
-        const envelopeBytes = (result: McpSchema.CallToolResult) =>
-          Buffer.byteLength(JSON.stringify(result), "utf8");
-        const assertCompactEnvelope = (result: McpSchema.CallToolResult) => {
-          expect(result.isError).toBe(false);
-          expect(result.content).toHaveLength(1);
-          const textPart = result.content[0];
-          expect(textPart?.type).toBe("text");
-          if (textPart?.type === "text") {
-            expect(textPart.text).toBe(JSON.stringify(result.structuredContent));
-            expect(textPart.text).not.toContain("\n  ");
-          }
-        };
+            ),
+        parked,
+        reads,
+      });
+    }).pipe(Effect.provide(layerCapabilities), withIsolatedMachineChecks);
+  });
 
-        const defaultCall = yield* callCapabilities({});
-        assertCompactEnvelope(defaultCall);
-        const defaultDecoded = yield* decodeCurrent(defaultCall.structuredContent);
-        const defaultBytes = envelopeBytes(defaultCall);
+it.effect(
+  "the default orchestrator_capabilities answer stays small with a full log (AB#12633)",
+  () =>
+    withCapabilitiesMachine(({ call, reads }) =>
+      Effect.gen(function* () {
+        const answer = yield* call({});
+        const { capacity, generatedAt } = yield* decodeCapabilities(answer);
+        const textPart = answer.content[0];
 
-        expect(defaultDecoded.generatedAt).toBe("2026-12-25T04:00:00.000Z");
-        expect(defaultDecoded.capacity).toBeDefined();
-        expect(defaultDecoded.capacity?.cpuCores).toBe(8);
-        expect(defaultDecoded.capacity?.parkedImplementationSlots).toEqual(parked);
-        expect(defaultDecoded.capacity?.lastObservedFleetSeats).toBe(3);
-        expect(defaultDecoded.capacity?.recentAdmissionDecisions).toBeUndefined();
-        expect(recentDecisionsReads).toBe(0);
-        expect(activeWorkspaceReads).toBe(1);
-        expect(parkedReads).toBe(1);
-        expect(fleetSeatReads).toBe(1);
-        expect(defaultBytes).toBeLessThanOrEqual(24 * 1024);
-
-        const byId = new Map(
-          defaultDecoded.providers.map((entry) => [entry.providerInstanceId, entry]),
+        // The complete envelope, since a harness may show the model either copy.
+        expect(envelopeBytes(answer)).toBeLessThanOrEqual(12 * 1024);
+        expect(textPart?.type === "text" && textPart.text).toBe(
+          JSON.stringify(answer.structuredContent),
         );
-        for (const disabledId of [
-          "claudeAgent_disabled_1",
-          "claudeAgent_disabled_2",
-          "codex_disabled_1",
-          "antigravity_disabled_1",
-        ]) {
-          const stub = byId.get(ProviderInstanceId.make(disabledId));
-          expect(stub).toBeDefined();
-          expect(stub).toEqual({
-            providerInstanceId: ProviderInstanceId.make(disabledId),
-            driverKind: stub!.driverKind,
-            displayName: stub!.displayName,
+        expect(generatedAt).toBe(CAPABILITIES_BUDGET_TIME);
+        expect(capacity).toMatchObject({ cpuCores: 8, lastObservedFleetSeats: 3 });
+        expect(capacity).not.toHaveProperty("recentAdmissionDecisions");
+        expect(capacity).not.toHaveProperty("parkedImplementationSlots");
+        expect(reads).toEqual({ decisions: 0, workspaces: 1, parked: 0, fleetSeats: 1 });
+        expect((yield* call({ view: "fleet_capacity" })).structuredContent).toEqual(
+          answer.structuredContent,
+        );
+      }),
+    ),
+);
+
+it.effect("orchestrator_capabilities view full says why a start waited (AB#12633)", () =>
+  withCapabilitiesMachine(({ call, parked }) =>
+    Effect.gen(function* () {
+      for (const args of [{}, { usage: true }, { search: "fast" }]) {
+        const { capacity } = yield* decodeCapabilities(yield* call({ ...args, view: "full" }));
+        expect(capacity?.recentAdmissionDecisions).toHaveLength(AdmissionJournal.RECENT_DECISIONS);
+        expect(capacity?.parkedImplementationSlots).toEqual(parked);
+        expect(capacity).toMatchObject({ cpuCores: 8, lastObservedFleetSeats: 3 });
+      }
+    }),
+  ),
+);
+
+it.effect(
+  "orchestrator_capabilities view routing neither reads nor sends capacity (AB#12633)",
+  () =>
+    withCapabilitiesMachine(({ call, reads }) =>
+      Effect.gen(function* () {
+        const answer = yield* call({ view: "routing" });
+        const { capacity, providers } = yield* decodeCapabilities(answer);
+
+        expect(envelopeBytes(answer)).toBeLessThanOrEqual(10 * 1024);
+        expect(capacity).toBeUndefined();
+        expect(reads).toEqual({ decisions: 0, workspaces: 0, parked: 0, fleetSeats: 0 });
+        expect(providers).toEqual((yield* decodeCapabilities(yield* call({}))).providers);
+      }),
+    ),
+);
+
+it.effect("orchestrator_capabilities lists a disabled account without its models (AB#12633)", () =>
+  withCapabilitiesMachine(({ call }) =>
+    Effect.gen(function* () {
+      for (const args of [{}, { search: "placeholder" }, { view: "full" }]) {
+        const { providers } = yield* decodeCapabilities(yield* call(args));
+        const stubs = providers.filter((entry) => entry.enabled === false);
+
+        expect(stubs.map((entry) => entry.providerInstanceId)).toEqual(DISABLED_ACCOUNTS);
+        for (const stub of stubs) {
+          expect(stub, stub.providerInstanceId).toEqual({
+            providerInstanceId: stub.providerInstanceId,
+            driverKind: stub.driverKind,
+            displayName: stub.displayName,
             enabled: false,
             models: [],
             canRunChildTask: false,
             canRunCrossProviderChildTask: false,
             constraints: ["Provider instance is disabled."],
           });
-          expect(stub?.runtimeModes).toBeUndefined();
-          expect(stub?.omittedModels).toBeUndefined();
         }
-        const projectOff = byId.get(ProviderInstanceId.make("codex_project_off"));
-        expect(projectOff).toBeDefined();
-        expect(projectOff?.enabled).toBeUndefined();
-        expect(projectOff?.models.length).toBeGreaterThan(0);
-        expect(projectOff?.constraints).toEqual(["Disabled for this project."]);
-
-        const unavailable = byId.get(unavailableShadow.instanceId);
-        expect(unavailable).toBeDefined();
-        expect(unavailable?.enabled).toBeUndefined();
-        expect(unavailable?.models).toEqual([]);
-        expect(unavailable?.constraints).toContain(
-          "Driver 'forkOnly' is not registered in this build.",
-        );
-
-        // Older peers without generatedAt or provider.enabled still decode the new default reply.
-        const decodedByOlderPeer = yield* decodePreChangePeer(defaultCall.structuredContent);
-        expect(decodedByOlderPeer).toMatchObject({
-          capacity: { cpuCores: 8 },
-        });
-
-        yield* TestClock.setTime(t0 + 60_000);
-        const routingCall = yield* callCapabilities({ view: "routing" });
-        assertCompactEnvelope(routingCall);
-        const routingDecoded = yield* decodeCurrent(routingCall.structuredContent);
-        const routingBytes = envelopeBytes(routingCall);
-        expect(routingDecoded.generatedAt).toBe("2026-12-25T04:01:00.000Z");
-        expect(routingDecoded.capacity).toBeUndefined();
-        expect(routingBytes).toBeLessThanOrEqual(12 * 1024);
-        expect(routingBytes).toBeLessThan(defaultBytes);
-        expect(activeWorkspaceReads).toBe(1);
-        expect(parkedReads).toBe(1);
-        expect(fleetSeatReads).toBe(1);
-        expect(recentDecisionsReads).toBe(0);
-        expect(
-          routingDecoded.providers.find(
-            (entry) => entry.providerInstanceId === ProviderInstanceId.make("codex_disabled_1"),
-          )?.enabled,
-        ).toBe(false);
-
-        const routingSearchCall = yield* callCapabilities({
-          view: "routing",
-          search: "placeholder",
-        });
-        assertCompactEnvelope(routingSearchCall);
-        const routingSearchDecoded = yield* decodeCurrent(routingSearchCall.structuredContent);
-        expect(
-          routingSearchDecoded.providers.find(
-            (entry) => entry.providerInstanceId === ProviderInstanceId.make("codex_disabled_1"),
-          )?.models,
-        ).toEqual([]);
-
-        yield* TestClock.setTime(t0 + 120_000);
-        const fleetCall = yield* callCapabilities({ view: "fleet_capacity" });
-        assertCompactEnvelope(fleetCall);
-        const fleetDecoded = yield* decodeCurrent(fleetCall.structuredContent);
-        expect(fleetDecoded.generatedAt).toBe("2026-12-25T04:02:00.000Z");
-        expect(fleetDecoded.capacity).toBeDefined();
-        expect(fleetDecoded.capacity?.recentAdmissionDecisions).toBeUndefined();
-        expect(envelopeBytes(fleetCall)).toBeLessThanOrEqual(24 * 1024);
-        expect(recentDecisionsReads).toBe(0);
-        expect(activeWorkspaceReads).toBe(2);
-        expect(parkedReads).toBe(2);
-        expect(fleetSeatReads).toBe(2);
-
-        yield* TestClock.setTime(t0 + 180_000);
-        const fullCall = yield* callCapabilities({ view: "full" });
-        assertCompactEnvelope(fullCall);
-        const fullDecoded = yield* decodeCurrent(fullCall.structuredContent);
-        const fullBytes = envelopeBytes(fullCall);
-        expect(fullDecoded.generatedAt).toBe("2026-12-25T04:03:00.000Z");
-        expect(fullDecoded.capacity?.recentAdmissionDecisions).toHaveLength(
-          AdmissionJournal.RECENT_DECISIONS,
-        );
-        expect(recentDecisionsReads).toBe(1);
-        expect(defaultBytes).toBeLessThan(fullBytes * 0.5);
-        expect(
-          fullDecoded.providers.find(
-            (entry) =>
-              entry.providerInstanceId === ProviderInstanceId.make("antigravity_disabled_1"),
-          )?.models,
-        ).toEqual([]);
-
-        const invalidView = yield* callCapabilities({ view: "invalid" }).pipe(Effect.flip);
-        expect(invalidView).toMatchObject({ _tag: "InvalidParams" });
-      }).pipe(Effect.provide(layerCapabilities), withIsolatedMachineChecks);
+      }
+      const { providers } = yield* decodeCapabilities(yield* call({}));
+      const projectOff = providers.find(
+        (entry) => entry.providerInstanceId === "codex_project_off",
+      );
+      expect(projectOff).toMatchObject({ constraints: ["Disabled for this project."] });
+      expect(projectOff?.models).not.toEqual([]);
+      const unknownDriver = providers.find(
+        (entry) => entry.providerInstanceId === "forkOnly_shadow",
+      );
+      expect(unknownDriver?.enabled).toBeUndefined();
+      expect(unknownDriver?.constraints).toContain(
+        "Driver 'forkOnly' is not registered in this build.",
+      );
     }),
+  ),
+);
+
+it.effect("orchestrator_capabilities refuses an unknown view (AB#12633)", () =>
+  withCapabilitiesMachine(({ call }) =>
+    Effect.gen(function* () {
+      expect(yield* call({ view: "invalid" }).pipe(Effect.flip)).toMatchObject({
+        _tag: "InvalidParams",
+      });
+    }),
+  ),
 );

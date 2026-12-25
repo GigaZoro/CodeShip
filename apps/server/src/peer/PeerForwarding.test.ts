@@ -41,6 +41,7 @@ import * as MemoryAdmission from "../resourceTelemetry/MemoryAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CommandRunner from "../commandRunner/CommandRunner.ts";
 import * as RemoteDelegation from "./RemoteDelegation.ts";
+import { withIsolatedMachineChecks } from "./MachinePlacement.testkit.ts";
 import * as RepoConcurrencyAdmission from "./RepoConcurrencyAdmission.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as IncidentFixes from "../monitoring/IncidentFixes.ts";
@@ -309,7 +310,11 @@ const serveBox = (
       Layer.provide(
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
       ),
-      Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
+      Layer.provide(
+        Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
+          list: () => Effect.succeed([]),
+        }),
+      ),
       Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
       Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
@@ -689,6 +694,36 @@ it.effect(
         ]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("a linked machine sends its admission log only for view full (AB#12633)", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const decisions = [{ time: "2026-12-25T03:00:00.000Z", decision: "held" }];
+      const b = yield* serveBox(
+        yield* Ref.make<Seen>(nothingSeen),
+        yield* Ref.make(""),
+        Layer.mock(RepoConcurrencyAdmission.RepoConcurrencyAdmission)({
+          recentDecisions: Effect.succeed(decisions),
+          lastObservedFleetSeats: Effect.succeed(0),
+        }),
+      );
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "auto");
+      const ask = (args: Record<string, unknown>) =>
+        a.call("thread:laptop-full", "orchestrator_capabilities", {
+          environmentId: box.environmentId,
+          ...args,
+        });
+
+      const ordinary = yield* ask({});
+      expect(ordinary.structuredContent).toMatchObject({ capacity: { activeThreads: 0 } });
+      expect(ordinary.structuredContent).not.toHaveProperty("capacity.recentAdmissionDecisions");
+      expect((yield* ask({ view: "full" })).structuredContent).toMatchObject({
+        capacity: { recentAdmissionDecisions: decisions },
+      });
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest), withIsolatedMachineChecks),
 );
 
 it.effect("an agent here reaches a thread by the link a tool returned, here or linked", () =>

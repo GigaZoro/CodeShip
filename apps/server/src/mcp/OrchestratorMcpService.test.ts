@@ -14807,15 +14807,19 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.deepEqual(result.capacity?.activeImplementationThreadsByRepo, {
           "github.com/gigazoro/codeship": 1,
         });
+        const full = yield* service.capabilities(scope, { view: "full" });
         assert.deepEqual(
-          (yield* encodeCapabilities(result)).capacity?.parkedImplementationSlots,
+          (yield* encodeCapabilities(full)).capacity?.parkedImplementationSlots,
           parked,
         );
-        const forwarded = yield* service.capabilities({
-          ...scope,
-          thread: undefined,
-          client: { sessionId: "peer", label: "Peer", linked: true, access: "full-access" },
-        });
+        const forwarded = yield* service.capabilities(
+          {
+            ...scope,
+            thread: undefined,
+            client: { sessionId: "peer", label: "Peer", linked: true, access: "full-access" },
+          },
+          { view: "full" },
+        );
         assert.isUndefined(forwarded.capacity?.parkedImplementationSlots);
         assert.isString(result.capacity?.bootId);
         assert.equal(

@@ -4633,7 +4633,7 @@ const make = Effect.gen(function* () {
     capabilities: Effect.fn("OrchestratorMcpService.capabilities")(function* (scope, input = {}) {
       const view = input.view ?? "fleet_capacity";
       const includeCapacity = view !== "routing";
-      const includeRecentDecisions = view === "full";
+      const includeWaitDiagnosis = view === "full";
       const { parent, limits } = yield* loadCaller(scope, []);
       const [
         {
@@ -4857,7 +4857,8 @@ const make = Effect.gen(function* () {
               capacity: {
                 ...capacityRead.capacity,
                 bootId: ServerEnvironment.bootId,
-                ...(scope.client?.linked !== true &&
+                ...(includeWaitDiagnosis &&
+                scope.client?.linked !== true &&
                 Option.isSome(repoConcurrencyAdmission) &&
                 repoConcurrencyAdmission.value.parkedImplementationSlots
                   ? {
@@ -4872,7 +4873,7 @@ const make = Effect.gen(function* () {
                         yield* repoConcurrencyAdmission.value.lastObservedFleetSeats,
                     }
                   : {}),
-                ...(includeRecentDecisions &&
+                ...(includeWaitDiagnosis &&
                 Option.isSome(repoConcurrencyAdmission) &&
                 repoConcurrencyAdmission.value.recentDecisions
                   ? {

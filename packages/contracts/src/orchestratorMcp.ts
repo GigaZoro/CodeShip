@@ -1154,7 +1154,7 @@ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
   view: Schema.optional(
     OrchestratorMcpCapabilitiesView.annotate({
       description:
-        "Payload detail. Default (fleet_capacity): providers and capacity, no admission log. routing: omit capacity. full: add recentAdmissionDecisions.",
+        "Default fleet_capacity: providers and capacity. routing: no capacity. full: also why starts waited (recentAdmissionDecisions, parkedImplementationSlots).",
     }),
   ),
 });
@@ -1459,7 +1459,7 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
     }),
   ),
   lastObservedFleetSeats: Schema.optional(NonNegativeInt),
-  /** Last known slots on silent peers, by repository key. Excluded from active counts. */
+  /** View `full` only. Last known slots on silent peers, by repository key. Excluded from active counts. */
   parkedImplementationSlots: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -1472,7 +1472,7 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
       }),
     ),
   ),
-  /** The newest implementation admission decisions, oldest first: why a start was admitted or held. JSON only: MCP cannot encode `undefined` (AB#10678). */
+  /** View `full` only. The newest implementation admission decisions, oldest first: why a start was admitted or held. JSON only: MCP cannot encode `undefined` (AB#10678). */
   recentAdmissionDecisions: Schema.optional(
     Schema.Array(Schema.Record(Schema.String, Schema.Json)),
   ),

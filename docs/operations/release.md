@@ -201,7 +201,7 @@ If the server has gone ten minutes without checking capacity, the first miss can
 Further misses never extend the deadline.
 Local status checks the stored links without contacting other machines. It hides parked details when it cannot verify access and discards them when a link is removed, rejected, expired or replaced, or linking is disabled.
 
-Check `orchestrator_capabilities` under `capacity.parkedImplementationSlots` for the machine, repository key, slot count, reported thread IDs and age of the answer in milliseconds. Repository aliases can describe the same slots. A `repo_capacity_full` refusal lists parked holders separately from the active count. The age of the answer tells you when the machine last reported capacity, even if the thread opened days earlier.
+Call `orchestrator_capabilities` with `view: "full"` and check `capacity.parkedImplementationSlots` for the machine, repository key, slot count, reported thread IDs and age of the answer in milliseconds. Repository aliases can describe the same slots. A `repo_capacity_full` refusal lists parked holders separately from the active count. The age of the answer tells you when the machine last reported capacity, even if the thread opened days earlier.
 
 The next successful capacity probe replaces the cached counts. If returning work puts the repository over its limit, the server logs `repo-capacity.peer-return-overshoot` with the active count, limit and excess. Existing work continues and ordinary new starts wait for space.
 

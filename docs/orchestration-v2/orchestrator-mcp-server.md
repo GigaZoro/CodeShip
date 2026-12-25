@@ -14,9 +14,10 @@ See [01 · architecture](../internals/01_architecture.md) for the shared archite
 - `limitedUntil` for each account a usage limit stopped: the latest reset it
   reported;
 - machine capacity telemetry controlled by the optional `view` parameter:
-  default (`fleet_capacity`) includes `capacity` without
-  `recentAdmissionDecisions`, `routing` omits `capacity` completely, and `full`
-  includes `capacity.recentAdmissionDecisions`; and
+  the default (`fleet_capacity`) is what choosing where to start work needs,
+  `routing` leaves `capacity` out, and `full` adds what explains a start that
+  waited: `capacity.recentAdmissionDecisions` and
+  `capacity.parkedImplementationSlots`. An older linked machine refuses `view`; and
 - feature flags for polling, cancellation, batch thread creation, and the
   rebase review after round 3 (`postCapRebaseReview`; absent means not admitted).
 

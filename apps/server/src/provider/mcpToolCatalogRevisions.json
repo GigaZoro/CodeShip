@@ -100,8 +100,8 @@
     "win32": "ce6451a22dac4eccfdb29530776142f9bd8f3afa74fdd5992248996232fcee64"
   },
   {
-    "darwin": "501ac6f45e96cdfc89bdfa941eab836b1a9e1ae9ccfabef2ff29657a106b4418",
-    "linux": "501ac6f45e96cdfc89bdfa941eab836b1a9e1ae9ccfabef2ff29657a106b4418",
-    "win32": "655c8a10c5ccb7a6b0af843a51aa0abafcd71f205939761bd6a020f88b777edc"
+    "darwin": "5af1bbb7e3925129fe8962ce7c35fe62de63a1b873e540332afd158d9678c972",
+    "linux": "5af1bbb7e3925129fe8962ce7c35fe62de63a1b873e540332afd158d9678c972",
+    "win32": "e0ee707d7f96b0e3904e3acc4b6b683218fd5b76b1ecd9960a1e76ddc1fcee82"
   }
 ]
