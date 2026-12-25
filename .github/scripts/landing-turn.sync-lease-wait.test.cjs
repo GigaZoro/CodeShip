@@ -8,7 +8,7 @@ const {
   TURN_MAX_MS,
   claimSyncLease,
   releaseSyncLease,
-  testing: { shellQuote },
+  testing: { acquireCheckoutSlot, shellQuote },
 } = require("./landing-turn.cjs");
 const { land, release, tryAcquire } = require("./landing-turn.api.testkit.cjs");
 const { ELSEWHERE, QUEUE_PREFIX } = require("./landing-turn.env.testkit.cjs");
@@ -425,7 +425,7 @@ test("resuming after a sync-lease wait on unchanged main reuses the earlier Wind
   }
 });
 
-test("a short origin outage after preWaitCheck does not abort the landing", async () => {
+test("a short origin outage after preWaitCheck or during localSlotWait does not abort the landing", async () => {
   const { root, git, clone, commit } = setup();
   try {
     const lander = clone("lander");
@@ -453,6 +453,38 @@ test("a short origin outage after preWaitCheck does not abort the landing", asyn
 
     assert.equal(result.status, "landed");
     assert.equal(reconnected, true);
+
+    // Part 2: a brief origin outage during localSlotWait's rebaseWhileWaiting poll also recovers and lands.
+    const lander2 = clone("lander2");
+    commit(lander2, "slot-outage.txt");
+    const heldSlot = await acquireCheckoutSlot({ cwd: lander2, role: "preWait", warmLimit: 1 });
+    let clock = 0;
+    let slotPolls = 0;
+    try {
+      const slotResult = await land({
+        cwd: lander2,
+        remote: "origin",
+        warmLimit: 1,
+        localSlotPollMs: 10,
+        waitClock: () => clock,
+        waitSlot: async () => {
+          slotPolls += 1;
+          if (slotPolls === 1) {
+            git(lander2, "config", "remote.origin.uploadpack", "false");
+            clock += 60_000;
+          } else if (slotPolls === 2) {
+            git(lander2, "config", "--unset", "remote.origin.uploadpack");
+            heldSlot.release();
+          }
+        },
+        check: () => true,
+        report: () => {},
+      });
+      assert.equal(slotResult.status, "landed");
+      assert.ok(slotPolls >= 2);
+    } finally {
+      heldSlot.release();
+    }
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -545,6 +577,46 @@ test("origin failures during sync-lease wait log once and recover on a short bli
       reports2.filter((line) => /Trying again while waiting for the sync lease/.test(line)).length,
       1,
     );
+
+    // Part 3: wait budget running out while origin is failing throws the real RemoteFailure (never stale sync-lease).
+    assert.equal(
+      claimSyncLease({
+        cwd: sync,
+        remote: "origin",
+        upstream: "d".repeat(40),
+        run: "sync-budget-outage",
+        paths: ["contested-budget.txt"],
+        now: () => LIVE,
+      }).held,
+      true,
+    );
+    const lander3 = clone("lander3");
+    commit(lander3, "contested-budget.txt");
+    let awake3 = 0;
+    const reports3 = [];
+    let polls3 = 0;
+    await assert.rejects(
+      land({
+        cwd: lander3,
+        remote: "origin",
+        awakeClock: () => awake3,
+        failingMs: 60_000,
+        syncWaitMaxMs: 1_000,
+        syncWaitPollMs: 10,
+        onSyncWaitPoll: () => {
+          polls3 += 1;
+          if (polls3 === 1) {
+            git(lander3, "config", "remote.origin.uploadpack", "false");
+          } else {
+            awake3 += 1_000;
+          }
+        },
+        check: () => assert.fail("must not check when budget expires during outage"),
+        report: (text) => reports3.push(text),
+      }),
+      /git ls-remote failed/,
+    );
+    assert.ok(reports3.some((line) => /wait budget ran out while origin was failing/.test(line)));
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

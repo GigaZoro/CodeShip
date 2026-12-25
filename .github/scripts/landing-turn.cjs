@@ -4316,7 +4316,9 @@ async function runLanding(
         });
         accountAwake();
         if (syncWaitedMs >= syncWaitMaxMs) {
-          report(`landing: ${failure.message}`);
+          report(
+            "landing: sync-lease wait budget ran out while origin was failing; the wait ends.",
+          );
           throw failure;
         }
         continue;
@@ -4440,7 +4442,7 @@ async function runLanding(
           onRemoteFailure: "ignore",
         });
         if (refusal) throw new WaitAbortedError(refusal);
-        if (readOk && branchSha === checked) return;
+        if (!readOk || branchSha === checked) return;
         latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
       } else {
         latestBase = await fetchMain(cwd, remote, branch, randomUUID(), mainCall);
@@ -4934,12 +4936,13 @@ async function runLanding(
                 signal: controller.signal,
               });
               if (controller.signal.aborted) return;
-              lastCheckedBranchSha = latestBase;
               if (holds(cwd, latestBase)) {
+                lastCheckedBranchSha = latestBase;
                 onConflictLook();
                 continue;
               }
               const files = conflictsWith(cwd, latestBase);
+              lastCheckedBranchSha = latestBase;
               if (files.length > 0 && !controller.signal.aborted) {
                 record.note({ base: latestBase, conflictFiles: files });
                 conflictFound = { status: "conflict", files };

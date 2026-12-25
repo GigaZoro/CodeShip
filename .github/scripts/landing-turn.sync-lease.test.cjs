@@ -844,17 +844,34 @@ test("a sync lease taken during an under-turn Windows check aborts it and releas
     let pushed = false;
     let winCalls = 0;
     let underTurnWinAborted = false;
+    const winStarted = Promise.withResolvers();
+    let awaitingVerify = false;
 
     const result = await land({
       cwd: lander,
       remote: origin,
       conflictWatchMs: 20,
-      check: (turn) => {
-        if (turn === null && !pushed) {
-          pushed = true;
-          commit(mover, "unrelated.txt");
-          git(mover, "push", "-q", "origin", "HEAD:main");
+      after: (ms, run) => {
+        const timer = setTimeout(run, ms);
+        const claimOnFinish = awaitingVerify;
+        if (claimOnFinish) awaitingVerify = false;
+        return () => {
+          clearTimeout(timer);
+          // Claim only after underTurnCheck and verifyUnchanged have both finished, so land is solely awaiting Windows.
+          if (claimOnFinish) claimContested(sync, origin);
+        };
+      },
+      check: async (turn) => {
+        if (turn === null) {
+          if (!pushed) {
+            pushed = true;
+            commit(mover, "unrelated.txt");
+            git(mover, "push", "-q", "origin", "HEAD:main");
+          }
+          return true;
         }
+        await winStarted.promise;
+        awaitingVerify = true;
         return true;
       },
       windowsCheck: ({ signal }) => {
@@ -862,7 +879,7 @@ test("a sync lease taken during an under-turn Windows check aborts it and releas
         if (winCalls === 1) {
           return Promise.resolve({ status: "passed", url: null, reason: "ok" });
         }
-        claimContested(sync, origin);
+        winStarted.resolve();
         return new Promise((resolve) => {
           signal.addEventListener(
             "abort",
