@@ -62,10 +62,11 @@ test(
 
     await t3.open(source);
     await screen.getByText("first fixture turn complete").waitFor();
+    const composer = browser.locator('[data-chat-composer-form="true"]');
     const editor = screen.getByRole("textbox");
     await editor.tap();
     await pasteWideScreenshot(browser);
-    await browser.locator('button[aria-label="Preview screenshot.png"]:enabled').waitFor();
+    await expect(composer.getByRole("button", "Preview screenshot.png")).toBeEnabled();
     await screen.getByRole("button", "Submit message", { exact: true }).tap();
     const sentImage = browser
       .locator('[data-message-role="user"]')
@@ -94,9 +95,7 @@ test(
     await screen.getByRole("button", "Thread actions for Screenshot work").waitFor();
     await app.screenshot("pasted-screenshot-after-returning");
     await expect(
-      browser
-        .locator('[data-chat-composer-form="true"]')
-        .getByRole("button", "Image attachment, screenshot.png", { exact: false }),
+      composer.getByRole("button", "Image attachment, screenshot.png", { exact: false }),
     ).toBeVisible({ timeout: 3000 });
   },
 );

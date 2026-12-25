@@ -1872,7 +1872,7 @@ export const layer: Layer.Layer<
                     cause,
                   }),
               ),
-              // A fork still waiting to start is dropped when the run ends and closes the scope.
+              // Start immediately so a quick turn exit or scope close cannot drop the interrupt before it starts.
               Effect.forkIn(scope, { startImmediately: true }),
             );
         });
