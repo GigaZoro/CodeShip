@@ -98,6 +98,10 @@
     "MacBook-Pro-Andrii": {
       "checkout": "/Users/zoro/Projects/CodeShip",
       "codeship_environment_id": "54acd1ff-48cf-409b-b8bf-ff03292ea227"
+    },
+    "EPUAVINW04C6": {
+      "checkout": "/Users/andrii_kucheriavyi/Projects/CodeShip",
+      "codeship_environment_id": "aa72d594-1d47-4df2-9a18-f6a50859000b"
     }
   }
 }
