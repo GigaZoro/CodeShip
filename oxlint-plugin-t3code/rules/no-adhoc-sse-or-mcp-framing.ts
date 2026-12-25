@@ -38,6 +38,32 @@ const TEST_REGISTRATION_ROOTS = new Set([
   "afterAll",
 ]);
 
+// Route, event, and handler registration methods whose callback arguments are independent handlers
+// rather than inline stages of one shared data pipeline.
+const HANDLER_REGISTRATION_METHODS = new Set([
+  "get",
+  "post",
+  "put",
+  "patch",
+  "delete",
+  "head",
+  "options",
+  "all",
+  "use",
+  "route",
+  "on",
+  "once",
+  "off",
+  "addListener",
+  "addEventListener",
+  "removeEventListener",
+  "subscribe",
+  "register",
+  "handle",
+  "command",
+  "tool",
+]);
+
 const BODY_READ_METHODS = new Set([
   "text",
   "arrayBuffer",
@@ -51,6 +77,17 @@ const BODY_READ_METHODS = new Set([
 ]);
 
 const BODY_READ_PROPERTIES = new Set(["decodeText"]);
+
+const COLLECTION_ITERATION_METHODS = new Set([
+  "filter",
+  "map",
+  "flatMap",
+  "forEach",
+  "some",
+  "every",
+  "find",
+  "findLast",
+]);
 
 const STRING_TRANSFORM_METHODS = new Set([
   "toLowerCase",
@@ -74,11 +111,11 @@ const BLANK_LINE_SPLIT_REGEX_PATTERN = /(?:\\r\??\\n|\\n){2}|(?:\\r){2}/u;
 const SSE_DATA_LINE_REGEX_PATTERN =
   /(?:(?:^|[|(])\^|\\[rn]\??)(?:\)|\((?:\?:)?)*(?:\\s\*|\[[ \t\\t]*\]\*| )?data:/u;
 const BARE_DATA_SCHEME_REGEX = /^\^data:$/iu;
-// Structural RFC 2397 data-URI hint: allows groups/lookaheads after `data:` before a media type,
-// a mediatype negated character class stopping at `,`/`;`, or `;base64` / `;charset=`, without
-// matching regex quantifiers like `\s{0,1}` or event-stream checks (tested before this).
+// Structural RFC 2397 data-URI hint: allows unnamed, non-capturing, lookaround, and named capture
+// groups after `data:` before a media type, a mediatype negated class stopping at `,`/`;`, or
+// `;base64` / `;charset=`, without matching quantifiers like `\s{0,1}` or event-stream checks.
 const DATA_URI_REGEX_HINT =
-  /data:(?:\((?:\?[=:!]|<[^>]+>)?)*(?:(?:image|video|audio|text|application|font|multipart)(?:\|(?:image|video|audio|text|application|font|multipart))*\)?\\?\/|\[\^[^\]\r\n]*[,;]|[^\s\\]*\\?\/[^\r\n]*[,;])|data:[^\r\n]*;(?:base64\b|charset=)/iu;
+  /data:(?:\((?:\?(?:[=:!]|<[^>]+>))?)*(?:(?:image|video|audio|text|application|font|multipart)(?:\|(?:image|video|audio|text|application|font|multipart))*\)?\\?\/|\[\^[^\]\r\n]*[,;]|[^\s\\]*\\?\/[^\r\n]*[,;])|data:[^\r\n]*;(?:base64\b|charset=)/iu;
 const URI_RECEIVER_NAME_PATTERN = /(?:url|uri|src|href|image|img|icon|avatar)/iu;
 const URI_SCHEME_PREFIXES = [
   "http:",
@@ -104,6 +141,11 @@ const EMBEDDED_LINE_PARSE_PATTERN = /(?:\.split\s*\(|charCodeAt\s*\(|splitLines)
 
 const MAX_REGEX_DEPTH = 4;
 const MAX_CALL_GRAPH_DEPTH = 2;
+
+let candidateComparisons = 0;
+
+/** How many owner-index bucket probes candidate matching performed, bounded by tests to stay O(N). */
+export const countCandidateComparisons = () => candidateComparisons;
 
 interface RegexInfo {
   readonly pattern: string;
@@ -160,16 +202,14 @@ function resolveRegexInfo(
     Option.exists(unwrapExpression(expr.callee), (callee) => isGlobal(sourceCode, callee, "RegExp"))
   ) {
     const flagsArg = Option.getOrUndefined(resolveStringValue(sourceCode, expr.arguments[1]));
-    const arg0 = resolveConstAliases(sourceCode, expr.arguments[0]);
-    if (Option.isNone(arg0)) return Option.none();
-    const str = stringLiteralValue(arg0.value);
+    const str = resolveStringValue(sourceCode, expr.arguments[0]);
     if (Option.isSome(str)) {
       return Option.map(normalizeRegExpPattern(str.value), (pattern) => ({
         pattern,
         flags: flagsArg ?? "",
       }));
     }
-    return Option.map(resolveRegexInfo(sourceCode, arg0.value, depth + 1), (inner) => ({
+    return Option.map(resolveRegexInfo(sourceCode, expr.arguments[0], depth + 1), (inner) => ({
       pattern: inner.pattern,
       flags: flagsArg ?? inner.flags,
     }));
@@ -249,14 +289,25 @@ function isEffectFnCall(sourceCode: SourceCode, call: ESTree.CallExpression): bo
   return false;
 }
 
+function isHandlerRegistrationCall(sourceCode: SourceCode, call: ESTree.CallExpression): boolean {
+  const callee = unwrapExpression(call.callee);
+  if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return false;
+  const method = resolvePropertyName(sourceCode, callee.value.property);
+  return Option.isSome(method) && HANDLER_REGISTRATION_METHODS.has(method.value);
+}
+
 function isHardScopeBoundaryFunction(sourceCode: SourceCode, fnNode: ESTree.Node): boolean {
   const parent = fnNode.parent;
   if (parent?.type !== "CallExpression") return false;
   if (!parent.arguments.includes(fnNode as ESTree.Expression)) return false;
-  return isTestRegistrationCall(parent) || isEffectFnCall(sourceCode, parent);
+  return (
+    isTestRegistrationCall(parent) ||
+    isEffectFnCall(sourceCode, parent) ||
+    isHandlerRegistrationCall(sourceCode, parent)
+  );
 }
 
-function isInlineContinuationCallback(sourceCode: SourceCode, fnNode: ESTree.Node): boolean {
+function isPipelineCallback(sourceCode: SourceCode, fnNode: ESTree.Node): boolean {
   if (
     fnNode.type !== "ArrowFunctionExpression" &&
     !(fnNode.type === "FunctionExpression" && fnNode.id === null)
@@ -266,7 +317,7 @@ function isInlineContinuationCallback(sourceCode: SourceCode, fnNode: ESTree.Nod
   const parent = fnNode.parent;
   if (parent?.type !== "CallExpression") return false;
   if (!parent.arguments.includes(fnNode as ESTree.Expression)) return false;
-  return !isTestRegistrationCall(parent) && !isEffectFnCall(sourceCode, parent);
+  return !isHardScopeBoundaryFunction(sourceCode, fnNode);
 }
 
 function executionScopeChain(
@@ -292,11 +343,9 @@ function executionScopeChain(
       break;
     }
     if (FUNCTION_TYPES.has(current.type)) {
-      if (!isInlineContinuationCallback(sourceCode, current)) {
-        owners.push(current);
-        if (isHardScopeBoundaryFunction(sourceCode, current)) {
-          break;
-        }
+      owners.push(current);
+      if (isHardScopeBoundaryFunction(sourceCode, current)) {
+        break;
       }
     }
     current = current.parent;
@@ -313,6 +362,47 @@ function topLevelStatement(node: ESTree.Node): ESTree.Node | undefined {
   return undefined;
 }
 
+function climbCallChain(sourceCode: SourceCode, start: ESTree.Node): ESTree.Node | undefined {
+  let current: ESTree.Node | null | undefined = start;
+  let outerCall: ESTree.Node | undefined;
+  while (current !== null && current !== undefined) {
+    if (current.type === "CallExpression") {
+      if (
+        isTestRegistrationCall(current) ||
+        isEffectFnCall(sourceCode, current) ||
+        isHandlerRegistrationCall(sourceCode, current)
+      ) {
+        break;
+      }
+      outerCall = current;
+      current = current.parent;
+      continue;
+    }
+    if (
+      current.type === "MemberExpression" ||
+      current.type === "AwaitExpression" ||
+      isExpressionWrapper(current)
+    ) {
+      current = current.parent;
+      continue;
+    }
+    break;
+  }
+  return outerCall;
+}
+
+function computePipelineCallRoot(
+  sourceCode: SourceCode,
+  node: ESTree.Node,
+  ownerChain: ReadonlyArray<ESTree.Node>,
+): ESTree.Node | undefined {
+  const primary = ownerChain[0];
+  if (primary !== undefined && isPipelineCallback(sourceCode, primary) && primary.parent) {
+    return climbCallChain(sourceCode, primary.parent);
+  }
+  return climbCallChain(sourceCode, node);
+}
+
 function enclosingClasses(node: ESTree.Node): Array<ESTree.Node> {
   const classes: Array<ESTree.Node> = [];
   let current: ESTree.Node | null | undefined = node.parent;
@@ -323,6 +413,23 @@ function enclosingClasses(node: ESTree.Node): Array<ESTree.Node> {
     current = current.parent;
   }
   return classes;
+}
+
+function isInStaticClassContext(node: ESTree.Node, targetCls: ESTree.Node): boolean {
+  let current: ESTree.Node | null | undefined = node.parent;
+  while (current !== null && current !== undefined && current !== targetCls) {
+    if (current.type === "StaticBlock") {
+      return enclosingClasses(current)[0] === targetCls;
+    }
+    if (
+      (current.type === "MethodDefinition" || current.type === "PropertyDefinition") &&
+      enclosingClasses(current)[0] === targetCls
+    ) {
+      return Boolean(current.static);
+    }
+    current = current.parent;
+  }
+  return false;
 }
 
 function enclosingObjectExpression(node: ESTree.Node): ESTree.Node | undefined {
@@ -407,6 +514,89 @@ function callbackReturnsJsonParse(sourceCode: SourceCode, node: unknown): boolea
   return false;
 }
 
+function collectPatternIdentifiers(pattern: ESTree.Node, out: Set<ESTree.Node>): void {
+  switch (pattern.type) {
+    case "Identifier":
+      out.add(pattern);
+      return;
+    case "AssignmentPattern":
+      collectPatternIdentifiers(pattern.left, out);
+      return;
+    case "RestElement":
+      collectPatternIdentifiers(pattern.argument, out);
+      return;
+    case "ObjectPattern":
+      for (const prop of pattern.properties) {
+        if (prop.type === "Property") {
+          collectPatternIdentifiers(prop.value, out);
+        } else if (prop.type === "RestElement") {
+          collectPatternIdentifiers(prop.argument, out);
+        }
+      }
+      return;
+    case "ArrayPattern":
+      for (const element of pattern.elements) {
+        if (element !== null) collectPatternIdentifiers(element, out);
+      }
+      return;
+    default:
+      return;
+  }
+}
+
+function isMapToJsonParseCall(sourceCode: SourceCode, node: unknown): boolean {
+  const unwrapped = unwrapExpression(node);
+  if (Option.isNone(unwrapped) || unwrapped.value.type !== "CallExpression") return false;
+  const callee = unwrapExpression(unwrapped.value.callee);
+  if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return false;
+  return (
+    Option.contains(resolvePropertyName(sourceCode, callee.value.property), "map") &&
+    callbackReturnsJsonParse(sourceCode, unwrapped.value.arguments[0])
+  );
+}
+
+function isJsonParsedCollectionExpr(
+  sourceCode: SourceCode,
+  node: unknown,
+  jsonParsedCollections: ReadonlySet<Variable>,
+  depth = 0,
+): boolean {
+  if (depth > 4) return false;
+  const unwrapped = unwrapExpression(node);
+  if (Option.isNone(unwrapped)) return false;
+  const expr = unwrapped.value;
+  if (isMapToJsonParseCall(sourceCode, expr)) return true;
+  if (expr.type === "Identifier") {
+    const variable = resolveVariableReference(sourceCode, expr);
+    if (variable !== undefined && jsonParsedCollections.has(variable)) return true;
+    const resolved = resolveConstAliases(sourceCode, expr);
+    if (Option.isSome(resolved) && resolved.value !== expr) {
+      return isJsonParsedCollectionExpr(
+        sourceCode,
+        resolved.value,
+        jsonParsedCollections,
+        depth + 1,
+      );
+    }
+    return false;
+  }
+  if (expr.type === "CallExpression") {
+    const callee = unwrapExpression(expr.callee);
+    if (Option.isSome(callee) && callee.value.type === "MemberExpression") {
+      const method = resolvePropertyName(sourceCode, callee.value.property);
+      if (Option.contains(method, "filter") || Option.contains(method, "slice")) {
+        return isJsonParsedCollectionExpr(
+          sourceCode,
+          callee.value.object,
+          jsonParsedCollections,
+          depth + 1,
+        );
+      }
+    }
+  }
+  return false;
+}
+
 function identifierNameOf(node: unknown): string | undefined {
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped)) return undefined;
@@ -426,6 +616,16 @@ function receiverOfCall(node: ESTree.CallExpression): ESTree.Node | undefined {
   return Option.getOrUndefined(unwrapExpression(callee.value.object));
 }
 
+function isHarmlessFallbackLiteral(node: unknown): boolean {
+  const unwrapped = unwrapExpression(node);
+  if (Option.isNone(unwrapped)) return false;
+  const expr = unwrapped.value;
+  if (Option.isSome(stringLiteralValue(expr))) return true;
+  if (expr.type === "Literal" && expr.value === null) return true;
+  if (expr.type === "Identifier" && expr.name === "undefined") return true;
+  return expr.type === "UnaryExpression" && expr.operator === "void";
+}
+
 function isAcceptHeaderExpression(sourceCode: SourceCode, node: unknown, depth = 0): boolean {
   if (depth > 6) return false;
   const unwrapped = unwrapExpression(node);
@@ -442,10 +642,12 @@ function isAcceptHeaderExpression(sourceCode: SourceCode, node: unknown, depth =
 
   if (expr.type === "LogicalExpression") {
     if (expr.operator === "??" || expr.operator === "||") {
-      return (
-        isAcceptHeaderExpression(sourceCode, expr.left, depth + 1) ||
-        isAcceptHeaderExpression(sourceCode, expr.right, depth + 1)
-      );
+      const leftAccept = isAcceptHeaderExpression(sourceCode, expr.left, depth + 1);
+      const rightAccept = isAcceptHeaderExpression(sourceCode, expr.right, depth + 1);
+      if (leftAccept && rightAccept) return true;
+      if (leftAccept) return isHarmlessFallbackLiteral(expr.right);
+      if (rightAccept) return isHarmlessFallbackLiteral(expr.left);
+      return false;
     }
     if (expr.operator === "&&") {
       return isAcceptHeaderExpression(sourceCode, expr.right, depth + 1);
@@ -457,24 +659,8 @@ function isAcceptHeaderExpression(sourceCode: SourceCode, node: unknown, depth =
     const consequentAccept = isAcceptHeaderExpression(sourceCode, expr.consequent, depth + 1);
     const alternateAccept = isAcceptHeaderExpression(sourceCode, expr.alternate, depth + 1);
     if (consequentAccept && alternateAccept) return true;
-    if (consequentAccept) {
-      const alt = unwrapExpression(expr.alternate);
-      return (
-        Option.isSome(alt) &&
-        (Option.isSome(stringLiteralValue(alt.value)) ||
-          (alt.value.type === "Literal" && alt.value.value === null) ||
-          (alt.value.type === "Identifier" && alt.value.name === "undefined"))
-      );
-    }
-    if (alternateAccept) {
-      const cons = unwrapExpression(expr.consequent);
-      return (
-        Option.isSome(cons) &&
-        (Option.isSome(stringLiteralValue(cons.value)) ||
-          (cons.value.type === "Literal" && cons.value.value === null) ||
-          (cons.value.type === "Identifier" && cons.value.name === "undefined"))
-      );
-    }
+    if (consequentAccept) return isHarmlessFallbackLiteral(expr.alternate);
+    if (alternateAccept) return isHarmlessFallbackLiteral(expr.consequent);
     return false;
   }
 
@@ -550,6 +736,132 @@ function isDerivedFromJsonParse(
   }
 
   return false;
+}
+
+function nodeIsInside(node: ESTree.Node, container: ESTree.Node | null | undefined): boolean {
+  if (container === null || container === undefined) return false;
+  let current: ESTree.Node | null | undefined = node;
+  while (current !== null && current !== undefined) {
+    if (current === container) return true;
+    current = current.parent;
+  }
+  return false;
+}
+
+function statementAlwaysExits(stmt: ESTree.Node | null | undefined): boolean {
+  if (stmt === null || stmt === undefined) return false;
+  if (stmt.type === "ReturnStatement" || stmt.type === "ThrowStatement") return true;
+  if (stmt.type === "BlockStatement") {
+    return stmt.body.some((child) => statementAlwaysExits(child));
+  }
+  if (stmt.type === "IfStatement") {
+    return statementAlwaysExits(stmt.consequent) && statementAlwaysExits(stmt.alternate);
+  }
+  if (stmt.type === "TryStatement") {
+    return statementAlwaysExits(stmt.block) || statementAlwaysExits(stmt.finalizer);
+  }
+  return false;
+}
+
+type BranchGuard =
+  | { readonly kind: "if"; readonly stmt: ESTree.IfStatement; readonly negated: boolean }
+  | {
+      readonly kind: "cond";
+      readonly expr: ESTree.ConditionalExpression;
+      readonly negated: boolean;
+    };
+
+function traceConditionToGuard(
+  sourceCode: SourceCode,
+  startNode: ESTree.Node,
+  initialNegated = false,
+  depth = 0,
+): BranchGuard | undefined {
+  if (depth > 2) return undefined;
+  let current: ESTree.Node = startNode;
+  let negated = initialNegated;
+  while (current.parent !== null && current.parent !== undefined) {
+    const parent = current.parent;
+    if (isExpressionWrapper(parent)) {
+      current = parent;
+      continue;
+    }
+    if (parent.type === "UnaryExpression" && parent.operator === "!") {
+      negated = !negated;
+      current = parent;
+      continue;
+    }
+    if (parent.type === "LogicalExpression") {
+      if (parent.operator === "&&") {
+        current = parent;
+        continue;
+      }
+      if (parent.operator === "??" || parent.operator === "||") {
+        const right = unwrapExpression(parent.right);
+        const isFalsyFallback =
+          Option.isSome(right) &&
+          ((right.value.type === "Literal" &&
+            (right.value.value === false ||
+              right.value.value === null ||
+              right.value.value === "" ||
+              right.value.value === 0)) ||
+            (right.value.type === "Identifier" && right.value.name === "undefined") ||
+            (right.value.type === "UnaryExpression" && right.value.operator === "void"));
+        if (isFalsyFallback) {
+          current = parent;
+          continue;
+        }
+      }
+      if (parent.operator === "||" && !negated) {
+        current = parent;
+        continue;
+      }
+      return undefined;
+    }
+    if (parent.type === "IfStatement" && parent.test === current) {
+      return { kind: "if", stmt: parent, negated };
+    }
+    if (parent.type === "ConditionalExpression" && parent.test === current) {
+      return { kind: "cond", expr: parent, negated };
+    }
+    if (
+      parent.type === "VariableDeclarator" &&
+      parent.init === current &&
+      parent.id.type === "Identifier" &&
+      parent.parent?.type === "VariableDeclaration" &&
+      parent.parent.kind === "const"
+    ) {
+      const variable = sourceCode.getDeclaredVariables(parent)[0];
+      if (variable === undefined) return undefined;
+      const reads = variable.references.filter((ref) => ref.isRead());
+      if (reads.length === 1 && reads[0] !== undefined) {
+        return traceConditionToGuard(sourceCode, reads[0].identifier, negated, depth + 1);
+      }
+      return undefined;
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function isNodeReachableInBranch(guard: BranchGuard, targetNode: ESTree.Node): boolean {
+  if (guard.kind === "cond") {
+    const nonSseBranch = guard.negated ? guard.expr.consequent : guard.expr.alternate;
+    return !nodeIsInside(targetNode, nonSseBranch);
+  }
+  const { stmt, negated } = guard;
+  if (!negated) {
+    if (nodeIsInside(targetNode, stmt.consequent)) return true;
+    if (stmt.alternate !== null && nodeIsInside(targetNode, stmt.alternate)) return false;
+    if (statementAlwaysExits(stmt.consequent)) {
+      // Any node after an always-exiting `if (isSse) return ...` cannot execute on an SSE response.
+      if (targetNode.range[0] >= stmt.range[1]) return false;
+    }
+    return true;
+  }
+  // Negated: `if (!isSse) { ... }`: `consequent` runs only for non-SSE responses.
+  if (nodeIsInside(targetNode, stmt.consequent)) return false;
+  return true;
 }
 
 interface SseDataCheckCandidate {
@@ -641,20 +953,51 @@ function extractZeroSlicePrefix(
   return Option.none();
 }
 
-function isCallOrReturnRef(node: ESTree.Node): boolean {
+/** Walks up through expression wrappers and `.bind(...)` calls to find the effective callable expression. */
+function effectiveCallableExpr(sourceCode: SourceCode, node: ESTree.Node): ESTree.Node {
   let current: ESTree.Node = node;
-  while (
-    current.parent !== null &&
-    current.parent !== undefined &&
-    isExpressionWrapper(current.parent)
-  ) {
-    current = current.parent;
+  for (;;) {
+    while (
+      current.parent !== null &&
+      current.parent !== undefined &&
+      isExpressionWrapper(current.parent)
+    ) {
+      current = current.parent;
+    }
+    const parent = current.parent;
+    if (
+      parent?.type === "MemberExpression" &&
+      parent.object === current &&
+      Option.contains(resolvePropertyName(sourceCode, parent.property), "bind")
+    ) {
+      let memberOuter: ESTree.Node = parent;
+      while (
+        memberOuter.parent !== null &&
+        memberOuter.parent !== undefined &&
+        isExpressionWrapper(memberOuter.parent)
+      ) {
+        memberOuter = memberOuter.parent;
+      }
+      if (
+        memberOuter.parent?.type === "CallExpression" &&
+        memberOuter.parent.callee === memberOuter
+      ) {
+        current = memberOuter.parent;
+        continue;
+      }
+    }
+    break;
   }
-  const parent = current.parent;
+  return current;
+}
+
+function isCallOrReturnRef(sourceCode: SourceCode, node: ESTree.Node): boolean {
+  const effective = effectiveCallableExpr(sourceCode, node);
+  const parent = effective.parent;
   if (parent === null || parent === undefined) return false;
   if (parent.type === "CallExpression") return true;
-  if (parent.type === "ReturnStatement" && parent.argument === current) return true;
-  if (parent.type === "ArrowFunctionExpression" && parent.body === current) return true;
+  if (parent.type === "ReturnStatement" && parent.argument === effective) return true;
+  if (parent.type === "ArrowFunctionExpression" && parent.body === effective) return true;
   return false;
 }
 
@@ -753,15 +1096,23 @@ export default defineRule({
       return cached;
     };
 
-    const isScopeAdjacent = (anchor: ESTree.Node, candidate: ESTree.Node): boolean => {
-      const anchorChain = chainOf(anchor);
-      const candidateChain = chainOf(candidate);
-      const anchorOwner = anchorChain[0];
-      const candidateOwner = candidateChain[0];
-      if (anchorOwner === undefined && candidateOwner === undefined) return true;
-      if (anchorOwner === undefined || candidateOwner === undefined) return false;
-      if (anchorOwner === candidateOwner) return true;
-      return anchorChain[1] === candidateOwner || candidateChain[1] === anchorOwner;
+    const pipeRootCache = new WeakMap<ESTree.Node, ESTree.Node | null>();
+    const pipeRootOf = (node: ESTree.Node): ESTree.Node | undefined => {
+      const cached = pipeRootCache.get(node);
+      if (cached !== undefined) return cached ?? undefined;
+      const computed = computePipelineCallRoot(sourceCode, node, chainOf(node));
+      pipeRootCache.set(node, computed ?? null);
+      return computed;
+    };
+
+    const ownKeyOf = (node: ESTree.Node): ESTree.Node | undefined =>
+      chainOf(node)[0] ?? topLevelStatement(node);
+
+    const parentOwnerOf = (node: ESTree.Node): ESTree.Node | undefined => {
+      const chain = chainOf(node);
+      if (chain[0] === undefined || chain[1] === undefined) return undefined;
+      if (isHardScopeBoundaryFunction(sourceCode, chain[0])) return undefined;
+      return chain[1];
     };
 
     return {
@@ -1148,19 +1499,21 @@ export default defineRule({
             ) {
               const str = resolveStringValue(sourceCode, firstArg);
               if (Option.isSome(str)) {
-                const newlineInfo = isNewlineString(str.value);
-                if (newlineInfo.isNewline) {
-                  newlineSplitters.push({ node, blankLine: newlineInfo.isBlankLine });
-                  if (newlineInfo.isBlankLine) ssePayloadEvidenceNodes.push(node);
+                // Always normalize through RegExp first so cooked newlines like `"(?:^|\n)data:..."`
+                // retain both boundary and data-prefix classification in the unified regex path.
+                const normalized = normalizeRegExpPattern(str.value);
+                if (Option.isSome(normalized)) {
+                  classifyRegexUsage(
+                    node,
+                    callee.value.object,
+                    { pattern: normalized.value, flags: "" },
+                    method.value,
+                  );
                 } else {
-                  const normalized = normalizeRegExpPattern(str.value);
-                  if (Option.isSome(normalized)) {
-                    classifyRegexUsage(
-                      node,
-                      callee.value.object,
-                      { pattern: normalized.value, flags: "" },
-                      method.value,
-                    );
+                  const newlineInfo = isNewlineString(str.value);
+                  if (newlineInfo.isNewline) {
+                    newlineSplitters.push({ node, blankLine: newlineInfo.isBlankLine });
+                    if (newlineInfo.isBlankLine) ssePayloadEvidenceNodes.push(node);
                   }
                 }
               }
@@ -1168,8 +1521,8 @@ export default defineRule({
           }
         }
 
-        // Fast-path exit: skip building the intra-file call graph when the file has no SSE
-        // candidate checks to link. Keeps large generated/non-SSE files off the graph path.
+        // Fast-path exit: skip building callable tables, provenance, and evidence indexes when the
+        // file has no SSE candidates to link. Keeps large non-SSE files at 0 reference scans.
         const hasDataCandidates =
           sseDataChecks.length > 0 &&
           (newlineSplitters.length > 0 || eventStreamTypeChecks.length > 0);
@@ -1183,20 +1536,28 @@ export default defineRule({
           return;
         }
 
-        // Build intra-file callable tables, JSON.parse provenance, and call/reference edges.
+        // Build intra-file callable tables (with separated static vs instance class namespaces),
+        // JSON.parse provenance, and reverse call-graph edges.
         const varToFunction = new Map<Variable, ESTree.Node>();
         const varToClass = new Map<Variable, ESTree.Node>();
         const varToInstanceClass = new Map<Variable, ESTree.Node>();
-        const classMethods = new Map<ESTree.Node, Map<string, ESTree.Node>>();
+        const staticClassMethods = new Map<ESTree.Node, Map<string, ESTree.Node>>();
+        const instanceClassMethods = new Map<ESTree.Node, Map<string, ESTree.Node>>();
         const objectMethods = new Map<ESTree.Node, Map<string, ESTree.Node>>();
         const varToObjectMethods = new Map<Variable, Map<string, ESTree.Node>>();
         const jsonParsedVars = new Set<Variable>();
+        const jsonParsedCollections = new Set<Variable>();
 
-        const registerClassMethod = (cls: ESTree.Node, name: string, fnNode: ESTree.Node) => {
-          let map = classMethods.get(cls);
+        const registerClassMethod = (
+          table: Map<ESTree.Node, Map<string, ESTree.Node>>,
+          cls: ESTree.Node,
+          name: string,
+          fnNode: ESTree.Node,
+        ) => {
+          let map = table.get(cls);
           if (map === undefined) {
             map = new Map();
-            classMethods.set(cls, map);
+            table.set(cls, map);
           }
           map.set(name, fnNode);
         };
@@ -1218,7 +1579,8 @@ export default defineRule({
           if (cls === undefined) continue;
           const name = resolveMemberKey(sourceCode, methodDef.key);
           if (Option.isSome(name)) {
-            registerClassMethod(cls, name.value, methodDef.value);
+            const table = methodDef.static ? staticClassMethods : instanceClassMethods;
+            registerClassMethod(table, cls, name.value, methodDef.value);
           }
         }
 
@@ -1229,7 +1591,8 @@ export default defineRule({
           if (fnNode === undefined) continue;
           const name = resolveMemberKey(sourceCode, propDef.key);
           if (Option.isSome(name)) {
-            registerClassMethod(cls, name.value, fnNode);
+            const table = propDef.static ? staticClassMethods : instanceClassMethods;
+            registerClassMethod(table, cls, name.value, fnNode);
           }
         }
 
@@ -1261,6 +1624,13 @@ export default defineRule({
             continue;
           }
 
+          if (isMapToJsonParseCall(sourceCode, expr)) {
+            for (const variable of sourceCode.getDeclaredVariables(decl)) {
+              jsonParsedCollections.add(variable);
+            }
+            continue;
+          }
+
           if (decl.id.type !== "Identifier") continue;
           const fnNode = unwrapCallableDefinition(sourceCode, decl.init);
           if (fnNode !== undefined) {
@@ -1285,35 +1655,122 @@ export default defineRule({
           }
         }
 
-        // Resolve `const instance = new LocalClass()` after `varToClass` is populated.
+        const resolveMemberTarget = (member: ESTree.MemberExpression): ESTree.Node | undefined => {
+          const name = resolveMemberKey(sourceCode, member.property);
+          if (Option.isNone(name)) return undefined;
+          const obj = unwrapExpression(member.object);
+
+          if (member.property.type === "PrivateIdentifier") {
+            const classes = enclosingClasses(member);
+            if (Option.isSome(obj) && obj.value.type === "ThisExpression") {
+              const cls = classes[0];
+              if (cls === undefined) return undefined;
+              const table = isInStaticClassContext(member, cls)
+                ? staticClassMethods
+                : instanceClassMethods;
+              return table.get(cls)?.get(name.value);
+            }
+            if (Option.isSome(obj) && obj.value.type === "Identifier") {
+              const variable = resolveVariableReference(sourceCode, obj.value);
+              const staticCls = variable === undefined ? undefined : varToClass.get(variable);
+              if (staticCls !== undefined) {
+                return staticClassMethods.get(staticCls)?.get(name.value);
+              }
+            }
+            for (const cls of classes) {
+              const target = instanceClassMethods.get(cls)?.get(name.value);
+              if (target !== undefined) return target;
+            }
+            return undefined;
+          }
+
+          if (Option.isNone(obj)) return undefined;
+          if (obj.value.type === "ThisExpression") {
+            const cls = enclosingClasses(member)[0];
+            if (cls !== undefined) {
+              const table = isInStaticClassContext(member, cls)
+                ? staticClassMethods
+                : instanceClassMethods;
+              const classTarget = table.get(cls)?.get(name.value);
+              if (classTarget !== undefined) return classTarget;
+            }
+            const objExpr = enclosingObjectExpression(member);
+            return objExpr === undefined ? undefined : objectMethods.get(objExpr)?.get(name.value);
+          }
+
+          if (obj.value.type === "Identifier") {
+            const variable = resolveVariableReference(sourceCode, obj.value);
+            if (variable === undefined) return undefined;
+            const staticCls = varToClass.get(variable);
+            if (staticCls !== undefined) {
+              return staticClassMethods.get(staticCls)?.get(name.value);
+            }
+            const instanceCls = varToInstanceClass.get(variable);
+            if (instanceCls !== undefined) {
+              return instanceClassMethods.get(instanceCls)?.get(name.value);
+            }
+            return varToObjectMethods.get(variable)?.get(name.value);
+          }
+          return undefined;
+        };
+
+        // Resolve `const instance = new LocalClass()` and `const bound = target.bind(...)`.
         for (const decl of varDeclarators) {
           if (decl.id.type !== "Identifier") continue;
           const init = unwrapExpression(decl.init);
-          if (Option.isNone(init) || init.value.type !== "NewExpression") continue;
-          const callee = unwrapExpression(init.value.callee);
-          if (Option.isNone(callee) || callee.value.type !== "Identifier") continue;
-          const clsVar = resolveVariableReference(sourceCode, callee.value);
-          const cls = clsVar === undefined ? undefined : varToClass.get(clsVar);
-          if (cls !== undefined) {
-            for (const variable of sourceCode.getDeclaredVariables(decl)) {
-              varToInstanceClass.set(variable, cls);
+          if (Option.isNone(init)) continue;
+          if (init.value.type === "NewExpression") {
+            const callee = unwrapExpression(init.value.callee);
+            if (Option.isSome(callee) && callee.value.type === "Identifier") {
+              const clsVar = resolveVariableReference(sourceCode, callee.value);
+              const cls = clsVar === undefined ? undefined : varToClass.get(clsVar);
+              if (cls !== undefined) {
+                for (const variable of sourceCode.getDeclaredVariables(decl)) {
+                  varToInstanceClass.set(variable, cls);
+                }
+              }
             }
           }
         }
 
-        // Propagate `JSON.parse` provenance into chained `.map(line => JSON.parse(line)).filter(rec => ...)`.
+        for (const decl of varDeclarators) {
+          if (decl.id.type !== "Identifier") continue;
+          const init = unwrapExpression(decl.init);
+          if (Option.isNone(init) || init.value.type !== "CallExpression") continue;
+          const callee = unwrapExpression(init.value.callee);
+          if (
+            Option.isNone(callee) ||
+            callee.value.type !== "MemberExpression" ||
+            !Option.contains(resolvePropertyName(sourceCode, callee.value.property), "bind")
+          ) {
+            continue;
+          }
+          const boundTargetExpr = unwrapExpression(callee.value.object);
+          if (Option.isNone(boundTargetExpr)) continue;
+          let targetFn: ESTree.Node | undefined;
+          if (boundTargetExpr.value.type === "Identifier") {
+            const v = resolveVariableReference(sourceCode, boundTargetExpr.value);
+            targetFn = v === undefined ? undefined : varToFunction.get(v);
+          } else if (boundTargetExpr.value.type === "MemberExpression") {
+            targetFn = resolveMemberTarget(boundTargetExpr.value);
+          }
+          if (targetFn !== undefined) {
+            for (const variable of sourceCode.getDeclaredVariables(decl)) {
+              varToFunction.set(variable, targetFn);
+            }
+          }
+        }
+
+        // Propagate `JSON.parse` provenance into downstream callbacks (including destructured params).
         for (const call of callExpressions) {
           const callee = unwrapExpression(call.callee);
           if (Option.isNone(callee) || callee.value.type !== "MemberExpression") continue;
-          if (!Option.contains(resolvePropertyName(sourceCode, callee.value.property), "map")) {
+          const method = resolvePropertyName(sourceCode, callee.value.property);
+          if (Option.isNone(method) || !COLLECTION_ITERATION_METHODS.has(method.value)) continue;
+          if (!isJsonParsedCollectionExpr(sourceCode, callee.value.object, jsonParsedCollections)) {
             continue;
           }
-          if (!callbackReturnsJsonParse(sourceCode, call.arguments[0])) continue;
-          const outerMember = call.parent;
-          if (outerMember?.type !== "MemberExpression" || outerMember.object !== call) continue;
-          const outerCall = outerMember.parent;
-          if (outerCall?.type !== "CallExpression" || outerCall.callee !== outerMember) continue;
-          const downstreamCb = unwrapExpression(outerCall.arguments[0]);
+          const downstreamCb = unwrapExpression(call.arguments[0]);
           if (
             Option.isSome(downstreamCb) &&
             (downstreamCb.value.type === "ArrowFunctionExpression" ||
@@ -1321,8 +1778,10 @@ export default defineRule({
           ) {
             const firstParam = downstreamCb.value.params[0];
             if (firstParam !== undefined) {
+              const paramIds = new Set<ESTree.Node>();
+              collectPatternIdentifiers(firstParam, paramIds);
               for (const variable of sourceCode.getDeclaredVariables(downstreamCb.value)) {
-                if (variable.identifiers.some((id) => id === firstParam)) {
+                if (variable.identifiers.some((id) => paramIds.has(id))) {
                   jsonParsedVars.add(variable);
                 }
               }
@@ -1330,21 +1789,16 @@ export default defineRule({
           }
         }
 
-        const calleesOfOwner = new Map<ESTree.Node, Set<ESTree.Node>>();
         const callersOfOwner = new Map<ESTree.Node, Set<ESTree.Node>>();
-        const callArgsByTarget = new Map<
-          ESTree.Node,
-          Array<{ readonly caller: ESTree.Node; readonly allArgsFromJsonParse: boolean }>
-        >();
+        interface CallSiteRecord {
+          readonly callNode: ESTree.Node;
+          readonly caller: ESTree.Node;
+          readonly allArgsFromJsonParse: boolean;
+        }
+        const callSitesByTarget = new Map<ESTree.Node, Array<CallSiteRecord>>();
 
-        const addEdge = (from: ESTree.Node, to: ESTree.Node) => {
+        const addCallerEdge = (from: ESTree.Node, to: ESTree.Node) => {
           if (from === to) return;
-          let callees = calleesOfOwner.get(from);
-          if (callees === undefined) {
-            callees = new Set();
-            calleesOfOwner.set(from, callees);
-          }
-          callees.add(to);
           let callers = callersOfOwner.get(to);
           if (callers === undefined) {
             callers = new Set();
@@ -1353,100 +1807,75 @@ export default defineRule({
           callers.add(from);
         };
 
-        const edgeKeyOf = (node: ESTree.Node): ESTree.Node | undefined =>
-          chainOf(node)[0] ?? topLevelStatement(node);
+        const recordInvocation = (refNode: ESTree.Node, from: ESTree.Node, target: ESTree.Node) => {
+          addCallerEdge(from, target);
+          const pipeRoot = pipeRootOf(refNode);
+          if (pipeRoot !== undefined) {
+            addCallerEdge(pipeRoot, target);
+          }
 
-        const recordDirectCallArgs = (
-          calleeNode: ESTree.Node,
-          from: ESTree.Node,
-          target: ESTree.Node,
-        ) => {
-          const parent = calleeNode.parent;
-          if (parent?.type !== "CallExpression" || parent.callee !== calleeNode) return;
-          const allArgsFromJsonParse =
-            parent.arguments.length > 0 &&
-            parent.arguments.every((arg) =>
-              isDerivedFromJsonParse(sourceCode, arg, jsonParsedVars),
-            );
-          let list = callArgsByTarget.get(target);
+          const effective = effectiveCallableExpr(sourceCode, refNode);
+          const parent = effective.parent;
+          if (parent?.type !== "CallExpression") return;
+
+          let allArgsFromJsonParse = false;
+          if (parent.callee === effective) {
+            allArgsFromJsonParse =
+              parent.arguments.length > 0 &&
+              parent.arguments.every((arg) =>
+                isDerivedFromJsonParse(sourceCode, arg, jsonParsedVars),
+              );
+          } else if (parent.arguments.includes(effective as ESTree.Expression)) {
+            const parentCallee = unwrapExpression(parent.callee);
+            if (
+              Option.isSome(parentCallee) &&
+              parentCallee.value.type === "MemberExpression" &&
+              Option.exists(resolvePropertyName(sourceCode, parentCallee.value.property), (m) =>
+                COLLECTION_ITERATION_METHODS.has(m),
+              )
+            ) {
+              allArgsFromJsonParse = isJsonParsedCollectionExpr(
+                sourceCode,
+                parentCallee.value.object,
+                jsonParsedCollections,
+              );
+            }
+          } else {
+            return;
+          }
+
+          let list = callSitesByTarget.get(target);
           if (list === undefined) {
             list = [];
-            callArgsByTarget.set(target, list);
+            callSitesByTarget.set(target, list);
           }
-          list.push({ caller: from, allArgsFromJsonParse });
+          list.push({ callNode: parent, caller: from, allArgsFromJsonParse });
         };
 
         for (const id of identifierRefs) {
-          if (!isCallOrReturnRef(id)) continue;
-          const from = edgeKeyOf(id);
+          if (!isCallOrReturnRef(sourceCode, id)) continue;
+          const from = ownKeyOf(id);
           if (from === undefined) continue;
           const variable = resolveVariableReference(sourceCode, id);
           if (variable === undefined) continue;
           const target = varToFunction.get(variable);
           if (target !== undefined) {
-            addEdge(from, target);
-            recordDirectCallArgs(id, from, target);
+            recordInvocation(id, from, target);
             continue;
           }
           const resolved = resolveConstAliases(sourceCode, id);
           if (Option.isSome(resolved) && FUNCTION_TYPES.has(resolved.value.type)) {
-            addEdge(from, resolved.value);
-            recordDirectCallArgs(id, from, resolved.value);
+            recordInvocation(id, from, resolved.value);
           }
         }
 
         for (const member of candidateMembers) {
-          if (!isCallOrReturnRef(member)) continue;
-          const from = edgeKeyOf(member);
+          if (!isCallOrReturnRef(sourceCode, member)) continue;
+          const from = ownKeyOf(member);
           if (from === undefined) continue;
-          const name = resolveMemberKey(sourceCode, member.property);
-          if (Option.isNone(name)) continue;
-
-          if (member.property.type === "PrivateIdentifier") {
-            for (const cls of enclosingClasses(member)) {
-              const target = classMethods.get(cls)?.get(name.value);
-              if (target !== undefined) {
-                addEdge(from, target);
-                recordDirectCallArgs(member, from, target);
-                break;
-              }
-            }
-            continue;
-          }
-
-          const obj = unwrapExpression(member.object);
-          if (Option.isNone(obj)) continue;
-
-          if (obj.value.type === "ThisExpression") {
-            const cls = enclosingClasses(member)[0];
-            const classTarget =
-              cls === undefined ? undefined : classMethods.get(cls)?.get(name.value);
-            if (classTarget !== undefined) {
-              addEdge(from, classTarget);
-              recordDirectCallArgs(member, from, classTarget);
-              continue;
-            }
-            const objExpr = enclosingObjectExpression(member);
-            const objTarget =
-              objExpr === undefined ? undefined : objectMethods.get(objExpr)?.get(name.value);
-            if (objTarget !== undefined) {
-              addEdge(from, objTarget);
-              recordDirectCallArgs(member, from, objTarget);
-            }
-            continue;
-          }
-
-          if (obj.value.type === "Identifier") {
-            const variable = resolveVariableReference(sourceCode, obj.value);
-            if (variable === undefined) continue;
-            const cls = varToClass.get(variable) ?? varToInstanceClass.get(variable);
-            const target =
-              (cls === undefined ? undefined : classMethods.get(cls)?.get(name.value)) ??
-              varToObjectMethods.get(variable)?.get(name.value);
-            if (target !== undefined) {
-              addEdge(from, target);
-              recordDirectCallArgs(member, from, target);
-            }
+          const target = resolveMemberTarget(member);
+          if (target !== undefined) {
+            recordInvocation(member, from, target);
           }
         }
 
@@ -1474,7 +1903,7 @@ export default defineRule({
           return result;
         };
 
-        const ancestorSetsForNode = (node: ESTree.Node): Array<Set<ESTree.Node>> => {
+        const callAncestorsForNode = (node: ESTree.Node): ReadonlyArray<Set<ESTree.Node>> => {
           const chain = chainOf(node);
           const sets: Array<Set<ESTree.Node>> = [];
           const primary = chain[0] ?? topLevelStatement(node);
@@ -1485,77 +1914,214 @@ export default defineRule({
           return sets;
         };
 
-        const isScopeLinked = (anchor: ESTree.Node, candidate: ESTree.Node): boolean => {
-          if (isScopeAdjacent(anchor, candidate)) return true;
-          const anchorSets = ancestorSetsForNode(anchor);
-          const candidateSets = ancestorSetsForNode(candidate);
-          for (const aSet of anchorSets) {
-            for (const cSet of candidateSets) {
-              for (const owner of aSet) {
-                if (cSet.has(owner)) return true;
+        // O(1) owner/ancestor/pipeline/parent evidence index. Keeps candidate matching linear even
+        // when one function has hundreds of URI checks and splitters.
+        const createPresenceIndex = (nodes: ReadonlyArray<ESTree.Node>) => {
+          const byOwnOwner = new Set<ESTree.Node>();
+          const byAncestor = new Set<ESTree.Node>();
+          const byPipe = new Set<ESTree.Node>();
+          const byParentOfChild = new Set<ESTree.Node>();
+
+          for (const node of nodes) {
+            const own = ownKeyOf(node);
+            if (own !== undefined) byOwnOwner.add(own);
+            for (const aSet of callAncestorsForNode(node)) {
+              for (const ancestor of aSet) {
+                byAncestor.add(ancestor);
+              }
+            }
+            const pipe = pipeRootOf(node);
+            if (pipe !== undefined) {
+              byPipe.add(pipe);
+              byAncestor.add(pipe);
+            }
+            const parent = parentOwnerOf(node);
+            if (parent !== undefined) byParentOfChild.add(parent);
+          }
+
+          return {
+            hasLinked(queryNode: ESTree.Node): boolean {
+              candidateComparisons += 1;
+              const own = ownKeyOf(queryNode);
+              if (own !== undefined && byParentOfChild.has(own)) return true;
+              const pipe = pipeRootOf(queryNode);
+              if (pipe !== undefined && byPipe.has(pipe)) return true;
+              const parent = parentOwnerOf(queryNode);
+              if (parent !== undefined && byOwnOwner.has(parent)) return true;
+              for (const aSet of callAncestorsForNode(queryNode)) {
+                for (const ancestor of aSet) {
+                  if (byAncestor.has(ancestor) || byParentOfChild.has(ancestor)) return true;
+                }
+              }
+              return false;
+            },
+            hasAdjacent(queryNode: ESTree.Node): boolean {
+              candidateComparisons += 1;
+              const own = ownKeyOf(queryNode);
+              if (own !== undefined && (byOwnOwner.has(own) || byParentOfChild.has(own))) {
+                return true;
+              }
+              const parent = parentOwnerOf(queryNode);
+              if (parent !== undefined && byOwnOwner.has(parent)) return true;
+              const pipe = pipeRootOf(queryNode);
+              return pipe !== undefined && byPipe.has(pipe);
+            },
+          };
+        };
+
+        const createItemIndex = (nodes: ReadonlyArray<ESTree.Node>) => {
+          const addToMap = (
+            map: Map<ESTree.Node, Array<ESTree.Node>>,
+            key: ESTree.Node,
+            v: ESTree.Node,
+          ) => {
+            let list = map.get(key);
+            if (list === undefined) {
+              list = [];
+              map.set(key, list);
+            }
+            list.push(v);
+          };
+
+          const byOwnOwner = new Map<ESTree.Node, Array<ESTree.Node>>();
+          const byAncestor = new Map<ESTree.Node, Array<ESTree.Node>>();
+          const byPipe = new Map<ESTree.Node, Array<ESTree.Node>>();
+          const byParentOfChild = new Map<ESTree.Node, Array<ESTree.Node>>();
+
+          for (const node of nodes) {
+            const own = ownKeyOf(node);
+            if (own !== undefined) addToMap(byOwnOwner, own, node);
+            for (const aSet of callAncestorsForNode(node)) {
+              for (const ancestor of aSet) {
+                addToMap(byAncestor, ancestor, node);
+              }
+            }
+            const pipe = pipeRootOf(node);
+            if (pipe !== undefined) {
+              addToMap(byPipe, pipe, node);
+              addToMap(byAncestor, pipe, node);
+            }
+            const parent = parentOwnerOf(node);
+            if (parent !== undefined) addToMap(byParentOfChild, parent, node);
+          }
+
+          return {
+            someLinked(queryNode: ESTree.Node, predicate: (item: ESTree.Node) => boolean): boolean {
+              candidateComparisons += 1;
+              const checked = new Set<ESTree.Node>();
+              const visit = (bucket: ReadonlyArray<ESTree.Node> | undefined): boolean => {
+                if (bucket === undefined) return false;
+                for (const item of bucket) {
+                  if (checked.has(item)) continue;
+                  checked.add(item);
+                  if (predicate(item)) return true;
+                }
+                return false;
+              };
+              const own = ownKeyOf(queryNode);
+              if (own !== undefined && visit(byParentOfChild.get(own))) return true;
+              const pipe = pipeRootOf(queryNode);
+              if (pipe !== undefined && visit(byPipe.get(pipe))) return true;
+              const parent = parentOwnerOf(queryNode);
+              if (parent !== undefined && visit(byOwnOwner.get(parent))) return true;
+              for (const aSet of callAncestorsForNode(queryNode)) {
+                for (const ancestor of aSet) {
+                  if (visit(byAncestor.get(ancestor)) || visit(byParentOfChild.get(ancestor))) {
+                    return true;
+                  }
+                }
+              }
+              return false;
+            },
+          };
+        };
+
+        const splitterIndex = createPresenceIndex(newlineSplitters.map((entry) => entry.node));
+        const eventStreamCheckIndex = createPresenceIndex(eventStreamTypeChecks);
+        const eventStreamLiteralIndex = createPresenceIndex(eventStreamLiteralNodes);
+        const ssePayloadIndex = createPresenceIndex(ssePayloadEvidenceNodes);
+        const dataUriIndex = createPresenceIndex(dataUriEvidenceNodes);
+        const colonIndex = createPresenceIndex(colonIndexChecks);
+        const nonDataFieldIndex = createPresenceIndex(
+          fieldNameChecks.filter((entry) => entry.field !== "data").map((entry) => entry.node),
+        );
+        const splitterItemIndex =
+          eventStreamTypeChecks.length > 0
+            ? createItemIndex(newlineSplitters.map((entry) => entry.node))
+            : undefined;
+        const bodyWorkItemIndex =
+          eventStreamTypeChecks.length > 0 && !hasCanonicalSseImport
+            ? createItemIndex([
+                ...bodyReadOrParseNodes,
+                ...ssePayloadEvidenceNodes,
+                ...sseDataChecks.map((check) => check.node),
+                ...colonIndexChecks,
+              ])
+            : undefined;
+
+        const isCalledOnlyWithJsonParsedArgs = (checkNode: ESTree.Node): boolean => {
+          const owner = chainOf(checkNode)[0];
+          if (owner === undefined) return false;
+          if (splitterIndex.hasAdjacent(checkNode)) return false;
+          const sites = callSitesByTarget.get(owner);
+          if (sites === undefined || sites.length === 0) return false;
+          const splitterSites = sites.filter((site) => splitterIndex.hasLinked(site.callNode));
+          return (
+            splitterSites.length > 0 && splitterSites.every((site) => site.allArgsFromJsonParse)
+          );
+        };
+
+        const isBodyNodeReachableFromTypeCheck = (
+          typeCheck: ESTree.Node,
+          guard: BranchGuard | undefined,
+          bodyNode: ESTree.Node,
+        ): boolean => {
+          if (guard === undefined) return true;
+          const guardOwner = ownKeyOf(typeCheck);
+          const bodyOwner = ownKeyOf(bodyNode);
+          if (guardOwner !== undefined && bodyOwner === guardOwner) {
+            return isNodeReachableInBranch(guard, bodyNode);
+          }
+          if (guardOwner !== undefined && parentOwnerOf(bodyNode) === guardOwner) {
+            return isNodeReachableInBranch(guard, bodyNode);
+          }
+          // When `bodyNode` lives inside a helper called from `guardOwner`, verify at least one
+          // call site inside `guardOwner` is reachable on the event-stream branch.
+          if (guardOwner !== undefined && bodyOwner !== undefined) {
+            const sites = callSitesByTarget.get(bodyOwner);
+            if (sites !== undefined) {
+              const inGuardOwner = sites.filter((site) => site.caller === guardOwner);
+              if (inGuardOwner.length > 0) {
+                return inGuardOwner.some((site) => isNodeReachableInBranch(guard, site.callNode));
               }
             }
           }
-          return false;
-        };
-
-        const isCalledOnlyWithJsonParsedArgs = (
-          checkNode: ESTree.Node,
-          linkedSplitters: ReadonlyArray<{ readonly node: ESTree.Node }>,
-        ): boolean => {
-          const owner = chainOf(checkNode)[0];
-          if (owner === undefined) return false;
-          if (linkedSplitters.some((splitter) => isScopeAdjacent(checkNode, splitter.node))) {
-            return false;
-          }
-          const calls = callArgsByTarget.get(owner);
-          if (calls === undefined || calls.length === 0) return false;
-          const splitterCallSites = calls.filter((callSite) => {
-            const callerAncestors = ancestorsOfOwner(callSite.caller);
-            return linkedSplitters.some((splitter) =>
-              ancestorSetsForNode(splitter.node).some((sSet) => {
-                for (const ancestor of callerAncestors) {
-                  if (sSet.has(ancestor)) return true;
-                }
-                return false;
-              }),
-            );
-          });
-          return (
-            splitterCallSites.length > 0 &&
-            splitterCallSites.every((callSite) => callSite.allArgsFromJsonParse)
-          );
+          return true;
         };
 
         for (const check of sseDataChecks) {
-          const linkedSplitters = newlineSplitters.filter((splitter) =>
-            isScopeLinked(check.node, splitter.node),
-          );
-          const linkedEventStreamCheck = eventStreamTypeChecks.some((typeCheck) =>
-            isScopeLinked(check.node, typeCheck),
-          );
-          if (linkedSplitters.length === 0 && !linkedEventStreamCheck) continue;
+          const hasLinkedSplitter = splitterIndex.hasLinked(check.node);
+          const hasLinkedEventStreamCheck = eventStreamCheckIndex.hasLinked(check.node);
+          if (!hasLinkedSplitter && !hasLinkedEventStreamCheck) continue;
 
-          const linkedEventStreamLiteral = eventStreamLiteralNodes.some((literal) =>
-            isScopeLinked(check.node, literal),
-          );
-          if (check.ambiguousDataPrefix && !linkedEventStreamCheck && !linkedEventStreamLiteral) {
-            const hasAdjacentSseEvidence = ssePayloadEvidenceNodes.some((evidence) =>
-              isScopeAdjacent(check.node, evidence),
-            );
-            if (!hasAdjacentSseEvidence) {
+          const hasLinkedEventStreamLiteral = eventStreamLiteralIndex.hasLinked(check.node);
+          if (
+            check.ambiguousDataPrefix &&
+            !hasLinkedEventStreamCheck &&
+            !hasLinkedEventStreamLiteral
+          ) {
+            const hasStrongSseEvidence = ssePayloadIndex.hasLinked(check.node);
+            if (!hasStrongSseEvidence) {
               if (
                 isDerivedFromJsonParse(sourceCode, check.targetExpr, jsonParsedVars) ||
-                isCalledOnlyWithJsonParsedArgs(check.node, linkedSplitters)
+                isCalledOnlyWithJsonParsedArgs(check.node)
               ) {
                 continue;
               }
               const receiverName = identifierNameOf(check.targetExpr);
               const looksLikeUriReceiver =
                 receiverName !== undefined && URI_RECEIVER_NAME_PATTERN.test(receiverName);
-              const hasUriEvidence =
-                looksLikeUriReceiver ||
-                dataUriEvidenceNodes.some((evidence) => isScopeLinked(check.node, evidence));
+              const hasUriEvidence = looksLikeUriReceiver || dataUriIndex.hasLinked(check.node);
               if (hasUriEvidence) continue;
             }
           }
@@ -1564,15 +2130,18 @@ export default defineRule({
         }
 
         for (const typeCheck of eventStreamTypeChecks) {
-          const linkedSplitter = newlineSplitters.some((splitter) =>
-            isScopeLinked(typeCheck, splitter.node),
-          );
-          const linkedBodyWork =
-            bodyReadOrParseNodes.some((evidence) => isScopeLinked(typeCheck, evidence)) ||
-            ssePayloadEvidenceNodes.some((evidence) => isScopeLinked(typeCheck, evidence)) ||
-            sseDataChecks.some((check) => isScopeLinked(typeCheck, check.node)) ||
-            colonIndexChecks.some((colon) => isScopeLinked(typeCheck, colon));
-          if (linkedSplitter || (!hasCanonicalSseImport && linkedBodyWork)) {
+          const guard = traceConditionToGuard(sourceCode, typeCheck);
+          const hasReachableSplitter =
+            splitterItemIndex !== undefined &&
+            splitterItemIndex.someLinked(typeCheck, (item) =>
+              isBodyNodeReachableFromTypeCheck(typeCheck, guard, item),
+            );
+          const hasReachableBodyWork =
+            bodyWorkItemIndex !== undefined &&
+            bodyWorkItemIndex.someLinked(typeCheck, (item) =>
+              isBodyNodeReachableFromTypeCheck(typeCheck, guard, item),
+            );
+          if (hasReachableSplitter || (!hasCanonicalSseImport && hasReachableBodyWork)) {
             reportOnce(typeCheck);
           }
         }
@@ -1580,16 +2149,11 @@ export default defineRule({
         if (eventStreamLiteralNodes.length > 0 && newlineSplitters.length > 0) {
           const dataFieldChecks = fieldNameChecks.filter((entry) => entry.field === "data");
           for (const dataCheck of dataFieldChecks) {
-            const hasLinkedSplitter = newlineSplitters.some((splitter) =>
-              isScopeLinked(dataCheck.node, splitter.node),
-            );
-            const hasLinkedColon = colonIndexChecks.some((colon) =>
-              isScopeLinked(dataCheck.node, colon),
-            );
-            const hasLinkedOtherField = fieldNameChecks.some(
-              (other) => other.field !== "data" && isScopeLinked(dataCheck.node, other.node),
-            );
-            if (hasLinkedSplitter && hasLinkedColon && hasLinkedOtherField) {
+            if (
+              splitterIndex.hasLinked(dataCheck.node) &&
+              colonIndex.hasLinked(dataCheck.node) &&
+              nonDataFieldIndex.hasLinked(dataCheck.node)
+            ) {
               reportOnce(dataCheck.node);
             }
           }
