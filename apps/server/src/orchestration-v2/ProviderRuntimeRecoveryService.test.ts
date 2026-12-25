@@ -35,6 +35,7 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import { runAbortNextTurnNote } from "./RestartBackgroundNote.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
@@ -629,6 +630,7 @@ it.effect.each([
   "none",
   "same turn",
   "interrupted during drain",
+  "earlier turn interrupted during drain",
   "next turn interrupted during drain",
   "next turn",
   "missing turn",
@@ -675,11 +677,15 @@ it.effect.each([
                 runAttemptId: RunAttemptId.make("attempt_restart_notice"),
                 ordinal: 1,
                 status:
-                  scenario === "next turn" || scenario === "next turn interrupted during drain"
+                  scenario === "next turn" ||
+                  scenario === "next turn interrupted during drain" ||
+                  scenario === "earlier turn interrupted during drain"
                     ? "completed"
                     : "running",
               },
-              ...(scenario === "next turn" || scenario === "next turn interrupted during drain"
+              ...(scenario === "next turn" ||
+              scenario === "next turn interrupted during drain" ||
+              scenario === "earlier turn interrupted during drain"
                 ? [
                     {
                       id: ProviderTurnId.make("continued-turn"),
@@ -736,7 +742,10 @@ it.effect.each([
                 runId,
                 nodeId: rootNodeId,
                 providerThreadId,
-                providerTurnId,
+                providerTurnId:
+                  scenario === "earlier turn interrupted during drain"
+                    ? ProviderTurnId.make("continued-turn")
+                    : providerTurnId,
                 type: "run_interrupt_request",
                 status: "completed",
                 startedAt: DateTime.makeUnsafe("2026-12-25T10:01:00.000Z"),
@@ -752,6 +761,9 @@ it.effect.each([
                     limit: 3,
                   },
                   inFlightAtAbort: scenario === "next turn interrupted during drain" ? 0 : 1,
+                  ...(scenario === "next turn interrupted during drain"
+                    ? {}
+                    : { inFlightCalls: [{ tool: "file_change", input: "edit" }] }),
                   calls: [{ tool: "file_change", input: "edit", status: "unknown" }],
                 },
               },
@@ -849,6 +861,7 @@ it.effect.each([
           ordinal: 4,
           status:
             scenario === "interrupted during drain" ||
+            scenario === "earlier turn interrupted during drain" ||
             scenario === "next turn interrupted during drain"
               ? "interrupted"
               : "completed",
@@ -932,10 +945,29 @@ it.effect.each([
           run?.payload.abort?.inFlightAtAbort,
           scenario === "missing turn" ||
             scenario === "interrupted during drain" ||
+            scenario === "earlier turn interrupted during drain" ||
             scenario === "next turn interrupted during drain"
             ? 1
             : 0,
         );
+        assert.deepEqual(
+          run?.payload.abort?.inFlightCalls,
+          scenario === "missing turn" ||
+            scenario === "interrupted during drain" ||
+            scenario === "earlier turn interrupted during drain" ||
+            scenario === "next turn interrupted during drain"
+            ? [{ tool: "file_change", input: "edit" }]
+            : undefined,
+        );
+        if (
+          scenario === "interrupted during drain" ||
+          scenario === "earlier turn interrupted during drain"
+        ) {
+          const note = runAbortNextTurnNote(run!.payload.abort!);
+          assert.isDefined(note);
+          assert.include(note!, "1 call was in flight at the stop (file_change:edit)");
+          assert.notInclude(note!, "command_execution:execute");
+        }
         assert.deepEqual(
           committedInput?.effects.map((effect) => effect.request.type),
           ["run.abort-notify"],

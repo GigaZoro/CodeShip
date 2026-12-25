@@ -365,15 +365,13 @@ function formatLoopGuardAction(
 }
 
 function formatLoopGuardInFlight(
-  abort: Pick<OrchestrationV2RunAbort, "inFlightAtAbort" | "calls">,
+  abort: Pick<OrchestrationV2RunAbort, "inFlightAtAbort" | "inFlightCalls">,
 ): string {
   const count = abort.inFlightAtAbort;
   if (count === 0) {
     return "No tool calls were in flight at the stop.";
   }
-  const examples = (abort.calls ?? [])
-    .filter((call) => call.status === undefined || call.status === "unknown")
-    .slice(0, count);
+  const examples = (abort.inFlightCalls ?? []).slice(0, count);
   const exampleText = examples.map((call) => `${call.tool}:${call.input}`).join(", ");
   const callSummary =
     examples.length === 0

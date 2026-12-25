@@ -714,6 +714,7 @@ const RUN_STOP_CAUSE_EXPECTATIONS = {
         limit: 150,
       },
       inFlightAtAbort: 1,
+      inFlightCalls: [{ tool: "command_execution", input: "execute" }],
       calls: [{ tool: "command_execution", input: "execute", status: "unknown" }],
     },
     nextTurn: {
@@ -981,35 +982,87 @@ it.each(
 
 it.each([
   {
-    name: "zero in flight ignores completed calls",
+    name: "zero in flight ignores completed and unknown calls",
     inFlightAtAbort: 0,
-    calls: [{ tool: "command_execution", input: "execute", status: "completed" as const }],
-    expected: "No tool calls were in flight at the stop.",
-  },
-  {
-    name: "older open call pushed out of the 3-call sample still reports count without fabricating examples",
-    inFlightAtAbort: 1,
     calls: [
       { tool: "command_execution", input: "execute", status: "completed" as const },
-      { tool: "file_change", input: "edit", status: "completed" as const },
-      { tool: "file_change", input: "update", status: "completed" as const },
+      { tool: "command_execution", input: "execute", status: "unknown" as const },
+    ],
+    expected: "No tool calls were in flight at the stop.",
+    excludes: ["command_execution:execute"],
+  },
+  {
+    name: "legacy abort without inFlightCalls never guesses from unknown calls or subagents",
+    inFlightAtAbort: 1,
+    calls: [
+      { tool: "command_execution", input: "execute", status: "unknown" as const },
+      { tool: "subagent", input: "delegate", status: "unknown" as const },
     ],
     expected:
       "1 call was in flight at the stop; verify whether any state-changing action took effect before repeating it.",
+    excludes: ["command_execution:execute", "subagent:delegate"],
+  },
+  {
+    name: "declined command plus cut file change names only the cut file change",
+    inFlightAtAbort: 1,
+    inFlightCalls: [{ tool: "file_change", input: "edit" }],
+    calls: [
+      { tool: "command_execution", input: "execute", status: "unknown" as const },
+      { tool: "command_execution", input: "execute", status: "unknown" as const },
+      { tool: "file_change", input: "edit", status: "unknown" as const },
+    ],
+    expected:
+      "1 call was in flight at the stop (file_change:edit); verify whether any state-changing action took effect before repeating it.",
+    excludes: ["command_execution:execute"],
+  },
+  {
+    name: "running subagent plus cut command names only the command",
+    inFlightAtAbort: 1,
+    inFlightCalls: [{ tool: "command_execution", input: "execute" }],
+    calls: [
+      { tool: "subagent", input: "delegate", status: "unknown" as const },
+      { tool: "command_execution", input: "execute", status: "unknown" as const },
+    ],
+    expected:
+      "1 call was in flight at the stop (command_execution:execute); verify whether any state-changing action took effect before repeating it.",
+    excludes: ["subagent:delegate"],
+  },
+  {
+    name: "running subagent in calls plus open command evicted from calls names only the command",
+    inFlightAtAbort: 1,
+    inFlightCalls: [{ tool: "command_execution", input: "execute" }],
+    calls: [
+      { tool: "subagent", input: "delegate", status: "unknown" as const },
+      { tool: "file_change", input: "edit", status: "completed" as const },
+      { tool: "file_search", input: "search", status: "completed" as const },
+    ],
+    expected:
+      "1 call was in flight at the stop (command_execution:execute); verify whether any state-changing action took effect before repeating it.",
+    excludes: ["subagent:delegate"],
   },
   {
     name: "exact example list matches count",
     inFlightAtAbort: 2,
+    inFlightCalls: [
+      { tool: "command_execution", input: "execute" },
+      { tool: "file_change", input: "edit" },
+    ],
     calls: [
       { tool: "command_execution", input: "execute", status: "unknown" as const },
       { tool: "file_change", input: "edit", status: "unknown" as const },
     ],
     expected:
       "2 calls were in flight at the stop (command_execution:execute, file_change:edit); verify whether any state-changing action took effect before repeating it.",
+    excludes: [],
   },
   {
-    name: "six parallel cut calls with 3-entry sample says including",
+    name: "six parallel cut calls with 3-entry inFlightCalls sample says including",
     inFlightAtAbort: 6,
+    inFlightCalls: [
+      { tool: "command_execution", input: "execute" },
+      { tool: "file_change", input: "edit" },
+      { tool: "file_search", input: "search" },
+    ],
     calls: [
       { tool: "command_execution", input: "execute", status: "unknown" as const },
       { tool: "file_change", input: "edit", status: "unknown" as const },
@@ -1017,22 +1070,30 @@ it.each([
     ],
     expected:
       "6 calls were in flight at the stop (including command_execution:execute, file_change:edit, file_search:search); verify whether any state-changing action took effect before repeating it.",
+    excludes: [],
   },
-] as const)("formats loop-guard in-flight counts from inFlightAtAbort: $name", (row) => {
-  const note = runAbortNextTurnNote({
-    cause: {
-      kind: "loop_guard",
-      code: "tool_call_cap_exceeded",
-      role: "scheduled",
-      observedCount: 151,
-      limit: 150,
-    },
-    inFlightAtAbort: row.inFlightAtAbort,
-    calls: row.calls,
-  });
-  assert.isDefined(note);
-  assert.include(note!, row.expected);
-});
+] as const)(
+  "formats loop-guard in-flight counts from inFlightAtAbort and inFlightCalls: $name",
+  (row) => {
+    const note = runAbortNextTurnNote({
+      cause: {
+        kind: "loop_guard",
+        code: "tool_call_cap_exceeded",
+        role: "scheduled",
+        observedCount: 151,
+        limit: 150,
+      },
+      inFlightAtAbort: row.inFlightAtAbort,
+      ...("inFlightCalls" in row ? { inFlightCalls: row.inFlightCalls } : {}),
+      calls: row.calls,
+    });
+    assert.isDefined(note);
+    assert.include(note!, row.expected);
+    for (const fragment of row.excludes) {
+      assert.notInclude(note!, fragment);
+    }
+  },
+);
 
 const loopGuardBoundaryCases = (): ReadonlyArray<{
   readonly name: string;

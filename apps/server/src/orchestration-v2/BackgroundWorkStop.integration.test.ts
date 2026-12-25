@@ -1419,10 +1419,11 @@ it.effect.each(["loop-guard", "user-stop"] as const)(
           throw new Error("Expected system_notice for stopped background work.");
         }
         if (ending === "loop-guard") {
-          assert.equal(
-            afterFirst.runs.find((run) => run.id === first.runId)?.abort?.inFlightAtAbort,
-            1,
-          );
+          const firstAbort = afterFirst.runs.find((run) => run.id === first.runId)?.abort;
+          assert.equal(firstAbort?.inFlightAtAbort, 1);
+          assert.deepEqual(firstAbort?.inFlightCalls, [
+            { tool: "command_execution", input: "execute" },
+          ]);
           assert.equal(notice.title, "Stopped by loop guard");
           assert.include(notice.message, "CodeShip's loop guard ended the agent process");
           assert.notInclude(notice.message, "Stopping the chat");
@@ -1458,7 +1459,7 @@ it.effect.each(["loop-guard", "user-stop"] as const)(
           assert.include(secondPrompt, "151 of 150");
           assert.include(
             secondPrompt,
-            "1 call was in flight at the stop; verify whether any state-changing action took effect before repeating it.",
+            "1 call was in flight at the stop (command_execution:execute); verify whether any state-changing action took effect before repeating it.",
           );
           assert.notInclude(secondPrompt, "No tool calls were in flight");
           assert.include(secondPrompt, "Continue with the work and do not wait for the user");

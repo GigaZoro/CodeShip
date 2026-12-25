@@ -1003,10 +1003,10 @@ export const layer: Layer.Layer<
             ? undefined
             : {
                 cause,
-                inFlightAtAbort:
-                  cause.kind === "loop_guard" && input.abortContext
-                    ? input.abortContext.countInFlight(input.openToolItems?.values() ?? [])
-                    : Math.max(
+                ...(cause.kind === "loop_guard" && input.abortContext
+                  ? input.abortContext.inFlight(input.openToolItems?.values() ?? [])
+                  : {
+                      inFlightAtAbort: Math.max(
                         input.openToolItems?.size ?? 0,
                         new Set(
                           [...(input.abandonedTurnItems ?? []), ...(input.lostToolCalls ?? [])].map(
@@ -1014,6 +1014,7 @@ export const layer: Layer.Layer<
                           ),
                         ).size,
                       ),
+                    }),
                 ...input.abortContext?.snapshot(),
                 ...abortDisposition(
                   input.run,
@@ -1445,11 +1446,18 @@ export const layer: Layer.Layer<
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
         if (priorDecision) runLoopGuardState.abortedDecision = priorDecision;
         if (adopted !== undefined) {
-          abortContext.turn(adopted.providerTurn);
+          const adoptedTurns = [...(adopted.runProviderTurns ?? [adopted.providerTurn])].toSorted(
+            (left, right) => left.ordinal - right.ordinal,
+          );
+          if (!adoptedTurns.some((turn) => turn.id === adopted.providerTurn.id)) {
+            adoptedTurns.push(adopted.providerTurn);
+          }
+          for (const turn of adoptedTurns) abortContext.turn(turn);
           for (const node of adopted.toolNodes ?? []) abortContext.node(node);
-          for (const item of adopted.turnItems) abortContext.observe(item);
+          const adoptedItems = adopted.runTurnItems ?? adopted.turnItems;
+          for (const item of adoptedItems) abortContext.observe(item);
           if (priorDecision !== null && priorRequest !== undefined) {
-            abortContext.markGuardInterrupt(adopted.turnItems, {
+            abortContext.markGuardInterrupt(adoptedItems, {
               interruptedSince: guardRequestTimestamp(priorRequest),
             });
           }
@@ -1559,8 +1567,8 @@ export const layer: Layer.Layer<
         // Stored snapshots, so a terminal T3 writes itself can settle them as stored.
         const openToolTurnItems = yield* Ref.make<ReadonlyMap<TurnItemId, OrchestrationV2TurnItem>>(
           new Map(
-            adopted?.turnItems
-              .filter((item) => abortContext.owns(item) && isOpenToolTurnItem(item))
+            (adopted?.runTurnItems ?? adopted?.turnItems)
+              ?.filter((item) => abortContext.owns(item) && isOpenToolTurnItem(item))
               .map((item) => [item.id, item] as const),
           ),
         );
@@ -1901,7 +1909,7 @@ export const layer: Layer.Layer<
                 reason: decision.reason,
                 guardAbort: {
                   cause: guardCause(decision),
-                  inFlightAtAbort: abortContext.countInFlight(openAtGuard),
+                  ...abortContext.inFlight(openAtGuard),
                   ...abortContext.snapshot(),
                 },
                 occurredAt: now,

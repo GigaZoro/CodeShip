@@ -5492,10 +5492,18 @@ export const layer: Layer.Layer<
         if (providerTurn?.nativeTurnRef == null) {
           return yield* notAdoptable(`Run ${run.id} has no running provider turn to take over.`);
         }
+        const runProviderTurns = projection.providerTurns.filter(
+          (turn) => turn.runAttemptId === attempt.id && turn.providerThreadId === providerThread.id,
+        );
         const turnItems = projection.turnItems.filter(
           (item) => item.providerTurnId === providerTurn.id,
         );
-        const toolNodes = yield* loadAbortToolNodes(projectionStore, run, providerTurn, turnItems);
+        const toolNodes = yield* loadAbortToolNodes(
+          projectionStore,
+          run,
+          runProviderTurns,
+          projection.turnItems,
+        );
         const providerSessionId = providerThread.providerSessionId;
         const runtimePolicyResolved = yield* runtimePolicy
           .resolve({ thread: projection.thread, modelSelection: run.modelSelection, run })
@@ -5610,10 +5618,7 @@ export const layer: Layer.Layer<
               toolNodes,
               turnItems,
               runtimeRequests: pendingRequests,
-              runProviderTurns: projection.providerTurns.filter(
-                (turn) =>
-                  turn.runAttemptId === attempt.id && turn.providerThreadId === providerThread.id,
-              ),
+              runProviderTurns,
               runTurnItems: projection.turnItems,
             },
           })

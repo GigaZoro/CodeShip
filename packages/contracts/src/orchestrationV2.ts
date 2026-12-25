@@ -1221,6 +1221,15 @@ export const OrchestrationV2RunAbort = Schema.Struct({
     }),
   ]),
   inFlightAtAbort: NonNegativeInt,
+  /** Bounded sample (up to `RUN_ABORT_LIMITS.calls`) of the exact calls counted in `inFlightAtAbort`. */
+  inFlightCalls: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        tool: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.tool)),
+        input: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet)),
+      }),
+    ).check(Schema.isMaxLength(RUN_ABORT_LIMITS.calls)),
+  ),
   calls: Schema.optional(
     Schema.Array(
       Schema.Struct({

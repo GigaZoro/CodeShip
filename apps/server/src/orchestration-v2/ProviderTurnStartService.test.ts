@@ -5265,6 +5265,7 @@ effectIt.effect.each([
           limit: 150,
         },
         inFlightAtAbort: 1,
+        inFlightCalls: [{ tool: "command_execution", input: "execute" }],
         calls: [{ tool: "command_execution", input: "execute", status: "unknown" as const }],
       };
       const guarded = {
