@@ -59,13 +59,16 @@ test suites and the jobs the summary lists, so a local pass does not promise a g
 passes and the license check are Vite+ tasks that, like typecheck, replay their last result while
 none of the files they read has changed, so a rebase over unrelated commits does not run them again.
 
-The steps run side by side, as many at once as the machine allows: one per two cores and per 6 GiB
-of available memory, with a typecheck per affected package and the test step's workers counted
-too. Runs in every worktree of the repository share that budget, so several agents checking at once
+The steps run side by side within one host-sized slot pool shared by every run on the machine
+(sized by `check_slots.max_workers` when configured, otherwise one slot per two cores and per 6 GiB of total memory),
+while each run caps its own take at one worker per two cores and per 6 GiB of available memory,
+with a typecheck per affected package and the test step's workers counted too.
+Runs in every worktree and clone on the host share that slot set, so several agents checking at once
 take turns instead of overloading the machine; a run that finds every slot taken says so and waits.
 On a large machine a run takes about as long as its slowest step, usually
-knip's exports pass at about 10 s. Pass `--concurrency <n>` or set `CHECK_CHANGED_CONCURRENCY` to
-change the limit (`1` runs the steps one by one). A step that runs past `--timeout <seconds>` or
+knip's exports pass at about 10 s.
+Pass `--concurrency <n>` or set `CHECK_CHANGED_CONCURRENCY` to
+cap a run's own take (`1` runs its steps one by one) without changing the host's slot pool (`CHECK_CHANGED_SLOT_BUDGET` overrides the pool size in isolated fixtures). A step that runs past `--timeout <seconds>` or
 `CHECK_CHANGED_TIMEOUT` (default 900), counted in time the machine is awake, is killed with every process it started and reported as
 `TIMEOUT`, not as a failing check. On macOS and Windows, whose test timers count sleep, if the machine slept during a failed
 test attempt, failed and unfinished groups run once more. A run whose checkout changed while it ran fails and lists the
@@ -89,13 +92,16 @@ selection.
 Set `CHECK_CHANGED_FAIL_FAST=1` (as every landing check does, including pre-wait and speculative checks) to stop remaining test groups and slow test steps at the first test failure while static checks still finish.
 Slot priority stays with the turn holder.
 A speculative check gets it when the turn arrives while it runs: the landing creates the file named by `CHECK_CHANGED_PROMOTION_FILE`.
-That variable and `CHECK_CHANGED_FAIL_FAST` are stripped from spawned step and test environments.
+Set `CHECK_CHANGED_SLOT_PRIORITY=1` (as a leased upstream-sync check does) to wait ahead of ordinary runs without preempting landing turns, blocking free slots while running, or enabling fail-fast.
+Those variables, `CHECK_CHANGED_SLOT_BUDGET`, and `CHECK_CHANGED_FAIL_FAST` are stripped from spawned step and test environments.
 A run under the landing turn stops every remaining step at its first failure instead, since it can no longer pass: the first step to end
 `FAIL` or `TIMEOUT` stops the others, which report `STOPPED`, and the first failing test group ends the test step. Each run uses a private copy of a cache that every commit with the same install shares;
 once that cache reaches 1 GiB, runs start a new one, and a cache is removed after three days
-without a run. While the tests run, the step publishes the groups that passed every 15 seconds,
-and again when it ends, even after a timeout or interruption, each time only if HEAD and runtime
-inputs still match. A change to either fails the test step and stops its publishing. A force-killed
+without a run.
+While the tests run, the step publishes the groups that passed every 15 seconds whenever HEAD and runtime inputs match,
+and again when it ends, even after a timeout or interruption.
+A mid-run difference (such as a short-lived test scratch executable) holds back only that publish, and later clean checks resume publishing;
+only the comparison after the tests end decides whether the test step is discarded. A force-killed
 run loses the groups no publish has reached yet: those that passed after its last publish, or whose
 publish failed or found the inputs could not be compared. The summary names a publish that failed,
 and later runs rerun its groups. Retries and rebases across

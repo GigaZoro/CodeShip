@@ -528,6 +528,27 @@ describe("upstream sync", () => {
     });
   });
 
+  it("sets CHECK_CHANGED_SLOT_PRIORITY=1 for a leased sync check and honors an explicit caller override", () => {
+    const repo = fixture({ upstream: { "shared.txt": "upstream\n" } });
+    commitFiles(repo.sync, { "shared.txt": "ours\n" }, "ours");
+    const frozen = repo.originMain();
+    expect(begin(repo.sync, START)).toMatchObject({
+      status: "conflicts",
+      conflicts: ["shared.txt"],
+    });
+    commitFiles(repo.sync, { "shared.txt": "resolved\n" }, "resolve conflict");
+    expect(checkCommand(repo.sync, {})).toEqual({
+      args: ["run", "check:changed", frozen],
+      env: { CHECK_CHANGED_TIMEOUT: "3600", CHECK_CHANGED_SLOT_PRIORITY: "1" },
+      covers: { commit: repo.head(), base: frozen },
+    });
+    expect(checkCommand(repo.sync, { CHECK_CHANGED_SLOT_PRIORITY: "0" })).toEqual({
+      args: ["run", "check:changed", frozen],
+      env: { CHECK_CHANGED_TIMEOUT: "3600", CHECK_CHANGED_SLOT_PRIORITY: "0" },
+      covers: { commit: repo.head(), base: frozen },
+    });
+  });
+
   it("holds once three hours have passed, even when it could land", async () => {
     const repo = fixture();
     const frozen = repo.originMain();

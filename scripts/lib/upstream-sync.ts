@@ -597,7 +597,13 @@ export function checkCommand(worktree: string, env: NodeJS.ProcessEnv) {
   const covers: CheckedCommit = { commit, base: state.base };
   return {
     args: ["run", "check:changed", state.base],
-    env: { ...env, CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? CHECK_TIMEOUT_SECONDS },
+    env: {
+      ...env,
+      CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? CHECK_TIMEOUT_SECONDS,
+      ...(state.leased !== undefined
+        ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
+        : {}),
+    },
     covers,
   };
 }

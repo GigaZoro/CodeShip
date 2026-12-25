@@ -38,7 +38,7 @@ import * as NodePath from "node:path";
 import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as NodeUtil from "node:util";
-import { readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
+import { machineBudgetSlots, readMachineCheckPolicy } from "@t3tools/shared/machineCheckPolicy";
 
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -191,16 +191,27 @@ const batched = <S>(
 export const defaultConcurrency = (cores: number, availableBytes: number) =>
   Math.max(1, Math.min(Math.floor(cores / 2), Math.floor(availableBytes / (6 * GiB))));
 
+// Every run on the machine shares one slot-file set sized by the host's check policy or hardware
+// constants, independent of any single run's cgroup available memory or --concurrency.
+export const hostSlotBudget = (cores: number, totalBytes: number, policyMaxWorkers?: number) =>
+  policyMaxWorkers !== undefined
+    ? Math.max(1, policyMaxWorkers)
+    : machineBudgetSlots(cores, totalBytes);
+
 // Another run frees its slots without telling this one, so a run that found none looks again this often.
 const SLOT_POLL_INTERVAL = "1 second";
 const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
 const CHECK_FAIL_FAST_ENV = "CHECK_CHANGED_FAIL_FAST";
 const CHECK_PROMOTION_FILE_ENV = "CHECK_CHANGED_PROMOTION_FILE";
+const CHECK_SLOT_BUDGET_ENV = "CHECK_CHANGED_SLOT_BUDGET";
+const CHECK_SLOT_PRIORITY_ENV = "CHECK_CHANGED_SLOT_PRIORITY";
 // Every variable that is this run's own, in upper case.
 const RUN_SCOPED_ENV: ReadonlyArray<string> = [
   CHECK_METRICS_FILE_ENV,
   CHECK_FAIL_FAST_ENV,
   CHECK_PROMOTION_FILE_ENV,
+  CHECK_SLOT_BUDGET_ENV,
+  CHECK_SLOT_PRIORITY_ENV,
   "T3_WINDOWS_CHECK_PART",
 ];
 const CHECK_METRICS_SCHEMA = 1;
@@ -214,6 +225,8 @@ const clearMetricsEnv = (
     [CHECK_METRICS_FILE_ENV]: undefined,
     [CHECK_FAIL_FAST_ENV]: undefined,
     [CHECK_PROMOTION_FILE_ENV]: undefined,
+    [CHECK_SLOT_BUDGET_ENV]: undefined,
+    [CHECK_SLOT_PRIORITY_ENV]: undefined,
   };
   for (const key of Object.keys(source)) {
     if (RUN_SCOPED_ENV.includes(key.toUpperCase())) env[key] = undefined;
@@ -226,6 +239,7 @@ const clearMetricsEnv = (
 let nextWaiterSequence = 0;
 
 const WAITER_MARKER_PREFIX = "waiter-";
+const PRIORITY_WAITER_MARKER_PREFIX = "priority-wait-";
 const WAITER_MARKER_PATTERN = /^waiter-(\d+)-(\d+)-(\d+)\.sqlite$/;
 
 interface WaiterMarkerKey {
@@ -262,8 +276,11 @@ const sharedBudget = (
   size: number,
   startsUnderTurn: boolean,
   platform: NodeJS.Platform,
+  maxHolding = size,
+  startsWithPriority = startsUnderTurn,
 ) => {
   let landing = startsUnderTurn;
+  const priority = startsUnderTurn || startsWithPriority;
   const files = Array.from({ length: size }, (_, index) =>
     NodePath.join(directory, `slot-${index}.sqlite`),
   );
@@ -393,13 +410,14 @@ const sharedBudget = (
     // its transaction is already closed, so a later probe removes it once the handle closes.
     removeMarker(markerFile);
   };
-  /** Acquires a FIFO waiter marker for a non-landing run that is waiting with zero held slots. */
+  /** Acquires a waiter marker for a non-landing run that is waiting with zero held slots. */
   const markWaiter = (now: number) => {
     if (landing || waiter) return true;
     if (waiterTicket === undefined) {
       const sequence = ++nextWaiterSequence;
       const timestamp = Math.max(0, Math.floor(now));
-      const name = `${WAITER_MARKER_PREFIX}${String(timestamp).padStart(16, "0")}-${String(process.pid).padStart(10, "0")}-${String(sequence).padStart(6, "0")}.sqlite`;
+      const prefix = priority ? PRIORITY_WAITER_MARKER_PREFIX : WAITER_MARKER_PREFIX;
+      const name = `${prefix}${String(timestamp).padStart(16, "0")}-${String(process.pid).padStart(10, "0")}-${String(sequence).padStart(6, "0")}.sqlite`;
       waiterTicket = {
         key: { name, timestamp, pid: process.pid, sequence },
         file: NodePath.join(directory, name),
@@ -441,6 +459,10 @@ const sharedBudget = (
       // A held marker's -journal file is not a database.
       .filter((name) => name.startsWith(markerPrefix) && name.endsWith(".sqlite"))
       .some((name) => probeMarkerLive(NodePath.join(directory, name)));
+  const priorityWaits = () =>
+    NodeFS.readdirSync(directory)
+      .filter((name) => name.startsWith(PRIORITY_WAITER_MARKER_PREFIX) && name.endsWith(".sqlite"))
+      .some((name) => probeMarkerLive(NodePath.join(directory, name)));
   const olderWaiterExists = () => {
     const self = waiter?.key;
     const candidates = NodeFS.readdirSync(directory)
@@ -459,10 +481,17 @@ const sharedBudget = (
       try: () => {
         const held: Array<NodeSqlite.DatabaseSync> = [];
         const warnNotADb: Array<string> = [];
-        if (!landing && (landingWaits() || olderWaiterExists())) return { held, warnNotADb };
+        const limit = Math.min(max, maxHolding - holding);
+        if (limit <= 0) return { held, warnNotADb };
+        if (
+          !landing &&
+          (landingWaits() || (!priority && (priorityWaits() || olderWaiterExists())))
+        ) {
+          return { held, warnNotADb };
+        }
         try {
           for (const file of files) {
-            if (held.length === max) break;
+            if (held.length === limit) break;
             let db: NodeSqlite.DatabaseSync | undefined;
             try {
               db = new NodeSqlite.DatabaseSync(file);
@@ -560,6 +589,7 @@ const sharedBudget = (
     while (!(yield* Effect.try({ try: markLanding, catch: String }))) {
       yield* Effect.sleep(SLOT_POLL_INTERVAL);
     }
+    unmarkWaiter();
   });
   const close = () => {
     try {
@@ -741,6 +771,8 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   steps: ReadonlyArray<Step<R>>,
   options: {
     readonly concurrency: number;
+    // Host-level slot-file pool ceiling shared by all runs using `slotDirectory`; defaults to `concurrency`.
+    readonly slotBudget?: number;
     readonly maxWorkers?: number;
     readonly timeoutSeconds: number;
     // An existing directory holding the machine's budget slots; every run given the same one shares them.
@@ -748,6 +780,9 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
     // Set for the run that holds main's landing turn: other runs start no step until it ends,
     // and its first failing step stops the rest.
     readonly landing?: boolean;
+    // Prioritizes this run's slot waits ahead of ordinary waiters (behind landing turns) without
+    // holding a marker while running or enabling landing fail-fast.
+    readonly prioritySlots?: boolean;
     // The landing command creates this file when its turn reaches a check that already runs. From then on
     // the run takes slots as `landing` does; how it stops after a failure stays as it started.
     readonly promotionFile?: string | undefined;
@@ -763,18 +798,22 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
   const slowStopped = yield* Deferred.make<void>();
   let slowStopCause: { readonly name: string; readonly outcome: "FAIL" | "TIMEOUT" } | undefined;
   const failFast = (options.landing ?? false) || (options.failFast ?? false);
+  const slotBudget = Math.max(1, options.slotBudget ?? options.concurrency);
+  const maxWorkers = Math.max(
+    1,
+    Math.min(options.concurrency, slotBudget, options.maxWorkers ?? Infinity),
+  );
   const budget = sharedBudget(
     options.slotDirectory,
-    options.concurrency,
+    slotBudget,
     options.landing ?? false,
     yield* HostProcess.Platform,
+    maxWorkers,
+    options.prioritySlots ?? false,
   );
   // Steps claim budget one at a time, in order, so a step later in the list
   // never starts ahead of one still waiting for a slot.
   const admission = yield* Semaphore.make(1);
-  const maxWorkers = Math.min(options.concurrency, options.maxWorkers ?? Infinity);
-  const workerLimit =
-    options.maxWorkers === undefined ? undefined : yield* Semaphore.make(maxWorkers);
   const serial = yield* Semaphore.make(1);
   const slowTestCount = steps.filter((candidate) => candidate.slowTest).length;
   const stopSignalFor = (step: Step<R>) =>
@@ -860,20 +899,7 @@ export const runSteps = Effect.fn("checkChanged.runSteps")(function* <R>(
       const limited = Effect.scoped(
         Effect.gen(function* () {
           const requested = Math.min(step.workers ?? 1, maxWorkers);
-          const slots = yield* untilStopped(
-            admission.withPermit(
-              Effect.gen(function* () {
-                if (workerLimit !== undefined) {
-                  yield* Effect.acquireRelease(
-                    workerLimit.take(requested),
-                    () => workerLimit.release(requested),
-                    { interruptible: true },
-                  );
-                }
-                return yield* budget.take(requested);
-              }),
-            ),
-          );
+          const slots = yield* untilStopped(admission.withPermit(budget.take(requested)));
           // A step whose slots came as the run stopped does not start.
           if (Option.isNone(slots) || (yield* isStopped)) return stoppedResult();
           const result = yield* timed(slots.value);
@@ -2537,7 +2563,6 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       catch: (cause) => (cause instanceof Error ? cause.message : String(cause)),
     }),
   );
-  yield* Effect.sync(() => sweepStaleTempDirs());
   // macOS counts its file cache as used, so available memory there would
   // starve a large Mac. Elsewhere availableMemory() honors a cgroup limit.
   const platform = yield* HostProcess.Platform;
@@ -2556,6 +2581,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const shard = Option.getOrUndefined(yield* Config.option(Config.String("T3_WINDOWS_CHECK_PART")));
   const landing =
     shard !== undefined || Option.isSome(yield* Config.option(Config.String("T3_LANDING_TURN")));
+  const prioritySlots =
+    landing ||
+    Option.getOrElse(
+      yield* Config.option(Config.String(CHECK_SLOT_PRIORITY_ENV)),
+      () => "",
+    ).trim() === "1";
   const failFast =
     landing ||
     Option.getOrElse(yield* Config.option(Config.String(CHECK_FAIL_FAST_ENV)), () => "").trim() ===
@@ -2576,6 +2607,11 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   const hostname = yield* HostProcess.Hostname;
   const { settings: checkPolicy } = yield* Effect.sync(() =>
     readMachineCheckPolicy(home, hostname),
+  );
+  const slotBudget = Option.getOrElse(
+    yield* override("slot-budget", Option.none(), CHECK_SLOT_BUDGET_ENV),
+    () =>
+      hostSlotBudget(NodeOS.availableParallelism(), NodeOS.totalmem(), checkPolicy?.max_workers),
   );
   const workerOptions = checkPolicy !== null ? { maxWorkers: checkPolicy.max_workers } : {};
   const timeoutOverride = yield* override("timeout", input.timeout, "CHECK_CHANGED_TIMEOUT");
@@ -2621,10 +2657,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
       ),
       {
         concurrency,
+        slotBudget,
         ...workerOptions,
         timeoutSeconds: testStepMaxSeconds,
         slotDirectory: yield* hostBudgetDirectory(),
         landing,
+        prioritySlots,
         promotionFile,
         failFast,
         onSlotWaitMs: metrics.onSlotWaitMs,
@@ -3423,10 +3461,12 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
         : steps;
   const results = yield* runSteps(stepsToRun, {
     concurrency,
+    slotBudget,
     ...workerOptions,
     timeoutSeconds,
     slotDirectory,
     landing,
+    prioritySlots,
     promotionFile,
     failFast,
     onSlotWaitMs: metrics.onSlotWaitMs,
@@ -3605,7 +3645,7 @@ export const checkChangedCommand = Command.make(
     ),
     concurrency: Flag.Int("concurrency").pipe(
       Flag.withDescription(
-        "Budget of parallel steps and test workers, shared by every run on this machine, in any clone or repository (slots live in the temp folder, or CHECK_CHANGED_BUDGET_DIR); also CHECK_CHANGED_CONCURRENCY. Defaults to one per two cores and per 6 GiB of available memory.",
+        "Maximum parallel steps and test workers this run may hold from the host's shared slot pool (slots live in the temp folder, or CHECK_CHANGED_BUDGET_DIR, sized by machine policy or host hardware); also CHECK_CHANGED_CONCURRENCY. Defaults to one per two cores and per 6 GiB of available memory.",
       ),
       Flag.optional,
     ),
