@@ -1129,6 +1129,13 @@ export const OrchestratorMcpThreadInterruptResult = Schema.Struct({
 });
 export type OrchestratorMcpThreadInterruptResult = typeof OrchestratorMcpThreadInterruptResult.Type;
 
+export const OrchestratorMcpCapabilitiesView = Schema.Literals([
+  "routing",
+  "fleet_capacity",
+  "full",
+]);
+export type OrchestratorMcpCapabilitiesView = typeof OrchestratorMcpCapabilitiesView.Type;
+
 export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   search: Schema.optional(
@@ -1142,6 +1149,12 @@ export const OrchestratorMcpCapabilitiesInput = Schema.Struct({
     Schema.Boolean.annotate({
       description:
         "Add available usage for enabled provider accounts: meters, credits, banked resets. Reads one older than 10 minutes again.",
+    }),
+  ),
+  view: Schema.optional(
+    OrchestratorMcpCapabilitiesView.annotate({
+      description:
+        "Default fleet_capacity: providers and capacity. routing: no capacity. full: also why starts waited (recentAdmissionDecisions, parkedImplementationSlots).",
     }),
   ),
 });
@@ -1321,6 +1334,8 @@ export const OrchestratorMcpProviderCapability = Schema.Struct({
   providerInstanceId: ProviderInstanceId,
   driverKind: ProviderDriverKind,
   displayName: Schema.NullOr(Schema.String),
+  /** Present and false when the provider instance is disabled. */
+  enabled: Schema.optional(Schema.Boolean),
   models: Schema.Array(
     Schema.Struct({
       id: Schema.String,
@@ -1446,7 +1461,7 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
     }),
   ),
   lastObservedFleetSeats: Schema.optional(NonNegativeInt),
-  /** Last known slots on silent peers, by repository key. Excluded from active counts. */
+  /** View `full` only. Last known slots on silent peers, by repository key. Excluded from active counts. */
   parkedImplementationSlots: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -1459,7 +1474,7 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
       }),
     ),
   ),
-  /** The newest implementation admission decisions, oldest first: why a start was admitted or held. JSON only: MCP cannot encode `undefined` (AB#10678). */
+  /** View `full` only. The newest implementation admission decisions, oldest first: why a start was admitted or held. JSON only: MCP cannot encode `undefined` (AB#10678). */
   recentAdmissionDecisions: Schema.optional(
     Schema.Array(Schema.Record(Schema.String, Schema.Json)),
   ),
@@ -1497,6 +1512,8 @@ export const OrchestratorMcpMachineCapacity = Schema.Struct({
 export type OrchestratorMcpMachineCapacity = typeof OrchestratorMcpMachineCapacity.Type;
 
 export const OrchestratorMcpCapabilitiesResult = Schema.Struct({
+  /** UTC ISO-8601 time when this snapshot was built. */
+  generatedAt: Schema.optional(IsoDateTime),
   parentThreadId: Schema.NullOr(ThreadId),
   inheritedProviderInstanceId: Schema.NullOr(ProviderInstanceId),
   inheritedModel: Schema.NullOr(Schema.String),

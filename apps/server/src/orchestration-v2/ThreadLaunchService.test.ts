@@ -41,6 +41,7 @@ import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import { assert, it, vi } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -53,6 +54,7 @@ import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -382,17 +384,19 @@ function makeHarness(options: HarnessOptions = {}) {
       ),
     ),
   );
+  const layerWithoutLaunch = Layer.mergeAll(
+    layerRegistry,
+    layerThreadManagement,
+    layerTitleRegeneration,
+    layerOutbox,
+    layerProjections,
+    layerDatabase,
+    layerExternalServices,
+  );
   return {
-    layer: Layer.mergeAll(
-      layerLaunch,
-      layerRegistry,
-      layerThreadManagement,
-      layerTitleRegeneration,
-      layerOutbox,
-      layerProjections,
-      layerDatabase,
-      layerExternalServices,
-    ),
+    layer: Layer.merge(layerLaunch, layerWithoutLaunch),
+    layerLaunch,
+    layerWithoutLaunch,
     createWorktree,
     removeWorktree,
     deleteLocalBranch,
@@ -4538,6 +4542,120 @@ it.effect("remembers a person's cancel when removing the worktree outlasts the s
         [true],
       );
     }).pipe(Effect.provide(harness.layer));
+  }),
+);
+
+// Closing `launchScope` stops the launch service as the server stopping does, and what it stored stays readable.
+const withStoppableLaunches = <A, E>(
+  harness: ReturnType<typeof makeHarness>,
+  test: (context: {
+    readonly launches: ThreadLaunch.ThreadLaunchService["Service"];
+    readonly threads: ThreadManagement.ThreadManagementService["Service"];
+    readonly tracker: WorktreeSetupTracker.WorktreeSetupTracker["Service"];
+    readonly launchScope: Scope.Closeable;
+  }) => Effect.Effect<A, E>,
+) =>
+  Effect.gen(function* () {
+    const memoMap = yield* Layer.makeMemoMap;
+    const kept = yield* Layer.buildWithMemoMap(
+      harness.layerWithoutLaunch,
+      memoMap,
+      yield* Effect.scope,
+    );
+    const launchScope = yield* Effect.acquireRelease(Scope.make(), (scope) =>
+      Scope.close(scope, Exit.void),
+    );
+    const stoppable = yield* Layer.buildWithMemoMap(harness.layerLaunch, memoMap, launchScope);
+    return yield* test({
+      launches: Context.get(stoppable, ThreadLaunch.ThreadLaunchService),
+      threads: Context.get(kept, ThreadManagement.ThreadManagementService),
+      tracker: Context.get(kept, WorktreeSetupTracker.WorktreeSetupTracker),
+      launchScope,
+    });
+  }).pipe(Effect.scoped);
+
+it.effect.each([
+  { name: "a new worktree", workspace: { type: "worktree", baseRef: "main" } },
+  { name: "a folder", workspace: { type: "existing_worktree", worktreePath: "/repo-folder" } },
+] as const)(
+  "leaves a run preparing when the server stops while it sets up $name, so the next start prepares it",
+  ({ workspace }) =>
+    Effect.gen(function* () {
+      const settingUp = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        dispatch: (command, dispatch) =>
+          command.type === "prepared-run.progress" && command.phase === "setup"
+            ? Deferred.succeed(settingUp, undefined).pipe(Effect.andThen(Effect.never))
+            : dispatch(command),
+      });
+      yield* withStoppableLaunches(harness, ({ launches, threads, launchScope }) =>
+        Effect.gen(function* () {
+          const { threadId } = yield* launches.launch(
+            launchInput({
+              command: "launch:server-stops",
+              thread: "thread:server-stops",
+              message: "Start",
+              workspace,
+            }),
+          );
+          yield* Deferred.await(settingUp);
+
+          yield* Scope.close(launchScope, Exit.void);
+
+          const { runs, turnItems } = yield* threads.getThreadProjection(threadId);
+          assert.deepEqual(
+            runs.map((run) => run.status),
+            ["preparing"],
+          );
+          assert.isFalse(turnItems.some((item) => item.type === "error"));
+        }),
+      );
+    }),
+);
+
+it.effect("keeps a person's cancel when the server stops before the worktree is removed", () =>
+  Effect.gen(function* () {
+    const settingUp = yield* Deferred.make<void>();
+    const removing = yield* Deferred.make<void>();
+    const removed = yield* Deferred.make<void>();
+    const harness = makeHarness({
+      runSetup: () => Deferred.succeed(settingUp, undefined).pipe(Effect.andThen(Effect.never)),
+      git: {
+        removeWorktree: () =>
+          Deferred.succeed(removing, undefined).pipe(Effect.andThen(Deferred.await(removed))),
+      },
+    });
+    yield* withStoppableLaunches(harness, ({ launches, threads, tracker, launchScope }) =>
+      Effect.gen(function* () {
+        const { threadId } = yield* launches.launch(
+          launchInput({
+            command: "launch:cancel-then-stop",
+            thread: "thread:cancel-then-stop",
+            message: "Start",
+            workspace: { type: "worktree", baseRef: "main" },
+          }),
+        );
+        yield* Deferred.await(settingUp);
+        const cancelling = yield* Effect.forkChild(tracker.cancel(threadId));
+        yield* Deferred.await(removing);
+
+        const stopping = yield* Effect.forkChild(Scope.close(launchScope, Exit.void), {
+          startImmediately: true,
+        });
+        yield* Deferred.succeed(removed, undefined);
+        yield* Fiber.join(stopping);
+        yield* Fiber.join(cancelling);
+
+        const { runs, turnItems } = yield* threads.getThreadProjection(threadId);
+        assert.equal(runs[0]?.status, "failed");
+        assert.deepEqual(
+          turnItems.flatMap((item) =>
+            item.type === "error" ? [item.failure.cancelledByPerson] : [],
+          ),
+          [true],
+        );
+      }),
+    );
   }),
 );
 

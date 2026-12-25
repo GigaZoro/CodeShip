@@ -52,6 +52,7 @@ import {
   ignoredInputs,
   isMountExecutable,
   hostBudgetPath,
+  hostSlotBudget,
   isTestInput,
   keepModuleCache,
   makeScopedTempDir,
@@ -266,6 +267,14 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
     assert.strictEqual(defaultConcurrency(4, 15 * GiB), 2);
     assert.strictEqual(defaultConcurrency(4, 2 * GiB), 1);
     assert.strictEqual(defaultConcurrency(1, 64 * GiB), 1);
+  });
+
+  it("sizes the shared host slot pool from machine policy or total host hardware", () => {
+    assert.strictEqual(hostSlotBudget(18, 94 * GiB), 9);
+    assert.strictEqual(hostSlotBudget(32, 20 * GiB), 3);
+    assert.strictEqual(hostSlotBudget(18, 94 * GiB, 4), 4);
+    assert.strictEqual(hostSlotBudget(4, 16 * GiB, 9), 9);
+    assert.strictEqual(hostSlotBudget(1, 2 * GiB), 1);
   });
 
   it("budgets each full suite as a serial slowTest step, one worker for the server", () => {
@@ -868,14 +877,14 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
   );
 
   it.effect(
-    "keeps a run's passes out of the shared cache once its inputs changed, even after they change back",
+    "holds back a mid-run publish on a transient input difference, resumes on later clean polls, and keeps the run when inputs match at finish",
     () =>
       Effect.gen(function* () {
         const directory = yield* slotDirectory;
         const shared = NodePath.join(directory, "shared");
         const cache = NodePath.join(directory, "private");
         storePass(shared, "earlier");
-        const answers = [["vite.config.ts"]];
+        const answers = [["the checkout's file modes or untracked names"], [], []];
         const outcome = yield* Effect.scoped(
           Effect.gen(function* () {
             const { finish } = yield* stageTestCache(
@@ -885,6 +894,39 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
             );
             storePass(cache, "group 1");
             yield* TestClock.adjust(PUBLISH_INTERVAL);
+            assert.deepStrictEqual(storedPasses(shared), ["earlier"]);
+            storePass(cache, "group 2");
+            yield* TestClock.adjust(PUBLISH_INTERVAL);
+            assert.deepStrictEqual(storedPasses(shared), ["earlier", "group 1", "group 2"]);
+            storePass(cache, "group 3");
+            return yield* finish;
+          }),
+        );
+        assert.deepStrictEqual(
+          [outcome.changed, storedPasses(shared)],
+          [[], ["earlier", "group 1", "group 2", "group 3"]],
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "discards a run and keeps its passes out of the shared cache when an input difference remains at finish",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        const shared = NodePath.join(directory, "shared");
+        const cache = NodePath.join(directory, "private");
+        storePass(shared, "earlier");
+        const outcome = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const { finish } = yield* stageTestCache(
+              shared,
+              cache,
+              Effect.succeed(["vite.config.ts"]),
+            );
+            storePass(cache, "group 1");
+            yield* TestClock.adjust(PUBLISH_INTERVAL);
+            assert.deepStrictEqual(storedPasses(shared), ["earlier"]);
             storePass(cache, "group 2");
             return yield* finish;
           }),
@@ -1278,6 +1320,231 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
     }),
   );
 
+  it.effect(
+    "runs with concurrency 2 and 6 on a host ceiling of 4 share one 4-slot set without exceeding their caps or stranding upper slots",
+    () =>
+      Effect.gen(function* () {
+        const directory = yield* slotDirectory;
+        let combinedActive = 0;
+        let combinedPeak = 0;
+        let smallActive = 0;
+        let smallPeak = 0;
+        let largeActive = 0;
+        let largePeak = 0;
+        const step = (
+          name: string,
+          workers: number,
+          track: (delta: number) => void,
+        ): Step<never> => ({
+          name,
+          workers,
+          run: (slots) =>
+            Effect.gen(function* () {
+              combinedActive += slots;
+              combinedPeak = Math.max(combinedPeak, combinedActive);
+              track(slots);
+              yield* Effect.sleep("1 second");
+              combinedActive -= slots;
+              track(-slots);
+              return { ok: true, output: "" };
+            }),
+        });
+        const trackSmall = (delta: number) => {
+          smallActive += delta;
+          smallPeak = Math.max(smallPeak, smallActive);
+        };
+        const trackLarge = (delta: number) => {
+          largeActive += delta;
+          largePeak = Math.max(largePeak, largeActive);
+        };
+        const small = yield* runSteps(
+          [step("s1", 1, trackSmall), step("s2", 1, trackSmall), step("s3", 1, trackSmall)],
+          { concurrency: 2, slotBudget: 4, timeoutSeconds: 60, slotDirectory: directory },
+        ).pipe(Effect.forkChild);
+        const large = yield* runSteps([step("l1", 6, trackLarge), step("l2", 4, trackLarge)], {
+          concurrency: 6,
+          slotBudget: 4,
+          timeoutSeconds: 60,
+          slotDirectory: directory,
+        }).pipe(Effect.forkChild);
+        for (let second = 0; second < 10; second++) yield* TestClock.adjust("1 second");
+        const [smallResults, largeResults] = yield* Effect.all([
+          Fiber.join(small),
+          Fiber.join(large),
+        ]);
+        assert.deepStrictEqual(
+          [...smallResults, ...largeResults].map((result) => result.outcome),
+          ["pass", "pass", "pass", "pass", "pass"],
+        );
+        assert.isAtMost(smallPeak, 2);
+        assert.isAtMost(largePeak, 4);
+        assert.isAtMost(combinedPeak, 4);
+        const slotFiles = NodeFS.readdirSync(directory)
+          .filter((name) => /^slot-\d+\.sqlite$/.test(name))
+          .toSorted();
+        assert.deepStrictEqual(slotFiles, [
+          "slot-0.sqlite",
+          "slot-1.sqlite",
+          "slot-2.sqlite",
+          "slot-3.sqlite",
+        ]);
+
+        // A cgroup-capped run (concurrency 2) still claims upper free slots (slot-2..3) when another run holds slot-0..1.
+        const heldLower = yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            [0, 1].map((index) => {
+              const db = new NodeSqlite.DatabaseSync(
+                NodePath.join(directory, `slot-${index}.sqlite`),
+              );
+              db.exec("BEGIN EXCLUSIVE;");
+              return db;
+            }),
+          ),
+          (dbs) => Effect.sync(() => dbs.forEach((db) => db.close())),
+        );
+        assert.strictEqual(heldLower.length, 2);
+        const upperAllocations: Array<number> = [];
+        const capped = yield* runSteps(
+          [
+            {
+              name: "capped-upper",
+              workers: 2,
+              run: (slots) =>
+                Effect.sync(() => {
+                  upperAllocations.push(slots);
+                  return { ok: true, output: "" };
+                }),
+            },
+          ],
+          { concurrency: 2, slotBudget: 4, timeoutSeconds: 60, slotDirectory: directory },
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        assert.deepStrictEqual(
+          (yield* Fiber.join(capped)).map((result) => result.outcome),
+          ["pass"],
+        );
+        assert.deepStrictEqual(upperAllocations, [2]);
+      }),
+  );
+
+  it.effect(
+    "orders priority slot waiters behind landing turns and ahead of normal waiters, without blocking free slots while running or enabling landing fail-fast",
+    () =>
+      Effect.gen(function* () {
+        const started: Array<string> = [];
+        const priorityWaitReported: Array<{ ms: number; underTurnMs: number | undefined }> = [];
+        const step = (name: string, seconds: number): Step<never> => ({
+          name,
+          run: () =>
+            Effect.gen(function* () {
+              started.push(name);
+              yield* Effect.sleep(`${seconds} seconds`);
+              return { ok: true, output: "" };
+            }),
+        });
+        const directory = yield* slotDirectory;
+        const options = { concurrency: 1, timeoutSeconds: 60, slotDirectory: directory };
+        const holder = yield* runSteps([step("holder", 3)], options).pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        const earlier = yield* runSteps([step("earlier", 1)], options).pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        const priority = yield* runSteps([step("priority", 1)], {
+          ...options,
+          prioritySlots: true,
+          onSlotWaitMs: (ms, underTurnMs) => priorityWaitReported.push({ ms, underTurnMs }),
+        }).pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        const landing = yield* runSteps([step("landing", 1)], { ...options, landing: true }).pipe(
+          Effect.forkChild,
+        );
+        for (let second = 0; second < 12; second++) yield* TestClock.adjust("1 second");
+        yield* Effect.all([
+          Fiber.join(holder),
+          Fiber.join(earlier),
+          Fiber.join(priority),
+          Fiber.join(landing),
+        ]);
+        assert.deepStrictEqual(started, ["holder", "landing", "priority", "earlier"]);
+        assert.strictEqual(priorityWaitReported[0]?.underTurnMs, undefined);
+
+        // Once running, a priority check holds no priority-wait marker, so normal checks use free slots.
+        const pool = yield* slotDirectory;
+        const priorityStarted = yield* Deferred.make<void>();
+        const finishPriority = yield* Deferred.make<void>();
+        const normalStarted: Array<string> = [];
+        const runningPriority = yield* runSteps(
+          [
+            {
+              name: "running-priority",
+              run: () =>
+                Deferred.succeed(priorityStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(finishPriority)),
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          {
+            concurrency: 1,
+            slotBudget: 2,
+            timeoutSeconds: 60,
+            slotDirectory: pool,
+            prioritySlots: true,
+          },
+        ).pipe(Effect.forkChild);
+        yield* Deferred.await(priorityStarted);
+        const normal = yield* runSteps(
+          [
+            {
+              name: "normal-parallel",
+              run: () =>
+                Effect.sync(() => normalStarted.push("normal-parallel")).pipe(
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+          ],
+          { concurrency: 1, slotBudget: 2, timeoutSeconds: 60, slotDirectory: pool },
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("1 second");
+        assert.deepStrictEqual(normalStarted, ["normal-parallel"]);
+        yield* Deferred.succeed(finishPriority, undefined);
+        yield* Effect.all([Fiber.join(runningPriority), Fiber.join(normal)]);
+
+        // prioritySlots does not enable landing fail-fast: sibling static steps still finish after a failure.
+        const failing = yield* Deferred.make<void>();
+        const nonFailFast = yield* runSteps(
+          [
+            {
+              name: "slow-static",
+              run: () =>
+                Deferred.succeed(failing, undefined).pipe(
+                  Effect.andThen(Effect.sleep("2 seconds")),
+                  Effect.as({ ok: true, output: "" }),
+                ),
+            },
+            {
+              name: "failing-static",
+              run: () =>
+                Deferred.await(failing).pipe(Effect.as({ ok: false, output: "lint error" })),
+            },
+          ],
+          {
+            concurrency: 2,
+            timeoutSeconds: 60,
+            slotDirectory: yield* slotDirectory,
+            prioritySlots: true,
+          },
+        ).pipe(Effect.forkChild);
+        for (let second = 0; second < 5; second++) yield* TestClock.adjust("1 second");
+        assert.deepStrictEqual(
+          (yield* Fiber.join(nonFailFast)).map(({ name, outcome }) => [name, outcome]),
+          [
+            ["slow-static", "pass"],
+            ["failing-static", "FAIL"],
+          ],
+        );
+      }),
+  );
+
   it.effect("caps workers per run while preserving the shared budget", () =>
     Effect.gen(function* () {
       let active = 0;
@@ -1310,6 +1577,67 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
       assert.deepStrictEqual(allocations, [2, 1]);
       assert.strictEqual(peak, 2);
     }),
+  );
+
+  it.effect(
+    "waits for a multi-worker step's full share of this run's worker cap after smaller steps on a managed host",
+    () =>
+      Effect.gen(function* () {
+        const allocations: Record<string, number> = {};
+        const step = (name: string, workers: number, seconds = 1): Step<never> => ({
+          name,
+          workers,
+          run: (slots) =>
+            Effect.gen(function* () {
+              allocations[name] = slots;
+              yield* Effect.sleep(`${seconds} seconds`);
+              return { ok: true, output: "" };
+            }),
+        });
+        const reversed = yield* runSteps([step("b", 1), step("a", 3)], {
+          concurrency: 4,
+          maxWorkers: 2,
+          timeoutSeconds: 60,
+          slotDirectory: yield* slotDirectory,
+        }).pipe(Effect.forkChild);
+        yield* TestClock.adjust("10 seconds");
+        assert.deepStrictEqual(
+          (yield* Fiber.join(reversed)).map((result) => result.outcome),
+          ["pass", "pass"],
+        );
+        assert.deepStrictEqual(allocations, { b: 1, a: 2 });
+
+        // Mirrors a managed host (concurrency 6, host pool 9, max_workers 9) running static steps before a multi-worker test step.
+        const managedAllocations: Record<string, number> = {};
+        const managedStep = (name: string, workers: number, seconds: number): Step<never> => ({
+          name,
+          workers,
+          run: (slots) =>
+            Effect.gen(function* () {
+              managedAllocations[name] = slots;
+              yield* Effect.sleep(`${seconds} seconds`);
+              return { ok: true, output: "" };
+            }),
+        });
+        const managed = yield* runSteps(
+          [
+            ...Array.from({ length: 10 }, (_, index) =>
+              managedStep(`static-${index}`, 1, (index % 3) + 1),
+            ),
+            managedStep("test", 20, 1),
+          ],
+          {
+            concurrency: 6,
+            slotBudget: 9,
+            maxWorkers: 9,
+            timeoutSeconds: 60,
+            slotDirectory: yield* slotDirectory,
+          },
+        ).pipe(Effect.forkChild);
+        yield* TestClock.adjust("20 seconds");
+        assert.isTrue((yield* Fiber.join(managed)).every((result) => result.outcome === "pass"));
+        assert.strictEqual(managedAllocations["test"], 6);
+      }),
   );
 
   it.effect(
@@ -3306,6 +3634,8 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
                   "CHECK_CHANGED_METRICS_FILE",
                   "CHECK_CHANGED_FAIL_FAST",
                   "CHECK_CHANGED_PROMOTION_FILE",
+                  "CHECK_CHANGED_SLOT_BUDGET",
+                  "CHECK_CHANGED_SLOT_PRIORITY",
                   "T3_WINDOWS_CHECK_PART",
                 ].includes(key.toUpperCase()),
             ),
@@ -5050,25 +5380,33 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     );
   // `vp run check:changed` puts the checkout's bin folder first.
   const budgetDir = NodePath.join(host, "check-budget");
-  const checkEnv = (checkout: string, extraEnv: Record<string, string> = {}) => ({
-    ...withoutCallerSettings({ ...env, ...caller }),
-    HOME: host,
-    USERPROFILE: host,
-    TEMP: NodeOS.tmpdir(),
-    [pathKey]: [
-      NodePath.join(checkout, "node_modules/.bin"),
-      NodePath.join(import.meta.dirname, "../node_modules/.bin"),
-      NodePath.join(checkout, "node_modules", "fixture-node-bin"),
-      env[pathKey] ?? "",
-    ].join(NodePath.delimiter),
-    RECORDS: records,
-    CHECK_CHANGED_BUDGET_DIR: budgetDir,
-    T3CODE_TEST_MAX_WORKERS: "6",
-    ...extraEnv,
-  });
+  const fixtureSlotBudget = (checkArgs: ReadonlyArray<string>) => {
+    const concurrencyIndex = checkArgs.indexOf("--concurrency");
+    return concurrencyIndex >= 0 ? (checkArgs[concurrencyIndex + 1] ?? "6") : "6";
+  };
+  const checkEnv = (checkout: string, extraEnv: Record<string, string | undefined> = {}) =>
+    Object.fromEntries(
+      Object.entries({
+        ...withoutCallerSettings({ ...env, ...caller }),
+        HOME: host,
+        USERPROFILE: host,
+        TEMP: NodeOS.tmpdir(),
+        [pathKey]: [
+          NodePath.join(checkout, "node_modules/.bin"),
+          NodePath.join(import.meta.dirname, "../node_modules/.bin"),
+          NodePath.join(checkout, "node_modules", "fixture-node-bin"),
+          env[pathKey] ?? "",
+        ].join(NodePath.delimiter),
+        RECORDS: records,
+        CHECK_CHANGED_BUDGET_DIR: budgetDir,
+        T3CODE_TEST_MAX_WORKERS: "6",
+        ...extraEnv,
+      }).filter((entry): entry is [string, string] => entry[1] !== undefined),
+    );
   const worktrees: Array<string> = [];
   return {
     root,
+    home: host,
     budgetDir,
     source,
     capabilities,
@@ -5159,7 +5497,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
       editStep = "",
       editFile = source,
       checkArgs: ReadonlyArray<string> = [],
-      extraEnv?: Record<string, string>,
+      extraEnv?: Record<string, string | undefined>,
       checkout = root,
       base: string | null = "HEAD",
     ) {
@@ -5176,6 +5514,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
           cwd: checkout,
           encoding: "utf8",
           env: checkEnv(checkout, {
+            CHECK_CHANGED_SLOT_BUDGET: fixtureSlotBudget(checkArgs),
             FAIL_STEP: failStep,
             EDIT_STEP: editStep,
             EDIT_FILE: NodePath.join(root, editFile),
@@ -5186,7 +5525,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
     },
     spawn(
       checkArgs: ReadonlyArray<string> = [],
-      extraEnv?: Record<string, string>,
+      extraEnv?: Record<string, string | undefined>,
       checkout = root,
     ) {
       countCheckRun();
@@ -5203,6 +5542,7 @@ function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
           stdio: ["ignore", "pipe", "pipe"],
           timeout: CHECK_RUN_MS,
           env: checkEnv(checkout, {
+            CHECK_CHANGED_SLOT_BUDGET: fixtureSlotBudget(checkArgs),
             FAIL_STEP: "",
             EDIT_STEP: "",
             EDIT_FILE: NodePath.join(root, source),
@@ -5485,6 +5825,8 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
      it("never sees the landing's variables", () => {
        expect(process.env.CHECK_CHANGED_FAIL_FAST).toBeUndefined();
        expect(process.env.CHECK_CHANGED_PROMOTION_FILE).toBeUndefined();
+       expect(process.env.CHECK_CHANGED_SLOT_BUDGET).toBeUndefined();
+       expect(process.env.CHECK_CHANGED_SLOT_PRIORITY).toBeUndefined();
      });`,
   );
   project.write(
@@ -5494,6 +5836,8 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
      test("strips the landing's env", () => {
        assert.equal(process.env.CHECK_CHANGED_FAIL_FAST, undefined);
        assert.equal(process.env.CHECK_CHANGED_PROMOTION_FILE, undefined);
+       assert.equal(process.env.CHECK_CHANGED_SLOT_BUDGET, undefined);
+       assert.equal(process.env.CHECK_CHANGED_SLOT_PRIORITY, undefined);
      });`,
   );
 
@@ -5502,6 +5846,7 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
     CHECK_CHANGED_FAIL_FAST: "1",
     CHECK_CHANGED_METRICS_FILE: metricsFile,
     CHECK_CHANGED_PROMOTION_FILE: promotionFile,
+    CHECK_CHANGED_SLOT_PRIORITY: "1",
     RUN_NODE_TESTS: "1",
   });
   expect(passing.status, passing.stdout + passing.stderr).toBe(0);
@@ -5514,7 +5859,10 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
       .settings()
       .filter(
         (settings) =>
-          "CHECK_CHANGED_FAIL_FAST" in settings || "CHECK_CHANGED_PROMOTION_FILE" in settings,
+          "CHECK_CHANGED_FAIL_FAST" in settings ||
+          "CHECK_CHANGED_PROMOTION_FILE" in settings ||
+          "CHECK_CHANGED_SLOT_BUDGET" in settings ||
+          "CHECK_CHANGED_SLOT_PRIORITY" in settings,
       ),
   ).toEqual([]);
   expect(JSON.parse(NodeFS.readFileSync(metricsFile, "utf8"))).toEqual({
@@ -5556,6 +5904,58 @@ it("runs node --test before Vitest, stops remaining slow steps under CHECK_CHANG
     ],
     checkMode: "fail-fast",
   });
+});
+
+it("keeps different --concurrency invocations inside one host-sized slot pool from machine check policy without CHECK_CHANGED_SLOT_BUDGET", () => {
+  using project = launcherFixture();
+  const agentsDir = NodePath.join(project.home, ".agents");
+  NodeFS.mkdirSync(agentsDir, { recursive: true });
+  const hostname = NodeOS.hostname();
+  NodeFS.writeFileSync(
+    NodePath.join(agentsDir, "fleet.json"),
+    JSON.stringify({ machines: { [hostname]: { os: "macos", category: "personal-laptop" } } }),
+  );
+  NodeFS.writeFileSync(
+    NodePath.join(agentsDir, "machine-config.json"),
+    JSON.stringify({
+      machines: {
+        [hostname]: {
+          check_slots: {
+            slots: 2,
+            nice: 10,
+            max_workers: 4,
+            min_available_memory_gib: 6,
+            workloads: ["node", "ts", "vitest"],
+          },
+        },
+      },
+    }),
+  );
+  project.write(project.source, "export const value = 2;\n");
+  NodeFS.mkdirSync(project.budgetDir, { recursive: true });
+  const holdSlot = (index: number) => {
+    const db = new NodeSqlite.DatabaseSync(
+      NodePath.join(project.budgetDir, `slot-${index}.sqlite`),
+    );
+    db.exec("BEGIN EXCLUSIVE;");
+    return db;
+  };
+  {
+    using _slot0 = holdSlot(0);
+    using _slot1 = holdSlot(1);
+    const narrow = project.run("", "", project.source, ["--concurrency", "2"], {
+      CHECK_CHANGED_SLOT_BUDGET: undefined,
+    });
+    expect(narrow.status, narrow.stdout + narrow.stderr).toBe(0);
+  }
+  const wide = project.run("", "", project.source, ["--concurrency", "6"], {
+    CHECK_CHANGED_SLOT_BUDGET: undefined,
+  });
+  expect(wide.status, wide.stdout + wide.stderr).toBe(0);
+  const slotFiles = NodeFS.readdirSync(project.budgetDir)
+    .filter((name) => /^slot-\d+\.sqlite$/.test(name))
+    .toSorted();
+  expect(slotFiles).toEqual(["slot-0.sqlite", "slot-1.sqlite", "slot-2.sqlite", "slot-3.sqlite"]);
 });
 
 it("fails a run whose files changed while its checks ran", () => {

@@ -4,12 +4,20 @@ See [01 · architecture](../internals/01_architecture.md) for the shared archite
 
 ## `orchestrator_capabilities`
 
+- `generatedAt`: UTC ISO-8601 timestamp when the snapshot was built;
 - the inherited provider instance and model;
 - the parent runtime and interaction modes;
-- registered provider instances and advertised models;
+- registered provider instances and advertised models (disabled provider
+  instances remain in `providers[]` as compact model-less stubs with
+  `enabled: false` and `models: []`);
 - whether each provider can run a child task;
 - `limitedUntil` for each account a usage limit stopped: the latest reset it
-  reported; and
+  reported;
+- machine capacity telemetry controlled by the optional `view` parameter:
+  the default (`fleet_capacity`) is what choosing where to start work needs,
+  `routing` leaves `capacity` out, and `full` adds what explains a start that
+  waited: `capacity.recentAdmissionDecisions` and
+  `capacity.parkedImplementationSlots`. An older linked machine refuses `view`; and
 - feature flags for polling, cancellation, batch thread creation, and the
   rebase review after round 3 (`postCapRebaseReview`; absent means not admitted).
 
@@ -145,8 +153,19 @@ only when the reviewer's first turn is all that happened in its thread: one run 
 the task as its only instruction, unedited, and no question answered or approval commented on. So a
 wake, a resume, a second attempt, or a follow-up or steering message, even one cancelled
 before delivery, invalidates the turn. Each could carry a verdict about another request or
-an unverified checkout. Assignment-isolated reviews and linked ones without
+an unverified checkout. An account that refuses to start before the task is sent does not count as
+an attempt, so the account that takes over still records its verdict. Assignment-isolated reviews and linked ones without
 `worktreeCommit` have no pinned subject and leave no record.
+
+So while such a review is open, its thread refuses messages from agents and people, edits to
+a brief that is still queued, answers to its questions and comments on its approvals. A question can
+be dismissed, and a permission accepted or declined without a comment. To correct, add or answer
+something, cancel the review and start a new one. The wake for a reviewer's question says this too.
+The server still explains its own decline of a step in a scheduled run nobody is watching, because
+that text tells the reviewer not to work around the check; such a review records no verdict.
+No recovery continues it with a second turn either: a review paused on a usage limit stops instead
+of moving to another account, which wakes the chat that asked for it. Sending again a brief that
+a restart cut before it reached the provider stays allowed, since that is still the first turn.
 
 If a server restart interrupts a pinned review, the server ends the task. The completion
 wake explains the interruption and `task_status` returns `reviewUnrecorded`.

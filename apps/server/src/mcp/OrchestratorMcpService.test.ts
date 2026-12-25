@@ -41,6 +41,7 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
 import type { Project } from "@t3tools/contracts/project";
+import { isProviderAvailable } from "@t3tools/contracts/provider";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   ScheduledTaskError,
@@ -3414,9 +3415,13 @@ describe("OrchestratorMcpService provider resolution", () => {
             "usageLimited",
           );
           for (const provider of providers) {
+            const expectedModels =
+              isProviderAvailable(provider) && !provider.enabled
+                ? []
+                : provider.models.map((model) => model.slug);
             assert.deepEqual(
               byId.get(provider.instanceId)?.models.map((model) => model.id),
-              provider.models.map((model) => model.slug),
+              expectedModels,
             );
           }
 
@@ -3434,11 +3439,15 @@ describe("OrchestratorMcpService provider resolution", () => {
           }));
           const refreshed = yield* service.capabilities(scope);
           for (const provider of providers) {
+            const expectedModels =
+              isProviderAvailable(provider) && !provider.enabled
+                ? []
+                : provider.models.map((model) => model.slug);
             assert.deepEqual(
               refreshed.providers
                 .find((entry) => entry.providerInstanceId === provider.instanceId)
                 ?.models.map((model) => model.id),
-              provider.models.map((model) => model.slug),
+              expectedModels,
             );
           }
 
@@ -3458,17 +3467,22 @@ describe("OrchestratorMcpService provider resolution", () => {
 
           const disabled = byId.get(disabledAntigravityInstanceId);
           assert.isDefined(disabled);
+          assert.isFalse(disabled!.enabled);
+          assert.deepEqual(disabled!.models, []);
           assert.isFalse(disabled!.canRunChildTask);
           assert.isFalse(disabled!.canRunCrossProviderChildTask);
           assert.deepEqual(disabled!.constraints, ["Provider instance is disabled."]);
 
           const projectDisabled = byId.get(projectDisabledInstanceId);
           assert.isDefined(projectDisabled);
+          assert.isUndefined(projectDisabled!.enabled);
           assert.isFalse(projectDisabled!.canRunChildTask);
           assert.deepEqual(projectDisabled!.constraints, ["Disabled for this project."]);
 
           const disabledWithoutAdapter = byId.get(disabledWithoutAdapterInstanceId);
           assert.isDefined(disabledWithoutAdapter);
+          assert.isFalse(disabledWithoutAdapter!.enabled);
+          assert.deepEqual(disabledWithoutAdapter!.models, []);
           assert.isFalse(disabledWithoutAdapter!.canRunChildTask);
           assert.isFalse(disabledWithoutAdapter!.canRunCrossProviderChildTask);
           assert.deepEqual(disabledWithoutAdapter!.constraints, [
@@ -3478,6 +3492,7 @@ describe("OrchestratorMcpService provider resolution", () => {
 
           const fork = byId.get(forkOnlyInstanceId);
           assert.isDefined(fork);
+          assert.isUndefined(fork!.enabled);
           assert.isFalse(fork!.canRunChildTask);
           assert.isFalse(fork!.canRunCrossProviderChildTask);
           assert.deepEqual(fork!.constraints, [
@@ -14899,15 +14914,19 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         assert.deepEqual(result.capacity?.activeImplementationThreadsByRepo, {
           "github.com/gigazoro/codeship": 1,
         });
+        const full = yield* service.capabilities(scope, { view: "full" });
         assert.deepEqual(
-          (yield* encodeCapabilities(result)).capacity?.parkedImplementationSlots,
+          (yield* encodeCapabilities(full)).capacity?.parkedImplementationSlots,
           parked,
         );
-        const forwarded = yield* service.capabilities({
-          ...scope,
-          thread: undefined,
-          client: { sessionId: "peer", label: "Peer", linked: true, access: "full-access" },
-        });
+        const forwarded = yield* service.capabilities(
+          {
+            ...scope,
+            thread: undefined,
+            client: { sessionId: "peer", label: "Peer", linked: true, access: "full-access" },
+          },
+          { view: "full" },
+        );
         assert.isUndefined(forwarded.capacity?.parkedImplementationSlots);
         assert.isString(result.capacity?.bootId);
         assert.equal(

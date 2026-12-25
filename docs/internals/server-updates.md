@@ -515,7 +515,10 @@ and database failures after a restart too. Missing legacy evidence proves neithe
 nor non-execution. A deadline stops the command and reports once that stop has ended or failed, so
 the result carries what the command printed while it stopped and says whether it stopped on
 SIGTERM, was killed after the grace (or after the scope's stop timeout, when systemd killed it),
-or still has cleanup pending. `task_cancel` hands a command to its runner, which closes the gate, stops the
+or still has cleanup pending. One adopted near or past its deadline gets its identity check first,
+for one probe's time at most: if its process is gone, it ended with the earlier server or after it,
+so it is lost, not timed out. After that time the deadline applies even if neither the check nor
+the exit status gave an answer. `task_cancel` hands a command to its runner, which closes the gate, stops the
 command and reports the result with the cancel's reason. The result says the command was stopped
 or killed, that cleanup is still pending (when stopping fails or takes over 15 seconds), or that the
 command was cancelled before it started, and the cancel's response gives the same outcome as its

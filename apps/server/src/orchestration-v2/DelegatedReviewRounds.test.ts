@@ -6,6 +6,7 @@ import {
   EventId,
   MessageId,
   NodeId,
+  ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
@@ -21,6 +22,7 @@ import {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { makeSubagentConversationArtifacts } from "@t3tools/provider-core/server/subagentProjection";
+import { limitRecoveryDeclined } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -34,6 +36,7 @@ import type { SqlError } from "effect/sql/SqlError";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -110,6 +113,7 @@ const requestLocalReview = (
   key: string,
   subject?: OrchestrationV2ReviewSubject,
   reviewRebase?: { readonly approvedHead: string; readonly head: string },
+  completionWake?: "always",
 ) =>
   Orchestrator.OrchestratorV2.use((orchestrator) =>
     orchestrator.dispatch({
@@ -120,6 +124,7 @@ const requestLocalReview = (
       parentThreadId: parent.threadId,
       parentRunId: parent.runId,
       parentNodeId: parent.rootNodeId,
+      ...(completionWake === undefined ? {} : { completionWake }),
       task: `Review the diff (${key}).`,
       modelSelection,
       runtimeMode: "full-access",
@@ -406,8 +411,12 @@ const completeThenSubmit = (parent: Parent, key: string, value: Readonly<Record<
     );
   });
 
-/** A second attempt of a local reviewer's first run, as a restart opens one. */
-const restartAttempt = (parent: Parent, key: string) =>
+/** A second attempt of a local reviewer's first run, as a restart or a refused start opens one. */
+const openSecondAttempt = (
+  parent: Parent,
+  key: string,
+  reason: "provider_recovery" | "retry" = "provider_recovery",
+) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
     const { runs, attempts } = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
@@ -430,7 +439,7 @@ const restartAttempt = (parent: Parent, key: string) =>
             ...place,
             id: EventId.make(`event:restart-attempt:${key}`),
             type: "run-attempt.created",
-            payload: { ...first, id, attemptOrdinal: first.attemptOrdinal + 1 },
+            payload: { ...first, id, attemptOrdinal: first.attemptOrdinal + 1, reason },
           },
           {
             ...place,
@@ -480,16 +489,6 @@ const answerQuestion = (parent: Parent, key: string, text: string) =>
       }),
     );
   });
-
-const cancelQueuedRun = (threadId: ThreadId, runId: RunId) =>
-  Orchestrator.OrchestratorV2.use((orchestrator) =>
-    orchestrator.dispatch({
-      type: "queued-run.cancel",
-      commandId: CommandId.make(`command:cancel:${runId}`),
-      threadId,
-      runId,
-    }),
-  );
 
 const assertUnrecorded = (parent: Parent, key: string, head: string, reason = "unverified_turn") =>
   Effect.gen(function* () {
@@ -555,16 +554,13 @@ const editInstruction = (parent: Parent, key: string) =>
     );
   });
 
-/** One more message sent to a local reviewer's thread, by the server or by a person. */
+/** One more message sent to a local reviewer's thread, by the server, an agent or a person. */
 const messageReviewer = (
   parent: Parent,
   key: string,
-  from: "server" | "provider" | "person",
+  from: "server" | "provider" | "agent" | "person",
   dispatchMode: "start_immediately" | "queue_after_active",
-  options: {
-    readonly key?: string;
-    readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
-  } = {},
+  options: { readonly key?: string } = {},
 ) =>
   Effect.gen(function* () {
     const threadId = (yield* taskFor(parent, key)).childThreadId!;
@@ -573,10 +569,12 @@ const messageReviewer = (
       Effect.gen(function* () {
         yield* orchestrator.dispatch({
           type: "message.dispatch",
-          ...(options.outputSchema === undefined ? {} : { outputSchema: options.outputSchema }),
           ...(from === "person"
             ? { createdBy: "user" as const, creationSource: "web" as const }
-            : { createdBy: "agent" as const, creationSource: from }),
+            : {
+                createdBy: "agent" as const,
+                creationSource: from === "agent" ? ("mcp" as const) : from,
+              }),
           ...(from === "provider"
             ? {
                 notification: {
@@ -598,6 +596,84 @@ const messageReviewer = (
       }),
     );
   });
+
+/** Stops a local reviewer's first run on its provider's usage limit, or leaves it paused there. */
+const limitReviewer = (parent: Parent, key: string, stop: "failed" | "paused") =>
+  Effect.gen(function* () {
+    yield* endReviewerRun(parent, key, 1, "running");
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = (yield* taskFor(parent, key)).childThreadId!;
+    const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+    const now = yield* DateTime.now;
+    const id = TurnItemId.make(`item:usage-limit:${key}`);
+    yield* EventSink.EventSinkV2.use((sink) =>
+      sink.write({
+        commandId: CommandId.make(`command:usage-limit:${key}`),
+        events: [
+          {
+            id: EventId.make(`event:usage-limit:${key}`),
+            type: "turn-item.updated",
+            threadId,
+            runId: run.id,
+            occurredAt: now,
+            payload: {
+              id,
+              type: "error",
+              threadId,
+              runId: run.id,
+              nodeId: run.rootNodeId,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 2,
+              status: stop === "paused" ? "running" : "failed",
+              title: "Usage limit",
+              startedAt: now,
+              completedAt: stop === "paused" ? null : now,
+              updatedAt: now,
+              failure: {
+                class: "usage_limit",
+                code: "usage_limit",
+                message: "Usage limit reached",
+                retryable: true,
+                resetAt: DateTime.formatIso(DateTime.add(now, { hours: 4 })),
+              },
+            },
+          },
+          ...(stop === "paused"
+            ? [
+                {
+                  id: EventId.make(`event:paused-turn:${key}`),
+                  type: "provider-turn.updated" as const,
+                  threadId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: {
+                    id: ProviderTurnId.make(`provider-turn:paused:${key}`),
+                    providerThreadId: run.providerThreadId!,
+                    nodeId: run.rootNodeId!,
+                    runAttemptId: run.activeAttemptId!,
+                    nativeTurnRef: null,
+                    ordinal: 1,
+                    status: "running" as const,
+                    startedAt: now,
+                    completedAt: null,
+                  },
+                },
+              ]
+            : []),
+        ],
+      }),
+    );
+    if (stop === "failed") yield* endReviewerRun(parent, key, 1, "failed");
+    return { threadId, run };
+  });
+
+const reviewerRuns = (threadId: ThreadId) =>
+  Orchestrator.OrchestratorV2.use((orchestrator) =>
+    orchestrator.getThreadProjection(threadId),
+  ).pipe(Effect.map(({ runs }) => runs.map(({ ordinal, status }) => ({ ordinal, status }))));
 
 const seedLiveParent = (name: string) => seedLiveParentThread({ name, driver, modelSelection });
 
@@ -1048,33 +1124,6 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     }),
   );
 
-  it.effect("record nothing for a wake left with a cancelled follow-up's own result schema", () =>
-    Effect.gen(function* () {
-      const parent = yield* seedLiveParent("review-record-foreign-schema");
-      const head = "4".repeat(40);
-      yield* requestLocalReview(parent, "foreign", { head });
-      const followUp = yield* messageReviewer(parent, "foreign", "person", "queue_after_active", {
-        outputSchema: {
-          type: "object",
-          properties: { verdict: { type: "string" }, artifact: { type: "string" } },
-          required: ["verdict", "artifact"],
-        },
-      });
-      const wake = yield* messageReviewer(parent, "foreign", "server", "queue_after_active", {
-        key: "foreign-wake",
-      });
-      yield* cancelQueuedRun(followUp.threadId, followUp.run.id);
-      assert.isUndefined(wake.run.outputSchema);
-
-      yield* submitOutput(parent, "foreign", { verdict: "approved" });
-      yield* endReviewerRun(parent, "foreign", 1, "completed");
-      yield* endReviewerRun(parent, "foreign", wake.run.ordinal, "running");
-      yield* endReviewerRun(parent, "foreign", wake.run.ordinal, "completed");
-
-      yield* assertUnrecorded(parent, "foreign", head, "woken");
-    }),
-  );
-
   it.effect("read a verdict submitted after the reviewer's run completed as no verdict", () =>
     Effect.gen(function* () {
       const parent = yield* seedLiveParent("review-record-late");
@@ -1114,10 +1163,20 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       const head = "2".repeat(40);
       yield* requestLocalReview(parent, "restarted", { head });
       yield* submitOutput(parent, "restarted", { verdict: "approved" });
-      yield* restartAttempt(parent, "restarted");
+      yield* openSecondAttempt(parent, "restarted");
       yield* endReviewerRun(parent, "restarted", 1, "completed");
 
       yield* assertUnrecorded(parent, "restarted", head);
+    }),
+  );
+
+  it.effect("record the verdict of the account that took over a start another one refused", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-rerouted");
+      yield* requestLocalReview(parent, "rerouted", subject);
+      yield* openSecondAttempt(parent, "rerouted", "retry");
+      yield* finishLocalReview(parent, "rerouted", { verdict: "approved" });
+      assert.equal((yield* taskFor(parent, "rerouted")).review?.outcome?.verdict, "approved");
     }),
   );
 
@@ -1128,7 +1187,7 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       const threadId = (yield* taskFor(parent, "crossing")).childThreadId!;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const [observed] = (yield* orchestrator.getThreadProjection(threadId)).runs;
-      yield* restartAttempt(parent, "crossing");
+      yield* openSecondAttempt(parent, "crossing");
       yield* orchestrator
         .dispatch({
           type: "run.output.submit",
@@ -1221,6 +1280,7 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       yield* endReviewerRun(parent, "manual", 1, "interrupted");
       const threadId = (yield* taskFor(parent, "manual")).childThreadId!;
       const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* orchestrator.recoverDelegatedTasks;
       const [first] = (yield* orchestrator.getThreadProjection(threadId)).runs;
       assert.isDefined(first!.outputSchema);
       yield* orchestrator.dispatch({
@@ -1238,6 +1298,25 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       const { runs } = yield* orchestrator.getThreadProjection(threadId);
       assert.lengthOf(runs, 2);
       assert.isUndefined(runs[1]!.outputSchema);
+    }),
+  );
+
+  it.effect("record nothing once a wake was queued for the reviewer, even one cancelled", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-record-unsent");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* requestLocalReview(parent, "unsent", subject);
+      const wake = yield* messageReviewer(parent, "unsent", "server", "queue_after_active");
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make("command:unsent:cancel"),
+        threadId: wake.threadId,
+        runId: wake.run.id,
+      });
+      yield* submitOutput(parent, "unsent", { verdict: "approved" });
+      yield* endReviewerRun(parent, "unsent", 1, "completed");
+
+      yield* assertUnrecorded(parent, "unsent", HEAD, "woken");
     }),
   );
 
@@ -1259,22 +1338,340 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
     }),
   );
 
-  it.effect("record nothing once a message was queued for the reviewer, even one cancelled", () =>
-    Effect.gen(function* () {
-      const parent = yield* seedLiveParent("review-record-unsent");
-      const head = "7".repeat(40);
-      yield* requestLocalReview(parent, "unsent", { head });
-      const { threadId, run } = yield* messageReviewer(
-        parent,
-        "unsent",
-        "person",
-        "queue_after_active",
-      );
-      yield* cancelQueuedRun(threadId, run.id);
-      yield* submitOutput(parent, "unsent", { verdict: "approved" });
-      yield* endReviewerRun(parent, "unsent", 1, "completed");
+  it.effect(
+    "t3_thread_send and a usage-limit resume into an open review task are refused; the review records its verdict",
+    () =>
+      Effect.gen(function* () {
+        const parent = yield* seedLiveParent("review-sealed");
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const head = "7".repeat(40);
+        yield* requestLocalReview(parent, "sealed", { head });
+        const { childThreadId } = yield* taskFor(parent, "sealed");
+        yield* endReviewerRun(parent, "sealed", 1, "running");
+        for (const from of ["agent", "person"] as const) {
+          for (const mode of ["start_immediately", "queue_after_active"] as const) {
+            const refused = yield* messageReviewer(parent, "sealed", from, mode, {
+              key: `sealed:${from}:${mode}`,
+            }).pipe(Effect.flip);
+            assert.equal(refused._tag, "OrchestratorReviewRunningError");
+          }
+        }
+        yield* finishLocalReview(parent, "sealed", { verdict: "approved" });
+        assert.deepEqual(yield* reviewerRuns(childThreadId!), [
+          { ordinal: 1, status: "completed" },
+        ]);
+        assert.equal((yield* taskFor(parent, "sealed")).review?.outcome?.verdict, "approved");
+        // The task has its answer, so its thread takes messages again.
+        const { run } = yield* messageReviewer(parent, "sealed", "agent", "start_immediately", {
+          key: "sealed:afterwards",
+        });
+        assert.equal(run.ordinal, 2);
 
-      yield* assertUnrecorded(parent, "unsent", head);
+        yield* requestLocalReview(parent, "limited", subject);
+        const limited = yield* limitReviewer(parent, "limited", "failed");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("command:limited:reset"),
+          messageId: MessageId.make("message:limited:reset"),
+          threadId: limited.threadId,
+          usageLimitContinuationOfRunId: limited.run.id,
+          text: "Continue where you left off.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "server",
+        });
+        yield* orchestrator.recoverDelegatedTasks;
+        assert.deepEqual(yield* reviewerRuns(limited.threadId), [{ ordinal: 1, status: "failed" }]);
+        assert.deepEqual((yield* taskFor(parent, "limited")).review?.unrecorded, {
+          reason: "failed",
+          cause: "unknown",
+        });
+        // The chat that asked for the review can still continue it on purpose.
+        yield* messageReviewer(parent, "limited", "agent", "start_immediately", {
+          key: "limited:afterwards",
+        });
+        assert.lengthOf(yield* reviewerRuns(limited.threadId), 2);
+      }),
+  );
+
+  it.effect("a paused review stops instead of moving to another account", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-paused");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* requestLocalReview(parent, "paused", subject, undefined, "always");
+      const { threadId, run } = yield* limitReviewer(parent, "paused", "paused");
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("limit-failover:paused"),
+        messageId: MessageId.make("limit-failover:paused"),
+        threadId,
+        automaticContinuationOfRunId: run.id,
+        expectedHeldAttemptId: run.activeAttemptId!,
+        text: "Continue where you left off.",
+        attachments: [],
+        dispatchMode: { type: "restart_active", targetRunId: run.id },
+        createdBy: "user",
+        creationSource: "server",
+      });
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.lengthOf(after.runs, 1);
+      assert.lengthOf(after.attempts, 1);
+      const stop = after.turnItems.find((item) => item.type === "run_interrupt_request");
+      assert.include(stop?.type === "run_interrupt_request" ? stop.message : "", "review");
+
+      // The provider confirms the stop.
+      yield* endReviewerRun(parent, "paused", 1, "interrupted");
+      yield* orchestrator.recoverDelegatedTasks;
+      const paused = yield* taskFor(parent, "paused");
+      assert.equal(paused.status, "interrupted");
+      assert.deepEqual(paused.review?.unrecorded, { reason: "interrupted", cause: "unknown" });
+      const { runs } = yield* orchestrator.getThreadProjection(parent.threadId);
+      assert.deepEqual(
+        runs.flatMap((asking) => asking.delegatedCompletion?.delivery?.taskIds ?? []),
+        [paused.id],
+      );
+
+      // Stopping it costs no round: the next reviewer answers the same one.
+      yield* requestLocalReview(parent, "after-pause", subject);
+      yield* finishLocalReview(parent, "after-pause", { verdict: "approved" });
+      assert.deepInclude((yield* taskFor(parent, "after-pause")).review, { part: 1, round: 1 });
+    }),
+  );
+
+  it.effect("a review another machine asked for takes no message or automatic resume", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-from-afar");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* requestLocalReview(parent, "from-afar");
+      const threadId = (yield* taskFor(parent, "from-afar")).childThreadId!;
+      const { thread } = yield* orchestrator.getThreadProjection(threadId);
+      const occurredAt = yield* DateTime.now;
+      yield* EventSink.EventSinkV2.use((sink) =>
+        sink.write({
+          commandId: CommandId.make("command:from-afar"),
+          events: [
+            {
+              id: EventId.make("event:from-afar"),
+              type: "thread.metadata-updated",
+              threadId,
+              occurredAt,
+              payload: {
+                ...thread,
+                forkedFrom: null,
+                lineage: {
+                  parentThreadId: null,
+                  relationshipToParent: null,
+                  rootThreadId: threadId,
+                },
+                delegatedFrom: {
+                  environmentId: remoteChild.environmentId,
+                  threadId: parent.threadId,
+                  title: "Asks for the review",
+                  reviewHead: HEAD,
+                },
+              },
+            },
+          ],
+        }),
+      );
+      const message = (key: string) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(key),
+          messageId: MessageId.make(key),
+          threadId,
+          text: "Also check the docs.",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+      const refused = yield* message("from-afar:open").pipe(Effect.flip);
+      assert.equal(refused._tag, "OrchestratorReviewRunningError");
+
+      const { run } = yield* limitReviewer(parent, "from-afar", "failed");
+      const resume = (id: string) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(id),
+          messageId: MessageId.make(id),
+          threadId,
+          manualContinuationOfRunId: run.id,
+          automaticContinuationOfRunId: run.id,
+          text: "Continue where you left off.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "server",
+        });
+      const notResumed = yield* resume("network-resume:from-afar").pipe(Effect.flip);
+      assert.deepInclude(notResumed, { _tag: "OrchestratorResumeRefusedError", reason: "review" });
+      // A usage-limit failover ends here too, and the thread keeps the refusal as final.
+      yield* resume(`limit-failover:${threadId}:${run.id}`);
+      const failed = yield* orchestrator.getThreadProjection(threadId);
+      assert.isTrue(limitRecoveryDeclined(failed.thread.limitRecovery, run.id));
+      assert.deepEqual(yield* reviewerRuns(threadId), [{ ordinal: 1, status: "failed" }]);
+
+      // Its run has ended, so the chat that asked can continue it on purpose.
+      yield* message("from-afar:ended");
+      assert.lengthOf(yield* reviewerRuns(threadId), 2);
+    }),
+  );
+
+  it.effect("a person's retry of a review a restart cut before its start keeps the verdict", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-retried");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* requestLocalReview(parent, "retried", subject);
+      const threadId = (yield* taskFor(parent, "retried")).childThreadId!;
+      const run = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+      yield* endReviewerRun(parent, "retried", 1, "cancelled");
+      const now = yield* DateTime.now;
+      yield* EventSink.EventSinkV2.use((sink) =>
+        sink.write({
+          commandId: CommandId.make("command:retried:notice"),
+          events: [
+            {
+              id: EventId.make("event:retried:notice"),
+              type: "turn-item.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`turn-item:run:${run.id}:signal:server-recovery`),
+                type: "system_notice",
+                threadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                providerThreadId: run.providerThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 0,
+                status: "completed",
+                title: "Server restarted",
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                message: "The server restarted.",
+              },
+            },
+          ],
+        }),
+      );
+      yield* orchestrator.dispatch({
+        type: "prepared-run.retry",
+        commandId: CommandId.make("command:retried"),
+        threadId,
+        runId: run.id,
+      });
+      const retried = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(
+        retried.attempts.map(({ id }) => id),
+        [run.activeAttemptId],
+      );
+      yield* finishLocalReview(parent, "retried", { verdict: "approved" });
+      // The restart's own continuation finds its run done, and the parent stops waiting on it.
+      yield* orchestrator.recoverDelegatedTask(threadId, { sourceRunId: run.id });
+      assert.equal((yield* taskFor(parent, "retried")).review?.outcome?.verdict, "approved");
+    }),
+  );
+
+  it.effect("refuse to edit the brief of a review that is still queued", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-queued-brief");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* requestLocalReview(parent, "queued-brief", subject);
+      const threadId = (yield* taskFor(parent, "queued-brief")).childThreadId!;
+      const { runs, messages } = yield* orchestrator.getThreadProjection(threadId);
+      const run = runs[0]!;
+      const occurredAt = yield* DateTime.now;
+      yield* EventSink.EventSinkV2.use((sink) =>
+        sink.write({
+          commandId: CommandId.make("command:queue-brief"),
+          events: [
+            {
+              id: EventId.make("event:queue-brief"),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt,
+              payload: { ...run, status: "queued", startedAt: null },
+            },
+          ],
+        }),
+      );
+      const refused = yield* orchestrator
+        .dispatch({
+          type: "queued-run.edit",
+          commandId: CommandId.make("command:edit-brief"),
+          threadId,
+          runId: run.id,
+          text: "Review another commit instead.",
+        })
+        .pipe(Effect.flip);
+      assert.equal(refused._tag, "OrchestratorReviewRunningError");
+      assert.deepEqual((yield* orchestrator.getThreadProjection(threadId)).messages, messages);
+    }),
+  );
+
+  it.effect("an open review's question takes no answer, and dismissing it keeps the verdict", () =>
+    Effect.gen(function* () {
+      const parent = yield* seedLiveParent("review-question");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* requestLocalReview(parent, "question", subject);
+      const threadId = (yield* taskFor(parent, "question")).childThreadId!;
+      const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+      yield* endReviewerRun(parent, "question", 1, "running");
+      const requestId = RuntimeRequestId.make("request:question");
+      yield* orchestrator.dispatch({
+        type: "user_input_request.record",
+        commandId: CommandId.make("command:question:ask"),
+        threadId,
+        runId: run!.id,
+        requestId,
+        questions: [{ id: "q1", header: "Docs", question: "Which docs apply?", options: [] }],
+      });
+      const [question] = (yield* orchestrator.getThreadProjection(threadId)).runtimeRequests;
+      yield* DelegatedTaskQuestionReactor.DelegatedTaskQuestionReactor.use((reactor) =>
+        reactor.handle({
+          id: EventId.make("event:question:asked"),
+          type: "runtime-request.updated",
+          threadId,
+          runId: run!.id,
+          occurredAt: question!.createdAt,
+          payload: question!,
+        }),
+      ).pipe(Effect.provide(DelegatedTaskQuestionReactor.layer));
+      const wake = (yield* orchestrator.getThreadProjection(parent.threadId)).messages.at(-1)!;
+      assert.include(wake.text, requestId);
+      assert.include(wake.text, "task_cancel");
+      assert.notInclude(wake.text, "action respond");
+
+      for (const [key, reply] of Object.entries({
+        answered: { answers: { q1: "The ADRs." } },
+        commented: { decision: "decline" as const, feedback: "Read the ADRs." },
+      })) {
+        const refused = yield* orchestrator
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`command:question:${key}`),
+            threadId,
+            requestId,
+            ...reply,
+          })
+          .pipe(Effect.flip);
+        assert.equal(refused._tag, "OrchestratorReviewRunningError", key);
+      }
+      yield* orchestrator.dispatch({
+        type: "thread.user-input.dismiss",
+        commandId: CommandId.make("command:question:dismiss"),
+        threadId,
+        requestId,
+      });
+      yield* finishLocalReview(parent, "question", { verdict: "approved" });
+      assert.equal((yield* taskFor(parent, "question")).review?.outcome?.verdict, "approved");
     }),
   );
 

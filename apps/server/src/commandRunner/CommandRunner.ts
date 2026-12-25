@@ -841,7 +841,7 @@ const make = Effect.gen(function* () {
   const stopping = new Set<string>();
   const pendingStops = new Set<string>();
   const verified = new Map<string, { readonly key: string; readonly at: number }>();
-  /** When an older Windows row found overdue before its identity check stops waiting for it. */
+  /** When a row whose deadline comes before its identity check stops waiting for that check. */
   const identityDue = new Map<string, number>();
   const checkFailures = new Map<string, string>();
   /** Cancels waiting for their command's report, which then says what the stop did. */
@@ -1239,23 +1239,39 @@ const make = Effect.gen(function* () {
     row: Pick<CommandRunRow, "lost_reason">,
   ): row is { readonly lost_reason: "unproven" } => row.lost_reason === "unproven";
 
-  /**
-   * Whether an overdue older Windows row still waits for its identity check, which decides whether
-   * CodeShip may stop it and so what its timeout says. It waits one probe's time at most.
-   */
-  const awaitsIdentity = (row: CommandRunRow, now: number) => {
-    if (
-      !windows ||
-      row.status !== "running" ||
-      row.pid === null ||
-      row.windows_created_at !== null ||
-      row.lost_reason !== null
-    )
-      return false;
+  const isOverdue = (row: CommandRunRow, now: number) =>
+    row.status === "running" && Date.parse(row.deadline_at) <= now;
+
+  /** Holds a row's timeout for its identity check, one probe's time at most. */
+  const holdForIdentity = (row: CommandRunRow, now: number) => {
     const due = identityDue.get(row.task_id) ?? now + Duration.toMillis(WINDOWS_LAUNCH_TIMEOUT);
     identityDue.set(row.task_id, due);
-    return now < due;
+    return due;
   };
+
+  /**
+   * Whether an overdue row still waits for its check. One adopted near or past its deadline may have
+   * ended while no server ran, an older Windows row's check decides whether CodeShip may stop it,
+   * and one whose process is known to be gone is lost once its exit status can be read.
+   */
+  const awaitsIdentity = (row: CommandRunRow, now: number) => {
+    const gone = forbidsSignals(row);
+    if (
+      !gone &&
+      (row.pid === null ||
+        row.lost_reason !== null ||
+        verified.get(row.task_id)?.key === identityKey(row))
+    )
+      return false;
+    const due =
+      gone || (windows && row.windows_created_at === null)
+        ? holdForIdentity(row, now)
+        : identityDue.get(row.task_id);
+    return due !== undefined && now < due;
+  };
+
+  const timesOut = (row: CommandRunRow, now: number) =>
+    isOverdue(row, now) && !awaitsIdentity(row, now);
 
   /** A verdict that rules out signals stays with its row, so no later check can signal it. */
   const retainOwnershipLoss = Effect.fn("CommandRunner.retainOwnershipLoss")(
@@ -2390,15 +2406,9 @@ const make = Effect.gen(function* () {
           row = { ...row, ...loss };
         }
       }
-      const exit = row.status === "running" ? yield* readExitStatus(row) : undefined;
       const now = DateTime.toEpochMillis(yield* DateTime.now);
-      const overdue = Date.parse(row.deadline_at) <= now;
-      if (
-        row.status === "running" &&
-        exit === undefined &&
-        loss === undefined &&
-        (!overdue || awaitsIdentity(row, now))
-      ) {
+      const exit = row.status === "running" ? yield* readExitStatus(row) : undefined;
+      if (row.status === "running" && exit === undefined && loss === undefined) {
         const probe = row.pid === null ? undefined : probeProcess(row.pid);
         const cached = verified.get(row.task_id);
         // An unproven row stays unproven until its process ends or its pid names a later one.
@@ -2441,11 +2451,6 @@ const make = Effect.gen(function* () {
           }
           if (exit !== undefined) {
             return claimStopping(yield* recordExit(row, exit));
-          }
-          if (overdue && !awaitsIdentity(row, now)) {
-            const ended: CommandRunRow = { ...row, status: "timed_out", ended_at: yield* nowIso };
-            yield* settle(ended);
-            return claimStopping(ended);
           }
           if (loss !== undefined) {
             // The wrapper may publish its status between the first read and its process exiting.
@@ -2588,12 +2593,7 @@ const make = Effect.gen(function* () {
     for (const taskId of watched.keys()) {
       const row = watched.get(taskId)!;
       const stop = Effect.gen(function* () {
-        if (
-          row.status === "running" &&
-          Date.parse(row.deadline_at) <= now &&
-          !awaitsIdentity(row, now)
-        )
-          yield* requestStop(taskId, "timed_out");
+        if (timesOut(row, now)) yield* requestStop(taskId, "timed_out");
         else if (
           pendingStops.has(taskId) &&
           (row.status === "stopped" || row.status === "timed_out")
@@ -4109,6 +4109,9 @@ const make = Effect.gen(function* () {
       return yield* endUnstarted({ row, ...chatClosed(task.threadClosed) });
     }
     watched.set(row.task_id, row);
+    const now = DateTime.toEpochMillis(yield* DateTime.now);
+    // Its deadline can pass while its first check runs.
+    if (isOverdue(row, now + Duration.toMillis(WINDOWS_LAUNCH_TIMEOUT))) holdForIdentity(row, now);
     const closed = task?.threadClosed ?? null;
     // One stopped once its chat closed stopped for it, and the server stopped before its end
     // reached its task. One stopped earlier was cancelled.

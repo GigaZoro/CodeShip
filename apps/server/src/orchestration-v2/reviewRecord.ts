@@ -91,7 +91,7 @@ export interface ReviewerThread {
     Pick<OrchestrationV2ConversationMessage, "id" | "text" | "attachments" | "context">
   >;
   readonly runs: ReadonlyArray<Pick<OrchestrationV2Run, "id">>;
-  readonly attempts: ReadonlyArray<Pick<OrchestrationV2RunAttempt, "id">>;
+  readonly attempts: ReadonlyArray<Pick<OrchestrationV2RunAttempt, "id" | "reason">>;
   readonly runtimeRequests: ReadonlyArray<
     Pick<OrchestrationV2RuntimeRequest, "answers" | "feedback">
   >;
@@ -102,10 +102,9 @@ export const instructionDigest = (text: string) =>
   NodeCrypto.createHash("sha256").update(text).digest("hex");
 
 /**
- * How the reviewer answered, when its first turn is the only thing that happened in its thread:
- * one run, one attempt, its unedited instruction and nothing anyone added to it. A verdict from
- * any later turn could be about another request or an unverified checkout, so which turns are
- * harmless is never judged. Judged where the reviewer ran, since only there is all of it known.
+ * How the reviewer answered, when its first turn is all that happened in its thread. A later turn's
+ * verdict could be about another request, so which turns are harmless is never judged. A `retry`
+ * attempt is no later turn: the provider refused the start before the instruction was sent.
  */
 export function openingTurnOf(input: {
   readonly thread: ReviewerThread;
@@ -118,7 +117,8 @@ export function openingTurnOf(input: {
   const [instruction, ...others] = thread.messages;
   if (
     new Set(thread.runs.map((run) => run.id)).size !== 1 ||
-    new Set(thread.attempts.map((attempt) => attempt.id)).size !== 1 ||
+    new Set(thread.attempts.flatMap((attempt) => (attempt.reason === "retry" ? [] : [attempt.id])))
+      .size !== 1 ||
     others.length !== 0 ||
     instruction === undefined ||
     !input.isInstruction(instruction) ||

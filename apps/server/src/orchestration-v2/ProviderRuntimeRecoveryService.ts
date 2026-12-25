@@ -832,13 +832,16 @@ export const make = Effect.gen(function* () {
           return guard ? [[run.id, guard] as const] : [];
         }),
       );
+      const resumeRun = continueAfterRestart
+        ? restartResumeRun(
+            { ...rewound, providerSessions: sessionsLiveAtStart(rewound, stoppedThisPass) },
+            now,
+          )
+        : undefined;
+      // `prepareForShutdown` queued the restart of every run it saw. A run sent since then has
+      // none, and the next start would find it cancelled and leave it so.
       const restartCandidate =
-        continueAfterRestart && trigger === "startup"
-          ? restartResumeRun(
-              { ...rewound, providerSessions: sessionsLiveAtStart(rewound, stoppedThisPass) },
-              now,
-            )
-          : undefined;
+        trigger === "startup" || resumeRun?.id === rerunRun?.id ? resumeRun : undefined;
       const continuationRun =
         restartCandidate && pendingGuards.has(restartCandidate.id) ? undefined : restartCandidate;
       const { questions, messageRequestNodeIds, requests } = pendingRequestRecovery(projection);
@@ -1612,8 +1615,8 @@ export const make = Effect.gen(function* () {
           payload: notice,
         });
       }
-      let processLossCount = 1;
       // Normal upgrades must not exhaust an unfinished turn's crash allowance.
+      let processLossCount = trigger === "startup" ? 1 : 0;
       if (
         continuationRun?.restartContinuationOfRunId !== undefined &&
         continuationRun.status !== "completed" &&
