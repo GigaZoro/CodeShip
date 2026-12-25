@@ -254,7 +254,7 @@ const handlers = {
     ),
   ),
   preview_evaluate: McpToolAccess.actsAsCaller(({ tabId, ...input }) =>
-    invoke<unknown>("evaluate", input, undefined, tabId).pipe(
+    invoke<unknown>("evaluate", input, input.timeoutMs, tabId).pipe(
       Effect.map(({ result, headless, toolIcon }) => ({
         value: result ?? null,
         ...(headless ? { headless: true as const, headlessNote: PREVIEW_HEADLESS_NOTE } : {}),

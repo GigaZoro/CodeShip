@@ -107,6 +107,50 @@ it.effect("preview_open navigates the opened tab to a dev server in one tool cal
   ),
 );
 
+it.effect("preview_evaluate gives a script the time its caller asks for", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const broker = yield* PreviewAutomationBroker.PreviewAutomationBroker;
+      const connected = yield* Deferred.make<void>();
+      const given: Array<number> = [];
+      const events = yield* broker.connect({
+        clientId: "client-1",
+        environmentId: scope.environmentId,
+      });
+      yield* Stream.runForEach(events, (event) => {
+        if (event.type === "connected") return Deferred.succeed(connected, undefined);
+        const { operation, requestId, tabId, timeoutMs } = event.request;
+        if (operation === "evaluate") given.push(timeoutMs);
+        return broker.respond({
+          clientId: "client-1",
+          connectionId: event.connectionId,
+          requestId,
+          ok: true,
+          result:
+            operation === "evaluate"
+              ? 42
+              : { available: true, visible: false, tabId, url: null, title: null, loading: false },
+        });
+      }).pipe(Effect.forkScoped);
+      yield* Deferred.await(connected);
+      const toolkit = yield* PreviewStandardToolkit.pipe(
+        Effect.provide(McpToolAccess.HandlersLayer.layer(layerStandard)),
+      );
+      const evaluate = (timeoutMs?: number) =>
+        toolkit
+          .handle("preview_evaluate", {
+            expression: "6 * 7",
+            ...(timeoutMs === undefined ? {} : { timeoutMs }),
+          })
+          .pipe(Stream.unwrap, Stream.runCollect);
+      yield* evaluate();
+      yield* evaluate(45_000);
+      expect(given).toEqual([15_000, 45_000]);
+    }).pipe(provideToolScope),
+  ),
+);
+
 it.effect("preview_evaluate says when it ran in the server's headless browser", () =>
   Effect.scoped(
     Effect.gen(function* () {
