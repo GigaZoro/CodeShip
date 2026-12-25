@@ -3947,7 +3947,7 @@ const withCapabilitiesMachine = <A, E, R>(
         }),
       ),
       Layer.provide(
-        Layer.succeed(HostResources.HostResources, {
+        Layer.mock(HostResources.HostResources)({
           read: Effect.succeed({
             sampledAt: 1_000,
             cpuUtilization: 0.25,
