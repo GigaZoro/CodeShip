@@ -336,6 +336,25 @@ it("treats post-guard cancelled calls identically to interrupted calls on live a
     status: "cancelled",
     at: after,
   });
+  const firstSeenCancelledInDrain: OrchestrationV2TurnItem = {
+    id: TurnItemId.make("first-seen-cancelled-in-drain"),
+    threadId,
+    runId,
+    nodeId: rootNodeId,
+    providerThreadId,
+    providerTurnId: turn.id,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 3,
+    status: "cancelled",
+    title: null,
+    startedAt: after,
+    completedAt: after,
+    updatedAt: after,
+    type: "file_change",
+    fileName: "b.ts",
+    diffStr: "+2",
+  };
 
   const live = makeAbortContext(makeRun());
   live.turn(turn);
@@ -343,25 +362,35 @@ it("treats post-guard cancelled calls identically to interrupted calls on live a
   live.observe(cutOpen);
   live.markGuardInterrupt();
   live.observe(cutAsCancelled);
+  live.observe(firstSeenCancelledInDrain);
   assert.deepEqual(live.inFlight([]), {
-    inFlightAtAbort: 1,
-    inFlightCalls: [{ tool: "command_execution", input: "execute" }],
+    inFlightAtAbort: 2,
+    inFlightCalls: [
+      { tool: "command_execution", input: "execute" },
+      { tool: "file_change", input: "edit" },
+    ],
   });
 
   const recovered = makeAbortContext(makeRun());
   recovered.turn(turn);
   recovered.observe(declinedBefore);
   recovered.observe(cutAsCancelled);
+  recovered.observe(firstSeenCancelledInDrain);
   const since = guardRequestTimestamp({
     startedAt: atGuard,
     completedAt: atGuard,
     updatedAt: atGuard,
   });
   assert.deepEqual(
-    recovered.inFlight([declinedBefore, cutAsCancelled], { interruptedSince: since }),
+    recovered.inFlight([declinedBefore, cutAsCancelled, firstSeenCancelledInDrain], {
+      interruptedSince: since,
+    }),
     {
-      inFlightAtAbort: 1,
-      inFlightCalls: [{ tool: "command_execution", input: "execute" }],
+      inFlightAtAbort: 2,
+      inFlightCalls: [
+        { tool: "command_execution", input: "execute" },
+        { tool: "file_change", input: "edit" },
+      ],
     },
   );
 });

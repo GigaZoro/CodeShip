@@ -53,6 +53,7 @@ import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttac
 import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+  type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ThreadProjection,
   OrchestrationV2AppThread,
@@ -179,6 +180,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
+import { guardRequestTimestamp, makeAbortContext } from "./RunAbort.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -1557,6 +1559,7 @@ function makeLocalCommandHarness(input: {
           getThreadRecords,
           getTurnStartContext,
           getRuntimeRecoveryProjection,
+          getPendingProviderTurnRequests: () => Effect.succeed([]),
           getRun,
           getTurnStartHistory: () =>
             input.sideChat !== undefined || input.previousTurn !== undefined
@@ -5425,6 +5428,180 @@ effectIt.effect.each([
         harness.projection().attempts.find((attempt) => attempt.id === harness.attemptId)
           ?.loopGuardNoteSkipped,
       ).toBe(skipsNote ? true : undefined);
+    }),
+);
+effectIt.effect(
+  "adopt loads tool nodes from earlier root turns so in-flight counts survive restart adoption",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({ text: "Continue" });
+      const seeded = harness.projection();
+      const beforeGuard = DateTime.makeUnsafe("2026-12-25T10:00:00.000Z");
+      const atGuard = DateTime.makeUnsafe("2026-12-25T10:01:00.000Z");
+      const afterGuard = DateTime.makeUnsafe("2026-12-25T10:01:05.000Z");
+      const current = seeded.runs[0]!;
+      const providerThread = seeded.providerThreads[0]!;
+      const turn1Id = ProviderTurnId.make("adopt-turn-1");
+      const turn2Id = ProviderTurnId.make("adopt-turn-2");
+      const turn1ToolNodeId = NodeId.make("adopt-turn-1-tool-node");
+      const runningRun = {
+        ...current,
+        status: "running" as const,
+        startedAt: beforeGuard,
+        completedAt: null,
+      };
+      const turn1 = {
+        id: turn1Id,
+        providerThreadId: providerThread.id,
+        nodeId: current.rootNodeId!,
+        runAttemptId: harness.attemptId,
+        nativeTurnRef: {
+          driver: providerThread.driver,
+          nativeId: "native-adopt-turn-1",
+          strength: "strong" as const,
+        },
+        ordinal: 1,
+        status: "completed" as const,
+        startedAt: beforeGuard,
+        completedAt: atGuard,
+      };
+      const turn2 = {
+        id: turn2Id,
+        providerThreadId: providerThread.id,
+        nodeId: current.rootNodeId!,
+        runAttemptId: harness.attemptId,
+        nativeTurnRef: {
+          driver: providerThread.driver,
+          nativeId: "native-adopt-turn-2",
+          strength: "strong" as const,
+        },
+        ordinal: 2,
+        status: "running" as const,
+        startedAt: atGuard,
+        completedAt: null,
+      };
+      const turn1ToolNode: OrchestrationV2ExecutionNode = {
+        id: turn1ToolNodeId,
+        threadId: seeded.thread.id,
+        runId: runningRun.id,
+        rootNodeId: current.rootNodeId!,
+        parentNodeId: current.rootNodeId!,
+        providerThreadId: providerThread.id,
+        providerTurnId: turn1Id,
+        kind: "tool_call",
+        status: "running",
+        countsForRun: true,
+        nativeItemRef: null,
+        runtimeRequestId: null,
+        checkpointScopeId: null,
+        startedAt: beforeGuard,
+        completedAt: null,
+      };
+      const turn1OpenEdit = {
+        id: TurnItemId.make("adopt-turn-1-edit"),
+        threadId: seeded.thread.id,
+        runId: runningRun.id,
+        nodeId: turn1ToolNodeId,
+        providerThreadId: providerThread.id,
+        providerTurnId: turn1Id,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "running" as const,
+        title: "Edit file",
+        startedAt: beforeGuard,
+        completedAt: null,
+        updatedAt: beforeGuard,
+        type: "file_change" as const,
+        fileName: "a.ts",
+        diffStr: "+1",
+      };
+      const guardAbort = {
+        cause: {
+          kind: "loop_guard" as const,
+          code: "tool_call_cap_exceeded" as const,
+          role: "delegated" as const,
+          observedCount: 3,
+          limit: 2,
+        },
+        inFlightAtAbort: 1,
+        inFlightCalls: [{ tool: "file_change", input: "edit" }],
+      };
+      const guardRequest = {
+        id: TurnItemId.make("adopt-turn-2-guard-request"),
+        threadId: seeded.thread.id,
+        runId: runningRun.id,
+        nodeId: current.rootNodeId!,
+        providerThreadId: providerThread.id,
+        providerTurnId: turn2Id,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        status: "completed" as const,
+        title: "Interrupt requested",
+        startedAt: atGuard,
+        completedAt: atGuard,
+        updatedAt: atGuard,
+        type: "run_interrupt_request" as const,
+        message: "Run aborted by loop guard (delegated tool-call cap: 3/2)",
+        guardAbort,
+      };
+      // `getTurnStartContext` omits tool_call leaf nodes; `adopt` must fetch them via `loadAbortToolNodes`.
+      harness.setProjection({
+        ...seeded,
+        runs: [runningRun],
+        attempts: seeded.attempts.map((attempt) => ({ ...attempt, status: "running" as const })),
+        providerTurns: [turn1, turn2],
+        turnItems: [turn1OpenEdit, guardRequest],
+      });
+      harness.getThreadRecords.mockImplementation((_id, _tables, options) =>
+        Effect.succeed({
+          ...harness.projection(),
+          nodes: [turn1ToolNode].filter(
+            (node) => options?.nodeIds === undefined || options.nodeIds.includes(node.id),
+          ),
+        } as never),
+      );
+      harness.open.mockReturnValueOnce(
+        Effect.succeed({
+          driver: providerThread.driver,
+          adoptTurn: () => Effect.void,
+        } as never),
+      );
+      harness.startRootRun.mockReturnValueOnce(Effect.void);
+
+      yield* harness.withRuntime(
+        Effect.gen(function* () {
+          yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).adopt({
+            threadId: seeded.thread.id,
+            runId: runningRun.id,
+          });
+        }),
+      );
+
+      const adopted = harness.startRootRun.mock.calls[0]?.[0]?.adoptRunningTurn;
+      expect(adopted).toBeDefined();
+      expect(adopted?.toolNodes).toEqual([turn1ToolNode]);
+      expect(adopted?.runProviderTurns).toEqual([turn1, turn2]);
+      expect(adopted?.runTurnItems).toEqual([turn1OpenEdit, guardRequest]);
+
+      const abortContext = makeAbortContext(runningRun, guardAbort);
+      for (const turn of adopted!.runProviderTurns!) abortContext.turn(turn);
+      for (const node of adopted!.toolNodes!) abortContext.node(node);
+      for (const item of adopted!.runTurnItems!) abortContext.observe(item);
+      abortContext.markGuardInterrupt(adopted!.runTurnItems!, {
+        interruptedSince: guardRequestTimestamp(guardRequest),
+      });
+      abortContext.observe({
+        ...turn1OpenEdit,
+        status: "interrupted",
+        completedAt: afterGuard,
+        updatedAt: afterGuard,
+      });
+      expect(abortContext.inFlight([])).toEqual({
+        inFlightAtAbort: 1,
+        inFlightCalls: [{ tool: "file_change", input: "edit" }],
+      });
     }),
 );
 effectIt.effect.each([

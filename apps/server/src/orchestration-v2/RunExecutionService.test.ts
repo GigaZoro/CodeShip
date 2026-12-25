@@ -8009,135 +8009,77 @@ it.effect(
     }),
 );
 
-it.effect("preserves an earlier root turn's open tool-node call across restart adoption", () =>
-  Effect.gen(function* () {
-    const beforeGuard = DateTime.makeUnsafe("2026-12-25T10:00:00.000Z");
-    const atGuard = DateTime.makeUnsafe("2026-12-25T10:01:00.000Z");
-    const afterGuard = DateTime.makeUnsafe("2026-12-25T10:01:05.000Z");
-    const secondTurnId = ProviderTurnId.make("adopted-earlier-turn:turn:2");
-    const turn1ToolNodeId = NodeId.make("node:adopted-earlier-turn:tool");
-    const { events } = yield* runLoopGuardIntegrationScenario({
-      key: "adopted-earlier-turn-open",
-      starter: "delegated",
-      runLoopGuardSettings: { limits: { delegated: { maxTurns: 10, maxToolCalls: 2 } } },
-      adoptRunningTurn: ({
-        threadId,
-        runId,
-        nodeId,
-        providerThreadId,
-        providerTurnId,
-        attemptId,
-      }) => {
-        const firstTurn = {
-          id: providerTurnId,
-          providerThreadId,
-          nodeId,
-          runAttemptId: attemptId,
-          nativeTurnRef: {
-            driver,
-            nativeId: "native-adopted-earlier-1",
-            strength: "strong" as const,
-          },
-          ordinal: 1,
-          status: "completed" as const,
-          startedAt: beforeGuard,
-          completedAt: atGuard,
-        };
-        const secondTurn = {
-          id: secondTurnId,
-          providerThreadId,
-          nodeId,
-          runAttemptId: attemptId,
-          nativeTurnRef: {
-            driver,
-            nativeId: "native-adopted-earlier-2",
-            strength: "strong" as const,
-          },
-          ordinal: 2,
-          status: "running" as const,
-          startedAt: atGuard,
-          completedAt: null,
-        };
-        const turn1ToolNode: OrchestrationV2ExecutionNode = {
-          id: turn1ToolNodeId,
+it.effect.each(["provider-marks-interrupted", "abandoned-at-terminal"] as const)(
+  "preserves and settles an earlier root turn's open tool-node call across restart adoption: %s",
+  (settlement) =>
+    Effect.gen(function* () {
+      const beforeGuard = DateTime.makeUnsafe("2026-12-25T10:00:00.000Z");
+      const atGuard = DateTime.makeUnsafe("2026-12-25T10:01:00.000Z");
+      const afterGuard = DateTime.makeUnsafe("2026-12-25T10:01:05.000Z");
+      const secondTurnId = ProviderTurnId.make(`adopted-earlier-turn-${settlement}:turn:2`);
+      const turn1ToolNodeId = NodeId.make(`node:adopted-earlier-turn-${settlement}:tool`);
+      const turn1EditId = TurnItemId.make(`adopted-earlier-turn-${settlement}:edit`);
+      const { events } = yield* runLoopGuardIntegrationScenario({
+        key: `adopted-earlier-turn-open-${settlement}`,
+        starter: "delegated",
+        runLoopGuardSettings: { limits: { delegated: { maxTurns: 10, maxToolCalls: 2 } } },
+        adoptRunningTurn: ({
           threadId,
           runId,
-          rootNodeId: nodeId,
-          parentNodeId: nodeId,
+          nodeId,
           providerThreadId,
           providerTurnId,
-          kind: "tool_call",
-          status: "running",
-          countsForRun: true,
-          nativeItemRef: null,
-          runtimeRequestId: null,
-          startedAt: beforeGuard,
-          completedAt: null,
-          checkpointScopeId: null,
-        };
-        const turn1OpenEdit = {
-          id: TurnItemId.make("adopted-earlier-turn:edit"),
-          threadId,
-          runId,
-          nodeId: turn1ToolNodeId,
-          providerThreadId,
-          providerTurnId,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: 1,
-          status: "running" as const,
-          title: "Edit file",
-          startedAt: beforeGuard,
-          completedAt: null,
-          updatedAt: beforeGuard,
-          type: "file_change" as const,
-          fileName: "a.ts",
-          diffStr: "+1",
-        };
-        const guardRequestItem = {
-          id: TurnItemId.make("adopted-earlier-turn:request"),
-          threadId,
-          runId,
-          nodeId,
-          providerThreadId,
-          providerTurnId: secondTurnId,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: 2,
-          status: "completed" as const,
-          title: "Interrupt requested",
-          startedAt: atGuard,
-          completedAt: atGuard,
-          updatedAt: atGuard,
-          type: "run_interrupt_request" as const,
-          message: "Run aborted by loop guard (delegated tool-call cap: 3/2)",
-          guardAbort: {
-            cause: {
-              kind: "loop_guard" as const,
-              code: "tool_call_cap_exceeded" as const,
-              role: "delegated" as const,
-              observedCount: 3,
-              limit: 2,
+          attemptId,
+        }) => {
+          const firstTurn = {
+            id: providerTurnId,
+            providerThreadId,
+            nodeId,
+            runAttemptId: attemptId,
+            nativeTurnRef: {
+              driver,
+              nativeId: "native-adopted-earlier-1",
+              strength: "strong" as const,
             },
-            inFlightAtAbort: 1,
-            inFlightCalls: [{ tool: "file_change", input: "edit" }],
-          },
-        };
-        return {
-          providerTurn: secondTurn,
-          runProviderTurns: [firstTurn, secondTurn],
-          toolNodes: [turn1ToolNode],
-          turnItems: [guardRequestItem],
-          runTurnItems: [turn1OpenEdit, guardRequestItem],
-          runtimeRequests: [],
-        };
-      },
-      events: ({ threadId, runId, providerThreadId, providerTurnId }) => [
-        {
-          type: "turn_item.updated",
-          driver,
-          turnItem: {
-            id: TurnItemId.make("adopted-earlier-turn:edit"),
+            ordinal: 1,
+            status: "completed" as const,
+            startedAt: beforeGuard,
+            completedAt: atGuard,
+          };
+          const secondTurn = {
+            id: secondTurnId,
+            providerThreadId,
+            nodeId,
+            runAttemptId: attemptId,
+            nativeTurnRef: {
+              driver,
+              nativeId: "native-adopted-earlier-2",
+              strength: "strong" as const,
+            },
+            ordinal: 2,
+            status: "running" as const,
+            startedAt: atGuard,
+            completedAt: null,
+          };
+          const turn1ToolNode: OrchestrationV2ExecutionNode = {
+            id: turn1ToolNodeId,
+            threadId,
+            runId,
+            rootNodeId: nodeId,
+            parentNodeId: nodeId,
+            providerThreadId,
+            providerTurnId,
+            kind: "tool_call",
+            status: "running",
+            countsForRun: true,
+            nativeItemRef: null,
+            runtimeRequestId: null,
+            startedAt: beforeGuard,
+            completedAt: null,
+            checkpointScopeId: null,
+          };
+          const turn1OpenEdit = {
+            id: turn1EditId,
             threadId,
             runId,
             nodeId: turn1ToolNodeId,
@@ -8146,31 +8088,103 @@ it.effect("preserves an earlier root turn's open tool-node call across restart a
             nativeItemRef: null,
             parentItemId: null,
             ordinal: 1,
-            status: "interrupted",
+            status: "running" as const,
             title: "Edit file",
             startedAt: beforeGuard,
-            completedAt: afterGuard,
-            updatedAt: afterGuard,
-            type: "file_change",
+            completedAt: null,
+            updatedAt: beforeGuard,
+            type: "file_change" as const,
             fileName: "a.ts",
             diffStr: "+1",
+          };
+          const guardRequestItem = {
+            id: TurnItemId.make(`adopted-earlier-turn-${settlement}:request`),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId,
+            providerTurnId: secondTurnId,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 2,
+            status: "completed" as const,
+            title: "Interrupt requested",
+            startedAt: atGuard,
+            completedAt: atGuard,
+            updatedAt: atGuard,
+            type: "run_interrupt_request" as const,
+            message: "Run aborted by loop guard (delegated tool-call cap: 3/2)",
+            guardAbort: {
+              cause: {
+                kind: "loop_guard" as const,
+                code: "tool_call_cap_exceeded" as const,
+                role: "delegated" as const,
+                observedCount: 3,
+                limit: 2,
+              },
+              inFlightAtAbort: 1,
+              inFlightCalls: [{ tool: "file_change", input: "edit" }],
+            },
+          };
+          return {
+            providerTurn: secondTurn,
+            runProviderTurns: [firstTurn, secondTurn],
+            toolNodes: [turn1ToolNode],
+            turnItems: [guardRequestItem],
+            runTurnItems: [turn1OpenEdit, guardRequestItem],
+            runtimeRequests: [],
+          };
+        },
+        events: ({ threadId, runId, providerThreadId, providerTurnId }) => [
+          ...(settlement === "provider-marks-interrupted"
+            ? [
+                {
+                  type: "turn_item.updated" as const,
+                  driver,
+                  turnItem: {
+                    id: turn1EditId,
+                    threadId,
+                    runId,
+                    nodeId: turn1ToolNodeId,
+                    providerThreadId,
+                    providerTurnId,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 1,
+                    status: "interrupted" as const,
+                    title: "Edit file",
+                    startedAt: beforeGuard,
+                    completedAt: afterGuard,
+                    updatedAt: afterGuard,
+                    type: "file_change" as const,
+                    fileName: "a.ts",
+                    diffStr: "+1",
+                  },
+                },
+              ]
+            : []),
+          {
+            type: "turn.terminal",
+            driver,
+            providerThreadId,
+            providerTurnId: secondTurnId,
+            runOrdinal: 1,
+            status: "interrupted",
+            failure: null,
+            threadDisposition: "reusable",
           },
-        },
-        {
-          type: "turn.terminal",
-          driver,
-          providerThreadId,
-          providerTurnId: secondTurnId,
-          runOrdinal: 1,
-          status: "interrupted",
-          failure: null,
-          threadDisposition: "reusable",
-        },
-      ],
-    });
-    const run = events.find((event) => event.type === "run.updated")?.payload;
-    assert.equal(run?.abort?.cause.kind, "loop_guard");
-    assert.equal(run?.abort?.inFlightAtAbort, 1);
-    assert.deepEqual(run?.abort?.inFlightCalls, [{ tool: "file_change", input: "edit" }]);
-  }),
+        ],
+      });
+      const run = events.find((event) => event.type === "run.updated")?.payload;
+      assert.equal(run?.abort?.cause.kind, "loop_guard");
+      assert.equal(run?.abort?.inFlightAtAbort, 1);
+      assert.deepEqual(run?.abort?.inFlightCalls, [{ tool: "file_change", input: "edit" }]);
+      const abandonedEdit = events.findLast(
+        (event) => event.type === "turn-item.updated" && event.payload.id === turn1EditId,
+      );
+      assert.equal(
+        abandonedEdit?.type === "turn-item.updated" ? abandonedEdit.payload.status : undefined,
+        settlement === "abandoned-at-terminal" ? "interrupted" : undefined,
+      );
+    }),
 );

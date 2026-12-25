@@ -233,7 +233,7 @@ interface ObservedCallState {
   readonly updatedAt: OrchestrationV2TurnItem["updatedAt"];
 }
 
-interface CountInFlightOptions {
+interface InFlightOptions {
   /** Counts `interrupted` or `cancelled` calls settled at or after this guard-request timestamp. */
   readonly interruptedSince?: DateTime.Utc;
 }
@@ -269,9 +269,7 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
   const toObservedState = (item: OrchestrationV2TurnItem): ObservedCallState => ({
     id: item.id,
     turnOrdinal:
-      item.providerTurnId === null
-        ? 0
-        : (rootTurnOrdinals.get(item.providerTurnId) ?? current?.ordinal ?? 0),
+      item.providerTurnId === null ? 0 : (rootTurnOrdinals.get(item.providerTurnId) ?? 0),
     ordinal: item.ordinal,
     tool: item.type,
     input: operation(item),
@@ -279,7 +277,7 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
     completedAt: item.completedAt,
     updatedAt: item.updatedAt,
   });
-  const isCutOrActive = (call: ObservedCallState, options?: CountInFlightOptions) => {
+  const isCutOrActive = (call: ObservedCallState, options?: InFlightOptions) => {
     if (isOrchestrationV2WorkActive(call.status)) return true;
     if (
       options?.interruptedSince === undefined ||
@@ -295,7 +293,7 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
   };
   const inFlight = (
     items: Iterable<OrchestrationV2TurnItem>,
-    options?: CountInFlightOptions,
+    options?: InFlightOptions,
   ): Pick<OrchestrationV2RunAbort, "inFlightAtAbort" | "inFlightCalls"> => {
     const activeById = new Map<TurnItemId, ObservedCallState>();
     if (guardOpenIds !== null) {
@@ -321,10 +319,7 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
   };
   return {
     owns: ownsInAttempt,
-    markGuardInterrupt(
-      items: Iterable<OrchestrationV2TurnItem> = [],
-      options?: CountInFlightOptions,
-    ) {
+    markGuardInterrupt(items: Iterable<OrchestrationV2TurnItem> = [], options?: InFlightOptions) {
       guardOpenIds ??= new Set();
       for (const call of observedCalls.values()) {
         if (isCutOrActive(call, options)) guardOpenIds.add(call.id);
@@ -338,9 +333,6 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
       }
     },
     inFlight,
-    countInFlight(items: Iterable<OrchestrationV2TurnItem>, options?: CountInFlightOptions) {
-      return inFlight(items, options).inFlightAtAbort;
-    },
     message(text: string) {
       if (text) assistant = text;
     },
