@@ -7,7 +7,7 @@ A T3 Connect connection passes through four stages:
 3. **The host's tunnel** (`cloudflared`) forwards the request to the host.
 4. **T3.CodeShip on the host** answers.
 
-When a connection fails, open **Settings → Environments**, select the environment, and choose **Details**—the first failed stage identifies the cause below. On the host itself, run `t3 connect status` or check **Settings → Machines & access**.
+When a connection fails, open **Settings → Machines & access** (**Settings → Environments** on mobile), select the environment, and choose **Details**—the first failed stage identifies the cause below. On the host itself, run `t3 connect status` or check **Settings → Machines & access**.
 
 ## The host's tunnel is offline
 

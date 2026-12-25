@@ -33,6 +33,7 @@ export const FAILED_STEPS = [
   "format",
   "lint",
   "doc-lines",
+  "doc-links",
   "translations",
   "knip",
   "graphql",

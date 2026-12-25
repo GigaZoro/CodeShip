@@ -29,7 +29,6 @@ Sizes are CSS px (web), dp or pt (mobile), or file pixels (generated icons). At 
 | ------------------------- | -------------------------------------------------------------------------------------------------------------- | ----------------------- | ------------------------------- |
 | Web sidebar header        | `CodeShipBrand` in `apps/web/src/components/sidebar/SidebarChrome.tsx`                                         | mark                    | 20 (`size-5`)                   |
 | Web standalone pages      | `apps/web/src/components/ui/standalone-page.tsx`                                                               | mark                    | 24 (`size-6`)                   |
-| Web welcome wizard        | `apps/web/src/components/onboarding/WelcomeWizard.tsx`                                                         | mark                    | 32 (`size-8`)                   |
 | Web hosted empty state    | `apps/web/src/components/HostedEmptyState.tsx`                                                                 | mark                    | 20 (`size-5`)                   |
 | Web timeline rows         | `V2LifecycleRow.tsx`, `TimelineToolActivityIcon.tsx` in `apps/web/src/components/chat`                         | mark                    | 16 (`size-4`)                   |
 | Web source-control app    | `SourceControlAppAccessNotice.tsx`, `settings/SourceControlAppSignInSettings.tsx` in `apps/web/src/components` | tile (180 px PNG)       | 16 (`size-4`), 40 (`size-10`)   |

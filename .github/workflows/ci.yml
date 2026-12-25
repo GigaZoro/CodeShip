@@ -110,6 +110,9 @@ jobs:
       - name: Check development Node versions
         run: node .github/scripts/check-node-runtime.cjs
 
+      - name: Check links between docs
+        run: node .github/scripts/doc-links.cjs
+
       - name: Check generated GitHub GraphQL operations
         run: vp run --filter @t3tools/source-control-github generate --check
 

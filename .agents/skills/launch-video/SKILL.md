@@ -203,8 +203,8 @@ These came from review of the 0.1.11 videos. Each one was a real correction.
 
 - **It must look like the real app.** "Quite far off how it actually looks" was the first
   round's verdict on a mock. Stage the real app; mock only what can't be staged, rebuilt from
-  the real component (strings live in `apps/web/src/i18n/translations/en.json` under hashed
-  keys, so grep by the text).
+  the real component (each string is its own English text, passed straight to `msg()` or
+  `t()`, so grep for the visible words directly).
 - **Punchier than the app.** Extra motion is welcome (pops, glows, punch-ins, typing), as
   long as every pixel it moves is the real UI.
 - **Readable on a phone.** Captions are 40px; zoom the camera 1.5–1.9× onto whatever the

@@ -744,7 +744,7 @@ are, and cleanup covers both the default folder and the custom one.
 
 ## Fast worktree checkout on macOS
 
-Fast worktree checkout is a beta. Turn it on for each Mac in **Settings → Labs → Fast worktree
+Fast worktree checkout is a beta. Turn it on for each Mac in **Settings → Source control & worktrees → Fast worktree
 checkout**. T3.CodeShip then keeps a few recent checkouts of each repository in the `caches` folder of
 the T3 home directory. A new worktree is cloned from one of them with APFS copy-on-write, which is
 about twice as fast as writing every file and makes the first `git status` in it fast as well.
@@ -1030,7 +1030,7 @@ project go to **No project** on that computer. Imported threads start settled. W
 switch on, T3.CodeShip says how many conversations it brought in once the import finishes. On web and
 desktop, **Show** opens the most recently active one and expands **Settled**.
 Conversations T3.CodeShip already owns, and imported threads you deleted, are not imported again.
-Imports follow the limits described in [the Welcome page](welcome-page.md#projects),
+Imports follow the limits described in [the Welcome page](welcome-page.md#projects-and-conversation-import),
 except that there is no 30-day window and no per-run file cap.
 
 ## Projects page

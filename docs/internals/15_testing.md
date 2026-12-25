@@ -97,9 +97,9 @@ vp run scenarios:prove scripts/scenarios/<name>.e2e.ts --base main --upload-comm
 ## Provider Transcript Formats
 
 Provider transcript recorders live with the server orchestration testkit, not with provider client
-packages. Use `vp run record:codex-replay -- --scenario <name>` for Codex app-server transcripts
-and `vp run record:claude-replay -- --scenario <name>` for Claude Agent SDK transcripts. Use
-`pnpm --filter t3 record:cursor-replay --scenario <name>` for Cursor Agent SDK transcripts.
+packages. Use `vp run --filter t3 record:codex-replay -- --scenario <name>` for Codex app-server transcripts
+and `vp run --filter t3 record:claude-replay -- --scenario <name>` for Claude Agent SDK transcripts. Use
+`vp run --filter t3 record:cursor-replay -- --scenario <name>` for Cursor Agent SDK transcripts.
 
 For Codex and Claude, add `--dry-run` to print the selected transcript destination before
 recording. The server’s development dependencies include Bun to load the package’s environment

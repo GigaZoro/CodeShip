@@ -8,7 +8,7 @@ Run xAI's [Grok Build CLI](https://x.ai/cli) in T3.CodeShip using your xAI subsc
 2. Authenticate on that machine:
    - Run `grok login` (or `grok login --device-auth` on a headless/remote host), **or**
    - Set `XAI_API_KEY` in the Grok instance's **Environment** settings.
-3. Open **Settings → Providers**, enable **Grok Build**, and refresh. Set **Binary path** if `grok` isn't on the server's `PATH`.
+3. Open **Settings → Providers & models**, enable **Grok Build**, and refresh. Set **Binary path** if `grok` isn't on the server's `PATH`.
 
 - **Multiple accounts**: Use a separate `GROK_HOME` environment variable per provider instance to isolate logins and usage.
 - **Updates**: In-app updates follow your install method (standalone script, Homebrew, mise, or Nix—update Nix and pinned installs via their package manager).

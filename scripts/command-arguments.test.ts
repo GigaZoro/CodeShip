@@ -78,6 +78,7 @@ const REFUSES: Readonly<Record<string, ReadonlyArray<Refusal>>> = {
     [["1.2.3", "extra"], 1, "Usage: set-release-version.cjs <version>"],
   ],
   "../.github/scripts/doc-lines.cjs": [[[UNREAD], 1, unknownOption(UNREAD)]],
+  "../.github/scripts/doc-links.cjs": [[[UNREAD], 1, unknownOption(UNREAD)]],
   "../.github/scripts/mobile-ios-preview-record.cjs": [
     [["read", UNREAD], 1, unknownOption(UNREAD)],
     [["create", "only-link"], 1, "Usage: mobile-ios-preview-record.cjs read | create"],

@@ -5202,6 +5202,10 @@ function cachedGroupFixture() {
   };
 }
 
+// The steps every run starts before its tests whatever changed: release notes, doc links and licenses.
+// Each holds a slot when the test step takes the rest, so tests that count slots start from this number.
+const STEPS_IN_EVERY_RUN = 3;
+
 function launcherFixture(caller: Readonly<Record<string, string>> = {}) {
   const root = NodeFS.realpathSync(
     NodeFS.mkdtempSync(NodePath.join(tracedTempDir(), "t3 checks & (fixture) ")),
@@ -6549,8 +6553,11 @@ it("runs apps/server groups in parallel chains with distinct group TMPDIRs and r
     );
   }
 
-  // Nine fast steps precede testStep in launcherFixture; 15 total slots leave 6 for testStep (3 chains).
-  const parallel = project.run("", "", project.source, ["--concurrency", "15"]);
+  // 7 steps for these files join the ones in every run; 6 more slots give the tests 3 chains.
+  const parallel = project.run("", "", project.source, [
+    "--concurrency",
+    String(STEPS_IN_EVERY_RUN + 7 + 6),
+  ]);
   expect(parallel.status, parallel.stdout + parallel.stderr).toBe(0);
   expect(parallel.stdout).toContain("pass  test (3 files)");
 
@@ -6608,7 +6615,10 @@ it("sizes serverGroups slots and concurrency-limit by actual apps/server group c
     );
   }
 
-  const result = project.run("", "", project.source, ["--concurrency", "14"]);
+  const result = project.run("", "", project.source, [
+    "--concurrency",
+    String(STEPS_IN_EVERY_RUN + 7 + 5),
+  ]);
   expect(result.status, result.stdout + result.stderr).toBe(0);
   expect(result.stdout).toContain("pass  test (4 files)");
 
@@ -6651,13 +6661,13 @@ it("reuses passes in another worktree with the same inputs and tracked environme
     JSON.stringify({ layoutVersion: 5, prunedAt: "first" }),
   );
   const firstCheckout = project.checkout(files);
-  // Two workers here (7 preceding steps + 2 test slots under --concurrency 9) and one in the retry;
+  // Two workers here (5 steps for these files after the ones in every run) and one in the retry;
   // pass each checkout as PWD, which PowerShell leaves unset.
   const first = project.run(
     "",
     "",
     project.source,
-    ["--concurrency", "9"],
+    ["--concurrency", String(STEPS_IN_EVERY_RUN + 5 + 2)],
     { ...passthrough, PWD: firstCheckout },
     firstCheckout,
   );

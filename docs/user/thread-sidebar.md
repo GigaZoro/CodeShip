@@ -823,8 +823,8 @@ failed. An archived thread refuses new messages, including ones from agents and 
 unarchive it. Removing a project deletes its threads either way.
 
 A scheduled task that posts into one thread keeps running after you archive that thread, and
-each run fails. Settle the thread instead, or move or pause the task in **Settings → Scheduled
-tasks**.
+each run fails. Settle the thread instead, or move or pause the task on the **Scheduled tasks**
+page.
 
 ## Link a pull request
 
@@ -1121,7 +1121,7 @@ click, or middle-click, to open it in the main view instead. With the keyboard,
 Enter and ⌘/Ctrl + Enter do the same. Right-click for **Open in side panel** and
 **Open in main view**.
 
-To make the main view the place a plain click opens them, set **Settings → Chat →
+To make the main view the place a plain click opens them, set **Settings → Chat & diffs →
 Open subagents and side chats in** to **Main view**. The modifier then opens
 the side panel.
 

@@ -26,11 +26,11 @@ See [Install T3.CodeShip](./install.md#command-line) for the Linux CLI installer
 
 ## Threads, projects, and workflows
 
-| Command       | Description                                                                                                                                                                                                   |
-| ------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `t3 thread`   | Script threads on the host (`start`, `send`, `show`, `list`; supports `--wait`, `--json`, `--worktree`, `--provider`, `--model`, `--option`). See [Host scripts](./outside-agents.md#host-scripts-t3-thread). |
-| `t3 project`  | Manage projects on the host (e.g. `t3 project add <path> --track <folder>`).                                                                                                                                  |
-| `t3 workflow` | Start and steer durable workflows (`start`, `list`, `show`, `resume`, `cancel`, `questions`, `signal`, `withdraw`, `hooks`, `store`). See [Workflows](./workflows.md).                                        |
+| Command       | Description                                                                                                                                                                                                |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `t3 thread`   | Script threads on the host (`start`, `send`, `show`, `list`; supports `--wait`, `--json`, `--worktree`, `--provider`, `--model`, `--option`). See [Host scripts](./outside-agents.md#scripts-on-the-host). |
+| `t3 project`  | Manage projects on the host (e.g. `t3 project add <path> --track <folder>`).                                                                                                                               |
+| `t3 workflow` | Start and steer durable workflows (`start`, `list`, `show`, `resume`, `cancel`, `questions`, `signal`, `withdraw`, `hooks`, `store`). See [Workflows](./workflows.md).                                     |
 
 ## Environments, auth, themes, and policy
 
@@ -44,10 +44,12 @@ See [Install T3.CodeShip](./install.md#command-line) for the Linux CLI installer
 
 ## Diagnostics and maintenance
 
-| Command            | Description                                                                                                |
-| ------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `t3 doctor`        | Inspect database size and reclaim disk space (`--dry-run`, `--fix`).                                       |
-| `t3 browser setup` | One-time Linux host setup (AppArmor sandbox profile, libraries, fonts) for the headless preview browser.   |
-| `t3 trace summary` | Summarize local server trace latency and errors (`--since 30m`, `--limit 50`).                             |
-| `t3 triage`        | Launch Claude Code, Codex, or Antigravity in your terminal with the T3 triage playbook.                    |
-| `t3 feedback`      | Send or inspect agent feedback reports (`list [--json]`, `--kind`, `--subject`, `--expected`, `--actual`). |
+| Command               | Description                                                                                                                        |
+| --------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
+| `t3 doctor`           | Inspect database size and reclaim disk space (`--dry-run`, `--fix`).                                                               |
+| `t3 browser setup`    | One-time Linux host setup (AppArmor sandbox profile, libraries, fonts) for the headless preview browser.                           |
+| `t3 trace summary`    | Summarize local server trace latency and errors (`--since 30m`, `--limit 50`).                                                     |
+| `t3 triage`           | Launch Claude Code, Codex, or Antigravity in your terminal with the T3 triage playbook.                                            |
+| `t3 feedback`         | Send or inspect agent feedback reports (`list [--json]`, `--kind`, `--subject`, `--expected`, `--actual`).                         |
+| `t3 report-failure`   | Record a local failure from a JSON report on stdin (32 KiB maximum), or inspect the local failure ledger (`--audit`, `--summary`). |
+| `t3 failure-receipts` | Read one bounded, redacted failure ledger page after a confirmed sequence number (`--after`).                                      |

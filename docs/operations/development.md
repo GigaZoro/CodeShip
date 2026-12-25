@@ -28,7 +28,7 @@ read-only, to pick its id.
 
 For a test that needs a real provider, run `vp run dev --real-providers` or set
 `T3CODE_DEV_REAL_PROVIDERS=1`. The runner then leaves the environment as it is and prints
-`providers=real`. Prefer [Replay](#replay-provider) otherwise. If the dev home's `settings.json`
+`providers=real`. Prefer [Replay](00_development.md#replay-provider) otherwise. If the dev home's `settings.json`
 (copied by hand) names a provider home outside the dev home, the runner refuses to start and lists
 the fields: remove them or opt in. It does not rewrite your settings. Antigravity profiles already
 live under the dev home.

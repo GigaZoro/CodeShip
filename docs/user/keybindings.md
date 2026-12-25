@@ -133,7 +133,8 @@ Join modifiers and a key with `+`, such as `mod+shift+d` or `ctrl+l`.
 
 Available context keys are `terminalFocus`, `terminalOpen`, `previewFocus`,
 `previewOpen`, `rightPanelOpen`, `modelPickerOpen`, `usagePageOpen`, `diffFocus`, `composerFocus`,
-`draftThreadRoute`, `turnRunning`, `composerEmpty`, `approvalPending`, `editableFocus`, `isWeb`, and `isDesktop`.
+`draftThreadRoute`, `turnRunning`, `composerEmpty`, `approvalPending`,
+`editableFocus`, `isMac`, `isWeb`, and `isDesktop`.
 `diffFocus` is true while the keyboard is in the Diff panel.
 `approvalPending` is true while the open thread shows an approval you can answer.
 In a thread, `rightPanelOpen` is true while its right panel is open; the default

@@ -41,31 +41,18 @@ It works with Claude Code, Codex, Cursor, OpenCode, Grok Build, Antigravity, Kir
 
 ### Desktop app
 
-[Download T3.CodeShip](https://t3.codes/download) for macOS, Windows, or Linux. You can also use a package manager:
-
-| Platform       | Command                                                              |
-| -------------- | -------------------------------------------------------------------- |
-| macOS          | `brew install --cask t3-code`                                        |
-| Windows        | `winget install T3Tools.T3Code` or `scoop install extras/t3code`     |
-| Arch Linux     | `yay -S t3code-bin`                                                  |
-| Nix            | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`         |
-| Debian, Ubuntu | `.deb` from [Releases](https://github.com/pingdotgg/t3code/releases) |
+Download the Windows x64 installer or the Apple silicon macOS disk image from [CodeShip releases](https://github.com/GigaZoro/CodeShip/releases/latest). The macOS assets arrive after the Windows and Linux CLI assets. On Linux x64, run the CLI and open its web client.
 
 ### Command line
 
-This installs the `t3` command. Run `t3` to start the server and open the web app.
+On Linux x64, install the CLI from the CodeShip release. The installer verifies the archive and creates the `t3` launcher in `~/.local/bin`.
 
 ```bash
-curl -fsSL https://t3.codes/install.sh | sh
+curl -fsSL https://github.com/GigaZoro/CodeShip/releases/latest/download/install.sh \
+  | T3CODE_RELEASE_REPOSITORY=GigaZoro/CodeShip sh
 ```
 
-On Windows, in PowerShell:
-
-```powershell
-irm https://t3.codes/install.ps1 | iex
-```
-
-To try it once without an install, run `npx t3@latest`.
+Run `t3` to start the server and open the web app. See [install.md](./docs/user/install.md) for the desktop app's `t3` command, pinning a release, and Windows/macOS setup.
 
 ### Phone
 

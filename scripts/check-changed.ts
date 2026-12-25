@@ -3412,6 +3412,7 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
   );
   const steps: Array<Step<never>> = [
     command("release notes", ["exec", "node", ".github/scripts/release-notes.cjs", "check", base]),
+    command("doc links", ["exec", "node", ".github/scripts/doc-links.cjs"]),
     ...(runPatchCheck ? [{ name: "unused patches", run: () => checkPatches }] : []),
     // The web and mobile builds stop on a shipped package without a license notice. Notices come
     // from installed packages and files the license config names anywhere, so this always runs, and

@@ -97,7 +97,7 @@ When a task changes this repository and is done, land it on `main` in the same t
 
 - Every shipment to `main` adds a release note fragment, `docs/release-notes.d/<YYYY-MM-DD>-<slug>.md`, in the same change, docs-only work included; never edit `docs/release-notes.md` or another change's fragment. See [Release notes](docs/operations/release.md#release-notes-for-every-shipment).
 - Never make a PR unless the developer explicitly asks you to do so.
-- This fork's GitHub Issues are off: implement fixes, and file what remains in the Azure DevOps project `CodeShip` ([Working notes](docs/operations/development.md#working-notes)). `gh` defaults to upstream: pass `-R GigaZoro/CodeShip`. `origin` is not always GitHub: check `git remote get-url origin` before your first forge command ([Forge mirror](docs/operations/development.md#forge-mirror-optional)).
+- This fork's GitHub Issues are off: implement fixes, and file what remains in the Azure DevOps project `CodeShip` ([Working notes](docs/operations/development.md#working-notes)). `gh` defaults to upstream: pass `-R GigaZoro/CodeShip`. `origin` is not always GitHub: check `git remote get-url origin` before your first forge command ([Forge mirror](docs/operations/00_development.md#forge-mirror-optional)).
 - Conventional commit titles, plain language: `fix(web): new threads no longer spike CPU`.
 - Body: the problem in a sentence or two, then the fix; end with the model and harness that did the work. UI changes need before/after images, motion or timing a short video, uploaded to GitHub, never committed.
 - One request is one PR; split only when the maintainer asks. Outside contributions follow [one problem per PR](CONTRIBUTING.md#one-problem).
@@ -136,14 +136,14 @@ Read the matching doc in `docs/internals/` before changing code in that area; co
 - Server Effect services & errors: `02_effect-services.md`
 - Providers & ACP: `03_providers.md`
 - Auth, MCP, guest links, assets, security: `04_environment-auth.md`, `SECURITY.md`
-- Remote routes, peer links, previews: `05_remote.md`
+- Remote routes, peer links, previews: `05_remote.md`; linked environments: `remote.md` (long, search it)
 - T3 Connect & relay: `06_t3-connect.md`
-- Server updates & crash recovery: `07_server-updates.md`
+- Server updates & crash recovery: `07_server-updates.md`; this fork: `server-updates.md` (long, search it)
 - Telemetry & analytics: `08_product-analytics.md`
 - Client connection & sync runtime: `09_connection-runtime.md`
 - Web UI primitives, styles & React Compiler: `10_web-ui.md`
 - Mobile layout, navigation & dev lifecycle: `11_mobile-layout.md`, `12_mobile-navigation.md`, `13_mobile-development.md`
-- Translations & UI copy: `14_i18n.md`
+- Translations & UI copy: `i18n.md`
 - Writing & reviewing tests: `15_testing.md`
 - Wire budgets, server metrics & perf: `16_performance-regressions.md`
 - Repo & package scripts: `17_scripts.md`

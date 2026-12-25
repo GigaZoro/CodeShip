@@ -4,17 +4,17 @@ Control how aggressively T3.CodeShip runs background checks, keep your computer 
 
 ## Background activity and power
 
-Configure under **Settings → Maintenance** (per environment):
+Configure under **Settings → Maintenance & about** (per environment):
 
 - **Background activity**: Choose **Balanced**, **Performance**, or **Battery saver**—or expand **Advanced** to customize pausing on host lock / low-power / battery, **Git fetch interval**, and provider health check intervals.
 - **Keep awake while agents work**: Prevents the host OS from sleeping while an agent turn is running.
-- **Continue threads after restarts**: Automatically resumes supported active threads after an update, crash, or reboot ([details](./updating.md#continue-threads-after-restarts)).
+- **Continue threads after restarts**: Automatically resumes supported active threads after an update, crash, or reboot ([details](./updating.md#before-you-update)). Set in **Settings → Threads → Recovery**.
 - **Provider update checks**: Enables checking for newer provider CLIs and updated model catalogs.
 - **Artifacts and logs / Delete now**: Manage disk cleanup ([Storage cleanup](./project-settings.md#storage-cleanup)) and database compaction ([Reclaim database space](./background-service.md#reclaim-database-space)).
 
 ## Diagnostics view
 
-Open **Settings → Maintenance → Diagnostics** (select an environment) to inspect:
+Open **Settings → Maintenance & about → Diagnostics** (select an environment) to inspect:
 
 - **Why did it die?** The newest server restarts, freezes of 2 seconds or more, processes stopped for running out of memory, and times many clients disconnected at once, each with the memory in use then. The server keeps these records for up to 7 days, in at most 200 MB. Memory details and per-agent process checks need a Linux server. On macOS, a start after security software force-stopped T3.CodeShip names the program that did it (see [Security software stopped T3.CodeShip](#security-software-stopped-t3codeship)).
 - Live server logs and recent failures

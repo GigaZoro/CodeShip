@@ -175,7 +175,7 @@ route whose machine refused this device's sign-in is marked **Sign-in
 refused**; pair that address again with **Add route** to use it.
 
 On web and desktop, select the route count under the machine's name in
-**Settings → Environments** to see its routes. Drag a route to change the order,
+**Settings → Machines & access** to see its routes. Drag a route to change the order,
 or remove it. On mobile, open the machine under **Settings → Environments** and
 choose **Edit**. Signing out of T3 Connect removes only that route; a machine
 you can still reach another way stays saved.
@@ -292,7 +292,7 @@ Machines & access** on the host, or on a headless host with `t3 auth session lis
 again on its next connect.
 
 For Antigravity's Google callback on a remote host, see
-[remote sign-in](./providers-antigravity.md#sign-in-from-a-remote-device).
+[remote sign-in](./providers-antigravity.md#set-up-antigravity).
 
 ## Browser on a remote environment
 
@@ -547,7 +547,7 @@ Paste one only for an address you trust: the code is sent there.
   expires, as does one to a machine on an older T3.CodeShip after 30 days; link
   again with a new pairing code.
 
-On web and desktop, **Settings → Environments** opens as a map of your machines:
+On web and desktop, **Settings → Machines & access** opens as a map of your machines:
 this app, each environment with one line per route (the one in use is
 highlighted), and the machines an environment links to. Select a machine to
 manage it, or switch to **List** for the same controls as rows. To link from
@@ -744,11 +744,11 @@ client: pushing, switching or creating branches, cloning, and removing
 worktrees. It does not restrict what a task does. Starting a task in a new
 worktree still creates that branch and worktree with `orchestration:operate`,
 and the agent it runs can use Git however the environment allows. A project
-that [lays out its worktrees with its own command](multi-repo-projects.md#lay-the-folder-out-yourself)
+that [lays out its worktrees with its own command](multi-repo-projects.md#custom-worktree-layout)
 runs that command on the host, so creating a worktree there from the client also
 needs `orchestration:operate` or `terminal:operate`; without one of them,
 removing a worktree skips the project's `remove` command. The command also has
-to be [approved](multi-repo-projects.md#approve-the-commands) first, from a
+to be [approved](multi-repo-projects.md#command-approval-and-security) first, from a
 client with `terminal:operate`.
 
 Settings changes, provider management, environment maintenance, access

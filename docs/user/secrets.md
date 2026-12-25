@@ -18,7 +18,7 @@ Install the [1Password CLI](https://developer.1password.com/docs/cli/) on that s
 Credential fields in Settings (provider env vars, source control tokens, usage keys, device host tokens) include a source picker: choose **Value** for a literal value or select your 1Password provider and paste a reference like `op://vault/item/field`.
 
 - Click the check button to verify a reference immediately.
-- If a read fails, check that the source can access the vault and the reference still points to the right field. For desktop integration, unlock 1Password on the server. Click **Refresh** in **Settings → Providers** after correcting the problem.
+- If a read fails, check that the source can access the vault and the reference still points to the right field. For desktop integration, unlock 1Password on the server. Click **Refresh** in **Settings → Providers & models** after correcting the problem.
 - A Claude plan account can use its plan login without the optional **API credits key**. An Antigravity account signed in with Google can run without its API key. An account that needs a key, such as a pay-per-use Claude account, waits until the key is readable.
 - Removing a secret provider clears fields referencing it in T3.CodeShip without touching 1Password.
 
