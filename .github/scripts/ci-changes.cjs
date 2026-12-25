@@ -16,7 +16,7 @@ const INERT = [
 
 // Shared test setup, the modules it imports, and vendored mobile dependencies affect every package.
 const RUNS_EVERYTHING = [
-  /^packages\/shared\/src\/(HostProcess|i18n|testing\/(locale|longTempDir|providerEnv|gitEnv|gitRepositoryEnv))\.ts$/,
+  /^packages\/shared\/src\/(HostProcess|i18n|windowsSystem|testing\/(locale|longTempDir|providerEnv|gitEnv|gitRepositoryEnv|timeoutReport))\.ts$/,
   /^apps\/mobile\/deps\//,
 ];
 

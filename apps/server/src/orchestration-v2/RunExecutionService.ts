@@ -3125,11 +3125,16 @@ export const layer: Layer.Layer<
                         error.threadId === input.appThread.id &&
                         error.providerThreadId === input.providerThread.id &&
                         error.driver === input.providerThread.driver;
+                      const refusedAt = yield* DateTime.now;
                       if (canReroute && (yield* retry())) return;
                       const run = canReroute
                         ? {
                             ...input.run,
-                            autoRouteRefusals: appendAutoRouteRefusal(input.run, decision),
+                            autoRouteRefusals: appendAutoRouteRefusal(
+                              input.run,
+                              decision,
+                              refusedAt,
+                            ),
                           }
                         : input.run;
                       const failure = start.ownershipFailed

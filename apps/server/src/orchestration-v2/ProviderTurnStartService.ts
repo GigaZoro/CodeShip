@@ -2089,18 +2089,18 @@ export const layer: Layer.Layer<
           : Effect.void;
       const settleStartFailure = (
         failed: Parameters<typeof settleUnstartedRunFailure>[1],
-        refused = false,
+        refusedAt?: DateTime.Utc,
       ) =>
         Effect.flatMap(input.waitDuringStart, (wait) =>
           releaseSilentSession(failed.error).pipe(
             Effect.andThen(
               settleUnstartedRunFailure(
-                refused && run.autoRoute
+                refusedAt && run.autoRoute
                   ? {
                       ...unstarted,
                       run: {
                         ...run,
-                        autoRouteRefusals: appendAutoRouteRefusal(run, run.autoRoute),
+                        autoRouteRefusals: appendAutoRouteRefusal(run, run.autoRoute, refusedAt),
                       },
                     }
                   : unstarted,
@@ -3163,8 +3163,8 @@ export const layer: Layer.Layer<
 
       const settleWithInitialUsageLimitOr = (
         fallback: Parameters<typeof settleStartFailure>[0],
-        refused = false,
-      ) => settleStartFailure(failoverState.initialUsageLimitFailure ?? fallback, refused);
+        refusedAt?: DateTime.Utc,
+      ) => settleStartFailure(failoverState.initialUsageLimitFailure ?? fallback, refusedAt);
 
       const currentRoute = run.autoRoute;
       const initializedCwd = resolvedRuntimePolicy.cwd;
@@ -3390,6 +3390,7 @@ export const layer: Layer.Layer<
               ),
             });
           }
+          const failedAt = yield* DateTime.now;
           const refusal = yield* recoverSetupRefusal(failure);
           if (refusal === "replaced") return { _tag: "stop" as const };
           const unproven =
@@ -3421,7 +3422,7 @@ export const layer: Layer.Layer<
               title: "Provider session failed to open",
               error: failure,
             },
-            refusal === "refused",
+            refusal === "refused" ? failedAt : undefined,
           );
           return { _tag: "stop" as const };
         }
@@ -3584,6 +3585,7 @@ export const layer: Layer.Layer<
           if (loaded._tag === "Success") {
             return { _tag: "loaded" as const, providerThread: loaded.success };
           }
+          const failedAt = yield* DateTime.now;
           const refusal = yield* recoverSetupRefusal(loaded.failure);
           if (refusal === "replaced") return { _tag: "stop" as const };
           if (refusal === "unproven" && loaded.failure._tag !== "ProviderStartStepTimeoutError") {
@@ -3615,7 +3617,7 @@ export const layer: Layer.Layer<
               title: "Provider turn failed to start",
               error: loaded.failure,
             },
-            refusal === "refused",
+            refusal === "refused" ? failedAt : undefined,
           );
           return { _tag: "stop" as const };
         });

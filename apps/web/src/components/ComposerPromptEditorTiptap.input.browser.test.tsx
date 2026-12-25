@@ -154,6 +154,17 @@ async function mountEditor(...props: Parameters<typeof composer>) {
   });
 }
 
+async function focusAt(editor: Editor, position: number | "end") {
+  // ProseMirror rewrites the DOM caret 20ms after focus. Run that now, or it
+  // can undo the first key before ProseMirror reads the native move.
+  using _timers = fakeTimers();
+  await act(async () => {
+    editor.commands.focus(position);
+  });
+  await vi.waitFor(() => expect(document.activeElement).toBe(editor.view.dom));
+  vi.runOnlyPendingTimers();
+}
+
 async function replaceDomText(editor: Editor, text: string, isComposing = false) {
   await act(async () => {
     const node = editor.view.dom.querySelector("p")?.firstChild;
@@ -244,10 +255,7 @@ it("applies code with Mod+E only when text is selected", async () => {
   using _commands = { [Symbol.dispose]: installCommandPaletteCommands(screen.router!) };
   const { editor } = screen;
   const chord = isMacPlatform(navigator.platform) ? "{Meta>}e{/Meta}" : "{Control>}e{/Control}";
-  await act(async () => {
-    editor.commands.focus("end");
-  });
-  await vi.waitFor(() => expect(document.activeElement).toBe(editor.view.dom));
+  await focusAt(editor, "end");
 
   await userEvent.keyboard(chord);
   expect(editor.state.storedMarks).toBeNull();
@@ -277,17 +285,7 @@ it.each([
     await using screen = await mountEditor("ship it **now** done");
     const { editor } = screen;
     const mod = isMacPlatform(navigator.platform) ? "Meta" : "Control";
-    // ProseMirror rewrites the DOM caret 20ms after focus. Run that now, or it
-    // can undo the first arrow key before ProseMirror reads the native move.
-    {
-      using _timers = fakeTimers();
-      await act(async () => {
-        if (typeof caret === "number") editor.commands.focus(caret);
-        else editor.commands.focus("end");
-      });
-      await vi.waitFor(() => expect(document.activeElement).toBe(editor.view.dom));
-      vi.runOnlyPendingTimers();
-    }
+    await focusAt(editor, typeof caret === "number" ? caret : "end");
     if (typeof caret === "string") await userEvent.keyboard(caret);
     await userEvent.keyboard(`{${mod}>}${key}{/${mod}}`);
     await userEvent.keyboard("X");
@@ -319,10 +317,7 @@ it.each([
     await using screen = await mountEditor(value);
     const { editor } = screen;
     const modB = isMacPlatform(navigator.platform) ? "{Meta>}b{/Meta}" : "{Control>}b{/Control}";
-    await act(async () => {
-      editor.commands.focus("end");
-    });
-    await vi.waitFor(() => expect(document.activeElement).toBe(editor.view.dom));
+    await focusAt(editor, "end");
     await act(async () => {
       editor.commands.setTextSelection({
         from: prefixText.length + 1,
@@ -356,10 +351,7 @@ it.each([
 it("distinguishes text edits from caret moves in change notifications", async () => {
   const onChange = vi.fn<ComposerPromptEditorProps["onChange"]>();
   await using screen = await mountEditor("", true, [], onChange);
-  await act(async () => {
-    screen.editor.commands.focus("end");
-  });
-  await vi.waitFor(() => expect(document.activeElement).toBe(screen.editor.view.dom));
+  await focusAt(screen.editor, "end");
   await userEvent.keyboard("/mod ab");
   expect(onChange.mock.lastCall?.[0]).toBe("/mod ab");
   expect(onChange.mock.lastCall?.[5]).toBe(true);
@@ -374,10 +366,7 @@ it("leaves Command-arrow thread navigation bindings to the app on macOS", async 
   using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
   await using screen = await mountEditor("first\nsecond");
   const { editor } = screen;
-  await act(async () => {
-    editor.commands.focus("end");
-  });
-  await vi.waitFor(() => expect(document.activeElement).toBe(editor.view.dom));
+  await focusAt(editor, "end");
   const reachedApp: string[] = [];
   const onWindowKeyDown = (event: KeyboardEvent) => {
     if (!event.defaultPrevented && event.key.startsWith("Arrow")) reachedApp.push(event.key);
@@ -1037,17 +1026,6 @@ it("keeps the caret inside unknown dollar text across rich and plain remounts", 
   expect(serializeEditorDoc(editor.state.doc).value).toBe("echo $HOXYME now");
 });
 
-async function focusAt(editor: Editor, position: number | "end") {
-  // ProseMirror rewrites the DOM caret 20ms after focus. Run that now, or it
-  // can undo the first key before ProseMirror reads the native move.
-  using _timers = fakeTimers();
-  await act(async () => {
-    editor.commands.focus(position);
-  });
-  await vi.waitFor(() => expect(document.activeElement).toBe(editor.view.dom));
-  vi.runOnlyPendingTimers();
-}
-
 it("reopens a long draft scrolled to its caret without taking focus", async () => {
   // App CSS is not loaded here; give the editor its own scroll box.
   const style = document.head.appendChild(document.createElement("style"));
@@ -1577,22 +1555,11 @@ describe("composer context undo lifetime", () => {
 });
 
 describe("an Arabic line", () => {
-  async function focusEnd(editor: Editor) {
-    // ProseMirror rewrites the DOM caret 20ms after focus. Run that now, or it
-    // can undo the first arrow key before ProseMirror reads the native move.
-    using _timers = fakeTimers();
-    await act(async () => {
-      editor.commands.focus("end");
-    });
-    await vi.waitFor(() => expect(document.activeElement).toBe(editor.view.dom));
-    vi.runOnlyPendingTimers();
-  }
-
   it("walks back through inline code and its backticks with ArrowRight", async () => {
     const value = "اكتب `sumBy` الان";
     await using screen = await mountEditor(value);
     const { editor } = screen;
-    await focusEnd(editor);
+    await focusAt(editor, "end");
     const offset = () => {
       const map = serializeEditorDoc(editor.state.doc);
       return flatToMarkdown(map, pmToFlat(map, editor.state.selection.head));
@@ -1633,7 +1600,7 @@ describe("an Arabic line", () => {
   it("starts the next line on the right", async () => {
     await using screen = await mountEditor("اكتب الدالة");
     const { editor } = screen;
-    await focusEnd(editor);
+    await focusAt(editor, "end");
     await userEvent.keyboard("{Shift>}{Enter}{/Shift}");
     await vi.waitFor(() => expect(editor.state.doc.childCount).toBe(2));
     const box = editor.view.dom.getBoundingClientRect();

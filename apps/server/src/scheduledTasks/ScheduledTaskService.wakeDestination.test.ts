@@ -324,7 +324,8 @@ const makeMachine = Effect.fnUntraced(function* (mode: Mode) {
   ) =>
     Effect.gen(function* () {
       const runner = yield* CommandRunner.CommandRunner;
-      // The commands are real processes, watched on the real clock; the schedule has the test's.
+      // The commands are real processes, started and watched on the real clock, so a time limit is
+      // set and read on the same one; the schedule has the test's.
       yield* TestClock.withLive(runner.start());
       return yield* use({
         tasks: yield* ScheduledTaskService.ScheduledTaskService,
@@ -349,6 +350,7 @@ const makeMachine = Effect.fnUntraced(function* (mode: Mode) {
             .pipe(
               Effect.as("started"),
               Effect.catch((error) => Effect.succeed(error.gateFailure ?? error.code)),
+              TestClock.withLive,
             ),
       });
     }).pipe(
@@ -438,7 +440,13 @@ const layerStores = Layer.mergeAll(
   ),
   Layer.provideMerge(layerHeldProcessGroups.pipe(Layer.provideMerge(NodeServices.layer))),
 );
-const commandEnd = Effect.flatMap(CommandEnds, Queue.take);
+/** Waits for a chat's command to end: each one ran, and none was timed out or stopped. */
+const commandEnd = Effect.gen(function* () {
+  yield* Effect.flatMap(CommandEnds, Queue.take);
+  const sql = yield* SqlClient.SqlClient;
+  const ends = yield* sql`SELECT DISTINCT status, exit_code AS exitCode FROM command_runs`;
+  assert.deepEqual(ends, [{ status: "exited", exitCode: 0 }]);
+});
 
 it.effect.each([
   { work: "was refused", mode: "shadow", skip: "repo_capacity" },
@@ -479,6 +487,7 @@ it.effect.each([
           assert.equal(reasons(yield* finishedRuns(tasks, task, 3))[0], "succeeded");
           assert.lengthOf(turns, 1);
           assert.equal(yield* run(folders.codeshipWork), "started");
+          yield* commandEnd;
           assert.deepEqual(yield* machine.refusals, []);
           yield* TestClock.adjust("10 minutes");
           assert.lengthOf(turns, 1);

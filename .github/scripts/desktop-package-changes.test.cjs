@@ -76,6 +76,7 @@ test("packaging files, packaging config and patches ask for the build", (t) => {
   const files = [
     "apps/desktop/resources/installer.nsh",
     "patches/app-builder-lib@26.16.1.patch",
+    "patches/dmg-builder@26.16.1.patch",
     "scripts/build-desktop-artifact.ts",
     "scripts/lib/desktop-stage-manifest.ts",
   ];

@@ -45,7 +45,7 @@ const indexOfEvent = (events: ReadonlyArray<AgentEvent>, target: AgentEvent) =>
     (e) =>
       e.event === target.event &&
       e.sessionId === target.sessionId &&
-      e.pid === target.pid &&
+      e.agentId === target.agentId &&
       e.text === target.text,
   );
 
@@ -73,7 +73,8 @@ const swapAndRollback = once(async () => {
   const next = await chaos.startServer("next");
   const swapResumed = await chaos.waitForEvent(
     "the swapped turn to finish on next",
-    (e) => e.event === "done" && e.sessionId === swapHeld.sessionId && e.pid !== swapHeld.pid,
+    (e) =>
+      e.event === "done" && e.sessionId === swapHeld.sessionId && e.agentId !== swapHeld.agentId,
   );
   await chaos.startThread(`rollback ${HOLD_DIRECTIVE}`);
   const rollbackHeld = await chaos.waitForEvent(
@@ -85,7 +86,9 @@ const swapAndRollback = once(async () => {
   const rollbackResumed = await chaos.waitForEvent(
     "the rolled-back turn to finish on previous",
     (e) =>
-      e.event === "done" && e.sessionId === rollbackHeld.sessionId && e.pid !== rollbackHeld.pid,
+      e.event === "done" &&
+      e.sessionId === rollbackHeld.sessionId &&
+      e.agentId !== rollbackHeld.agentId,
   );
   return {
     events: chaos.events(),
@@ -107,16 +110,16 @@ const crashDuringDelegate = once(async () => {
     (e) => e.event === "tool-call",
   );
   const childHeld = await chaos.waitForEvent("the child to hold", (e) => e.event === "holding");
-  const before = new Set(chaos.events().map((e) => e.pid));
+  const before = new Set(chaos.events().map((e) => e.agentId));
   await server.stop("crash");
   await chaos.startServer("previous");
   const parentResumed = await chaos.waitForEvent(
     "the parent to resume",
-    (e) => e.event === "prompt" && e.sessionId === call.sessionId && !before.has(e.pid),
+    (e) => e.event === "prompt" && e.sessionId === call.sessionId && !before.has(e.agentId),
   );
   const childDone = await chaos.waitForEvent(
     "the child to finish after the restart",
-    (e) => e.event === "done" && e.sessionId === childHeld.sessionId && !before.has(e.pid),
+    (e) => e.event === "done" && e.sessionId === childHeld.sessionId && !before.has(e.agentId),
   );
   // `events()` re-reads the log, so events are found by position, not identity. The wake must
   // follow both the child's finish and the parent's own resume prompt, whichever came last.
@@ -149,14 +152,14 @@ const childAgentKilled = once(async () => {
     (e) => e.event === "tool-call",
   );
   const childHeld = await chaos.waitForEvent("the child to hold", (e) => e.event === "holding");
-  chaos.killAgent(childHeld.pid);
+  chaos.killAgent(childHeld.agentId);
   const parentWoken = await orError(
     chaos.waitForEvent(
       "the parent to learn its child died",
       (e) =>
         (e.event === "tool-result" || e.event === "tool-failed" || e.event === "prompt") &&
         e.sessionId === call.sessionId &&
-        e.pid === call.pid,
+        e.agentId === call.agentId,
     ),
   );
   return { parentWoken };
@@ -181,12 +184,12 @@ const crashAfterInterrupt = once(async () => {
     "the interrupt to return",
     (e) => e.event === "tool-result" || e.event === "tool-failed",
   );
-  const before = new Set(chaos.events().map((e) => e.pid));
+  const before = new Set(chaos.events().map((e) => e.agentId));
   await server.stop("crash");
   await chaos.startServer("previous");
   await chaos.waitForEvent(
     "the sentinel to resume and finish",
-    (e) => e.event === "done" && e.sessionId === sentinel.sessionId && !before.has(e.pid),
+    (e) => e.event === "done" && e.sessionId === sentinel.sessionId && !before.has(e.agentId),
   );
   await chaos.waitForRestartDecision(runId);
   // The server, not the timing of the agents' logs, says whether the victim has a turn again.
@@ -203,7 +206,8 @@ describe("upgrade under load", () => {
         [run.rollbackHeld, run.rollbackResumed],
       ] as const) {
         const prompt = run.events.find(
-          (e) => e.event === "prompt" && e.sessionId === held.sessionId && e.pid === resumed.pid,
+          (e) =>
+            e.event === "prompt" && e.sessionId === held.sessionId && e.agentId === resumed.agentId,
         );
         // A resume that re-sent the original request would hold the turn again.
         expect(prompt).toBeDefined();
@@ -286,7 +290,9 @@ describe("upgrade under load", () => {
       expect(
         run.events.filter(
           (e) =>
-            e.event === "prompt" && e.sessionId === run.victim.sessionId && !run.before.has(e.pid),
+            e.event === "prompt" &&
+            e.sessionId === run.victim.sessionId &&
+            !run.before.has(e.agentId),
         ),
       ).toEqual([]);
     });

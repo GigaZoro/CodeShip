@@ -8,6 +8,7 @@ const {
   testing: { checkScope, runCheck, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { checkoutFixture } = require("./landing-turn.repo.testkit.cjs");
+const { signalServer } = require("./landing-turn.signals.testkit.cjs");
 
 test("runCheck rebuilds and retries install once when install fails in a reused warm checkout", async () => {
   const { root, dir, second } = checkoutFixture();
@@ -159,7 +160,8 @@ test("runCheck isolates metrics in a private temp dir, sweeps *.tmp, guards call
 
     const seen = [];
     const collect = {
-      recordSlotWait: (ms) => seen.push({ slotWaitMs: ms }),
+      recordSlotWait: (ms, underTurnMs) =>
+        seen.push({ slotWaitMs: ms, ...(underTurnMs === undefined ? {} : { underTurnMs }) }),
       recordFailedSteps: (steps) => seen.push({ failedSteps: steps }),
     };
     assert.equal(await runCase(JSON.stringify({ schema: 1, slotWaitMs: 1250 }), 0, collect), true);
@@ -167,8 +169,21 @@ test("runCheck isolates metrics in a private temp dir, sweeps *.tmp, guards call
     for (const payload of ["not-json", "NONE", JSON.stringify({ schema: 1, slotWaitMs: 0 })]) {
       assert.equal(await runCase(payload, 0, collect), true);
     }
+    for (const turnSlotWaitMs of [0, 400, -1, "400"]) {
+      const payload = JSON.stringify({ schema: 1, slotWaitMs: 900, turnSlotWaitMs });
+      assert.equal(await runCase(payload, 0, collect), true);
+    }
     // A wait of zero is measured too, so the slot-wait percentiles cover every check, not only those that waited.
-    assert.deepEqual(seen, [{ slotWaitMs: 1250 }, { slotWaitMs: 750 }, { slotWaitMs: 0 }]);
+    assert.deepEqual(seen, [
+      { slotWaitMs: 1250 },
+      { slotWaitMs: 750 },
+      { slotWaitMs: 0 },
+      // The part waited under the turn is measured only for a check that held it.
+      { slotWaitMs: 900, underTurnMs: 0 },
+      { slotWaitMs: 900, underTurnMs: 400 },
+      { slotWaitMs: 900 },
+      { slotWaitMs: 900 },
+    ]);
     // Throwing callback must never mask the check result; omitted callbacks create no temp metrics file.
     const boom = () => {
       throw new Error("boom");
@@ -186,13 +201,13 @@ test("runCheck isolates metrics in a private temp dir, sweeps *.tmp, guards call
         .split("\n")
         .map((line) => JSON.parse(line));
     const installRecords = readLines(installLog);
-    assert.equal(installRecords.length, 7);
+    assert.equal(installRecords.length, 11);
     assert.ok(installRecords.every((keys) => keys.length === 0));
 
     const checkRecords = readLines(checkLog);
-    assert.equal(checkRecords.length, 7);
+    assert.equal(checkRecords.length, 11);
     const tmpBase = fs.realpathSync(os.tmpdir());
-    for (const { matching, metricsPath } of checkRecords.slice(0, 6)) {
+    for (const { matching, metricsPath } of checkRecords.slice(0, 10)) {
       assert.deepEqual(matching, [CHECK_METRICS_FILE_ENV]);
       assert.equal(path.basename(metricsPath), "metrics.json");
       const metricsDir = path.dirname(metricsPath);
@@ -200,7 +215,7 @@ test("runCheck isolates metrics in a private temp dir, sweeps *.tmp, guards call
       assert.equal(fs.realpathSync(path.dirname(metricsDir)), tmpBase);
       assert.equal(fs.existsSync(metricsDir), false, `expected ${metricsDir} to be removed`);
     }
-    assert.deepEqual(checkRecords[6], { matching: [], metricsPath: "" });
+    assert.deepEqual(checkRecords[10], { matching: [], metricsPath: "" });
 
     // Failed steps reach the landing record beside a zero slot wait; only named FAIL and TIMEOUT steps pass.
     const failedSteps = [
@@ -333,6 +348,115 @@ test("an existing command scope is promoted while speculation is running and its
     ["speculative", "on", true],
     ["turn", "on", true],
   ]);
+});
+
+for (const weights of ["on", "off"]) {
+  test(`a running check and its retry learn that the turn came, with CPU weights ${weights}`, async () => {
+    const { root, dir, second } = checkoutFixture();
+    let promote;
+    const signals = await signalServer(root, (_name, answer) => {
+      promote();
+      answer();
+    });
+    try {
+      const log = path.join(root, "checks.log");
+      const helper = path.join(root, "check.cjs");
+      fs.writeFileSync(
+        helper,
+        [
+          'const fs = require("node:fs");',
+          "const file = process.env.CHECK_CHANGED_PROMOTION_FILE;",
+          "const atStart = fs.existsSync(file);",
+          `if (!atStart) require("node:child_process").execSync(${JSON.stringify(signals.command("checking"))});`,
+          `fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify({ file, atStart, afterTurn: fs.existsSync(file) }) + "\\n");`,
+          // The first run fails, so the unchanged install it skipped runs and the check runs again.
+          "process.exit(atStart ? 0 : 1);",
+        ].join("\n"),
+      );
+      const options = { installCommand: `"${process.execPath}" -e "0"`, stdio: "pipe" };
+      const checkIn = (extra) =>
+        withPrivateCheckout({ cwd: dir, commit: second, warmLimit: 1 }, (directory, context) =>
+          runCheck(directory, null, second, undefined, undefined, {
+            ...context,
+            ...options,
+            ...extra,
+          }),
+        );
+      assert.equal(await checkIn({ checkCommand: `"${process.execPath}" -e "0"` }), true);
+
+      const passed = await checkIn({
+        checkCommand: `"${process.execPath}" "${helper}"`,
+        checkClass: "speculative",
+        env: { ...process.env, T3_LANDING_CPU_WEIGHTS: weights },
+        policy: { linuxServer: true, settings: { slots: 4, max_workers: 9, nice: 0 } },
+        platform: "linux",
+        scopeFor: () => ({ promote: () => true }),
+        recordCheckLoad: () => {},
+        onPromotion: (callback) => {
+          promote = callback;
+        },
+      });
+
+      assert.equal(passed, true);
+      const runs = fs
+        .readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line));
+      assert.deepEqual(
+        runs.map(({ atStart, afterTurn }) => [atStart, afterTurn]),
+        [
+          [false, true],
+          [true, true],
+        ],
+      );
+      assert.equal(runs[0].file, runs[1].file);
+      assert.equal(fs.existsSync(path.dirname(runs[0].file)), false);
+    } finally {
+      await signals.close();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+}
+
+test("a check no turn can reach gets no promotion file, not even its caller's", async () => {
+  const run = (extra) =>
+    runCheck(os.tmpdir(), "lease", "base", 60, undefined, {
+      command: `"${process.execPath}" -e "process.exit(Object.keys(process.env).some((key) => key.toUpperCase() === 'CHECK_CHANGED_PROMOTION_FILE') ? 1 : 0)"`,
+      stdio: "pipe",
+      env: { ...process.env, Check_Changed_Promotion_File: "/outer/turn" },
+      ...extra,
+    });
+  assert.equal(await run(), true);
+  assert.equal(await run({ onPromotion: () => {} }), false);
+});
+
+test("a promotion file that cannot be written costs the check only its slot priority", async (t) => {
+  let promote;
+  const loads = [];
+  t.mock.method(process.stderr, "write", () => true);
+  const passed = await runCheck(os.tmpdir(), null, "base", 60, undefined, {
+    command: `"${process.execPath}" -e "0"`,
+    stdio: "pipe",
+    checkClass: "speculative",
+    onPromotion: (callback) => {
+      promote = callback;
+    },
+    onSpawn: () => {
+      const failing = t.mock.method(fs, "writeFileSync", () => {
+        throw new Error("no space left on device");
+      });
+      promote();
+      failing.mock.restore();
+    },
+    recordCheckLoad: (kind) => loads.push(kind),
+  });
+  assert.equal(passed, true);
+  assert.deepEqual(loads, ["speculative", "turn"]);
+  assert.match(
+    process.stderr.write.mock.calls.map((call) => String(call.arguments[0])).join(""),
+    /landing: could not .*slot priority.*: no space left on device/,
+  );
 });
 
 test("transient checks promote the active unit and keep turn priority for retries", () => {

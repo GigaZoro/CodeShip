@@ -31,13 +31,33 @@ interface LocalRow {
   config: string | null;
   ingested_at: string;
   advertised: "true" | "false" | null;
-  cause_id: string;
   recovered: string | null;
 }
+
+const TOOL_ITEMS = new Set([
+  "command_execution",
+  "dynamic_tool",
+  "file_change",
+  "file_search",
+  "web_search",
+  "subagent",
+]);
+// The command itself ended these. A lost, unstarted or unrecorded run is a fault of CodeShip's runner.
+const COMMAND_OUTCOMES = new Set(["exited", "timed_out"]);
 
 function category(row: LocalRow, effortRefusal: boolean) {
   if (row.recovered) return row.recovered === "usage_limit" ? "rotation" : row.class;
   if (row.class === "tool_not_executed") return "metric";
+  // An unexplained tool call or background command belongs to the chat that saw it. Exported as a cause, each
+  // attempt would be its own.
+  if (
+    (row.class === "command_failed" && COMMAND_OUTCOMES.has(row.code ?? "")) ||
+    (row.class === "turn_failed" &&
+      TOOL_ITEMS.has(row.stage) &&
+      row.code == null &&
+      row.masked_template === "[masked]")
+  )
+    return "metric";
   if (effortRefusal || row.code === "option_not_supported") return "contract";
   if (row.code === "mcp_is_error") return "mcp";
   if (row.class === "required_operation_failed")
@@ -95,7 +115,6 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       coalesce(p.producer,e.producer) producer,
       CASE WHEN p.seq IS NULL THEN e.code ELSE p.code END AS code,
       coalesce(p.masked_template,e.masked_template) masked_template,e.occurred_at,
-      coalesce(p.attempt_id,CASE WHEN e.class IN ('heal','success','rotation') THEN e.retry_of END,e.attempt_id) AS cause_id,
       coalesce(p.class, CASE WHEN e.class IN ('heal','success','rotation') THEN e.class END) AS recovered,
       json_extract(coalesce(p.facets,e.facets),'$.catalogVerdict') AS advertised,
       json_extract(coalesce(p.evidence,e.evidence),'$.threadId') AS thread,
@@ -118,8 +137,7 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
     const input = {
       component: refusal ? "delegation" : row.producer,
       operation: refusal ? "delegate_task" : row.stage,
-      // An exit status alone is not a shared cause across unrelated commands.
-      code: row.class === "command_failed" ? local("command", row.cause_id) : row.code,
+      code: row.code,
       catalogAdvertised:
         row.advertised === "true" ? true : row.advertised === "false" ? false : null,
       message,
@@ -132,7 +150,8 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       time: row.occurred_at,
       evidence: row.attempt_id,
     };
-    // Opaque fallback keys stay unique even when masking removes every useful character.
+    // A failure with no code or usable text is one cause per component, operation and class, never per attempt.
+    // A recovery whose failure is still recorded keys on that failure's class, so it shares its cause.
     const exported =
       exportFailure(
         input,
@@ -143,7 +162,7 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
       ) ??
       exportFailure({
         ...input,
-        code: digest("unknown", row.cause_id),
+        code: digest("unknown", row.recovered ?? row.class),
         message: null,
       });
     if (!exported) {

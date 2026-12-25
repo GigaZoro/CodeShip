@@ -528,6 +528,7 @@ async function run(
         "nativeAttempts.ts",
         "cases.ts",
         "accounting.ts",
+        "../shared/codexLogin.ts",
         "../shared/codexSubscription.ts",
         "../shared/openAiConnection.ts",
       ]

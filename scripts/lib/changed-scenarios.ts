@@ -1,5 +1,9 @@
 /** Picks the web scenarios a change can break, for `check:changed` to run on the real app. */
-import { readScenarioReferences, sourceLiteralCounts } from "./scenario-labels.ts";
+import {
+  namedControlCounts,
+  readScenarioReferences,
+  sourceLiteralCounts,
+} from "./scenario-labels.ts";
 import { isScenarioSteps, scenarioSteps } from "./scenario-steps.ts";
 import { scenarioTarget } from "./scenario-target.ts";
 
@@ -23,31 +27,45 @@ interface ChangedScenario {
   readonly reason: string;
 }
 
-/** How many more times each literal occurs in the changed UI files than it did before. */
-function addedLiterals(
+/** How many more times each thing `countsIn` finds occurs in the changed files than it did before. */
+function addedCounts<Key extends string>(
   files: ReadonlyArray<string>,
   before: ReadonlyMap<string, string>,
   after: ReadonlyMap<string, string>,
-): ReadonlyMap<string, number> {
-  const added = new Map<string, number>();
+  countsIn: (file: string, text: string) => ReadonlyMap<Key, number>,
+): ReadonlyMap<Key, number> {
+  const added = new Map<Key, number>();
   for (const file of files) {
     for (const [texts, sign] of [
       [before, -1],
       [after, 1],
     ] as const) {
-      for (const [literal, count] of sourceLiteralCounts(file, texts.get(file) ?? "")) {
-        added.set(literal, (added.get(literal) ?? 0) + sign * count);
+      for (const [key, count] of countsIn(file, texts.get(file) ?? "")) {
+        added.set(key, (added.get(key) ?? 0) + sign * count);
       }
     }
   }
   return added;
 }
 
+/** How often a text a scenario's locator accepts occurs in `counts`. */
+function matchCount(
+  counts: ReadonlyMap<string, number>,
+  label: { readonly text: string; readonly exact: boolean },
+): number {
+  if (label.exact) return counts.get(label.text) ?? 0;
+  const needle = label.text.toLowerCase();
+  let total = 0;
+  for (const [text, count] of counts) {
+    if (text.toLowerCase().includes(needle)) total += count;
+  }
+  return total;
+}
+
 /**
- * The scenarios to run: every web scenario the change adds or edits, then those that take a shared
- * step it edits or name a label it adds to the UI. A locator is strict, so a second control with
- * the same name stops the scenario although no label it names is gone. `left` holds the ones past
- * the limit.
+ * The scenarios to run, those the change adds or edits first; `left` holds the ones past the limit.
+ * A scenario can stop although every label it names is still there: a strict locator does at a
+ * second control with that name, and a state check at `aria-disabled` in place of `disabled`.
  */
 export function changedWebScenarios(input: {
   readonly changed: ReadonlyArray<string>;
@@ -74,19 +92,19 @@ export function changedWebScenarios(input: {
         ),
       ),
   );
-  const added = addedLiterals(input.changed.filter(isWebUiSource), input.before, input.after);
-  if (editedSteps.size === 0 && ![...added.values()].some((count) => count > 0)) {
+  const uiFiles = input.changed.filter(isWebUiSource);
+  const added = addedCounts(uiFiles, input.before, input.after, sourceLiteralCounts);
+  const editedControls = new Map<string, number>();
+  for (const [key, count] of addedCounts(uiFiles, input.before, input.after, namedControlCounts)) {
+    if (count > 0) editedControls.set(key.slice(0, key.indexOf("\u0000")), count);
+  }
+  if (
+    editedSteps.size === 0 &&
+    editedControls.size === 0 &&
+    ![...added.values()].some((count) => count > 0)
+  ) {
     return { run, left: [] };
   }
-  const isAdded = (label: { readonly text: string; readonly exact: boolean }) => {
-    if (label.exact) return (added.get(label.text) ?? 0) > 0;
-    const needle = label.text.toLowerCase();
-    let total = 0;
-    for (const [literal, count] of added) {
-      if (literal.toLowerCase().includes(needle)) total += count;
-    }
-    return total > 0;
-  };
 
   const causes: Array<{ file: string; reason: string; exact: boolean }> = [];
   const sharing = new Map<string, Set<string>>();
@@ -102,8 +120,12 @@ export function changedWebScenarios(input: {
       suspect(file, `uses ${step.name} of ${step.file}, which the change edits`, true);
     }
     for (const node of [steps.sourceOf(file), ...taken.map((step) => step.node)]) {
-      for (const { text, exact } of readScenarioReferences(node).labels.filter(isAdded)) {
-        suspect(file, `names "${text}", which the change adds to the UI`, exact);
+      for (const label of readScenarioReferences(node).labels) {
+        if (matchCount(added, label) > 0) {
+          suspect(file, `names "${label.text}", which the change adds to the UI`, label.exact);
+        } else if (matchCount(editedControls, label) > 0) {
+          suspect(file, `names "${label.text}", a control the change edits`, label.exact);
+        }
       }
     }
   }

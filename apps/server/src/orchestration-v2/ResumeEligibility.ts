@@ -3,6 +3,7 @@ import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV
 import { limitRecoveryDeclined, snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 
+import type { ProjectionLimitRecoveryCandidate } from "./ProjectionStore.ts";
 import { restartHeldBySnooze } from "./RestartBackgroundNote.ts";
 
 /**
@@ -66,6 +67,33 @@ function snoozeHolds(facts: ResumeFacts): boolean {
     case "delegator":
       return snoozeHoldsStop(thread, runId, nowMs);
   }
+}
+
+/**
+ * The run of a thread a usage limit stopped, or its provider holds until the reset, while the
+ * thread still waits on the account that ran it; null when nothing may continue it automatically.
+ * Recovery and the limit notice both ask here, with the candidate the store reads for recovery.
+ */
+export function waitingRunId(
+  thread: ProjectionLimitRecoveryCandidate,
+  nowMs: number,
+): RunId | null {
+  if (
+    (thread.status !== "failed" &&
+      (thread.status !== "running" || thread.heldAttemptId === undefined)) ||
+    thread.lastErrorClass !== "usage_limit" ||
+    thread.archivedAt !== null ||
+    thread.settledOverride === "settled" ||
+    thread.pendingRuntimeRequest !== null ||
+    // A Stop or turning auto-resume off keeps the thread until the person continues it.
+    thread.latestRunId === null ||
+    thread.latestRunStopRequested === true ||
+    limitRecoveryDeclined(thread.limitRecovery, thread.latestRunId) ||
+    thread.latestRunProviderInstanceId !== thread.providerInstanceId ||
+    snoozeHoldsStop(thread, thread.latestRunId, nowMs)
+  )
+    return null;
+  return thread.latestRunId;
 }
 
 /**

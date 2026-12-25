@@ -222,12 +222,6 @@ const catalog: MessageCatalog = {
     many: "{count} агентів",
     other: "{count} агента",
   },
-  "{count} agents done": {
-    one: "{count} агент завершив роботу",
-    few: "{count} агенти завершили роботу",
-    many: "{count} агентів завершили роботу",
-    other: "{count} агента завершили роботу",
-  },
   "{count} ahead": "Попереду: {count}",
   "{count} approvals": {
     one: "{count} погодження",
@@ -343,12 +337,6 @@ const catalog: MessageCatalog = {
     few: "{count} команди не зупиняться під час оновлення.",
     many: "{count} команд не зупиняться під час оновлення.",
     other: "{count} команди не зупиняться під час оновлення.",
-  },
-  "{count} commands done": {
-    one: "{count} команду завершено",
-    few: "{count} команди завершено",
-    many: "{count} команд завершено",
-    other: "{count} команди завершено",
   },
   "{count} comment attachments were not added. Messages can contain at most {max} attachments.": {
     one: "Не додано {count} вкладення з коментаря. У повідомленні може бути не більше ніж {max} вкладень.",
@@ -1255,12 +1243,6 @@ const catalog: MessageCatalog = {
     many: "{count} завдань",
     other: "{count} завдання",
   },
-  "{count} tasks done": {
-    one: "{count} завдання завершено",
-    few: "{count} завдання завершено",
-    many: "{count} завдань завершено",
-    other: "{count} завдання завершено",
-  },
   "{count} tasks now use the scheduled tasks model": {
     one: "{count} завдання тепер використовує модель запланованих завдань",
     few: "{count} завдання тепер використовують модель запланованих завдань",
@@ -1954,11 +1936,11 @@ const catalog: MessageCatalog = {
   "{metric} per day": "{metric} за день",
   "{metric} per day, {from} to {to}. The data table below has every value.":
     "{metric} за день, від {from} до {to}. Усі значення є в таблиці даних нижче.",
+  "{min} to {max}": "Від {min} до {max}",
   "{minutes}m": "{minutes} хв",
   "{minutes}m {seconds}s": "{minutes} хв {seconds} с",
   "{minutes}m ago": "{minutes} хв тому",
   "{minutes}m left": "залишилось {minutes} хв",
-  "{min} to {max}": "Від {min} до {max}",
   "{mode} appearance": "Вигляд: {mode}",
   "{mode}: {name}": "{mode}: {name}",
   "{model} · {provider}": "{model} · {provider}",
@@ -1984,7 +1966,6 @@ const catalog: MessageCatalog = {
   "{name} (setup)": "{name} (під час налаштування)",
   "{name} {state}": "{name}: {state}",
   "{name} account options": "Параметри облікового запису {name}",
-  "{name} updated": "{name} оновлено",
   "{name} added": "{name} додано",
   "{name} can link back only when this link has full access. Otherwise link this machine from {name}.":
     "{name} може з'єднатися у відповідь лише тоді, коли це з'єднання має повний доступ. Інакше з'єднайте цю машину з {name}.",
@@ -2020,6 +2001,7 @@ const catalog: MessageCatalog = {
   "{name} provider settings": "Налаштування провайдера {name}",
   "{name} pull request routing": "Маршрутизація пул-реквестів: {name}",
   "{name} template": "Шаблон {name}",
+  "{name} updated": "{name} оновлено",
   "{name} was not saved with this draft. Attach it again to send it.":
     "{name} не збережено разом із цією чернеткою. Додайте його знову, щоб надіслати.",
   "{name}, zoomable image": "{name}, зображення з масштабуванням",
@@ -4570,6 +4552,8 @@ const catalog: MessageCatalog = {
   "Checkpoint captured": "Контрольну точку створено",
   Checks: "Перевірки",
   "checks {state}": "перевірки: {state}",
+  "Checks an account whose weekly allowance has reset":
+    "Перевіряє обліковий запис, тижневу квоту якого поновлено",
   "Checks completed": "Перевірки завершено",
   "checks failing": "перевірки не пройдено",
   "Checks failing": "Перевірки не пройдено",
@@ -9050,7 +9034,6 @@ const catalog: MessageCatalog = {
   "hardware keyboard": "апаратна клавіатура",
   "Has conflicts": "Має конфлікти",
   "Has not run yet.": "Ще не запускався.",
-  "Has room for this turn": "Вистачає квоти на цей хід",
   "Having trouble signing in?": "Проблеми з входом?",
   Header: "Заголовок",
   Headers: "Заголовки",
@@ -9087,6 +9070,14 @@ const catalog: MessageCatalog = {
     "Приховано з вибору проєктів. Чати й файли зберігаються.",
   "Hidden slide": "Прихований слайд",
   Hide: "Сховати",
+  "Hide {count} tasks from the sidebar?\nEach task you can see on this page moves. You can change any task again from its menu.":
+    {
+      one: "Приховати {count} завдання з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
+      few: "Приховати {count} завдання з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
+      many: "Приховати {count} завдань з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
+      other:
+        "Приховати {count} завдання з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
+    },
   "Hide {host} accounts": "Сховати облікові записи {host}",
   "Hide {label} usage": "Сховати використання: {label}",
   "Hide {name}": "Сховати {name}",
@@ -13896,7 +13887,6 @@ const catalog: MessageCatalog = {
     other: "Знято призупинення: {count} облікового запису",
   },
   Reload: "Перезавантажити",
-  "Reload to use the default language.": "Перезавантажте, щоб застосувати типову мову.",
   "Reload {title}": "Перезавантажити {title}",
   "Reload app": "Перезавантажити застосунок",
   "Reload changes": "Перезавантажити зміни",
@@ -13904,6 +13894,7 @@ const catalog: MessageCatalog = {
   "Reload stream": "Перезавантажити потік",
   "Reload to use it on this device too.":
     "Перезавантажте, щоб використовувати її й на цьому пристрої.",
+  "Reload to use the default language.": "Перезавантажте, щоб застосувати типову мову.",
   "Remember my choice": "Запам’ятати мій вибір",
   Reminders: "Нагадування",
   remote: "віддалений",
@@ -15721,14 +15712,6 @@ const catalog: MessageCatalog = {
     other: "Показати ще {count} завершеного чату",
   },
   "Show {count} skipped": "Показати пропущені ({count})",
-  "Hide {count} tasks from the sidebar?\nEach task you can see on this page moves. You can change any task again from its menu.":
-    {
-      one: "Приховати {count} завдання з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
-      few: "Приховати {count} завдання з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
-      many: "Приховати {count} завдань з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
-      other:
-        "Приховати {count} завдання з бічної панелі?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
-    },
   "Show {count} tasks in {label}?\nEach task you can see on this page moves. You can change any task again from its menu.":
     {
       one: "Показувати {count} завдання у: {label}?\nКожне завдання, яке ви бачите на цій сторінці, буде переміщено. Будь-яке завдання можна змінити знову з його меню.",
@@ -18122,10 +18105,6 @@ const catalog: MessageCatalog = {
     "У цих worktree можуть бути ще не злиті зміни:",
   Thinking: "Міркує",
   "Third-party notices": "Повідомлення про сторонні компоненти",
-  "This font is not installed on this device, so it was not applied.":
-    "Цей шрифт не встановлено на цьому пристрої, тому його не застосовано.",
-  "This font is not monospace, so it was not applied.":
-    "Цей шрифт не моноширинний, тому його не застосовано.",
   "This {build} build can't update from the {saved} track on its own. Switch the update track back to {build}, or use Review beside Update track to retry the switch to {saved}.":
     "Ця збірка {build} не може самостійно оновлюватися з каналу {saved}. Поверніть канал оновлень на {build} або натисніть «Переглянути» біля параметра «Канал оновлень», щоб повторити перехід на {saved}.",
   "This {build} build ignores {track} releases. Review the update track in Settings to finish the switch.":
@@ -18599,6 +18578,10 @@ const catalog: MessageCatalog = {
     "Цієї папки ще немає. Клонування її створить.",
   "This folder is empty.": "Ця папка порожня.",
   "This folder is no longer available.": "Ця папка більше недоступна.",
+  "This font is not installed on this device, so it was not applied.":
+    "Цей шрифт не встановлено на цьому пристрої, тому його не застосовано.",
+  "This font is not monospace, so it was not applied.":
+    "Цей шрифт не моноширинний, тому його не застосовано.",
   "This forgets its pairing, credentials, and cached threads here.":
     "Тут буде забуто його сполучення, облікові дані та кешовані чати.",
   "This guide was rewritten. Go back to start the new tour.":

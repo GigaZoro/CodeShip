@@ -141,7 +141,9 @@ Declare `included` only when the executable account or model can use its
 allowance without falling through to paid usage. Leave funding unknown when a login, model
 name or quota reading does not establish this. If the destination can select a different payer,
 set `auth.fundingScope` to `workspace` and implement `fundingForWorkspace` on the instance.
-Auto calls it with the actual launch directory and model before choosing the account.
+Auto, and every automatic move at a usage limit, calls it with the actual launch directory and model
+before choosing the account. Claude and Codex accounts report their funding only this way, so a path
+that skips the call never finds one of them to move to.
 ACP agents can declare funding for each model
 through `_meta["t3.codes/funding"]` on its model entry or model-select choice. That declaration
 must hold across the workspaces where the instance advertises it.
@@ -157,15 +159,44 @@ if paid overage is reported mid-turn.
 
 ## Usage readings for Auto
 
-Drivers that can report a complete allowance through events declare the account-wide meter IDs
-in `expectedRateWindows`. Claude reports `five_hour` and `seven_day`. A model-specific weekly limit
-or a spending cap cannot stand in for either. When a login only streams readings, Auto can use
-the complete set without waiting for a full probe. An incomplete set stays partial.
+Drivers that can report a complete allowance through events declare in `expectedRateWindows` the
+account-wide meters that every plan reports. When a login only streams readings, Auto can use the
+complete set without waiting for a full probe. An incomplete set stays partial. Auto cannot
+compare a partial account's room, and orders it by reset only while no work is running on it. So
+never declare a meter that some plans lack: Claude declares only `seven_day`, because plans without
+a session limit never send `five_hour`. A meter the plan does send must still be fresh. A
+model-specific weekly limit or a spending cap cannot stand in for a declared meter.
 
 Keep the observation time on each meter. After ten minutes a reading is due for refresh.
 Auto trusts it for a tenth of the window duration, bounded between ten minutes and one hour,
-then discounts the remaining room as the reading ages. Save the provider's original measurement
-in quota history. Repeated events for a different meter must never extend a reset or hold.
+then discounts the remaining room as the reading ages. When age alone uses up a streamed reading,
+the account becomes partial, not drained: only another turn can renew it. When the week itself has
+reset since the last reading, Auto also no longer knows the next deadline, and other accounts with
+known room would keep the work until that week was lost. So the account gets the next job, ahead of
+other accounts and providers except one in the last day of its week, but only while nothing else runs
+on it and at most once an hour: a login whose turns fail never gets a reading and would otherwise
+take all new work. Such an account has no turn cost yet. A missing turn cost means unknown, so it
+must never rank an account below one whose turn cost is known. Accepted workflows still come first:
+an account whose effect on them is unknown gives way to one known to cost them nothing.
+
+Auto compares providers before it picks an account, so both steps must agree on which account would
+get the job. A session refill counts for a provider only on the account that provider would spend
+next. A refill on any other account is never spent, and would keep taking work from the other
+providers. Nor does it count when fixed work needs all that is left of a longer window, since the
+turn draws on that window too. One decision cannot show this: test such a rule with a sequence of
+jobs, against a provider with ordinary allowance.
+
+When the newest result of Auto's jobs on an account is a failure, that account gets no priority from
+a reset until one of those jobs works there or an hour passes. A start that fails uses no allowance,
+so its readings stay good and the reset order would send it every job. A refused start is such a
+failure even though its run moved: the run then names the account it moved to, and only
+`autoRouteRefusals` still names the one that refused. Anything that judges an account by its past
+jobs must read both. Date a refusal only by its own `refusedAt`: a running job can get a new
+decision hours later, so no other time on the run says when an account refused. A rollback replaces
+the run's status and end with its own, so take both from the run's last attempt.
+
+Save the provider's original measurement in quota history. Repeated events for a different meter
+must never extend a reset or hold.
 
 MCP usage meters report the provider's original `usedPercent` alongside Auto's estimate of
 `remainingPercent`. The two can add up to less than 100 as the reading ages. Use fresh

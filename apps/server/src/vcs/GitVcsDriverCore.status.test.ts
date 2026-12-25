@@ -59,6 +59,56 @@ const commitDivergedNotes = (cwd: string, driverCommand: string) =>
     yield* git(cwd, ["switch", "feature"]);
   });
 
+type HistoryStep =
+  | { readonly args: ReadonlyArray<string> }
+  | { readonly files: Record<string, string> };
+const run = (...args: ReadonlyArray<string>): HistoryStep => ({ args });
+const write = (files: Record<string, string>): HistoryStep => ({ files });
+
+// The feature's commits and main's part at notes.txt. Every commit has the same author and date, so
+// only the changes themselves tell a landed copy from any other commit.
+const divergedLanding = Effect.gen(function* () {
+  const cwd = yield* makeTmpDir();
+  yield* initRepoWithCommit(cwd);
+  yield* git(cwd, ["branch", "-M", "main"]);
+  const commit = (files: Record<string, string>) =>
+    Effect.gen(function* () {
+      for (const [name, contents] of Object.entries(files))
+        yield* writeTextFile(cwd, name, contents);
+      yield* git(cwd, ["add", "."]);
+      yield* git(cwd, [
+        "commit",
+        "--date=2026-01-01T00:00:00Z",
+        "-m",
+        Object.keys(files).join(" "),
+      ]);
+    });
+  yield* commit({ "code.py": codeReturning("  return 1"), "notes.txt": "old\n" });
+  yield* git(cwd, ["switch", "-c", "feature"]);
+  yield* commit({ "code.py": codeReturning("    return 2") });
+  yield* git(cwd, ["switch", "main"]);
+  yield* commit({ "other.txt": "other\n" });
+  const driver = yield* GitVcsDriver.GitVcsDriver;
+  return {
+    cwd,
+    commit,
+    play: (steps: ReadonlyArray<HistoryStep>) =>
+      Effect.forEach(steps, (step) => ("args" in step ? git(cwd, step.args) : commit(step.files)), {
+        discard: true,
+      }),
+    land: git(cwd, ["cherry-pick", "feature"]),
+    overlap: commit({ "code.py": codeReturning("    return 3") }),
+    count: (acceptOverlappedLanding: boolean) =>
+      git(cwd, ["switch", "feature"]).pipe(
+        Effect.andThen(
+          driver.countUnmergedCommits({ cwd, baseRef: "main", acceptOverlappedLanding }),
+        ),
+      ),
+  };
+});
+const codeReturning = (line: string, header = "def f():") =>
+  `# 1\n# 2\n# 3\n# 4\n${header}\n${line}\n# 5\n# 6\n# 7\n# 8\n`;
+
 it.layer(layerTest)("Git repository status", (it) => {
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "kills a timed-out git command that ignores SIGTERM",
@@ -107,12 +157,17 @@ it.layer(layerTest)("Git repository status", (it) => {
       yield* git(cwd, ["init"]);
       yield* git(cwd, ["config", "user.email", "test@test.com"]);
       yield* git(cwd, ["config", "user.name", "Test"]);
-      // Selected paths add up to more than Linux's default 2 MiB argument limit.
-      const dir = "d".repeat(200);
-      yield* fs.makeDirectory(path.join(cwd, dir));
+      // The selected paths, each listed twice, add up to more than Linux's default 2 MiB argument
+      // limit. Git opens every file several times, so long paths keep the file count low; macOS
+      // allows 1,024 characters in one.
+      const argumentLimit = 2 * 1024 * 1024;
+      const dir = Array.from({ length: 3 }, () => "d".repeat(200)).join("/");
+      yield* fs.makeDirectory(path.join(cwd, dir), { recursive: true });
+      const fileAt = (index: number) =>
+        `${dir}/file-${String(index).padStart(5, "0")}-${"x".repeat(160)}.txt`;
       const files = Array.from(
-        { length: 6_000 },
-        (_, index) => `${dir}/file-${String(index).padStart(5, "0")}-${"x".repeat(160)}.txt`,
+        { length: Math.ceil(argumentLimit / 2 / fileAt(0).length) + 1 },
+        (_, index) => fileAt(index),
       );
       yield* Effect.forEach(files, (file) => fs.writeFileString(path.join(cwd, file), "before\n"), {
         concurrency: 16,
@@ -138,7 +193,8 @@ it.layer(layerTest)("Git repository status", (it) => {
       assert.isNotNull(context);
       assert.isAbove(context!.stagedSummary.length, 1_000_000);
       assert.lengthOf(context!.stagedSummary.split("\n"), files.length);
-      const selected = files.slice(1);
+      const selected = [...files.slice(1), ...files.slice(1)];
+      assert.isAbove(selected.join("\0").length, argumentLimit);
       yield* driver.commit(cwd, "selected", "", { stage: { filePaths: selected } });
       assert.equal(yield* git(cwd, ["log", "-1", "--pretty=%s"]), "selected");
       assert.equal(yield* git(cwd, ["status", "--porcelain"]), `M ${files[0]}`);
@@ -251,6 +307,578 @@ it.layer(layerTest)("Git repository status", (it) => {
       yield* git(cwd, ["branch", "-m", base, "trunk"]);
       const error = yield* Effect.flip(driver.countUnmergedCommits({ cwd }));
       assert.equal(error.operation, "GitVcsDriver.countUnmergedCommits.base");
+    }),
+  );
+
+  it.effect(
+    "counts a landed commit main later overlaps only for a caller that needs it held now",
+    () =>
+      Effect.gen(function* () {
+        const { land, overlap, count } = yield* divergedLanding;
+        yield* land;
+        yield* overlap;
+
+        assert.equal(yield* count(true), 0);
+        assert.equal(yield* count(false), 1);
+      }),
+  );
+
+  it.effect("finds an overlapped landing whose surrounding lines main had already changed", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, count } = yield* divergedLanding;
+      yield* commit({ "code.py": codeReturning("  return 1").replace("# 3", "# three") });
+      yield* git(cwd, ["cherry-pick", "feature"]);
+      yield* commit({ "code.py": codeReturning("    return 3") });
+
+      assert.equal(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("counts a commit main holds only reformatted", () =>
+    Effect.gen(function* () {
+      const { commit, overlap, count } = yield* divergedLanding;
+      yield* commit({ "code.py": codeReturning("  return 2") });
+      yield* overlap;
+
+      assert.equal(yield* count(true), 1);
+    }),
+  );
+
+  it.effect("counts an unlanded commit beside an overlapped landing", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, land, overlap, count } = yield* divergedLanding;
+      yield* land;
+      yield* overlap;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* commit({ "extra.txt": "extra\n" });
+
+      assert.equal(yield* count(true), 1);
+    }),
+  );
+
+  it.effect("counts a commit amended after it landed", () =>
+    Effect.gen(function* () {
+      const { cwd, land, overlap, count } = yield* divergedLanding;
+      yield* land;
+      yield* overlap;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* writeTextFile(cwd, "code.py", codeReturning("    return 2  # why"));
+      yield* git(cwd, ["commit", "-a", "--amend", "--no-edit"]);
+
+      assert.equal(yield* count(true), 1);
+    }),
+  );
+
+  // The default branch no longer has the work, so a chat that holds it is not finished.
+  it.effect("counts a landed commit main later reverted", () =>
+    Effect.gen(function* () {
+      const { cwd, land, count } = yield* divergedLanding;
+      yield* land;
+      yield* git(cwd, ["revert", "--no-edit", "HEAD"]);
+
+      assert.equal(yield* count(true), 1);
+      assert.equal(yield* count(false), 1);
+    }),
+  );
+
+  it.effect("counts a reverted landing beside an overlapped one", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, overlap, count } = yield* divergedLanding;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* commit({ "extra.txt": "extra\n" });
+      yield* git(cwd, ["switch", "main"]);
+      yield* git(cwd, ["cherry-pick", "main..feature"]);
+      yield* git(cwd, ["revert", "--no-edit", "HEAD"]);
+      yield* overlap;
+
+      assert.isAbove(yield* count(true), 0);
+    }),
+  );
+
+  const land = run("cherry-pick", "feature");
+  const landAll = run("cherry-pick", "main..feature");
+  const revert = run("revert", "--no-edit", "HEAD");
+  const edit = write({ "code.py": codeReturning("    return 3") });
+  const editMoved = write({ "moved.py": codeReturning("    return 3") });
+  const rename = [run("mv", "code.py", "moved.py"), run("commit", "-m", "rename")];
+  const addNote = [
+    run("switch", "feature"),
+    write({ "note.md": "note\n" }),
+    run("switch", "main"),
+    landAll,
+  ];
+  const landUndoneAnd = (redo: HistoryStep) => [
+    run("switch", "feature"),
+    revert,
+    redo,
+    run("switch", "main"),
+    landAll,
+  ];
+  const sameTitle = [write({ "dep.txt": "new\n" }), run("commit", "--amend", "-m", "code.py")];
+  const landOn = (branch: string) => [
+    run("switch", "-c", branch),
+    write({ [`${branch}.txt`]: "own\n" }),
+    land,
+    run("switch", "main"),
+  ];
+  const reapplyOn = (branch: string) => [
+    land,
+    revert,
+    run("switch", "-c", branch),
+    revert,
+    run("switch", "main"),
+    write({ "main.txt": "main\n" }),
+  ];
+  it.effect.each<[state: string, expected: number, main: ReadonlyArray<HistoryStep>]>([
+    ["reverted", 1, [land, revert, edit]],
+    ["reverted, then landed again", 0, [land, revert, land, edit]],
+    // A message cannot prove that the work came back, and holding finished work is the safe mistake.
+    ["reverted, then that revert reverted", 1, [land, revert, revert, edit]],
+    [
+      "reverted, then reapplied by a commit that restores nothing",
+      1,
+      [
+        land,
+        revert,
+        revert,
+        run("checkout", "HEAD~1", "--", "."),
+        run("commit", "--amend", "--allow-empty", "--no-edit"),
+        edit,
+      ],
+    ],
+    [
+      "reverted, then reapplied on a branch whose merge left that out",
+      1,
+      [...reapplyOn("side"), run("merge", "--no-ff", "-s", "ours", "side"), edit],
+    ],
+    [
+      "reverted, then reapplied on a branch whose merge kept main's lines",
+      1,
+      [...reapplyOn("side"), edit, run("merge", "--no-ff", "-X", "ours", "side")],
+    ],
+    [
+      "reverted, reapplied, reverted and landed again, then that reapply reverted",
+      1,
+      [land, revert, revert, revert, land, run("revert", "--no-edit", "HEAD~2"), edit],
+    ],
+    [
+      "reverted after its file was renamed",
+      1,
+      [land, ...rename, run("revert", "--no-edit", "HEAD~1"), editMoved],
+    ],
+    [
+      "reverted, then left out of the merge of a branch that also had it",
+      1,
+      [...landOn("stale"), land, revert, edit, run("merge", "--no-ff", "-s", "ours", "stale")],
+    ],
+    [
+      "reverted with the merge that brought it",
+      1,
+      [
+        ...landOn("side"),
+        run("merge", "--no-ff", "side"),
+        run("revert", "--no-edit", "-m", "1", "HEAD"),
+        edit,
+      ],
+    ],
+    [
+      "brought by a merge, then the merge's own side reverted",
+      0,
+      [
+        ...landOn("side"),
+        write({ "main.txt": "main\n" }),
+        run("merge", "--no-ff", "side"),
+        run("revert", "--no-edit", "-m", "2", "HEAD"),
+        edit,
+      ],
+    ],
+    // The title is all that is left to go by: main never got the commit the message names.
+    [
+      "reverted on another branch, from which both were picked",
+      1,
+      [
+        run("switch", "-c", "next"),
+        write({ "next.txt": "next\n" }),
+        land,
+        revert,
+        run("switch", "main"),
+        run("cherry-pick", "next~1", "next"),
+        edit,
+      ],
+    ],
+    [
+      "reverted by a squashed pull request",
+      1,
+      [land, run("rm", "code.py"), run("commit", "-m", 'Revert "code.py" (#12)')],
+    ],
+    [
+      "reverted by a squashed pull request with another way to write it",
+      1,
+      [land, run("rm", "code.py"), run("commit", "-m", 'revert: "code.py" (#12) (#13)')],
+    ],
+    [
+      "reverted by its pull request's title, which main gave a number",
+      1,
+      [
+        land,
+        run("commit", "--amend", "-m", "Return two (#12)"),
+        run("rm", "code.py"),
+        run("commit", "-m", 'Revert "Return two" (#13)'),
+      ],
+    ],
+    [
+      "left alone by a commit that only speaks of reverting its file",
+      0,
+      [land, edit, run("commit", "--allow-empty", "-m", "Stop reverting code.py on save")],
+    ],
+    // Main never says which "code.py" went, and holding finished work is the safe mistake.
+    [
+      "kept, while an older commit of the same title is reverted",
+      1,
+      [
+        ...sameTitle,
+        run("switch", "-C", "feature"),
+        write({ "code.py": codeReturning("    return 2") }),
+        run("switch", "main"),
+        write({ "more.txt": "more\n" }),
+        land,
+        run("revert", "--no-edit", "HEAD~2"),
+        edit,
+      ],
+    ],
+    [
+      "named as a revert itself, and reapplied by title",
+      1,
+      [
+        run("switch", "feature"),
+        run("commit", "--amend", "-m", 'Revert "old work"'),
+        run("switch", "main"),
+        land,
+        edit,
+        run("commit", "--allow-empty", "-m", 'Reapply "old work"'),
+      ],
+    ],
+    [
+      "reverted by the branch's own commit id",
+      1,
+      [land, run("revert", "--no-edit", "feature"), edit],
+    ],
+    [
+      "reverted with main's side of a later merge",
+      1,
+      [
+        ...landOn("side").filter((step) => step !== land),
+        land,
+        run("merge", "--no-ff", "side"),
+        run("revert", "--no-edit", "--reference", "-m", "2", "HEAD"),
+        edit,
+      ],
+    ],
+    // Its exact copy stays in main's history, so nothing is lost: what follows is main's own work.
+    ["taken back by hand", 0, [land, write({ "code.py": codeReturning("  return 1") }), edit]],
+    [
+      "taken back by hand and left alone",
+      0,
+      [land, write({ "code.py": codeReturning("  return 1") })],
+    ],
+    [
+      "left with an added file deleted",
+      0,
+      [...addNote, run("rm", "note.md"), run("commit", "-m", "rm")],
+    ],
+    [
+      "left with an added file renamed",
+      0,
+      [...addNote, run("mv", "note.md", "moved.md"), run("commit", "-m", "mv")],
+    ],
+    [
+      "left with an added file folded into another",
+      0,
+      [...addNote, run("rm", "note.md"), write({ "notes.txt": "old\nnote\n" })],
+    ],
+    // Main can apply the branch's own revert again, so that one counts as well.
+    ["landed with the branch's own revert and reapply of it", 1, [...landUndoneAnd(revert), edit]],
+    [
+      "landed with the branch's own revert and reapply of it, then that revert again",
+      1,
+      [...landUndoneAnd(revert), run("cherry-pick", "feature~1"), edit],
+    ],
+    [
+      "landed with the branch's own revert of it and more work, then that revert again",
+      1,
+      [
+        ...landUndoneAnd(
+          write({ "code.py": codeReturning("    return 2"), "test.py": "assert True\n" }),
+        ),
+        run("cherry-pick", "feature~1"),
+        edit,
+      ],
+    ],
+    [
+      "landed with a revert the branch took from another branch, which main then merged",
+      1,
+      [
+        land,
+        run("switch", "-c", "undo"),
+        revert,
+        run("switch", "feature"),
+        run("cherry-pick", "undo"),
+        revert,
+        run("switch", "main"),
+        write({ "main.txt": "main\n" }),
+        run("cherry-pick", "feature~1", "feature"),
+        run("merge", "--no-ff", "undo"),
+        edit,
+      ],
+    ],
+    ["left with its file deleted", 0, [land, run("rm", "code.py"), run("commit", "-m", "delete")]],
+    ["landed on a branch main merged", 0, [...landOn("side"), run("merge", "side"), edit]],
+    [
+      "left out of the merge that brought it",
+      0,
+      [...landOn("side"), run("merge", "--no-ff", "-s", "ours", "side"), edit],
+    ],
+    ["landed onto a renamed file", 0, [...rename, land, editMoved]],
+  ])("counts a landed commit by what main's history says of it: %s", ([, expected, main]) =>
+    Effect.gen(function* () {
+      const { play, count } = yield* divergedLanding;
+      yield* play(main);
+
+      assert.equal(yield* count(true), expected);
+    }),
+  );
+
+  it.effect.each<[named: string, main: ReadonlyArray<HistoryStep>, message: string]>([
+    ["short id", [land], "Take it out\n\nThis reverts commit <HEAD>."],
+    ["short id on the branch", [land], "Take it out\n\nThis reverts commit <feature>."],
+    [
+      "title, beside the ids of other commits",
+      [land],
+      `Revert "code.py" (#12)\n\nThis reverts commit <HEAD~1>.\n\nThis reverts commit ${"f".repeat(40)}.`,
+    ],
+    [
+      "merge, with no word on which side was kept",
+      [...landOn("side").filter((step) => step !== land), land, run("merge", "--no-ff", "side")],
+      "Take it out\n\nThis reverts commit <HEAD>.",
+    ],
+    [
+      "revert, which a later message only quotes",
+      [land, revert],
+      "Explain reverts\n\nGit writes:\n\nThis reverts commit <HEAD>.",
+    ],
+    [
+      "revert, in a squashed pull request that reapplied it and backed out",
+      [land, revert],
+      `Add a file (#14)\n\n* Reapply "code.py"\n\nThis reverts commit <HEAD>.\n\n* Revert "Reapply "code.py""\n\nThis reverts commit ${"f".repeat(40)}.`,
+    ],
+  ])("counts a landed commit main's history calls reverted by its %s", ([, main, message]) =>
+    Effect.gen(function* () {
+      const { cwd, play, count } = yield* divergedLanding;
+      yield* play(main);
+      const [quoted, ref] = /<(.+)>/.exec(message)!;
+      const id = (yield* git(cwd, ["rev-parse", "--short", ref!])).trim();
+      yield* play([run("rm", "code.py"), run("commit", "-m", message.replace(quoted, id)), edit]);
+
+      assert.equal(yield* count(true), 1);
+    }),
+  );
+
+  it.effect("accepts a landing with one commit reverted and landed again", () =>
+    Effect.gen(function* () {
+      const { play, count } = yield* divergedLanding;
+      yield* play([
+        run("switch", "feature"),
+        write({ "extra.txt": "extra\n" }),
+        run("switch", "main"),
+        landAll,
+        revert,
+        land,
+        edit,
+      ]);
+
+      assert.equal(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("counts a branch whose merge commit drops work main still has", () =>
+    Effect.gen(function* () {
+      const { play, count } = yield* divergedLanding;
+      yield* play([
+        run("switch", "-c", "side", "feature~1"),
+        write({ "extra.txt": "extra\n" }),
+        run("switch", "main"),
+        land,
+        run("cherry-pick", "side"),
+        write({ "resolved.txt": "resolved\n" }),
+        edit,
+        run("switch", "feature"),
+        run("merge", "--no-ff", "--no-commit", "side"),
+        run("rm", "-f", "extra.txt"),
+        write({ "resolved.txt": "resolved\n" }),
+      ]);
+
+      assert.isAbove(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("counts a landing that takes too many merges to prove", () =>
+    Effect.gen(function* () {
+      const { play, count } = yield* divergedLanding;
+      // Each commit could be a copy of any other, which makes 33 x 33 pairs.
+      yield* play([
+        run("switch", "feature"),
+        ...Array.from({ length: 32 }, (_, index) => write({ [`${index}.txt`]: "extra\n" })),
+        run("switch", "main"),
+        landAll,
+        edit,
+      ]);
+
+      assert.isAbove(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("never reads a landing as merged when Git cannot check a possible copy", () =>
+    Effect.gen(function* () {
+      const { cwd, play, count } = yield* divergedLanding;
+      yield* play([land, edit]);
+      const blob = (yield* git(cwd, ["rev-parse", "HEAD:code.py"])).trim();
+      yield* play([write({ "code.py": codeReturning("    return 4") })]);
+      const fileSystem = yield* FileSystem.FileSystem;
+      yield* fileSystem.remove(`${cwd}/.git/objects/${blob.slice(0, 2)}/${blob.slice(2)}`);
+
+      const unmerged = yield* Effect.exit(count(true));
+      assert.isFalse(Exit.isSuccess(unmerged) && unmerged.value === 0);
+    }),
+  );
+
+  it.effect("accepts a landing main later reworked in part, one place at a time", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, count } = yield* divergedLanding;
+      const lines = (first: string, last: string) => `${first}\n1\n2\n3\n4\n5\n6\n${last}\n`;
+      yield* commit({ "two.txt": lines("a", "z") });
+      yield* git(cwd, ["switch", "-C", "feature"]);
+      yield* commit({ "two.txt": lines("A", "Z") });
+      yield* git(cwd, ["switch", "main"]);
+      yield* commit({ "other.txt": "more\n" });
+      yield* git(cwd, ["cherry-pick", "feature"]);
+      yield* commit({ "two.txt": lines("A", "z") });
+      yield* commit({ "two.txt": lines("edited", "z") });
+
+      assert.equal(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("counts a redone commit main took only before its revert", () =>
+    Effect.gen(function* () {
+      const { cwd, overlap, count } = yield* divergedLanding;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* git(cwd, ["revert", "--no-edit", "HEAD"]);
+      yield* git(cwd, ["cherry-pick", "HEAD~1"]);
+      yield* git(cwd, ["switch", "main"]);
+      yield* git(cwd, ["cherry-pick", "main..feature~1"]);
+      yield* overlap;
+
+      assert.isAbove(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("accepts a landing whose later commit removes what an earlier one added", () =>
+    Effect.gen(function* () {
+      const { cwd, commit, overlap, count } = yield* divergedLanding;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* commit({ "notes.txt": "old\ndraft\n" });
+      yield* commit({ "notes.txt": "old\n" });
+      yield* git(cwd, ["switch", "main"]);
+      yield* git(cwd, ["cherry-pick", "main..feature"]);
+      yield* overlap;
+
+      assert.equal(yield* count(true), 0);
+    }),
+  );
+
+  it.effect("accepts an overlapped landing that a merge driver would merge cleanly", () =>
+    Effect.gen(function* () {
+      const { cwd, land, overlap, count } = yield* divergedLanding;
+      yield* writeTextFile(cwd, ".git/info/attributes", "code.py merge=union\n");
+      yield* land;
+      yield* overlap;
+
+      assert.equal(yield* count(true), 0);
+    }),
+  );
+
+  // A merge that reads one of these settings keeps main's side and says it merged, or crashes.
+  const driver = '[merge "notes"]\n\tdriver = true\n';
+  const renormalize = "[merge]\n\trenormalize = true\n";
+  type Settings = {
+    readonly attributes?: string;
+    readonly config?: string;
+    readonly env?: (config: string) => NodeJS.ProcessEnv;
+    readonly notes: string;
+  };
+  it.effect.each<[source: string, settings: Settings]>([
+    ["a merge driver", { attributes: "* merge=notes\n", config: driver, notes: "feature\nold\n" }],
+    [
+      "a default merge driver",
+      { config: `${driver}[merge]\n\tdefault = notes\n`, notes: "feature\nold\n" },
+    ],
+    ["the user's attributes", { attributes: "* merge=union\n", notes: "" }],
+    ["the user's settings", { attributes: "* text\n", config: renormalize, notes: "old\r\n" }],
+    [
+      "the system's settings",
+      {
+        attributes: "* text\n",
+        config: renormalize,
+        env: (config) => ({ GIT_CONFIG_SYSTEM: config }),
+        notes: "old\r\n",
+      },
+    ],
+    [
+      "settings in the environment",
+      {
+        attributes: "* text\n",
+        env: () => ({
+          GIT_CONFIG_COUNT: "1",
+          GIT_CONFIG_KEY_0: "merge.renormalize",
+          GIT_CONFIG_VALUE_0: "true",
+        }),
+        notes: "old\r\n",
+      },
+    ],
+    [
+      "settings an outer git command passed on",
+      {
+        attributes: "* text\n",
+        env: () => ({ GIT_CONFIG_PARAMETERS: "'merge.renormalize=true'" }),
+        notes: "old\r\n",
+      },
+    ],
+  ])("counts a commit whose landing left out what %s dropped", ([, settings]) =>
+    Effect.gen(function* () {
+      const { attributes = "", config = "", notes } = settings;
+      const { cwd, commit, count } = yield* divergedLanding;
+      yield* git(cwd, ["switch", "feature"]);
+      yield* writeTextFile(cwd, "notes.txt", notes);
+      yield* git(cwd, ["commit", "-a", "--amend", "--no-edit"]);
+      yield* git(cwd, ["switch", "main"]);
+      yield* commit({ "notes.txt": "main\nold\n" });
+      yield* commit({ "code.py": codeReturning("    return 2") });
+      // No driver settles a deleted file, so the tips conflict and the landing check decides.
+      yield* git(cwd, ["rm", "code.py"]);
+      yield* git(cwd, ["commit", "-m", "delete"]);
+      const home = yield* makeTmpDir();
+      const configFile = NodePath.join(home, "config");
+      yield* writeTextFile(home, "config", config);
+      yield* writeTextFile(home, "git/attributes", attributes);
+
+      const unmerged = yield* count(true).pipe(
+        Effect.provideService(HostProcess.Environment, {
+          ...(yield* HostProcess.Environment),
+          XDG_CONFIG_HOME: home,
+          ...(settings.env?.(configFile) ?? { GIT_CONFIG_GLOBAL: configFile }),
+        }),
+      );
+      assert.equal(unmerged, 1);
     }),
   );
 

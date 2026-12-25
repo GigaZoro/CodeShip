@@ -129,7 +129,7 @@ import { peerResultHold } from "../../apps/server/src/peer/DelegateResultReceipt
 import { someShellStep, unquoteWord } from "../../apps/server/src/peer/ThreadIntent.ts";
 import * as ClaudeAdapter from "../../apps/server/src/orchestration-v2/Adapters/ClaudeAdapterV2.ts";
 import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../../apps/server/src/provider/ClaudeModelCatalog.ts";
-import { publicResponsesRequest, readCodexConnection, selectEvalProvider } from "./providers.ts";
+import { publicResponsesRequest, resolveEvalProvider } from "./providers.ts";
 import { openAiConnection, type OpenAiConnection } from "../shared/openAiConnection.ts";
 import { proxyConfig } from "../shared/proxy.ts";
 import {
@@ -5045,23 +5045,17 @@ const main = Effect.gen(function* () {
     return yield* Effect.die(new Error("--proxy requires the OpenAI provider."));
   const apiKey = (yield* Config.String("ANTHROPIC_API_KEY").pipe(Config.withDefault(""))).trim();
   const openAiKey = (yield* Config.String("OPENAI_API_KEY").pipe(Config.withDefault(""))).trim();
-  const connection =
-    offline || (requested ?? preference) === "anthropic"
-      ? undefined
-      : values.proxy
-        ? { ...proxyConfig(), publicApi: false }
-        : openAiKey
-          ? openAiConnection({ authMethod: "apikey", authToken: openAiKey })
-          : yield* readCodexConnection().pipe(Effect.orElseSucceed(() => undefined));
-  const provider = offline
-    ? (requested ?? preference ?? "openai")
-    : selectEvalProvider({
-        available: [
-          ...(connection ? ["openai" as const] : []),
-          ...(apiKey ? ["anthropic" as const] : []),
-        ],
+  const { provider, connection } = offline
+    ? { provider: requested ?? preference ?? "openai", connection: undefined }
+    : yield* resolveEvalProvider({
         requested,
         preferred: preference,
+        openAi: values.proxy
+          ? { ...proxyConfig(), publicApi: false }
+          : openAiKey
+            ? openAiConnection({ authMethod: "apikey", authToken: openAiKey })
+            : undefined,
+        anthropic: apiKey !== "",
       });
   const flags = yield* decodeFlags({
     template: "",

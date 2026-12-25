@@ -18,6 +18,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
@@ -357,6 +358,72 @@ describe("ProviderContinuationService", () => {
       );
     });
   });
+
+  it.effect("reports a completion as an error once it has been refused for a minute", () =>
+    Effect.gen(function* () {
+      const errors: Array<unknown> = [];
+      const attempts = yield* Ref.make(0);
+      const refusing = yield* Ref.make(true);
+      const delivered = yield* Queue.unbounded<unknown>();
+      const layerContinuations = layerTest({
+        dispatched: delivered,
+        getThreadRecords: () => Effect.succeed(delegatedProjection()),
+        beforeDispatch: () =>
+          Ref.update(attempts, (count) => count + 1).pipe(
+            Effect.andThen(Ref.get(refusing)),
+            Effect.flatMap((refused) => (refused ? Effect.die("no verified route") : Effect.void)),
+          ),
+      }).pipe(
+        Layer.provideMerge(
+          Logger.layer(
+            [
+              Logger.make(({ logLevel, message }) => {
+                if (logLevel === "Error") errors.push(message);
+              }),
+            ],
+            { mergeWithExisting: false },
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+        const offer = requests.offer({
+          threadId,
+          providerThreadId,
+          driver,
+          detail: null,
+          delivery: "message_text",
+          delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
+        });
+        const wait = (seconds: number) =>
+          Effect.forEach(
+            Array.from({ length: seconds }),
+            () => TestClock.adjust("1 second").pipe(Effect.andThen(Effect.yieldNow)),
+            { discard: true },
+          );
+        yield* offer;
+        yield* wait(55);
+        assert.isAbove(yield* Ref.get(attempts), 5);
+        assert.isEmpty(errors);
+        yield* wait(60);
+        assert.lengthOf(errors, 1);
+        const [report] = errors as [readonly [string, Record<string, unknown>]];
+        assert.equal(report[0], "orchestration-v2.provider-continuation.completion-undelivered");
+        assert.equal(report[1].threadId, threadId);
+        assert.equal(report[1].parentRunId, parentRunId);
+        assert.include(String(report[1].cause), "no verified route");
+
+        // A delivery ends the count, so a later refusal starts a new minute.
+        yield* Ref.set(refusing, false);
+        yield* wait(6);
+        assert.equal(yield* Queue.size(delivered), 1);
+        yield* Ref.set(refusing, true);
+        yield* offer;
+        yield* wait(55);
+        assert.lengthOf(errors, 1);
+      }).pipe(Effect.provide(layerContinuations), Effect.scoped);
+    }),
+  );
 
   it.effect(
     "a project-disabled instance refuses a delegated-completion wake exactly once, disposes it, and never retries",

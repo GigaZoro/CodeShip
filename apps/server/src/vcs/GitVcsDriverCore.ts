@@ -74,6 +74,12 @@ import {
 } from "../workspace/WorktreeOwnershipStore.ts";
 import { familyCheckoutHook } from "./familyWorktreeCheckout.ts";
 import { countGitSpawn } from "./GitSpawnBudget.ts";
+import {
+  LISTED_COMMIT_FORMAT,
+  type ListedCommit,
+  findStandingCopies,
+  parseListedCommits,
+} from "./landingHistory.ts";
 import { removeEmptyDirectory, type RemoveEmptyDirectoryError } from "./removeEmptyDirectory.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 import {
@@ -122,6 +128,8 @@ const WORKTREE_INDEX_REFRESH_WAIT = Duration.millis(WORKTREE_INDEX_REFRESH_TIMEO
 // A Git dir on a stalled network share must not hold up creating, inspecting or removing a checkout.
 const WORKTREE_GIT_DIR_RESOLVE_TIMEOUT = Duration.seconds(5);
 const REF_SNAPSHOT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+// The merges of one count: each takes up to 60 ms in a large repository.
+const LANDING_MERGES_MAX = 1000;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
 const PREPARED_COMMIT_PATCH_MAX_OUTPUT_BYTES = 49_000;
 const RANGE_COMMIT_SUMMARY_MAX_OUTPUT_BYTES = 19_000;
@@ -7988,6 +7996,161 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     );
   });
 
+  /**
+   * The tree of each merge, or null for one that conflicts. Null for all of them when Git could not
+   * run every merge, so a missing answer never reads as a landing.
+   */
+  const mergeWithoutDrivers = Effect.fn("GitVcsDriver.mergeWithoutDrivers")(function* (
+    operation: string,
+    cwd: string,
+    merges: ReadonlyArray<{ base: string; ours: string; theirs: string }>,
+  ) {
+    if (merges.length > LANDING_MERGES_MAX) return null;
+    const objects = path.join(yield* resolveGitCommonDir(cwd), "objects");
+    const objectFormat = (yield* runGitStdout(operation, cwd, [
+      "rev-parse",
+      "--show-object-format",
+    ])).trim();
+    // A merge driver, or a setting such as merge.renormalize, can drop a side and report success. So
+    // the merges run in an empty repository that borrows only the objects: its own attributes win over
+    // the user's and the system's, and `env` below shuts out their settings and inherited ones.
+    const scratch = yield* fileSystem.makeTempDirectoryScoped({
+      prefix: "t3code-landing-",
+    });
+    yield* runGit(operation, scratch, [
+      "init",
+      "--quiet",
+      "--bare",
+      "--template=",
+      `--object-format=${objectFormat}`,
+      scratch,
+    ]);
+    yield* fileSystem.makeDirectory(path.join(scratch, "objects", "info"), {
+      recursive: true,
+    });
+    yield* fileSystem.writeFileString(
+      path.join(scratch, "objects", "info", "alternates"),
+      `${objects.replaceAll("\\", "/")}\n`,
+    );
+    yield* fileSystem.makeDirectory(path.join(scratch, "info"), { recursive: true });
+    yield* fileSystem.writeFileString(path.join(scratch, "info", "attributes"), "* merge\n");
+    const result = yield* executeGit(
+      operation,
+      scratch,
+      [
+        "--git-dir",
+        scratch,
+        "merge-tree",
+        "--write-tree",
+        "--no-messages",
+        "--name-only",
+        "--stdin",
+      ],
+      {
+        allowNonZeroExit: true,
+        env: {
+          GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: path.join(scratch, "no-settings"),
+          GIT_CONFIG_COUNT: "0",
+          GIT_CONFIG_PARAMETERS: "",
+        },
+        stdin: merges.map(({ base, ours, theirs }) => `${base} -- ${ours} ${theirs}\n`).join(""),
+        maxOutputBytes: REF_SNAPSHOT_MAX_OUTPUT_BYTES,
+        appendTruncationMarker: true,
+      },
+    );
+    if (result.exitCode !== 0 || result.stdoutTruncated) return null;
+    // Each merge prints "1" or "0" (a conflict), its tree, any conflicted paths and an empty field.
+    const fields = result.stdout.split("\0");
+    const trees: Array<string | null> = [];
+    for (let at = 0; at + 1 < fields.length; at = fields.indexOf("", at) + 1)
+      trees.push(fields[at] === "1" ? (fields[at + 1] ?? null) : null);
+    return trees.length === merges.length ? trees : null;
+  });
+
+  /**
+   * Whether the base's history holds a copy of every one of HEAD's commits, one that no later revert
+   * names. A copy is a base commit that HEAD's reproduces byte for byte on the copy's parent. As with
+   * a commit that reached the base under its own SHA, what the base later made of it is not asked.
+   */
+  const everyCommitLanded = Effect.fn("GitVcsDriver.everyCommitLanded")(function* (
+    cwd: string,
+    base: string,
+  ) {
+    const operation = "GitVcsDriver.countUnmergedCommits.landing";
+    const listCommits = (from: string, without: string) =>
+      executeGit(
+        operation,
+        cwd,
+        [
+          "rev-list",
+          "--topo-order",
+          "--reverse",
+          "--no-commit-header",
+          `--format=${LISTED_COMMIT_FORMAT}`,
+          from,
+          `^${without}`,
+        ],
+        { maxOutputBytes: REF_SNAPSHOT_MAX_OUTPUT_BYTES, appendTruncationMarker: true },
+      ).pipe(
+        Effect.map((result) => (result.stdoutTruncated ? null : parseListedCommits(result.stdout))),
+      );
+    const [tip = "", head = ""] = (yield* runGitStdout(operation, cwd, [
+      "rev-parse",
+      `${base}^{commit}`,
+      "HEAD^{commit}",
+    ]))
+      .trim()
+      .split("\n");
+    const commits = yield* listCommits(head, tip);
+    // No copy on the base shows what a merge commit left out of the side it merged.
+    if (commits === null || commits.some(({ parents }) => parents.length !== 1)) return false;
+    const history = yield* listCommits(tip, head);
+    if (history === null) return false;
+    const replays = commits.flatMap((commit) =>
+      history
+        .filter(({ author, parents }) => author === commit.author && parents.length === 1)
+        .map((copy) => ({ commit, copy })),
+    );
+    if (new Set(replays.map(({ commit }) => commit)).size < commits.length) return false;
+
+    const trees = yield* mergeWithoutDrivers(
+      operation,
+      cwd,
+      replays.map(({ commit, copy }) => ({
+        base: commit.parents[0]!,
+        ours: copy.parents[0]!,
+        theirs: commit.sha,
+      })),
+    ).pipe(
+      Effect.scoped,
+      Effect.mapError(
+        // Name the checkout, not the scratch repository, which is gone by now.
+        (error) =>
+          error._tag === "GitCommandError"
+            ? new GitCommandError({ ...error, cwd, cause: error.cause })
+            : new GitCommandError({
+                operation,
+                command: "git",
+                cwd,
+                detail: "Could not create a scratch repository for the landing check.",
+                cause: error,
+              }),
+      ),
+    );
+    if (trees === null) return false;
+    const standing = findStandingCopies(
+      history,
+      replays.filter(({ copy }, at) => trees[at] === copy.tree),
+    );
+    const used = new Set<ListedCommit>();
+    return commits.every((commit) => {
+      const landed = standing.find((copy) => copy.commit === commit && !used.has(copy.copy));
+      if (landed !== undefined) used.add(landed.copy);
+      return landed !== undefined;
+    });
+  });
+
   const countUnmergedCommits: GitVcsDriver.GitVcsDriver["Service"]["countUnmergedCommits"] =
     Effect.fn("GitVcsDriver.countUnmergedCommits")(function* (input) {
       const { cwd } = input;
@@ -8076,6 +8239,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ])).trim();
         if (merged.stdout.trim().split("\n")[0] === baseTree) return 0;
       }
+      if (input.acceptOverlappedLanding === true && (yield* everyCommitLanded(cwd, base))) return 0;
       // Patch-ids ignore whitespace, so they also match a commit the base holds only reformatted.
       // When the merge conflicts, cannot run or leaves part of HEAD out, they narrow the count
       // but never clear it.

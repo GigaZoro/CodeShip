@@ -698,6 +698,7 @@ describe("upstream sync lease", () => {
     const importers = {
       "apps/web/src/relative.ts": 'import { view } from "./lib/view";\n',
       "apps/web/src/aliased.ts": 'import { view } from "~/lib/view";\n',
+      "apps/web/src/started.cjs": 'fork(path.join(__dirname, "lib/view.ts"));\n',
       "apps/server/src/packaged.ts": 'export {\n  thing,\n} from "@t3tools/shared/thing";\n',
     };
     const repo = fixture({

@@ -183,6 +183,9 @@ export default defineConfig({
         new URL("./packages/shared/src/testing/providerEnv.ts", import.meta.url),
       ),
       NodeURL.fileURLToPath(new URL("./packages/shared/src/testing/gitEnv.ts", import.meta.url)),
+      NodeURL.fileURLToPath(
+        new URL("./packages/shared/src/testing/timeoutReport.ts", import.meta.url),
+      ),
     ],
     ...(isRepoRootTestRun
       ? {
@@ -370,6 +373,7 @@ export default defineConfig({
       "t3code/no-wildcard-listen-in-tests": "error",
       "t3code/no-wow64-binary-path": "error",
       "t3code/no-checkout-temp-dir-in-tests": "error",
+      "t3code/no-node-modules-junction": "error",
       "t3code/no-dynamic-cmd": "error",
       "t3code/namespace-node-imports": "error",
       "t3code/prefer-catch-tags": "error",
@@ -408,6 +412,7 @@ export default defineConfig({
         rules: {
           "t3code/no-frame-waits-in-browser-tests": "error",
           "t3code/no-unwaited-element-in-fake-environment-tests": "error",
+          "t3code/require-settled-editor-focus": "error",
         },
       },
       {

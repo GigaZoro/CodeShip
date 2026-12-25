@@ -6,6 +6,7 @@ import {
   claudeUsageResponseToLimits,
   windowLimitsModel,
 } from "./claudeUsageLimits.ts";
+import { CLAUDE_RATE_LIMIT_FRAMES } from "./testFixtures/claudeRateLimitFrames.ts";
 
 const checkedAt = "2026-07-18T10:00:00.000Z";
 const noNames = { overageIncluded: undefined } as const;
@@ -395,81 +396,31 @@ describe("claudeRateLimitEventToUpdate", () => {
     },
   );
 
-  // Anonymized setup-token frames. ProviderInstanceRegistry.test.ts exercises the
-  // remaining frame, which lacks top-level utilization, through a managed snapshot.
-  const weeklyFrames = [
-    {
-      status: "allowed_warning",
-      resetsAt: 1792760400,
-      rateLimitType: "seven_day",
-      utilization: 0.57,
-      overageStatus: "rejected",
-      overageDisabledReason: "org_level_disabled",
-      isUsingOverage: false,
-      unifiedWindows: { seven_day: { utilization: 0.57, resetsAt: 1792760400, status: "allowed" } },
-      overageEnabled: false,
-    },
-    {
-      status: "allowed_warning",
-      resetsAt: 1792760400,
-      rateLimitType: "seven_day",
-      utilization: 0.66,
-      overageStatus: "rejected",
-      overageDisabledReason: "org_level_disabled",
-      isUsingOverage: false,
-      unifiedWindows: { seven_day: { utilization: 0.66, resetsAt: 1792760400, status: "allowed" } },
-    },
-    {
-      status: "allowed_warning",
-      resetsAt: 1792760400,
-      rateLimitType: "seven_day",
-      utilization: 0.75,
-      overageStatus: "rejected",
-      overageDisabledReason: "org_level_disabled",
-      isUsingOverage: false,
-      surpassedThreshold: 0.75,
-      unifiedWindows: {
-        seven_day: {
-          utilization: 0.75,
-          resetsAt: 1792760400,
-          status: "allowed_warning",
-          surpassedThreshold: 0.75,
-        },
-      },
-    },
-    {
-      status: "allowed_warning",
-      resetsAt: 1792760400,
-      rateLimitType: "seven_day",
-      utilization: 0.86,
-      overageStatus: "rejected",
-      overageDisabledReason: "org_level_disabled",
-      isUsingOverage: false,
-      surpassedThreshold: 0.75,
-      unifiedWindows: {
-        seven_day: {
-          utilization: 0.86,
-          resetsAt: 1792760400,
-          status: "allowed_warning",
-          surpassedThreshold: 0.75,
-        },
-      },
-    },
-  ] as const;
-
-  it.each(weeklyFrames)("reads recorded weekly window %# with status $status", (info) => {
-    const update = claudeRateLimitEventToUpdate(info, noNames);
-    expect(update).toMatchObject({
-      overage: { status: "rejected", disabledReason: "org_level_disabled", inUse: false },
-    });
-    expect(update?.windows).toEqual([
-      expect.objectContaining({
-        id: "seven_day",
+  it.each(Object.entries(CLAUDE_RATE_LIMIT_FRAMES))(
+    "reads the plan's weekly meter from a recorded event: %s",
+    (_name, info) => {
+      const update = claudeRateLimitEventToUpdate(info, noNames);
+      expect(update?.windows.find((window) => window.id === "seven_day")).toMatchObject({
         usedPercent: info.unifiedWindows.seven_day.utilization * 100,
         resetsAt: "2026-10-23T13:00:00.000Z",
-      }),
-    ]);
-  });
+      });
+      expect(update?.overage).toEqual(
+        "overageStatus" in info
+          ? expect.objectContaining({
+              status: "rejected",
+              disabledReason: "org_level_disabled",
+              inUse: false,
+            })
+          : undefined,
+      );
+      // A meter without a known name is dropped, never shown as the plan's own.
+      expect(update?.windows.map((window) => window.id).toSorted()).toEqual(
+        Object.keys(info.unifiedWindows)
+          .filter((id) => id !== "seven_day_overage_included")
+          .toSorted(),
+      );
+    },
+  );
 
   it.each([
     { type: "seven_day_opus", expected: { id: "seven_day_opus", kind: "weekly", model: "Opus" } },

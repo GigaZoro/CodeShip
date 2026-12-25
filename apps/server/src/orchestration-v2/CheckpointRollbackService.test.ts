@@ -26,6 +26,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as DateTime from "effect/DateTime";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as TestClock from "effect/testing/TestClock";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -1203,8 +1204,15 @@ it.layer(layerProjections)("rollback history reads", (it) => {
       assert.isDefined(discarded);
       yield* sql`UPDATE orchestration_v2_projection_messages
           SET payload_json = '{"obsolete":"message"}' WHERE message_id = ${discarded!}`;
+      const attempts = sql`SELECT * FROM orchestration_v2_projection_run_attempts
+          WHERE thread_id = ${threadId} ORDER BY attempt_id`;
+      const ended = yield* attempts;
+      yield* TestClock.adjust("1 minute");
       yield* history.rollback(2);
       assert.deepEqual((yield* history.store.getThread(threadId)).starredMessageIds, [kept]);
+      // Auto judges an account by how its jobs ended, which only the attempts still say.
+      assert.lengthOf(ended, 8);
+      assert.deepEqual(yield* attempts, ended);
 
       assert.deepEqual(history.rollbackCounts, [4]);
       assert.deepEqual(history.restored, [checkpointId(2)]);

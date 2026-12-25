@@ -119,6 +119,8 @@ const TEST_STEP_MAX_ENV = "CHECK_CHANGED_TEST_STEP_MAX";
 const CHECK_TIMEOUT_ENV = "CHECK_CHANGED_TIMEOUT";
 const CHECK_METRICS_FILE_ENV = "CHECK_CHANGED_METRICS_FILE";
 const CHECK_FAIL_FAST_ENV = "CHECK_CHANGED_FAIL_FAST";
+// Names a file the landing creates when its turn reaches a check that already runs, which then takes test slots first.
+const CHECK_PROMOTION_FILE_ENV = "CHECK_CHANGED_PROMOTION_FILE";
 const CHECK_MODES = new Set(["fail-fast", "full"]);
 const WORKTREE_LOCK_ACQUIRE_ATTEMPTS = 5;
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -4200,7 +4202,10 @@ async function runLanding(
       endSlotWait?.();
     }
     let preTurnWindowsChecked = null;
-    const recordSlotWait = (ms) => record.measure("checkSlotWait", ms);
+    const recordSlotWait = (ms, underTurnMs) => {
+      record.measure("checkSlotWait", ms);
+      record.measure("turnSlotWait", underTurnMs);
+    };
     const recordFailedSteps = (failedSteps) => record.note({ failedSteps });
     const recordCheckFailure = (failure) => record.note({ failedGroupHash: null, ...failure });
     const recordInstall = (outcome) => record.tally("installs", outcome);
@@ -5143,13 +5148,14 @@ async function runTreeCommand(
 
 /**
  * Shallow copy of `source` omitting managed check env vars (`CHECK_CHANGED_METRICS_FILE`, `CHECK_CHANGED_TEST_STEP_MAX`,
- * `T3_LANDING_TURN`, `T3_LANDING_ACTIVE_TOKEN`) under any case variant so outer values never leak or collide on
- * case-insensitive Windows envs.
+ * `CHECK_CHANGED_PROMOTION_FILE`, `T3_LANDING_TURN`, `T3_LANDING_ACTIVE_TOKEN`) under any case variant so outer
+ * values never leak or collide on case-insensitive Windows envs.
  */
 function withoutManagedCheckEnv(source = process.env) {
   return withoutEnvKeys(source, [
     CHECK_METRICS_FILE_ENV,
     CHECK_FAIL_FAST_ENV,
+    CHECK_PROMOTION_FILE_ENV,
     TEST_STEP_MAX_ENV,
     TURN_ENV,
     ACTIVE_TOKEN_ENV,
@@ -5193,8 +5199,18 @@ async function runCheck(directory, turn, base, budgetSeconds, signal, options = 
       warnLanding("record check load", error);
     }
   };
+  // The file holds no turn: it raises this check's priority and authorizes no push. A retry finds it too.
+  const promotionDir = options.onPromotion
+    ? fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-promotion-"))
+    : null;
+  const promotionFile = promotionDir === null ? undefined : path.join(promotionDir, "turn");
   try {
     options.onPromotion?.(() => {
+      try {
+        fs.writeFileSync(promotionFile, "");
+      } catch (error) {
+        warnLanding("give the running check the turn's slot priority", error);
+      }
       const atTurn = pressure();
       report(atTurn);
       kind = "turn";
@@ -5205,10 +5221,18 @@ async function runCheck(directory, turn, base, budgetSeconds, signal, options = 
       ...options,
       commandPrefix: () => [...(scope?.prefix?.() ?? []), ...nicePrefix],
       env: sourceEnv,
+      promotionFile,
     });
   } finally {
     scope?.restore?.();
     report(pressure());
+    if (promotionDir !== null) {
+      try {
+        fs.rmSync(promotionDir, { recursive: true, force: true });
+      } catch (error) {
+        warnLanding(`remove ${promotionDir}`, error);
+      }
+    }
   }
 }
 
@@ -5243,6 +5267,7 @@ async function executeCheck(
     isStopping,
     env: sourceEnv,
     commandPrefix,
+    promotionFile,
   },
 ) {
   const testStepMaxSeconds = resolveTestStepMaxSeconds(budgetSeconds, sourceEnv);
@@ -5252,6 +5277,7 @@ async function executeCheck(
     [TURN_ENV]: turn ?? undefined,
     // Every landing check fails fast at the first failed test group or slow step; slot priority stays with the turn.
     [CHECK_FAIL_FAST_ENV]: "1",
+    ...(promotionFile === undefined ? {} : { [CHECK_PROMOTION_FILE_ENV]: promotionFile }),
     [TEST_STEP_MAX_ENV]: String(testStepMaxSeconds),
   };
   const runStep = (step, stepEnv = env) =>
@@ -5283,18 +5309,14 @@ async function executeCheck(
       return result;
     } finally {
       let slotWaitMs;
+      let turnSlotWaitMs;
       let testCache;
       let failedSteps = [];
       let checkMode;
       try {
         const parsed = JSON.parse(fs.readFileSync(metricsFile, "utf8"));
-        if (
-          typeof parsed?.slotWaitMs === "number" &&
-          Number.isFinite(parsed.slotWaitMs) &&
-          parsed.slotWaitMs >= 0
-        ) {
-          slotWaitMs = parsed.slotWaitMs;
-        }
+        if (isWaitMs(parsed?.slotWaitMs)) slotWaitMs = parsed.slotWaitMs;
+        if (isWaitMs(parsed?.turnSlotWaitMs)) turnSlotWaitMs = parsed.turnSlotWaitMs;
         failedSteps = parseFailedSteps(parsed?.failedSteps);
         testCache = parseTestCache(parsed?.testCache);
         if (typeof parsed?.checkMode === "string" && CHECK_MODES.has(parsed.checkMode)) {
@@ -5310,7 +5332,7 @@ async function executeCheck(
       }
       const final = !provisional || !result || result.ok || stoppedBy(result);
       try {
-        if (slotWaitMs !== undefined) recordSlotWait?.(slotWaitMs);
+        if (slotWaitMs !== undefined) recordSlotWait?.(slotWaitMs, turnSlotWaitMs);
         if (final && failedSteps.length > 0) recordFailedSteps?.(failedSteps);
         if (testCache) recordTestCache?.(testCache);
         if (checkMode !== undefined) recordCheckMode?.(checkMode);
@@ -5388,6 +5410,8 @@ async function executeCheck(
     return result;
   }
 }
+
+const isWaitMs = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0;
 
 /**
  * check:changed's count of test groups it replayed from its cache (`hits`) and ran (`misses`), and the milliseconds

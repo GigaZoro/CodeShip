@@ -14,6 +14,7 @@ import * as Schema from "effect/Schema";
 import {
   expiringPlanReset,
   apiCreditExpiresAt,
+  hasUnreadWeek,
   refusalScopeCoversModel,
   remainingUsagePercent,
   shouldUseClaudeApiCredits,
@@ -32,7 +33,10 @@ export type AutoQuotaRecovery =
 export interface AutoQuotaRoute {
   readonly selection: ModelSelection;
   readonly onCredits: boolean;
-  readonly expiringPlanResetMs?: number;
+  /** When this week's unused plan allowance is lost, however far away. */
+  readonly planResetMs?: number;
+  /** The week reset after the last reading, and only a turn can read the new one. */
+  readonly unreadWeek?: true;
   readonly softDraining?: boolean;
   readonly recovery: AutoQuotaRecovery;
   readonly inventory: "measured" | "partial" | "unknown";
@@ -208,6 +212,14 @@ function hasCompleteInventory(provider: ServerProvider, model: string, nowMs: nu
           usageWindowScope(provider.driver, window) === "account" &&
           usageWindowAppliesToModel(provider, window, null),
       ),
+    ) &&
+    // Only a turn renews a stream. Age alone must not make unused allowance look
+    // spent, or no turn would ever return to the account.
+    limits.windows.every(
+      (window) =>
+        window.usedPercent > 99 ||
+        !usageWindowAppliesToModel(provider, window, model) ||
+        (remainingUsagePercent(limits, window, window.observedAt, nowMs) ?? 0) >= 1,
     )
   );
 }
@@ -366,14 +378,17 @@ export function autoQuotaCapacities(
               ? "measured"
               : "partial";
         }
-        const expiring =
-          admission.onCredits || usingIncludedApiCredits
-            ? null
-            : expiringPlanReset(observed, input.nowMs, admission.model);
+        const onPlan = !admission.onCredits && !usingIncludedApiCredits;
+        const planReset = onPlan
+          ? expiringPlanReset(observed, input.nowMs, admission.model, Infinity)
+          : null;
         routes.push({
           selection: { ...selection, model: admission.model },
           onCredits: admission.onCredits,
-          ...(expiring !== null ? { expiringPlanResetMs: expiring } : {}),
+          ...(planReset !== null ? { planResetMs: planReset } : {}),
+          ...(onPlan && hasUnreadWeek(observed, input.nowMs, admission.model)
+            ? { unreadWeek: true as const }
+            : {}),
           ...(!usingIncludedApiCredits &&
           softDrainingUsageWindow(observed, input.nowMs, admission.model)
             ? { softDraining: true }

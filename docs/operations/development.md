@@ -48,7 +48,7 @@ replay suites and the service built on a changed module run, but not every test 
 It runs exactly those files, and one that its package's config leaves out passes, as
 `vp test run --passWithNoTests` would. It also runs the checks that read other files: the agent context budget when the server is
 affected, and React Compiler coverage for only the changed web and mobile files.
-Except on Windows, it runs the web scenarios a change edits, and some of those it can break by editing a step they share or by adding a label ([Scenarios](../internals/15_testing.md#scenarios)).
+Except on Windows, it runs the web scenarios a change edits, and some of those it can break by editing a step they share or a control they name, or by adding a label ([Scenarios](../internals/15_testing.md#scenarios)).
 It maps
 files to packages with [ci-changes.cjs](../../.github/scripts/ci-changes.cjs), as CI does. It
 compares against the closest merge base with any remote's `main`, so a fork whose `main` lags
@@ -87,7 +87,9 @@ If Vite+ interrupts an in-flight
 group after another group fails, the test step runs it again and reports failures across the full
 selection.
 Set `CHECK_CHANGED_FAIL_FAST=1` (as every landing check does, including pre-wait and speculative checks) to stop remaining test groups and slow test steps at the first test failure while static checks still finish.
-Slot priority stays with the turn holder, and `CHECK_CHANGED_FAIL_FAST` is stripped from spawned step and test environments.
+Slot priority stays with the turn holder.
+A speculative check gets it when the turn arrives while it runs: the landing creates the file named by `CHECK_CHANGED_PROMOTION_FILE`.
+That variable and `CHECK_CHANGED_FAIL_FAST` are stripped from spawned step and test environments.
 A run under the landing turn stops every remaining step at its first failure instead, since it can no longer pass: the first step to end
 `FAIL` or `TIMEOUT` stops the others, which report `STOPPED`, and the first failing test group ends the test step. Each run uses a private copy of a cache that every commit with the same install shares;
 once that cache reaches 1 GiB, runs start a new one, and a cache is removed after three days
@@ -333,6 +335,7 @@ Every record that did not land names the step it failed at in `failedStep`, one 
 It is a check:changed step's kind (such as `lint`, `typecheck` or `test`), `install`, `timeout`, `stopped`, `windows-check`, `rebase` for a conflict, `push` for a lost turn, `guard` for a refusal, `remote`, or `other`.
 A failed check also carries `failedGroupHash`, which matches the same failing steps across landings without naming them.
 `localSlotWait` and `checkSlotWait` record 0 for a landing that did not wait, so their percentiles cover every landing.
+`turnSlotWait` is the part of `checkSlotWait` waited under the turn, and records 0 for an under-turn check that did not wait.
 A new check:changed step or landing status without a `failedStep` fails `landing-record.test.cjs`.
 A run that rebases before its wait and starts itself again writes one line.
 Conflict records include up to 20 repository-relative paths when the lander can identify them.

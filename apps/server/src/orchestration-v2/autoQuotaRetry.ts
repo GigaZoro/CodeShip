@@ -257,7 +257,7 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
   )
     return false;
   // Leave room for the final refusal. Cycling out an earlier exclusion could restart the chain.
-  const refused = appendAutoRouteRefusal(run, current);
+  const refused = appendAutoRouteRefusal(run, current, yield* DateTime.now);
   if (refused.length >= MAX_AUTO_ROUTE_REFUSALS) return false;
   const excluded = new Set(refused.map((decision) => decision.selection.instanceId));
   const commandId = CommandId.make(`auto-refusal:${attempt.id}`);

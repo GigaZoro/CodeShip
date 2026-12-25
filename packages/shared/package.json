@@ -480,6 +480,10 @@
       "types": "./src/testing/longTempDir.ts",
       "import": "./src/testing/longTempDir.ts"
     },
+    "./testing/nestedVitest": {
+      "types": "./src/testing/nestedVitest.ts",
+      "import": "./src/testing/nestedVitest.ts"
+    },
     "./testing/leftoverChild": {
       "types": "./src/testing/leftoverChild.ts",
       "import": "./src/testing/leftoverChild.ts"

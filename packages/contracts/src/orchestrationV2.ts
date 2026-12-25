@@ -1157,9 +1157,17 @@ export const AutoRouteDecision = Schema.Struct({
 });
 export type AutoRouteDecision = typeof AutoRouteDecision.Type;
 
+/** A decision whose account refused to start the run. */
+export const AutoRouteRefusal = Schema.Struct({
+  ...AutoRouteDecision.fields,
+  /** When the account refused, which no other record holds. Earlier refusals omitted it. */
+  refusedAt: Schema.optional(IsoDateTime),
+});
+export type AutoRouteRefusal = typeof AutoRouteRefusal.Type;
+
 export const MAX_AUTO_ROUTE_REFUSALS = 32;
 
-function recentAutoRouteRefusals(history: readonly AutoRouteDecision[]) {
+function recentAutoRouteRefusals(history: readonly AutoRouteRefusal[]) {
   return history.length > MAX_AUTO_ROUTE_REFUSALS
     ? history.slice(-MAX_AUTO_ROUTE_REFUSALS)
     : history;
@@ -1168,12 +1176,16 @@ function recentAutoRouteRefusals(history: readonly AutoRouteDecision[]) {
 export function appendAutoRouteRefusal(
   run: Pick<OrchestrationV2Run, "autoRouteRefusals">,
   decision: AutoRouteDecision,
+  refusedAt: DateTime.Utc,
 ) {
-  return recentAutoRouteRefusals([...(run.autoRouteRefusals ?? []), decision]);
+  return recentAutoRouteRefusals([
+    ...(run.autoRouteRefusals ?? []),
+    { ...decision, refusedAt: DateTime.formatIso(refusedAt) },
+  ]);
 }
 
 // Older runs had no bound. Keep the latest evidence and leave saturated runs ineligible for retry.
-const AutoRouteRefusals = Schema.Array(AutoRouteDecision)
+const AutoRouteRefusals = Schema.Array(AutoRouteRefusal)
   .pipe(
     Schema.decode({
       decode: SchemaGetter.transform(recentAutoRouteRefusals),
@@ -5357,6 +5369,13 @@ type LaunchCommand =
       /** Only the server can wake the chat which launched a stopped run. */
       readonly abortWake?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
+      /**
+       * Server-only: a task's own occurrence, which may leave a limited account for another of its
+       * provider, else for these saved fallbacks.
+       */
+      readonly scheduledContinuation?: {
+        readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
+      };
     })
   | Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }>;
 type ThreadCreateCommand = Extract<OrchestrationV2Command, { readonly type: "thread.create" }>;

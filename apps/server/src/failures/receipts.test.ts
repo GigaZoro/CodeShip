@@ -75,10 +75,67 @@ it("exports matched reproductions separately from unexpected passes and other co
     VALUES(?,'codeship','command_run',?,?,?,'{"threadId":"private-thread"}')`);
   insert.run("command:private-reproduction", "expected_red", "assertion_matched", at);
   insert.run("command:private-pass", "contract_violation", "unexpected_pass", at);
-  insert.run("command:private-failure", "command_failed", "exit_1", at);
+  insert.run("command:private-failure", "command_failed", "exited", at);
   const { receipts } = receiptPage(db, 0);
-  expect(receipts.map((r) => r.kind)).toEqual(["metric", "contract", "runtime"]);
+  expect(receipts.map((r) => r.kind)).toEqual(["metric", "contract", "metric"]);
   expect(JSON.stringify(receipts)).not.toContain("private-");
+});
+
+it("exports uncoded failed tool calls and background commands as metrics, not one runtime cause each", () => {
+  using db = openLedger();
+  db.exec(`INSERT INTO orchestration_v2_projection_turn_items VALUES
+      ('shell1','chat','run','${at}','failed','command_execution','{}'),
+      ('shell2','chat','run','${at}','failed','command_execution','{}'),
+      ('shell3','chat','run','${at}','failed','command_execution','{}'),
+      ('provider','chat','run','${at}','failed','error','{}');
+    INSERT INTO command_runs VALUES
+      ('one','chat','running',NULL,'${at}',NULL,NULL),
+      ('two','chat','running',NULL,'${at}',NULL,NULL),
+      ('deadline','chat','running',NULL,'${at}',NULL,NULL),
+      ('unstarted','chat','running',NULL,'${at}',NULL,NULL),
+      ('lost','chat','running',NULL,'${at}',NULL,NULL),
+      ('missing','chat','running',NULL,'${at}',NULL,NULL);
+    UPDATE command_runs SET status='exited',exit_code=1 WHERE task_id IN ('one','two');
+    UPDATE command_runs SET status='timed_out' WHERE task_id='deadline';
+    UPDATE command_runs SET status='unstarted' WHERE task_id='unstarted';
+    UPDATE command_runs SET status='lost' WHERE task_id='lost';
+    UPDATE command_runs SET status='exited' WHERE task_id='missing'`);
+  const { receipts } = receiptPage(db, 0);
+  expect(receipts.map((r) => r.kind)).toEqual([
+    "metric",
+    "metric",
+    "metric",
+    "runtime",
+    "metric",
+    "metric",
+    "metric",
+    "runtime",
+    "runtime",
+    "runtime",
+  ]);
+});
+
+it("groups uncoded failures of one kind under one cause and keeps coded causes unchanged", () => {
+  using db = openLedger();
+  const insert =
+    db.prepare(`INSERT INTO failure_events(attempt_id,retry_of,producer,stage,class,code,occurred_at)
+    VALUES(?,?,'server','run',?,?,?)`);
+  insert.run("first", null, "runtime", null, at);
+  insert.run("second", null, "runtime", null, at);
+  insert.run("other", null, "outage", null, at);
+  insert.run("healed", "first", "heal", "recovered", at);
+  insert.run("coded", null, "runtime", "open_session_failed", at);
+  const [first, second, other, healed, coded] = receiptPage(db, 0).receipts;
+  expect([second?.cause, healed?.cause, other?.cause === first?.cause, coded?.cause]).toEqual([
+    first?.cause,
+    first?.cause,
+    false,
+    identifyFailureCause({
+      component: "server",
+      operation: "run",
+      code: "open_session_failed",
+    })?.key.slice(5),
+  ]);
 });
 
 it("adopts only verified effort mismatches and never exports local diagnostic values", () => {
@@ -328,7 +385,7 @@ it("uses the original cause of a heal and keeps an opaque unclassifiable event f
   insert.run("five", null, "run", "contract_violation", "mcp_is_error", at, "[masked]");
   const { receipts } = receiptPage(db, 0);
   expect(receipts[1]).toMatchObject({ kind: "heal", cause: receipts[0]?.cause });
-  expect(receipts[2]?.cause).not.toEqual(receipts[3]?.cause);
+  expect(receipts[2]?.cause).toEqual(receipts[3]?.cause);
   expect(receipts[4]?.kind).toEqual("mcp");
 });
 
@@ -1068,7 +1125,7 @@ it("exports blocked tools as metrics alongside real failures in the same run", (
     ('write','chat','run','${at}','failed','file_change','{"toolNonExecutionKind":"user-rejected"}'),
     ('shell','chat','run','${at}','running','command_execution','{}'),
     ('tool','chat','run','${at}','failed','dynamic_tool','{"toolNonExecutionKind":"automode-blocked","output":{"isError":true}}'),
-    ('actual','chat','run','${at}','failed','command_execution','{}');
+    ('actual','chat','run','${at}','failed','command_execution','{"failure":{"code":"turn_start_failed"}}');
     UPDATE orchestration_v2_projection_turn_items SET status='failed',
       payload_json='{"toolNonExecutionKind":"permission-rule"}' WHERE turn_item_id='shell'`);
   expect(receiptPage(db, 0).receipts.map((r) => r.kind)).toEqual([
@@ -1084,7 +1141,7 @@ it("exports blocked tools as metrics alongside real failures in the same run", (
   ).toEqual([{ code: "user-rejected" }, { code: "automode-blocked" }, { code: "permission-rule" }]);
 });
 
-it("reports native command failures and keeps unrelated unclassified exits separate", async () => {
+it("reports uncoded native command failures as metrics and still counts them in coverage", async () => {
   const { checkCapture } = await import("./captureCheck.ts");
   using db = openAuditLedger();
   db.exec(`INSERT INTO orchestration_v2_projection_turn_items VALUES
@@ -1095,8 +1152,7 @@ it("reports native command failures and keeps unrelated unclassified exits separ
       ('two','chat','running',1,'${at}',NULL,NULL,'private second','${at}');
     UPDATE command_runs SET status='exited'`);
   const page = receiptPage(db, 0);
-  expect(page.receipts.map((r) => r.kind)).toEqual(["runtime", "runtime", "runtime"]);
-  expect(new Set(page.receipts.map((r) => r.cause)).size).toBe(3);
+  expect(page.receipts.map((r) => r.kind)).toEqual(["metric", "metric", "metric"]);
   expect(JSON.stringify(page)).not.toContain("private");
   const now = Date.parse(at) + 600000;
   expect(checkCapture(db, now).coverage).toEqual({ expected: 3, observed: 3 });

@@ -341,12 +341,10 @@ export function subagentResultForRun(
   },
   run: OrchestrationV2Run,
 ) {
-  if (run.abort !== undefined)
-    return {
-      text: runAbortReport(run.threadId, run.id, run.abort),
-      messageId: null,
-      turnItemId: null,
-    };
+  if (run.abort !== undefined) {
+    const report = runAbortReport(run.threadId, run.id, run.abort);
+    return { text: report, reply: report, messageId: null, turnItemId: null };
+  }
   const result = resultOfRun(projection, run);
   if (
     run.status !== "completed" ||
@@ -370,6 +368,8 @@ function resultOfRun(
   run: OrchestrationV2Run,
 ): {
   readonly text: string;
+  /** The text without the note about the model, which the child did not write. */
+  readonly reply: string;
   readonly messageId: OrchestrationV2ConversationMessage["id"] | null;
   readonly turnItemId: OrchestrationV2TurnItem["id"] | null;
 } {
@@ -440,6 +440,7 @@ function resultOfRun(
       executedModel === undefined
         ? text
         : withExecutedModelNote(text, run.modelSelection.model, executedModel),
+    reply: text,
     messageId:
       failure === undefined && plan === null ? (message?.id ?? turnItem?.messageId ?? null) : null,
     turnItemId: failure?.id ?? plan?.id ?? turnItem?.id ?? null,

@@ -457,6 +457,7 @@ const QUOTA_SHARE = 300;
 const idle = (looks) => Array.from({ length: looks }, () => () => {});
 const askAll = MACOS_POOLS.map(({ runner }) => `ask ${runner}`);
 const [first, second, third] = MACOS_POOLS.map(({ runner }) => runner);
+const signRunners = ({ runs }) => [...runs.values()].map(({ signRunner }) => signRunner);
 const missAll = ({ miss }) => {
   for (const { runner } of MACOS_POOLS) miss(runner);
 };
@@ -611,7 +612,15 @@ test("a macOS build waits until GitHub renews a quota that other workflows used 
   assert.equal(await fake.build(), 600);
 });
 
-test("a build whose Sign job had no Mac continues from its staged app", async () => {
+test("a new app is signed on the same Intel image whichever image builds it", async () => {
+  const fake = fakeGitHub({
+    events: [({ serve }) => serve(second), ({ finish }) => finish(second, "success")],
+  });
+  await fake.build();
+  assert.deepEqual(signRunners(fake), ["macos-26-intel", "macos-26-intel", "macos-26-intel"]);
+});
+
+test("a build whose Sign job had no Mac continues from its staged app on both Intel images", async () => {
   const labels = [MACOS_POOLS[0].signRunner];
   const fake = fakeGitHub({
     events: [
@@ -632,6 +641,11 @@ test("a build whose Sign job had no Mac continues from its staged app", async ()
   const winner = await fake.build();
   assert.equal(fake.runs.get(winner).runner, third);
   assert.equal(fake.log.filter((entry) => entry === `ask ${third}`).length, 2);
+  assert.deepEqual(signRunners(fake).slice(MACOS_POOLS.length), [
+    "macos-26-intel",
+    "macos-15-intel",
+    "macos-26-intel",
+  ]);
 });
 
 test("an app that an earlier build signed and launched is attached without a Mac", async () => {

@@ -7,6 +7,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -42,6 +43,8 @@ const ENTRY_DIRECTORY = "relay-clients";
 const ENTRY_FILE = /^\d+\.json$/;
 const STOP_POLL_INTERVAL = "50 millis";
 const STOP_POLL_ATTEMPTS = 40;
+const COMMAND_POLL_INTERVAL = "10 millis";
+const COMMAND_POLL_ATTEMPTS = 100;
 
 interface ObservedProcess {
   readonly startTime: string;
@@ -150,8 +153,15 @@ export const make = Effect.fn("RelayClientLedger.make")(function* (input: {
   const track: RelayClientLedger["Service"]["track"] = Effect.fn("RelayClientLedger.track")(
     function* (pid) {
       if (!recordable) return Effect.void;
-      const client = yield* identify(pid);
-      if (owner === undefined || client?.command === undefined) {
+      // Linux can show a new process before its command line, and an empty one would never match later.
+      const client = yield* identify(pid).pipe(
+        Effect.repeat({
+          while: (seen) => seen?.command === "",
+          schedule: Schedule.spaced(COMMAND_POLL_INTERVAL),
+          times: COMMAND_POLL_ATTEMPTS,
+        }),
+      );
+      if (owner === undefined || !client?.command) {
         yield* Effect.logWarning(
           "Could not record the relay client; it will keep running if this server crashes",
           { pid },

@@ -27,11 +27,15 @@ const MACOS_WORKFLOW = "release-fork-macos.yml";
 const MACOS_BUILD_WORKFLOW = "release-fork-macos-build.yml";
 // Each hosted ARM64 image is a pool of its own, and one can run dry while another has
 // runners. Sign runs on Intel because the ARM64 job holds its runner through signing.
+// A round that starts at Sign asks each pool's signRunner, so it reaches both Intel images.
 const MACOS_POOLS = [
   { runner: "macos-26", signRunner: "macos-26-intel" },
   { runner: "macos-15", signRunner: "macos-15-intel" },
   { runner: "xcode-27", signRunner: "macos-26-intel" },
 ];
+// Only one build of a round reaches Sign, so a new app gets one signing request. It must go to the
+// Intel image that rarely lacks a Mac, so that image belongs in the first pool.
+const MACOS_FIRST_SIGN_RUNNER = MACOS_POOLS[0].signRunner;
 const MACOS_LABELS = MACOS_POOLS.flatMap(({ runner, signRunner }) => [runner, signRunner]);
 // All workflows share the 1,000 requests an hour that GitHub allows GITHUB_TOKEN. Waiting for a
 // Mac takes under half of them: 6 a look here, and 60 an hour in each build's "Wait for Mac stage".
@@ -390,8 +394,12 @@ async function buildMacos(tag, sha, options) {
   }
 
   /** The build that got the first Mac, once one did. */
-  function firstServedBuild() {
-    const requests = new Set(MACOS_POOLS.map((pool) => ({ pool, run: undefined, attempt: 1 })));
+  function firstServedBuild(startStage) {
+    const pools =
+      startStage === "sign"
+        ? MACOS_POOLS
+        : MACOS_POOLS.map(({ runner }) => ({ runner, signRunner: MACOS_FIRST_SIGN_RUNNER }));
+    const requests = new Set(pools.map((pool) => ({ pool, run: undefined, attempt: 1 })));
     const broken = [];
     return poll(() => {
       for (const request of requests) {
@@ -453,7 +461,7 @@ async function buildMacos(tag, sha, options) {
       macosStagePlan(tag, sha, { repository, defaultBranch, api, now: options.now }),
     );
     if (plan.startStage === "attach") return plan.sourceRun;
-    const id = await firstServedBuild();
+    const id = await firstServedBuild(plan.startStage);
     const build = await poll(() => {
       stopOthers(id);
       const current = readBuild(id);

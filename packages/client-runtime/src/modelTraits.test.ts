@@ -74,6 +74,10 @@ it("describes the selected route and the reset relative to the decision after it
   expect(description).toContain("custom-provider · native-model · xhigh");
   expect(description).toContain("Uses allowance before it resets");
   expect(description).toContain("20m after selection");
+  // Nobody has read the new week, so the reason must not claim that it has room.
+  expect(describeAutoRoute({ ...decision, reason: "available_capacity" }, [], decidedMs)).toContain(
+    "Checks an account whose weekly allowance has reset",
+  );
   expect(description).toContain("Partial quota reading");
   const privateOption = describeAutoRoute(
     {

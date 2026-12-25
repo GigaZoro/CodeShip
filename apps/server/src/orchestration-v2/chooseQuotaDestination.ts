@@ -6,7 +6,7 @@ import {
   ModelSelection,
   type AutoRoutingConstraints,
 } from "@t3tools/contracts/modelSelection";
-import type { AutoRouteDecision } from "@t3tools/contracts/orchestrationV2";
+import { type AutoRouteDecision, AutoRouteRefusal } from "@t3tools/contracts/orchestrationV2";
 import {
   bindWorkflowParticipant,
   type ProviderWorkflowParticipation,
@@ -33,6 +33,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 import {
   autoDiagnosticModel,
   autoFundingEvidence,
@@ -55,6 +56,7 @@ import {
 } from "./autoQuotaCalibration.ts";
 import {
   chooseAutoQuotaRoute,
+  canStartNow,
   prepareAutoQuotaCandidates,
   quotaPoolSignature,
   type AutoQuotaCandidate,
@@ -403,6 +405,22 @@ function protectQuotaCandidates(
 }
 
 const decodeSelection = Schema.decodeUnknownOption(Schema.fromJsonString(ModelSelection));
+const decodeRefusals = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Array(
+      Schema.Struct(
+        Struct.pick(AutoRouteRefusal.fields, [
+          "driver",
+          "selection",
+          "entitlement",
+          "accountBinding",
+          "decidedAt",
+          "refusedAt",
+        ]),
+      ),
+    ),
+  ),
+);
 const hourMs = 3_600_000;
 
 function matchesToken(value: string, token: string): boolean {
@@ -731,9 +749,10 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
         row.manual_binding;
     return { ...row, modelSelection, manual };
   });
+  const jobs = [...new Map(runs.map((run) => [run.run_id, run])).values()];
   // A decision commits under the admission permit before native work starts.
   // Native starts provide cost evidence only, never recency or demand.
-  const decisions = [...new Map(runs.map((run) => [run.run_id, run])).values()].flatMap((run) => {
+  const decisions = jobs.flatMap((run) => {
     if (
       run.auto_decided === null ||
       !run.owner ||
@@ -744,22 +763,48 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     const at = Date.parse(run.auto_decided);
     return at >= since && at <= now ? [{ ...run, at }] : [];
   });
+  // A refused job moves to another account, so only its refusals still name the first one.
+  const refusals = jobs.flatMap((run) => {
+    const refused =
+      run.refusals === null ? [] : Option.getOrElse(decodeRefusals(run.refusals), () => []);
+    return refused.map((decision) => ({
+      driver: decision.driver,
+      owner: decision.entitlement,
+      account: decision.selection.instanceId,
+      binding: decision.accountBinding ?? null,
+      at: Date.parse(decision.refusedAt ?? decision.decidedAt),
+    }));
+  });
   const arrivals = decisions.filter((run) => run.at >= now - 24 * hourMs).length / 24;
-  const latest = (events: typeof decisions) =>
+  const latest = (events: readonly { readonly at: number }[]) =>
     events.reduce<number | null>((last, event) => Math.max(last ?? 0, event.at), null);
   const facts = (account: AutoQuotaEntitlement, route: AutoQuotaRoute, seriesClass: string) => {
     const sameAccount = accounts.find((a) => a.driver === account.driver && a.key === account.key)!;
     const aliases = new Set(sameAccount.routes.map((member) => member.selection.instanceId));
+    const ownedHere = (
+      job: Pick<(typeof runs)[number], "owner" | "driver" | "binding" | "account">,
+    ) =>
+      job.owner !== null &&
+      job.owner === account.key &&
+      job.driver === account.driver &&
+      (job.binding === null || job.binding === bindings.get(job.account));
     const matching = runs.filter((run) =>
-      run.owner !== null
-        ? run.owner === account.key &&
-          run.driver === account.driver &&
-          (run.binding === null || run.binding === bindings.get(run.account))
-        : aliases.has(run.account),
+      run.owner !== null ? ownedHere(run) : aliases.has(run.account),
     );
     const entitlementStarts = decisions.filter(
       (run) => run.driver === account.driver && run.owner === account.key,
     );
+    const recentStarts = entitlementStarts.filter((run) => run.at >= epochStartMs);
+    const given = runs.filter(ownedHere);
+    const refusedHere = refusals.filter(ownedHere);
+    const lastEnd = (status: string) =>
+      Math.max(
+        epochStartMs,
+        ...given.flatMap((run) =>
+          run.status === status && run.completed !== null ? [Date.parse(run.completed)] : [],
+        ),
+      );
+    const lastFailure = Math.max(lastEnd("failed"), ...refusedHere.map((refused) => refused.at));
     const pools = new Map<string, AutoQuotaPoolFacts>();
     const provider = current.get(route.selection.instanceId)!;
     for (const window of route.windows) {
@@ -812,7 +857,9 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       const measuredAt = Date.parse(window.observedAt ?? "");
       // Streams update inside turns. Neither an expired meter nor a completed
       // turn that saw a reading keeps an unpriced weekly balance pending.
-      const streamed = provider.usageLimits?.streamOnly && route.expiringPlanResetMs !== undefined;
+      const streamed =
+        provider.usageLimits?.streamOnly && (route.planResetMs !== undefined || route.unreadWeek);
+      const priced = calibration !== null && route.inventory === "measured";
       const outstanding = new Set<string>();
       const active = new Set<string>();
       const started = new Set<string>();
@@ -828,7 +875,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
           streamed &&
           run.native_end &&
           (window.timeToResetMs === 0 ||
-            (!calibration && run.native_start && Date.parse(run.native_start) < measuredAt))
+            (!priced && run.native_start && Date.parse(run.native_start) < measuredAt))
         ) {
           started.add(run.run_id);
           continue;
@@ -860,10 +907,13 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       needsSignIn: (context.mcpSignInsNeeded.get(route.selection.instanceId)?.length ?? 0) > 0,
       acceptedContributionsLost: 0,
       prospectiveContributionsLost: 0,
-      flexibleStartsInEpoch: entitlementStarts.filter((run) => run.at >= epochStartMs).length,
+      flexibleStartsInEpoch: recentStarts.length,
+      lastJobFailed: lastFailure > lastEnd("completed"),
       // Provider and instance recency only exist in the offline rotation baseline.
       lastProviderStart: null,
-      lastEntitlementStart: account.key === null ? null : latest(entitlementStarts),
+      // A refused start spent nothing, but it was this account's turn.
+      lastEntitlementStart:
+        account.key === null ? null : latest([...entitlementStarts, ...refusedHere]),
       lastInstanceStart: null,
     };
   };
@@ -887,12 +937,13 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     const score = rank(c.entitlement, c.route);
     return score === null ? [] : [{ c, score }];
   });
-  const best = Math.min(...admitted.map((a) => a.score));
-  const ranked = admitted.filter((a) => a.score === best).map((a) => a.c);
+  const best = Math.min(...admitted.filter((a) => canStartNow(a.c)).map((a) => a.score));
+  const atBest = admitted.filter((a) => a.score === best).map((a) => a.c);
+  const ranked = atBest.filter(canStartNow);
   const eligibleFuture: WorkflowChargeRoute[] = [];
   for (const [futureRole, choices] of Map.groupBy(futureChoices, (choice) => choice.role)) {
     const profiles = choices.flatMap((choice) => choice.profiles);
-    const priced = prepare(profiles, workSeries("delegated", futureRole));
+    const priced = prepare(profiles, workSeries("delegated", futureRole)).filter(canStartNow);
     const preferred = new Set(
       choices.flatMap((choice) =>
         preferredInstanceRoutes(priced, choice.profiles, sameFuturePools),
@@ -909,7 +960,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   );
   // Keep catalog order for equivalent profiles. The ranker groups aliases
   // only after funding, workflow and tier constraints and pool scoring.
-  const candidates = protectedRoutes;
+  const candidates = [...protectedRoutes, ...atBest.filter((c) => !canStartNow(c))];
   const result = chooseAutoQuotaRoute(
     candidates,
     {

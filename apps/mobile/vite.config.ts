@@ -30,6 +30,7 @@ const reactTests = [
   "src/lib/filePreview.test.ts",
   "src/features/threads/thread-inspector-navigation.test.tsx",
   "src/features/threads/thread-subagent-group.test.tsx",
+  "src/features/threads/floating-working-control.test.tsx",
   "src/features/threads/ThreadAgentsSheet.test.tsx",
   "src/features/diffs/nativeReviewDiffSurface.test.tsx",
   "src/features/pull-requests/usePullRequestDiff.test.tsx",
@@ -114,6 +115,7 @@ export default defineConfig({
             "../../packages/shared/src/testing/longTempDir.ts",
             "../../packages/shared/src/testing/providerEnv.ts",
             "../../packages/shared/src/testing/gitEnv.ts",
+            "../../packages/shared/src/testing/timeoutReport.ts",
             "../../packages/shared/src/testing/locale.ts",
           ],
         },
@@ -166,6 +168,7 @@ export default defineConfig({
           setupFiles: [
             "../../packages/shared/src/testing/providerEnv.ts",
             "../../packages/shared/src/testing/gitEnv.ts",
+            "../../packages/shared/src/testing/timeoutReport.ts",
             "../../packages/shared/src/testing/locale.ts",
           ],
         },

@@ -33,6 +33,7 @@ export interface AutoQuotaRouteFacts {
   readonly acceptedContributionsLost: number | null;
   readonly prospectiveContributionsLost: number | null;
   readonly flexibleStartsInEpoch: number;
+  readonly lastJobFailed: boolean;
   readonly lastProviderStart: number | null;
   readonly lastEntitlementStart: number | null;
   readonly lastInstanceStart: number | null;
@@ -53,8 +54,7 @@ export function prepareAutoQuotaCandidates(
   factsFor: (account: AutoQuotaEntitlement, route: AutoQuotaRoute) => AutoQuotaRouteFacts,
 ): AutoQuotaCandidate[] {
   return accounts.flatMap((entitlement) =>
-    entitlement.routes.flatMap((route) => {
-      if (route.recovery.kind !== "ready") return [];
+    entitlement.routes.map((route) => {
       const facts = factsFor(entitlement, route);
       const budgets: PoolBudget[] = [];
       if (
@@ -100,17 +100,17 @@ export function prepareAutoQuotaCandidates(
           });
         }
       }
-      return [
-        {
-          entitlement,
-          route,
-          facts,
-          budgets: budgets.length && budgets.length === route.windows.length ? budgets : null,
-        },
-      ];
+      return {
+        entitlement,
+        route,
+        facts,
+        budgets: budgets.length && budgets.length === route.windows.length ? budgets : null,
+      };
     }),
   );
 }
+
+export const canStartNow = ({ route }: AutoQuotaCandidate) => route.recovery.kind === "ready";
 
 /** Sorting makes the signature independent of the provider's display order. */
 export function quotaPoolSignature(candidate: AutoQuotaCandidate) {
@@ -168,11 +168,14 @@ export function quotaRanking(
   requestId?: string,
 ): QuotaRanking {
   const pools = new Map<string, number>();
+  const providers = new Map<string, number>();
   const rows = candidates.map((candidate, index) => {
     const { entitlement, route, facts, budgets } = candidate;
     const signature = quotaPoolSignature(candidate);
     const pool = pools.get(signature) ?? pools.size;
     pools.set(signature, pool);
+    const provider = providers.get(entitlement.driver) ?? providers.size;
+    providers.set(entitlement.driver, provider);
     // Aliases share one score so adding another login for the same allowance
     // cannot change its odds. Equivalent profiles keep catalog order.
     const tie = requestId
@@ -183,11 +186,11 @@ export function quotaRanking(
       signIn: facts.needsSignIn,
       sameDriver: entitlement.driver === reviewOfDriver,
       tierDistance: tierDistance?.(candidate) ?? 0,
-      expiringPlanResetMs: route.expiringPlanResetMs ?? null,
+      usedUp: !canStartNow(candidate),
+      planResetMs: route.planResetMs ?? null,
+      unreadWeek: route.unreadWeek === true,
       settled:
         facts.knownChargePath &&
-        facts.acceptedContributionsLost === 0 &&
-        facts.prospectiveContributionsLost === 0 &&
         [...facts.pools.values()].every(
           (pool) => pool.outstandingTurns === 0 && pool.protectedTurns === 0,
         ),
@@ -195,7 +198,9 @@ export function quotaRanking(
       prospective: facts.prospectiveContributionsLost,
       ...headroom(candidate),
       pool,
+      provider,
       starts: facts.flexibleStartsInEpoch,
+      lastJobFailed: facts.lastJobFailed,
       last: entitlement.key === null ? null : (facts.lastEntitlementStart ?? 0),
       tie,
       budgets,
@@ -262,10 +267,11 @@ export function compareAutoQuotaChoices(
   legacySelection: AutoQuotaRoute["selection"] | null,
 ) {
   const decision = chooseAutoQuotaRoute(candidates, time);
+  const startable = candidates.filter(canStartNow);
   return {
     proposed: decision?.winner.route.selection ?? null,
     reason: decision?.reason ?? null,
-    rotation: candidates.length ? rotatedAutoQuotaRoute(candidates).route.selection : null,
+    rotation: startable.length ? rotatedAutoQuotaRoute(startable).route.selection : null,
     legacy: legacySelection,
   };
 }

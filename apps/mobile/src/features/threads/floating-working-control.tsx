@@ -29,6 +29,7 @@ import { t, tn } from "../../lib/i18n";
 
 const CONTROL_HEIGHT = 38.5;
 const CONTROL_GAP = 8;
+const MIN_BUTTON_WIDTH = 44;
 const COMPOSER_CAPSULE_INSET = 6;
 const GLASS_MERGE_SPACING = 12;
 const CONTROL_ENTERING = FadeIn.duration(180).reduceMotion(ReduceMotion.System);
@@ -97,15 +98,14 @@ export function FloatingWorkingControl(props: {
   const hasAgents = agents !== null;
   // Only reserve the scroll button's slot while it is visible.
   const reservedWidth = props.showScrollToEnd ? CONTROL_HEIGHT + 32 : 16;
-  const availableLabelWidth = Math.max(
-    0,
-    Math.min(overlayWidth, windowWidth) -
-      reservedWidth -
-      (actions.length > 0 ? actionWidth : 0) -
-      (hasQueue ? queueWidth : 0) -
-      (hasAgents ? agentsWidth : 0) -
-      (hasPreview ? previewWidth : 0),
-  );
+  const rowWidth = Math.min(overlayWidth, windowWidth);
+  const agentsAndLabelsWidth =
+    rowWidth -
+    reservedWidth -
+    (actions.length > 0 ? actionWidth : 0) -
+    (hasQueue ? queueWidth : 0) -
+    (hasPreview ? previewWidth : 0);
+  const availableLabelWidth = Math.max(0, agentsAndLabelsWidth - (hasAgents ? agentsWidth : 0));
   const labelWidth = Math.max(
     0,
     availableLabelWidth - (extensionStatus === null ? 0 : extensionWidth),
@@ -269,6 +269,9 @@ export function FloatingWorkingControl(props: {
           accessibilityHint={t(TASK_GROUP_COPY[agents.kind].hint)}
           onPress={props.onOpenAgents}
           onLayout={(event) => setAgentsWidth(settleWidth(event.nativeEvent.layout.width))}
+          style={{
+            maxWidth: Math.max(MIN_BUTTON_WIDTH, Math.min(agentsAndLabelsWidth, rowWidth * 0.6)),
+          }}
           className="h-11 flex-row items-center gap-1.5 px-3 active:opacity-70"
         >
           {hasStatus || hasPreview ? <View className="absolute left-0 h-4 w-px bg-border" /> : null}
@@ -277,7 +280,7 @@ export function FloatingWorkingControl(props: {
             size={13}
             tintColorClassName="accent-foreground"
           />
-          <Text className="font-t3-medium text-xs tabular-nums" numberOfLines={1}>
+          <Text className="shrink font-t3-medium text-xs tabular-nums" numberOfLines={1}>
             {agents.label}
           </Text>
         </Pressable>
@@ -293,7 +296,7 @@ export function FloatingWorkingControl(props: {
           accessibilityHint={t("Opens queued messages to send now, edit, or remove")}
           onPress={props.onOpenQueue}
           onLayout={(event) => setQueueWidth(settleWidth(event.nativeEvent.layout.width))}
-          style={{ maxWidth: Math.min(overlayWidth, windowWidth) * 0.45 }}
+          style={{ maxWidth: rowWidth * 0.45 }}
           className="h-11 flex-row items-center gap-2 px-3 active:opacity-70"
         >
           {hasStatus || hasPreview || hasAgents ? (

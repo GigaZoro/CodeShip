@@ -463,7 +463,7 @@ it.effect(
           class: "turn_failed",
         },
       ]);
-      assert.deepEqual(live.map((row) => row.kind).sort(), ["gate", "runtime", "runtime"]);
+      assert.deepEqual(live.map((row) => row.kind).sort(), ["gate", "metric", "metric"]);
       yield* sql`DELETE FROM failure_events`;
       yield* sql`DELETE FROM failure_daily`;
       yield* sql`INSERT INTO failure_events(attempt_id,producer,stage,class,occurred_at,evidence)

@@ -1,15 +1,16 @@
 // @effect-diagnostics nodeBuiltinImport:off
 import * as NodeFS from "node:fs";
-import * as NodeOS from "node:os";
-import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Codex from "../../packages/effect-codex-app-server/src/client.ts";
-import { openAiConnection } from "./openAiConnection.ts";
-
-const executable = process.env.CODEX_BIN ?? "codex";
-const loginHome = process.env.CODEX_HOME ?? NodePath.join(NodeOS.homedir(), ".codex");
+import {
+  codexLoginConnection,
+  CodexLoginError,
+  codexLoginHome,
+  noAccount,
+  readCodexLogin,
+  startCodexAppServer,
+} from "./codexLogin.ts";
 
 export interface CodexEvalOptions {
   readonly client: { readonly name: string; readonly title: string };
@@ -24,22 +25,18 @@ function withCodex<A, E>(
   work: Effect.Effect<A, E, Codex.CodexAppServerClient>,
   flags: ReadonlyArray<string> = [],
 ) {
+  const executable = process.env.CODEX_BIN ?? "codex";
   const operation = Effect.gen(function* () {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const env = Object.fromEntries(
       ["PATH", "HOME", "USERPROFILE", "SystemRoot", "TMPDIR", "TEMP", "LANG"]
         .map((key) => [key, process.env[key]] as const)
         .filter((entry): entry is readonly [string, string] => entry[1] !== undefined),
     );
-    const child = yield* spawner.spawn(
-      ChildProcess.make(executable, ["app-server", "--stdio", ...flags], {
-        cwd,
-        env: { ...env, CODEX_HOME: home },
-        extendEnv: false,
-        shell: false,
-        forceKillAfter: "1 second",
-      }),
-    );
+    const child = yield* startCodexAppServer(executable, ["--stdio", ...flags], {
+      cwd,
+      env: { ...env, CODEX_HOME: home },
+      extendEnv: false,
+    });
     return yield* Effect.gen(function* () {
       const client = yield* Codex.CodexAppServerClient;
       yield* client.request("initialize", {
@@ -58,16 +55,24 @@ function withCodex<A, E>(
  * temporary home with the access token in memory, and refuses an account that could bill.
  */
 export async function codexSubscription(cwd: string, options: CodexEvalOptions) {
+  const loginHome = codexLoginHome(process.env.CODEX_HOME);
+  const notSubscription = new CodexLoginError({
+    home: loginHome.name,
+    reason: "it is not a ChatGPT subscription login",
+  });
   const source = Effect.gen(function* () {
     const client = yield* Codex.CodexAppServerClient;
-    const { account } = yield* client.request("account/read", { refreshToken: false });
-    if (account?.type !== "chatgpt") return null;
+    const { account, requiresOpenaiAuth } = yield* client.request("account/read", {
+      refreshToken: false,
+    });
+    if (!account) return yield* noAccount(loginHome, requiresOpenaiAuth);
+    if (account.type !== "chatgpt") return yield* notSubscription;
     const auth = yield* client.request("getAuthStatus", {
       includeToken: true,
       refreshToken: false,
     });
-    const connection = openAiConnection(auth);
-    if (connection === undefined || connection.publicApi) return null;
+    const connection = yield* codexLoginConnection(loginHome, auth);
+    if (connection.publicApi) return yield* notSubscription;
     return {
       type: "chatgptAuthTokens" as const,
       accessToken: auth.authToken!,
@@ -76,13 +81,8 @@ export async function codexSubscription(cwd: string, options: CodexEvalOptions) 
     };
   });
   const credentials = await Effect.runPromise(
-    withCodex(options, loginHome, cwd, source).pipe(
-      Effect.timeout("20 seconds"),
-      Effect.catchCause(() => Effect.succeed(null)),
-    ),
+    readCodexLogin(loginHome, withCodex(options, loginHome.directory, cwd, source)),
   );
-  if (credentials === null)
-    throw new Error("Could not read an existing native ChatGPT subscription login.");
 
   return {
     session<A, E>(

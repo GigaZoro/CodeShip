@@ -152,6 +152,9 @@ const layerDispatchChokepointTest =
       readonly started?: boolean;
       readonly tailRunId?: RunId | null;
       readonly restrictedReview?: boolean;
+      /** The run the started thread is working on; it is idle without one. */
+      readonly activeRunId?: RunId;
+      readonly worktreePath?: string;
       readonly autoRouteOwnerRunId?: RunId;
       readonly latestRunModelSelection?: OrchestrationV2ThreadShell["modelSelection"];
       readonly quotaRouting?: Layer.Layer<AutoQuotaRouting.AutoQuotaRouting>;
@@ -181,13 +184,17 @@ const layerDispatchChokepointTest =
           : null,
       ...(options.tailRunId === undefined ? {} : { tailRunId: options.tailRunId }),
       latestRunModelSelection: options.latestRunModelSelection,
+      activeRunId: options.activeRunId ?? null,
+      worktreePath: options.worktreePath ?? null,
       lineage: {
         relationshipToParent: options.restrictedReview ? "subagent" : "root",
         parentThreadId: null,
       },
       ...(options.autoRouteOwnerRunId ? { autoRouteOwnerRunId: options.autoRouteOwnerRunId } : {}),
+      archivedAt: null,
       deletedAt: null,
       modelSelection,
+      runtimeMode: "full-access",
     };
     return ThreadManagementService.layer.pipe(
       Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
@@ -503,7 +510,10 @@ function claudeAccounts() {
     model: "claude-sonnet-5-5",
     options: [{ id: "effort", value: "high" }],
   };
-  const routing = (providers: ReadonlyArray<ServerProvider>) =>
+  const routing = (
+    providers: ReadonlyArray<ServerProvider>,
+    fundingForWorkspace?: ProviderRegistry.ProviderRegistry["Service"]["fundingForWorkspace"],
+  ) =>
     AccountRouting.layer.pipe(
       Layer.provide(
         Layer.mergeAll(
@@ -516,6 +526,7 @@ function claudeAccounts() {
           }),
           Layer.mock(ProviderRegistry.ProviderRegistry)({
             getProviders: Effect.succeed(providers),
+            ...(fundingForWorkspace === undefined ? {} : { fundingForWorkspace }),
           }),
         ),
       ),
@@ -523,6 +534,120 @@ function claudeAccounts() {
     );
   return { accounts, first, named, paid, settingsLayer, modelSelection, routing };
 }
+
+describe("a message to a started chat whose named provider is out of usage", () => {
+  const codex = ProviderInstanceId.make("codex_work");
+  const previousRunId = RunId.make("run:thread-management:started");
+  const send = (
+    options: { readonly activeRunId?: RunId; readonly restrictedReview?: boolean },
+    message: Partial<Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>>,
+  ) => {
+    const { accounts, first, named, settingsLayer, modelSelection, routing } = claudeAccounts();
+    const plan = accounts.find((account) => account.instanceId === named)!;
+    const reading = plan.usageLimits!;
+    const providers: ReadonlyArray<ServerProvider> = [
+      ...[first, named].map((instanceId) => ({
+        ...plan,
+        instanceId,
+        usageLimits: { ...reading, windows: [{ ...reading.windows[0]!, usedPercent: 100 }] },
+      })),
+      {
+        ...plan,
+        instanceId: codex,
+        driver: ProviderDriverKind.make("codex"),
+        // Codex names no funding of its own: only a check in the chat's folder shows it.
+        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
+        models: [
+          {
+            slug: "gpt-6.2-astra",
+            name: "GPT-6.2 Astra",
+            isCustom: false,
+            // Auto takes this model only where it offers this effort.
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "reasoningEffort",
+                  label: "Reasoning effort",
+                  type: "select",
+                  options: [{ id: "xhigh", label: "Extra high" }],
+                },
+              ],
+            },
+          },
+        ],
+      },
+    ];
+    const dispatched: Array<OrchestrationV2ServerCommand> = [];
+    const layer = layerDispatchChokepointTest(settingsLayer, {
+      started: true,
+      modelSelection,
+      accountRouting: routing(providers, ({ cwd }) =>
+        Effect.succeed(cwd === "/repo/chat" ? "included" : "unknown"),
+      ),
+      worktreePath: "/repo/chat",
+      ...options,
+    })(dispatched);
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-08T00:03:00.000Z"));
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:thread-management:limited-chat"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:thread-management:limited-chat"),
+        text: "Go on.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+        ...message,
+      });
+      return dispatched[0];
+    }).pipe(Effect.provide(layer));
+  };
+
+  it.effect("starts on another provider's plan usage", () =>
+    Effect.gen(function* () {
+      const command = yield* send({}, {});
+      expect(command).toMatchObject({
+        modelSelection: { instanceId: codex, model: "gpt-6.2-astra" },
+      });
+    }),
+  );
+
+  it.effect("carries no launch move, which a chat with runs would drop as stale", () =>
+    Effect.gen(function* () {
+      const command = yield* send({}, {});
+      expect(command).not.toHaveProperty("crossProviderFailoverFrom");
+    }),
+  );
+
+  it.effect.each([
+    ["the chat was delegated", { restrictedReview: true }, {}],
+    ["the chat is working", { activeRunId: previousRunId }, {}],
+    [
+      "a scheduled task sent it",
+      {},
+      { scheduledTaskId: ScheduledTaskId.make("scheduled-task:limited-chat") },
+    ],
+    [
+      "recovery already chose its account",
+      {},
+      {
+        automaticContinuationOfRunId: previousRunId,
+        manualContinuationOfRunId: previousRunId,
+        creationSource: "server",
+      },
+    ],
+    ["another chat sent it", {}, { createdBy: "agent", creationSource: "mcp" }],
+    ["it is the provider's own command", {}, { text: "/compact" }],
+  ] as const)("keeps its provider when %s", ([, options, message]) =>
+    Effect.gen(function* () {
+      const command = yield* send(options, message);
+      expect(command).not.toHaveProperty("modelSelection.instanceId", codex);
+    }),
+  );
+});
 
 it.effect("a delegated task keeps the Claude plan account, model and options it names", () => {
   const { accounts, first, paid, settingsLayer, modelSelection, routing } = claudeAccounts();
@@ -1045,6 +1170,58 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
 );
 
 it.effect.each([
+  { name: "offers a task's saved fallbacks to routing for a chat that already ran", started: true },
+  { name: "leaves a task's first run in a new chat to the launch check", started: false },
+])("$name", ({ started }) => {
+  const current = ProviderInstanceId.make("codex_work");
+  const fallbackModelSelections = [
+    { instanceId: ProviderInstanceId.make("claude_max"), model: "claude-sonnet-5-5" },
+  ];
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const offered: Array<unknown> = [];
+  const layerTest = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: { [current]: { driver: "codex", enabled: true } },
+    }),
+    {
+      started,
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
+        route: (input) =>
+          Effect.sync(() => {
+            offered.push(input.scheduledContinuation);
+            return input.selection;
+          }),
+      }),
+    },
+  )(dispatched);
+
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    // The fake orchestrator stores no run, so the send fails once it is routed.
+    yield* threads
+      .sendToThread({
+        projectId: ProjectId.make("project:thread-management:chokepoint"),
+        commandId: CommandId.make("command:thread-management:task-occurrence"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:thread-management:task-occurrence"),
+        scheduledTaskId: ScheduledTaskId.make("scheduled-task:fallbacks"),
+        scheduledContinuation: { fallbackModelSelections },
+        text: "Run the task.",
+        attachments: [],
+        mode: "queue",
+        createdBy: "user",
+        creationSource: "web",
+      })
+      .pipe(Effect.flip);
+
+    expect(offered).toEqual([
+      started ? { fallbackModelSelections, runtimeMode: "full-access" } : undefined,
+    ]);
+  }).pipe(Effect.provide(layerTest));
+});
+
+it.effect.each([
   { history: "thinking this account produced", recorded: true },
   { history: "no saved thinking", recorded: false },
 ])("tells routing whether a thread holds $history", ({ recorded }) => {
@@ -1065,6 +1242,7 @@ it.effect.each([
         },
       ],
       accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        failoverLaunch: (input) => Effect.succeed({ selection: input.selection, failover: null }),
         route: (input) =>
           Effect.sync(() => {
             held.push(input.currentHoldsThinking);

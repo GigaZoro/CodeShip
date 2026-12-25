@@ -21,6 +21,7 @@ const STALE_TEMP_PREFIXES = [
   "t3-check-changed-index-",
   "t3-check-changed-tests-",
   "t3-check-changed-objects-",
+  "t3-check-promotion-",
   "t3-patch-check-",
   "t3-cct-",
   "t3-ccs-",

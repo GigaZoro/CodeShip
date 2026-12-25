@@ -1385,7 +1385,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
             options.unmergedWork ?? { refName: null, changedFileCount: 0, unmergedCommitCount: 0 },
           ),
         ),
-      countUnmergedCommits: ({ baseRef }) =>
+      countUnmergedCommits: ({ baseRef, acceptOverlappedLanding }) =>
         baseRef === UNFETCHED_HEAD
           ? Effect.fail(
               new GitCommandError({
@@ -1395,7 +1395,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
                 detail: "bad revision",
               }),
             )
-          : Effect.succeed(baseRef === WORKTREE_HEAD ? 0 : 1),
+          : Effect.succeed(baseRef === WORKTREE_HEAD && acceptOverlappedLanding === true ? 0 : 1),
       localStatus: () =>
         Effect.succeed({
           isRepo: true,

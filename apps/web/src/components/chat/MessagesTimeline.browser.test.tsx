@@ -538,6 +538,41 @@ describe("MessagesTimeline work rows", () => {
     expect(screen.text()).not.toContain("Subagent");
   });
 
+  it("titles an untitled command the same in its row and its hover card", async () => {
+    setup();
+    const prompt = "/root/bin/run_tests.sh --all";
+    await using screen = await renderTimeline(
+      [
+        {
+          kind: "event",
+          id: "untitled-command",
+          createdAt: CREATED_AT,
+          projectedItem: v2Item("subagent", {
+            subagentId: NodeId.make("untitled-command"),
+            origin: "app_owned",
+            driver: ProviderDriverKind.make("codex"),
+            providerInstanceId: ProviderInstanceId.make("codex"),
+            childThreadId: null,
+            title: null,
+            status: "failed",
+            prompt,
+            result: null,
+            command: { command: prompt, cwd: "/repo", logPath: "/logs/test", timeoutMinutes: 5 },
+          }),
+        },
+      ],
+      { foldFinishedWork: "never" },
+    );
+    const row = screen.container.querySelector<HTMLElement>('[data-v2-item-type="subagent"]')!;
+    expect(row.textContent).toContain(prompt);
+    await userEvent.hover(row);
+    await vi.waitFor(() => {
+      const card = document.querySelector('[data-slot="tooltip-popup"]');
+      expect(card?.textContent).toContain("Background command");
+      expect(card?.textContent).toContain(prompt);
+    });
+  });
+
   it("keeps a failed delegate a delegate when it reports a command's exit", async () => {
     setup();
     const entry: Entry = {
@@ -1035,9 +1070,9 @@ describe("MessagesTimeline messages", () => {
       message(`Answer ${index}`, { role: "assistant" }, `assistant-${index}`),
     ]).flat();
 
-  /** On a slow machine the list can still owe a follow; held here, it cannot take the step back. */
+  /** On a slow machine the list can still owe a scroll to its end; a reader's wheel makes it drop that. */
   const stepUpTurnsOn = async (viewport: HTMLElement, next: HTMLElement) => {
-    using _follow = vi.spyOn(viewport, "scrollTo").mockImplementation(() => {});
+    viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: -30, bubbles: true }));
     viewport.scrollTop -= 30;
     await vi.waitFor(() => expect(next).not.toBeDisabled());
   };

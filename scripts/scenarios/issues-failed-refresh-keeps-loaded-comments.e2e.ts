@@ -134,14 +134,14 @@ test(
       (window as unknown as { armIssueRefreshFailure: () => void }).armIssueRefreshFailure();
       return null;
     });
-    await screen.getByRole("button", "Refresh issue", { exact: true }).tap();
-    const refreshing = browser.locator('button[aria-label="Refresh issue"]:disabled');
-    await refreshing.waitFor();
+    const refresh = screen.getByRole("button", "Refresh issue", { exact: true });
+    await refresh.tap();
+    await expect(refresh).toBeDisabled();
     await browser.evaluate(() => {
       (window as unknown as { releaseIssueRefresh: () => void }).releaseIssueRefresh();
       return null;
     });
-    await refreshing.waitFor({ state: "hidden" });
+    await expect(refresh).toBeEnabled();
     await screen.getByText("GitHub API rate limit exceeded.", { exact: false }).waitFor();
     await screen.getByText("Newest comment", { exact: true }).waitFor();
     const activity = 'section[aria-label^="Activity"]';

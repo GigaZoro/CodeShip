@@ -121,6 +121,7 @@ function candidate(
     acceptedContributionsLost: opts.accepted ?? 0,
     prospectiveContributionsLost: opts.prospective ?? 0,
     flexibleStartsInEpoch: opts.epochStarts ?? 0,
+    lastJobFailed: false,
     lastEntitlementStart: null,
     lastInstanceStart: null,
     lastProviderStart: null,
@@ -128,12 +129,16 @@ function candidate(
 }
 
 const driverOf = (route: AutoQuotaCandidate) => route.entitlement.driver;
-function replayStarts(initial: AutoQuotaCandidate[], count: number) {
+function replayStarts(
+  initial: AutoQuotaCandidate[],
+  count: number,
+  nameOf: (route: AutoQuotaCandidate) => string = driverOf,
+) {
   let candidates = initial;
   const starts: string[] = [];
   for (let i = 0; i < count; i++) {
     const r = chooseAutoQuotaRoute(candidates, time)!.winner;
-    starts.push(driverOf(r));
+    starts.push(nameOf(r));
     candidates = candidates.map((c) => {
       const sameEntitlement =
         c.entitlement.key === r.entitlement.key && driverOf(c) === driverOf(r);
@@ -142,7 +147,8 @@ function replayStarts(initial: AutoQuotaCandidate[], count: number) {
         facts: {
           ...c.facts,
           flexibleStartsInEpoch: c.facts.flexibleStartsInEpoch + Number(sameEntitlement),
-          lastEntitlementStart: sameEntitlement ? i : c.facts.lastEntitlementStart,
+          // Zero means never used.
+          lastEntitlementStart: sameEntitlement ? i + 1 : c.facts.lastEntitlementStart,
           lastInstanceStart:
             c.route.selection.instanceId === r.route.selection.instanceId
               ? i
@@ -164,7 +170,7 @@ describe("Auto quota routing", () => {
     const plan = candidate("b", [{ jobs: 4, resetMinutes: 45 }], { known: false });
     const unpriced = {
       ...plan,
-      route: { ...plan.route, expiringPlanResetMs: now + 45 * min },
+      route: { ...plan.route, planResetMs: now + 45 * min },
       facts: {
         ...plan.facts,
         prospectiveContributionsLost: null,
@@ -197,7 +203,7 @@ describe("Auto quota routing", () => {
           other,
           {
             ...plan,
-            route: { ...plan.route, expiringPlanResetMs: now + 45 * min },
+            route: { ...plan.route, planResetMs: now + 45 * min },
           },
         ],
         time,
@@ -381,6 +387,276 @@ describe("Auto quota routing", () => {
     );
     expect(fixed).not.toContain("a");
     expect(replayStarts(measured, 0)).toEqual([]);
+  });
+
+  it("spends a provider's accounts in reset order without changing its share against another", () => {
+    const account = (driver: string, id: string, resetHours: number, meter: Meter | null) => {
+      const c = candidate(driver, meter ? [meter] : [], { account: id });
+      return { ...c, route: { ...c.route, planResetMs: now + resetHours * hour } };
+    };
+    // Listed against their reset order.
+    const accounts = (meter: Meter | null) => [
+      account("many", "late", 150, meter),
+      account("many", "early", 36, meter),
+      account("many", "middle", 80, meter),
+      account("one", "single", 60, meter),
+    ];
+    const priced = replayStarts(accounts({ jobs: 20 }), 40, (r) => r.entitlement.key!);
+    // Each account has 20 turns, so every fourth start belongs to the single one.
+    for (let i = 4; i <= 40; i += 4)
+      expect(priced.slice(0, i).filter((key) => key === "single")).toHaveLength(i / 4);
+    const many = priced.filter((key) => key !== "single");
+    expect(many).toEqual([...Array(20).fill("early"), ...Array(10).fill("middle")]);
+    // Without readings the providers take turns, and the reset still names the account.
+    expect(replayStarts(accounts(null), 6, (r) => r.entitlement.key!)).toEqual([
+      "early",
+      "single",
+      "early",
+      "single",
+      "early",
+      "single",
+    ]);
+    expect(chooseAutoQuotaRoute(accounts(null), time)).toMatchObject({
+      reason: "provider_rotation",
+      comparisonFailure: "missing_budget",
+    });
+  });
+
+  it("compares providers by the room left across all accounts, including one it has used up", () => {
+    const first = { ...time, flexibleArrivalsPerHour: null };
+    const account = (driver: string, id: string, room: number, resetHours: number) => {
+      const c = candidate(driver, [{ jobs: room }], { account: id, known: false });
+      return {
+        ...c,
+        route: {
+          ...c.route,
+          planResetMs: now + resetHours * hour,
+          softDraining: room <= 8,
+        },
+      };
+    };
+    const single = account("one", "single", 60, 60);
+    const pick = (early: number, middle: number) =>
+      chooseAutoQuotaRoute(
+        [account("many", "early", early, 36), account("many", "middle", middle, 80), single],
+        first,
+      )!;
+    expect(pick(40, 90)).toMatchObject({
+      winner: { entitlement: { key: "early" } },
+      reason: "upcoming_reset",
+      effectiveResetAtMs: now + 36 * hour,
+      comparisonUnavailable: false,
+    });
+    // An untouched account must not make its provider look full.
+    expect(pick(20, 90).winner).toBe(single);
+    expect(pick(8, 90).winner).toBe(single);
+    expect(pick(8, 91).winner).toBe(single);
+    const alone = chooseAutoQuotaRoute(
+      [account("many", "early", 8, 36), account("many", "middle", 20, 80)],
+      first,
+    )!;
+    expect(alone.winner.entitlement.key).toBe("middle");
+    const later = candidate("many", [{ jobs: 20 }], { account: "later", prospective: 1 });
+    const held = { ...later, route: { ...later.route, planResetMs: now + 30 * hour } };
+    expect(
+      chooseAutoQuotaRoute([held, account("many", "middle", 20, 80)], first)?.winner.entitlement
+        .key,
+    ).toBe("middle");
+  });
+
+  it("counts nothing for an account at a limit, whatever its last reading said", () => {
+    const refused = candidate("many", [{ jobs: 20 }], { account: "refused" });
+    const routes = [
+      { ...refused, route: { ...refused.route, recovery: { kind: "unknown" as const } } },
+      candidate("many", [{ jobs: 20 }], { account: "open" }),
+      candidate("one", [{ jobs: 20 }]),
+    ];
+    const starts = replayStarts(routes, 8);
+    expect(starts.filter((driver) => driver === "many")).toHaveLength(4);
+    expect(chooseAutoQuotaRoute(routes.slice(0, 1), time)).toBeNull();
+  });
+
+  it("counts nothing for an account that has moved on to credits", () => {
+    const first = { ...time, flexibleArrivalsPerHour: null };
+    const room = (driver: string, id: string, jobs: number, credits = false) =>
+      candidate(driver, [{ jobs }], { account: id, known: false, credits });
+    const single = room("one", "single", 50);
+    const pick = (spent: AutoQuotaCandidate) =>
+      chooseAutoQuotaRoute([room("many", "fresh", 60), spent, single], first)!.winner;
+    const limited = room("many", "spent", 0);
+    expect(
+      pick({ ...limited, route: { ...limited.route, recovery: { kind: "unknown" as const } } }),
+    ).toBe(single);
+    // Allowing credits past the plan adds no plan allowance.
+    expect(pick(room("many", "spent", 0, true))).toBe(single);
+  });
+
+  it("does not let a session refill outrank a week that ends sooner or one nobody has read", () => {
+    const day = { ...time, expiryHorizonMs: 24 * hour };
+    const account = (driver: string, id: string, sessionMinutes: number, weekHours: number) => {
+      const c = candidate(
+        driver,
+        [
+          { jobs: 8, full: 10, resetMinutes: sessionMinutes },
+          { jobs: 60, resetMinutes: weekHours * 60 },
+        ],
+        { account: id },
+      );
+      return { ...c, route: { ...c.route, planResetMs: now + weekHours * hour } };
+    };
+    const far = account("many", "far", 60, 5 * 24);
+    const pick = (...routes: AutoQuotaCandidate[]) => {
+      const { winner, reason, effectiveResetAtMs } = chooseAutoQuotaRoute(routes, day)!;
+      return [winner.entitlement.key, reason, effectiveResetAtMs];
+    };
+    expect(pick(far, account("many", "near", 180, 36))).toEqual([
+      "near",
+      "upcoming_reset",
+      now + 36 * hour,
+    ]);
+    for (const driver of ["many", "one"])
+      expect(pick(far, account(driver, "today", 180, 20))).toEqual([
+        "today",
+        "upcoming_reset",
+        now + 20 * hour,
+      ]);
+    const idle = candidate("one", [], { account: "idle" });
+    const unread = { ...idle, route: { ...idle.route, unreadWeek: true as const } };
+    expect(pick(far, unread)).toEqual(["idle", "available_capacity", null]);
+    // Between providers a session refill still decides when no week is at stake.
+    expect(pick(far, idle)).toEqual(["far", "upcoming_reset", now + hour]);
+  });
+
+  it("lets a refill bring its provider work only while the refilling account would do that work", () => {
+    const account = (driver: string, id: string, weekHours: number, meters: Meter[]) => {
+      const c = candidate(driver, meters, { account: id });
+      return { ...c, route: { ...c.route, planResetMs: now + weekHours * hour } };
+    };
+    const session = { jobs: 8, full: 10, resetMinutes: 60 };
+    const far = account("many", "far", 120, [session, { jobs: 60, resetMinutes: 120 * 60 }]);
+    const near = account("many", "near", 36, [{ jobs: 40, resetMinutes: 36 * 60 }]);
+    const other = account("one", "other", 100, [{ jobs: 100, resetMinutes: 100 * 60 }]);
+    const share = (routes: AutoQuotaCandidate[], count: number) =>
+      Object.fromEntries(
+        Map.groupBy(
+          replayStarts(routes, count, (r) => r.entitlement.key!),
+          (key) => key,
+        )
+          .entries()
+          .map(([key, starts]) => [key, starts.length]),
+      );
+    // The week of "near" ends first, so nothing spends the refill of "far".
+    expect(share([far, near, other], 30)).toEqual({ near: 10, other: 20 });
+    // Alone, or with its own week ending first, "far" spends the refill it brings.
+    expect(share([far, other], 8)).toEqual({ far: 8 });
+    const last = account("many", "last", 150, [{ jobs: 40, resetMinutes: 150 * 60 }]);
+    expect(share([far, last, other], 8)).toEqual({ far: 8 });
+    // Its week ends together with that of "near", so it still spends that refill itself.
+    const tied = account("many", "tied", 36, [session, { jobs: 40, resetMinutes: 36 * 60 }]);
+    expect(share([tied, near, last, other], 30)).toEqual({ tied: 8, near: 6, other: 16 });
+  });
+
+  it("gives a reset priority only for what fixed work leaves over in the week", () => {
+    const day = { ...time, expiryHorizonMs: 24 * hour };
+    const other = candidate("one", [{ jobs: 90 }]);
+    const account = (jobs: number, weekHours: number, refill: "renew" | null = "renew") => {
+      const c = candidate("many", [
+        { jobs: 10, full: 10, resetMinutes: 60, fixed: 0.6, refill },
+        { jobs, resetMinutes: weekHours * 60, fixed: 0.6 },
+      ]);
+      return { ...c, route: { ...c.route, planResetMs: now + weekHours * hour } };
+    };
+    const pick = (...week: Parameters<typeof account>) =>
+      chooseAutoQuotaRoute([account(...week), other], day)!.winner.entitlement.key;
+    // Fixed work needs the whole week, so a turn spent on the session refill is taken from it.
+    expect(pick(12, 20)).toBe("one");
+    expect(pick(24, 40)).toBe("one");
+    expect(replayStarts([account(24, 40), other], 5)).toEqual(Array(5).fill("one"));
+    // The session refills in an hour, so it need not hold twenty hours of fixed work.
+    expect(pick(30, 20)).toBe("many");
+    expect(pick(30, 40)).toBe("many");
+    expect(pick(30, 20, null)).toBe("one");
+  });
+
+  it("explains a choice by the provider passed over, not by another account of the chosen one", () => {
+    const day = { ...time, expiryHorizonMs: 24 * hour };
+    const account = (driver: string, id: string, weekHours: number, meters: Meter[]) => {
+      const c = candidate(driver, meters, { account: id });
+      return { ...c, route: { ...c.route, planResetMs: now + weekHours * hour } };
+    };
+    const week = (jobs: number, hours: number) => ({ jobs, resetMinutes: hours * 60 });
+    const far = account("many", "far", 120, [
+      { jobs: 8, full: 10, resetMinutes: 60 },
+      week(60, 120),
+    ]);
+    const last = account("many", "last", 150, [week(40, 150)]);
+    const other = account("one", "other", 100, [week(30, 100)]);
+    const explain = (...routes: AutoQuotaCandidate[]) => {
+      const { winner, alternative, reason, effectiveResetAtMs } = chooseAutoQuotaRoute(
+        routes,
+        day,
+      )!;
+      return [winner, alternative]
+        .map((c) => c?.entitlement.key)
+        .concat(reason, `${effectiveResetAtMs}`);
+    };
+    // The refill decided between providers. A second account of the winner changes nothing.
+    const refill = ["far", "other", "upcoming_reset", `${now + hour}`];
+    expect(explain(far, other)).toEqual(refill);
+    expect(explain(last, far, other)).toEqual(refill);
+    // Balance chose the provider, then the week that ends first chose its account.
+    const near = account("many", "near", 60, [week(40, 60)]);
+    expect(explain(last, near, other)).toEqual([
+      "near",
+      "other",
+      "upcoming_reset",
+      `${now + 60 * hour}`,
+    ]);
+    // Accounts whose weeks end together are balanced, which is no reason to forget the provider.
+    const twin = account("many", "twin", 60, [week(50, 60)]);
+    expect(explain(near, twin, other).slice(0, 3)).toEqual(["twin", "other", "depletion_balance"]);
+    // The provider named is the one that lost to the reason given, not one ruled out before it.
+    const paid = candidate("paid", [{ jobs: 90 }], { credits: true });
+    expect(explain(paid, far, other)).toEqual(refill);
+    // With one provider the account passed over is all there is to name.
+    expect(explain(last, near).slice(0, 3)).toEqual(["near", "last", "upcoming_reset"]);
+  });
+
+  it("ignores a provider's reset order when it cannot tell what is left or what a turn costs others", () => {
+    const account = (
+      id: string,
+      resetMinutes: number,
+      meter: Meter | null,
+      facts: Partial<AutoQuotaCandidate["facts"]> = {},
+    ) => {
+      const c = candidate("many", meter ? [{ ...meter, resetMinutes }] : [], { account: id });
+      return {
+        ...c,
+        route: { ...c.route, planResetMs: now + resetMinutes * min },
+        facts: { ...c.facts, ...facts },
+      };
+    };
+    const winner = (...routes: AutoQuotaCandidate[]) =>
+      chooseAutoQuotaRoute(routes, time)!.winner.entitlement.key;
+    const day = 24 * 60;
+    // Work is still running on the unread account, so its balance is anyone's guess.
+    const busy = account("busy", 2 * day, null, { knownChargePath: false });
+    expect(winner(busy, account("idle", 5 * day, { jobs: 20 }))).toBe("idle");
+    // A turn whose effect on accepted work is unknown goes to the account used least recently.
+    const unknown = { acceptedContributionsLost: null };
+    expect(
+      winner(
+        account("recent", 2 * day, { jobs: 20 }, { ...unknown, lastEntitlementStart: 2 }),
+        account("rested", 5 * day, { jobs: 20 }, { ...unknown, lastEntitlementStart: 1 }),
+      ),
+    ).toBe("rested");
+    // The charge would land after the first reset, so only the second allowance can still be used.
+    expect(
+      winner(
+        account("too-late", 45, { jobs: 20, delay: 50 * min }),
+        account("in-time", 55, { jobs: 20 }),
+      ),
+    ).toBe("in-time");
   });
 
   it("prefers measured room to unread accounts and respects accepted work and funding", () => {

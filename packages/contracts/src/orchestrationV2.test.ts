@@ -157,6 +157,19 @@ describe("Auto receipts on mixed-version connections", () => {
         expect(legacy(encoded)).toEqual({ autoRoute, autoRouteRefusals: [receipt] });
       }
     }
+    const refused = appendAutoRouteRefusal({}, readStored(run).autoRoute!, now);
+    const encoded = Schema.encodeSync(wire)(readStored({ ...run, autoRouteRefusals: refused }));
+    expect(legacy(encoded).autoRouteRefusals).toEqual([receipt]);
+  });
+
+  it("keeps when an account refused, and reads refusals from before that was recorded", () => {
+    const decision = readStored(run).autoRoute!;
+    const later = DateTime.add(now, { minutes: 4 });
+    const refused = appendAutoRouteRefusal(readStored(run), decision, later);
+    expect(refused).toEqual([receipt, { ...receipt, refusedAt: "2026-04-20T00:04:00.000Z" }]);
+    const stored = readStored({ ...run, autoRouteRefusals: refused });
+    expect(stored.autoRouteRefusals).toEqual(refused);
+    expect(read(Schema.encodeSync(wire)(stored)).autoRouteRefusals).toEqual(refused);
   });
 
   it("drops only unreadable Auto evidence on the wire and rejects it in execution storage", () => {
@@ -183,9 +196,9 @@ describe("Auto receipts on mixed-version connections", () => {
     const fromPeer = read({ ...run, autoRouteRefusals });
     expect(fromPeer.autoRoute).toEqual(receipt);
     expect(fromPeer.autoRouteRefusals).toEqual(autoRouteRefusals.slice(1));
-    expect(appendAutoRouteRefusal(stored, stored.autoRoute!)).toEqual([
+    expect(appendAutoRouteRefusal(stored, stored.autoRoute!, now)).toEqual([
       ...autoRouteRefusals.slice(2),
-      receipt,
+      { ...receipt, refusedAt: DateTime.formatIso(now) },
     ]);
   });
 });

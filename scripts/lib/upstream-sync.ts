@@ -340,7 +340,7 @@ function importingFiles(
     "--no-line-number",
     "--no-column",
     "-E",
-    "[\"'`](\\.\\.?/|~/|@t3tools/)",
+    "[\"'`](\\.\\.?/|~/|@t3tools/)|dirname, *[\"'`]",
     commit,
     "--",
     ...IMPORTING_CODE,

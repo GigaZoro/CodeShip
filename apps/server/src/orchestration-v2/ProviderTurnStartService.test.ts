@@ -6512,8 +6512,11 @@ effectIt.effect.each([
   (row) =>
     Effect.gen(function* () {
       const local = row.tag ? { _tag: row.tag } : new Error("transport disconnected");
+      // The search for another account can wait on other Auto starts.
       const retryAuto = vi.fn(() =>
-        Effect.fail(new QuotaRouteUnavailable({ message: "No alternative" })),
+        TestClock.adjust("1 minute").pipe(
+          Effect.andThen(Effect.fail(new QuotaRouteUnavailable({ message: "No alternative" }))),
+        ),
       );
       const harness = makeLocalCommandHarness({
         text: "Continue",
@@ -6521,10 +6524,11 @@ effectIt.effect.each([
         ...(row.step === "open" ? { openFailure: local } : { ensureThreadFailure: local }),
       });
       const decision = routeThroughAuto(harness, ProviderDriverKind.make("codex"), "interactive");
+      const refusedAt = DateTime.formatIso(yield* DateTime.now);
       yield* harness.start;
       expect(retryAuto).toHaveBeenCalledTimes(row.known ? 1 : 0);
       expect(harness.projection().runs.at(-1)?.autoRouteRefusals).toEqual(
-        row.known ? [decision] : undefined,
+        row.known ? [{ ...decision, refusedAt }] : undefined,
       );
       expect(harness.startTurn).not.toHaveBeenCalled();
     }),

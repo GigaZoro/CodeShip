@@ -1,5 +1,8 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
+// Loads the module graph before the tests' time limit starts. Each test imports it again after a reset.
+import "./useTheme";
+
 vi.mock("react", async (importOriginal) => {
   const actual = await importOriginal<typeof import("react")>();
   return {

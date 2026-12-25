@@ -45,7 +45,7 @@ const AUTO_ROUTE_REASONS = {
   independent_review: msg("Chooses a different provider for independent review"),
   workflow_required: msg("Preserves allowance for required workflow rounds"),
   workflow_headroom: msg("Preserves allowance for cross-provider work"),
-  available_capacity: msg("Has room for this turn"),
+  available_capacity: msg("Checks an account whose weekly allowance has reset"),
   upcoming_reset: msg("Uses allowance before it resets"),
   depletion_balance: msg("Balances allowance across providers"),
   provider_rotation: msg("Rotates across available providers"),

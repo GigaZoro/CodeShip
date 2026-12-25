@@ -668,9 +668,14 @@ unshipped work does not slip out of view. The base branch is the one the
 worktree's branch was cut from, usually the default branch. Commits count as
 merged once they or the same changes reach the base branch, for example by
 cherry-pick or a rebase shipped from another worktree, or the branch's pull
-request merges into it. When Git cannot read the worktree, settling says its work
-could not be checked, and automatic settlement leaves the thread active until a
-later check succeeds.
+request merges into it. When each commit arrived on its own and unchanged, later edits,
+moves or deletions on the base branch do not undo that. A commit that `git revert`
+took back there counts as unmerged until it lands there again, even when the
+revert came from the thread's own branch. Commits that were squashed, or changed
+to resolve a conflict, can count as unmerged once the base branch changes the
+same lines.
+When Git cannot read the worktree, settling says its work could not be checked,
+and automatic settlement leaves the thread active until a later check succeeds.
 
 When a worktree folder disappears, CodeShip checks the thread's recorded commit,
 saved pointers, and local and remote branch tips. Deleting a branch does not prove
@@ -851,7 +856,11 @@ the provider reports no reset time, because nothing continues the turn on its ow
 Queued messages stay saved while the limit blocks the thread. They run after
 the continuation finishes. If a turn did some work and the provider gave no
 reset time, there is no automatic continuation. With account switching enabled,
-queued messages can start on another available account.
+queued messages can start on another available account. While the stopped turn is
+due to continue by itself, messages from other threads, scheduled tasks and
+finished commands wait for it whichever account they use. A message you type
+starts at once, unless it would use the limited account and other messages are
+already waiting. Then it joins the line.
 
 When the provider reports a reset time, choose **Resume at reset** to schedule a
 continuation. You can cancel it from the thread. When the limit holds only one model,
@@ -881,7 +890,7 @@ separately under **When a thread hits a usage limit**: **Do nothing** keeps the
 agent stopped; **Resume when the limit resets** also continues it. Providers without
 a reset time offer manual retry and the normal snooze choices.
 
-With two or more accounts for one provider, choose **Switch to another account,
+With two or more accounts, of one provider or of several, choose **Switch to another account,
 else resume when the limit resets** in **Settings → Threads → When a thread hits
 a usage limit**. Arrange the tie-break account order in **Settings → Providers & models**. When
 an account stops a turn on a limit with a reset time, or Claude holds the turn
@@ -905,7 +914,21 @@ another model, or a newer usage check, does not. Agent launches (`t3_thread_laun
 in the app is not refused. Used-up usage windows still block until the last of them
 resets. A used-up window that reports no reset blocks for at most the same hold, counted
 from when CodeShip first saw it used up. A Codex account that Codex says may not be used now
-is skipped, even while its meters show room, until its fullest usage window resets. If none is free, the thread waits as above, and moves to the first
+is skipped, even while its meters show room, until its fullest usage window resets.
+
+When every account of the thread's provider is out of usage, the thread continues on another
+provider's account with plan usage left, on that provider's model for the same kind of work, and
+so does a message you send to a stopped thread. This holds for a thread you started on a named
+account as well as an **Auto** one. It never spends another provider's prepaid credits for a thread
+that names its account, and delegated threads keep the provider they were given. A scheduled run
+whose task saves fallback models moves only to those, and once it has done work it stays on its
+provider. The model picker shows where the thread runs now; pick another account there to move it
+again.
+
+A thread moves by itself only to an account whose plan CodeShip can confirm for the thread's folder.
+When it cannot confirm one, the thread waits, and its notice says so.
+
+If no account is free, the thread waits as above, and moves to the first
 account that gets usage back unless you stop it, snooze it or cancel its auto-resume; a thread
 hidden by **Hide limited threads until the limit resets** moves too, with or without
 **Resume when the limit resets**, and shows again. It moves when that account's last
@@ -954,12 +977,14 @@ model each provider offers at extra-high effort: Gemini Neon on Antigravity, Cla
 on Claude and GPT Astra on Codex. Other providers can participate with an eligible model
 from their own catalog. Naming a model or effort keeps that requirement.
 
-Auto reads the usage left and reset times of each account. It spends allowance that
-resets soonest first, so usage does not expire unused, and balances new work so providers
-run out together. In the last 24 hours before a weekly reset, even a partial reading
-can give that subscription priority. It keeps room for required workflow participants. With too little usage
-data to compare providers, it rotates through the eligible ones. The composer shows
-**Auto**, and **Auto · model** once Auto has chosen. The conversation shows the reason
+Auto reads the usage left and reset times of each account. If you have several accounts with
+one provider, it spends the one whose weekly allowance resets soonest first, so usage does
+not expire unused. Between providers, it balances new work by the usage left across all
+their accounts, so they run out together. In the last 24 hours before a weekly reset, that
+subscription comes before other providers too, even with a partial reading. If an account's week
+reset while it was idle, it gets the next chat after that so that Auto can see the new week. Auto
+keeps room for required workflow participants. With too little usage data to compare providers, it
+rotates through the eligible ones. The composer shows **Auto**, and **Auto · model** once Auto has chosen. The conversation shows the reason
 for the choice and, when a reset affected it, the reset time. The thread keeps its
 provider for follow-ups; once it has run, it moves only for a usage limit, a hard
 failure or an MCP sign-in. A Claude thread with [saved

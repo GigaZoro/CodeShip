@@ -942,7 +942,7 @@ describe("ProviderInstanceRegistry — multi-instance codex slice", () => {
         "other-login",
       );
       expect(snapshot.status).toBe("ready");
-      expect(snapshot.expectedRateWindows).toEqual(["five_hour", "seven_day"]);
+      expect(snapshot.expectedRateWindows).toEqual(["seven_day"]);
       expect(snapshot.usageLimits?.unavailable?.reason).toBe("probeFailed");
       const weeklyReset = DateTime.makeUnsafe(snapshot.checkedAt).pipe(
         DateTime.add({ days: 7 }),

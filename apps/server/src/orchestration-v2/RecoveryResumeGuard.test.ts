@@ -5552,6 +5552,39 @@ describe("Orchestrator recovery guards end-to-end", () => {
         }),
       );
 
+      it.effect("still skips and settles it when main took its commit and later changed it", () =>
+        Effect.gen(function* () {
+          const harness = yield* gateHarness("stale-overlapped-landing");
+          yield* Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const fileSystem = yield* FileSystem.FileSystem;
+            const path = yield* Path.Path;
+            const { checkout, worktree, commit, git } = yield* gitWorktree();
+            yield* commit(worktree, "fix.txt", T0_S - 60);
+            yield* commit(checkout, "other.txt", T0_S - 60);
+            yield* git(checkout, ["cherry-pick", "feature/gate"]);
+            yield* fileSystem.writeFileString(path.join(checkout, "fix.txt"), "changed later\n");
+            yield* git(checkout, ["commit", "-q", "-am", "change it"]);
+            yield* git(checkout, ["push", "-q", "origin", "main"]);
+            const run = yield* stoppedRun({
+              threadId,
+              worktreePath: worktree,
+              branch: "feature/gate",
+              scheduledTaskId: taskId,
+            });
+            yield* overtake();
+            yield* orchestrator.dispatch(
+              resumeCommand("network recovery", threadId, run.id, "overlapped-landing"),
+            );
+            assert.deepEqual(yield* outcome(yield* cliStartsFor(harness.turns, threadId)), {
+              settled: "agent_started_complete",
+              skipped: true,
+              cliStarts: 0,
+            });
+          }).pipe(Effect.provide(harness.layer), Effect.scoped);
+        }),
+      );
+
       it.effect("still skips and settles it when no worktree holds work", () =>
         Effect.gen(function* () {
           const harness = yield* gateHarness("stale-clean");

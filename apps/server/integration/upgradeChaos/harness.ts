@@ -18,12 +18,19 @@ import {
   DESKTOP_UPDATE_RESUME_THREADS_MARKER_FILE,
 } from "@t3tools/contracts/desktopBootstrap";
 import { isProcessAlive } from "@t3tools/shared/processProbe";
+import {
+  PROCESS_START_TIME_TIMEOUT_MS,
+  processStartedBeforeRecord,
+  processStartTimeCommand,
+} from "@t3tools/shared/processStartTime";
 import { readFinishedLines } from "@t3tools/shared/testing/finishedLines";
 
 import { STATE_DB_FILENAME } from "../../src/config.ts";
 import { restartContinuationEffectId } from "../../src/orchestration-v2/EffectOutbox.ts";
 import { CHAOS_INSTANCE_ID, CHAOS_MODEL_ID } from "./protocol.ts";
 
+// oxlint-disable-next-line t3code/no-global-process-runtime -- This harness has no Effect runtime.
+const PLATFORM = process.platform;
 const SERVER_BIN = NodeURL.fileURLToPath(new URL("../../src/bin.ts", import.meta.url));
 const AGENT_SCRIPT = NodeURL.fileURLToPath(new URL("./fakeProviderAgent.ts", import.meta.url));
 const NEXT_VERSION_PRELOAD = new URL("./nextVersion.ts", import.meta.url).href;
@@ -46,7 +53,8 @@ const PROVIDER_HOME_VARIABLES = [
 const AMBIENT_LOGIN_VARIABLES = ["CLAUDE_CODE_OAUTH_TOKEN", "T3CODE_HOME", "T3CODE_AUTH_TOKEN"];
 
 export interface AgentEvent {
-  readonly pid: number;
+  /** One agent process. Its pid cannot tell it apart: a later process can get the same one. */
+  readonly agentId: string;
   readonly event: string;
   readonly sessionId?: string;
   readonly text?: string;
@@ -57,8 +65,14 @@ export interface AgentEvent {
   readonly cwd?: string;
 }
 
-export interface WireCapture {
+/** An event as the agent wrote it. Only the harness sees the pid, and only to signal the process. */
+interface RecordedAgentEvent extends AgentEvent {
   readonly pid: number;
+  /** When the agent wrote it, in epoch milliseconds. */
+  readonly at: number;
+}
+
+export interface WireCapture {
   readonly sessionId: string;
   readonly kind: "session/_meta" | "tools/list";
   readonly bytes: string;
@@ -93,7 +107,7 @@ export interface ChaosEnvironment extends AsyncDisposable {
   readonly worktreesDir: string;
   startServer(version: ServerVersion): Promise<ChaosServer>;
   /** SIGKILLs a fake agent while the server lives on. */
-  killAgent(pid: number): void;
+  killAgent(agentId: string): void;
   startThread(message: string): Promise<StartedThread>;
   showThread(threadId: string): Promise<ThreadState>;
   /**
@@ -175,6 +189,53 @@ async function waitForExit(pids: ReadonlyArray<number>): Promise<void> {
   }
 }
 
+/** What the system prints for the start time of a process, or undefined when it names none. */
+function processStartTime(pid: number): Promise<string | undefined> {
+  const { command, args, env } = processStartTimeCommand(pid, PLATFORM, process.env);
+  return new Promise((resolve) => {
+    NodeChildProcess.execFile(
+      command,
+      args,
+      { env: { ...process.env, ...env }, timeout: PROCESS_START_TIME_TIMEOUT_MS },
+      (error, stdout) => resolve(error === null ? stdout : undefined),
+    );
+  });
+}
+
+/**
+ * The pids of agents that still run. A pid belongs to the last agent that wrote with it, so an
+ * earlier agent's exit never hides a live one. An agent can also end without recording an exit, so
+ * its pid counts only while the process that has it started before the agent's last event.
+ */
+export async function liveAgentPids(
+  recorded: ReadonlyArray<RecordedAgentEvent>,
+  killed: Pick<ReadonlySet<string>, "has">,
+): Promise<ReadonlyArray<number>> {
+  const ended = new Set(recorded.filter((e) => e.event === "exit").map((e) => e.agentId));
+  const lastEvents = new Map(recorded.map((event) => [event.pid, event]));
+  const live = await Promise.all(
+    [...lastEvents.values()]
+      .filter((e) => !ended.has(e.agentId) && !killed.has(e.agentId) && isProcessAlive(e.pid))
+      .map(async ({ pid, at }) => {
+        const started = await processStartTime(pid);
+        // When its start time cannot be looked up it may be a stranger, so it is not reported.
+        return started !== undefined && processStartedBeforeRecord(started, at, PLATFORM)
+          ? [pid]
+          : [];
+      }),
+  );
+  return live.flat();
+}
+
+/** Kills a process that may end first: an agent exits by itself once its server is gone. */
+export function killIfRunning(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== "ESRCH") throw cause;
+  }
+}
+
 export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
   const root = NodeFS.realpathSync(NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-chaos-")));
   const baseDir = NodePath.join(root, "home");
@@ -208,8 +269,8 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
   const servers = new Map<NodeChildProcess.ChildProcess, Promise<void>>();
   const eventsFile = NodePath.join(agentDir, "events.ndjson");
   const wireFile = NodePath.join(agentDir, "wire.ndjson");
-  const events = () => readNdjson<AgentEvent>(eventsFile);
-  const killedAgents = new Set<number>();
+  const events = () => readNdjson<RecordedAgentEvent>(eventsFile);
+  const killedAgents = new Map<string, number>();
   // Each part is cut on its own, so long prompts never push the server log out of a report.
   const tail = () => {
     const log = NodeFS.existsSync(serverLog) ? NodeFS.readFileSync(serverLog, "utf8") : "";
@@ -225,6 +286,8 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
     NodePath.join(stateDir, "settings.json"),
     JSON.stringify(
       {
+        // A host short of memory would hold the child tasks and resumed turns these tests wait for.
+        automatedStartMemoryGuard: { enabled: false },
         providerInstances: {
           // The default instances would probe the real CLIs on every start.
           codex: { driver: "codex", enabled: false },
@@ -246,7 +309,15 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
     ),
   );
 
+  const runtimeState = NodePath.join(stateDir, "server-runtime.json");
+  const serverOwnerId = () =>
+    NodeFS.existsSync(runtimeState)
+      ? (JSON.parse(NodeFS.readFileSync(runtimeState, "utf8")) as { ownerId?: string }).ownerId
+      : undefined;
+
   const startServer = async (version: ServerVersion): Promise<ChaosServer> => {
+    // A killed server leaves its record behind, and this one can get the same pid.
+    const previousOwnerId = serverOwnerId();
     const log = NodeFS.openSync(serverLog, "a");
     const child = NodeChildProcess.spawn(
       process.execPath,
@@ -271,16 +342,14 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
       }),
     );
     servers.set(child, exited);
-    const runtimeState = NodePath.join(stateDir, "server-runtime.json");
     await waitUntil(
       stateDir,
       "the server to start",
       () => {
         if (child.exitCode !== null || child.signalCode !== null)
           throw new Error(`The server exited early.\n${tail()}`);
-        if (!NodeFS.existsSync(runtimeState)) return undefined;
-        const state = JSON.parse(NodeFS.readFileSync(runtimeState, "utf8")) as { pid?: number };
-        return state.pid === child.pid ? true : undefined;
+        const ownerId = serverOwnerId();
+        return ownerId !== undefined && ownerId !== previousOwnerId ? true : undefined;
       },
       SERVER_READY_MS,
       tail,
@@ -329,8 +398,9 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
     workspace,
     worktreesDir: NodePath.join(baseDir, "worktrees"),
     startServer,
-    killAgent: (pid) => {
-      killedAgents.add(pid);
+    killAgent: (agentId) => {
+      const { pid } = events().find((event) => event.agentId === agentId)!;
+      killedAgents.set(agentId, pid);
       process.kill(pid, "SIGKILL");
     },
     startThread: async (message) => {
@@ -388,15 +458,10 @@ export async function makeChaosEnvironment(): Promise<ChaosEnvironment> {
         return exited;
       });
       await Promise.all(exits);
-      // Agents a planned update detached from the server live on. Only an agent that never
-      // recorded its exit can still be one, so the reused pid of an ended agent is never killed.
-      const recorded = events();
-      const ended = new Set(recorded.filter((event) => event.event === "exit").map((e) => e.pid));
-      const live = [...new Set(recorded.map((event) => event.pid))].filter(
-        (pid) => !ended.has(pid) && !killedAgents.has(pid) && isProcessAlive(pid),
-      );
-      for (const pid of live) process.kill(pid, "SIGKILL");
-      await waitForExit([...live, ...killedAgents]);
+      // Agents a planned update detached from the server live on.
+      const live = await liveAgentPids(events(), killedAgents);
+      for (const pid of live) killIfRunning(pid);
+      await waitForExit([...live, ...killedAgents.values()]);
       const artifacts = process.env.T3CODE_UPGRADE_CHAOS_ARTIFACTS;
       if (artifacts) {
         for (const kept of [serverLog, agentDir].filter((path) => NodeFS.existsSync(path))) {

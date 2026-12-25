@@ -9,6 +9,7 @@ import {
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 
+import { summarizeSubagentStatuses } from "./subagentDisplay.ts";
 import { deriveThreadTurnSubagents, resolveSubagentPillSegment } from "./threadSubagents.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
@@ -232,7 +233,7 @@ describe("deriveThreadTurnSubagents", () => {
       ],
     });
 
-    expect(resolveSubagentPillSegment(turn)?.label).toBe("2 done");
+    expect(resolveSubagentPillSegment(turn)?.label).toBe("1 done · 1 failed");
   });
 
   it("drops finished agents from the pill once a later turn ran without any", () => {
@@ -294,18 +295,6 @@ describe("deriveThreadTurnSubagents", () => {
     expect(resolveSubagentPillSegment(turn)?.label).toBe("1 done");
   });
 
-  it("counts only terminal agents as done while a held agent remains", () => {
-    const turn = deriveThreadTurnSubagents({
-      runs: [finishedRun],
-      subagents: [
-        subagent({ id: "a", status: "completed" }),
-        subagent({ id: "b", status: "idle" }),
-      ],
-    });
-
-    expect(resolveSubagentPillSegment(turn)?.label).toBe("1 done");
-  });
-
   it("counts idle as neither working nor done", () => {
     const turn = deriveThreadTurnSubagents({
       runs: [activeRun],
@@ -317,9 +306,8 @@ describe("deriveThreadTurnSubagents", () => {
     });
 
     expect(turn?.liveCount).toBe(0);
-    expect(turn?.settledCount).toBe(2);
     expect(turn?.subagents).toHaveLength(3);
-    expect(resolveSubagentPillSegment(turn)?.label).toBe("2 done");
+    expect(resolveSubagentPillSegment(turn)?.label).toBe("1 done · 1 failed · 1 idle");
   });
 
   it("keeps settled workflows reachable without counting idle agents as done", () => {
@@ -339,8 +327,30 @@ describe("deriveThreadTurnSubagents", () => {
     expect(turn?.subagents.map((entry) => entry.id)).toEqual(["idle", "workflow"]);
     expect(resolveSubagentPillSegment(turn)).toEqual({
       kind: "agents",
-      label: "1 done",
-      accessibilityLabel: "1 agent done",
+      label: "1 done · 1 idle",
+      accessibilityLabel: "1 done · 1 idle",
+    });
+  });
+
+  it("counts finished commands by how they ended, as their group header does", () => {
+    const turn = deriveThreadTurnSubagents({
+      runs: [finishedRun],
+      subagents: (["failed", "completed", "failed"] as const).map((status, index) =>
+        subagent({
+          id: `command-${index}`,
+          status,
+          childThreadId: null,
+          command: { command: "vp test run", cwd: "/repo", logPath: "/logs", timeoutMinutes: 5 },
+        }),
+      ),
+    });
+    const header = summarizeSubagentStatuses(turn!.subagents.map(({ status }) => status));
+
+    expect(header).toBe("1 done · 2 failed");
+    expect(resolveSubagentPillSegment(turn)).toEqual({
+      kind: "commands",
+      label: header,
+      accessibilityLabel: header,
     });
   });
 
@@ -360,19 +370,9 @@ describe("deriveThreadTurnSubagents", () => {
         }),
       );
 
-    expect(pill("failed", command, command)).toEqual({
-      kind: "commands",
-      label: "2 done",
-      accessibilityLabel: "2 commands done",
-    });
-    expect(pill("failed", command, {})).toMatchObject({
-      kind: "tasks",
-      accessibilityLabel: "2 tasks done",
-    });
-    expect(pill("failed", {}, {})).toMatchObject({
-      kind: "agents",
-      accessibilityLabel: "2 agents done",
-    });
+    expect(pill("failed", command, command)?.kind).toBe("commands");
+    expect(pill("failed", command, {})?.kind).toBe("tasks");
+    expect(pill("failed", {}, {})?.kind).toBe("agents");
     expect(pill("running", command, command)?.accessibilityLabel).toBe("1 of 2 commands running");
     expect(pill("running", command, {})?.accessibilityLabel).toBe("1 of 2 tasks running");
     expect(pill("running", {}, {})?.accessibilityLabel).toBe("1 of 2 agents working");

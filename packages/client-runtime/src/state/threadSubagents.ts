@@ -1,11 +1,10 @@
-import { tn } from "@t3tools/shared/i18n";
-import { msg, t } from "@t3tools/shared/i18n";
+import { t, tn } from "@t3tools/shared/i18n";
 import * as DateTime from "effect/DateTime";
 import type { OrchestrationV2Subagent, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import { copySorted } from "@t3tools/shared/Array";
 
-import { taskGroupKind, type TaskGroupKind } from "./subagentDisplay.ts";
-import { isActiveSubagentStatus, isTerminalSubagentStatus } from "./subagentRuntime.ts";
+import { summarizeSubagentStatuses, taskGroupKind, type TaskGroupKind } from "./subagentDisplay.ts";
+import { isActiveSubagentStatus } from "./subagentRuntime.ts";
 import { resolveActiveThreadRun } from "./threadWorkflows.ts";
 
 type Projection = OrchestrationV2ThreadProjection;
@@ -19,7 +18,6 @@ export interface ThreadTurnSubagents {
   readonly latestTurn: boolean;
   readonly subagents: ReadonlyArray<Subagent>;
   readonly liveCount: number;
-  readonly settledCount: number;
 }
 
 export interface SubagentPillSegment {
@@ -78,19 +76,12 @@ export function deriveThreadTurnSubagents(
   );
   if (subagents.length === 0) return null;
 
-  let liveCount = 0;
-  let settledCount = 0;
-  for (const subagent of subagents) {
-    if (isActiveSubagentStatus(subagent.status)) liveCount += 1;
-    else if (isTerminalSubagentStatus(subagent.status)) settledCount += 1;
-  }
   return {
     runId,
     turnActive: activeRun !== null,
     latestTurn: runId === null || latestStartedRun === null || runId === latestStartedRun.id,
     subagents,
-    liveCount,
-    settledCount,
+    liveCount: subagents.filter(({ status }) => isActiveSubagentStatus(status)).length,
   };
 }
 
@@ -108,17 +99,6 @@ function workingLabel(kind: TaskGroupKind, live: number, total: number): string 
       return tn(total, "{live} of {count} task running", "{live} of {count} tasks running", {
         live,
       });
-  }
-}
-
-function settledLabel(kind: TaskGroupKind, count: number): string {
-  switch (kind) {
-    case "agents":
-      return tn(count, "{count} agent done", "{count} agents done");
-    case "commands":
-      return tn(count, "{count} command done", "{count} commands done");
-    case "tasks":
-      return tn(count, "{count} task done", "{count} tasks done");
   }
 }
 
@@ -145,9 +125,9 @@ export function resolveSubagentPillSegment(
       accessibilityLabel: workingLabel(kind, turn.liveCount, total),
     };
   }
-  return {
-    kind,
-    label: resolve(msg("{count} done"), { count: turn.settledCount }),
-    accessibilityLabel: settledLabel(kind, turn.settledCount),
-  };
+  const summary = summarizeSubagentStatuses(
+    turn.subagents.map(({ status }) => status),
+    resolve,
+  );
+  return { kind, label: summary, accessibilityLabel: summary };
 }

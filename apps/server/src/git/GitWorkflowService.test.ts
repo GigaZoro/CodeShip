@@ -14,6 +14,8 @@ import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { settleRefusals } from "../mcp/settleGate.ts";
+import * as RepoWorktreeCapacity from "../peer/RepoWorktreeCapacity.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { observeWorkspaceStarts } from "../workspace/workspaceLease.ts";
 import * as GitManager from "./GitManager.ts";
@@ -526,6 +528,62 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("GitWorkflowServi
         0,
       );
     }).pipe(Effect.provide(layerUnmergedWork()), Effect.scoped),
+  );
+
+  it.effect.each([
+    ["landed, then overlapped", null],
+    ["reformatted, then overlapped", RepoWorktreeCapacity.UNMERGED],
+    ["landed and overlapped, with an unlanded commit", RepoWorktreeCapacity.UNMERGED],
+    ["landed, then reverted", RepoWorktreeCapacity.UNMERGED],
+  ] as const)("a rebased landing that main %s gives the slot reason %s", ([state, reason]) =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const { root, cwd, git, change, workflow } = yield* unmergedWorkRepo;
+      const identity = ["-c", "user.email=t@t", "-c", "user.name=t"];
+      const write = (contents: string) =>
+        fileSystem
+          .writeFileString(`${cwd}/code.py`, contents)
+          .pipe(
+            Effect.andThen(git(cwd, ["add", "code.py"])),
+            Effect.andThen(git(cwd, [...identity, "commit", "-m", "code"])),
+          );
+      yield* write("return 1\n");
+      yield* git(cwd, ["switch", "-c", "t3/feature"]);
+      yield* write("  return 2\n");
+      yield* git(cwd, ["switch", "main"]);
+      yield* change("other");
+      if (state.startsWith("reformatted")) yield* write("return 2\n");
+      else yield* git(cwd, [...identity, "cherry-pick", "t3/feature"]);
+      if (state === "landed, then reverted")
+        yield* git(cwd, [...identity, "revert", "--no-edit", "HEAD"]);
+      else yield* write("return 3\n");
+      const origin = `${root}/origin.git`;
+      yield* git(cwd, ["init", "--bare", "-b", "main", origin]);
+      yield* git(cwd, ["remote", "add", "origin", origin]);
+      yield* git(cwd, ["push", "origin", "main"]);
+      yield* git(cwd, ["switch", "t3/feature"]);
+      if (state.endsWith("unlanded commit")) yield* change("unlanded");
+      const capacity = yield* RepoWorktreeCapacity.RepoWorktreeCapacity;
+
+      const slot = yield* capacity.read({
+        threadId: ThreadId.make("landed"),
+        cwd,
+        revision: "1",
+      });
+      const refusals = settleRefusals({
+        codeOutcome: false,
+        unmergedWork: yield* workflow.unmergedWork({ cwd }),
+        receipts: [],
+      });
+
+      assert.deepEqual(
+        { slot, refused: refusals.length > 0 },
+        { slot: reason, refused: reason !== null },
+      );
+    }).pipe(
+      Effect.provide(RepoWorktreeCapacity.layer.pipe(Layer.provideMerge(layerUnmergedWork()))),
+      Effect.scoped,
+    ),
   );
 
   it.effect("reads a checkout with changed files for a slot check without a remote", () =>

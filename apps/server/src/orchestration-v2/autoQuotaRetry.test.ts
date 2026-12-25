@@ -14,6 +14,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vite-plus/test";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -233,7 +234,8 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
             ids,
             adapters: registry,
             routes: {
-              withAdmission: (effect) => effect,
+              // Another Auto start can hold the permit after the account refused.
+              withAdmission: (effect) => TestClock.adjust("1 minute").pipe(Effect.andThen(effect)),
               select: (request) => {
                 assert.notEqual(
                   scenario,
@@ -310,6 +312,8 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
             ],
           });
         }
+        yield* TestClock.adjust("3 minutes");
+        const refusedAt = yield* DateTime.now;
         const accepted = scenario === "starting" || scenario === "running" || rebindFirst;
         if (racesAcceptance) {
           const commandId = CommandId.make(`downstream-${scenario}`);
@@ -420,7 +424,9 @@ it.layer(runtime)("pre-prompt Auto refusals", (it) => {
         assert.equal(actor?.type === "subagent" ? actor.providerInstanceId : null, second);
         assert.equal(starts[0]?.total, 1);
         assert.equal(routed.id, run.id);
-        assert.deepEqual(routed.autoRouteRefusals, [decision]);
+        assert.deepEqual(routed.autoRouteRefusals, [
+          { ...decision, refusedAt: DateTime.formatIso(refusedAt) },
+        ]);
         assert.deepEqual(routed.autoRoute, replacement);
         assert.equal(after.thread.providerInstanceId, status === "starting" ? second : first);
         assert.equal(after.thread.title, "Renamed during provider start");
