@@ -1,15 +1,12 @@
-import { ChevronLeftIcon, ChevronRightIcon, NotebookTextIcon } from "lucide-react";
-import { useState } from "react";
+import { NotebookTextIcon } from "lucide-react";
+import { lazy, Suspense, useState } from "react";
 import { t } from "~/i18n";
 
-import releaseNotes from "virtual:release-notes";
-import ChatMarkdown from "./ChatMarkdown";
 import { Button } from "./ui/button";
 import {
   Dialog,
   DialogCreateHandle,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogPanel,
   DialogPopup,
@@ -17,20 +14,15 @@ import {
   DialogTrigger,
 } from "./ui/dialog";
 import { Input } from "./ui/input";
+import { Spinner } from "./ui/spinner";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "./ui/tooltip";
 
-const ENTRIES_PER_PAGE = 10;
+// The history is every note the app ever shipped, and most visits never open it.
+const ReleaseNotesHistory = lazy(() => import("./ReleaseNotesHistory"));
 
-function ReleaseNotesHistory() {
-  const [entries] = useState(() => releaseNotes.trim().split(/(?=^## )/m));
+function ReleaseNotes() {
   const [query, setQuery] = useState("");
-  const [page, setPage] = useState(0);
   const search = query.trim().toLowerCase();
-  const matches = search
-    ? entries.filter((entry) => entry.toLowerCase().includes(search))
-    : entries;
-  const pages = Math.ceil(matches.length / ENTRIES_PER_PAGE);
-  const offset = page * ENTRIES_PER_PAGE;
   return (
     <>
       <DialogHeader>
@@ -43,64 +35,18 @@ function ReleaseNotesHistory() {
           aria-label={t("Search release notes")}
           placeholder={t("Search release notes")}
           value={query}
-          onChange={(event) => {
-            setQuery(event.target.value);
-            setPage(0);
-          }}
+          onChange={(event) => setQuery(event.target.value)}
         />
       </DialogHeader>
-      <DialogPanel key={`${page}:${search}`}>
-        {matches.length > 0 ? (
-          <div className="divide-y divide-border">
-            {matches.slice(offset, offset + ENTRIES_PER_PAGE).map((entry) => {
-              const date = /^## (\d{4}-\d{2}-\d{2}) — /.exec(entry);
-              return (
-                <article key={entry} className="grid gap-1 py-4 first:pt-0 last:pb-0">
-                  {date ? (
-                    <time dateTime={date[1]} className="text-xs tabular-nums text-muted-foreground">
-                      {date[1]}
-                    </time>
-                  ) : null}
-                  <ChatMarkdown
-                    text={date ? `## ${entry.slice(date[0].length)}` : entry}
-                    cwd={undefined}
-                    parseRawHtml={false}
-                  />
-                </article>
-              );
-            })}
-          </div>
-        ) : (
-          <p role="status">{t("No results found.")}</p>
-        )}
-      </DialogPanel>
-      {pages > 1 && (
-        <DialogFooter>
-          <div className="flex items-center justify-end gap-2">
-            <Button
-              variant="outline"
-              size="icon-sm"
-              aria-label={t("Previous page")}
-              disabled={page === 0}
-              onClick={() => setPage(page - 1)}
-            >
-              <ChevronLeftIcon aria-hidden />
-            </Button>
-            <span role="status" className="text-sm tabular-nums">
-              {t("Page {page} of {total}", { page: page + 1, total: pages })}
-            </span>
-            <Button
-              variant="outline"
-              size="icon-sm"
-              aria-label={t("Next page")}
-              disabled={page + 1 === pages}
-              onClick={() => setPage(page + 1)}
-            >
-              <ChevronRightIcon aria-hidden />
-            </Button>
-          </div>
-        </DialogFooter>
-      )}
+      <Suspense
+        fallback={
+          <DialogPanel>
+            <Spinner size="md" tone="muted" />
+          </DialogPanel>
+        }
+      >
+        <ReleaseNotesHistory key={search} search={search} />
+      </Suspense>
     </>
   );
 }
@@ -115,7 +61,7 @@ export function ReleaseNotesDialog() {
   return (
     <Dialog handle={releaseNotesDialog}>
       <DialogPopup className="max-w-2xl">
-        <ReleaseNotesHistory />
+        <ReleaseNotes />
       </DialogPopup>
     </Dialog>
   );

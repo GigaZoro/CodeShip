@@ -4,11 +4,7 @@ import { afterEach, beforeEach, expect } from "vite-plus/test";
 // wait, one round trip per level, and a congested runner answers each in seconds. These files
 // import their viewers statically, so a test waits only on what it checks.
 export function expectNoColdModules() {
-  beforeEach(() => {
-    // Chromium keeps 250 entries by default and silently drops the rest.
-    performance.setResourceTimingBufferSize(10_000);
-    performance.clearResourceTimings();
-  });
+  beforeEach(forgetLoadedModules);
 
   afterEach(() => {
     expect
@@ -20,7 +16,14 @@ export function expectNoColdModules() {
   });
 }
 
-/** Paths the page and its workers requested since the test began, cached ones included. */
+/** Starts `loadedModules` over. */
+export function forgetLoadedModules() {
+  // Chromium keeps 250 entries by default and silently drops the rest.
+  performance.setResourceTimingBufferSize(10_000);
+  performance.clearResourceTimings();
+}
+
+/** Paths the page and its workers requested since `forgetLoadedModules`, cached ones included. */
 export const loadedModules = () =>
   performance
     .getEntriesByType("resource")
