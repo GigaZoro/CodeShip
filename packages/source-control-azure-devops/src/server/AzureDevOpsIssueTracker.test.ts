@@ -454,7 +454,11 @@ describe("AzureDevOpsIssueTracker", () => {
       expect(reads[0]?.args).toContain("--id 7 --expand none");
       expect(reads[0]?.totalTimeoutMs).toBeLessThan(20_000);
       const elsewhere = yield* Effect.flip(api.getIssueLink!({ ...target, scope: "acme/Other" }));
-      expect(elsewhere.reason).toBe("not-found");
+      expect(elsewhere).toMatchObject({
+        reason: "not-found",
+        detail:
+          'Work item 7 is in the project "Web App", not "Other". Its link is https://dev.azure.com/acme/Web%20App/_workitems/edit/7.',
+      });
     }),
   );
 
