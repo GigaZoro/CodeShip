@@ -23,6 +23,7 @@ import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { classifyPeerFailure } from "./PeerFailure.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
@@ -110,6 +111,16 @@ const probeThrough = Effect.fn(function* (
       limits: { runtimeMode: "approval-required", interactionMode: "plan" },
       success: Result,
     });
+});
+
+const initializeResult = JSON.stringify({
+  jsonrpc: "2.0",
+  id: 0,
+  result: {
+    protocolVersion: "2025-06-18",
+    capabilities: {},
+    serverInfo: { name: "t3code-peer", version: "1" },
+  },
 });
 
 const probeResult = JSON.stringify({
@@ -204,7 +215,7 @@ it.effect.each([
         methods.push(method);
         const response =
           method === "initialize"
-            ? new Response(status === undefined ? "" : body, {
+            ? new Response(status === undefined ? initializeResult : body, {
                 status: status ?? 200,
                 headers: { "mcp-session-id": "s", "content-type": "application/json" },
               })
@@ -248,7 +259,9 @@ it.effect.each([
           ) as { method: string };
           const response =
             method === "initialize"
-              ? new Response("", { headers: { "mcp-session-id": "s" } })
+              ? new Response(initializeResult, {
+                  headers: { "mcp-session-id": "s", "content-type": "application/json" },
+                })
               : method === "notifications/initialized"
                 ? new Response(null, { status: 202 })
                 : new Response(
@@ -761,6 +774,8 @@ it.effect("refuses an answer larger than the call takes", () =>
         [overResult, 9_000],
         [overAnswer, 1_000],
       ] as const) {
+        expect(error.executed).toBe("unknown");
+        expect(classifyPeerFailure(error).postDispatchOutcomeUnknown).toBe(true);
         expect(error.message).toBe(
           `The linked environment's answer is larger than the ${maxResultBytes} bytes this call takes.`,
         );
@@ -807,7 +822,15 @@ const fakePeerClient = Effect.fn("fakePeerClient")(function* (properties: Record
       if (body.method === "initialize") {
         started += 1;
         live.add(`session-${started}`);
-        return answer(200, undefined, { "mcp-session-id": `session-${started}` });
+        return answer(
+          200,
+          {
+            jsonrpc: "2.0",
+            id: 0,
+            result: { protocolVersion: "2025-06-18", capabilities: {}, serverInfo: {} },
+          },
+          { "mcp-session-id": `session-${started}`, "content-type": "application/json" },
+        );
       }
       if (sessionId === undefined || !live.has(sessionId)) return answer(404);
       if (request.method === "DELETE") {
@@ -984,7 +1007,12 @@ it.effect(
           }
           if (!session)
             return respond(
-              new Response("", { headers: { "mcp-session-id": restarted ? "new" : "same" } }),
+              new Response(initializeResult, {
+                headers: {
+                  "mcp-session-id": restarted ? "new" : "same",
+                  "content-type": "application/json",
+                },
+              }),
             );
           if (restarted && session === "same") return respond(new Response("", { status: 404 }));
           return respond(new Response(probeResult));
@@ -1048,7 +1076,9 @@ it.effect("bounds peer session cleanup after a failed handshake without changing
         return HttpClientResponse.fromWeb(
           request,
           id === undefined
-            ? new Response("", { headers: { "mcp-session-id": "unfinished" } })
+            ? new Response(initializeResult, {
+                headers: { "mcp-session-id": "unfinished", "content-type": "application/json" },
+              })
             : new Response("", { status: 503 }),
         );
       }),
@@ -1295,17 +1325,20 @@ it.effect("renews a missing peer session once and reuses its replacement", () =>
                       content: [{ type: "text", text: '{"modes":"approval-required/plan"}' }],
                     },
                   })
-                : "",
+                : index === 0 || index === 3
+                  ? initializeResult
+                  : "",
             {
               status,
               headers:
                 index === 0
                   ? {
                       "mcp-session-id": "old",
+                      "content-type": "application/json",
                       [McpInvocationContext.LINK_EXPIRES_AT_HEADER]: "1970-01-02T00:00:00.000Z",
                     }
                   : index === 3
-                    ? { "mcp-session-id": "renewed" }
+                    ? { "mcp-session-id": "renewed", "content-type": "application/json" }
                     : {},
             },
           ),
@@ -1397,10 +1430,13 @@ it.effect("bounds the session handshake, not a tool call that waits longer", () 
         if (index === 5) yield* Deferred.await(answer);
         return HttpClientResponse.fromWeb(
           request,
-          new Response(index === 5 ? probeResult : "", {
-            status: index === 4 ? 202 : 200,
-            headers: { "mcp-session-id": "session" },
-          }),
+          new Response(
+            index === 5 ? probeResult : index === 1 || index === 3 ? initializeResult : "",
+            {
+              status: index === 4 ? 202 : 200,
+              headers: { "mcp-session-id": "session", "content-type": "application/json" },
+            },
+          ),
         );
       }),
     );
@@ -1487,7 +1523,10 @@ it.effect(
           if (body.method === "initialize") {
             return HttpClientResponse.fromWeb(
               request,
-              new Response("", { status: 200, headers: { "mcp-session-id": "session-sse" } }),
+              new Response(initializeResult, {
+                status: 200,
+                headers: { "mcp-session-id": "session-sse", "content-type": "application/json" },
+              }),
             );
           }
           if (body.method === "notifications/initialized") {
@@ -1620,7 +1659,10 @@ it.effect.each([
         if (parsed.method === "initialize") {
           return HttpClientResponse.fromWeb(
             request,
-            new Response("", { status: 200, headers: { "mcp-session-id": "session-bad" } }),
+            new Response(initializeResult, {
+              status: 200,
+              headers: { "mcp-session-id": "session-bad", "content-type": "application/json" },
+            }),
           );
         }
         if (parsed.method === "notifications/initialized") {
@@ -1729,4 +1771,180 @@ it.effect("reads the peer's answer when the server broadcasts tools/list_changed
       expect(listed?.versionWarning).toBeUndefined();
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each([
+  {
+    name: "oversized SSE event",
+    contentType: "text/event-stream",
+    prefix: "data: ",
+    chunkCount: 11,
+  },
+  {
+    name: "oversized JSON body",
+    contentType: "application/json",
+    prefix: '{"jsonrpc":"2.0","id":1,"result":{"tools":"',
+    chunkCount: 17,
+  },
+])(
+  "marks pre-dispatch tools/list size failure ($name) as executed='no' without unknown outcome",
+  ({ contentType, prefix, chunkCount }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const methods: Array<string> = [];
+        const oneMiB = new Uint8Array(1024 * 1024).fill(0x61);
+        const prefixBytes = new TextEncoder().encode(prefix);
+        const http = HttpClient.make((request) =>
+          Effect.sync(() => {
+            const { method } = JSON.parse(
+              request.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(request.body.body)
+                : "{}",
+            ) as { method: string };
+            methods.push(method);
+            const response =
+              method === "initialize"
+                ? new Response(initializeResult, {
+                    headers: { "mcp-session-id": "s", "content-type": "application/json" },
+                  })
+                : method === "notifications/initialized"
+                  ? new Response("", { status: 202 })
+                  : new Response(
+                      new ReadableStream<Uint8Array>({
+                        start(controller) {
+                          controller.enqueue(prefixBytes);
+                          for (let i = 0; i < chunkCount; i++) {
+                            controller.enqueue(oneMiB);
+                          }
+                          controller.close();
+                        },
+                      }),
+                      { headers: { "content-type": contentType } },
+                    );
+            return HttpClientResponse.fromWeb(request, response);
+          }),
+        );
+        const box = descriptorOf("environment-box", "Box");
+        const context = yield* Layer.build(
+          PeerMcpClient.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.succeed(HttpClient.HttpClient, http),
+                Layer.mock(PeerLinks.PeerLinks)({
+                  resolve: (environmentId) =>
+                    Effect.succeed({
+                      link: {
+                        environmentId,
+                        label: box.label,
+                        urls: ["https://peer.example"],
+                        access: "auto",
+                        linkedAt: DateTime.makeUnsafe(0),
+                        expiresAt: DateTime.makeUnsafe(1),
+                        lastReachedAt: null,
+                        lastError: null,
+                      },
+                      url: "https://peer.example",
+                      token: "fixture",
+                      serverVersion: packageJson.version,
+                      capabilities: box.capabilities,
+                    }),
+                  recordOutcome: () => Effect.void,
+                }),
+              ),
+            ),
+          ),
+        );
+        const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+        const failure = yield* Effect.flip(
+          client.call({
+            environmentId: box.environmentId,
+            tool: "probe",
+            arguments: { query: "check-schema" },
+            limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
+            success: Result,
+          }),
+        );
+        expect(methods).toEqual(["initialize", "notifications/initialized", "tools/list"]);
+        expect(failure).toMatchObject({ code: "orchestration_error", executed: "no" });
+        expect(classifyPeerFailure(failure).postDispatchOutcomeUnknown).toBe(false);
+      }),
+    ),
+);
+
+it.effect.each([
+  {
+    name: "unterminated single-newline SSE initialize event",
+    contentType: "text/event-stream",
+    body: 'data: {"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18"}}\n',
+    expected: { code: "peer_framing_error", executed: "no" as const },
+  },
+  {
+    name: "JSON-RPC error initialize response (JSON)",
+    contentType: "application/json",
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 0,
+      error: { code: -32600, message: "Unsupported protocol" },
+    }),
+    expected: {
+      code: "orchestration_error",
+      executed: "no" as const,
+      message: "Unsupported protocol",
+    },
+  },
+  {
+    name: "JSON-RPC error initialize response (SSE)",
+    contentType: "text/event-stream",
+    body: `data: ${JSON.stringify({
+      jsonrpc: "2.0",
+      id: 0,
+      error: { code: -32600, message: "Unsupported protocol" },
+    })}\n\n`,
+    expected: {
+      code: "orchestration_error",
+      executed: "no" as const,
+      message: "Unsupported protocol",
+    },
+  },
+  {
+    name: "empty HTTP 200 initialize body",
+    contentType: "application/json",
+    body: "",
+    expected: { code: "peer_envelope_error", executed: "no" as const },
+  },
+])(
+  "rejects $name with executed='no' before dispatching notifications or tools/call",
+  ({ contentType, body, expected }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const methods: Array<string> = [];
+        const http = HttpClient.make((request) =>
+          Effect.sync(() => {
+            const { method } = JSON.parse(
+              request.body._tag === "Uint8Array"
+                ? new TextDecoder().decode(request.body.body)
+                : "{}",
+            ) as { method: string };
+            methods.push(method);
+            const response =
+              method === "initialize"
+                ? new Response(body, {
+                    status: 200,
+                    headers: { "mcp-session-id": "s-bad-init", "content-type": contentType },
+                  })
+                : method === "notifications/initialized"
+                  ? new Response("", { status: 202 })
+                  : new Response(probeResult, {
+                      headers: { "content-type": "application/json" },
+                    });
+            return HttpClientResponse.fromWeb(request, response);
+          }),
+        );
+        const probe = yield* probeThrough(http);
+        const failure = yield* Effect.flip(probe());
+        expect(methods).toEqual(["initialize"]);
+        expect(failure).toMatchObject(expected);
+        expect(classifyPeerFailure(failure).postDispatchOutcomeUnknown).toBe(false);
+      }),
+    ),
 );

@@ -560,6 +560,207 @@ describe("AcpMcpStdioBridge", () => {
     }),
   );
 
+  it.effect(
+    "drops foreign and duplicate JSON-RPC responses and emits exactly one terminal reply",
+    () =>
+      Effect.gen(function* () {
+        const sseBody =
+          'data: {"jsonrpc":"2.0","method":"notifications/progress","params":{"step":1}}\n\n' +
+          'data: {"jsonrpc":"2.0","id":999,"result":{"foreign":true}}\n\n' +
+          'data: {"jsonrpc":"2.0","id":7,"result":{"answer":"first"}}\n\n' +
+          'data: {"jsonrpc":"2.0","id":7,"result":{"answer":"duplicate"}}\n\n';
+        const { input, written, bridge } = makeHarness(
+          () => new Response(sseBody, { headers: { "content-type": "text/event-stream" } }),
+        );
+        const fiber = yield* Effect.forkChild(bridge);
+        input.end('{"jsonrpc":"2.0","id":7,"method":"tools/call"}\n');
+        yield* Fiber.join(fiber);
+
+        expect(written.map((line) => JSON.parse(line))).toEqual([
+          { jsonrpc: "2.0", method: "notifications/progress", params: { step: 1 } },
+          { jsonrpc: "2.0", id: 7, result: { answer: "first" } },
+        ]);
+      }),
+  );
+
+  it.effect.each(["single-chunk", "separate-chunks"])(
+    "does not emit a second error reply when malformed JSON trails a committed answer (%s)",
+    (delivery) =>
+      Effect.gen(function* () {
+        const firstChunk = new TextEncoder().encode(
+          'data: {"jsonrpc":"2.0","id":7,"result":{"answer":"ok"}}\n\n',
+        );
+        const brokenTail = new TextEncoder().encode("data: {broken-json\n\n");
+        let cancelled = 0;
+        const body =
+          delivery === "single-chunk"
+            ? new Uint8Array([...firstChunk, ...brokenTail])
+            : new ReadableStream<Uint8Array>({
+                start(controller) {
+                  controller.enqueue(firstChunk);
+                  controller.enqueue(brokenTail);
+                  controller.close();
+                },
+                cancel() {
+                  cancelled += 1;
+                },
+              });
+        const { input, written, bridge } = makeHarness(
+          () => new Response(body, { headers: { "content-type": "text/event-stream" } }),
+        );
+        const fiber = yield* Effect.forkChild(bridge);
+        input.end('{"jsonrpc":"2.0","id":7,"method":"tools/call"}\n');
+        yield* Fiber.join(fiber);
+
+        expect(written.map((line) => JSON.parse(line))).toEqual([
+          { jsonrpc: "2.0", id: 7, result: { answer: "ok" } },
+        ]);
+        if (delivery === "separate-chunks") {
+          expect(cancelled).toBe(1);
+        }
+      }),
+  );
+
+  it.effect(
+    "drops foreign and duplicate JSON-RPC responses on notification and client-response exchanges",
+    () =>
+      Effect.gen(function* () {
+        const { input, written, bridge } = makeHarness((request) =>
+          request.json().then((body) => {
+            const msg = body as { readonly id?: unknown; readonly method?: string };
+            if (msg.method === "notifications/initialized") {
+              return new Response(
+                'data: {"jsonrpc":"2.0","method":"notifications/tools/list_changed"}\n\n' +
+                  'data: {"jsonrpc":"2.0","id":7,"result":{"duplicate":true}}\n\n' +
+                  'data: [{"jsonrpc":"2.0","id":999,"result":{"foreign":true}},{"jsonrpc":"2.0","method":"notifications/progress","params":{"step":2}}]\n\n',
+                { headers: { "content-type": "text/event-stream" } },
+              );
+            }
+            if (msg.id === "server-req-1") {
+              return new Response(
+                'data: {"jsonrpc":"2.0","id":7,"result":{"duplicate":true}}\n\n' +
+                  'data: {"jsonrpc":"2.0","id":999,"result":{"foreign":true}}\n\n',
+                { headers: { "content-type": "text/event-stream" } },
+              );
+            }
+            return Response.json({ jsonrpc: "2.0", id: msg.id, result: { ok: true } });
+          }),
+        );
+        const fiber = yield* Effect.forkChild(bridge);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/call" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+        input.write(
+          `${JSON.stringify({ jsonrpc: "2.0", id: "server-req-1", result: { accepted: true } })}\n`,
+        );
+        input.end();
+        yield* Fiber.join(fiber);
+
+        const parsed = written.map((line) => JSON.parse(line) as { id?: unknown; method?: string });
+        const responses = parsed.filter((entry) => entry.method === undefined);
+        expect(responses).toEqual([{ jsonrpc: "2.0", id: 7, result: { ok: true } }]);
+        expect(parsed).toContainEqual({
+          jsonrpc: "2.0",
+          method: "notifications/tools/list_changed",
+        });
+        expect(parsed).toContainEqual({
+          jsonrpc: "2.0",
+          method: "notifications/progress",
+          params: { step: 2 },
+        });
+      }),
+  );
+
+  it.effect(
+    "updates mcp-protocol-version only from the matching initialize response, ignoring foreign responses",
+    () =>
+      Effect.gen(function* () {
+        const scopedHeaders: Array<string | null> = [];
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const active = yield* mcpToolSession({
+              endpoint: "http://127.0.0.1:1/mcp",
+              authorization: "Bearer bridge-test",
+              clientName: "t3-code-acp-cli",
+              fetchImplementation: async (_url, init) => {
+                if (init?.method === "DELETE") return new Response(null, { status: 204 });
+                const headers = new Headers(init?.headers);
+                const message = JSON.parse(String(init?.body)) as {
+                  readonly id?: string | number;
+                  readonly method?: string;
+                };
+                if (message.method === "tools/call") {
+                  scopedHeaders.push(headers.get("mcp-protocol-version"));
+                }
+                if (message.method === "initialize") {
+                  return new Response(
+                    'data: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"wrong-version"}}\n\n' +
+                      `data: ${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "2025-06-18" } })}\n\n`,
+                    {
+                      headers: {
+                        "content-type": "text/event-stream",
+                        "mcp-session-id": "session-42",
+                      },
+                    },
+                  );
+                }
+                if (message.method === "notifications/initialized") {
+                  return new Response(
+                    'data: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"wrong-from-notify"}}\n\n',
+                    { headers: { "content-type": "text/event-stream" } },
+                  );
+                }
+                return new Response(
+                  'data: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"wrong-from-call"}}\n\n' +
+                    `data: ${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "tool-result-version" } })}\n\n`,
+                  { headers: { "content-type": "text/event-stream" } },
+                );
+              },
+            });
+            yield* active.call("probe", {});
+            yield* active.call("probe", {});
+          }),
+        );
+        expect(scopedHeaders).toEqual(["2025-06-18", "2025-06-18"]);
+
+        const { input, requests, bridge } = makeHarness((request) =>
+          request.json().then((body) => {
+            const msg = body as { readonly id?: unknown; readonly method?: string };
+            if (msg.method === "initialize") {
+              return new Response(
+                'data: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"wrong-init"}}\n\n' +
+                  `data: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "2025-06-18" } })}\n\n`,
+                { headers: { "content-type": "text/event-stream", "mcp-session-id": "s-1" } },
+              );
+            }
+            if (msg.method === "notifications/initialized") {
+              return new Response(
+                'data: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"wrong-notify"}}\n\n',
+                { headers: { "content-type": "text/event-stream" } },
+              );
+            }
+            return new Response(
+              'data: {"jsonrpc":"2.0","id":999,"result":{"protocolVersion":"wrong-tool"}}\n\n' +
+                `data: ${JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: "tool-payload" } })}\n\n`,
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          }),
+        );
+        const fiber = yield* Effect.forkChild(bridge);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call" })}\n`);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call" })}\n`);
+        input.end();
+        yield* Fiber.join(fiber);
+
+        expect(requests.slice(1).map((req) => req.headers.get("mcp-protocol-version"))).toEqual([
+          "2025-06-18",
+          "2025-06-18",
+          "2025-06-18",
+        ]);
+      }),
+  );
+
   it.effect("aborts the pending fetch when the stdio bridge is interrupted", () =>
     Effect.gen(function* () {
       const started = yield* Deferred.make<AbortSignal | undefined>();
@@ -577,5 +778,92 @@ describe("AcpMcpStdioBridge", () => {
       yield* Fiber.interrupt(fiber);
       expect(signal?.aborted).toBe(true);
     }),
+  );
+
+  it.effect(
+    "emits a -32603 fallback reply when the first stdout write throws on a decoded response",
+    () =>
+      Effect.gen(function* () {
+        const input = new NodeStream.PassThrough();
+        const written: Array<string> = [];
+        let attempts = 0;
+        const bridge = runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          input,
+          output: {
+            write(chunk) {
+              attempts += 1;
+              if (attempts === 1) throw new Error("transient stdout write failure");
+              written.push(chunk);
+            },
+          },
+          fetchImplementation: async () =>
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: 7, result: { tools: [] } }), {
+              headers: { "content-type": "application/json" },
+            }),
+        });
+        const fiber = yield* Effect.forkChild(bridge);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" })}\n`);
+        input.end();
+        yield* Fiber.join(fiber);
+
+        expect(written).toHaveLength(1);
+        expect(JSON.parse(written[0]!)).toMatchObject({
+          jsonrpc: "2.0",
+          id: 7,
+          error: {
+            code: -32603,
+            message: expect.stringContaining("transient stdout write failure"),
+          },
+        });
+      }),
+  );
+
+  it.effect(
+    "cancels HTTP error response bodies even when stdout throws while delivering the error reply",
+    () =>
+      Effect.gen(function* () {
+        const input = new NodeStream.PassThrough();
+        const written: Array<string> = [];
+        let attempts = 0;
+        let cancelCount = 0;
+        const bridge = runAcpMcpStdioBridge({
+          endpoint: "http://127.0.0.1:1/mcp",
+          authorization: "Bearer bridge-test",
+          input,
+          output: {
+            write(chunk) {
+              attempts += 1;
+              if (attempts === 1) throw new Error("stdout failed on 503 reply");
+              written.push(chunk);
+            },
+          },
+          fetchImplementation: async () =>
+            new Response(
+              new ReadableStream<Uint8Array>({
+                pull(controller) {
+                  controller.enqueue(new TextEncoder().encode("service unavailable"));
+                },
+                cancel() {
+                  cancelCount += 1;
+                },
+              }),
+              { status: 503, headers: { "content-type": "text/plain" } },
+            ),
+        });
+        const fiber = yield* Effect.forkChild(bridge);
+        input.write(`${JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/list" })}\n`);
+        input.end();
+        yield* Fiber.join(fiber);
+
+        expect(cancelCount).toBe(1);
+        expect(written).toHaveLength(1);
+        expect(JSON.parse(written[0]!)).toMatchObject({
+          jsonrpc: "2.0",
+          id: 9,
+          error: { code: -32603, message: expect.stringContaining("stdout failed on 503 reply") },
+        });
+      }),
   );
 });
