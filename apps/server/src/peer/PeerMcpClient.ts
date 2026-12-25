@@ -168,7 +168,7 @@ const decodeJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unkno
 const decodeRefusal = Schema.decodeUnknownOption(
   Schema.Struct({ code: Schema.String, message: Schema.String }),
 );
-const decodeKnownFailure = Schema.decodeUnknownOption(OrchestratorMcpFailure);
+const decodeKnownFailure = Schema.decodeUnknownOption(Schema.toCodecJson(OrchestratorMcpFailure));
 const isKnownFailureCode = Schema.is(OrchestratorMcpFailure.fields.code);
 
 /** Only a decoded tool refusal can authorize cleanup of the first launch. */
@@ -897,7 +897,8 @@ const make = Effect.gen(function* () {
     );
     return Result.succeed(
       Option.some(
-        yield* SchemaParser.decodeUnknownEffect(input.success)(value).pipe(
+        // The codec the peer's tool server wrote it with, which writes a key set to undefined as null.
+        yield* SchemaParser.decodeUnknownEffect(Schema.toCodecJson(input.success))(value).pipe(
           Effect.catch((error) =>
             resultSchemaFailure(peer, input.tool, `$${schemaIssuePath(error)}`).pipe(
               Effect.flatMap(Effect.fail),
