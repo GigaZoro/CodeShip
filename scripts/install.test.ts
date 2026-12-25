@@ -10,7 +10,7 @@ import * as NodePath from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vite-plus/test";
 import { runtimePromotion } from "@t3tools/shared/runtimePromotion";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
-import { verifyBundledRuntimeRepair } from "./install.testkit.ts";
+import { RUNTIME_REPAIR_CASES } from "./install.testkit.ts";
 
 it("ships the same promotion protocol as SSH and service installation", async () => {
   const source = await NodeFSP.readFile(NodePath.join(import.meta.dirname, "install.sh"), "utf8");
@@ -900,10 +900,9 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("installer chec
   );
 });
 
-it.runIf(isDarwinHost || isLinuxHost)(
-  "restores a damaged same-version install from the verified archive",
-  () => verifyBundledRuntimeRepair(),
-);
+describe.runIf(isDarwinHost || isLinuxHost)("a repair of the installed version", () => {
+  it.each(RUNTIME_REPAIR_CASES)("$name", ({ verify }) => verify());
+});
 
 // regression: #38234
 describe.runIf(
