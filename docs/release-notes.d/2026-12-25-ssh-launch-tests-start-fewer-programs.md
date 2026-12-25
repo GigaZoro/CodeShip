@@ -1,3 +1,0 @@
-## 2026-12-25 — The SSH connection tests pass on a busy computer
-
-- Four tests of the SSH launch failed whenever the computer was busy, so an unrelated change could fail its checks after hours. They waited out a minute of the remote computer's clock, and every fake second started about ten programs. Those commands now run inside the script under test, and a wait that took over 30 seconds takes under 6. The test that repaired an installed runtime 11 times in a row is now eight tests of their own, for the SSH runner and for `install.sh`. No time limit was raised, and there is no change to the app.

@@ -1,3 +1,36 @@
+## 2026-12-25 — Shared host check-slot pool, priority sync checks, and resilient test-cache publishing
+
+- Maintainers: `vp run check:changed` now sizes its shared slot-file pool from one host-level ceiling (`check_slots.max_workers` or total host memory and cores) instead of each process's cgroup `availableMemory()`, while keeping per-run concurrency as that run's own worker cap and removing a duplicate stale-temp-dir sweep.
+- Maintainers: leased `upstream-sync check` runs now set `CHECK_CHANGED_SLOT_PRIORITY=1`, prioritizing their slot waits ahead of ordinary checks without preempting under-turn landings, blocking free slots while running, or enabling landing fail-fast.
+- Maintainers: a mid-run input difference during `check:changed`'s periodic 15-second test-cache publish (such as a test's short-lived scratch executable) now holds back only that publish and resumes on later clean checks; only the post-test comparison decides whether to discard the test step.
+
+## 2026-12-25 — A command cut off while CodeShip was closed is no longer reported as timed out
+
+- When CodeShip was closed or killed and started again only after a background command's time limit, a command that had ended in between was reported as "Timed out and was stopped", as if it had hung. CodeShip now looks at the command's process first, reports it as ended without an exit status, and counts it with the other commands lost at that moment. A command that still runs past its limit is stopped and reported as timed out, as before.
+
+## 2026-12-25 — App tests no longer run your own 1Password command
+
+- Maintainers: on a Mac, an app test that brings its own fake `op` command could run the real 1Password one instead, ask you to unlock it, and fail while it waited. App tests now always run their own commands first, whatever your shell profile does.
+
+## 2026-12-25 — The SSH connection tests pass on a busy computer
+
+- Four tests of the SSH launch failed whenever the computer was busy, so an unrelated change could fail its checks after hours. They waited out a minute of the remote computer's clock, and every fake second started about ten programs. Those commands now run inside the script under test, and a wait that took over 30 seconds takes under 6. The test that repaired an installed runtime 11 times in a row is now eight tests of their own, for the SSH runner and for `install.sh`. No time limit was raised, and there is no change to the app.
+
+## 2026-12-25 — An edit to a labelled field runs the app tests that use it
+
+- Maintainers: the check before landing now also finds a field by a label or heading tied to it (`htmlFor` or `aria-labelledby`), so an edit to that field runs the app tests that use it.
+- Maintainers: a new lint rule, `t3code/no-raw-disabled-state`, reports a scenario, or a test in `apps/web/test`, that reads whether a control is disabled from a selector, a property or an attribute. Use `toBeDisabled()` or `toBeEnabled()`, which read both ways the app disables a control. Two scenarios that still read one way now use them.
+
+## 2026-12-25 — Agents get a much shorter `orchestrator_capabilities` answer
+
+- `orchestrator_capabilities` no longer sends the log of recent admission decisions or the parked slots of silent machines unless an agent asks for them. Across 400 answers recorded on one machine, this leaves 48% of the bytes. Calls with `usage: true` keep 54%, because the usage meters stay.
+- To see why a start waited, call it with `view: "full"`: it adds `capacity.recentAdmissionDecisions` and `capacity.parkedImplementationSlots`. `view: "routing"` leaves `capacity` out. An older linked machine refuses `view`, so leave it out for that machine.
+- Each answer now carries `generatedAt`, the UTC time it was built. Accounts turned off in Settings stay in `providers`, marked `enabled: false` and without their models.
+
+## 2026-12-25 — A chat that starts while the server is stopping runs after the restart
+
+- A chat that started while the server was already stopping, for example for an automatic update, was lost: it failed with "Worktree setup cancelled." although nobody cancelled it, or ended as "Server shut down", and the restarted server did not pick it up. A scheduled task that came due during an update could lose its run that way. When chats continue after an update, which is the default, the restarted server now sets such a chat up again and sends its message. A setup that you cancel yourself still ends as cancelled.
+
 ## 2026-12-24 — A composer test no longer fails at random on a slow Windows runner
 
 - Some message box tests pressed End or an arrow key right after focusing the editor. On a slow machine the editor could put the caret back where it was before it noticed the key, so the test failed and held up unrelated changes. Those tests now let the editor finish focusing first, and a new lint rule, `t3code/require-settled-editor-focus`, rejects a browser test that skips that step. No change to the app.
@@ -113,6 +146,10 @@
 ## 2026-12-24 — Checks before landing reuse most web test results
 
 - Every group of web tests compiled the whole app before it ran, which also made each release note count as something the tests had read. So every web test ran again after each landing, and a full check could run out of time without a single failure. Test runs no longer compile the app first, so most web test results are reused after a landing that only adds a release note. In two test files we measured, processor time fell by about a third.
+
+## 2026-12-23 — A message can no longer void a review that is still running
+
+- When a chat asks another agent to review one exact commit, the verdict only counts if nothing else happens in the reviewer's chat. Until now a follow-up message, an answer to the reviewer's question, or an automatic continue after a usage limit went through and silently voided the whole review. These are now refused with the reason and what to do instead: cancel the review and start a new one. You can still dismiss a reviewer's question, and allow or decline a step it asks about. A review that hits a usage limit stops and tells the chat that asked for it, instead of continuing on another account with a verdict that would not count. A review whose first account refuses to start it still moves to another account, and its verdict now counts.
 
 ## 2026-12-23 — A finished task reaches a running Auto chat at once
 
