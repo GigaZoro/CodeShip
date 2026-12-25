@@ -35,6 +35,7 @@ import {
   abortDisposition,
   GUARD_DRAIN_MS,
   guardCause,
+  guardRequestTimestamp,
   makeAbortContext,
   storedGuardRequest,
   terminalAbortCause,
@@ -1447,6 +1448,11 @@ export const layer: Layer.Layer<
           abortContext.turn(adopted.providerTurn);
           for (const node of adopted.toolNodes ?? []) abortContext.node(node);
           for (const item of adopted.turnItems) abortContext.observe(item);
+          if (priorDecision !== null && priorRequest !== undefined) {
+            abortContext.markGuardInterrupt(adopted.turnItems, {
+              interruptedSince: guardRequestTimestamp(priorRequest),
+            });
+          }
           seedRunLoopGuardState(runLoopGuardState, {
             attemptId: input.attempt.id,
             rootThreadId: input.run.threadId,
@@ -1848,6 +1854,7 @@ export const layer: Layer.Layer<
               providerThread,
               providerTurnId,
               requestRuntimeRestart: true,
+              cause: "loop-guard",
             })
             .pipe(
               Effect.catchCauseIf(
@@ -1875,6 +1882,7 @@ export const layer: Layer.Layer<
             const providerThread = yield* Ref.get(latestProviderThread);
             const itemOrdinal = (yield* Ref.get(latestTurnItemOrdinal)) + 1;
             const requestEventId = yield* idAllocator.allocate.event();
+            const openAtGuard = [...(yield* Ref.get(openToolTurnItems)).values()];
             const interruptRequestEvent: OrchestrationV2DomainEvent = {
               id: requestEventId,
               type: "turn-item.updated",
@@ -1893,9 +1901,7 @@ export const layer: Layer.Layer<
                 reason: decision.reason,
                 guardAbort: {
                   cause: guardCause(decision),
-                  inFlightAtAbort: abortContext.countInFlight(
-                    (yield* Ref.get(openToolTurnItems)).values(),
-                  ),
+                  inFlightAtAbort: abortContext.countInFlight(openAtGuard),
                   ...abortContext.snapshot(),
                 },
                 occurredAt: now,
@@ -1931,6 +1937,7 @@ export const layer: Layer.Layer<
               ),
             );
             if (!accepted) return;
+            abortContext.markGuardInterrupt(openAtGuard);
             yield* Ref.set(guardAbortRef, decision);
             yield* Effect.logWarning("orchestration-v2.run-loop-guard.aborted", {
               runId: input.run.id,
@@ -2710,6 +2717,7 @@ export const layer: Layer.Layer<
                             providerThread,
                             providerTurnId: routing.rootProviderTurnId,
                             requestRuntimeRestart: true,
+                            ...(guardAbort !== null ? { cause: "loop-guard" as const } : {}),
                           })
                           .pipe(
                             Effect.as(true),

@@ -625,7 +625,14 @@ it.effect("takes a shutdown group's locks while a command holds one and waits fo
     yield* Fiber.join(shutdown);
   }),
 );
-it.effect.each(["none", "same turn", "next turn", "missing turn"] as const)(
+it.effect.each([
+  "none",
+  "same turn",
+  "interrupted during drain",
+  "next turn interrupted during drain",
+  "next turn",
+  "missing turn",
+] as const)(
   "tells the thread a running run stopped when the server went down (guard %s)",
   (scenario) => {
     const guard = scenario !== "none";
@@ -667,9 +674,12 @@ it.effect.each(["none", "same turn", "next turn", "missing turn"] as const)(
                 nodeId: rootNodeId,
                 runAttemptId: RunAttemptId.make("attempt_restart_notice"),
                 ordinal: 1,
-                status: scenario === "next turn" ? "completed" : "running",
+                status:
+                  scenario === "next turn" || scenario === "next turn interrupted during drain"
+                    ? "completed"
+                    : "running",
               },
-              ...(scenario === "next turn"
+              ...(scenario === "next turn" || scenario === "next turn interrupted during drain"
                 ? [
                     {
                       id: ProviderTurnId.make("continued-turn"),
@@ -729,6 +739,9 @@ it.effect.each(["none", "same turn", "next turn", "missing turn"] as const)(
                 providerTurnId,
                 type: "run_interrupt_request",
                 status: "completed",
+                startedAt: DateTime.makeUnsafe("2026-12-25T10:01:00.000Z"),
+                completedAt: DateTime.makeUnsafe("2026-12-25T10:01:00.000Z"),
+                updatedAt: DateTime.makeUnsafe("2026-12-25T10:01:00.000Z"),
                 message: "Guard stopped",
                 guardAbort: {
                   cause: {
@@ -738,7 +751,7 @@ it.effect.each(["none", "same turn", "next turn", "missing turn"] as const)(
                     observedCount: 3,
                     limit: 3,
                   },
-                  inFlightAtAbort: 1,
+                  inFlightAtAbort: scenario === "next turn interrupted during drain" ? 0 : 1,
                   calls: [{ tool: "file_change", input: "edit", status: "unknown" }],
                 },
               },
@@ -776,12 +789,49 @@ it.effect.each(["none", "same turn", "next turn", "missing turn"] as const)(
           rootNodeId,
           parentNodeId: rootNodeId,
           providerThreadId,
-          providerTurnId,
+          providerTurnId:
+            scenario === "next turn interrupted during drain"
+              ? ProviderTurnId.make("continued-turn")
+              : providerTurnId,
           kind: "tool_call",
           status: "completed",
         },
       ],
       turnItems: [
+        ...(scenario === "interrupted during drain"
+          ? [
+              {
+                id: "declined-before-guard",
+                type: "command_execution",
+                input: "declined",
+                threadId,
+                runId,
+                providerThreadId,
+                providerTurnId,
+                nodeId: rootNodeId,
+                parentItemId: null,
+                ordinal: 2,
+                status: "cancelled",
+                completedAt: DateTime.makeUnsafe("2026-12-25T10:00:00.000Z"),
+                updatedAt: DateTime.makeUnsafe("2026-12-25T10:00:00.000Z"),
+              },
+              {
+                id: "interrupted-before-guard",
+                type: "command_execution",
+                input: "earlier",
+                threadId,
+                runId,
+                providerThreadId,
+                providerTurnId,
+                nodeId: rootNodeId,
+                parentItemId: null,
+                ordinal: 3,
+                status: "interrupted",
+                completedAt: DateTime.makeUnsafe("2026-12-25T10:00:30.000Z"),
+                updatedAt: DateTime.makeUnsafe("2026-12-25T10:00:30.000Z"),
+              },
+            ]
+          : []),
         {
           id: "drained",
           type: "file_change",
@@ -790,11 +840,20 @@ it.effect.each(["none", "same turn", "next turn", "missing turn"] as const)(
           threadId,
           runId,
           providerThreadId,
-          providerTurnId,
+          providerTurnId:
+            scenario === "next turn interrupted during drain"
+              ? ProviderTurnId.make("continued-turn")
+              : providerTurnId,
           nodeId: toolNodeId,
           parentItemId: null,
           ordinal: 4,
-          status: "completed",
+          status:
+            scenario === "interrupted during drain" ||
+            scenario === "next turn interrupted during drain"
+              ? "interrupted"
+              : "completed",
+          completedAt: DateTime.makeUnsafe("2026-12-25T10:01:02.000Z"),
+          updatedAt: DateTime.makeUnsafe("2026-12-25T10:01:02.000Z"),
         },
       ],
     } as unknown as OrchestrationV2ThreadProjection;
@@ -859,9 +918,24 @@ it.effect.each(["none", "same turn", "next turn", "missing turn"] as const)(
           run?.payload.abort?.calls,
           scenario === "same turn"
             ? [{ tool: "file_change", input: "edit", status: "completed" }]
-            : [],
+            : scenario === "interrupted during drain"
+              ? [
+                  { tool: "command_execution", input: "execute", status: "unknown" },
+                  { tool: "command_execution", input: "execute", status: "unknown" },
+                  { tool: "file_change", input: "edit", status: "unknown" },
+                ]
+              : scenario === "next turn interrupted during drain"
+                ? [{ tool: "file_change", input: "edit", status: "unknown" }]
+                : [],
         );
-        assert.equal(run?.payload.abort?.inFlightAtAbort, scenario === "missing turn" ? 1 : 0);
+        assert.equal(
+          run?.payload.abort?.inFlightAtAbort,
+          scenario === "missing turn" ||
+            scenario === "interrupted during drain" ||
+            scenario === "next turn interrupted during drain"
+            ? 1
+            : 0,
+        );
         assert.deepEqual(
           committedInput?.effects.map((effect) => effect.request.type),
           ["run.abort-notify"],

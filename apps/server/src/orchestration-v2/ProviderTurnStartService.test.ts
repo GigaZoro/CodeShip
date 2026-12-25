@@ -151,6 +151,7 @@ import {
   restartCancelledBackgroundWorkNote,
   restartDelegatedTasksNote,
   restartRetryNoticeId,
+  runAbortNextTurnNote,
 } from "./RestartBackgroundNote.ts";
 import { CONTINUE_PROMPT } from "./RestartContinuation.ts";
 import * as EventSink from "./EventSink.ts";
@@ -5203,6 +5204,226 @@ effectIt.effect.each([
         harness.projection().attempts.find((attempt) => attempt.id === harness.attemptId)
           ?.backgroundWorkNote,
       ).toEqual(told ? [{ runId: earlier.id, work: ["id:build"] }] : []);
+    }),
+);
+effectIt.effect.each([
+  { mode: "manual-resume", text: "", sendsNote: true, skipsNote: false },
+  { mode: "slash-compact", text: "/compact", sendsNote: false, skipsNote: true },
+  {
+    mode: "live-buffered-wake",
+    text: "Background notification",
+    sendsNote: false,
+    skipsNote: true,
+  },
+  {
+    mode: "closed-session-wake",
+    text: "Background notification",
+    sendsNote: true,
+    skipsNote: false,
+  },
+  {
+    mode: "after-live-buffered-wake",
+    text: "Continue the task",
+    sendsNote: true,
+    skipsNote: false,
+  },
+  {
+    mode: "after-closed-session-wake",
+    text: "Continue the task",
+    sendsNote: false,
+    skipsNote: false,
+  },
+  {
+    mode: "restart-continuation-after-unsent",
+    text: CONTINUE_PROMPT,
+    sendsNote: true,
+    skipsNote: false,
+  },
+] as const)(
+  "delivers or defers the loop-guard server note cleanly across start modes: %j",
+  ({ mode, text, sendsNote, skipsNote }) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text,
+        nativeTurn: true,
+        previousMessages: ["Earlier prompt"],
+        manualContinuation: mode === "manual-resume",
+        ...(mode === "live-buffered-wake"
+          ? { createdBy: "agent" as const, sessionLive: true }
+          : mode === "closed-session-wake"
+            ? { createdBy: "agent" as const, sessionLive: false }
+            : {}),
+      });
+      const seeded = harness.projection();
+      const current = seeded.runs[0]!;
+      const guardAbort = {
+        cause: {
+          kind: "loop_guard" as const,
+          code: "tool_call_cap_exceeded" as const,
+          role: "scheduled" as const,
+          observedCount: 151,
+          limit: 150,
+        },
+        inFlightAtAbort: 1,
+        calls: [{ tool: "command_execution", input: "execute", status: "unknown" as const }],
+      };
+      const guarded = {
+        ...current,
+        id: RunId.make("run-guarded"),
+        ordinal: 1,
+        userMessageId: MessageId.make("message-guarded"),
+        activeAttemptId: RunAttemptId.make("attempt-guarded"),
+        status: "interrupted" as const,
+        abort: guardAbort,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const unsentCancelled = {
+        ...current,
+        id: RunId.make("run-unsent-cancelled"),
+        ordinal: 2,
+        userMessageId: MessageId.make("message-unsent-cancelled"),
+        activeAttemptId: RunAttemptId.make("attempt-unsent-cancelled"),
+        status: "cancelled" as const,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const priorWakeMessageId = MessageId.make("message-prior-wake");
+      const priorWakeRun = {
+        ...current,
+        id: RunId.make("run-prior-wake"),
+        ordinal: 2,
+        userMessageId: priorWakeMessageId,
+        activeAttemptId: RunAttemptId.make("attempt-prior-wake"),
+        status: "completed" as const,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const guardedTurn = {
+        id: ProviderTurnId.make("provider-turn-guarded"),
+        providerThreadId: current.providerThreadId!,
+        nodeId: current.rootNodeId!,
+        runAttemptId: guarded.activeAttemptId,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "interrupted" as const,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const priorWakeTurn = {
+        id: ProviderTurnId.make("provider-turn-prior-wake"),
+        providerThreadId: current.providerThreadId!,
+        nodeId: current.rootNodeId!,
+        runAttemptId: priorWakeRun.activeAttemptId,
+        nativeTurnRef: null,
+        ordinal: 2,
+        status: "completed" as const,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const hasPriorWake =
+        mode === "after-live-buffered-wake" || mode === "after-closed-session-wake";
+      const messages =
+        mode === "live-buffered-wake" || mode === "closed-session-wake"
+          ? seeded.messages.map((message) =>
+              message.id === current.userMessageId
+                ? { ...message, createdBy: "agent" as const, creationSource: "provider" as const }
+                : message,
+            )
+          : hasPriorWake
+            ? [
+                ...seeded.messages,
+                {
+                  ...seeded.messages.find((message) => message.id === current.userMessageId)!,
+                  id: priorWakeMessageId,
+                  runId: priorWakeRun.id,
+                  text: "Background notification",
+                  createdBy: "agent" as const,
+                  creationSource: "provider" as const,
+                },
+              ]
+            : seeded.messages;
+      harness.setProjection({
+        ...seeded,
+        messages,
+        runs: [
+          guarded,
+          ...(mode === "restart-continuation-after-unsent" ? [unsentCancelled] : []),
+          ...(hasPriorWake ? [priorWakeRun] : []),
+          {
+            ...current,
+            ordinal: mode === "restart-continuation-after-unsent" || hasPriorWake ? 3 : 2,
+            ...(mode === "manual-resume" ? { manualContinuationOfRunId: guarded.id } : {}),
+            ...(mode === "restart-continuation-after-unsent"
+              ? { restartContinuationOfRunId: unsentCancelled.id }
+              : {}),
+          },
+        ],
+        attempts: [
+          {
+            ...seeded.attempts[0]!,
+            id: guarded.activeAttemptId,
+            runId: guarded.id,
+            status: "interrupted" as const,
+          },
+          ...(mode === "restart-continuation-after-unsent"
+            ? [
+                {
+                  ...seeded.attempts[0]!,
+                  id: unsentCancelled.activeAttemptId,
+                  runId: unsentCancelled.id,
+                  status: "cancelled" as const,
+                },
+              ]
+            : []),
+          ...(hasPriorWake
+            ? [
+                {
+                  ...seeded.attempts[0]!,
+                  id: priorWakeRun.activeAttemptId,
+                  runId: priorWakeRun.id,
+                  status: "completed" as const,
+                  ...(mode === "after-live-buffered-wake"
+                    ? { loopGuardNoteSkipped: true as const }
+                    : {}),
+                },
+              ]
+            : []),
+          ...seeded.attempts,
+        ],
+        providerTurns: [guardedTurn, ...(hasPriorWake ? [priorWakeTurn] : [])],
+      });
+
+      harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+      yield* harness.start;
+
+      const expectedNote = runAbortNextTurnNote(guardAbort)!;
+      const sent = harness.startTurn.mock.calls[0]?.[0];
+      expect(sent).toBeDefined();
+      if (mode === "slash-compact") {
+        expect(sent?.message.text).toBe("/compact");
+      } else if (mode === "live-buffered-wake") {
+        expect(sent?.message.text).toBe("Background notification");
+      } else if (mode === "closed-session-wake") {
+        expect(sent?.message.text).toBe(withInlineContext(expectedNote, "Background notification"));
+      } else if (mode === "after-live-buffered-wake") {
+        expect(sent?.message.text).toBe(withInlineContext(expectedNote, "Continue the task"));
+      } else if (mode === "after-closed-session-wake") {
+        expect(sent?.message.text).toBe("Continue the task");
+      } else if (mode === "manual-resume") {
+        expect(sent?.resume).not.toBe(true);
+        expect(sent?.message.text).toBe(
+          withInlineContext(expectedNote, "Continue where you left off."),
+        );
+      } else {
+        expect(sent?.restartContinuationOfRunId).toBeUndefined();
+        expect(sent?.message.text).toBe(withInlineContext(expectedNote, CONTINUE_PROMPT));
+      }
+      expect(sent?.message.text.includes("loop guard")).toBe(sendsNote);
+      expect(
+        harness.projection().attempts.find((attempt) => attempt.id === harness.attemptId)
+          ?.loopGuardNoteSkipped,
+      ).toBe(skipsNote ? true : undefined);
     }),
 );
 effectIt.effect.each([

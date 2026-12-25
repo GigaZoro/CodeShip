@@ -166,10 +166,12 @@ import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
 import {
   conversationProviderThreadIds,
   isRestartNoteContinuation,
+  pendingLoopGuardAbort,
   pendingRestartCancelledBackgroundWork,
   promptBackgroundWorkNote,
   RESTART_RESEND_NOTE,
   restartRetryNotices,
+  runAbortNextTurnNote,
   cohortWasStopped,
   pendingStoppedDelegatedTasks,
   stoppedDelegatedTasksNote,
@@ -2603,11 +2605,15 @@ export const layer: Layer.Layer<
           // The run already ended without stopping its provider — a failed start, an
           // ignored Stop, or an interrupt that never confirmed. Recover that exact
           // turn before reusing its native conversation.
+          const abandonedRun = abandonedTurns.at(-1)?.run;
           const recovered = yield* Effect.result(
             liveSession.value.interruptTurn({
               providerThread,
               providerTurnId: abandonedTurn.id,
               requestRuntimeRestart: true,
+              ...(abandonedRun?.abort?.cause.kind === "loop_guard"
+                ? { cause: "loop-guard" as const }
+                : {}),
             }),
           );
           if (recovered._tag === "Failure") {
@@ -3555,12 +3561,46 @@ export const layer: Layer.Layer<
         const { runs: currentRuns } = yield* projectionStore.getThreadRecords(input.threadId, [
           "runs",
         ]);
+        const conversation = conversationProviderThreadIds(
+          providerThread,
+          projection.providerThreads,
+        );
+        let deferredNoteMessageIdSet: ReadonlySet<string> | undefined;
+        const deferredNoteMessageIds = () =>
+          (deferredNoteMessageIdSet ??= new Set(
+            projection.messages
+              .filter(
+                (candidate) =>
+                  isSlashCommandMessage(candidate) ||
+                  isCompactionCommandMessage(candidate) ||
+                  (goalDriver && parseGoalCommand(candidate) !== null),
+              )
+              .map((candidate) => candidate.id),
+          ));
+        const providerBufferedWake =
+          sessionWasLive && message.createdBy === "agent" && message.creationSource === "provider";
+        const skipLoopGuardNote = slashCommand || providerBufferedWake;
+        const guardAbortSource = skipLoopGuardNote
+          ? undefined
+          : pendingLoopGuardAbort({
+              runs: currentRuns,
+              providerTurns: projection.providerTurns,
+              compactionMessageIds: deferredNoteMessageIds,
+              run,
+              attempts: projection.attempts,
+              conversation,
+              handoffSourceProviderThreadIds: new Set(
+                handoffs.flatMap((handoff) => handoff.fromProviderThreadIds),
+              ),
+            });
+        const guardAbortNote =
+          guardAbortSource === undefined ? "" : (runAbortNextTurnNote(guardAbortSource) ?? "");
         // Text a continuation carries beyond the bare resume prompt, such as the ids of delegated
         // tasks its cut turn started, reaches the agent only when the turn is sent as a prompt.
         const noteContinuation =
           (run.restartContinuationOfRunId !== undefined &&
-            message.text !== CONTINUE_PROMPT &&
-            !isCompactionCommandMessage(message)) ||
+            (guardAbortNote !== "" ||
+              (message.text !== CONTINUE_PROMPT && !isCompactionCommandMessage(message)))) ||
           isRestartNoteContinuation(
             run,
             currentRuns,
@@ -3570,32 +3610,17 @@ export const layer: Layer.Layer<
         // A wake may drain output its session buffered instead of sending this text, and a
         // continuation without a note may resume natively: neither is sure to tell the agent.
         const sendsNoPrompt =
-          (sessionWasLive &&
-            message.createdBy === "agent" &&
-            message.creationSource === "provider") ||
+          providerBufferedWake ||
           (run.restartContinuationOfRunId !== undefined && !noteContinuation);
         const owedBackgroundWork = sendsNoPrompt
           ? []
           : pendingRestartCancelledBackgroundWork({
               runs: currentRuns,
               providerTurns: projection.providerTurns,
-              compactionMessageIds: () =>
-                new Set(
-                  projection.messages
-                    .filter(
-                      (candidate) =>
-                        isSlashCommandMessage(candidate) ||
-                        isCompactionCommandMessage(candidate) ||
-                        (goalDriver && parseGoalCommand(candidate) !== null),
-                    )
-                    .map((candidate) => candidate.id),
-                ),
+              compactionMessageIds: deferredNoteMessageIds,
               run,
               attempts: projection.attempts,
-              conversation: conversationProviderThreadIds(
-                providerThread,
-                projection.providerThreads,
-              ),
+              conversation,
             });
         const backgroundWorkNote = promptBackgroundWorkNote(
           owedBackgroundWork,
@@ -3633,6 +3658,7 @@ export const layer: Layer.Layer<
         recoveryNotices.delete(projection.thread.id);
         const restartNote = [
           recoveryNotice ?? "",
+          guardAbortNote,
           backgroundWorkNote.text,
           stoppedTasks.length === 0 ? "" : stoppedDelegatedTasksNote(stoppedTasks),
           restartRetryNotices(run.id, projection.turnItems).at(-1)?.delivery === "unconfirmed"
@@ -4733,6 +4759,7 @@ export const layer: Layer.Layer<
           loadedProviderThread,
           userText,
           slashCommand,
+          skipLoopGuardNote,
           goalCommand,
           noteContinuation,
           backgroundWorkNote,
@@ -4768,6 +4795,7 @@ export const layer: Layer.Layer<
           loadedProviderThread,
           userText,
           slashCommand,
+          skipLoopGuardNote,
           noteContinuation,
           backgroundWorkNote,
           restartNote,
@@ -4855,7 +4883,11 @@ export const layer: Layer.Layer<
         // A login can change while the native session opens. Only matching cached
         // observations can attribute this attempt. Never inherit proof from a retry.
         const afterOpen = beforeOpen ? yield* manualProof(runningRun, activeAttempt) : null;
-        const { quotaCalibrationBinding: _oldProof, ...pendingAttempt } = activeAttempt;
+        const {
+          quotaCalibrationBinding: _oldProof,
+          loopGuardNoteSkipped: _oldLoopGuardNoteSkipped,
+          ...pendingAttempt
+        } = activeAttempt;
         const runningAttempt: OrchestrationV2RunAttempt = {
           ...pendingAttempt,
           ...(afterOpen &&
@@ -4871,6 +4903,7 @@ export const layer: Layer.Layer<
             : { nativeThreadId: runningProviderThread.nativeThreadRef.nativeId }),
           // Recorded with the start: only a completed turn of this attempt proves the agent read it.
           backgroundWorkNote: backgroundWorkNote.told,
+          ...(skipLoopGuardNote ? { loopGuardNoteSkipped: true as const } : {}),
           status: "running",
           startedAt: now,
           startedModes: {

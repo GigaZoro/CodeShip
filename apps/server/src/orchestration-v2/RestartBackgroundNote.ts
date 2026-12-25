@@ -9,6 +9,7 @@ import {
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Run,
+  type OrchestrationV2RunAbort,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
@@ -283,7 +284,7 @@ export function restartCutCalls(
 
 /**
  * What ended background work without a report: its server, its agent process, that process's
- * session, or a Stop, a turn restart or a rollback that closed the process.
+ * session, or a Stop, loop-guard abort, turn restart, or rollback that closed the process.
  */
 export type BackgroundWorkStop =
   | "server-restarted"
@@ -293,6 +294,7 @@ export type BackgroundWorkStop =
   | "session-failed"
   | "session-closed"
   | "stopped"
+  | "loop-guard"
   | "turn-restarted"
   | "rolled-back";
 
@@ -310,6 +312,10 @@ const BACKGROUND_WORK_STOP_TEXT: Record<
   "session-failed": { title: "Agent session failed", lead: "The agent's session failed" },
   "session-closed": { title: "Agent session closed", lead: "The agent's session was closed" },
   stopped: { title: "Chat stopped", lead: "Stopping the chat ended the agent process" },
+  "loop-guard": {
+    title: "Stopped by loop guard",
+    lead: "CodeShip's loop guard ended the agent process",
+  },
   "turn-restarted": {
     title: "Turn restarted",
     lead: "Restarting the turn ended the agent process",
@@ -319,6 +325,194 @@ const BACKGROUND_WORK_STOP_TEXT: Record<
     lead: "Rewinding the conversation ended the agent process",
   },
 };
+
+type LoopGuardAbortCause = Extract<
+  OrchestrationV2RunAbort["cause"],
+  { readonly kind: "loop_guard" }
+>;
+
+function formatLoopGuardReason(cause: LoopGuardAbortCause): string {
+  switch (cause.code) {
+    case "tool_call_cap_exceeded":
+      return `tool-call cap exceeded (${cause.observedCount} of ${cause.limit} tool calls, role: ${cause.role})`;
+    case "turn_cap_exceeded":
+      return `turn cap exceeded (${cause.observedCount} of ${cause.limit} turns, role: ${cause.role})`;
+    case "thrash_circuit_breaker":
+      return `thrash circuit breaker (${cause.observedCount} of ${cause.limit} matching tool failures without progress, role: ${cause.role})`;
+    default:
+      cause.code satisfies never;
+      return `loop guard (${cause.observedCount} of ${cause.limit}, role: ${cause.role})`;
+  }
+}
+
+function formatLoopGuardAction(
+  abort: Pick<OrchestrationV2RunAbort, "resumeBlocked">,
+  code: LoopGuardAbortCause["code"],
+): string {
+  if (abort.resumeBlocked === true) {
+    return "The automatic resume budget is exhausted after repeated loop-guard stops. Do not retry the same loop; summarize your progress and blockers clearly for the user or parent instead of continuing automatically.";
+  }
+  switch (code) {
+    case "tool_call_cap_exceeded":
+    case "turn_cap_exceeded":
+      return "Continue with the work and do not wait for the user.";
+    case "thrash_circuit_breaker":
+      return "Change your approach for the repeated failure, continue with the work, and do not wait for the user.";
+    default:
+      code satisfies never;
+      return "Continue with the work and do not wait for the user.";
+  }
+}
+
+function formatLoopGuardInFlight(
+  abort: Pick<OrchestrationV2RunAbort, "inFlightAtAbort" | "calls">,
+): string {
+  const count = abort.inFlightAtAbort;
+  if (count === 0) {
+    return "No tool calls were in flight at the stop.";
+  }
+  const examples = (abort.calls ?? [])
+    .filter((call) => call.status === undefined || call.status === "unknown")
+    .slice(0, count);
+  const exampleText = examples.map((call) => `${call.tool}:${call.input}`).join(", ");
+  const callSummary =
+    examples.length === 0
+      ? ""
+      : examples.length < count
+        ? ` (including ${exampleText})`
+        : ` (${exampleText})`;
+  return `${count} ${count === 1 ? "call was" : "calls were"} in flight at the stop${callSummary}; verify whether any state-changing action took effect before repeating it.`;
+}
+
+/**
+ * Server note for the first turn after a loop-guard stop, built strictly from the typed
+ * `OrchestrationV2RunAbort`. Provider faults return `undefined` so only loop-guard stops
+ * tell the agent that CodeShip's guard, not the user, interrupted the previous run.
+ */
+export function runAbortNextTurnNote(abort: OrchestrationV2RunAbort): string | undefined {
+  switch (abort.cause.kind) {
+    case "loop_guard":
+      return [
+        "Note: CodeShip's loop guard stopped your previous run; the user did not stop it (even if your transcript shows a user interruption).",
+        `Reason: ${formatLoopGuardReason(abort.cause)}.`,
+        formatLoopGuardInFlight(abort),
+        formatLoopGuardAction(abort, abort.cause.code),
+      ].join(" ");
+    case "provider_fault": {
+      const { code } = abort.cause;
+      switch (code) {
+        case "provider_error":
+        case "transport_error":
+        case "provider_interrupted":
+        case "provider_stream_lost":
+          return undefined;
+        default:
+          code satisfies never;
+          return undefined;
+      }
+    }
+    default:
+      abort.cause satisfies never;
+      return undefined;
+  }
+}
+
+/**
+ * Returns the previous substantive run's loop-guard abort when this turn is the first prompt
+ * after it on the same conversation. Skips fresh-context runs, slash/compaction commands,
+ * rolled-back runs, and failed/cancelled runs whose prompt was never delivered.
+ */
+export function pendingLoopGuardAbort(input: {
+  readonly runs: ReadonlyArray<OrchestrationV2Run>;
+  readonly providerTurns: ReadonlyArray<ProviderTurnState>;
+  readonly compactionMessageIds: ReadonlySet<string> | (() => ReadonlySet<string>);
+  readonly conversation?: ReadonlySet<OrchestrationV2ProviderThread["id"]>;
+  readonly handoffSourceProviderThreadIds?: ReadonlySet<OrchestrationV2ProviderThread["id"]>;
+  readonly run: Pick<
+    OrchestrationV2Run,
+    "id" | "ordinal" | "completedAt" | "userMessageId" | "providerThreadId" | "freshContext"
+  >;
+  readonly attempts: ReadonlyArray<
+    Pick<OrchestrationV2RunAttempt, "id" | "runId" | "loopGuardNoteSkipped">
+  >;
+}): OrchestrationV2RunAbort | undefined {
+  if (input.run.freshContext === true || input.run.providerThreadId === null) return undefined;
+  const eligible = new Set<OrchestrationV2ProviderThread["id"]>(
+    input.conversation ?? [input.run.providerThreadId],
+  );
+  if (input.handoffSourceProviderThreadIds !== undefined) {
+    for (const id of input.handoffSourceProviderThreadIds) eligible.add(id);
+  }
+  const earlier = input.runs.filter(
+    (candidate) =>
+      candidate.id !== input.run.id &&
+      candidate.providerThreadId !== null &&
+      eligible.has(candidate.providerThreadId) &&
+      candidate.status !== "queued" &&
+      candidate.status !== "rolled_back" &&
+      !neverStarted(candidate) &&
+      runRanAfter(input.run, candidate),
+  );
+  if (!earlier.some((candidate) => candidate.abort?.cause.kind === "loop_guard")) {
+    return undefined;
+  }
+  const compactionIds =
+    typeof input.compactionMessageIds === "function"
+      ? input.compactionMessageIds()
+      : input.compactionMessageIds;
+  if (compactionIds.has(input.run.userMessageId)) return undefined;
+  const deliveredAttemptIds = new Set(
+    input.providerTurns
+      .filter((turn) => eligible.has(turn.providerThreadId) && isDeliveredProviderTurn(turn))
+      .map((turn) => turn.runAttemptId),
+  );
+  const deliveredRunIds = new Set<RunId>();
+  const skippedDeliveredRunIds = new Set<RunId>();
+  const attemptsByRunId = new Map<
+    RunId,
+    Array<Pick<OrchestrationV2RunAttempt, "id" | "runId" | "loopGuardNoteSkipped">>
+  >();
+  for (const attempt of input.attempts) {
+    const list = attemptsByRunId.get(attempt.runId) ?? [];
+    list.push(attempt);
+    attemptsByRunId.set(attempt.runId, list);
+    if (deliveredAttemptIds.has(attempt.id)) {
+      if (attempt.loopGuardNoteSkipped === true) {
+        skippedDeliveredRunIds.add(attempt.runId);
+      } else {
+        deliveredRunIds.add(attempt.runId);
+      }
+    }
+  }
+  if (deliveredRunIds.has(input.run.id)) return undefined;
+  const skippedNote = (candidate: OrchestrationV2Run) => {
+    if (deliveredRunIds.has(candidate.id)) return false;
+    if (skippedDeliveredRunIds.has(candidate.id)) return true;
+    const attempts = attemptsByRunId.get(candidate.id);
+    return (
+      attempts !== undefined &&
+      attempts.length > 0 &&
+      attempts.every((attempt) => attempt.loopGuardNoteSkipped === true)
+    );
+  };
+  const latest = earlier.reduce<OrchestrationV2Run | undefined>((best, candidate) => {
+    const userStoppedAfterSkip =
+      candidate.status === "interrupted" &&
+      candidate.abort === undefined &&
+      skippedDeliveredRunIds.has(candidate.id);
+    const substantive =
+      candidate.abort?.cause.kind === "loop_guard" ||
+      (!compactionIds.has(candidate.userMessageId) &&
+        (userStoppedAfterSkip ||
+          (!skippedNote(candidate) &&
+            (candidate.status === "completed" ||
+              candidate.status === "waiting" ||
+              deliveredRunIds.has(candidate.id)))));
+    if (!substantive) return best;
+    return best === undefined || runRanAfter(candidate, best) ? candidate : best;
+  }, undefined);
+  return latest?.abort?.cause.kind === "loop_guard" ? latest.abort : undefined;
+}
 
 /** A run whose turn ended and that only background work, if anything, still holds. */
 export const isSettledRun = (run: Pick<OrchestrationV2Run, "status">): boolean =>

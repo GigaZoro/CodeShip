@@ -1,4 +1,4 @@
-import { CommandId, type NodeId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, type NodeId, type TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
   RUN_ABORT_LIMITS,
   isOrchestrationV2WorkActive,
@@ -12,6 +12,7 @@ import type { ProviderAdapterV2Event } from "@t3tools/provider-core/server/Provi
 import { isExecutionTurnItemType } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import { redactSensitiveText, stripTerminalEscapes } from "@t3tools/shared/redaction";
 import { commandIndicatesFailure } from "@t3tools/shared/toolOutput";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 
 import type { ProjectionStoreV2 } from "./ProjectionStore.ts";
@@ -204,9 +205,35 @@ export const loadAbortToolNodes = Effect.fn("RunAbort.loadToolNodes")(function* 
   return (yield* projections.getThreadRecords(run.threadId, ["nodes"], { nodeIds })).nodes;
 });
 
+export function guardRequestTimestamp(
+  request: Pick<OrchestrationV2TurnItem, "completedAt" | "startedAt" | "updatedAt">,
+): DateTime.Utc {
+  return request.completedAt ?? request.startedAt ?? request.updatedAt ?? DateTime.makeUnsafe(0);
+}
+
+interface ObservedCallState {
+  readonly id: TurnItemId;
+  readonly status: OrchestrationV2TurnItem["status"];
+  readonly completedAt: OrchestrationV2TurnItem["completedAt"];
+  readonly updatedAt: OrchestrationV2TurnItem["updatedAt"];
+}
+
+interface CountInFlightOptions {
+  /** Counts `status === "interrupted"` calls settled at or after this guard-request timestamp. */
+  readonly interruptedSince?: DateTime.Utc;
+}
+
 export function makeAbortContext(run: OrchestrationV2Run, previous?: OrchestrationV2RunAbort) {
-  const calls: OrchestrationV2TurnItem[] = [];
+  const calls: Array<{
+    readonly id: TurnItemId;
+    readonly ordinal: number;
+    readonly summary: ReturnType<typeof callSummary>;
+  }> = [];
   const toolNodes = new Set<NodeId>();
+  const observedCalls = new Map<TurnItemId, ObservedCallState>();
+  // Non-null once the loop guard has requested an interrupt, preserved across newer root turns
+  // during drain (such as Codex goal continuations) so cut calls on the new turn are still tracked.
+  let guardOpenIds: Set<TurnItemId> | null = null;
   let current: OrchestrationV2ProviderTurn | undefined;
   let assistant = previous?.assistant ?? "";
   const owns = (item: OrchestrationV2TurnItem) =>
@@ -217,20 +244,58 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
     item.providerTurnId === current.id &&
     item.nodeId !== null &&
     (item.nodeId === run.rootNodeId || toolNodes.has(item.nodeId));
+  const isCountableCall = (item: OrchestrationV2TurnItem) =>
+    item.type !== "subagent" && owns(item) && isDiagnosticCall(item);
+  const settledNormally = (status: OrchestrationV2TurnItem["status"]) =>
+    status === "completed" || status === "failed";
+  const toObservedState = (item: OrchestrationV2TurnItem): ObservedCallState => ({
+    id: item.id,
+    status: item.status,
+    completedAt: item.completedAt,
+    updatedAt: item.updatedAt,
+  });
+  const isCutOrActive = (call: ObservedCallState, options?: CountInFlightOptions) => {
+    if (isOrchestrationV2WorkActive(call.status)) return true;
+    if (options?.interruptedSince === undefined || call.status !== "interrupted") return false;
+    const settledAt = call.completedAt ?? call.updatedAt;
+    return (
+      settledAt == null ||
+      DateTime.toEpochMillis(settledAt) >= DateTime.toEpochMillis(options.interruptedSince)
+    );
+  };
   return {
     owns,
-    countInFlight(items: Iterable<OrchestrationV2TurnItem>) {
-      let count = 0;
-      for (const item of items) {
-        if (
-          item.type !== "subagent" &&
-          owns(item) &&
-          isDiagnosticCall(item) &&
-          isOrchestrationV2WorkActive(item.status)
-        )
-          count++;
+    markGuardInterrupt(
+      items: Iterable<OrchestrationV2TurnItem> = [],
+      options?: CountInFlightOptions,
+    ) {
+      guardOpenIds ??= new Set();
+      for (const call of observedCalls.values()) {
+        if (isCutOrActive(call, options)) guardOpenIds.add(call.id);
       }
-      return count;
+      for (const item of items) {
+        if (!isCountableCall(item)) continue;
+        const state = toObservedState(item);
+        observedCalls.set(state.id, state);
+        if (isCutOrActive(state, options)) guardOpenIds.add(state.id);
+        else if (settledNormally(state.status)) guardOpenIds.delete(state.id);
+      }
+    },
+    countInFlight(items: Iterable<OrchestrationV2TurnItem>, options?: CountInFlightOptions) {
+      const inFlight = new Set<TurnItemId>();
+      if (guardOpenIds !== null) {
+        for (const id of guardOpenIds) {
+          const call = observedCalls.get(id);
+          if (call === undefined || !settledNormally(call.status)) inFlight.add(id);
+        }
+      }
+      for (const item of items) {
+        if (!isCountableCall(item)) continue;
+        const state = toObservedState(item);
+        if (settledNormally(state.status)) inFlight.delete(state.id);
+        else if (isCutOrActive(state, options)) inFlight.add(state.id);
+      }
+      return inFlight.size;
     },
     message(text: string) {
       if (text) assistant = text;
@@ -240,6 +305,8 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
       current = turn;
       toolNodes.clear();
       calls.length = 0;
+      observedCalls.clear();
+      guardOpenIds?.clear();
     },
     node(node: OrchestrationV2ExecutionNode) {
       if (!current || node.providerTurnId !== current.id) return;
@@ -259,17 +326,31 @@ export function makeAbortContext(run: OrchestrationV2Run, previous?: Orchestrati
       if (item.type === "assistant_message" && item.nodeId === run.rootNodeId && item.text)
         assistant = item.text;
       if (!isDiagnosticCall(item)) return;
+      if (item.type !== "subagent") {
+        const prior = observedCalls.get(item.id);
+        observedCalls.set(item.id, toObservedState(item));
+        if (guardOpenIds !== null) {
+          if (settledNormally(item.status)) guardOpenIds.delete(item.id);
+          else if (
+            isOrchestrationV2WorkActive(item.status) ||
+            (prior === undefined && item.status === "interrupted")
+          ) {
+            guardOpenIds.add(item.id);
+          }
+        }
+      }
+      const entry = { id: item.id, ordinal: item.ordinal, summary: callSummary(item) };
       const i = calls.findIndex((previous) => previous.id === item.id);
-      if (i !== -1) calls[i] = item;
+      if (i !== -1) calls[i] = entry;
       else {
-        calls.push(item);
+        calls.push(entry);
         calls.sort((a, b) => a.ordinal - b.ordinal);
         if (calls.length > RUN_ABORT_LIMITS.calls) calls.shift();
       }
     },
     snapshot(): Pick<OrchestrationV2RunAbort, "calls" | "assistant"> {
       return {
-        calls: calls.map(callSummary),
+        calls: calls.map((entry) => entry.summary),
         ...(assistant ? { assistant: snippet(assistant, RUN_ABORT_LIMITS.assistant) } : {}),
       };
     },

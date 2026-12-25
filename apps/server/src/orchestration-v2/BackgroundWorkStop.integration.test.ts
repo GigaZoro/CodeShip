@@ -10,6 +10,7 @@ import {
   RunAttemptId,
   RunId,
   RuntimeRequestId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -28,6 +29,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import { backgroundWorkStoppedNoticeId } from "./RestartBackgroundNote.ts";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -1146,4 +1148,393 @@ it.effect.each(["missing-session-terminal", "returned-interrupt", "superseded-at
 
 it.effect("Stop holds a provider wake that queues before the stopped turn ends", () =>
   stopEarlierBackgroundWork({ wakeAfterStop: true }),
+);
+
+it.effect.each(["loop-guard", "user-stop"] as const)(
+  "tells the next turn only when %s is a loop-guard stop, and labels lost background work truthfully",
+  (ending) =>
+    Effect.gen(function* () {
+      const cwd = yield* checkpointWorkspace(`guard-next-turn-${ending}`);
+      const events = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      const started: ProviderAdapter.ProviderAdapterV2TurnInput[] = [];
+      const interrupts: ProviderAdapter.ProviderAdapterV2InterruptInput[] = [];
+      let currentThread: ProviderAdapter.ProviderAdapterV2TurnInput["providerThread"] | undefined;
+      let currentTurnId: ProviderTurnId | undefined;
+      let currentOrdinal = 0;
+
+      const adapter: ProviderAdapter.ProviderAdapterV2["Service"] = {
+        instanceId,
+        driver,
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: (input) =>
+          Effect.gen(function* () {
+            const now = yield* DateTime.now;
+            return {
+              instanceId,
+              driver,
+              providerSessionId: input.providerSessionId,
+              providerSession: {
+                id: input.providerSessionId,
+                driver,
+                providerInstanceId: instanceId,
+                status: "ready",
+                cwd,
+                model: modelSelection.model,
+                capabilities: CodexProviderCapabilitiesV2,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+              events: Stream.fromQueue(events),
+              ensureThread: ({ threadId }) =>
+                Effect.succeed({
+                  id: ProviderThreadId.make(`provider-thread:codex:${threadId}`),
+                  driver,
+                  providerInstanceId: instanceId,
+                  providerSessionId: input.providerSessionId,
+                  appThreadId: threadId,
+                  ownerNodeId: null,
+                  nativeThreadRef: { driver, nativeId: `native:${threadId}`, strength: "strong" },
+                  nativeConversationHeadRef: null,
+                  status: "idle",
+                  firstRunOrdinal: null,
+                  lastRunOrdinal: null,
+                  handoffIds: [],
+                  forkedFrom: null,
+                  createdAt: now,
+                  updatedAt: now,
+                }),
+              resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
+              startTurn: (turn) =>
+                Effect.gen(function* () {
+                  started.push(turn);
+                  const turnNow = yield* DateTime.now;
+                  const turnId = ProviderTurnId.make(`provider-turn:${turn.attemptId}`);
+                  currentThread = turn.providerThread;
+                  currentTurnId = turnId;
+                  currentOrdinal = turn.runOrdinal;
+                  yield* Queue.offer(events, {
+                    type: "provider_turn.updated",
+                    driver,
+                    providerTurn: {
+                      id: turnId,
+                      providerThreadId: turn.providerThread.id,
+                      nodeId: turn.rootNodeId,
+                      runAttemptId: turn.attemptId,
+                      nativeTurnRef: {
+                        driver,
+                        nativeId: `native:${turn.attemptId}`,
+                        strength: "strong",
+                      },
+                      ordinal: turn.providerTurnOrdinal,
+                      status: "running",
+                      startedAt: turnNow,
+                      completedAt: null,
+                    },
+                  });
+                }),
+              steerTurn: () => Effect.die("unused"),
+              interruptTurn: (interrupt) =>
+                Effect.gen(function* () {
+                  interrupts.push(interrupt);
+                  const stopNow = yield* DateTime.now;
+                  if (currentThread === undefined || currentTurnId === undefined) return;
+                  if (interrupt.cause === "loop-guard") {
+                    yield* Queue.offer(events, {
+                      type: "turn_item.updated",
+                      driver,
+                      turnItem: {
+                        id: TurnItemId.make("turn-item:guard:1"),
+                        threadId: started.at(-1)!.threadId,
+                        runId: started.at(-1)!.runId,
+                        nodeId: started.at(-1)!.rootNodeId,
+                        providerThreadId: currentThread.id,
+                        providerTurnId: currentTurnId,
+                        nativeItemRef: null,
+                        parentItemId: null,
+                        ordinal: 1,
+                        status: "interrupted",
+                        title: null,
+                        startedAt: stopNow,
+                        completedAt: stopNow,
+                        updatedAt: stopNow,
+                        type: "command_execution",
+                        input: "echo step-1",
+                      },
+                    });
+                  }
+                  yield* Queue.offer(events, {
+                    type: "provider_thread.updated",
+                    driver,
+                    providerThread: {
+                      ...currentThread,
+                      status: "idle",
+                      pendingBackgroundTasks: [],
+                      updatedAt: stopNow,
+                    },
+                    lostBackgroundTasks: [
+                      { taskId: "bg-1", kind: "command", description: "vp run test" },
+                    ],
+                    lostBackgroundTasksCause:
+                      interrupt.cause === "loop-guard" ? "loop-guard" : "stopped",
+                  });
+                  yield* Queue.offer(events, {
+                    type: "provider_turn.updated",
+                    driver,
+                    providerTurn: {
+                      id: currentTurnId,
+                      providerThreadId: currentThread.id,
+                      nodeId: started.at(-1)!.rootNodeId,
+                      runAttemptId: started.at(-1)!.attemptId,
+                      nativeTurnRef: {
+                        driver,
+                        nativeId: `native:${started.at(-1)!.attemptId}`,
+                        strength: "strong",
+                      },
+                      ordinal: started.at(-1)!.providerTurnOrdinal,
+                      status: "interrupted",
+                      startedAt: stopNow,
+                      completedAt: stopNow,
+                    },
+                  });
+                  yield* Queue.offer(events, {
+                    type: "turn.terminal",
+                    driver,
+                    providerThreadId: currentThread.id,
+                    providerTurnId: currentTurnId,
+                    runOrdinal: currentOrdinal,
+                    status: "interrupted",
+                    failure: null,
+                    threadDisposition: "reusable",
+                  });
+                }),
+              respondToRuntimeRequest: () => Effect.die("unused"),
+              readThreadSnapshot: () => Effect.die("unused"),
+              rollbackThread: () => Effect.die("unused"),
+              forkThread: () => Effect.die("unused"),
+            };
+          }),
+      };
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const threadId = ThreadId.make(`thread:guard-next-turn:${ending}`);
+        const watch = (predicate: (event: OrchestrationV2DomainEvent) => boolean) =>
+          orchestrator.streamDomainEvents.pipe(
+            Stream.filter(predicate),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.forkScoped,
+          );
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${ending}`),
+          threadId,
+          projectId: ProjectId.make("project:guard-next-turn"),
+          title: "Guard stop next turn",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        const firstRunning = yield* watch(
+          (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`first:${ending}`),
+          threadId,
+          messageId: MessageId.make(`message:first:${ending}`),
+          text: "Run the scheduled check",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "server",
+          scheduledTaskId: ScheduledTaskId.make("task:guard-next-turn"),
+        });
+        yield* worker.drain();
+        yield* Fiber.join(firstRunning);
+
+        const first = started[0]!;
+        const firstInterrupted = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === first.runId &&
+            event.payload.status === "interrupted",
+        );
+        const now = yield* DateTime.now;
+        if (ending === "loop-guard") {
+          for (let index = 1; index <= 151; index += 1) {
+            // Keep the oldest call open behind 150 finished ones so it falls out of the 3-call sample.
+            const running = index === 1;
+            yield* Queue.offer(events, {
+              type: "turn_item.updated",
+              driver,
+              turnItem: {
+                id: TurnItemId.make(`turn-item:guard:${index}`),
+                threadId,
+                runId: first.runId,
+                nodeId: first.rootNodeId,
+                providerThreadId: first.providerThread.id,
+                providerTurnId: currentTurnId!,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: index,
+                status: running ? "running" : "completed",
+                title: null,
+                startedAt: now,
+                completedAt: running ? null : now,
+                updatedAt: now,
+                type: "command_execution",
+                input: `echo step-${index}`,
+                ...(running ? {} : { exitCode: 0, output: `ok-${index}` }),
+              },
+            });
+          }
+        } else {
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make(`stop:${ending}`),
+            threadId,
+          });
+          yield* worker.drain();
+        }
+        yield* Fiber.join(firstInterrupted);
+        yield* worker.drain();
+
+        const afterFirst = yield* orchestrator.getThreadProjection(threadId);
+        assert.equal(interrupts[0]?.cause, ending === "loop-guard" ? "loop-guard" : undefined);
+        const notice = afterFirst.turnItems.find(
+          (item) => item.id === backgroundWorkStoppedNoticeId(first.runId),
+        );
+        assert.isDefined(notice);
+        if (notice?.type !== "system_notice") {
+          throw new Error("Expected system_notice for stopped background work.");
+        }
+        if (ending === "loop-guard") {
+          assert.equal(
+            afterFirst.runs.find((run) => run.id === first.runId)?.abort?.inFlightAtAbort,
+            1,
+          );
+          assert.equal(notice.title, "Stopped by loop guard");
+          assert.include(notice.message, "CodeShip's loop guard ended the agent process");
+          assert.notInclude(notice.message, "Stopping the chat");
+        } else {
+          assert.equal(notice.title, "Chat stopped");
+          assert.include(notice.message, "Stopping the chat ended the agent process");
+        }
+
+        const secondRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.payload.status === "running" &&
+            event.payload.ordinal === 2,
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`second:${ending}`),
+          threadId,
+          messageId: MessageId.make(`message:second:${ending}`),
+          text: "Continue checking the PR",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(secondRunning);
+
+        const secondPrompt = started[1]!.message.text;
+        if (ending === "loop-guard") {
+          assert.include(secondPrompt, "loop guard");
+          assert.include(secondPrompt, "the user did not stop it");
+          assert.include(secondPrompt, "151 of 150");
+          assert.include(
+            secondPrompt,
+            "1 call was in flight at the stop; verify whether any state-changing action took effect before repeating it.",
+          );
+          assert.notInclude(secondPrompt, "No tool calls were in flight");
+          assert.include(secondPrompt, "Continue with the work and do not wait for the user");
+          assert.include(secondPrompt, "User message:\nContinue checking the PR");
+        } else {
+          assert.notInclude(secondPrompt, "loop guard");
+          assert.notInclude(secondPrompt, "the user did not stop it");
+          assert.notInclude(secondPrompt, "do not wait for the user");
+          assert.include(secondPrompt, "Continue checking the PR");
+        }
+
+        const second = started[1]!;
+        const secondCompleted = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.payload.id === second.runId &&
+            event.payload.status === "completed",
+        );
+        const doneAt = yield* DateTime.now;
+        yield* Queue.offer(events, {
+          type: "provider_turn.updated",
+          driver,
+          providerTurn: {
+            id: currentTurnId!,
+            providerThreadId: currentThread!.id,
+            nodeId: second.rootNodeId,
+            runAttemptId: second.attemptId,
+            nativeTurnRef: { driver, nativeId: `native:${second.attemptId}`, strength: "strong" },
+            ordinal: second.providerTurnOrdinal,
+            status: "completed",
+            startedAt: doneAt,
+            completedAt: doneAt,
+          },
+        });
+        yield* Queue.offer(events, {
+          type: "turn.terminal",
+          driver,
+          providerThreadId: currentThread!.id,
+          providerTurnId: currentTurnId!,
+          runOrdinal: currentOrdinal,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+        yield* Fiber.join(secondCompleted);
+        yield* worker.drain();
+
+        const thirdRunning = yield* watch(
+          (event) =>
+            event.type === "provider-turn.updated" &&
+            event.payload.status === "running" &&
+            event.payload.ordinal === 3,
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`third:${ending}`),
+          threadId,
+          messageId: MessageId.make(`message:third:${ending}`),
+          text: "Next step",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        yield* Fiber.join(thirdRunning);
+
+        assert.equal(started[2]!.message.text, "Next step");
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: `guard-next-turn-${ending}` },
+            ProviderAdapterRegistry.layerSingle(adapter),
+            { runEffectWorker: false },
+          ),
+        ),
+      );
+    }),
 );

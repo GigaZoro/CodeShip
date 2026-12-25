@@ -1402,6 +1402,11 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
    * written each time the attempt starts. Absent on attempts from before it was recorded.
    */
   backgroundWorkNote: Schema.optional(Schema.Array(OrchestrationV2BackgroundWorkNote)),
+  /**
+   * Set when this attempt skipped turn-start loop-guard notes (such as a live buffered provider
+   * wake or slash command) so its run does not consume a pending loop-guard note for later prompts.
+   */
+  loopGuardNoteSkipped: Schema.optional(Schema.Literal(true)),
   runId: RunId,
   attemptOrdinal: PositiveInt,
   rootNodeId: NodeId,

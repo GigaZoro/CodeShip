@@ -9,12 +9,15 @@ import {
 import type {
   OrchestrationV2RestartCancelledBackgroundWork as Work,
   OrchestrationV2Run,
+  OrchestrationV2RunAbort,
   OrchestrationV2Subagent,
 } from "@t3tools/contracts/orchestrationV2";
 import { assert, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 
 import {
+  type BackgroundWorkStop,
+  backgroundWorkStoppedNotice,
   backgroundWorkStoppedNoticeId,
   compactionDelegatedTasksNote,
   cancelledRosterTaskWork,
@@ -25,11 +28,13 @@ import {
   isAwaitedWork,
   isRestartNoteContinuation,
   lostBackgroundWorkRecord,
+  pendingLoopGuardAbort,
   pendingRestartCancelledBackgroundWork,
   promptBackgroundWorkNote,
   restartCancelledBackgroundWorkNote,
   restartContinuationNote,
   restartDelegatedTasksNote,
+  runAbortNextTurnNote,
   mergeRestartCancelledBackgroundWork,
   pendingStoppedDelegatedTasks,
   stoppedDelegatedTasksNote,
@@ -673,3 +678,626 @@ it("traces recoveries that inherit a follow-up's task to the message that starte
 
   assert.equal(delegatedWorkSource(secondRecovery, projection).id, followUp.id);
 });
+
+type LoopGuardAbortCode = Extract<
+  OrchestrationV2RunAbort["cause"],
+  { readonly kind: "loop_guard" }
+>["code"];
+type ProviderFaultAbortCode = Extract<
+  OrchestrationV2RunAbort["cause"],
+  { readonly kind: "provider_fault" }
+>["code"];
+type RunStopCause =
+  | Exclude<BackgroundWorkStop, "loop-guard">
+  | LoopGuardAbortCode
+  | "loop_guard_resume_blocked"
+  | ProviderFaultAbortCode;
+
+const RUN_STOP_CAUSE_EXPECTATIONS = {
+  stopped: {
+    backgroundStop: "stopped",
+    noticeTitle: "Chat stopped",
+    noticeLead: "Stopping the chat ended the agent process",
+    abort: undefined,
+    nextTurn: null,
+  },
+  tool_call_cap_exceeded: {
+    backgroundStop: "loop-guard",
+    noticeTitle: "Stopped by loop guard",
+    noticeLead: "CodeShip's loop guard ended the agent process",
+    abort: {
+      cause: {
+        kind: "loop_guard",
+        code: "tool_call_cap_exceeded",
+        role: "scheduled",
+        observedCount: 151,
+        limit: 150,
+      },
+      inFlightAtAbort: 1,
+      calls: [{ tool: "command_execution", input: "execute", status: "unknown" }],
+    },
+    nextTurn: {
+      includes: [
+        "CodeShip's loop guard stopped your previous run",
+        "the user did not stop it",
+        "tool-call cap exceeded (151 of 150 tool calls, role: scheduled)",
+        "1 call was in flight at the stop (command_execution:execute)",
+        "Continue with the work and do not wait for the user.",
+      ],
+    },
+  },
+  turn_cap_exceeded: {
+    backgroundStop: "loop-guard",
+    noticeTitle: "Stopped by loop guard",
+    noticeLead: "CodeShip's loop guard ended the agent process",
+    abort: {
+      cause: {
+        kind: "loop_guard",
+        code: "turn_cap_exceeded",
+        role: "scheduled",
+        observedCount: 41,
+        limit: 40,
+      },
+      inFlightAtAbort: 0,
+    },
+    nextTurn: {
+      includes: [
+        "CodeShip's loop guard stopped your previous run",
+        "the user did not stop it",
+        "turn cap exceeded (41 of 40 turns, role: scheduled)",
+        "No tool calls were in flight at the stop.",
+        "Continue with the work and do not wait for the user.",
+      ],
+    },
+  },
+  thrash_circuit_breaker: {
+    backgroundStop: "loop-guard",
+    noticeTitle: "Stopped by loop guard",
+    noticeLead: "CodeShip's loop guard ended the agent process",
+    abort: {
+      cause: {
+        kind: "loop_guard",
+        code: "thrash_circuit_breaker",
+        role: "interactive",
+        observedCount: 6,
+        limit: 6,
+      },
+      inFlightAtAbort: 0,
+      calls: [
+        { tool: "command_execution", input: "execute", status: "failed", error: "nonzero_exit" },
+      ],
+    },
+    nextTurn: {
+      includes: [
+        "CodeShip's loop guard stopped your previous run",
+        "the user did not stop it",
+        "thrash circuit breaker (6 of 6 matching tool failures without progress, role: interactive)",
+        "No tool calls were in flight at the stop.",
+        "Change your approach for the repeated failure, continue with the work, and do not wait for the user.",
+      ],
+    },
+  },
+  loop_guard_resume_blocked: {
+    backgroundStop: "loop-guard",
+    noticeTitle: "Stopped by loop guard",
+    noticeLead: "CodeShip's loop guard ended the agent process",
+    abort: {
+      cause: {
+        kind: "loop_guard",
+        code: "tool_call_cap_exceeded",
+        role: "delegated",
+        observedCount: 201,
+        limit: 200,
+      },
+      inFlightAtAbort: 0,
+      resumeBlocked: true,
+    },
+    nextTurn: {
+      includes: [
+        "CodeShip's loop guard stopped your previous run",
+        "the user did not stop it",
+        "tool-call cap exceeded (201 of 200 tool calls, role: delegated)",
+        "No tool calls were in flight at the stop.",
+        "The automatic resume budget is exhausted after repeated loop-guard stops. Do not retry the same loop; summarize your progress and blockers clearly for the user or parent instead of continuing automatically.",
+      ],
+      excludes: ["Continue with the work and do not wait for the user."],
+    },
+  },
+  "turn-restarted": {
+    backgroundStop: "turn-restarted",
+    noticeTitle: "Turn restarted",
+    noticeLead: "Restarting the turn ended the agent process",
+    abort: undefined,
+    nextTurn: null,
+  },
+  "rolled-back": {
+    backgroundStop: "rolled-back",
+    noticeTitle: "Conversation rewound",
+    noticeLead: "Rewinding the conversation ended the agent process",
+    abort: undefined,
+    nextTurn: null,
+  },
+  "server-restarted": {
+    backgroundStop: "server-restarted",
+    noticeTitle: "Server restarted",
+    noticeLead: "The server restarted",
+    abort: undefined,
+    nextTurn: null,
+  },
+  "server-shut-down": {
+    backgroundStop: "server-shut-down",
+    noticeTitle: "Server shut down",
+    noticeLead: "The server shut down",
+    abort: undefined,
+    nextTurn: null,
+  },
+  "process-ended": {
+    backgroundStop: "process-ended",
+    noticeTitle: "Agent process ended",
+    noticeLead: "The agent process ended",
+    abort: undefined,
+    nextTurn: null,
+  },
+  "session-idle": {
+    backgroundStop: "session-idle",
+    noticeTitle: "Agent session closed",
+    noticeLead: "The agent's session was closed after too long without activity",
+    abort: undefined,
+    nextTurn: null,
+  },
+  "session-failed": {
+    backgroundStop: "session-failed",
+    noticeTitle: "Agent session failed",
+    noticeLead: "The agent's session failed",
+    abort: undefined,
+    nextTurn: null,
+  },
+  "session-closed": {
+    backgroundStop: "session-closed",
+    noticeTitle: "Agent session closed",
+    noticeLead: "The agent's session was closed",
+    abort: undefined,
+    nextTurn: null,
+  },
+  provider_error: {
+    backgroundStop: "session-failed",
+    noticeTitle: "Agent session failed",
+    noticeLead: "The agent's session failed",
+    abort: {
+      cause: { kind: "provider_fault", code: "provider_error", detail: "502 Bad Gateway" },
+      inFlightAtAbort: 0,
+    },
+    nextTurn: null,
+  },
+  transport_error: {
+    backgroundStop: "process-ended",
+    noticeTitle: "Agent process ended",
+    noticeLead: "The agent process ended",
+    abort: {
+      cause: { kind: "provider_fault", code: "transport_error", detail: "socket closed" },
+      inFlightAtAbort: 1,
+    },
+    nextTurn: null,
+  },
+  provider_interrupted: {
+    backgroundStop: "process-ended",
+    noticeTitle: "Agent process ended",
+    noticeLead: "The agent process ended",
+    abort: {
+      cause: { kind: "provider_fault", code: "provider_interrupted" },
+      inFlightAtAbort: 0,
+    },
+    nextTurn: null,
+  },
+  provider_stream_lost: {
+    backgroundStop: "process-ended",
+    noticeTitle: "Agent process ended",
+    noticeLead: "The agent process ended",
+    abort: {
+      cause: { kind: "provider_fault", code: "provider_stream_lost" },
+      inFlightAtAbort: 1,
+    },
+    nextTurn: null,
+  },
+} satisfies Record<
+  RunStopCause,
+  {
+    readonly backgroundStop: BackgroundWorkStop;
+    readonly noticeTitle: string;
+    readonly noticeLead: string;
+    readonly abort: OrchestrationV2RunAbort | undefined;
+    readonly nextTurn: {
+      readonly includes: ReadonlyArray<string>;
+      readonly excludes?: ReadonlyArray<string>;
+    } | null;
+  }
+>;
+
+it.each(
+  Object.entries(RUN_STOP_CAUSE_EXPECTATIONS) as Array<
+    [RunStopCause, (typeof RUN_STOP_CAUSE_EXPECTATIONS)[RunStopCause]]
+  >,
+)(
+  "gives every run-ending cause explicit background-work and next-turn wording: %s",
+  (_cause, expected) => {
+    const now = DateTime.makeUnsafe("2026-12-25T10:00:00.000Z");
+    const ended = run(1, claudeThread, {
+      status: expected.abort?.cause.kind === "provider_fault" ? "failed" : "interrupted",
+      startedAt: now,
+      completedAt: now,
+      ...(expected.abort === undefined ? {} : { abort: expected.abort }),
+    });
+    const notice = backgroundWorkStoppedNotice({
+      run: {
+        ...ended,
+        threadId: ThreadId.make("thread:run-stop-table"),
+        rootNodeId: NodeId.make("node:1"),
+      },
+      cause: expected.backgroundStop,
+      work: [{ kind: "shell", label: "vp test", id: "shell-1" }],
+      stoppedAt: now,
+      now,
+      ordinal: 1,
+    });
+    assert.isDefined(notice);
+    assert.equal(notice?.title, expected.noticeTitle);
+    assert.isTrue(
+      notice?.message.startsWith(
+        `${expected.noticeLead} and stopped background work before it finished:`,
+      ),
+      `Expected notice message to start with "${expected.noticeLead}", got "${notice?.message}"`,
+    );
+
+    const next = run(2, claudeThread, { status: "starting", startedAt: null, completedAt: null });
+    const pendingAbort = pendingLoopGuardAbort({
+      runs: [ended, next],
+      providerTurns: [
+        { ...turnFor(ended), status: ended.status === "failed" ? "failed" : "interrupted" },
+      ],
+      compactionMessageIds: new Set(),
+      run: next,
+      attempts: [attemptFor(ended), attemptFor(next)],
+    });
+    const note = pendingAbort === undefined ? undefined : runAbortNextTurnNote(pendingAbort);
+    const directNote =
+      expected.abort === undefined ? undefined : runAbortNextTurnNote(expected.abort);
+    assert.equal(note, directNote);
+    if (expected.nextTurn === null) {
+      assert.isUndefined(note);
+    } else {
+      assert.isDefined(note);
+      for (const fragment of expected.nextTurn.includes) {
+        assert.include(note!, fragment);
+      }
+      if ("excludes" in expected.nextTurn) {
+        for (const fragment of expected.nextTurn.excludes) {
+          assert.notInclude(note!, fragment);
+        }
+      }
+      assert.notInclude(notice?.message ?? "", "Stopping the chat");
+    }
+  },
+);
+
+it.each([
+  {
+    name: "zero in flight ignores completed calls",
+    inFlightAtAbort: 0,
+    calls: [{ tool: "command_execution", input: "execute", status: "completed" as const }],
+    expected: "No tool calls were in flight at the stop.",
+  },
+  {
+    name: "older open call pushed out of the 3-call sample still reports count without fabricating examples",
+    inFlightAtAbort: 1,
+    calls: [
+      { tool: "command_execution", input: "execute", status: "completed" as const },
+      { tool: "file_change", input: "edit", status: "completed" as const },
+      { tool: "file_change", input: "update", status: "completed" as const },
+    ],
+    expected:
+      "1 call was in flight at the stop; verify whether any state-changing action took effect before repeating it.",
+  },
+  {
+    name: "exact example list matches count",
+    inFlightAtAbort: 2,
+    calls: [
+      { tool: "command_execution", input: "execute", status: "unknown" as const },
+      { tool: "file_change", input: "edit", status: "unknown" as const },
+    ],
+    expected:
+      "2 calls were in flight at the stop (command_execution:execute, file_change:edit); verify whether any state-changing action took effect before repeating it.",
+  },
+  {
+    name: "six parallel cut calls with 3-entry sample says including",
+    inFlightAtAbort: 6,
+    calls: [
+      { tool: "command_execution", input: "execute", status: "unknown" as const },
+      { tool: "file_change", input: "edit", status: "unknown" as const },
+      { tool: "file_search", input: "search", status: "unknown" as const },
+    ],
+    expected:
+      "6 calls were in flight at the stop (including command_execution:execute, file_change:edit, file_search:search); verify whether any state-changing action took effect before repeating it.",
+  },
+] as const)("formats loop-guard in-flight counts from inFlightAtAbort: $name", (row) => {
+  const note = runAbortNextTurnNote({
+    cause: {
+      kind: "loop_guard",
+      code: "tool_call_cap_exceeded",
+      role: "scheduled",
+      observedCount: 151,
+      limit: 150,
+    },
+    inFlightAtAbort: row.inFlightAtAbort,
+    calls: row.calls,
+  });
+  assert.isDefined(note);
+  assert.include(note!, row.expected);
+});
+
+const loopGuardBoundaryCases = (): ReadonlyArray<{
+  readonly name: string;
+  readonly input: Parameters<typeof pendingLoopGuardAbort>[0];
+  readonly expected: OrchestrationV2RunAbort | undefined;
+}> => {
+  const now = DateTime.makeUnsafe("2026-12-25T10:00:00.000Z");
+  const guardAbort: OrchestrationV2RunAbort = {
+    cause: {
+      kind: "loop_guard",
+      code: "tool_call_cap_exceeded",
+      role: "scheduled",
+      observedCount: 151,
+      limit: 150,
+    },
+    inFlightAtAbort: 2,
+    calls: [
+      { tool: "command_execution", input: "execute", status: "unknown" },
+      { tool: "file_change", input: "edit", status: "unknown" },
+    ],
+  };
+  const guarded = run(1, claudeThread, {
+    status: "interrupted",
+    startedAt: now,
+    completedAt: now,
+    abort: guardAbort,
+  });
+  const compact = run(2, claudeThread, { status: "completed", startedAt: now, completedAt: now });
+  const failedBeforePrompt = run(3, claudeThread, {
+    status: "failed",
+    startedAt: now,
+    completedAt: now,
+  });
+  const target = run(4, claudeThread, { status: "starting", startedAt: null, completedAt: null });
+  const completedNext = {
+    ...target,
+    status: "completed" as const,
+    startedAt: now,
+    completedAt: now,
+  };
+  const userStoppedNext = {
+    ...target,
+    status: "interrupted" as const,
+    startedAt: now,
+    completedAt: now,
+  };
+  const third = run(5, claudeThread, { status: "starting", startedAt: null, completedAt: null });
+  const cleared = run(2, codexThread, {
+    freshContext: true,
+    status: "starting",
+    startedAt: null,
+    completedAt: null,
+  });
+  const sideThread = ProviderThreadId.make("provider-thread:side-scheduled");
+  const mainCompleted = run(1, claudeThread, {
+    status: "completed",
+    startedAt: now,
+    completedAt: now,
+  });
+  const sideGuarded = run(2, sideThread, {
+    freshContext: true,
+    status: "interrupted",
+    startedAt: now,
+    completedAt: now,
+    abort: guardAbort,
+  });
+  const mainNext = run(3, claudeThread, { status: "starting", startedAt: null, completedAt: null });
+  const rolledBack = { ...guarded, status: "rolled_back" as const };
+  const otherAccountThread = ProviderThreadId.make("provider-thread:claude-other");
+  const failoverNext = run(2, otherAccountThread, {
+    status: "starting",
+    startedAt: null,
+    completedAt: null,
+  });
+  const firstAttempt = RunAttemptId.make("attempt:4a");
+  const secondAttempt = RunAttemptId.make("attempt:4b");
+  const steered = run(4, claudeThread, {
+    activeAttemptId: secondAttempt,
+    status: "starting",
+    startedAt: null,
+    completedAt: null,
+  });
+  return [
+    {
+      name: "compaction itself does not receive the note",
+      input: {
+        runs: [guarded, compact],
+        providerTurns: [{ ...turnFor(guarded), status: "interrupted" as const }],
+        compactionMessageIds: new Set<string>([compact.userMessageId]),
+        run: compact,
+        attempts: [attemptFor(guarded), attemptFor(compact)],
+      },
+      expected: undefined,
+    },
+    {
+      name: "compaction and prompt-dropped failed start do not consume the note",
+      input: {
+        runs: [guarded, compact, failedBeforePrompt, target],
+        providerTurns: [
+          { ...turnFor(guarded), status: "interrupted" as const },
+          turnFor(compact),
+          {
+            ...turnFor(failedBeforePrompt),
+            status: "failed" as const,
+            promptDropped: true as const,
+          },
+        ],
+        compactionMessageIds: new Set<string>([compact.userMessageId]),
+        run: target,
+        attempts: [guarded, compact, failedBeforePrompt, target].map(attemptFor),
+      },
+      expected: guardAbort,
+    },
+    {
+      name: "completed follow-up run consumes the note so later runs do not repeat it",
+      input: {
+        runs: [guarded, completedNext, third],
+        providerTurns: [
+          { ...turnFor(guarded), status: "interrupted" as const },
+          turnFor(completedNext),
+        ],
+        compactionMessageIds: new Set<string>(),
+        run: third,
+        attempts: [guarded, completedNext, third].map(attemptFor),
+      },
+      expected: undefined,
+    },
+    {
+      name: "attempt marked loopGuardNoteSkipped does not consume the note before the next prompt",
+      input: {
+        runs: [guarded, completedNext, third],
+        providerTurns: [
+          { ...turnFor(guarded), status: "interrupted" as const },
+          turnFor(completedNext),
+        ],
+        compactionMessageIds: new Set<string>(),
+        run: third,
+        attempts: [
+          attemptFor(guarded),
+          { ...attemptFor(completedNext), loopGuardNoteSkipped: true as const },
+          attemptFor(third),
+        ],
+      },
+      expected: guardAbort,
+    },
+    {
+      name: "user Stop on a delivered skipped-note wake still clears the earlier guard note",
+      input: {
+        runs: [guarded, userStoppedNext, third],
+        providerTurns: [
+          { ...turnFor(guarded), status: "interrupted" as const },
+          { ...turnFor(userStoppedNext), status: "interrupted" as const },
+        ],
+        compactionMessageIds: new Set<string>(),
+        run: third,
+        attempts: [
+          attemptFor(guarded),
+          { ...attemptFor(userStoppedNext), loopGuardNoteSkipped: true as const },
+          attemptFor(third),
+        ],
+      },
+      expected: undefined,
+    },
+    {
+      name: "user-stopped follow-up run clears the prior guard note",
+      input: {
+        runs: [guarded, userStoppedNext, third],
+        providerTurns: [
+          { ...turnFor(guarded), status: "interrupted" as const },
+          { ...turnFor(userStoppedNext), status: "interrupted" as const },
+        ],
+        compactionMessageIds: new Set<string>(),
+        run: third,
+        attempts: [guarded, userStoppedNext, third].map(attemptFor),
+      },
+      expected: undefined,
+    },
+    {
+      name: "/clear fresh-context run starts clean without prior guard note",
+      input: {
+        runs: [guarded, cleared],
+        providerTurns: [{ ...turnFor(guarded), status: "interrupted" as const }],
+        compactionMessageIds: new Set<string>(),
+        run: cleared,
+        attempts: [guarded, cleared].map(attemptFor),
+      },
+      expected: undefined,
+    },
+    {
+      name: "fresh-context side scheduled run does not leak onto the main conversation",
+      input: {
+        runs: [mainCompleted, sideGuarded, mainNext],
+        providerTurns: [
+          turnFor(mainCompleted),
+          { ...turnFor(sideGuarded), status: "interrupted" as const },
+        ],
+        compactionMessageIds: new Set<string>(),
+        run: mainNext,
+        attempts: [mainCompleted, sideGuarded, mainNext].map(attemptFor),
+      },
+      expected: undefined,
+    },
+    {
+      name: "rolled-back guard-aborted run produces no note",
+      input: {
+        runs: [rolledBack, target],
+        providerTurns: [{ ...turnFor(rolledBack), status: "interrupted" as const }],
+        compactionMessageIds: new Set<string>(),
+        run: target,
+        attempts: [rolledBack, target].map(attemptFor),
+      },
+      expected: undefined,
+    },
+    {
+      name: "account failover on the same native conversation keeps the note",
+      input: {
+        runs: [guarded, failoverNext],
+        providerTurns: [{ ...turnFor(guarded), status: "interrupted" as const }],
+        compactionMessageIds: new Set<string>(),
+        conversation: new Set([claudeThread, otherAccountThread]),
+        run: failoverNext,
+        attempts: [guarded, failoverNext].map(attemptFor),
+      },
+      expected: guardAbort,
+    },
+    {
+      name: "broken-thread handoff bridges the note to the new provider thread",
+      input: {
+        runs: [guarded, failoverNext],
+        providerTurns: [{ ...turnFor(guarded), status: "interrupted" as const }],
+        compactionMessageIds: new Set<string>(),
+        handoffSourceProviderThreadIds: new Set([claudeThread]),
+        run: failoverNext,
+        attempts: [guarded, failoverNext].map(attemptFor),
+      },
+      expected: guardAbort,
+    },
+    {
+      name: "second attempt of a run whose first attempt delivered the prompt does not repeat the note",
+      input: {
+        runs: [guarded, steered],
+        providerTurns: [
+          { ...turnFor(guarded), status: "interrupted" as const },
+          {
+            runAttemptId: firstAttempt,
+            providerThreadId: claudeThread,
+            status: "completed" as const,
+          },
+        ],
+        compactionMessageIds: new Set<string>(),
+        run: steered,
+        attempts: [
+          attemptFor(guarded),
+          { id: firstAttempt, runId: steered.id },
+          { id: secondAttempt, runId: steered.id },
+        ],
+      },
+      expected: undefined,
+    },
+  ];
+};
+
+it.each(loopGuardBoundaryCases())(
+  "delivers the loop-guard note once and respects boundaries: $name",
+  ({ input, expected }) => {
+    assert.deepEqual(pendingLoopGuardAbort(input), expected);
+  },
+);

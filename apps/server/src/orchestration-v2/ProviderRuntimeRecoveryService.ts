@@ -35,6 +35,7 @@ import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import {
   abortDisposition,
   abortNotification,
+  guardRequestTimestamp,
   isAbortRootTurn,
   loadAbortToolNodes,
   makeAbortContext,
@@ -774,7 +775,9 @@ export const make = Effect.gen(function* () {
     return {
       ...guard,
       ...context.snapshot(),
-      inFlightAtAbort: context.countInFlight(turnItems),
+      inFlightAtAbort: context.countInFlight(turnItems, {
+        interruptedSince: guardRequestTimestamp(request),
+      }),
     };
   });
 
