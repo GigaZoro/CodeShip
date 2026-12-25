@@ -2030,11 +2030,14 @@ export const ServerSettings = Schema.Struct({
   ),
   /**
    * Fork-only. Claims a banked Claude or Codex usage reset for an account whose limit is out, when
-   * its plan reset is further away than `maxPlanResetWaitHours` or the reset would otherwise expire
-   * unused. Off by default: a claim spends a reset that cannot be returned.
+   * its plan reset is further away than `maxPlanResetWaitHours`. Off by default: a claim spends a
+   * reset that cannot be returned.
    */
   redeemUsageResets: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
-  /** Fork-only. A plan reset at most this many hours away is waited for instead of spending a reset. */
+  /**
+   * Fork-only. A plan reset at most this many hours away is always waited for, even when a banked
+   * reset expires first.
+   */
   maxPlanResetWaitHours: MaxPlanResetWaitHours.pipe(
     Schema.withDecodingDefault(Effect.succeed(DEFAULT_MAX_PLAN_RESET_WAIT_HOURS)),
   ),

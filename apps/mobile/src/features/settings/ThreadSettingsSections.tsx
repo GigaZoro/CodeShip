@@ -176,7 +176,7 @@ export function AutoSettleSettingsRows(props: {
                 subtitle={
                   managedSettingReason(displayTargets, "redeemUsageResets") ??
                   t(
-                    "When a Claude or Codex account's limit is out, claim one of its banked resets, but only if the plan reset is further away than the wait below or the reset would otherwise expire unused.",
+                    "When a Claude or Codex account's limit is out, claim one of its banked resets, but only if the plan reset is further away than the wait below.",
                   )
                 }
                 value={uniformMobileSetting(displayTargets, "redeemUsageResets")}

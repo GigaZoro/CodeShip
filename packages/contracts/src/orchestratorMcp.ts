@@ -1192,7 +1192,10 @@ export const OrchestratorMcpResetWaitReason = Schema.Literals([
 ]);
 export type OrchestratorMcpResetWaitReason = typeof OrchestratorMcpResetWaitReason.Type;
 
-/** `reset-too-far`: the plan reset was past the wait. `reset-expiring`: the reset would lapse unused. */
+/**
+ * `reset-too-far`: the plan reset was past the wait. `reset-expiring` comes only from a linked
+ * machine on an older version, which also spent a reset about to lapse.
+ */
 export const OrchestratorMcpResetClaimReason = Schema.Literals(["reset-too-far", "reset-expiring"]);
 export type OrchestratorMcpResetClaimReason = typeof OrchestratorMcpResetClaimReason.Type;
 

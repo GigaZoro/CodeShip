@@ -123,19 +123,19 @@ const rows: ReadonlyArray<Row> = [
     expected: [claim("weekly", "claude", 49, "reset-too-far")],
   },
   {
-    name: "claims a reset expiring before a near plan reset",
-    limits: limits([weekly(2)], [grant("weekly", 1)]),
-    expected: [claim("weekly", "claude", 2, "reset-expiring")],
+    name: "waits for a near plan reset even when the banked reset expires first",
+    limits: limits([weekly(47)], [grant("weekly", 1), grant("full", 46)]),
+    expected: [wait("plan-resets-soon", 47)],
   },
   {
-    name: "claims a reset expiring at the plan reset",
-    limits: limits([weekly(2)], [grant("weekly", 2)]),
-    expected: [claim("weekly", "claude", 2, "reset-expiring")],
-  },
-  {
-    name: "waits for a near plan reset when the reset outlives it and the pace is unreadable",
-    limits: limits([weekly(2)], [grant("weekly", 300)]),
-    expected: [wait("plan-resets-soon", 2)],
+    name: "waits for Codex's near plan reset even when its credit expires first",
+    limits: limits(
+      [weekly(47)],
+      [{ program: "codexRateLimits", kind: "full", status: "available", expiresAt: at(1) }],
+      { usageAllowed: false },
+    ),
+    expected: [wait("plan-resets-soon", 47)],
+    options: { accountLimitId: "codex" },
   },
   {
     name: "never claims while usage is allowed, whatever a window shows",
@@ -153,11 +153,6 @@ const rows: ReadonlyArray<Row> = [
       usageAllowed: false,
     }),
     expected: [claim("full", "claude", 100, "reset-too-far")],
-  },
-  {
-    name: "counts the fullest windows as spent when the provider refuses usage before they fill",
-    limits: limits([session(4, 95)], [grant("full", 1)], { usageAllowed: false }),
-    expected: [claim("full", "claude", 4, "reset-expiring")],
   },
   {
     name: "takes the reset that expires first",
@@ -183,13 +178,8 @@ const rows: ReadonlyArray<Row> = [
     expected: [wait("no-reset", 100)],
   },
   {
-    name: "claims a 5-hour reset for the session limit only when it would lapse",
+    name: "waits out a session limit even when its 5-hour reset expires first",
     limits: limits([session(4)], [grant("five_hour", 3)]),
-    expected: [claim("five_hour", "claude", 4, "reset-expiring")],
-  },
-  {
-    name: "waits out a session limit when its 5-hour reset outlives the plan reset",
-    limits: limits([session(4)], [grant("five_hour", 300)]),
     expected: [wait("plan-resets-soon", 4)],
   },
   {
@@ -395,52 +385,13 @@ const rows: ReadonlyArray<Row> = [
     ],
   },
   {
-    name: "claims a reset that expires before the meter next runs out at its pace",
-    // 100% after 3 days of a 7-day window runs out again 3 days into the next one.
-    limits: limits([weekly(24 * 4, { usedPercent: 100 })], [grant("weekly", 24 * 4 + 24 * 3 - 1)]),
-    expected: [claim("weekly", "claude", 24 * 4, "reset-expiring")],
-    options: { maxWaitHours: 200 },
-  },
-  {
-    name: "an earlier-expiring 5-hour reset beats a far full one",
+    name: "claims a 5-hour reset for a session limit past a shorter wait",
     limits: limits([session(4)], [grant("five_hour", 1), grant("full", 400)]),
-    expected: [claim("five_hour", "claude", 4, "reset-expiring")],
-    options: { maxWaitHours: 0 },
+    expected: [claim("five_hour", "claude", 4, "reset-too-far")],
+    options: { maxWaitHours: 3 },
   },
   {
-    name: "only meters the reset clears count toward its next run-out",
-    // The session runs out again within hours, but a weekly reset cannot clear it.
-    limits: limits([weekly(24), session(1, 90)], [grant("weekly", 30)]),
-    expected: [claim("weekly", "claude", 24, "reset-expiring")],
-  },
-  {
-    name: "a window that outlasts the plan reset runs out on what it has left",
-    // The week's last 2% lasts about 1.4 hours at its pace, so it runs out before the reset expires.
-    limits: limits([session(1), weekly(100, { usedPercent: 98 })], [grant("full", 4)]),
-    expected: [wait("plan-resets-soon", 1)],
-  },
-  {
-    name: "claims a reset that expires before the week's last share runs out",
-    limits: limits([session(1), weekly(100, { usedPercent: 98 })], [grant("full", 2)]),
-    expected: [claim("full", "claude", 1, "reset-expiring")],
-  },
-  {
-    name: "keeps a full reset for a Fable week that runs out before it expires",
-    // Fable's last 2% lasts about 1.4 hours once the session is back, and the reset can clear it.
-    limits: limits(
-      [session(1), weekly(100, { usedPercent: 50 }), fable(100, { usedPercent: 98 })],
-      [grant("full", 4)],
-    ),
-    expected: [wait("plan-resets-soon", 1)],
-  },
-  {
-    name: "keeps a full reset for the account's own week, which runs on while Fable waits",
-    // The week's last 10% runs out in about 7.6 hours, before the reset expires.
-    limits: limits([weekly(100, { usedPercent: 90 }), fable(30)], [grant("full", 20)]),
-    expected: [run("plan-available"), wait("plan-resets-soon", 30, "Fable")],
-  },
-  {
-    name: "claims a full reset that expires while the account waits, even with Fable's reset unknown",
+    name: "waits on a Fable meter whose own reset is unknown",
     limits: limits(
       [
         session(1),
@@ -449,35 +400,12 @@ const rows: ReadonlyArray<Row> = [
       ],
       [grant("full", 0.5)],
     ),
-    expected: [
-      claim("full", "claude", 1, "reset-expiring"),
-      wait("unknown-plan-reset", null, "Fable"),
-    ],
+    expected: [wait("plan-resets-soon", 1), wait("unknown-plan-reset", null, "Fable")],
   },
   {
-    name: "claims a 5-hour reset when the week runs out first and holds the session past its expiry",
-    // The week's last 2% lasts about 1.4 hours once the session is back; then nothing runs until it resets.
-    limits: limits([session(1), weekly(100, { usedPercent: 98 })], [grant("five_hour", 6)]),
-    expected: [claim("five_hour", "claude", 1, "reset-expiring")],
-  },
-  {
-    name: "keeps a 5-hour reset for the session's next run-out before it expires",
-    limits: limits([session(1), weekly(100, { usedPercent: 50 })], [grant("five_hour", 6)]),
-    expected: [wait("plan-resets-soon", 1)],
-  },
-  {
-    name: "claims a full reset for Fable when the account's own week lasts past its expiry",
+    name: "waits on Fable's near plan reset even when a full reset expires first",
     limits: limits([weekly(100, { usedPercent: 50 }), fable(30)], [grant("full", 20)]),
-    expected: [
-      run("plan-available"),
-      claim("full", "weekly_scoped:fable", 30, "reset-expiring", "Fable"),
-    ],
-  },
-  {
-    name: "keeps a reset that outlives the next run-out",
-    limits: limits([weekly(24 * 4, { usedPercent: 100 })], [grant("weekly", 24 * 4 + 24 * 3 + 1)]),
-    expected: [wait("plan-resets-soon", 24 * 4)],
-    options: { maxWaitHours: 200 },
+    expected: [run("plan-available"), wait("plan-resets-soon", 30, "Fable")],
   },
 ];
 
