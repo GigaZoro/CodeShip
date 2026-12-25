@@ -33,6 +33,27 @@ function holdLock(lock, ms) {
   return new Promise((resolve) => holder.once("exit", resolve));
 }
 
+/** Has another worktree's fetch move `cwd`'s tracking ref of main while each fetch of `cwd` waits for its pack. */
+function fetchMeanwhile(git, root, cwd) {
+  const hook = path.join(root, "meanwhile.sh").replaceAll("\\", "/");
+  const gitDir = git(cwd, "rev-parse", "--absolute-git-dir");
+  fs.writeFileSync(
+    hook,
+    [
+      `git --git-dir="${gitDir}" fetch -q --upload-pack=git-upload-pack origin main >&2`,
+      'exec "$@"',
+      "",
+    ].join("\n"),
+  );
+  // Git reads packObjectsHook only from its command line and the user's own configuration.
+  git(
+    cwd,
+    "config",
+    "remote.origin.uploadpack",
+    `git -c uploadpack.packObjectsHook='sh "${hook}"' upload-pack`,
+  );
+}
+
 /** What worktree handoff refuses after a rebase; it keeps the AUTO_MERGE a finished one leaves on HEAD's tree. */
 function rebaseLeftovers(git, cwd) {
   const gitPath = (name) => git(cwd, "rev-parse", "--path-format=absolute", "--git-path", name);
@@ -68,6 +89,40 @@ test("fetchMain waits out another worktree's packed-refs lock and leaves no ref 
 
     assert.equal(base, git(mover, "rev-parse", "HEAD"));
     assert.equal(git(cwd, "for-each-ref", "--format=%(refname)", PREFIX), `${PREFIX}other-owner`);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+// AB#19306: a landing 31 minutes in failed on "cannot lock ref 'refs/remotes/origin/main'", which every worktree shares.
+test("fetchMain needs nothing of the shared tracking ref, and moves it on when it can", async () => {
+  const { root, git, clone, commit } = setup();
+  try {
+    const cwd = clone("shared-ref");
+    const mover = clone("mover");
+    const moveMain = (file) => {
+      commit(mover, file);
+      git(mover, "push", "-q", "origin", "HEAD:main");
+      return git(mover, "rev-parse", "HEAD");
+    };
+    const trackingRef = () => git(cwd, "rev-parse", "refs/remotes/origin/main");
+
+    let main = moveMain("moved.txt");
+    assert.equal(await fetchMain(cwd, "origin", "main", "free", call), main);
+    assert.equal(trackingRef(), main);
+
+    fetchMeanwhile(git, root, cwd);
+    main = moveMain("moved-again.txt");
+    assert.equal(await fetchMain(cwd, "origin", "main", "raced", call), main);
+    assert.equal(trackingRef(), main);
+    git(cwd, "config", "--unset", "remote.origin.uploadpack");
+
+    const lock = path.join(cwd, ".git/refs/remotes/origin/main.lock");
+    fs.writeFileSync(lock, "");
+    const locked = moveMain("moved-once-more.txt");
+    assert.equal(await fetchMain(cwd, "origin", "main", "locked", call), locked);
+    assert.equal(trackingRef(), main);
+    assert.equal(git(cwd, "for-each-ref", PREFIX), "");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
@@ -266,6 +321,35 @@ test("syncing to a remote landing under another worktree's packed-refs lock leav
 
     assert.equal(git(cwd, "rev-parse", "HEAD"), landedCommit);
     assert.deepEqual(rebaseLeftovers(git, cwd), []);
+    assert.equal(git(cwd, "for-each-ref", PREFIX), "");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("syncing to a remote landing goes on when another worktree's fetch moves the shared tracking ref", async () => {
+  const { root, git, clone, commit } = setup();
+  try {
+    const cwd = clone("raced-sync");
+    const mover = clone("remote-lander");
+    git(cwd, "switch", "-q", "-c", "cs/raced");
+    commit(cwd, "mine.txt");
+    const tip = git(cwd, "rev-parse", "HEAD");
+    commit(mover, "landed.txt");
+    git(mover, "push", "-q", "origin", "HEAD:main");
+    const landedCommit = git(mover, "rev-parse", "HEAD");
+    fetchMeanwhile(git, root, cwd);
+
+    await syncLocalAfterRemoteLand({
+      cwd,
+      remote: "origin",
+      branch: "main",
+      tip,
+      topic: "cs/raced",
+      landedCommit,
+    });
+
+    assert.equal(git(cwd, "rev-parse", "HEAD"), landedCommit);
     assert.equal(git(cwd, "for-each-ref", PREFIX), "");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

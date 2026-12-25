@@ -42,10 +42,15 @@ test("a second lander cannot push to main while the first holds the turn, and th
     commit(mover, "mover.txt");
     git(mover, "push", "-q", "origin", "HEAD:main");
 
-    // Main from the named remote, as the CLI fetches it, also updates origin/main. A fetch that fails on that leaves
-    // no turn ref behind, before the wait and in the turn, which it gives back.
-    const lock = path.join(first, ".git/refs/remotes/origin/main.lock");
-    fs.mkdirSync(path.dirname(lock), { recursive: true });
+    // A fetch of main that fails leaves no turn ref behind, before the wait and in the turn, which it gives back.
+    const failFetches = () =>
+      git(
+        first,
+        "config",
+        "remote.origin.uploadpack",
+        "git -c uploadpack.packObjectsHook=false upload-pack",
+      );
+    const allowFetches = () => git(first, "config", "--unset", "remote.origin.uploadpack");
     const noTurnRefs = () =>
       assert.deepEqual(
         [
@@ -54,13 +59,13 @@ test("a second lander cannot push to main while the first holds the turn, and th
         ],
         ["", ""],
       );
-    fs.writeFileSync(lock, "");
+    failFetches();
     await assert.rejects(
       () => land({ cwd: first, remote: "origin", check: () => assert.fail("checked") }),
       /git fetch failed/,
     );
     noTurnRefs();
-    fs.rmSync(lock);
+    allowFetches();
 
     // The lander rebases before it waits, and lands again from the rebased tree.
     const rebases = async () => {
@@ -88,14 +93,14 @@ test("a second lander cannot push to main while the first holds the turn, and th
           sleep: () => {
             commit(mover, "moved.txt");
             git(mover, "push", "-q", "origin", "HEAD:main");
-            fs.writeFileSync(lock, "");
+            failFetches();
             release({ cwd: second, remote: origin }, held);
           },
         }),
       /git fetch failed/,
     );
     noTurnRefs();
-    fs.rmSync(lock);
+    allowFetches();
     await rebases();
 
     // Checked before the wait against the main it rebased onto, and under the turn against the one main moved to.

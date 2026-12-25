@@ -360,10 +360,16 @@ async function gitAsync(
  * A fetch from origin's main, given `timeoutMs` of `awakeClock`. A call's limit counts the machine's sleep, so a fetch
  * that ran out of it with less time awake runs again.
  */
-async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal }) {
+async function fetchAwake(cwd, args, { timeoutMs, awakeClock, after, signal, trackChild }) {
   const started = awakeClock();
   for (;;) {
-    const result = await gitAsync(cwd, args, { timeoutMs, after, signal, allowFailure: true });
+    const result = await gitAsync(cwd, args, {
+      timeoutMs,
+      after,
+      signal,
+      trackChild,
+      allowFailure: true,
+    });
     if (result.ok) return result;
     if (!result.timedOut || awakeClock() - started >= timeoutMs) {
       throw new Error(`git ${args[0]} failed: ${result.stderr}`);
@@ -1746,15 +1752,23 @@ function stoppedRebase(cwd) {
 
 /**
  * Main's commit. Into a ref of this landing's own: any other fetch in this checkout can rewrite FETCH_HEAD before it is
- * read. Atomic, because a named remote's fetch also updates its tracking ref, and a failure there must not leave this
- * one behind. It leaves the event loop free, so a fetch under the turn does not hold back its renewals.
+ * read. Into that ref alone (`--refmap=`): a named remote's fetch also updates its tracking ref, which every worktree
+ * shares, and fails when another one's fetch moves it first (AB#19306). It leaves the event loop free, so a fetch under
+ * the turn does not hold back its renewals.
  */
 async function fetchMain(cwd, remote, branch, name, call) {
   const fetched = `refs/worktree/landing-turn/${name}`;
-  const args = [...FETCH_OBJECTS, "--atomic", remote, `+refs/heads/${branch}:${fetched}`];
+  const args = [...FETCH_OBJECTS, "--refmap=", remote, `+refs/heads/${branch}:${fetched}`];
+  const tracking = `refs/remotes/${remote}/${branch}`;
+  const tracked = git(cwd, ["rev-parse", "--verify", "--quiet", tracking], { allowFailure: true });
   try {
     await fetchAwake(cwd, args, call);
-    return git(cwd, ["rev-parse", fetched]).stdout;
+    const main = git(cwd, ["rev-parse", fetched]).stdout;
+    // A check:changed run by hand compares with the tracking ref. Whoever moved or locked it meanwhile keeps it.
+    if (tracked.ok && tracked.stdout !== main) {
+      git(cwd, ["update-ref", tracking, main, tracked.stdout], { allowFailure: true });
+    }
+    return main;
   } finally {
     // A fetch stopped once its ref update began may have written it.
     await dropTransientRef(cwd, fetched);
@@ -3998,7 +4012,7 @@ function acquireWorktreeLock({
         probePid,
       });
       if (existing.locked || existing.self) {
-        throw new Error(formatWorktreeLockError(existing.marker));
+        throw new Error(formatWorktreeLockError(existing.marker), { cause: error });
       }
     }
   }
@@ -7245,23 +7259,14 @@ async function syncLocalAfterRemoteLand({
   after = runAfter,
   trackChild,
 }) {
-  const syncRef = `refs/worktree/landing-turn/sync-${randomUUID()}`;
   try {
-    const fetched = await gitAsync(
-      cwd,
-      [...FETCH_OBJECTS, remote, `+refs/heads/${branch}:${syncRef}`],
-      {
-        allowFailure: true,
-        timeoutMs: mainCallMs,
-        after,
-        trackChild,
-      },
-    );
-    if (!fetched.ok) {
-      warnLanding(`fetch ${remote}/${branch} after remote landing`, new Error(fetched.stderr));
-      return;
-    }
-    const isAncestor = git(cwd, ["merge-base", "--is-ancestor", landedCommit, syncRef], {
+    const main = await fetchMain(cwd, remote, branch, `sync-${randomUUID()}`, {
+      timeoutMs: mainCallMs,
+      awakeClock: awakeNow,
+      after,
+      trackChild,
+    });
+    const isAncestor = git(cwd, ["merge-base", "--is-ancestor", landedCommit, main], {
       allowFailure: true,
     }).ok;
     if (!isAncestor) return;
@@ -7286,8 +7291,6 @@ async function syncLocalAfterRemoteLand({
     if (tip !== landedCommit) await moveToLanded(cwd, landedCommit);
   } catch (error) {
     warnLanding("sync local worktree after remote landing", error);
-  } finally {
-    await dropTransientRef(cwd, syncRef);
   }
 }
 
