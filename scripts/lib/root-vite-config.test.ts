@@ -1,31 +1,54 @@
 // @effect-diagnostics nodeBuiltinImport:off - copies the root Vite config's files into a folder of its own.
 import { loadConfigFromFile } from "vite-plus";
-import { afterEach, describe, expect, it } from "vite-plus/test";
+import { afterEach, describe, expect, it, vi } from "vite-plus/test";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeUtil from "node:util";
 
 const root = NodePath.resolve(import.meta.dirname, "../..");
 const folders: Array<string> = [];
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   for (const folder of folders.splice(0)) NodeFS.rmSync(folder, { recursive: true, force: true });
 });
 
-const loadRootConfig = (folder: string) =>
-  loadConfigFromFile(
-    { command: "serve", mode: "test" },
-    NodePath.join(folder, "vite.config.ts"),
-    folder,
-    "silent",
+const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
+
+const LOAD_CONFIG = `
+import { loadConfigFromFile } from "vite-plus";
+const env = { command: "serve", mode: "test" };
+const loaded = await loadConfigFromFile(env, "vite.config.ts", process.cwd(), "silent");
+console.log(typeof loaded?.config.test);
+`;
+
+/**
+ * Prints the type of the config's `test`. pnpm's `vp` shim sets NODE_PATH to a folder with every
+ * workspace package, and Node reads that only at its start, so this takes a process without it.
+ */
+const loadConfigIn = async (folder: string) => {
+  const { stdout } = await execFile(
+    process.execPath,
+    ["--input-type=module", "--eval", LOAD_CONFIG],
+    { cwd: folder, env: { ...process.env, NODE_PATH: undefined }, timeout: 60_000 },
   );
+  return stdout.trim();
+};
 
 /** The root config and the files it loads, in a folder that links only the root manifest's packages. */
 const copyWithRootPackages = async () => {
   const temp = NodeFS.realpathSync(NodeOS.tmpdir());
   const folder = NodeFS.mkdtempSync(NodePath.join(temp, "t3-root-config-"));
   folders.push(folder);
-  const files = (await loadRootConfig(root))?.dependencies ?? [];
+  const loaded = await loadConfigFromFile(
+    { command: "serve", mode: "test" },
+    NodePath.join(root, "vite.config.ts"),
+    root,
+    "silent",
+  );
+  const files = loaded?.dependencies ?? [];
   for (const file of ["package.json", ...files]) {
     const source = NodePath.resolve(root, file);
     NodeFS.cpSync(source, NodePath.join(folder, NodePath.relative(root, source)));
@@ -44,8 +67,7 @@ const copyWithRootPackages = async () => {
 // workspace package for it. Loading it that way covers every way to name a package.
 describe("the root Vite config after a filtered install", () => {
   it("loads, because it and its files import workspace code by path", async () => {
-    const loaded = await loadRootConfig(await copyWithRootPackages());
-    expect(loaded?.config.test).toBeDefined();
+    expect(await loadConfigIn(await copyWithRootPackages())).toBe("object");
   });
 
   it.each([
@@ -55,6 +77,16 @@ describe("the root Vite config after a filtered install", () => {
   ])("does not load when a file it loads has %s", async (line) => {
     const folder = await copyWithRootPackages();
     NodeFS.appendFileSync(NodePath.join(folder, "scripts/lib/test-workers.ts"), `\n${line}\n`);
-    await expect(loadRootConfig(folder)).rejects.toThrow("@t3tools/shared");
+    const shimPackages = NodePath.join(folder, "shim-packages");
+    NodeFS.mkdirSync(NodePath.join(shimPackages, "@t3tools"), { recursive: true });
+    NodeFS.symlinkSync(
+      NodePath.join(root, "packages/shared"),
+      NodePath.join(shimPackages, "@t3tools/shared"),
+      "junction",
+    );
+    vi.stubEnv("NODE_PATH", shimPackages);
+    await expect(loadConfigIn(folder)).rejects.toThrow(
+      /Cannot find (?:module|package) '@t3tools\/shared/,
+    );
   });
 });
