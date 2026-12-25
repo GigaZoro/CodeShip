@@ -83,6 +83,7 @@ Scenarios are [e2e](https://e2e.com/docs) tests in [`scripts/scenarios`](../../s
 
 ```sh
 vp run scenarios                                                  # run all
+vp run scenarios scenarios/<name>.e2e.ts --target web             # run one, path relative to scripts/
 vp run scenarios:prove scripts/scenarios/<name>.e2e.ts --base main --upload-command "ghdrop upload"
 ```
 
