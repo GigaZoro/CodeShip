@@ -2,8 +2,11 @@ import { afterEach, expect, it, onTestFinished, vi } from "vite-plus/test";
 import {
   SETUP_HEARTBEAT_MS,
   SETUP_IDLE_LIMIT_MS,
+  SETUP_PROOF_RESERVE_MS,
   SETUP_STEP_LIMIT_MS,
+  SETUP_TOTAL_LIMIT_MS,
   setupCheck,
+  setupProofLimit,
   setupStep,
   startSetupHeartbeat,
 } from "./worktree-setup-progress.ts";
@@ -97,6 +100,17 @@ it("ends the quiet steps in progress and later ones when setup is cancelled", as
   cancelSetupSteps("Cancelled by SIGTERM.");
 
   expect([running.aborted, setupStepSignal().aborted]).toEqual([true, true]);
+});
+
+it("stops the proof while the setup still has time to finish", async () => {
+  const early = setupProofLimit(0);
+  const late = setupProofLimit(SETUP_TOTAL_LIMIT_MS - SETUP_PROOF_RESERVE_MS - 20);
+  const over = setupProofLimit(SETUP_TOTAL_LIMIT_MS);
+
+  await expect(untilAborted(late)).rejects.toMatchObject({ name: "TimeoutError" });
+
+  expect(early.aborted).toBe(false);
+  expect(over.reason).toMatchObject({ name: "TimeoutError" });
 });
 
 it("reads a check that failed on its own as changed files", async () => {

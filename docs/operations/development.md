@@ -435,6 +435,10 @@ not download.
   Setup needs the main checkout path before it can write its markers.
 - **Interrupted worktree setup.**
   On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.
+  It prints the reason first, because the second install doubles the setup time.
+  A Windows setup that is short of time skips the proof of its installed files instead of running into its time limit.
+  The worktree works without the proof, but storage cleanup then keeps it.
+  A repeated setup there refuses to replace files it can't verify, so run `vp i` instead.
   A retry also cleans up a recognized `.t3/setup-stage` from a completed or failed run.
   Keep `.t3/setup-stage-cleanup` with the stage. It identifies the directory and tells setup whether to resume removal or leave it alone.
   Storage cleanup holds the worktree while a stage remains.

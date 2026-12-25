@@ -9,7 +9,12 @@ import {
   WindowsWorktreeInspectionError,
   windowsSetupHost,
 } from "./windows-worktree-files.ts";
-import { SETUP_STEP_LIMIT_MS, setupStep, setupStepSignal } from "./worktree-setup-progress.ts";
+import {
+  setupCancelSignal,
+  setupProofLimit,
+  setupStep,
+  setupStepSignal,
+} from "./worktree-setup-progress.ts";
 import { missingSetupPath, sealSetupTrees } from "./worktree-setup-proof.ts";
 
 const GIT_OUTPUT_LIMIT = 8 * 1024 * 1024;
@@ -246,7 +251,7 @@ export const inspectWindowsInPlaceModules = async (cwd: string) => {
   setupStep("Checking the installed dependencies");
   // The in-place install already published these files and only their proof makes them releasable,
   // so a cancelled setup still finishes this check.
-  const signal = AbortSignal.timeout(SETUP_STEP_LIMIT_MS);
+  const signal = setupProofLimit();
   await checkWindowsWorktreeFiles(cwd, { modules, targets: modules, signal });
   return sealSetupTrees(cwd, modules, signal);
 };
@@ -261,6 +266,7 @@ const canRunPreparePrivately = async (cwd: string, manifests: readonly string[])
   return true;
 };
 
+/** Points pnpm's own records at the worktree. Answers why when they cannot be moved. */
 const relocatePnpmState = async (staged: string, worktree: string) => {
   const modules = NodePath.join(staged, "node_modules");
   const canonicalStage = windowsSetupHost ? await NodeFSP.realpath(staged) : staged;
@@ -282,15 +288,27 @@ const relocatePnpmState = async (staged: string, worktree: string) => {
     return stageSpellings.some((spelling) => normalized.includes(spelling));
   };
   const modulesPath = NodePath.join(modules, ".modules.yaml");
-  if (windowsSetupHost && !(await NodeFSP.lstat(modulesPath)).isFile()) return false;
-  const rawLayout = await NodeFSP.readFile(modulesPath, "utf8");
-  const layout = JSON.parse(rawLayout) as { virtualStoreDir?: string; nodeLinker?: string };
-  if (
-    (layout.virtualStoreDir !== undefined && layout.virtualStoreDir !== ".pnpm") ||
-    (layout.nodeLinker !== undefined && layout.nodeLinker !== "isolated") ||
-    includesStage(rawLayout)
-  )
-    return false;
+  if (windowsSetupHost && !(await NodeFSP.lstat(modulesPath)).isFile())
+    return "pnpm's layout record is not a file";
+  const layout = JSON.parse(await NodeFSP.readFile(modulesPath, "utf8")) as {
+    virtualStoreDir?: string;
+    nodeLinker?: string;
+  };
+  if (layout.nodeLinker !== undefined && layout.nodeLinker !== "isolated")
+    return `pnpm used the ${layout.nodeLinker} linker`;
+  // pnpm records its store relative to node_modules, except on Windows, where it is absolute.
+  const store = NodePath.join(worktree, "node_modules", ".pnpm");
+  const absoluteStore =
+    windowsSetupHost &&
+    layout.virtualStoreDir !== undefined &&
+    NodePath.isAbsolute(layout.virtualStoreDir) &&
+    (await movePath(layout.virtualStoreDir)) === store;
+  if (layout.virtualStoreDir !== undefined && layout.virtualStoreDir !== ".pnpm" && !absoluteStore)
+    return "pnpm put its package store outside node_modules/.pnpm";
+  if (absoluteStore) layout.virtualStoreDir = store;
+  const movedLayout = JSON.stringify(layout, null, 2);
+  if (includesStage(movedLayout)) return "pnpm's layout record still names the private copy";
+  if (absoluteStore) await NodeFSP.writeFile(modulesPath, movedLayout);
 
   const lockPath = NodePath.join(modules, ".pnpm", "lock.yaml");
   const lock = await NodeFSP.lstat(lockPath).catch(missingSetupPath);
@@ -300,77 +318,126 @@ const relocatePnpmState = async (staged: string, worktree: string) => {
       lock.size > 8 * 1024 * 1024 ||
       includesStage(await NodeFSP.readFile(lockPath, "utf8")))
   )
-    return false;
+    return "pnpm's installed lockfile cannot be moved";
 
   const statePath = NodePath.join(modules, ".pnpm-workspace-state-v1.json");
   if (await hasSetupEntry(statePath)) {
     const stat = await NodeFSP.lstat(statePath);
-    if (!stat.isFile() || stat.size > 1024 * 1024) return false;
+    const unreadable = "pnpm's workspace record is not in a known form";
+    if (!stat.isFile() || stat.size > 1024 * 1024) return unreadable;
     const state = (await readJson(statePath)) as {
       projects: Record<string, unknown>;
       pnpmfiles: string[];
     };
-    if (!state.projects || !Array.isArray(state.pnpmfiles)) return false;
+    if (!state.projects || !Array.isArray(state.pnpmfiles)) return unreadable;
     const projects = new Map<string, unknown>();
     for (const [name, entry] of Object.entries(state.projects)) {
       const destination = await movePath(name);
-      if (destination === undefined || projects.has(destination)) return false;
+      if (destination === undefined || projects.has(destination))
+        return "pnpm's workspace record names a project outside the private copy";
       projects.set(destination, entry);
     }
     const pnpmfiles = await Promise.all(state.pnpmfiles.map(movePath));
-    if (pnpmfiles.includes(undefined)) return false;
+    if (pnpmfiles.includes(undefined))
+      return "pnpm's workspace record names a pnpmfile outside the private copy";
     const relocated = JSON.stringify({
       ...state,
       projects: Object.fromEntries(projects),
       pnpmfiles,
     });
-    if (includesStage(relocated)) return false;
+    if (includesStage(relocated)) return "pnpm's workspace record still names the private copy";
     await NodeFSP.writeFile(statePath, relocated);
   }
-  return true;
+  return undefined;
 };
 
-const relocateWindowsDependencyLinks = async (
+const RELOCATION_CONCURRENCY = 8;
+/** After one item fails, starts no other and throws once the running ones end. */
+const eachConcurrently = async <T>(items: readonly T[], run: (item: T) => Promise<void>) => {
+  const queue = items.values();
+  let failure: { readonly error: unknown } | undefined;
+  await Promise.all(
+    Array.from({ length: RELOCATION_CONCURRENCY }, async () => {
+      for (const item of queue) {
+        if (failure) return;
+        await run(item).catch((error: unknown) => {
+          failure ??= { error };
+        });
+      }
+    }),
+  );
+  if (failure) throw failure.error;
+};
+
+/**
+ * Points the installed junctions and command shims at the worktree: on Windows pnpm writes both with
+ * absolute paths. Answers why when one cannot be moved.
+ */
+const relocateWindowsDependencyPaths = async (
   staged: string,
   worktree: string,
   modules: readonly string[],
 ) => {
   const canonicalStage = await NodeFSP.realpath(staged);
-  // Resolve every target before replacing any link. pnpm can point one junction at another.
-  const links: Array<{ file: string; target: string; kind: "junction" | "file" }> = [];
+  const found: string[] = [];
+  const shims: string[] = [];
   const pending = modules.map((name) => NodePath.join(staged, name));
   while (pending.length) {
-    const file = pending.pop()!;
-    const stat = await NodeFSP.lstat(file);
-    if (stat.isDirectory()) {
-      for (const child of await NodeFSP.readdir(file)) pending.push(NodePath.join(file, child));
-    } else if (stat.isSymbolicLink()) {
-      const target = windowsLocalPath(await NodeFSP.readlink(file));
-      const relative = await windowsStagedPath(
-        canonicalStage,
-        NodePath.resolve(NodePath.dirname(file), target),
-      );
-      const resolved = await NodeFSP.realpath(file).catch(missingSetupPath);
-      if (
-        relative === undefined ||
-        !resolved ||
-        relativeInside(canonicalStage, resolved) === undefined
-      )
-        return false;
-      if (NodePath.isAbsolute(target)) {
-        links.push({
-          file,
-          target: NodePath.join(worktree, relative),
-          kind: (await NodeFSP.stat(file)).isDirectory() ? "junction" : "file",
-        });
-      }
+    const folder = pending.pop()!;
+    for (const entry of await NodeFSP.readdir(folder, { withFileTypes: true })) {
+      const file = NodePath.join(folder, entry.name);
+      if (entry.isDirectory()) pending.push(file);
+      else if (entry.isSymbolicLink()) found.push(file);
+      else if (NodePath.basename(folder) === ".bin") shims.push(file);
     }
   }
-  for (const { file, target, kind } of links) {
+  // Resolve every target before replacing any link. pnpm can point one junction at another.
+  const links: Array<{ file: string; target: string; kind: "junction" | "file" }> = [];
+  let outside: string | undefined;
+  await eachConcurrently(found, async (file) => {
+    const target = windowsLocalPath(await NodeFSP.readlink(file));
+    const relative = await windowsStagedPath(
+      canonicalStage,
+      NodePath.resolve(NodePath.dirname(file), target),
+    );
+    const resolved = await NodeFSP.realpath(file).catch(missingSetupPath);
+    if (
+      relative === undefined ||
+      !resolved ||
+      relativeInside(canonicalStage, resolved) === undefined
+    ) {
+      outside ??= file;
+      return;
+    }
+    if (NodePath.isAbsolute(target)) {
+      links.push({
+        file,
+        target: NodePath.join(worktree, relative),
+        kind: (await NodeFSP.stat(file)).isDirectory() ? "junction" : "file",
+      });
+    }
+  });
+  if (outside !== undefined)
+    return `${NodePath.relative(staged, outside)} links outside the private copy`;
+  await eachConcurrently(links, async ({ file, target, kind }) => {
     await NodeFSP.unlink(file);
     await NodeFSP.symlink(target, file, kind);
-  }
-  return true;
+  });
+  // The shims spell the copy's path with either slash and as a WSL mount. Every spelling ends in the
+  // worktree's folder name and the copy's place in it.
+  const separator = String.raw`[\\/]+`;
+  const copyPath = new RegExp(
+    `(${RegExp.escape(NodePath.basename(worktree))})${separator}` +
+      NodePath.relative(worktree, staged).split(NodePath.sep).map(RegExp.escape).join(separator) +
+      String.raw`(?![\w.-])`,
+    "gi",
+  );
+  await eachConcurrently(shims, async (file) => {
+    const text = await NodeFSP.readFile(file, "utf8");
+    const moved = text.replace(copyPath, "$1");
+    if (moved !== text) await NodeFSP.writeFile(file, moved);
+  });
+  return undefined;
 };
 
 export const installWorktreeDependencies = async (
@@ -396,6 +463,11 @@ export const installWorktreeDependencies = async (
   const expectedRoots = workspaceModuleRoots(packages);
   if (!(await canRunPreparePrivately(worktree, packages))) return null;
 
+  // Rejecting an install that finished costs a second full one, so it always says why.
+  const reject = (reason: string) => {
+    process.stderr.write(`The private install cannot be used: ${reason}.\n`);
+    return null;
+  };
   // A dead setup leaves at most one private copy, inside its worktree. It may still have an installer.
   await NodeFSP.mkdir(staging, { mode: 0o700 });
   const stage = windowsSetupHost ? await NodeFSP.lstat(staging, { bigint: true }) : undefined;
@@ -431,22 +503,23 @@ export const installWorktreeDependencies = async (
     for (const name of expectedRoots) {
       const entry = await NodeFSP.lstat(NodePath.join(cwd, name)).catch(missingSetupPath);
       if (!entry) continue;
-      if (windowsSetupHost && !entry.isDirectory()) return null;
+      if (windowsSetupHost && !entry.isDirectory()) return reject(`${name} is not a folder`);
       modules.push(name);
     }
     if (!modules.includes("node_modules"))
       throw new Error("Setup did not install root dependencies");
     const expected = new Set(modules.map((name) => "!! " + name + "/"));
-    if (
-      setupStatus(cwd)
-        .split("\0")
-        .some((record) => record !== "" && !expected.has(record))
-    )
-      return null;
-    if (!(await relocatePnpmState(cwd, worktree))) return null;
+    const unexpected = setupStatus(cwd)
+      .split("\0")
+      .find((record) => record !== "" && !expected.has(record));
+    if (unexpected !== undefined)
+      return reject(`the install changed ${unexpected.slice(3)} outside node_modules`);
+    const fixedState = await relocatePnpmState(cwd, worktree);
+    if (fixedState !== undefined) return reject(fixedState);
     if (windowsSetupHost) {
       setupStep("Moving the dependency links");
-      if (!(await relocateWindowsDependencyLinks(cwd, worktree, modules))) return null;
+      const fixedPath = await relocateWindowsDependencyPaths(cwd, worktree, modules);
+      if (fixedPath !== undefined) return reject(fixedPath);
     }
     // pnpm hardlinks local file dependencies to their sources. Retire the private source checkout
     // before sealing so unlinking those aliases cannot change the published files' ctimes.
@@ -458,21 +531,31 @@ export const installWorktreeDependencies = async (
         (await NodeFSP.realpath(NodePath.dirname(source))) !== NodePath.dirname(source) ||
         !(await NodeFSP.lstat(source)).isDirectory()
       )
-        return null;
+        return reject(`${name} is redirected`);
       await NodeFSP.mkdir(NodePath.dirname(target), { recursive: true });
       await NodeFSP.rename(source, target);
     }
     await NodeFSP.rm(cwd, { recursive: true });
     setupStep("Sealing the installed dependencies");
-    const digests = await sealSetupTrees(payload, modules, setupStepSignal(), staging).catch(
-      (error) => {
-        process.stderr.write(
-          `Dependencies could not be sealed (${error instanceof Error ? error.message : String(error)}).\n`,
-        );
-        return null;
-      },
-    );
-    if (!digests) return null;
+    // Running out of time says nothing against the install, and on Windows every link in it was just
+    // resolved and moved. It is published without a proof, which only keeps the checkout from release.
+    // Elsewhere the seal is the only check of the links, so it keeps its full step.
+    const limit = windowsSetupHost ? setupProofLimit() : setupStepSignal();
+    let outOfTime = false;
+    const seal = await sealSetupTrees(
+      payload,
+      modules,
+      AbortSignal.any([setupCancelSignal, limit]),
+      staging,
+    ).catch((error) => {
+      outOfTime = windowsSetupHost && error === limit.reason;
+      process.stderr.write(
+        `Dependencies could not be sealed (${error instanceof Error ? error.message : String(error)}).\n`,
+      );
+      return null;
+    });
+    setupCancelSignal.throwIfAborted();
+    if (!seal && !outOfTime) return null;
 
     if (
       git(worktree, "rev-parse", "--verify", "HEAD") !== head ||
@@ -485,7 +568,7 @@ export const installWorktreeDependencies = async (
         throw new Error(`Setup destination already exists: ${name}`);
       await NodeFSP.rename(NodePath.join(payload, name), NodePath.join(worktree, name));
     }
-    return digests;
+    return { seal };
   } finally {
     // The setup owner defers Windows cleanup so a lock cannot mask the install result.
     if (stage && deferCleanup) deferCleanup(stage);

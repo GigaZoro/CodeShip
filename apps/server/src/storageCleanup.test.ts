@@ -3151,6 +3151,7 @@ describe("owned setup output", () => {
     "an unrelated source edit on repeat",
     "a build cache added after setup",
     "a hangup during install",
+    "a setup with no time left for its proof",
   ] as const;
   const checkSetups = <E>(
     title: string,
@@ -3179,6 +3180,7 @@ describe("owned setup output", () => {
       "two in-place reruns",
       "an interrupted install followed by two reruns",
       "an unrelated source edit on repeat",
+      "a setup with no time left for its proof",
     ];
     const windowsWithPosix = [
       "standard setup only",
@@ -3349,8 +3351,21 @@ if (process.env.T3_TEST_STAGE_STREAM && inWindowsStage) {
   fs.symlinkSync(process.env.T3_TEST_VP, "node_modules/outside", "junction");
   if (process.env.T3_TEST_FAIL_STAGE) throw new Error("failed private install");
 }
-fs.writeFileSync("node_modules/.modules.yaml", JSON.stringify({ storeDir: process.env.T3_TEST_VP }));
+// pnpm writes the paths of its records and command shims in full on Windows only.
 const cwd = process.cwd();
+const windows = process.platform === "win32";
+fs.writeFileSync("node_modules/.modules.yaml", JSON.stringify({
+  storeDir: process.env.T3_TEST_VP,
+  virtualStoreDir: windows ? path.join(cwd, "node_modules/.pnpm") : ".pnpm",
+}));
+if (windows) {
+  const slashed = cwd.split(path.sep).join("/");
+  const mounted = "/mnt/" + slashed[0].toLowerCase() + slashed.slice(2);
+  for (const folder of ["node_modules/.bin", "apps/server/node_modules/.bin"]) {
+    fs.mkdirSync(folder, { recursive: true });
+    fs.writeFileSync(path.join(folder, "example.ps1"), [cwd, slashed, mounted].join("\n"));
+  }
+}
 fs.writeFileSync("node_modules/.pnpm-workspace-state-v1.json", JSON.stringify({
   projects: { [withWindowsAliases(cwd)]: {}, [withWindowsAliases(path.join(cwd, "apps/server"))]: {} },
   pnpmfiles: [
@@ -3410,17 +3425,20 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             }
           ).scripts.find((script) => script.runOnWorktreeCreate)?.command!;
           expect(setupCommand).toBe("node scripts/setup-worktree.ts");
-          const runSetup = (repeat = false, cwd = worktree, attempt?: "interrupt") =>
+          const runSetup = (repeat = false, cwd = worktree, attempt?: "interrupt" | "late") =>
             Effect.promise(
               () =>
                 new Promise<{ success: boolean; output: string }>((resolve) => {
                   NodeChildProcess.execFile(
                     process.execPath,
-                    attempt === "interrupt"
+                    attempt
                       ? [
                           "--input-type=module",
                           "-e",
-                          'process.env.T3_TEST_SETUP_PID = String(process.pid); await import("./scripts/setup-worktree.ts");',
+                          (attempt === "interrupt"
+                            ? "process.env.T3_TEST_SETUP_PID = String(process.pid);"
+                            : "const now = performance.now.bind(performance); performance.now = () => now() + 25 * 60_000;") +
+                            ' await import("./scripts/setup-worktree.ts");',
                         ]
                       : setupCommand.split(" ").slice(1),
                     {
@@ -3569,8 +3587,18 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             expect(output).toContain("Cancelled by SIGHUP.");
             expect(yield* fs.exists(done)).toBe(false);
           }
-          const setup = yield* runSetup();
+          const noProofTime = scenario === "a setup with no time left for its proof";
+          const setup = yield* runSetup(false, worktree, noProofTime ? "late" : undefined);
           expect(setup.success, setup.output).toBe(!race && !failFallback && !failStage);
+          if (noProofTime) {
+            expect(setup.output).toContain("The setup has no time left for its proof.");
+            expect(yield* fs.readFileString(installLog)).toBe("stage\n");
+            expect(yield* fs.exists(NodePath.join(worktree, ".t3/setup-stage"))).toBe(false);
+          }
+          if (outsidePnpmfile)
+            expect(setup.output).toContain(
+              "The private install cannot be used: pnpm's workspace record names a pnpmfile outside the private copy.",
+            );
           // Named steps come only from the running heartbeat, which keeps quiet steps inside the idle limit.
           if (scenario === "standard setup only")
             for (const step of [
@@ -3648,7 +3676,9 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
             scenario === "two in-place reruns" ||
             scenario === "a real dotenv file" ||
             scenario === "a dirty install input";
-          expect(yield* fs.exists(proof)).toBe(!race && (!inPlace || isWindowsHost));
+          expect(yield* fs.exists(proof)).toBe(
+            !race && !noProofTime && (!inPlace || isWindowsHost),
+          );
           const expectLocalReceipt = () =>
             Effect.gen(function* () {
               const receipt = JSON.parse(yield* fs.readFileString(proof));
@@ -3668,6 +3698,20 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
               NodePath.join(worktree, "apps/server"),
             ]);
             expect(state.pnpmfiles).toEqual([NodePath.join(worktree, ".pnpmfile.cjs")]);
+            const layout = JSON.parse(
+              yield* fs.readFileString(NodePath.join(worktree, "node_modules/.modules.yaml")),
+            );
+            expect(layout.virtualStoreDir).toBe(
+              isWindowsHost ? NodePath.join(worktree, "node_modules/.pnpm") : ".pnpm",
+            );
+          }
+          if (!race && isWindowsHost) {
+            const slashed = worktree.split(NodePath.sep).join("/");
+            const mounted = `/mnt/${slashed[0]!.toLowerCase()}${slashed.slice(2)}`;
+            for (const folder of ["node_modules/.bin", "apps/server/node_modules/.bin"])
+              expect(yield* fs.readFileString(NodePath.join(worktree, folder, "example.ps1"))).toBe(
+                [worktree, slashed, mounted].join("\n"),
+              );
           }
           if (scenario === "a dirty install input")
             expect(
@@ -4034,6 +4078,7 @@ fs.writeFileSync("node_modules/seen-inputs.json", JSON.stringify(Object.fromEntr
                       : race ||
                           inPlace ||
                           refreshedInputs ||
+                          noProofTime ||
                           scenario === "a legacy done marker" ||
                           scenario === "an unrelated source edit on repeat"
                         ? "Worktree contains tracked, untracked or ignored local data"
