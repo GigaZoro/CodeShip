@@ -1564,7 +1564,11 @@ it.effect(
       queueNeedsAutoRoute: true,
       modelSelection: requested,
     } as const;
-    let runs: Array<Partial<OrchestrationV2Run>> = [waiting];
+    const owner = {
+      id: RunId.make("run:thread-management:started"),
+      autoRoute: { selection: { instanceId: codexSpare, model: "test" } },
+    } as Partial<OrchestrationV2Run>;
+    let runs: Array<Partial<OrchestrationV2Run>> = [owner, waiting];
     let funded = true;
     const destinations: Array<string | undefined> = [];
     const limits: Array<AutoRoutingConstraints | undefined> = [];
@@ -3859,6 +3863,83 @@ it.effect("resolves a later Auto message to a manual pin made after the last run
       modelSelection: { instanceId, model: "test" },
       autoRoute: { selection: { instanceId, model: "test" } },
     });
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each([
+  { scenario: "stays on the route its owner run proved", ownerOnThread: true },
+  { scenario: "gets a new route when its owner run is not on the thread", ownerOnThread: false },
+])("a started Auto message $scenario (AB#20440)", ({ ownerOnThread }) => {
+  const dispatched: OrchestrationV2ServerCommand[] = [];
+  const checked: ModelSelection[] = [];
+  const presented = { instanceId: ProviderInstanceId.make("claude_old"), model: "claude-opus-5-6" };
+  const proven = {
+    instanceId: ProviderInstanceId.make("claude_new"),
+    model: "claude-opus-5-6",
+    options: [{ id: "effort", value: "high" }],
+  };
+  // An agent that changes its own mode moves the thread's options, not the proven route.
+  const saved = { ...proven, options: [{ id: "effort", value: "low" }] };
+  const silentCompaction = RunId.make("run:silent-compaction");
+  const decision = {
+    version: 1,
+    selection: proven,
+    driver: ProviderDriverKind.make("claudeAgent"),
+    workClass: "interactive",
+    reason: "only_available",
+    entitlement: "claude-plan",
+    decidedAt: "2026-12-26T12:00:00Z",
+    alternative: null,
+    resetsAt: null,
+    observedAt: null,
+    inventory: "measured",
+  } as const;
+  const layer = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: {
+        [presented.instanceId]: { driver: "claudeAgent", enabled: true },
+        [proven.instanceId]: { driver: "claudeAgent", enabled: true },
+      },
+    }),
+    {
+      started: true,
+      tailRunId: silentCompaction,
+      autoRouteOwnerRunId: silentCompaction,
+      runs: () => (ownerOnThread ? [{ id: silentCompaction, autoRoute: decision }] : []),
+      modelSelection: { ...saved, quotaAwareAuto: true },
+      latestRunModelSelection: presented,
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+        getAutoRoutingConstraints: () => Effect.undefined,
+        routeStartedAuto: ({ selection }) => {
+          checked.push(selection);
+          return Effect.succeed({ kind: "stay", selection });
+        },
+      }),
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+        select: () => Effect.succeed(decision),
+      }),
+    },
+  )(dispatched);
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* threads.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:after-silent-compaction"),
+      threadId: ThreadId.make("thread:thread-management:chokepoint"),
+      messageId: MessageId.make("message:after-silent-compaction"),
+      modelSelection: { ...presented, quotaAwareAuto: true },
+      text: "Continue",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    expect(checked).toEqual([ownerOnThread ? proven : saved]);
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toMatchObject({ modelSelection: proven });
+    // Admission accepts a message that stays only when its owner run is there to prove the route.
+    expect("autoRoute" in dispatched[0]!).toBe(!ownerOnThread);
   }).pipe(Effect.provide(layer));
 });
 

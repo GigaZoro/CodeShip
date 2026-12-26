@@ -4563,6 +4563,9 @@ it.effect.each([
         ),
       );
       const boundSelection = yield* Ref.make<ModelSelection>(autoSelection);
+      /** The route a silent compaction proved, behind the run the thread still presents. */
+      const compactionRoute = yield* Ref.make<ModelSelection | null>(null);
+      const compactionRunId = RunId.make("run:bound-auto:silent-compaction");
       const pickedRoutes = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
       const weeklyReading = yield* Ref.make<ServerProvider["usageLimits"]>(undefined);
       const snapshots = yield* PubSub.unbounded<ReadonlyArray<ServerProvider>>();
@@ -4669,15 +4672,16 @@ it.effect.each([
       );
       const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadShell: (id) =>
-          Ref.get(boundSelection).pipe(
-            Effect.map((selection) =>
+          Effect.all([Ref.get(boundSelection), Ref.get(compactionRoute)]).pipe(
+            Effect.map(([selection, proven]) =>
               id === boundThreadId
                 ? ({
                     id: boundThreadId,
                     projectId,
-                    providerInstanceId: selection.instanceId,
-                    modelSelection: selection,
+                    providerInstanceId: (proven ?? selection).instanceId,
+                    modelSelection: proven ? { ...proven, quotaAwareAuto: true } : selection,
                     latestRunModelSelection: selection,
+                    ...(proven && { autoRouteOwnerRunId: compactionRunId }),
                     activeProviderThreadId: "provider-thread:bound-auto" as never,
                     latestRunId: RunId.make("run:bound-auto:1"),
                     runtimeMode: "full-access",
@@ -4689,12 +4693,17 @@ it.effect.each([
             ),
           ),
         getThreadRecords: () =>
-          Effect.succeed({
-            thread: { deletedAt: null },
-            runs: [],
-            subagents: [],
-            providerThreads: [],
-          } as never),
+          Ref.get(compactionRoute).pipe(
+            Effect.map(
+              (selection) =>
+                ({
+                  thread: { deletedAt: null },
+                  runs: selection ? [{ id: compactionRunId, autoRoute: { selection } }] : [],
+                  subagents: [],
+                  providerThreads: [],
+                }) as never,
+            ),
+          ),
         sendToThread: (input) =>
           Ref.update(boundSends, (sent) => [...sent, input]).pipe(
             Effect.as({ commandId: "cmd", threadId: boundThreadId } as never),
@@ -5079,7 +5088,7 @@ it.effect.each([
           { outcome: "skipped", skipReason: "usage_limited" },
         ]);
 
-        // Disable prior tasks before testing Antigravity model-pool cooldowns.
+        // Disable prior tasks before testing the bound thread alone and Antigravity cooldowns.
         yield* service.setEnabled(
           { id: claudeTask.id, enabled: false },
           ScheduledTaskService.CHANGED_IN_APP,
@@ -5088,6 +5097,42 @@ it.effect.each([
           { id: boundTask.id, enabled: false },
           ScheduledTaskService.CHANGED_IN_APP,
         );
+
+        // 2b. claudeA has run out, and a silent compaction moved the thread to claudeB, which has
+        // room but no frontier model. The task runs on the thread's own route instead of waiting
+        // for claudeA, which the thread still presents (AB#20440).
+        yield* Ref.set(providersRef, [
+          makeClaude(claudeA),
+          {
+            ...makeClaude(claudeB),
+            models: makeClaude(claudeB).models.map((model) => ({
+              ...model,
+              slug: "claude-sonnet-5-5",
+              name: "Claude Sonnet 5.5",
+            })),
+          },
+        ]);
+        yield* Ref.set(compactionRoute, { instanceId: claudeB, model: "claude-sonnet-5-5" });
+        const { task: compactedTask } = yield* service.upsert(
+          yield* historyTask("Bound Auto after a silent compaction", {
+            schedule: { type: "interval", everyMs: 10 * 60_000 },
+            threadId: boundThreadId,
+            threadMode: "continue",
+            modelSelection: autoSelection,
+            routingConstraints: { minTier: "frontier" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* TestClock.adjust("11 minutes");
+        expect(yield* finishedRuns(service, compactedTask.id)).toMatchObject([
+          { outcome: "succeeded", skipReason: null },
+        ]);
+        expect(yield* Ref.get(boundSends)).toHaveLength(1);
+        yield* service.setEnabled(
+          { id: compactedTask.id, enabled: false },
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        yield* Ref.set(compactionRoute, null);
 
         // 3. Antigravity model-pool cooldown across two consecutive scheduled Auto occurrences:
         // agA's third-party (Claude) pool rejects with stale/null reset while agB's third-party pool has room.

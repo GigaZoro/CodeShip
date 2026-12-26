@@ -71,7 +71,7 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { vi } from "vite-plus/test";
+import { beforeEach, vi } from "vite-plus/test";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -22897,12 +22897,19 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       },
     ];
   };
-  let codexHasRoom = false;
-  let codexAlternateHasRoom = false;
-  let claudeHasRoom = true;
-  let codexPaysPerUse = false;
+  let codexHasRoom: boolean;
+  let codexAlternateHasRoom: boolean;
+  let claudeHasRoom: boolean;
+  let codexPaysPerUse: boolean;
   // Accounts whose workspace funding the registry has a recent reading for.
-  let fundingRead = true;
+  let fundingRead: boolean;
+  beforeEach(() => {
+    codexHasRoom = false;
+    codexAlternateHasRoom = false;
+    claudeHasRoom = true;
+    codexPaysPerUse = false;
+    fundingRead = true;
+  });
   const fundingProbes: Array<ProviderInstanceId> = [];
   const routingLayer = accountRoutingLayer.pipe(
     Layer.provide(
@@ -23381,6 +23388,134 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           }),
       );
 
+      it.effect.each(["while it runs", "after it ends"] as const)(
+        "keeps an Auto message on the account a silent /compact switched to, sent %s (AB#20440)",
+        (sent) =>
+          Effect.gen(function* () {
+            codexHasRoom = true;
+            codexAlternateHasRoom = true;
+            claudeHasRoom = false;
+            recordedLimits.clear();
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const eventSink = yield* EventSink.EventSinkV2;
+            const settings = yield* ServerSettings.ServerSettingsService;
+            const threadId = ThreadId.make(`silent-compact-owner:${sent.replaceAll(" ", "-")}`);
+            const projectId = ProjectId.make(`${threadId}:project`);
+            const auto = { ...modelSelection, quotaAwareAuto: true };
+            const byPerson = { createdBy: "user", creationSource: "web" } as const;
+            const now = yield* DateTime.now;
+            const runs = orchestrator
+              .getThreadProjection(threadId)
+              .pipe(Effect.map((projection) => projection.runs));
+            const complete = (run: OrchestrationV2Run) =>
+              eventSink.write({
+                events: [
+                  {
+                    id: EventId.make(`${run.id}:done`),
+                    type: "run.updated",
+                    threadId,
+                    runId: run.id,
+                    providerInstanceId: run.providerInstanceId,
+                    occurredAt: now,
+                    payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+                  },
+                ],
+              });
+            yield* settings.updateSettings({
+              failoverLimitedThreads: true,
+              autoResumeLimitedThreads: true,
+              providerInstanceFailoverOrder: [
+                modelSelection.instanceId,
+                alternateInstanceId,
+                claudeInstanceId,
+              ],
+              providerInstances: {
+                [modelSelection.instanceId]: { driver, enabled: true },
+                [alternateInstanceId]: { driver, enabled: true },
+                [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+              },
+            });
+            yield* seedProject({
+              projectId,
+              title: "Checkout",
+              workspaceRoot: `${process.cwd()}/src`,
+              defaultModelSelection: null,
+              createdAt: "2026-01-01T00:00:00.000Z",
+            });
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              commandId: CommandId.make(`${threadId}:create`),
+              threadId,
+              ...byPerson,
+              projectId,
+              title: "Silent compact Auto owner",
+              modelSelection: auto,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: process.cwd(),
+            });
+            yield* Effect.addFinalizer(() =>
+              orchestrator
+                .dispatch({
+                  type: "thread.delete",
+                  commandId: CommandId.make(`${threadId}:delete`),
+                  threadId,
+                })
+                .pipe(Effect.orDie),
+            );
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              commandId: CommandId.make(`${threadId}:first`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:first`),
+              text: "First turn",
+              attachments: [],
+              ...byPerson,
+              modelSelection,
+              requestedModelSelection: auto,
+              autoRoute: autoDecision,
+              dispatchMode: { type: "start_immediately" },
+            });
+            const firstRun = (yield* runs)[0]!;
+            yield* complete(firstRun);
+
+            // The first account has no room when the composer compacts the idle chat.
+            codexHasRoom = false;
+            yield* sendToChat(threadId, {
+              commandId: CommandId.make(`${threadId}:compact`),
+              messageId: MessageId.make(`${threadId}:compact`),
+              text: "/compact",
+              idleCompaction: "onReturn",
+              modelSelection: auto,
+              dispatchMode: { type: "start_immediately" },
+              ...byPerson,
+            });
+            const compaction = (yield* runs)[1]!;
+            assert.equal(compaction.providerInstanceId, alternateInstanceId);
+            if (sent === "after it ends") yield* complete(compaction);
+            const shell = yield* orchestrator.getThreadShell(threadId);
+            assert.equal(shell?.latestRunId, firstRun.id);
+            assert.equal(shell?.autoRouteOwnerRunId, compaction.id);
+
+            codexHasRoom = true;
+            const messageId = MessageId.make(`${threadId}:next`);
+            yield* sendToChat(threadId, {
+              messageId,
+              text: "Continue",
+              modelSelection: auto,
+              dispatchMode: {
+                type: sent === "after it ends" ? "start_immediately" : "queue_after_active",
+              },
+              ...byPerson,
+            });
+            assert.equal(
+              (yield* runs).find((run) => run.userMessageId === messageId)?.providerInstanceId,
+              alternateInstanceId,
+            );
+          }),
+      );
+
       it.effect(
         "moves a queued user message to another provider once the person cancelled the stopped turn's resume, and clears its recovery",
         () =>
@@ -23498,7 +23633,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             );
             assert.equal(thread.limitRecovery?.runId, failedRun.id);
             assert.isTrue(thread.limitRecovery?.autoResume);
-          }).pipe(Effect.ensuring(Effect.sync(() => (codexPaysPerUse = false)))),
+          }),
       );
 
       const ownTask = ScheduledTaskId.make("sched:ab18307-own");
@@ -23778,7 +23913,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               ["starting", alternateInstanceId],
             ],
           );
-        }).pipe(Effect.ensuring(Effect.sync(() => (codexPaysPerUse = false)))),
+        }),
       );
 
       it.effect("recovery still moves an Auto chat's stopped turn to another provider", () =>
@@ -23867,7 +24002,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               );
             assert.equal(started.event.providerInstanceId, claudeInstanceId);
             assert.deepEqual(fundingProbes, [claudeInstanceId]);
-          }).pipe(Effect.ensuring(Effect.sync(() => void (fundingRead = true)))),
+          }),
       );
 
       it.effect(
@@ -23988,7 +24123,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             const started = yield* current;
             assert.equal(started?.status, "starting");
             assert.equal(started?.providerInstanceId, modelSelection.instanceId);
-          }).pipe(Effect.ensuring(Effect.sync(() => void (codexHasRoom = false)))),
+          }),
       );
 
       it.effect.each(["accepted", "rejected"] as const)(
@@ -24036,7 +24171,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             const started = yield* wakeRunOf(threadId);
             assert.equal(started?.status, "starting");
             assert.equal(started?.providerInstanceId, modelSelection.instanceId);
-          }).pipe(Effect.ensuring(Effect.sync(() => void (codexHasRoom = false)))),
+          }),
       );
 
       it.effect(

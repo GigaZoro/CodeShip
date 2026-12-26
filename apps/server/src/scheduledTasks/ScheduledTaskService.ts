@@ -139,6 +139,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
 import * as AccountRouting from "../orchestration-v2/AccountRouting.ts";
+import { readAutoRouteOwnerSelection } from "../orchestration-v2/autoRouteProof.ts";
 import {
   AutoQuotaRouting,
   describeAutoRouteExclusions,
@@ -4737,11 +4738,11 @@ export const layer = Layer.effect(
           checkAutoAvailability = started || boundAutoThread.modelSelection.quotaAwareAuto === true;
           autoRequiredOptions = started ? undefined : boundAutoThread.modelSelection.options;
         } else {
-          const owner = pinnedModelSelection(
-            boundAutoThread.modelSelection.quotaAwareAuto
-              ? (boundAutoThread.latestRunModelSelection ?? boundAutoThread.modelSelection)
-              : boundAutoThread.modelSelection,
+          // A failed read never keeps a task from running: its send reads the owner again.
+          const proven = yield* readAutoRouteOwnerSelection(threadManagement, boundAutoThread).pipe(
+            Effect.orElseSucceed(() => undefined),
           );
+          const owner = proven ?? pinnedModelSelection(boundAutoThread.modelSelection);
           const routed =
             accountRouting.value.routeStartedAuto !== undefined
               ? yield* accountRouting.value.routeStartedAuto({

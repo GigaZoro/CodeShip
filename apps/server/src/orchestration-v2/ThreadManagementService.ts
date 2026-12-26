@@ -94,6 +94,7 @@ import * as Stream from "effect/Stream";
 
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
+import { readAutoRouteOwnerSelection } from "./autoRouteProof.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import {
   abortRecoveryAdmission,
@@ -1684,11 +1685,8 @@ const make = Effect.gen(function* () {
       if (selection.quotaAwareAuto === true) {
         if (yield* hasReceipt(command.commandId)) return command;
         if (started && !restricted) {
-          const owner = pinnedModelSelection(
-            thread.modelSelection.quotaAwareAuto && thread.autoRouteOwnerRunId !== undefined
-              ? (thread.latestRunModelSelection ?? thread.modelSelection)
-              : thread.modelSelection,
-          );
+          const proven = yield* readAutoRouteOwnerSelection(orchestrator, thread);
+          const owner = proven ?? pinnedModelSelection(thread.modelSelection);
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
           const stayOn = (kept: ModelSelection) => ({
             ...command,
@@ -1696,10 +1694,7 @@ const make = Effect.gen(function* () {
             requestedModelSelection: autoRequest,
           });
           // Admission refuses an Auto message with neither a route owner nor a new decision.
-          if (
-            thread.autoRouteOwnerRunId !== undefined &&
-            (yield* waitsForLimitedTurn(command, thread))
-          )
+          if (proven !== undefined && (yield* waitsForLimitedTurn(command, thread)))
             return stayOn(owner);
           const recoveryTarget =
             command.type === "message.dispatch" &&
@@ -1726,8 +1721,7 @@ const make = Effect.gen(function* () {
                 })
               : ({ kind: "reroute" } as const);
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
-          if (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined)
-            return stayOn(checked.selection);
+          if (checked.kind === "stay" && proven !== undefined) return stayOn(checked.selection);
           if (quotaRouting) {
             // Re-routing a started Auto thread must not carry the previous provider's option IDs
             // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
