@@ -159,28 +159,31 @@ hooks itself because `core.hooksPath` is `.vite-hooks`: `machine-config.json` de
 install still runs the push gate. Nothing runs `vp config`: it would point `core.hooksPath` at its
 generated `.vite-hooks/_` shims, which exist only after an install.
 
-The pre-commit hook formats and lints the staged files with `vp staged --no-stash`. Every worktree
-shares the clone's `refs/stash`, so a lint-staged backup kept there would fail a commit, or drop
-another worktree's backup, whenever two worktrees commit at once. Without the backup nothing is
-reverted: the edits of a task that fails stay staged and in the working tree. lint-staged hides the
-unstaged part of a partly staged file while its tasks run and puts it back after them, still
-unstaged. Once a task's edit touches one such part, lint-staged puts them all back with a three-way
-apply, which would stage them: `patches/vite-plus@1.8.0.patch` runs that apply on a copy of the index
-and carries back only its conflicts. The patch also makes lint-staged's git commands read file names
-literally, since Git reads them as patterns: `file[1].txt` would also name `file1.txt` and take its
-unstaged edits into the commit; outside Windows a backslash stays part of a name. It decodes git's
-output once whole, writes the unstaged parts' patch without a diff driver's `textconv`, and reads a
-change of file type in `git status`; otherwise an unstaged edit could reach the commit or be lost.
-Node passes file names on as text, so a name that is not UTF-8 would reach Git and the tasks as
-another file's: the hook fails on such a name instead. It also fails before hiding anything when
-restoring a file would delete what the unstaged parts' patch cannot keep, such as a folder where Git
-tracks a file. A git step that fails, whose output fails to read, or that a signal ends, stops the
-hook before it hides or stages anything more, and an interrupt (SIGINT) that reaches lint-staged
-before its tasks finish fails the commit. When a task's edit conflicts with a file's unstaged part,
-the commit fails and that file is left conflicted, with conflict markers to resolve. When the commit
-fails before the hook puts the unstaged parts back, they stay in `lint-staged/<run>/unstaged.patch`
-under the worktree's git dir, and the hook prints that path. The warning it prints on every commit,
-that it skips its backup, is expected.
+The pre-commit hook runs `vp staged --no-stash`. The warning about skipping the backup is expected.
+All worktrees share `refs/stash`, so two simultaneous commits could block each other or drop the
+wrong backup. If a task fails, inspect its edits in both the working tree and the index before
+retrying. The hook leaves those edits in place.
+
+The hook hides the unstaged parts of partly staged files while tasks run. It stages edits only to
+files matched by the tasks, then restores the hidden parts. A three-way restore uses a copy of the
+index so that only conflicts carry over to the real index. Resolve any conflicts Git reports.
+Some failures, such as an unstaged deletion that conflicts with a formatter edit, can leave a
+recovery patch without conflict markers.
+
+If the hook cannot finish restoring your edits, it prints the path to
+`lint-staged/<run>/unstaged.patch` under the worktree's Git directory. Inspect the patch and
+`git diff` first. Some edits may already be back. If the entire patch is missing from the working
+tree, run `git apply --check --unidiff-zero '<patch>'` from the repository root, then use the
+printed `git apply --unidiff-zero '<patch>'` command in Git Bash or sh. The patch has zero lines of
+context. If only some edits are missing, recover those by hand. Check `git diff --cached` before
+committing again.
+
+When updating Vite+, run `vp test run scripts/pre-commit.test.ts` against the installed bundle.
+Keep literal path handling scoped to file lists so `file[1].txt` cannot match `file1.txt` and
+`git stash push --keep-index` can still use its internal `:/` pattern in backup mode. The patch
+also preserves POSIX backslashes, file type changes and raw file contents despite diff drivers.
+The hook stops on unreadable Git output, non-UTF-8 file names, or an obstruction that restoring a
+tracked file would delete. Rename the file or move the obstruction aside before retrying.
 
 Run `vp run check:changed` on the committed head before any review round, so a review starts on a
 commit that can land. `node .github/scripts/check-changed-receipt.cjs covers <sha>` answers whether

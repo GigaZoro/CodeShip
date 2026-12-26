@@ -1,5 +1,5 @@
 diff --git a/dist/staged/bin.js b/dist/staged/bin.js
-index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b075940e88c6a 100644
+index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..c812cc4bd7828e6d1e9a6161f7729c20e977cd71 100644
 --- a/dist/staged/bin.js
 +++ b/dist/staged/bin.js
 @@ -13,6 +13,7 @@ import { cwd } from "node:process";
@@ -64,7 +64,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  [...NO_SUBMODULE_RECURSE];
 +// File names go back to Git and to tasks as text, and a name that is not UTF-8 decodes as another
 +// file's: the one whose name has the replacement character there.
-+const NOT_UTF8_NAME = "Git listed a file name that is not UTF-8, which lint-staged cannot pass on unchanged. Rename the file.";
++class GitFileNameError extends Error {}
 +/** The part of `output` that lists file names: in `--raw` output before a patch, which holds file contents. */
 +const listedNames = (output, names) => {
 +	const patchStart = names === "raw" ? output.indexOf("\0\0") : -1;
@@ -93,7 +93,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
 +	});
 +	// A git that a signal ends has no exit code, and the step it was for did not happen.
 +	if (result.exitCode !== 0) throw new Error(result.stderr.trimEnd(), { cause: result });
-+	if (options?.names && !isUtf8(listedNames(result.stdoutBytes, options.names))) throw new Error(NOT_UTF8_NAME);
++	if (options?.names && !isUtf8(listedNames(result.stdoutBytes, options.names))) throw new GitFileNameError("Git listed a file name that is not UTF-8. Rename the file before staging changes.");
  	if (options?.trim === false) return result.stdout;
  	return result.stdout.trimEnd();
  };
@@ -202,7 +202,17 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  			return parseGitDiffOutput(output, cwd);
  		};
  		const stagedFiles = await getFiles(getDiffCommand(diff, diffFilter));
-@@ -1528,7 +1562,9 @@ const GIT_DIFF_ARGS = [
+@@ -1411,7 +1445,8 @@ const getStagedFiles = async ({ all, cwd, gitConfigDir, diff, diffFilter }) => {
+ 		])).map(({ filepath }) => filepath));
+ 		/** During merge conflict, return only files changed in both HEAD and MERGE_HEAD */
+ 		return stagedFiles.filter(({ filepath }) => mergeHeadFiles.has(filepath));
+-	} catch {
++	} catch (error) {
++		if (error instanceof GitFileNameError) throw error;
+ 		return null;
+ 	}
+ };
+@@ -1528,7 +1563,9 @@ const GIT_DIFF_ARGS = [
  	"--src-prefix=a/",
  	"--dst-prefix=b/",
  	"--patch",
@@ -213,7 +223,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  ];
  const GIT_APPLY_ARGS = [
  	"-v",
-@@ -1563,13 +1599,28 @@ const QUOTES_REGEXP = /^"(.*)"$/;
+@@ -1563,7 +1600,20 @@ const QUOTES_REGEXP = /^"(.*)"$/;
  * @returns {string[]}
  */
  const cleanGitStashOutput = (lines) => lines.map((line) => line.replace(QUOTES_REGEXP, "$1"));
@@ -235,16 +245,21 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  var GitWorkflow = class {
  	/**
  	* @param {Object} opts
- 	*/
- 	constructor({ allowEmpty, diff, diffFilter, failOnChanges, gitConfigDir, logger, matchedFiles, maxArgLength, topLevelDir }) {
--		this.execGit = (args, options = {}) => execGit(args, {
-+		// File names go to Git as pathspecs, which it reads as globs: `file[1].txt` would also name
-+		// `file1.txt`, whose unstaged edits the patch, the hide and `git add` would then take.
-+		this.execGit = (args, options = {}) => execGit(["--literal-pathspecs", ...args], {
+@@ -1572,7 +1622,13 @@ var GitWorkflow = class {
+ 		this.execGit = (args, options = {}) => execGit(args, {
  			...options,
  			cwd: topLevelDir
++		}).catch((error) => {
++			if (error instanceof GitFileNameError) logger.error(error.message);
++			throw error;
  		});
-@@ -1639,11 +1690,11 @@ var GitWorkflow = class {
++		// Git treats file[1].txt as a pattern. Scope literal mode to file lists, since stash push
++		// needs its internal checkout of :/ to work after it clears the working tree.
++		this.execGitOnFiles = (args, files, options) => this.execGit(["--literal-pathspecs", ...args, "--", ...files], options);
+ 		this.allowEmpty = allowEmpty;
+ 		this.diff = diff;
+ 		this.diffFilter = diffFilter;
+@@ -1639,11 +1695,11 @@ var GitWorkflow = class {
  		* renamed file, the file names are separated by a NUL character
  		* (e.g. `to`\0`from`)
  		*/
@@ -258,28 +273,28 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  			const [index, workingTree] = line;
  			const updatedInIndex = index !== " ";
  			const updatedInWorkingTree = workingTree !== " ";
-@@ -1679,16 +1730,18 @@ var GitWorkflow = class {
+@@ -1679,16 +1735,11 @@ var GitWorkflow = class {
  			}
  			if (this.unstagedFiles) {
  				await ensureDir(this.hiddenPath);
 -				ctx.unstagedPatch = path.join(this.hiddenPath, PATCH_UNSTAGED);
 +				const unstagedPatch = path.join(this.hiddenPath, PATCH_UNSTAGED);
  				const files = processRenames(this.unstagedFiles);
- 				await this.execGit([
- 					"diff",
- 					...GIT_DIFF_ARGS,
- 					"--output",
+-				await this.execGit([
+-					"diff",
+-					...GIT_DIFF_ARGS,
+-					"--output",
 -					ctx.unstagedPatch,
-+					unstagedPatch,
- 					"--",
- 					...files
- 				]);
+-					"--",
+-					...files
+-				]);
++				await this.execGitOnFiles(["diff", ...GIT_DIFF_ARGS, "--output", unstagedPatch], files);
 +				// Named once written: until the run puts the unstaged parts back, they are kept only here.
 +				ctx.unstagedPatch = unstagedPatch;
  			}
  			if (ctx.shouldBackup) {
  				const stashMessage = `lint-staged automatic backup (${ctx.runId})`;
-@@ -1732,10 +1785,60 @@ var GitWorkflow = class {
+@@ -1732,16 +1783,56 @@ var GitWorkflow = class {
  			debugLog$7(error$5);
  		}
  	}
@@ -307,13 +322,8 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
 +		}
 +		if (!folders.length) return;
 +		// A submodule is a folder where Git tracks one.
-+		const submodules = new Set(parseGitZOutput(await this.execGit([
-+			"ls-files",
-+			"--stage",
-+			"-z",
-+			"--",
-+			...folders
-+		], { names: true })).filter((entry) => entry.startsWith("160000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1)));
++		const entries = await this.execGitOnFiles(["ls-files", "--stage", "-z"], folders, { names: true });
++		const submodules = new Set(parseGitZOutput(entries).filter((entry) => entry.startsWith("160000 ")).map((entry) => entry.slice(entry.indexOf("\t") + 1)));
 +		const file = folders.find((folder) => !submodules.has(folder));
 +		if (file) return {
 +			file,
@@ -338,10 +348,17 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
 +		}
  		try {
 -			const files = processRenames(this.unstagedFiles, false);
- 			await this.execGit([
- 				"restore",
- 				"--worktree",
-@@ -1762,9 +1865,11 @@ var GitWorkflow = class {
+-			await this.execGit([
+-				"restore",
+-				"--worktree",
+-				"--",
+-				...files
+-			]);
++			await this.execGitOnFiles(["restore", "--worktree"], files);
+ 			this.logger.log(`${done()} Done hiding unstaged changes to partially staged files!`);
+ 		} catch (error$1) {
+ 			/**
+@@ -1762,9 +1853,11 @@ var GitWorkflow = class {
  				...GIT_DIFF_ARGS,
  				"--raw",
  				"-z",
@@ -356,7 +373,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  		} catch (error) {
  			ctx.errors.add(GitError);
  			this.logger.error("Failed to get diff of unstaged changes!");
-@@ -1794,9 +1899,11 @@ var GitWorkflow = class {
+@@ -1794,9 +1887,11 @@ var GitWorkflow = class {
  				...GIT_DIFF_ARGS,
  				"--raw",
  				"-z",
@@ -371,7 +388,48 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  			const before = parseGitDiffRawWithPatch(ctx.unstagedDiff);
  			const after = parseGitDiffRawWithPatch(diff);
  			/** @type {Set<string>} */
-@@ -1879,14 +1986,47 @@ var GitWorkflow = class {
+@@ -1810,8 +1905,10 @@ var GitWorkflow = class {
+ 					"--git-path",
+ 					"index.lock"
+ 				])) : void 0;
+-				const filesToAdd = defaultIndexLock && activeIndexFile !== defaultIndexLock ? [...addableFiles].filter((file) => this.matchedFiles.has(file)) : [...addableFiles];
+-				if (ctx.shouldFailOnChanges && filesToAdd.length > 0) {
++				// The diff also sees unrelated edits made while tasks ran. Only task inputs can be staged.
++				const filesToAdd = [...addableFiles].filter((file) => this.matchedFiles.has(file));
++				const pathLimited = defaultIndexLock && activeIndexFile !== defaultIndexLock;
++				if (ctx.shouldFailOnChanges && (!pathLimited || filesToAdd.length > 0)) {
+ 					ctx.errors.add(FailOnChangesError);
+ 					this.logger.error(`${error()} Tasks modified files and --fail-on-changes was used!`);
+ 					return;
+@@ -1820,24 +1917,16 @@ var GitWorkflow = class {
+ 				/** Needs to be run serially because of locking Git operation */
+ 				for (const { files } of addCommands) {
+ 					debugLog$7("Updating active Git index: %s", activeIndexFile);
+-					await this.execGit([
+-						"add",
+-						"--",
+-						...files
+-					]);
++					await this.execGitOnFiles(["add"], files);
+ 					debugLog$7("Done updating Git index: %s", activeIndexFile);
+ 					/**
+ 					* If the active index file is a non-default lockfile, we are committing with a pathspec
+ 					* without having explicitly run `git add`. In this case we need to also update the
+ 					* default index, otherwise there will be leftover diff after committing
+ 					*/
+-					if (defaultIndexLock && activeIndexFile !== defaultIndexLock) {
++					if (pathLimited) {
+ 						debugLog$7("Updating default Git index again: %s", defaultIndexLock);
+-						await this.execGit([
+-							"add",
+-							"--",
+-							...files
+-						], { env: { GIT_INDEX_FILE: defaultIndexLock } });
++						await this.execGitOnFiles(["add"], files, { env: { GIT_INDEX_FILE: defaultIndexLock } });
+ 						debugLog$7("Done updating default Git index lock: %s", defaultIndexLock);
+ 					}
+ 				}
+@@ -1879,14 +1968,47 @@ var GitWorkflow = class {
  		} catch (applyError) {
  			debugLog$7("Error while restoring changes:");
  			debugLog$7(applyError);
@@ -426,7 +484,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  				await removeDir(this.hiddenPath);
  				ctx.unstagedPatch = null;
  			} catch (threeWayApplyError) {
-@@ -1907,7 +2047,7 @@ var GitWorkflow = class {
+@@ -1907,16 +2029,10 @@ var GitWorkflow = class {
  				"--name-only",
  				"-z",
  				untrackedTree
@@ -434,8 +492,18 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
 +			], { names: true }).then(parseGitZOutput);
  			if (untrackedFiles.length) {
  				debugLog$7("Found untracked files: %s", untrackedFiles);
- 				await this.execGit([
-@@ -1976,6 +2116,8 @@ var GitWorkflow = class {
+-				await this.execGit([
+-					"restore",
+-					"--source",
+-					untrackedTree,
+-					"--",
+-					...untrackedFiles.map(normalizePath)
+-				]);
++				await this.execGitOnFiles(["restore", "--source", untrackedTree], untrackedFiles.map(normalizePath));
+ 				this.logger.log(`${done()} Done restoring untracked files!`);
+ 			} else this.logger.log(`${cancelled()} ${dim("No untracked files to restore!")}`);
+ 		} catch (restoreUntrackedFilesError) {
+@@ -1976,6 +2092,8 @@ var GitWorkflow = class {
  			ctx.errors.add(GitError);
  			this.logger.error(`${error()} Failed to clean up temporary files!`);
  			debugLog$7(error$4);
@@ -444,7 +512,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  		}
  	}
  };
-@@ -2248,7 +2390,10 @@ const listConfigFilesFromGit = async ({ cwd, topLevelDir }) => execGit([
+@@ -2248,7 +2366,10 @@ const listConfigFilesFromGit = async ({ cwd, topLevelDir }) => execGit([
  	"--exclude-standard",
  	"--",
  	...CONFIG_PATHSPEC
@@ -456,7 +524,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  	const possibleConfigFiles = lines.flatMap((line) => {
  		/**
  		* Leave out lines starting with "S " to ignore not-checked-out files in a sparse repo.
-@@ -2406,7 +2551,13 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -2406,7 +2527,13 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		ctx.errors.add(GitRepoError);
  		throw createError(ctx, GitRepoError);
  	}
@@ -471,7 +539,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  	ctx.shouldBackup = hasInitialCommit && stash;
  	if (!ctx.shouldBackup) thisLogger.warn(skippingBackup(all, hasInitialCommit, diff));
  	if (!ctx.shouldHidePartiallyStaged && !ctx.shouldHideUnstaged && !ctx.shouldHideAll) thisLogger.warn(skippingHidePartiallyChanged());
-@@ -2521,12 +2672,15 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -2521,12 +2648,15 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		topLevelDir
  	});
  	await git.prepare(ctx);
@@ -488,7 +556,7 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  	if (updateIndexSkipped(ctx)) thisLogger.log(`${cancelled()} ${dim("Skipped staging changes from tasks…")}`);
  	else await git.updateIndex(ctx);
  	if (shouldRestoreUnstagedChanges(ctx)) {
-@@ -2542,8 +2696,10 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
+@@ -2542,8 +2672,10 @@ const runAll = async ({ all, allowEmpty, concurrent, configObject, configPath, c
  		else await git.restoreOriginalState(ctx);
  	}
  	if (cleanupEnabled(ctx)) {
@@ -501,7 +569,18 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
  	}
  	if (ctx.errors.size > 0) throw createError(ctx);
  	return ctx;
-@@ -2641,15 +2797,15 @@ const lintStaged = async (options = {}, logger = console) => {
+@@ -2634,6 +2766,10 @@ const lintStaged = async (options = {}, logger = console) => {
+ 		printTaskOutput(ctx, logger);
+ 		return true;
+ 	} catch (runAllError) {
++		if (runAllError instanceof GitFileNameError) {
++			logger.error(runAllError.message);
++			return false;
++		}
+ 		if (runAllError?.ctx?.errors) {
+ 			const { ctx } = runAllError;
+ 			if (ctx.errors.has(ConfigNotFoundError)) logger.error(noConfiguration());
+@@ -2641,15 +2777,18 @@ const lintStaged = async (options = {}, logger = console) => {
  			else if (ctx.errors.has(ApplyEmptyCommitError)) logger.warn(preventedEmptyCommit());
  			else if (ctx.errors.has(FailOnChangesError)) {
  				logger.warn(preventedTaskModifications() + "\n");
@@ -522,6 +601,9 @@ index efc5a3d0a397bcfa383d68d563733363ba1a7d1a..888a250065418512a3ac637aa53b0759
 +			if (ctx.unstagedPatch) {
 +				logger.warn(unstagedChangesBackupStashLocation());
 +				logger.warn(ctx.unstagedPatch);
++				const quoted = "'" + normalizePath(ctx.unstagedPatch).replaceAll("'", "'\\''") + "'";
++				logger.warn("Check which edits are still missing. To restore the entire patch from the repository root in Git Bash or sh, run");
++				logger.warn(`git apply --unidiff-zero ${quoted}`);
  			}
  			printTaskOutput(ctx, logger);
  			return false;

@@ -5,7 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { isLinuxHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { assert, describe, expect, it, vi } from "vite-plus/test";
 import { localVitePlusCommand } from "./check-changed-command.ts";
 
 const HOOK = NodePath.resolve(import.meta.dirname, "../.vite-hooks/pre-commit");
@@ -182,29 +182,16 @@ const prependPath = (env: NodeJS.ProcessEnv, entry: string): NodeJS.ProcessEnv =
   return next;
 };
 
-const installedVpStagedInvocation = (
-  dir: string,
-  env: NodeJS.ProcessEnv,
-  args: ReadonlyArray<string>,
-) => {
-  const [command, commandArgs] = localVitePlusCommand(["staged", ...args]);
-  return {
-    command,
-    args: commandArgs,
-    env: prependPath(env, NodePath.join(dir, "node_modules/.bin")),
-  };
-};
-
 /** Runs the installed `vp staged` with `args` in `dir`, where it finds `interceptGit`'s script as `git`. */
 const runInstalledVpStaged = (
   dir: string,
   env: NodeJS.ProcessEnv,
   args: ReadonlyArray<string>,
 ): NodeChildProcess.SpawnSyncReturns<string> => {
-  const invocation = installedVpStagedInvocation(dir, env, args);
-  return NodeChildProcess.spawnSync(invocation.command, invocation.args, {
+  const [command, commandArgs] = localVitePlusCommand(["staged", ...args]);
+  return NodeChildProcess.spawnSync(command, commandArgs, {
     cwd: dir,
-    env: invocation.env,
+    env: prependPath(env, NodePath.join(dir, "node_modules/.bin")),
     encoding: "utf8",
   });
 };
@@ -496,10 +483,6 @@ describe("pre-commit hook", () => {
       interceptGit: { args: GIT_HIDE, instead: "exit 1" },
     },
     {
-      failure: "taking the unstaged diff fails",
-      interceptGit: { args: GIT_UNSTAGED_DIFF, instead: "exit 1" },
-    },
-    {
       failure: "staging the task's edit fails",
       interceptGit: { args: '*" add -- "*', instead: "exit 1" },
     },
@@ -524,6 +507,32 @@ describe("pre-commit hook", () => {
           expect(`${commit.stdout}${commit.stderr}`).toContain(Object.keys(patches)[0]);
         },
         { interceptGit },
+      );
+    },
+  );
+
+  it.skipIf(isWindowsHost)(
+    "prints a working recovery command when taking the unstaged diff fails",
+    () => {
+      commitTwoPartlyStagedFiles(
+        "formatted\n",
+        ({ commit, dir, intercepted, run }) => {
+          expect(commit.status).not.toBe(0);
+          expect(intercepted).toBe(true);
+          const patches = keptPatches(dir);
+          expect(Object.values(patches)).toEqual([expect.stringContaining("+THREE")]);
+          const [patch] = Object.keys(patches);
+          assert.isDefined(patch);
+          expect(`${commit.stdout}${commit.stderr}`).toContain(
+            `git apply --unidiff-zero ${shQuote(patch)}`,
+          );
+          run("apply", "--unidiff-zero", patch);
+          expect(run("show", ":other.txt")).toBe("ONE\ntwo\nthree");
+          expect(NodeFS.readFileSync(NodePath.join(dir, "other.txt"), "utf8")).toBe(
+            "ONE\ntwo\nTHREE\n",
+          );
+        },
+        { interceptGit: { args: GIT_UNSTAGED_DIFF, instead: "exit 1" } },
       );
     },
   );
@@ -609,6 +618,52 @@ describe("pre-commit hook", () => {
     },
   );
 
+  it.each([
+    { outcome: "passes", status: 0, task: "" },
+    {
+      outcome: "fails",
+      status: 1,
+      task: 'fs.writeFileSync("notes.txt", "modified"); process.exit(1);',
+    },
+  ])(
+    "keeps staged and unstaged work when vp staged --hide-unstaged uses a backup and the task $outcome",
+    ({ status, task }) => {
+      withHookedRepo(RUN_INSTALLED_VP, ({ dir, env, run, write }) => {
+        write("vite.config.ts", 'export default { staged: { "*": "node task.cjs" } };\n');
+        write(
+          "task.cjs",
+          `const fs = require("node:fs");
+const read = (file) => fs.readFileSync(file, "utf8");
+fs.writeFileSync(".git/task-view", read("notes.txt") + read("new.txt") + read("other.txt"));
+${task}\n`,
+        );
+        write("notes.txt", "base\n");
+        write("other.txt", "base\n");
+        run("add", "--", "vite.config.ts", "task.cjs", "notes.txt", "other.txt");
+        run("commit", "-q", "--no-verify", "-m", "base");
+        write("notes.txt", "staged\n");
+        write("new.txt", "new\n");
+        run("add", "--", "notes.txt", "new.txt");
+        const index = run("write-tree");
+        if (status !== 0)
+          run("stash", "store", "-m", "existing", run("stash", "create", "existing"));
+        const stashes = run("stash", "list", "--format=%H");
+        write("other.txt", "PRIVATE\n");
+
+        const staged = runInstalledVpStaged(dir, env, ["--hide-unstaged"]);
+
+        expect(staged.status, staged.stderr).toBe(status);
+        expect(NodeFS.readFileSync(NodePath.join(dir, ".git/task-view"), "utf8")).toBe(
+          "staged\nnew\nbase\n",
+        );
+        expect(run("write-tree")).toBe(index);
+        expect(run("diff", "--name-only")).toBe("other.txt");
+        expect(NodeFS.readFileSync(NodePath.join(dir, "other.txt"), "utf8")).toBe("PRIVATE\n");
+        expect(run("stash", "list", "--format=%H")).toBe(stashes);
+      });
+    },
+  );
+
   // With --revert the backup puts back the whole original state, so the unstaged parts' patch must
   // not be applied as well, and the failure must not offer the backup the run then dropped.
   it.skipIf(isWindowsHost)(
@@ -679,6 +734,29 @@ describe("pre-commit hook", () => {
     },
   );
 
+  it.skipIf(isWindowsHost)(
+    "leaves an unrelated edit made during the tasks out of the commit",
+    () => {
+      commitThroughInstalledVp(
+        {
+          base: { "notes.txt": "base\n", "other.txt": "base\n" },
+          staged: { "notes.txt": "staged\n" },
+          unstaged: {},
+          rewrite: { files: ["notes.txt"], text: "formatted\n" },
+          interceptGit: { args: GIT_UNSTAGED_DIFF, after: 'echo PRIVATE > "$repo/other.txt"' },
+        },
+        ({ commit, dir, intercepted, run }) => {
+          expect(intercepted).toBe(true);
+          expect(commit.status, commit.stderr).toBe(0);
+          expect(run("show", "HEAD:notes.txt")).toBe("formatted");
+          expect(run("show", "HEAD:other.txt")).toBe("base");
+          expect(run("show", ":other.txt")).toBe("base");
+          expect(NodeFS.readFileSync(NodePath.join(dir, "other.txt"), "utf8")).toBe("PRIVATE\n");
+        },
+      );
+    },
+  );
+
   // Git's output reaches lint-staged in chunks that split wherever the pipe does, so the unstaged diff
   // taken before the tasks and the one taken after them may split a character at different places.
   it("commits no unstaged edit of a file whose diff output splits a multibyte character", () => {
@@ -732,9 +810,9 @@ describe("pre-commit hook", () => {
 
   // Node passes file names to Git and to tasks as text, so a name that is not UTF-8 reaches them as
   // the name of the file whose UTF-8 name decodes the same. Only Linux keeps such names.
-  it.runIf(isLinuxHost)(
-    "fails the commit and leaves another file alone when a staged file's name is not UTF-8",
-    () => {
+  it.runIf(isLinuxHost).each(["staged", "unstaged"])(
+    "rejects a non-UTF-8 %s name with a reason and leaves another file alone",
+    (state) => {
       commitThroughInstalledVp(
         {
           base: { "notes.txt": "base\n", "a\uFFFD.txt": "base\n" },
@@ -750,10 +828,17 @@ describe("pre-commit hook", () => {
             NodeFS.writeFileSync(name, "staged\n");
             // A glob's `?` stands for one byte, so it matches this name and not the UTF-8 one.
             run("add", "--", "a?.txt");
+            if (state === "unstaged") {
+              run("commit", "-q", "--no-verify", "-m", "track name", "--", "a?.txt");
+              NodeFS.writeFileSync(name, "unstaged\n");
+            }
           },
         },
         ({ commit, dir, run }) => {
           expect(commit.status).not.toBe(0);
+          const output = `${commit.stdout}${commit.stderr}`;
+          expect(output).toContain("file name that is not UTF-8");
+          expect(output).not.toContain("at execGit");
           expect([run("show", "HEAD:a\uFFFD.txt"), run("show", ":a\uFFFD.txt")]).toEqual([
             "base",
             "base",
@@ -818,33 +903,6 @@ describe("pre-commit hook", () => {
         expect(NodeFS.readFileSync(NodePath.join(dir, input.kept), "utf8")).toBe("keep\n");
         expect(`${commit.stdout}${commit.stderr}`).toContain(`"${input.kept.split("/")[0]}"`);
       },
-    );
-  });
-
-  it("invokes installed vp staged through localVitePlusCommand and preserves Windows Path casing", () => {
-    const [expectedCommand, expectedArgs] = localVitePlusCommand([
-      "staged",
-      "--no-stash",
-      "--hide-unstaged",
-    ]);
-    const invocation = installedVpStagedInvocation("/repo", { Path: "/usr/bin" }, [
-      "--no-stash",
-      "--hide-unstaged",
-    ]);
-
-    expect(invocation.command).toBe(expectedCommand);
-    expect(invocation.args).toEqual(expectedArgs);
-    expect(invocation.env.Path).toBe(
-      `${NodePath.join("/repo", "node_modules/.bin")}${NodePath.delimiter}/usr/bin`,
-    );
-    expect("PATH" in invocation.env).toBe(false);
-
-    const posix = installedVpStagedInvocation("/repo", { PATH: "/usr/bin" }, ["--no-stash"]);
-    expect(posix.env.PATH).toBe(
-      `${NodePath.join("/repo", "node_modules/.bin")}${NodePath.delimiter}/usr/bin`,
-    );
-    expect(installedVpStagedInvocation("/repo", {}, ["--no-stash"]).env.PATH).toBe(
-      NodePath.join("/repo", "node_modules/.bin"),
     );
   });
 
