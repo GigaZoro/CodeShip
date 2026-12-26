@@ -9994,7 +9994,9 @@ effectIt.effect.each([
         expect(harness.projection().turnItems.at(-1)).toMatchObject({
           type: "error",
           failure: {
-            message: expect.stringMatching(/No verdict can be recorded.*final message/),
+            message: expect.stringMatching(
+              /No verdict can be recorded.*fresh review.*final message/,
+            ),
           },
         });
       }

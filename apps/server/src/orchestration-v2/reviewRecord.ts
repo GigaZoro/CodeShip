@@ -201,15 +201,26 @@ function targetProblemText(reason: OrchestrationV2ReviewTargetProblem, head: str
   }
 }
 
-export function reviewTargetRefusal(reason: OrchestrationV2ReviewTargetProblem, head: string) {
-  return `${targetProblemText(reason, head)} No verdict can be recorded for this target. Do not retry. Report the reason in your final message.`;
+const freshReview =
+  "Verify the intended commit and clean checkout before starting a fresh review with delegate_task and a new clientRequestId.";
+
+export function reviewTargetRefusal(
+  reason: OrchestrationV2ReviewTargetProblem,
+  head: string,
+  audience: "reviewer" | "coordinator" = "reviewer",
+) {
+  const next =
+    audience === "coordinator"
+      ? `${freshReview} If you cannot start one, report the reason in your final message.`
+      : "Do not retry. Report the reason in your final message.";
+  return `${targetProblemText(reason, head)} No verdict can be recorded for this target. ${next}`;
 }
 
 const isTargetProblem = Schema.is(OrchestrationV2ReviewTargetProblem);
 
 export function reviewRetryHint(unrecorded: OrchestrationV2UnrecordedReview, head: string) {
   if (isTargetProblem(unrecorded.reason)) {
-    return `Review verdict unrecorded. ${targetProblemText(unrecorded.reason, head)} Verify the intended commit and clean checkout before starting a fresh review with delegate_task and a new clientRequestId.`;
+    return `Review verdict unrecorded. ${targetProblemText(unrecorded.reason, head)} ${freshReview}`;
   }
   return `Review verdict unrecorded (${unrecorded.reason}). Start a fresh review with delegate_task on ${head} using a new clientRequestId.`;
 }

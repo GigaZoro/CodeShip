@@ -2531,7 +2531,7 @@ export const layer: Layer.Layer<
                 if (problem !== null) {
                   return yield* new ExplicitReviewCheckoutError({
                     reason: problem,
-                    problem: reviewTargetRefusal(problem, required),
+                    problem: reviewTargetRefusal(problem, required, "coordinator"),
                   });
                 }
                 return;

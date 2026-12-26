@@ -38,6 +38,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EventSink from "./EventSink.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
@@ -1090,6 +1091,50 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
       assert.equal(record?.verdict, "approved");
       assert.isUndefined(record?.unrecorded);
     }),
+  );
+
+  it.effect.each(["correction", "wake"])(
+    "explain a refused shared verdict on a $0 without replacing the earlier result",
+    (scenario) =>
+      Effect.gen(function* () {
+        const key = `refused-${scenario}`;
+        const parent = yield* seedLiveParent(key);
+        yield* requestLocalReview(parent, key, { head: HEAD, path: "/work/review-target" });
+        const threadId = (yield* taskFor(parent, key)).childThreadId!;
+        yield* endReviewerRun(parent, key, 1, "running");
+        if (scenario === "correction") {
+          yield* submitOutput(parent, key, { verdict: "approved", head: HEAD });
+        } else {
+          yield* messageReviewer(parent, key, "server", "queue_after_active");
+          yield* endReviewerRun(parent, key, 1, "completed");
+          yield* endReviewerRun(parent, key, 2, "running");
+        }
+        const service = yield* reviewService(() => Effect.succeed("target_head_moved"));
+        const refusal = yield* service
+          .submitRunOutput({
+            threadId,
+            commandId: CommandId.make(`command:${key}`),
+            json: JSON.stringify({ verdict: "blocked", head: HEAD }),
+          })
+          .pipe(Effect.flip);
+        assert.match(refusal.message, /HEAD moved.*No verdict can be recorded.*final message/);
+        const { runs } = yield* Orchestrator.OrchestratorV2.use((orchestrator) =>
+          orchestrator.getThreadRecords(threadId, ["runs"]),
+        );
+        const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        const receipt = yield* receipts.getByCommandId(
+          CommandId.make(`review-target-refused:${runs[0]!.id}`),
+        );
+        assert.equal(receipt._tag === "Some" && receipt.value.status, "accepted");
+        if (scenario === "correction") {
+          yield* finishLocalReview(parent, key, {});
+          const [record] = yield* recordsFor(parent, { head: HEAD });
+          assert.equal(record?.verdict, "approved");
+        } else {
+          yield* endReviewerRun(parent, key, 2, "completed");
+          yield* assertUnrecorded(parent, key, HEAD, "woken");
+        }
+      }),
   );
 
   it.effect("reject a targeted review verdict naming a different commit", () =>

@@ -2580,15 +2580,26 @@ const make = Effect.gen(function* () {
         });
         if (problem !== null) {
           // A refusal is evidence for the parent, never a receipt for the submitted output.
-          yield* orchestrator.dispatch({
-            type: "run.review.refuse",
-            commandId: CommandId.make(`review-target-refused:${run.id}`),
-            threadId: input.threadId,
-            runId: run.id,
-            attemptId: run.activeAttemptId,
-            reason: problem,
-            head: subject.head,
-          });
+          yield* orchestrator
+            .dispatch({
+              type: "run.review.refuse",
+              commandId: CommandId.make(`review-target-refused:${run.id}`),
+              threadId: input.threadId,
+              runId: run.id,
+              attemptId: run.activeAttemptId,
+              reason: problem,
+              head: subject.head,
+            })
+            .pipe(
+              Effect.catch((error) =>
+                Effect.logWarning("Unable to record a review target refusal", {
+                  threadId: input.threadId,
+                  runId: run.id,
+                  reason: problem,
+                  error,
+                }),
+              ),
+            );
           return yield* new ThreadManagementRunOutputRejectedError({
             threadId: input.threadId,
             problem: reviewTargetRefusal(problem, subject.head),

@@ -2516,6 +2516,7 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
     const head = "a".repeat(40);
     const subject = { head, path: "/checkout/candidate" };
     let checkoutHead = head;
+    let failedWrite = false;
     const submitted: Array<unknown> = [];
     const service = yield* ThreadManagementService.ThreadManagementService.pipe(
       Effect.provide(
@@ -2555,8 +2556,15 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
                       }) as never,
                 ),
               dispatch: (command) =>
-                Effect.sync(() => {
+                Effect.gen(function* () {
                   submitted.push(command);
+                  if (failedWrite) {
+                    return yield* new Orchestrator.OrchestratorDispatchError({
+                      commandId: command.commandId,
+                      commandType: command.type,
+                      cause: "Run restarted while its result was checked.",
+                    });
+                  }
                   return { sequence: 1, storedEvents: [] } as never;
                 }),
             }),
@@ -2567,25 +2575,24 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
       ),
     );
     checkoutHead = "b".repeat(40);
-    const result = yield* service
-      .submitRunOutput({
-        threadId,
-        commandId: CommandId.make("command:shared-review-moved"),
-        json: JSON.stringify({ verdict: "approved", head }),
-      })
-      .pipe(Effect.result);
-    expect(result).toMatchObject({
-      _tag: "Failure",
-      failure: { problem: expect.stringContaining(`The review target HEAD moved from ${head}.`) },
-    });
-    if (result._tag === "Failure") {
-      expect(result.failure.message).toContain("No verdict can be recorded");
-      expect(result.failure.message).toContain("Do not retry");
-      expect(result.failure.message).toContain("Report the reason in your final message");
-    }
+    const submit = () =>
+      service
+        .submitRunOutput({
+          threadId,
+          commandId: CommandId.make("command:shared-review-moved"),
+          json: JSON.stringify({ verdict: "approved", head }),
+        })
+        .pipe(Effect.flip);
+    const refusal = yield* submit();
+    expect(refusal.message).toContain(`The review target HEAD moved from ${head}.`);
+    expect(refusal.message).toContain("No verdict can be recorded");
+    expect(refusal.message).toContain("Do not retry");
+    expect(refusal.message).toContain("Report the reason in your final message");
     expect(submitted).toMatchObject([
       { type: "run.review.refuse", runId, head, reason: "target_head_moved" },
     ]);
+    failedWrite = true;
+    expect((yield* submit()).message).toBe(refusal.message);
   }),
 );
 

@@ -5334,7 +5334,7 @@ const make = Effect.gen(function* () {
                 "invalid_request",
                 input.isolation === "worktree"
                   ? `reviewTarget.head is ${reviewTarget.head}, but the target checkout is at ${probed.checkout.head}.`
-                  : `${reviewTargetRefusal("target_head_moved", reviewTarget.head)} The checkout is at ${probed.checkout.head}.`,
+                  : `${reviewTargetRefusal("target_head_moved", reviewTarget.head, "coordinator")} The checkout is at ${probed.checkout.head}.`,
               );
             }
             if (probed.identity === undefined) {
@@ -5348,7 +5348,7 @@ const make = Effect.gen(function* () {
               if (problem !== null) {
                 return yield* failure(
                   "invalid_request",
-                  reviewTargetRefusal(problem, reviewTarget.head),
+                  reviewTargetRefusal(problem, reviewTarget.head, "coordinator"),
                 );
               }
             }

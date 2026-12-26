@@ -23752,6 +23752,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               command.type === "runtime-request.decline-unattended" ||
               command.type === "thread.stop" ||
               command.type === "subagent.stop" ||
+              // A correction or late submission cannot change the opening turn's evidence.
+              command.type === "run.review.refuse" ||
               // A report the task already holds, or a stop a newer one superseded, is done; its
               // sender then fails only on a write that did not happen.
               command.type === "delegated_task.remote.complete" ||
@@ -23787,6 +23789,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           const cause = decision.failure;
           // A refusal based on current thread state, modes or a review round must allow a retry when they change.
           if (
+            command.type === "run.review.refuse" ||
             cause._tag === "OrchestratorSendTargetUnavailableError" ||
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
