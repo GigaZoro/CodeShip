@@ -13454,6 +13454,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 WHERE stopped.run_id = (
                     SELECT candidate.run_id FROM orchestration_v2_projection_runs candidate
                     WHERE candidate.thread_id = t.thread_id
+                      -- Match 084's partial index exactly. The index itself rejects malformed
+                      -- cancelled payloads on write. Other statuses do not read this JSON field.
                       AND candidate.status <> 'queued'
                       AND NOT (
                         candidate.status = 'cancelled'
@@ -13512,9 +13514,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND NOT CASE
             WHEN NOT EXISTS (SELECT 1 FROM command_runs c WHERE c.thread_id = t.thread_id)
               AND NOT EXISTS (
-                SELECT 1 FROM orchestration_v2_projection_runs r
-                WHERE r.thread_id = t.thread_id
-                  AND r.status IN ('completed', 'preparing', 'starting', 'running', 'waiting', 'rolled_back')
+                SELECT 1 FROM orchestration_v2_projection_runs executed
+                WHERE executed.thread_id = t.thread_id
+                  AND executed.status IN ('completed', 'preparing', 'starting', 'running', 'waiting', 'rolled_back')
               )
             THEN (
               (

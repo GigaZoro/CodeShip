@@ -786,8 +786,10 @@ export type RestartRetryDelivery = "unsent" | "unconfirmed";
 export function restartRetryDelivery(
   run: Pick<OrchestrationV2Run, "startedAt" | "restartDeliveryUnconfirmed">,
   notices: ReadonlyArray<{ readonly delivery: RestartRetryDelivery }>,
+  activeAttempt?: Pick<OrchestrationV2RunAttempt, "startedAt">,
 ): RestartRetryDelivery {
-  return run.startedAt === null &&
+  // A run can retain its first delivery while a later attempt is still opening a session.
+  return (activeAttempt ?? run).startedAt === null &&
     run.restartDeliveryUnconfirmed !== true &&
     notices.every((notice) => notice.delivery === "unsent")
     ? "unsent"

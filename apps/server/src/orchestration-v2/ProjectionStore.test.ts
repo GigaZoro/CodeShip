@@ -19694,8 +19694,7 @@ it.effect(
         [RunId.make("run:cap:malformed-history-a:2")],
       );
 
-      // Confirm the completed-history fast path short-circuits via the thread/status index without
-      // scanning historical completed payloads on a thread with many completed runs.
+      // Completed history must not require decoding every old run to decide capacity.
       yield* createThread("cap:many-completed");
       for (let ordinal = 1; ordinal <= 200; ordinal += 1) {
         const runId = `run:cap:many-completed:${ordinal}`;
@@ -19709,10 +19708,23 @@ it.effect(
           )
         `;
       }
+      const { statements, tracer } = traceSqlStatements();
+      const worktrees = yield* store.getRepoCapacityWorktrees().pipe(Effect.withTracer(tracer));
       assert.isTrue(
-        (yield* store.getRepoCapacityWorktrees()).some(
-          ({ threadId }) => threadId === ThreadId.make("cap:many-completed"),
-        ),
+        worktrees.some(({ threadId }) => threadId === ThreadId.make("cap:many-completed")),
+      );
+      const query = statements.find((statement) => statement.includes("AS wake_reason"));
+      assert.isDefined(query);
+      const plan = yield* sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`);
+      const lookup = (alias: string) =>
+        plan.find(({ detail }) => detail.startsWith(`SEARCH ${alias} `))?.detail;
+      assert.include(
+        lookup("executed") ?? "",
+        "orchestration_v2_projection_runs_thread_status_idx",
+      );
+      assert.include(
+        lookup("candidate") ?? "",
+        "orchestration_v2_projection_runs_last_executed_idx",
       );
     }).pipe(Effect.provide(layerTest)),
 );

@@ -220,6 +220,7 @@ type ResumeProjection = Pick<
   ProjectionRuntimeRecoveryState,
   | "thread"
   | "runs"
+  | "attempts"
   | "providerThreads"
   | "providerSessions"
   | "providerTurns"
@@ -228,12 +229,15 @@ type ResumeProjection = Pick<
 >;
 
 /**
- * The latest run a restart cut before its provider accepted the prompt, read from a projection
- * whose unaccepted runs are rewound, so a start left on a run means a provider accepted a prompt.
+ * The latest run a restart cut before its provider accepted the active attempt's prompt.
+ * After recovery rewinds unaccepted runs, a start time can still belong to an earlier attempt.
  * Restart continuations keep their own path; the usage-limit worker resends a cut resume itself.
  */
 export function restartRerunRun(
-  projection: Pick<ResumeProjection, "thread" | "runs" | "providerThreads" | "providerTurns">,
+  projection: Pick<
+    ResumeProjection,
+    "thread" | "runs" | "attempts" | "providerThreads" | "providerTurns"
+  >,
 ): OrchestrationV2Run | undefined {
   const run = projection.runs.reduce<OrchestrationV2Run | undefined>(
     (latest, candidate) =>
@@ -248,12 +252,22 @@ export function restartRerunRun(
   );
   if (
     run === undefined ||
-    hasConfirmedProviderStart([run]) ||
     run.usageLimitContinuationOfRunId !== undefined ||
     !promptNeverDelivered(run, projection.providerTurns) ||
     projection.thread.providerInstanceId !== run.providerInstanceId
   )
     return;
+  if (hasConfirmedProviderStart([run])) {
+    const active = projection.attempts.find((attempt) => attempt.id === run.activeAttemptId);
+    // Ended turns can be absent from this projection. Only a pending attempt proves it hasn't sent.
+    if (
+      run.status === "running" ||
+      active?.status !== "pending" ||
+      active.startedAt !== null ||
+      active.providerTurnId !== null
+    )
+      return;
+  }
   const providerThread = projection.providerThreads.find(
     (thread) => thread.id === run.providerThreadId,
   );

@@ -1814,11 +1814,6 @@ it.effect("a refused second attempt keeps the first delivery and retries in its 
       }),
     ),
   );
-  const replay = ProviderReplayHarness.layerWithRegistry(
-    { name },
-    ProviderAdapterRegistry.layerFromAdapters([refusing]),
-    { databaseLayer: layerDatabase, runEffectWorker: false },
-  );
   return Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
     const projections = yield* ProjectionStore.ProjectionStoreV2;
@@ -1912,7 +1907,29 @@ it.effect("a refused second attempt keeps the first delivery and retries in its 
     assert.deepEqual(retried.startedAt, startedAt);
     assert.isTrue(orchestrationV2RunAwaitsMemory(retried));
     assert.isTrue(yield* holdsSlot);
-  }).pipe(Effect.provide(replay.pipe(Layer.provideMerge(UpdateDrain.layer))));
+
+    // The slot belongs to the whole run, but a restart must recover the still-unsent attempt.
+    yield* orchestrator.dispatch({
+      type: "run.memory-admit",
+      commandId: CommandId.make("command:admit-retried-attempt"),
+      threadId,
+      runId: run.id,
+    });
+    const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+    yield* recovery.reconcile("startup");
+    yield* worker.drain();
+    const resumed = yield* orchestrator.getThreadProjection(threadId);
+    const current = resumed.runs[0]!;
+    assert.equal(current.status, "starting");
+    assert.equal(current.activeAttemptId, secondId);
+    assert.deepEqual(current.startedAt, startedAt);
+    assert.isTrue(orchestrationV2RunAwaitsMemory(current));
+    assert.isTrue(yield* holdsSlot);
+    assert.deepEqual(
+      restartRetryNotices(run.id, resumed.turnItems).map((notice) => notice.delivery),
+      ["unsent"],
+    );
+  }).pipe(Effect.provide(layerWithRestart(name, { free: 0 }, [], { adapter: refusing })));
 });
 
 it.effect(
@@ -5323,6 +5340,7 @@ const layerWithRestart = (
   slots: { free: number },
   attempts: Array<ThreadId | undefined>,
   options?: {
+    readonly adapter?: ProviderAdapter.ProviderAdapterV2["Service"];
     readonly managedPolicy?: ManagedPolicyDocument;
     readonly admissionLayer?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>;
     readonly continueThreadsAfterServerUpdate?: boolean;
@@ -5332,7 +5350,7 @@ const layerWithRestart = (
   const layerDb = SqlitePersistence.layerMemory;
   const layerRep = ProviderReplayHarness.layerWithRegistry(
     { name },
-    ProviderAdapterRegistry.layerFromAdapters([adapter]),
+    ProviderAdapterRegistry.layerFromAdapters([options?.adapter ?? adapter]),
     {
       databaseLayer: layerDb,
       runEffectWorker: false,

@@ -19303,7 +19303,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       messageIds: [run.userMessageId],
     });
     const notices = restartRetryNotices(run.id, runItems);
-    const delivery = restartRetryDelivery(run, notices);
+    const delivery = restartRetryDelivery(run, notices, attempt);
     // A /goal goes to the provider verbatim, without the note, and replaying it resets the goal.
     // An incident fix worker never blindly replays a prompt whose delivery is unconfirmed.
     const replaysGoalBlindly =

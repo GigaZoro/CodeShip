@@ -796,11 +796,11 @@ export const make = Effect.gen(function* () {
     ) {
       const now = yield* DateTime.now;
       const rewound = yield* rewindUnacceptedRuns(stored);
-      // Keep the cut run's timestamp for lost background work. No attempt has a recorded
-      // provider turn, but the prompt could have arrived before the server stopped.
+      // Keep a provisional timestamp for lost background work, but never downgrade a
+      // confirmed earlier delivery just because the next attempt was still pending.
       const rerunRun = restartRerunRun(rewound);
       const projection =
-        rerunRun === undefined
+        rerunRun === undefined || hasConfirmedProviderStart([rerunRun])
           ? rewound
           : {
               ...rewound,
