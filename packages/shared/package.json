@@ -484,6 +484,10 @@
       "types": "./src/testing/leftoverChild.ts",
       "import": "./src/testing/leftoverChild.ts"
     },
+    "./testing/accountOrder": {
+      "types": "./src/testing/accountOrder.ts",
+      "import": "./src/testing/accountOrder.ts"
+    },
     "./testing/bashRuns": {
       "types": "./src/testing/bashRuns.ts",
       "import": "./src/testing/bashRuns.ts"

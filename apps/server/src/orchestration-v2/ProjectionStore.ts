@@ -276,8 +276,6 @@ export type ProjectionSignedOutCandidate = Pick<
   readonly failureCode?: string | null;
   /** Scheduled-task fallbacks configured for the run's scheduled task, if any. */
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
-  /** Whether the stopped run belonged to a scheduled task. */
-  readonly scheduled?: boolean;
   /** Refresh-failure failovers in the latest run's continuation chain, itself included, whatever came between. */
   readonly authRefreshFailovers: number;
   /** The run started a fresh session, which a resend keeps. */
@@ -6302,7 +6300,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
     ) {
       const fallbacksColumn = yield* hasScheduledTaskFallbacksColumn();
       const [row] = yield* sql<{
-        readonly task_id: string | null;
         readonly auth_refresh_failovers: number;
         readonly prior_work_done: number;
         readonly fallback_model_selections_json: string | null;
@@ -6358,8 +6355,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           ) AS task_id
           FROM origin
         )
-        SELECT (SELECT task_id FROM origin_task) AS task_id,
-        (
+        SELECT (
           -- An in-place restart replaces a run's userMessageId; the failover message keeps its run.
           SELECT COUNT(*)
           FROM chain
@@ -6402,7 +6398,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       const fallbacks =
         Option.isSome(decoded) && decoded.value.length > 0 ? decoded.value : undefined;
       return {
-        taskId: row?.task_id == null ? null : ScheduledTaskId.make(row.task_id),
         authRefreshFailovers: row?.auth_refresh_failovers ?? 0,
         priorWorkDone: row?.prior_work_done === 1,
         fallbacks,
@@ -6888,7 +6883,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             row.work_done === 1
               ? undefined
               : yield* loadOriginScheduledTask(thread.id, RunId.make(row.run_id));
-          const scheduled = scheduledTaskId !== undefined || origin?.taskId != null;
           candidates.push({
             id: thread.id,
             projectId: thread.projectId,
@@ -6908,7 +6902,6 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
             latestRunUserMessageId: MessageId.make(row.message_id),
             workDone: row.work_done === 1,
             ...(row.error_code === null ? {} : { failureCode: row.error_code }),
-            ...(scheduled ? { scheduled: true } : {}),
             authRefreshFailovers: origin?.authRefreshFailovers ?? 0,
             ...(row.fresh_context === 1 ? { freshContext: true as const } : {}),
             ...(origin?.fallbacks === undefined || origin.priorWorkDone

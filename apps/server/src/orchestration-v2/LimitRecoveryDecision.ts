@@ -320,7 +320,6 @@ export function failoverSearch({ thread, ...input }: LimitRecoveryInput) {
   if (!(limitEndMs > input.nowMs + MIN_FAILOVER_WAIT_MS)) return null;
   return {
     ...otherAccountSearch(input, thread, current),
-    ...(scheduledFallbacksFor(thread) !== undefined ? { preferEarliestReset: true } : {}),
     runId,
   };
 }

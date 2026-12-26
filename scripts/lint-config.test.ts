@@ -2,6 +2,7 @@
 // @test-input ../vite.config.ts
 // @test-input ../apps/server/vite.config.ts
 // @test-input ../apps/server/src/ws.ts
+// @test-input ../apps/server/src/orchestration-v2/AccountRouting.ts
 // @test-input ../apps/server/src/persistence/Migrations/055_OrchestrationV2.ts
 // @test-input ../oxlint-plugin-t3code/**/*.ts
 import * as NodeChildProcess from "node:child_process";
@@ -19,14 +20,22 @@ it.each([".", "apps/server"])(
   "applies the workspace plugin and path overrides from %s",
   (directory) => {
     using folder = NodeFS.mkdtempDisposableSync(NodePath.join(NodeOS.tmpdir(), "lint-config-"));
-    const source = NodePath.join(NodeFS.realpathSync(folder.path), "probe.ts");
+    const probes = NodeFS.realpathSync(folder.path);
+    const source = NodePath.join(probes, "probe.ts");
     NodeFS.writeFileSync(source, "export const probe = process.platform;\n");
-    // Only the probe should fail. The other files need root-relative rule exceptions.
+    const accountOrder = NodePath.join(probes, "accountOrder.ts");
+    NodeFS.writeFileSync(
+      accountOrder,
+      'export { accountStanding } from "@t3tools/shared/usageLimits";\n',
+    );
+    // Only the probes should fail. The other files need root-relative rule exceptions.
     const [command, args] = localVitePlusCommand([
       "lint",
       "--format=json",
       source,
+      accountOrder,
       NodePath.join(root, "apps/server/src/ws.ts"),
+      NodePath.join(root, "apps/server/src/orchestration-v2/AccountRouting.ts"),
       NodePath.join(root, "apps/server/src/persistence/Migrations/055_OrchestrationV2.ts"),
     ]);
     const result = NodeChildProcess.spawnSync(command, args, {
@@ -41,8 +50,13 @@ it.each([".", "apps/server"])(
       result.stdout,
     );
     expect(
-      report.diagnostics.map(({ code, filename }) => [code, NodePath.basename(filename)]),
-    ).toEqual([["t3code(no-global-process-runtime)", "probe.ts"]]);
+      report.diagnostics
+        .map(({ code, filename }) => [code, NodePath.basename(filename)])
+        .toSorted(([left = ""], [right = ""]) => left.localeCompare(right)),
+    ).toEqual([
+      ["eslint(no-restricted-imports)", "accountOrder.ts"],
+      ["t3code(no-global-process-runtime)", "probe.ts"],
+    ]);
   },
 );
 

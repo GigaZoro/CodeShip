@@ -268,9 +268,10 @@ several models or sign-ins. When Auto selects a model for new work, the conversa
 shows its reason and any reset that affected the decision. A partial or unknown reading
 means the provider did not supply enough current information to measure all its limits.
 
-The low-balance warning at 10% still lets you use your subscription. In the last 24 hours
-before a weekly reset, Auto and account switching favor eligible work on that allowance,
-even when only a weekly reading is available. Session limits, provider holds and API credit
+The low-balance warning at 10% still lets you use your subscription. Auto and account switching
+spend the account whose weekly allowance resets soonest first. In the last 24 hours before that
+reset, Auto also puts it ahead of other providers, even when only a weekly reading is available.
+Session limits, provider holds and API credit
 spending limits still apply. CodeShip only uses the allowance when you have work to run.
 
 Pick `/usage-limits` from the composer's command menu, or send it as a message, to check the

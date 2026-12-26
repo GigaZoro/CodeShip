@@ -13000,7 +13000,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         })).find((row) => row.id === threadId);
         assert.equal(candidate?.latestRunId, failedRunId);
         assert.equal(candidate?.failureCode, AUTH_REFRESH_FAILED_FAILURE_CODE);
-        assert.isTrue(candidate?.scheduled);
         assert.deepEqual(candidate?.fallbackModelSelections, [fallback]);
         assert.equal(candidate?.message.scheduledTaskId, taskId);
         assert.isFalse(candidate?.workDone);
@@ -13103,7 +13102,6 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         assert.equal(candidate?.latestRunId, RunId.make(`run:${threadId}:continuation`));
         assert.equal(candidate?.authRefreshFailovers, 0);
         assert.equal(candidate?.message.scheduledTaskId, undefined);
-        assert.isTrue(candidate?.scheduled);
         assert.deepEqual(candidate?.fallbackModelSelections, [fallback]);
         yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
         yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${taskId}`;

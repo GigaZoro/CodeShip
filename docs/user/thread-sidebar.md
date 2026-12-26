@@ -914,11 +914,13 @@ With two or more accounts, of one provider or of several, choose **Switch to ano
 else resume when the limit resets** in **Settings → Threads → When a thread hits
 a usage limit**. Arrange the tie-break account order in **Settings → Providers & models**. When
 an account stops a turn on a limit with a reset time, or Claude holds the turn
-open until that reset, the thread prefers another signed-in account of that provider
-with a live reading and room to run. It avoids accounts near their limit (soft-draining)
-except for weekly allowances in their last 24 hours. Those get priority in reset order
-while they still have room. Otherwise it prefers the most remaining quota, breaking
-ties by soonest weekly reset and then the saved account order. A reset less than
+open until that reset, the thread continues on another signed-in account of that provider
+that has room to run. It takes the account whose weekly allowance resets soonest, however far
+off that reset is, because what is left of that week is lost first. When two reset together, the
+one with more quota left goes first, and then the saved account order decides. Accounts near their
+limit (soft-draining) and accounts without a live reading come after the others, but an account in
+the last 24 hours of its week is not held back for being near its limit. Plan usage goes before
+included API credits, and those before prepaid credits. A reset less than
 five minutes away is waited out instead. An account that hit a limit is skipped
 until it resets. When the provider gives no reset, CodeShip holds the account for five
 hours from the refusal, or for its shortest reported usage window when that is shorter.
@@ -956,9 +958,7 @@ limit ends, whether a reset or a hold, with no usage check needed. Each provider
 signed in to an account another provider already uses is unavailable until you
 sign it in to a different account. Some providers' terms forbid using extra
 accounts to get around limits. With this on, a scheduled task whose account has hit
-its limit avoids soft-draining accounts and starts its new thread on the other
-healthy account whose weekly limit resets soonest (breaking ties by remaining
-headroom and then the saved account order), and
+its limit starts its new thread on another account, chosen in the same order, and
 its **Run history** says which account it used and why. **Usage → Limits** shows which
 account a limited thread continues on right now. When no other account has room, a
 thread waiting on an account whose banked reset was just redeemed continues there; see

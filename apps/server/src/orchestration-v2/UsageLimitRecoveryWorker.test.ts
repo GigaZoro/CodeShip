@@ -2055,7 +2055,6 @@ describe("signedOutFailoverCommand", () => {
         options: [{ id: "reasoningEffort", value: "high" }],
       },
       failureCode: AUTH_REFRESH_FAILED_FAILURE_CODE,
-      scheduled: true,
       fallbackModelSelections: [
         {
           instanceId: claudeFallback,

@@ -15,7 +15,7 @@ import {
   expiringPlanReset,
   apiCreditExpiresAt,
   hasUnreadWeek,
-  refusalScopeCoversModel,
+  planRefusedFor,
   remainingUsagePercent,
   shouldUseClaudeApiCredits,
   softDrainingUsageWindow,
@@ -289,11 +289,10 @@ export function autoQuotaCapacities(
           model: selection.model,
         });
         if (admission.kind !== "eligible" && admission.kind !== "usage_limited") continue;
-        const planRefused = (context.recordedLimits.get(observed.instanceId) ?? []).some(
-          (refusal) =>
-            refusal.apiCredit !== true &&
-            (refusal.modelScope === undefined ||
-              refusalScopeCoversModel(observed, refusal.modelScope, admission.model)),
+        const planRefused = planRefusedFor(
+          observed,
+          context.recordedLimits.get(observed.instanceId),
+          admission.model,
         );
         const usingIncludedApiCredits =
           observed.payPerUse !== undefined &&
@@ -379,9 +378,7 @@ export function autoQuotaCapacities(
               : "partial";
         }
         const onPlan = !admission.onCredits && !usingIncludedApiCredits;
-        const planReset = onPlan
-          ? expiringPlanReset(observed, input.nowMs, admission.model, Infinity)
-          : null;
+        const planReset = onPlan ? expiringPlanReset(observed, input.nowMs, admission.model) : null;
         routes.push({
           selection: { ...selection, model: admission.model },
           onCredits: admission.onCredits,

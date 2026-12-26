@@ -120,17 +120,11 @@ function signedOutSearch({ thread, ...input }: SignedOutInput) {
       input.nowMs - completedAtMs <= AUTH_REFRESH_FAILURE_COOLDOWN_MS ||
       hasActiveAuthRefreshCooldown(current, input.recordedLimits, input.nowMs);
     if (!withinCooldown) return null;
-    return {
-      ...otherAccountSearch(input, thread, current),
-      preferEarliestReset: thread.scheduled === true,
-    };
+    return otherAccountSearch(input, thread, current);
   }
   return current.auth.status !== "unauthenticated"
     ? null
-    : {
-        ...otherAccountSearch(input, thread, current),
-        preferEarliestReset: thread.scheduled === true,
-      };
+    : otherAccountSearch(input, thread, current);
 }
 
 /**

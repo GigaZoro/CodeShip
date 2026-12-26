@@ -5,7 +5,7 @@ import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ClaudeSettings } from "@t3tools/contracts/settings";
 import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
-import { refusalScopeCoversModel, shouldUseClaudeApiCredits } from "@t3tools/shared/usageLimits";
+import { planRefusedFor, shouldUseClaudeApiCredits } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -881,17 +881,11 @@ export const resolveClaudeUseApiCredits = Effect.fn("ApiCreditBalance.resolveUse
     if (input.getProviderSnapshot === undefined) return false;
     const provider = yield* input.getProviderSnapshot;
     const refusals = input.readRefusals ? yield* input.readRefusals(now) : [];
-    const planRefused = refusals.some(
-      (refusal) =>
-        refusal.apiCredit !== true &&
-        (refusal.modelScope === undefined ||
-          refusalScopeCoversModel(provider, refusal.modelScope, input.model)),
-    );
     return shouldUseClaudeApiCredits(
       { ...provider, payPerUse: { ...credit, enabled: true } },
       nowMs,
       input.model,
-      input.planRefused ?? planRefused,
+      input.planRefused ?? planRefusedFor(provider, refusals, input.model),
     );
   },
 );

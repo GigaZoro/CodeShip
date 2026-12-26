@@ -31,7 +31,33 @@ const TEST_CONFIG_PACKAGES = [
 // from their own directory, as CI does, so they keep one plain project.
 const isRepoRootTestRun = process.cwd() === import.meta.dirname;
 
-const RESTRICTED_IMPORT_PATHS = [
+/** The modules that rank accounts, models and providers by allowance. */
+const ACCOUNT_RANKING_FILES = [
+  "apps/server/src/orchestration-v2/AccountRouting.ts",
+  "apps/server/src/orchestration-v2/autoQuotaCapacity.ts",
+  "apps/server/src/orchestration-v2/autoQuotaRanking.ts",
+  "apps/server/src/orchestration-v2/autoQuotaReplay.ts",
+];
+
+/** What an account order is built from. Paths that sorted accounts themselves disagreed. */
+const RESTRICTED_ACCOUNT_RANKING_IMPORTS = {
+  name: "@t3tools/shared/usageLimits",
+  importNames: [
+    "accountHeadroomPercent",
+    "accountStanding",
+    "compareAccounts",
+    "compareAccountSpending",
+    "compareAccountUsagePriority",
+    "compareQuotaRoom",
+    "expiringPlanReset",
+    "quotaTier",
+    "softDrainingUsageWindow",
+  ],
+  message:
+    "Take accounts in the order AccountRouting's accountsWithRoom returns, or accountFailoverStatus on a client. A second order sends work to another account than the rest of the app.",
+};
+
+const SHARED_RESTRICTED_IMPORT_PATHS = [
   {
     name: "react-native",
     importNames: ["FlatList"],
@@ -65,6 +91,11 @@ const RESTRICTED_IMPORT_PATHS = [
     message:
       "Read shell commands through @t3tools/shared/shellScript. The parser's lazy fields and separate error lists make a second reader miss commands.",
   },
+];
+
+const RESTRICTED_IMPORT_PATHS = [
+  ...SHARED_RESTRICTED_IMPORT_PATHS,
+  RESTRICTED_ACCOUNT_RANKING_IMPORTS,
 ];
 
 const RESTRICTED_UI_VARIANT_PATTERNS = [
@@ -627,6 +658,23 @@ export default defineConfig({
             {
               paths: [
                 ...RESTRICTED_IMPORT_PATHS,
+                RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
+                RESTRICTED_CONTRACTS_ROOT_IMPORT,
+                RESTRICTED_CLAUDE_SETTINGS_RESOLVER,
+              ],
+              patterns: SERVER_RESTRICTED_IMPORT_PATTERNS,
+            },
+          ],
+        },
+      },
+      {
+        files: ACCOUNT_RANKING_FILES,
+        rules: {
+          "eslint/no-restricted-imports": [
+            "error",
+            {
+              paths: [
+                ...SHARED_RESTRICTED_IMPORT_PATHS,
                 RESTRICTED_PULL_REQUEST_GLYPH_IMPORTS,
                 RESTRICTED_CONTRACTS_ROOT_IMPORT,
                 RESTRICTED_CLAUDE_SETTINGS_RESOLVER,

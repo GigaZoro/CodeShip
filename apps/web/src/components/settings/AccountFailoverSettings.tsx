@@ -59,7 +59,7 @@ export function AccountFailoverSettings({
               key={accounts[0]!.driver}
               title={t("{provider} account order", { provider: name })}
               description={t(
-                "A limited thread avoids accounts near their limit and continues on the healthy account with the most remaining headroom, breaking ties by soonest weekly reset and then this order.",
+                "A limited thread continues on the account whose weekly limit resets soonest, leaving accounts near their limit for last. Ties go to the account with the most usage left, then to this order.",
               )}
             >
               <ol className="flex flex-col gap-1 pt-2 pb-2">

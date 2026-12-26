@@ -13,6 +13,11 @@ import * as NodeURL from "node:url";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  ACCOUNT_ORDER_CASES,
+  ACCOUNT_ORDER_DRIVER,
+  ACCOUNT_ORDER_NOW,
+} from "./testing/accountOrder.ts";
+import {
   type LimitAccount,
   accountFailoverStatus,
   hasUsableApiCredit,
@@ -3747,6 +3752,17 @@ describe("accountFailoverStatus", () => {
     ).toBe(false);
   });
 
+  it.each(ACCOUNT_ORDER_CASES)("names the account work reaches first: $name", (testCase) => {
+    const result = accountFailoverStatus({
+      driver: ACCOUNT_ORDER_DRIVER,
+      providers: testCase.accounts,
+      settings: { failoverLimitedThreads: true, providerInstanceFailoverOrder: [] },
+      now: ACCOUNT_ORDER_NOW,
+    });
+
+    expect(ids(result)).toEqual({ kind: "ready", active: testCase.expected[0] });
+  });
+
   it("never reports a pay-per-use account as a switching target", () => {
     const driver = ProviderDriverKind.make("claudeAgent");
     expect(
@@ -3756,11 +3772,11 @@ describe("accountFailoverStatus", () => {
       ids(
         status([
           apiAccount("api", "2026-09-03T13:00:00.000Z"),
-          resettingPlan("later", "2026-09-03T15:00:00.000Z"),
-          resettingPlan("sooner", "2026-09-03T14:00:00.000Z"),
+          account("first", { driver }),
+          account("second", { driver }),
         ]),
       ),
-    ).toEqual({ kind: "ready", active: "sooner" });
+    ).toEqual({ kind: "ready", active: "first" });
   });
 
   it.each([

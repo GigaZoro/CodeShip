@@ -526,6 +526,7 @@ describe("pay-per-use account priority", () => {
   );
 
   it.each([
+    ["can take the work", {}, {}],
     ["is disabled", { enabled: false }, {}],
     [
       "is off for the project",
@@ -547,8 +548,7 @@ describe("pay-per-use account priority", () => {
         },
       },
     ],
-  ])("ranks plan accounts as usual when the API account %s", (_, account, overrides) => {
-    // Outside the final day, only API billing order would pick the third account.
+  ])("ranks plan accounts the same when an API account %s", (_, account, overrides) => {
     const search = input([
       { ...api("available"), ...account },
       plan(second, "2026-11-06T12:00:00.000Z"),
@@ -561,7 +561,7 @@ describe("pay-per-use account priority", () => {
     };
     assert.deepEqual(
       accountsWithRoom(context).map((entry) => entry.instanceId),
-      [second, third],
+      [third, second],
     );
   });
 
@@ -6315,7 +6315,6 @@ describe("soft-drain avoidance and headroom spreading", () => {
   const rank = (
     providers: ReadonlyArray<ServerProvider>,
     activeRuns: ReadonlyMap<ProviderInstanceId, number>,
-    preferEarliestReset = false,
   ) =>
     accountsWithRoom({
       projectId,
@@ -6327,7 +6326,6 @@ describe("soft-drain avoidance and headroom spreading", () => {
       recordedLimits: new Map(),
       mcpSignInsNeeded: signIns(),
       nowMs,
-      preferEarliestReset,
     }).map(({ instanceId }) => instanceId);
 
   it("ranks unread accounts between healthy and soft-draining accounts and preserves ties", () => {
@@ -6338,21 +6336,14 @@ describe("soft-drain avoidance and headroom spreading", () => {
       provider(second),
       withUsage(primary, [session(80)]),
     ];
-    for (const scheduled of [false, true]) {
-      assert.deepEqual(rank(fleet, new Map([[primary, 5]]), scheduled), [
-        primary,
-        fourth,
-        second,
-        third,
-      ]);
-      const draining = withUsage(third, [session(88)]);
-      const busy = withUsage(primary, [session(85)]);
-      for (const order of [
-        [draining, busy],
-        [busy, draining],
-      ]) {
-        assert.deepEqual(rank(order, new Map([[primary, 10]]), scheduled), [primary, third]);
-      }
+    assert.deepEqual(rank(fleet, new Map([[primary, 5]])), [primary, fourth, second, third]);
+    const draining = withUsage(third, [session(88)]);
+    const busy = withUsage(primary, [session(85)]);
+    for (const order of [
+      [draining, busy],
+      [busy, draining],
+    ]) {
+      assert.deepEqual(rank(order, new Map([[primary, 10]])), [primary, third]);
     }
   });
 
@@ -6420,7 +6411,9 @@ describe("soft-drain avoidance and headroom spreading", () => {
       },
     ];
     const providers = [
-      withUsage(primary, [session(25), weekly(94, weeklyResetsAt, "seven_day_opus")], { models }),
+      withUsage(primary, [session(25), weekly(45), weekly(94, weeklyResetsAt, "seven_day_opus")], {
+        models,
+      }),
       withUsage(second, [session(45), weekly(45)], { models }),
     ];
     const base = {
@@ -6445,7 +6438,7 @@ describe("soft-drain avoidance and headroom spreading", () => {
     );
   });
 
-  it("spreads new threads across healthy accounts by remaining headroom, breaking ties by reset then saved order", () => {
+  it("orders healthy accounts by weekly reset, then remaining headroom, then saved order", () => {
     const spreadProviders = [
       withUsage(primary, [session(70), weekly(30)]),
       withUsage(second, [session(40), weekly(35)]),
@@ -6469,10 +6462,10 @@ describe("soft-drain avoidance and headroom spreading", () => {
       [third, second, primary],
     );
 
-    // Tied headroom breaks by soonest weekly reset (compareAccountsByHeadroom semantics).
-    const resetTieProviders = [
-      withUsage(primary, [weekly(40, "2026-11-09T00:00:00.000Z")]),
-      withUsage(second, [weekly(40, "2026-11-05T00:00:00.000Z")]),
+    // The soonest weekly reset outranks headroom.
+    const resetProviders = [
+      withUsage(primary, [weekly(10, "2026-11-09T00:00:00.000Z")]),
+      withUsage(second, [weekly(70, "2026-11-05T00:00:00.000Z")]),
       withUsage(third, [weekly(40, "2026-11-07T00:00:00.000Z")]),
     ];
     assert.deepEqual(
@@ -6480,7 +6473,7 @@ describe("soft-drain avoidance and headroom spreading", () => {
         ...base,
         driver: claude,
         model: "claude-opus-5-5",
-        providers: resetTieProviders,
+        providers: resetProviders,
       }).map((account) => account.instanceId),
       [second, third, primary],
     );
@@ -6552,31 +6545,19 @@ describe("soft-drain avoidance and headroom spreading", () => {
     );
   });
 
-  it("uses the last weekly allowance on its final day for new and scheduled work", () => {
+  it("uses the last weekly allowance on its final day", () => {
     const lastDay = "2026-11-04T12:00:00.000Z";
-    for (const preferEarliestReset of [false, true]) {
-      const pick = (first: ServerProvider) =>
-        accountsWithRoom({
-          projectId,
-          settings: settings([primary, second]),
-          providers: [first, withUsage(second, [weekly(20)])],
-          recordedLimits: new Map(),
-          mcpSignInsNeeded: signIns(),
-          driver: claude,
-          model: "claude-opus-5-5",
-          nowMs,
-          preferEarliestReset,
-        })[0]?.instanceId;
-      assert.equal(pick(withUsage(primary, [weekly(95, lastDay)])), primary);
-      assert.equal(pick(withUsage(primary, [weekly(90, "2026-11-04T00:00:00.000Z")])), primary);
-      assert.equal(pick(withUsage(primary, [weekly(95, "2026-11-04T12:00:00.001Z")])), second);
-      assert.equal(pick(withUsage(primary, [weekly(100, lastDay)])), second);
-      assert.equal(pick(withUsage(primary, [session(95), weekly(95, lastDay)])), second);
-      assert.equal(pick(withUsage(primary, [weekly(95, lastDay, "seven_day_sonnet")])), second);
-    }
+    const pick = (first: ServerProvider) =>
+      rank([first, withUsage(second, [weekly(20)])], new Map())[0];
+    assert.equal(pick(withUsage(primary, [weekly(95, lastDay)])), primary);
+    assert.equal(pick(withUsage(primary, [weekly(90, "2026-11-04T00:00:00.000Z")])), primary);
+    assert.equal(pick(withUsage(primary, [weekly(95, "2026-11-04T12:00:00.001Z")])), second);
+    assert.equal(pick(withUsage(primary, [weekly(100, lastDay)])), second);
+    assert.equal(pick(withUsage(primary, [session(95), weekly(95, lastDay)])), second);
+    assert.equal(pick(withUsage(primary, [weekly(95, lastDay, "seven_day_sonnet")])), second);
   });
 
-  it("avoids soft-draining accounts before their final day on scheduled runs, then prefers earliest weekly reset, headroom, and saved order", () => {
+  it("avoids soft-draining accounts before their final day, then prefers earliest weekly reset, headroom, and saved order", () => {
     const base = {
       projectId,
       settings: settings([primary, second, third]),
@@ -6585,10 +6566,9 @@ describe("soft-drain avoidance and headroom spreading", () => {
       driver: claude,
       model: "claude-opus-5-5",
       nowMs,
-      preferEarliestReset: true,
     };
 
-    // Soft-draining primary resets earliest, but scheduled run avoids it and picks earliest healthy reset (third).
+    // Soft-draining primary resets earliest, but the earliest healthy reset (third) wins.
     assert.equal(
       accountsWithRoom({
         ...base,
@@ -6944,11 +6924,10 @@ describe("soft-drain avoidance and headroom spreading", () => {
       [second, third, primary],
     );
 
-    // Scheduled runs also keep known-healthy > unread > soft-draining.
+    // An earlier reset lifts no soft-draining account over an unread one.
     assert.deepEqual(
       accountsWithRoom({
         ...base,
-        preferEarliestReset: true,
         providers: [
           provider(primary),
           withUsage(second, [weekly(93, "2026-11-04T13:00:00.000Z")]),
@@ -7266,17 +7245,12 @@ describe("startedAutoRoute and autoLimitFailoverTarget", () => {
         automaticAccountEligibility(candidate, context).kind,
         allowed ? "eligible" : "metered",
       );
-      for (const scheduled of [true, false]) {
-        const accounts = accountsWithRoom({
-          ...context,
-          preferEarliestReset: scheduled,
-          funding: "verified",
-        });
-        assert.equal(
-          accounts.some((entry) => entry.instanceId === target),
-          allowed,
-        );
-      }
+      assert.equal(
+        accountsWithRoom({ ...context, funding: "verified" }).some(
+          (entry) => entry.instanceId === target,
+        ),
+        allowed,
+      );
     },
   );
 

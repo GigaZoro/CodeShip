@@ -442,16 +442,15 @@ export const DEFAULT_SOFT_DRAIN_5H_PERCENT = 88;
 export const DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT = 92;
 
 /** Only an explicit weekly reset within the horizon counts. A fallback hold end is not a refill. */
-function weeklyResetWithin(
+function upcomingWeeklyReset(
   provider: ServerProvider,
   window: ServerProviderUsageWindow,
   now: number,
-  horizonMs: number,
 ): number | null {
   if (window.kind !== "weekly" || window.usedPercent >= 100 || !isSubscriptionAccount(provider))
     return null;
   const reset = resetMillis(window);
-  return reset !== null && reset > now && reset - now <= horizonMs ? reset : null;
+  return reset !== null && reset > now ? reset : null;
 }
 
 /** The weekly reset close enough to release the soft-drain reserve. */
@@ -460,7 +459,8 @@ export function finalDayWeeklyReset(
   window: ServerProviderUsageWindow,
   now: number,
 ): number | null {
-  return weeklyResetWithin(provider, window, now, DAY);
+  const reset = upcomingWeeklyReset(provider, window, now);
+  return reset !== null && reset - now <= DAY ? reset : null;
 }
 
 /** Headroom penalty applied per active concurrent run on an account to avoid dogpiling. */
@@ -549,12 +549,7 @@ export function softDrainingUsageWindow(
 }
 
 /** Rank only known, usable weekly allowance. Admission and funding checks still apply. */
-export function expiringPlanReset(
-  provider: ServerProvider,
-  now: number,
-  model: string | null,
-  horizonMs = DAY,
-) {
+export function expiringPlanReset(provider: ServerProvider, now: number, model: string | null) {
   const rated = liveRateWindows(provider, now);
   if (!rated || rated.limits.usageAllowed === false || rated.limits.unavailable) return null;
   let earliest: number | null = null;
@@ -562,7 +557,7 @@ export function expiringPlanReset(
     if (!usageWindowAppliesToModel(provider, window, model)) continue;
     const remaining = rated.room(window);
     if (remaining === null) continue;
-    const reset = weeklyResetWithin(provider, window, now, horizonMs);
+    const reset = upcomingWeeklyReset(provider, window, now);
     // A turn is the only way to refresh a stream. Its age discount alone can reach
     // zero, even with unused allowance in this same week.
     if (remaining === 0 && !(rated.limits.streamOnly && reset !== null)) return null;
@@ -629,48 +624,77 @@ export function quotaTier(row: QuotaRoom) {
   return row.draining ? 2 : row.room === null ? 1 : 0;
 }
 
-/** One ordering for account routing, switch notices and Auto. A missing reading never means a full allowance. */
+/** Health, then room, for Auto's models and providers. A missing reading never means a full allowance. */
 export function compareQuotaRoom(a: QuotaRoom, b: QuotaRoom) {
   return quotaTier(a) - quotaTier(b) || (b.room ?? 0) - (a.room ?? 0);
 }
 
-/** Health, final-day allowance, effective headroom and the next weekly reset of one account. */
-export function accountReadiness(
+/** What an account's next turn would spend, in the order it is spent. */
+const PLAN_USAGE = 0;
+const API_CREDIT = 1;
+const PREPAID_CREDITS = 2;
+
+export interface AccountStanding extends QuotaRoom {
+  readonly funding: typeof PLAN_USAGE | typeof API_CREDIT | typeof PREPAID_CREDITS;
+  readonly signInNeeded: boolean;
+  /** Its running turns are expected to use what is left, so another turn waits for the others. */
+  readonly crowded: boolean;
+  /** When its weekly allowance is lost, null when no reading says. */
+  readonly reset: number | null;
+}
+
+/** Everything `compareAccounts` ranks one account by for work on `model` (null: any model). */
+export function accountStanding(
   provider: ServerProvider,
   now: number,
   model: string | null,
-  onCredits = false,
-  activeRuns = 0,
-) {
-  const draining = softDrainingUsageWindow(provider, now, model) !== undefined;
+  context: {
+    readonly onCredits?: boolean;
+    readonly planRefused?: boolean;
+    readonly signInNeeded?: boolean;
+    readonly activeRuns?: number | undefined;
+  } = {},
+): AccountStanding {
+  const activeRuns = Math.max(0, context.activeRuns ?? 0);
   const remaining = accountHeadroomPercent(provider, now, model);
+  const room =
+    remaining === null ? null : Math.max(0, remaining - activeRuns * ACTIVE_RUN_HEADROOM_PENALTY);
   return {
-    draining,
-    room:
-      remaining === null
-        ? null
-        : Math.max(0, remaining - Math.max(0, activeRuns) * ACTIVE_RUN_HEADROOM_PENALTY),
+    funding: context.onCredits
+      ? PREPAID_CREDITS
+      : shouldUseClaudeApiCredits(provider, now, model, context.planRefused)
+        ? API_CREDIT
+        : PLAN_USAGE,
+    signInNeeded: context.signInNeeded ?? false,
+    draining: softDrainingUsageWindow(provider, now, model) !== undefined,
+    room,
+    crowded: activeRuns > 0 && room === 0,
     reset: nextWeeklyResetMs(provider, now, model),
-    expiringReset: onCredits || draining ? null : expiringPlanReset(provider, now, model),
   };
 }
 
-type AccountReadiness = ReturnType<typeof accountReadiness>;
+const compareResets = (a: AccountStanding, b: AccountStanding) =>
+  a.reset === b.reset ? 0 : (a.reset ?? Infinity) - (b.reset ?? Infinity);
 
-/** Rank live, unread and draining accounts, then final-day allowance, before a scheduled run's score. */
-export function compareAccountReadiness(a: AccountReadiness, b: AccountReadiness) {
-  const tier = quotaTier(a) - quotaTier(b);
-  if (tier !== 0) return tier;
-  return a.expiringReset === b.expiringReset
-    ? 0
-    : (a.expiringReset ?? Infinity) - (b.expiringReset ?? Infinity);
+/**
+ * The only order in which work reaches the accounts of one provider. Among accounts of one funding,
+ * sign-in and health tier, the week that ends first goes first, since what is left of it is lost;
+ * room only breaks a tie. Sort the accounts in saved order to settle the rest.
+ */
+export function compareAccounts(a: AccountStanding, b: AccountStanding): number {
+  return (
+    a.funding - b.funding ||
+    Number(a.signInNeeded) - Number(b.signInNeeded) ||
+    quotaTier(a) - quotaTier(b) ||
+    Number(a.crowded) - Number(b.crowded) ||
+    compareResets(a, b) ||
+    (b.room ?? 0) - (a.room ?? 0)
+  );
 }
 
-/** Break ties by effective headroom, then soonest weekly reset. */
-export function compareAccountsByHeadroom(a: AccountReadiness, b: AccountReadiness): number {
-  const headroom = compareQuotaRoom(a, b);
-  if (headroom !== 0 || a.room === null || b.room === null || a.reset === b.reset) return headroom;
-  return (a.reset ?? Infinity) - (b.reset ?? Infinity);
+/** Whether spending `a` before `b` saves usage, which is what moves a chat that could stay on `b`. */
+export function compareAccountSpending(a: AccountStanding, b: AccountStanding): number {
+  return a.funding - b.funding || compareResets(a, b);
 }
 
 /** Codex's spend control: the most of its prepaid credits a workspace member may spend each month. */
@@ -2672,6 +2696,20 @@ export function hasIncludedUsage(
   );
 }
 
+/** Whether a recorded refusal took this account's plan, not its API credit, away from `model`. */
+export function planRefusedFor(
+  provider: ServerProvider,
+  refusals: ReadonlyArray<{ readonly apiCredit?: true; readonly modelScope?: string }> | undefined,
+  model: string | null,
+): boolean {
+  return (refusals ?? []).some(
+    (refusal) =>
+      refusal.apiCredit !== true &&
+      (refusal.modelScope === undefined ||
+        refusalScopeCoversModel(provider, refusal.modelScope, model)),
+  );
+}
+
 /** With no applicable reset, a provider's explicit refusal remains in force.
  * An overage budget never changes that answer, even on older snapshots. */
 export function hasUnresolvedPlanRefusal(provider: ServerProvider, model: string | null): boolean {
@@ -2829,7 +2867,7 @@ export function accountFailoverStatus(input: {
       enabled.filter(isSubscriptionAccount),
     ),
   ];
-  // The server ranks by billing only while an API credit grant can take the work.
+  // Turns that name an API account follow billing order while a grant can take the work.
   const expiryOrder = enabled.some(
     (account) =>
       (isPayPerUseAccount(account) || hasUsableApiCredit(account, input.now)) &&
@@ -2840,11 +2878,14 @@ export function accountFailoverStatus(input: {
     return { kind: "off", expiryOrder: expiryOrder && planAccounts.length >= 1 };
   }
   if (planAccounts.length < 2) return null;
-  if (expiryOrder) planAccounts.sort((a, b) => compareAccountUsagePriority(a, b, input.now));
   const limited: ServerProvider[] = [];
   const returns: Array<string | null> = [];
   let best:
-    | (AccountReadiness & { readonly provider: ServerProvider; readonly limitedCount: number })
+    | {
+        readonly provider: ServerProvider;
+        readonly standing: AccountStanding;
+        readonly limitedCount: number;
+      }
     | undefined;
   for (const account of planAccounts) {
     if (!isAccountReady(account)) continue;
@@ -2854,18 +2895,9 @@ export function accountFailoverStatus(input: {
       returns.push(until);
       continue;
     }
-    const candidate = {
-      provider: account,
-      limitedCount: limited.length,
-      ...accountReadiness(account, input.now, null),
-    };
-    if (
-      !best ||
-      ((expiryOrder ? compareAccountUsagePriority(account, best.provider, input.now) : 0) ||
-        compareAccountReadiness(candidate, best) ||
-        compareAccountsByHeadroom(candidate, best)) < 0
-    )
-      best = candidate;
+    const standing = accountStanding(account, input.now, null);
+    if (!best || compareAccounts(standing, best.standing) < 0)
+      best = { provider: account, standing, limitedCount: limited.length };
   }
   if (best) {
     const { provider: active, limitedCount } = best;

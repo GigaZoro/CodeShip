@@ -67,7 +67,6 @@ import {
 import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
   codexCreditStanding,
-  compareAccountsByHeadroom,
   hasIncludedUsage,
   hasUnresolvedPlanRefusal,
   compareAccountUsagePriority,
@@ -76,13 +75,15 @@ import {
   hasUsableApiCredit,
   isPayPerUseAccount,
   exhaustedUsageWindow,
-  accountReadiness,
-  compareAccountReadiness,
+  accountStanding,
+  compareAccounts,
+  compareAccountSpending,
   isCodexCloudAccount,
   isMeteredAntigravity,
   isSubscriptionAccount,
   meterReadingShowsRoom,
   planCapacityExpiresBeforeApiCredit,
+  planRefusedFor,
   refusalScopeCoversModel,
   usageHoldMs,
   usageObservationFresh,
@@ -819,8 +820,6 @@ interface AccountSearch extends AccountRoutingContext, Pick<ModelAdmissionInput,
   readonly driver: ProviderDriverKind;
   readonly projectId: ProjectId;
   readonly model: string;
-  /** Order each health tier by soonest weekly reset on `model` first, then headroom and saved order. */
-  readonly preferEarliestReset?: boolean;
   /** Auto requires verified funding. Pinned recovery also respects model and workspace restrictions. */
   readonly funding?: "verified" | "recovery";
   readonly background?: boolean | undefined;
@@ -926,33 +925,21 @@ function driverKnowsModelRoom(
   );
 }
 
-/** An API account that cannot take the work must not change how the others are chosen. */
-const hasRunnableApiAccount = (
-  providers: ReadonlyArray<ServerProvider>,
-  driver: ProviderDriverKind,
-  work: Omit<ModelAdmissionInput, "model"> & { readonly nowMs: number },
+/** What `compareAccounts` ranks an account by for this work. */
+const standingFor = (
+  provider: ServerProvider,
+  input: LimitInput & McpSignIns & Pick<AccountRoutingContext, "activeRuns">,
+  model: string,
+  onCredits: boolean,
 ) =>
-  providers.some(
-    (provider) =>
-      provider.driver === driver &&
-      (isPayPerUseAccount(provider) || hasUsableApiCredit(provider, work.nowMs)) &&
-      canAccountRun(provider, work.settings, work.projectId, {
-        background: isBackgroundContext(work),
-      }),
-  );
+  accountStanding(provider, input.nowMs, model, {
+    onCredits,
+    planRefused: planRefusedFor(provider, input.recordedLimits.get(provider.instanceId), model),
+    signInNeeded: pendingSignIns(input, provider.instanceId).length > 0,
+    activeRuns: input.activeRuns?.get(provider.instanceId),
+  });
 
-/** Weekly resets nearer than this count as this far, so an account about to reset does not run away with the score. */
-const SCHEDULED_MIN_RESET_HOURS = 6;
-/** An account that reports no weekly reset is scored as if it were a week away. */
-const SCHEDULED_UNKNOWN_RESET_HOURS = 168;
-
-/** Allowance left per hour until it is lost: spends the plan that would otherwise expire unused. */
-function scheduledAccountScore(room: number, reset: number | null, nowMs: number): number {
-  const hours = reset === null ? SCHEDULED_UNKNOWN_RESET_HOURS : (reset - nowMs) / 3_600_000;
-  return room / Math.max(hours, SCHEDULED_MIN_RESET_HOURS);
-}
-
-/** Eligible accounts by funding, tool access and health, then final-day allowance and headroom. */
+/** The accounts that can take the work, in the order it reaches them. */
 export function accountsWithRoom(
   input: AccountSearch & McpSignIns,
   observe?: ObserveAccount,
@@ -971,44 +958,17 @@ export function accountsWithRoom(
     const admission = accountSearchEligibility(provider, input);
     observe?.(provider.instanceId, admission.kind);
     if (admission.kind !== "eligible") return [];
-    const readiness = accountReadiness(
-      provider,
-      input.nowMs,
-      admission.model,
-      admission.onCredits,
-      input.activeRuns?.get(provider.instanceId),
-    );
     return [
       {
-        provider,
         instanceId: provider.instanceId,
         model: admission.model,
         onCredits: admission.onCredits,
-        ...readiness,
-        score:
-          input.preferEarliestReset && readiness.room !== null
-            ? scheduledAccountScore(readiness.room, readiness.reset, input.nowMs)
-            : 0,
+        standing: standingFor(provider, input, admission.model, admission.onCredits),
       },
     ];
   });
-  const billingPriority = hasRunnableApiAccount(input.providers, input.driver, input);
-  const needsSignIn = (account: { readonly instanceId: ProviderInstanceId }) =>
-    pendingSignIns(input, account.instanceId).length > 0;
   return orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, eligible)
-    .toSorted((a, b) => {
-      if (a.onCredits !== b.onCredits) return Number(a.onCredits) - Number(b.onCredits);
-      // Expiring plan windows and API grants are spent before capacity that keeps.
-      const billing = billingPriority
-        ? compareAccountUsagePriority(a.provider, b.provider, input.nowMs, a.model)
-        : 0;
-      if (billing !== 0) return billing;
-      if (needsSignIn(a) !== needsSignIn(b)) return Number(needsSignIn(a)) - Number(needsSignIn(b));
-      const readiness = compareAccountReadiness(a, b);
-      if (readiness) return readiness;
-      if (input.preferEarliestReset && a.score !== b.score) return b.score - a.score;
-      return compareAccountsByHeadroom(a, b);
-    })
+    .toSorted((a, b) => compareAccounts(a.standing, b.standing))
     .map(({ instanceId, model, onCredits }) => ({ instanceId, model, onCredits }));
 }
 
@@ -1130,7 +1090,7 @@ export interface AccountRouteInput extends AccountRoutingContext, McpSignIns {
   readonly currentInstanceId: ProviderInstanceId | null;
   /** The current account produced thinking in the thread's history, which no other may replay. */
   readonly currentHoldsThinking?: boolean | undefined;
-  /** A scheduled task's run, which spends the room that would be lost first. */
+  /** A scheduled task's run, which is background work. */
   readonly scheduled?: boolean | undefined;
   /** A background/automated/delegated run, which must never consume interactive-only accounts. */
   readonly background?: boolean | undefined;
@@ -1161,7 +1121,6 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
     background,
     driver,
     model: selection.model,
-    preferEarliestReset: input.scheduled === true,
   };
   const backgroundSearch = { ...search, background: true };
   const withRoom =
@@ -1181,11 +1140,16 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
         const top = withRoom[0];
         if (top === undefined || top.instanceId === current.instanceId) return keep;
         const better = input.providers.find((provider) => provider.instanceId === top.instanceId);
-        if (better && compareAccountUsagePriority(better, current, input.nowMs, model) < 0) {
+        const onCredits = runsOnCredits(current, input, canonicalModel(current, model));
+        if (
+          better &&
+          compareAccountSpending(
+            standingFor(better, input, top.model, top.onCredits),
+            standingFor(current, input, model, onCredits),
+          ) < 0
+        ) {
           return top;
         }
-        const onCredits = runsOnCredits(current, input, canonicalModel(current, model));
-        if (onCredits && !top.onCredits) return top;
         const signedIn = pendingSignIns(input, current.instanceId).length === 0;
         return !signedIn &&
           pendingSignIns(input, top.instanceId).length === 0 &&
@@ -1359,7 +1323,6 @@ function routeNamedLaunch(input: AccountRoutingContext & McpSignIns & LaunchInpu
     background: true,
     driver: current.driver,
     model: input.selection.model,
-    preferEarliestReset: input.scheduled === true,
   }).filter((account) => account.instanceId !== current.instanceId);
   const onPlan = (account: (typeof others)[number]) => !account.onCredits;
   const signedIn = (account: (typeof others)[number]) =>
@@ -1582,7 +1545,6 @@ function crossProviderRoutes(
           driver,
           model: selection.model,
           automatic: search.automatic,
-          preferEarliestReset: input.scheduled === true,
         },
         options?.observe
           ? (instanceId, reason) => {
@@ -1811,7 +1773,6 @@ function searchLimitFailover(
     ...context,
     background: true,
     funding: "verified" as const,
-    preferEarliestReset: context.scheduled === true,
     providers: providers.filter((provider) => supportsRuntimeMode(provider, context.runtimeMode)),
   };
   const original = canonicalModel(current, input.selection.model);
@@ -1998,7 +1959,6 @@ export function scheduledFallbackFailoverTarget(
         background: true,
         driver,
         model: fallback.model,
-        preferEarliestReset: true,
       },
       observe
         ? (instanceId, reason) => {
@@ -2166,7 +2126,6 @@ export function startedAutoRoute(
     background: true,
     driver: current.driver,
     model: owner.model,
-    preferEarliestReset: input.scheduled === true,
   }).find(
     (account) =>
       account.instanceId !== current.instanceId &&
@@ -2609,7 +2568,6 @@ function scheduledRunTarget(
     background: true,
     driver,
     model,
-    preferEarliestReset: true,
     ...(siblingFunding && { funding: siblingFunding }),
   }).find(
     (account) =>
@@ -2776,9 +2734,8 @@ export class AccountRouting extends Context.Service<
       ServerSettingsError | ProjectionStore.ProjectionStoreV2Error
     >;
     /**
-     * Subscription accounts that can run this model: plan usage before prepaid credits, signed-in
-     * MCP before pending sign-in, then healthy with live usage, unread, and soft-draining; within
-     * each tier, final-day weekly reset, headroom, next weekly reset, then saved failover order.
+     * Subscription accounts that can run this model, in the order work reaches them
+     * (`compareAccounts`).
      */
     readonly accountsWithRoom: (
       input: {
