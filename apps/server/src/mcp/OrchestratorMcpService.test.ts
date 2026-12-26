@@ -913,6 +913,19 @@ describe("OrchestratorMcpService", () => {
         assert.equal(unstarted.latestTerminalRunId, cutRunId);
         assert.equal(unstarted.latestTerminalStatus, "cancelled");
 
+        childRuns = [
+          ...childProjection.runs,
+          {
+            ...continuationRun,
+            status: "failed",
+            startedAt: null,
+            completedAt: DateTime.makeUnsafe("2026-10-03T10:10:00Z"),
+          },
+        ];
+        const refused = yield* service.taskStatus(scope, taskId);
+        assert.equal(refused.latestTerminalRunId, continuationRunId);
+        assert.equal(refused.latestTerminalStatus, "failed");
+
         // That unstarted continuation was itself continued, so the whole chain is still live.
         childRuns = [
           ...childProjection.runs,
@@ -8903,15 +8916,22 @@ describe("OrchestratorMcpService provider resolution", () => {
         name: "started, thread still going behind a queued run someone cancelled",
         task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
         runStatus: "running",
-        cancelledQueuedRun: true,
+        unstartedFollowup: "cancelled",
         outcome: "working",
       },
       {
         name: "started, thread completed before a queued run someone cancelled",
         task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
         runStatus: "completed",
-        cancelledQueuedRun: true,
+        unstartedFollowup: "cancelled",
         outcome: "completed",
+      },
+      {
+        name: "completed before a refused wake",
+        task: { lastRunAt: "2026-10-05T01:00:00.000Z", lastRunStatus: "succeeded" },
+        runStatus: "completed",
+        unstartedFollowup: "failed",
+        outcome: "failed",
       },
       {
         name: "started, thread gone",
@@ -9064,11 +9084,11 @@ describe("OrchestratorMcpService provider resolution", () => {
                                         }
                                       : {}),
                                   },
-                                  ...("cancelledQueuedRun" in row
+                                  ...("unstartedFollowup" in row
                                     ? [
                                         {
                                           ordinal: 2,
-                                          status: "cancelled",
+                                          status: row.unstartedFollowup,
                                           threadId: "thread:last-run",
                                           startedAt: null,
                                         },

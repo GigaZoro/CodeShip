@@ -795,19 +795,21 @@ export const make = Effect.gen(function* () {
     ) {
       const now = yield* DateTime.now;
       const rewound = yield* rewindUnacceptedRuns(stored);
-      // The restart starts this run again with its own message, or a later send revives it, so it
-      // is cancelled as stored: a run cut while running may already have reached its provider.
+      // Keep the cut run's timestamp for lost background work. No attempt has a recorded
+      // provider turn, but the prompt could have arrived before the server stopped.
       const rerunRun = restartRerunRun(rewound);
       const projection =
         rerunRun === undefined
           ? rewound
           : {
               ...rewound,
-              runs: rewound.runs.map((run) =>
-                run.id === rerunRun.id
-                  ? (stored.runs.find((candidate) => candidate.id === run.id) ?? run)
-                  : run,
-              ),
+              runs: rewound.runs.map((run) => {
+                if (run.id !== rerunRun.id) return run;
+                const original = stored.runs.find((candidate) => candidate.id === run.id) ?? run;
+                return original.startedAt === null
+                  ? original
+                  : { ...original, restartDeliveryUnconfirmed: true as const };
+              }),
             };
       // A process kept through the update stays live for the threads it serves.
       const stoppableSessions = projection.providerSessions.filter(

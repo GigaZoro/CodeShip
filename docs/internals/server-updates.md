@@ -418,8 +418,9 @@ runs background work for its chat, so a new turn never reaches that close with a
 
 A run is marked running before its provider accepts the prompt, so recovery treats a run
 without a provider turn as never started. The latest such run on the thread's provider is
-the restart's to start again, as above: it is cancelled as stored, so a run cut while running
-keeps the doubt that its prompt may have arrived. Any other prompt the provider never
+the restart's to start again. Its start time still attributes lost background work, while
+delivery remains unconfirmed. A refusal before a later attempt sends its prompt preserves
+any earlier attempt's start time. Any other prompt the provider never
 received stays with recovery. A user's joins the front of the queue, held, and the queue
 behind it waits as the person's own hold. With restart continuation on, a delegated,
 agent-sent, or scheduled prompt has nobody to review it, so recovery starts it again under

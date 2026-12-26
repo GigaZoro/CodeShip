@@ -137,7 +137,7 @@ import {
   pinnedModelSelection,
 } from "@t3tools/shared/model";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { runRanAfter, runStartedOrFailed } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveScheduledTaskDefaultModelSelection } from "@t3tools/shared/projectSettings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -1370,7 +1370,7 @@ function latestTerminalResultRun(
   for (const run of projection.runs) {
     if (
       !isOrchestrationV2TerminalRunStatus(run.status) ||
-      (run.status !== "rolled_back" && run.startedAt !== null)
+      (run.status !== "rolled_back" && runStartedOrFailed(run))
     )
       supersede(run.restartContinuationOfRunId);
   }
@@ -1381,7 +1381,7 @@ function latestTerminalResultRun(
         !monitorRunIds.has(run.id) &&
         !supersededRunIds.has(run.id) &&
         run.status !== "rolled_back" &&
-        (run.id === delegatedRun?.id || run.startedAt !== null),
+        (run.id === delegatedRun?.id || runStartedOrFailed(run)),
     )
     .reduce<OrchestrationV2Run | undefined>(
       (latest, run) => (latest === undefined || runRanAfter(run, latest) ? run : latest),
@@ -3651,9 +3651,11 @@ const make = Effect.gen(function* () {
         ? {}
         : { crossProviderFailover: "usageLimit" as const }),
     };
-    const started = runs.filter((candidate) => candidate.startedAt !== null);
+    const attempts = runs.filter(runStartedOrFailed);
     // A queued run cancelled before it started says nothing about how the work ended.
-    const latest = ThreadManagementService.latestRun({ runs: started.length > 0 ? started : runs });
+    const latest = ThreadManagementService.latestRun({
+      runs: attempts.length > 0 ? attempts : runs,
+    });
     if (latest === undefined) return { ...run, outcome: "completed" as const };
     if (
       records !== undefined &&

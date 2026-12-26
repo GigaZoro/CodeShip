@@ -122,6 +122,7 @@ import {
   runRanAfter,
   snoozeHoldsStop,
   usageLimitBlockedRun,
+  worktreePreparationIncomplete,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import { originalDemandId } from "./demandId.ts";
 import {
@@ -1743,11 +1744,8 @@ function delegatedTaskTerminalStatus(
   }
 }
 
-/** A run that started had its worktree, so ending it later is not a failed setup. */
 const endedBeforeWorktree = (run: OrchestrationV2Run): boolean =>
-  (run.status === "failed" || run.status === "interrupted") &&
-  run.startedAt === null &&
-  run.workspacePreparation?.type === "worktree";
+  (run.status === "failed" || run.status === "interrupted") && worktreePreparationIncomplete(run);
 
 /** Failed worktree setup keeps the queue held so queued messages cannot start in the project checkout. */
 function worktreeSetupPending(
@@ -4337,8 +4335,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         const worktreeMissing =
           endedRunId !== undefined &&
           failedRun?.id === endedRunId &&
-          failedRun.startedAt === null &&
-          failedRun.workspacePreparation?.type === "worktree" &&
+          worktreePreparationIncomplete(failedRun) &&
           projection.thread.worktreePath === null;
         const instanceDisabledForProject = (instanceId: ProviderInstanceId) =>
           ServerSettings.isProviderInstanceDisabledForQueue(
@@ -5750,10 +5747,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   ) {
     const [next] = queuedRunsInDeliveryOrder({ runs: held, messages: projection.messages });
     if (next === undefined) return;
-    if (
-      endedRun.workspacePreparation?.type === "worktree" &&
-      projection.thread.worktreePath === null
-    ) {
+    if (worktreePreparationIncomplete(endedRun) && projection.thread.worktreePath === null) {
       return { owner: undefined };
     }
     const nextProvider = queuedRunModelSelection(projection, next).instanceId;
@@ -5786,7 +5780,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const { thread, runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
       if (!sameRunCompletion(latestExecutedRun(runs), endedRun)) return;
       const isWorktreeMissing =
-        endedRun.workspacePreparation?.type === "worktree" && thread.worktreePath === null;
+        worktreePreparationIncomplete(endedRun) && thread.worktreePath === null;
       if (!isWorktreeMissing && endedRun.status !== "failed") return;
       if (
         !isWorktreeMissing &&
@@ -18587,7 +18581,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: state.rootNode.id,
         providerInstanceId: state.run.providerInstanceId,
         occurredAt: now,
-        payload: { ...state.run, status: "starting" },
+        payload: {
+          ...state.run,
+          status: "starting",
+          ...(state.run.workspacePreparation?.type === "worktree" &&
+          projection.thread.worktreePath !== null
+            ? { worktreePrepared: true as const }
+            : {}),
+        },
       });
       // A run waiting for memory keeps its ready workspace and starts once its turn comes.
       if (!orchestrationV2RunAwaitsMemory(state.run)) {

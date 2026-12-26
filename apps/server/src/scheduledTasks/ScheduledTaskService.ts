@@ -191,7 +191,10 @@ import {
   nextScheduledRunAt,
   occurrenceSlot,
 } from "./Schedule.ts";
-import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  latestRootProviderFailure,
+  runStartedOrFailed,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import {
   redactHeaders,
   redactQuery,
@@ -374,7 +377,7 @@ const workForTask = (
     if (forTask || !completed) own.push(run);
     if (!forTask || byPerson) continue;
     if (run.status === "completed") completed = completed || !demandShared;
-    else if (hasTaskDemand && run.startedAt !== null && run.status !== "rolled_back") {
+    else if (hasTaskDemand && runStartedOrFailed(run) && run.status !== "rolled_back") {
       completed = false;
     }
   }

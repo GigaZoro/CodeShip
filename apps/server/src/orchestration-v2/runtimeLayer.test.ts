@@ -12990,7 +12990,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(["a new message", "resuming the queue"] as const)(
+  it.effect.each(["a new message", "resuming the queue", "a refused prompt"] as const)(
     "starts the oldest queued turn in the project checkout after %s",
     (next) =>
       Effect.gen(function* () {
@@ -13028,7 +13028,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           runId: first.id,
         });
         yield* send("queued", "user", false);
-        yield* end("first", "failed");
+        yield* end("first", "failed", "", next === "a refused prompt" ? { startedAt: null } : {});
         yield* awaitHeld("queued");
         // The user switches the thread to the project checkout.
         yield* orchestrator.dispatch({

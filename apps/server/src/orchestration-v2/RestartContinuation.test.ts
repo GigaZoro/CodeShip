@@ -37,9 +37,12 @@ import {
 import {
   cancelledRosterTaskWork,
   continuationStartRetryDelayMs,
+  latestStartedRun,
   restartCancelledBackgroundWorkNote,
+  restartRetryDelivery,
   restartRetryNoticeId,
 } from "./RestartBackgroundNote.ts";
+import { hasConfirmedProviderStart } from "./QueuedRunOrder.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
@@ -901,6 +904,18 @@ it.effect.each([
         const note = events.find((event) => event.type === "run.background-work-cancelled");
         assert.equal(note?.runId, followUp === "" ? runId : unacceptedFollowUp.id);
         assert.deepEqual(note?.payload.restartCancelledBackgroundWork, [background.work]);
+        if (followUp !== "") {
+          const run = events
+            .filter((event) => event.type === "run.updated")
+            .find((event) => event.runId === unacceptedFollowUp.id)?.payload;
+          assert.isDefined(run);
+          assert.equal(run.startedAt, unacceptedFollowUp.startedAt);
+          assert.isTrue(run.restartDeliveryUnconfirmed);
+          assert.isFalse(hasConfirmedProviderStart([run]));
+          assert.equal(latestStartedRun([run], providerThreadId)?.id, run.id);
+          assert.equal(restartRetryDelivery(run, []), "unconfirmed");
+          assert.equal(restartRetryDelivery({ ...run, startedAt: null }, []), "unconfirmed");
+        }
         if (status === "completed")
           assert.isFalse(
             events.some((event) => event.type === "run.updated" && event.runId === runId),
@@ -1735,6 +1750,11 @@ it.each(["preparing", "starting", "running"] as const)(
       providerTurns: [],
     } as unknown as OrchestrationV2ThreadProjection;
     assert.equal(restartResumeRun(cut, now)?.id, runId);
+    const unconfirmed = {
+      ...cut,
+      runs: [{ ...cut.runs[0]!, startedAt: now, restartDeliveryUnconfirmed: true as const }],
+    };
+    assert.equal(restartRetryRun(unconfirmed, now)?.id, runId);
     // An automatic start still waiting for memory keeps its place instead.
     const waiting = {
       ...cut,

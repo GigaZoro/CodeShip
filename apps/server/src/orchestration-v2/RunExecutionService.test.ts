@@ -1,5 +1,6 @@
 import { subagentResultForRun } from "@t3tools/provider-core/server/subagentProjection";
 import { runAbortNextTurnNote } from "./RestartBackgroundNote.ts";
+import { hasConfirmedProviderStart } from "./QueuedRunOrder.ts";
 import {
   CheckpointScopeId,
   CommandId,
@@ -65,6 +66,7 @@ import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
+import { refusedBeforePrompt } from "./ProviderTurnStartService.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
@@ -86,6 +88,7 @@ const mockEventSink = (implementation: Partial<EventSink.EventSinkV2["Service"]>
   });
 
 const driver = ProviderDriverKind.make("codex");
+const firstAttempt = { previousStartedAt: null, isPrePromptStartFailure: refusedBeforePrompt };
 const recordStartFailure = (error: unknown) =>
   Effect.succeed(makeProviderFailure({ cause: error, class: "provider_error" }));
 const rootAppThread = (id: ThreadId) =>
@@ -899,6 +902,7 @@ it.effect("rechecks run ownership immediately before calling the provider", () =
       attempt,
       attemptId,
       providerTurnOrdinal: 1,
+      ...firstAttempt,
       startFailure: recordStartFailure,
       shouldStartProviderTurn: () =>
         Ref.modify(guardCalls, (calls) => [calls === 0, calls + 1] as const),
@@ -965,6 +969,7 @@ it.effect("passes the thread's MCP app context to the provider under a safe key"
       attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
       attemptId,
       providerTurnOrdinal: 1,
+      ...firstAttempt,
       startFailure: recordStartFailure,
       message: {
         messageId: MessageId.make("message:run-execution-app-context"),
@@ -1092,6 +1097,7 @@ it.effect.each(["fails", "unsupported"] as const)(
             attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
             attemptId,
             providerTurnOrdinal: 1,
+            ...firstAttempt,
             startFailure: recordStartFailure,
             shouldStartProviderTurn: () => Effect.succeed(true),
             shouldFinalizeRun: () => Effect.succeed(true),
@@ -1254,6 +1260,7 @@ it.effect.each(["paragraph", "turn"] as const)(
           attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
           attemptId,
           providerTurnOrdinal: 1,
+          ...firstAttempt,
           startFailure: recordStartFailure,
           message: {
             messageId: MessageId.make(`message:${key}`),
@@ -1411,6 +1418,7 @@ it.effect.each(["paragraph", "turn"] as const)(
           attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
           attemptId,
           providerTurnOrdinal: 1,
+          ...firstAttempt,
           startFailure: recordStartFailure,
           message: {
             messageId: MessageId.make(`message:${key}`),
@@ -1487,7 +1495,13 @@ it.effect("fails the run when its ownership check cannot be read before calling 
           events: Stream.never,
           startTurn: () => Ref.update(providerStarts, (count) => count + 1),
         } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime,
-        run: { id: runId, threadId, ordinal: 1, providerInstanceId } as OrchestrationV2Run,
+        run: {
+          id: runId,
+          threadId,
+          ordinal: 1,
+          providerInstanceId,
+          startedAt: yield* DateTime.now,
+        } as OrchestrationV2Run,
         rootNode: {
           id: NodeId.make("node:run-execution-start-guard-read"),
         } as OrchestrationV2ExecutionNode,
@@ -1501,6 +1515,7 @@ it.effect("fails the run when its ownership check cannot be read before calling 
         attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
         attemptId,
         providerTurnOrdinal: 1,
+        ...firstAttempt,
         startFailure: recordStartFailure,
         shouldStartProviderTurn: () =>
           Ref.getAndUpdate(guardCalls, (calls) => calls + 1).pipe(
@@ -1547,6 +1562,7 @@ it.effect("fails the run when its ownership check cannot be read before calling 
     assert.equal(yield* Ref.get(guardCalls), 2);
     assert.equal(yield* Ref.get(providerStarts), 0);
     const runUpdate = (yield* Ref.get(writes)).find((event) => event.type === "run.updated");
+    assert.isNull(runUpdate?.payload.startedAt);
     assert.equal(
       runUpdate?.type === "run.updated" ? runUpdate.payload.status : undefined,
       "failed",
@@ -1559,6 +1575,14 @@ it.effect.each([
   { beforePrompt: true, auto: true, established: false, retry: true, alone: true },
   { beforePrompt: false, auto: true, established: false, retry: false },
   { beforePrompt: false, auto: true, established: false, retry: true, optionRefusal: true },
+  {
+    beforePrompt: false,
+    auto: true,
+    established: false,
+    retry: true,
+    optionRefusal: true,
+    alone: true,
+  },
   { beforePrompt: true, auto: true, established: false, retry: true, failedOver: true },
   { beforePrompt: true, auto: true, established: true, retry: false },
   { beforePrompt: true, auto: false, established: false, retry: false },
@@ -1637,6 +1661,7 @@ it.effect.each([
             threadId,
             ordinal: 1,
             providerInstanceId,
+            startedAt: yield* DateTime.now,
             // A usage-limit failover keeps the Auto decision but runs another model.
             modelSelection: {
               instanceId: providerInstanceId,
@@ -1673,6 +1698,7 @@ it.effect.each([
           attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
           attemptId,
           providerTurnOrdinal: 1,
+          ...firstAttempt,
           startFailure: recordStartFailure,
           retryRefusedAutoStart: () =>
             Ref.update(retried, (count) => count + 1).pipe(
@@ -1717,6 +1743,7 @@ it.effect.each([
         retry && !alone ? undefined : "failed",
       );
       if (alone) {
+        assert.isNull(runUpdate?.payload.startedAt);
         assert.deepEqual(
           runUpdate?.type === "run.updated"
             ? runUpdate.payload.autoRouteRefusals?.map(({ decidedAt, refusedAt }) => ({
@@ -1804,6 +1831,7 @@ it.effect(
           attempt: { id: attemptId, providerTurnId: null } as OrchestrationV2RunAttempt,
           attemptId,
           providerTurnOrdinal: 1,
+          ...firstAttempt,
           startFailure: recordStartFailure,
           message: {
             messageId: MessageId.make(`message:compact-routing:${index}`),
@@ -1921,6 +1949,7 @@ it.effect("starts the provider when checkpoint baseline capture fails", () =>
         } as OrchestrationV2RunAttempt,
         attemptId,
         providerTurnOrdinal: 1,
+        ...firstAttempt,
         startFailure: recordStartFailure,
         message: {
           messageId: MessageId.make("message:run-execution-baseline-failure"),
@@ -2063,6 +2092,7 @@ it.effect("prompts the provider only after a forked baseline capture finishes", 
               networkAccess: false,
             },
           },
+          ...firstAttempt,
           startFailure: recordStartFailure,
         })
         .pipe(Effect.forkChild);
@@ -2163,6 +2193,7 @@ it.effect.each(["failure", "interruption", "stale-attempt", "start-guard"] as co
             ordinal: 1,
             providerInstanceId,
             status: "running",
+            startedAt: yield* DateTime.now,
           } as OrchestrationV2Run,
           rootNode: { id: rootNodeId, status: "running" } as OrchestrationV2ExecutionNode,
           checkpointScope,
@@ -2177,6 +2208,7 @@ it.effect.each(["failure", "interruption", "stale-attempt", "start-guard"] as co
           } as OrchestrationV2RunAttempt,
           attemptId,
           providerTurnOrdinal: 1,
+          ...firstAttempt,
           startFailure: recordStartFailure,
           ...(scenario === "start-guard"
             ? { shouldStartProviderTurn: () => Effect.succeed(false) }
@@ -2227,6 +2259,7 @@ it.effect.each(["failure", "interruption", "stale-attempt", "start-guard"] as co
         return;
       }
       assert.equal(yield* Ref.get(refreshes), 1);
+      assert.isNull(events.find((event) => event.type === "run.updated")?.payload.startedAt);
       assert.deepEqual(
         events
           .filter(
@@ -2478,6 +2511,7 @@ it.effect("ingests new member threads of an owned child after the root turn term
         } as OrchestrationV2RunAttempt,
         attemptId,
         providerTurnOrdinal: 1,
+        ...firstAttempt,
         startFailure: recordStartFailure,
         message: {
           messageId: MessageId.make("message:run-execution-late-child:user"),
@@ -2634,6 +2668,7 @@ it.effect("ends a nested native subagent and its thread when the root run is int
         attempt: { id: attemptId, providerTurnId: rootProviderTurnId } as OrchestrationV2RunAttempt,
         attemptId,
         providerTurnOrdinal: 1,
+        ...firstAttempt,
         startFailure: recordStartFailure,
         message: {
           messageId: MessageId.make(`message:${key}:user`),
@@ -3429,6 +3464,7 @@ it.effect(
           attemptId: ids.attemptId,
           relatedThreadIds: [unrelatedChildThreadId, memberThreadId],
           providerTurnOrdinal: 1,
+          ...firstAttempt,
           startFailure: recordStartFailure,
           message: {
             messageId: MessageId.make("message:subagent-interrupt-cascade:user"),
@@ -3737,6 +3773,7 @@ it.effect("settles native subagents when a workspace handoff completes the root 
             networkAccess: false,
           },
         },
+        ...firstAttempt,
         startFailure: recordStartFailure,
       });
     }).pipe(Effect.provide(layerTest));
@@ -4015,6 +4052,56 @@ it.effect("does not refresh pull requests for auxiliary or stale provider termin
     });
     assert.deepEqual(observed, ["run:cancelled", "pull-requests-refreshed"]);
   }),
+);
+
+it.effect.each([
+  { rejection: "beforePrompt", earlierDelivery: false, confirmed: false },
+  { rejection: "refusedBeforePrompt", earlierDelivery: false, confirmed: false },
+  { rejection: "prompt_not_sent", earlierDelivery: false, confirmed: false },
+  { rejection: "prompt_not_sent", earlierDelivery: true, confirmed: true },
+  { rejection: "beforePrompt", earlierDelivery: true, confirmed: true },
+  { rejection: "ambiguous", earlierDelivery: false, confirmed: true },
+] as const)(
+  "records provider start after $rejection with earlier delivery $earlierDelivery",
+  ({ rejection, earlierDelivery, confirmed }) =>
+    Effect.gen(function* () {
+      const key = `start-${rejection}-${earlierDelivery}`;
+      const ids = backgroundScenarioIds(key);
+      const now = yield* DateTime.now;
+      const previousStartedAt = earlierDelivery ? DateTime.subtract(now, { minutes: 1 }) : null;
+      const startedAt = previousStartedAt ?? now;
+      const error = new ProviderAdapter.ProviderAdapterTurnStartError({
+        driver,
+        threadId: ids.threadId,
+        providerThreadId: ids.providerThreadId,
+        runId: ids.runId,
+        ...(rejection === "beforePrompt" ? { beforePrompt: true } : {}),
+        ...(rejection === "refusedBeforePrompt" ? { refusedBeforePrompt: true } : {}),
+        cause: new Error("Connection lost"),
+      });
+      const { finalEvents } = yield* captureRootRunTermination({
+        key,
+        startedAt,
+        previousStartedAt,
+        initialProviderTurnId: null,
+        shouldFinalizeRun: () => Effect.succeed(true),
+        events: () => Stream.never,
+        startTurn: () => Effect.fail(error),
+        startFailure: () =>
+          Effect.succeed(
+            makeProviderFailure({
+              class: "transport_error",
+              message: "Connection lost",
+              ...(rejection === "prompt_not_sent" ? { code: rejection } : {}),
+            }),
+          ),
+      });
+      const run = finalEvents.find((event) => event.type === "run.updated")?.payload;
+      assert.isDefined(run);
+      assert.equal(run.status, "failed");
+      assert.equal(run.startedAt, confirmed ? startedAt : null);
+      assert.equal(hasConfirmedProviderStart([run]), confirmed);
+    }),
 );
 
 it.effect("records a provider turn that failed to start as its starter classifies it", () =>
@@ -4999,6 +5086,8 @@ it.effect.each(["completed", "failed"] as const)(
 
 function captureRootRunTermination(input: {
   readonly key: string;
+  readonly startedAt?: DateTime.Utc;
+  readonly previousStartedAt?: DateTime.Utc | null;
   readonly shouldFinalizeRun: () => Effect.Effect<boolean, ProjectionStore.ProjectionStoreV2Error>;
   readonly rejectTerminalWrite?: boolean;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
@@ -5180,6 +5269,8 @@ function captureRootRunTermination(input: {
       const runExecution = yield* RunExecutionService.RunExecutionServiceV2;
       const start = runExecution.startRootRun({
         commandId: CommandId.make(`command:${input.key}`),
+        previousStartedAt: input.previousStartedAt ?? null,
+        isPrePromptStartFailure: refusedBeforePrompt,
         appThread: rootAppThread(ids.threadId),
         providerSessionId: ProviderSessionId.make(`session:${input.key}`),
         session: {
@@ -5225,6 +5316,7 @@ function captureRootRunTermination(input: {
           threadId: ids.threadId,
           ordinal: 1,
           providerInstanceId,
+          startedAt: input.startedAt ?? null,
         } as OrchestrationV2Run,
         rootNode: {
           id: ids.rootNodeId,
@@ -5809,6 +5901,7 @@ function runBackgroundItemScenario(
               loadInheritedBackgroundTurnItems: options.loadInheritedBackgroundTurnItems,
             }),
         providerTurnOrdinal: 1,
+        ...firstAttempt,
         startFailure: recordStartFailure,
         message: {
           messageId: MessageId.make(`message:${key}:user`),
@@ -6481,6 +6574,7 @@ function runLoopGuardIntegrationScenario(input: {
           ? {}
           : { loadInheritedBackgroundTurnItems: () => Effect.succeed(inherited) }),
         ...(adopted === undefined ? {} : { adoptRunningTurn: adopted }),
+        ...firstAttempt,
         startFailure: recordStartFailure,
         message: {
           messageId: MessageId.make(`message:${input.key}:user`),
