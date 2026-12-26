@@ -2381,6 +2381,12 @@ export function createServerEnvironmentAtoms<R, E>(
       refreshIntervalMs: 30_000,
       idleTtlMs: 0,
     }),
+    // Read once per connection, for what a server says of its last start.
+    crashSummaryOnConnect: createEnvironmentRpcQueryAtomFamily(runtime, {
+      label: "environment-data:server:crash-summary-on-connect",
+      tag: WS_METHODS.serverGetCrashSummary,
+      idleTtlMs: 0,
+    }),
     processResourceHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:process-resource-history",
       tag: WS_METHODS.serverGetProcessResourceHistory,

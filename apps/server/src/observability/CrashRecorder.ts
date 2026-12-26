@@ -4,12 +4,17 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 import * as NodePerfHooks from "node:perf_hooks";
 
-import type { ServerCrashIncident, ServerCrashSummary } from "@t3tools/contracts/server";
+import type {
+  ServerCrashIncident,
+  ServerCrashSummary,
+  ServerSecurityKill,
+} from "@t3tools/contracts/server";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { awaitLastWrites } from "@t3tools/shared/logging";
 import { sqliteInFlight } from "@t3tools/shared/nodeSqliteClient";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Socket from "effect/socket/Socket";
@@ -23,6 +28,7 @@ import {
 import * as ServerConfig from "../config.ts";
 import { ownedAgentSlice } from "../process/agentScope.ts";
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import {
   buildMemoryEvidence,
   evidenceFiles,
@@ -42,6 +48,7 @@ import {
   startStallWatcher,
 } from "./crashRecorderProbes.ts";
 import { type CrashStoreLimits, openCrashStore } from "./crashRecorderStore.ts";
+import { type PreviousRun, readSecurityKill } from "./securityKill.ts";
 
 const CRASH_RECORDER_DIRECTORY = "crash-recorder";
 const SAMPLE_INTERVAL = "5 seconds";
@@ -117,7 +124,13 @@ export class CrashRecorder extends Context.Reference<{
   readonly snapshotSent: (method: string, bytes: number) => void;
   /** One recorder tick, on disk once it returns; the layer ticks every five seconds. */
   readonly sample: Effect.Effect<void>;
+  /** Waits until the start says whether a security agent ended the previous run. */
   readonly summary: (limit: number) => Effect.Effect<ServerCrashSummary>;
+  /**
+   * The first time a security agent force-stopped the server at or after `at`, which must be an
+   * ISO time. Waits as `summary` does, so never call it under a lock.
+   */
+  readonly securityKillSince: (at: string) => Effect.Effect<ServerSecurityKill | undefined>;
 }>("t3/observability/CrashRecorder", {
   defaultValue: () => ({
     connectionOpened: Effect.void,
@@ -125,11 +138,14 @@ export class CrashRecorder extends Context.Reference<{
     snapshotSent: () => undefined,
     sample: Effect.void,
     summary: () => Effect.succeed({ incidents: [] }),
+    securityKillSince: () => Effect.undefined,
   }),
 }) {}
 
 interface RunState {
   readonly pid: number;
+  /** What started the server: the desktop app, whose end is the one launchd logs. */
+  readonly parentPid?: number | undefined;
   readonly version: string;
   readonly bootId?: string | undefined;
   readonly stoppedAt?: string | undefined;
@@ -179,6 +195,7 @@ const toSummaryIncident = (record: StoredRecord): ServerCrashIncident | undefine
     signal: record.signal,
     exitCode: record.exitCode,
     stalledAtExit: record.stalledAtExit,
+    securityKill: record.securityKill,
     subject: record.subject,
     durationMs: record.durationMs,
     count: record.count,
@@ -187,6 +204,11 @@ const toSummaryIncident = (record: StoredRecord): ServerCrashIncident | undefine
     slabBytes: record.memory?.slabBytes ?? undefined,
   };
 };
+
+const isSameStart = (
+  one: Pick<ServerCrashIncident, "at"> & { readonly type: string },
+  other: Pick<ServerCrashIncident, "at"> & { readonly type: string },
+) => one.type === "server_start" && other.type === "server_start" && one.at === other.at;
 
 export interface CrashRecorderOptions {
   readonly directory: string;
@@ -197,6 +219,11 @@ export interface CrashRecorderOptions {
   readonly limits?: CrashStoreLimits;
   readonly version?: string;
   readonly pid?: number;
+  readonly parentPid?: number;
+  /** Looks up on macOS whether a security agent ended the previous run. */
+  readonly readSecurityKill?: (
+    previous: PreviousRun,
+  ) => Effect.Effect<ServerSecurityKill | undefined>;
   /** Started by the service launcher, which restarts it. */
   readonly managed?: boolean;
   readonly launcherPid?: Effect.Effect<number | undefined>;
@@ -246,6 +273,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
   const roots = options.roots ?? (platform === "linux" ? HOST_PROBE_ROOTS : undefined);
   const version = options.version ?? packageJson.version;
   const pid = options.pid ?? process.pid;
+  const parentPid = options.parentPid ?? process.ppid;
   const runFile = NodePath.join(options.directory, "run.json");
   const stallFile = NodePath.join(options.directory, "stall.json");
   const cgroups = findCgroups(roots);
@@ -290,7 +318,9 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
         : await store.recent("events", MAX_SUMMARY_INCIDENTS, isSummaryRecord, 5_000);
     for (const record of seed) {
       const projected = toSummaryIncident(record as StoredRecord);
-      if (projected !== undefined) summaryRing.push(projected);
+      // Newest first: a start recorded again with its security kill replaces the first record.
+      if (projected !== undefined && !summaryRing.some((other) => isSameStart(other, projected)))
+        summaryRing.push(projected);
     }
   });
   const incident = (
@@ -309,10 +339,23 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
         if (summaryRing.length > MAX_SUMMARY_INCIDENTS) summaryRing.length = MAX_SUMMARY_INCIDENTS;
       }
       options.onEvent?.(type);
+      return stored;
+    });
+
+  /** The records only grow, so the start is stored again with what ended the run before it. */
+  const addSecurityKill = (start: StoredRecord, securityKill: ServerSecurityKill) =>
+    guard(() => {
+      const stored = { ...start, securityKill };
+      const atMs = nowSync();
+      store.append("events", stored, atMs);
+      store.append("incidents", stored, atMs);
+      const projected = toSummaryIncident(stored);
+      const index = summaryRing.findIndex((other) => isSameStart(other, stored));
+      if (projected !== undefined && index >= 0) summaryRing[index] = projected;
     });
 
   // Read what the previous run left before this one writes anything.
-  yield* guardAsync(async () => {
+  const crashed = yield* guardAsync(async () => {
     const previous = await readJson<RunState>(runFile);
     const exitRecord = await readJson<ServerExitRecord>(options.exitFile);
     const exit = exitRecord?.pid === previous?.pid ? exitRecord : undefined;
@@ -326,6 +369,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
       managed: options.managed ?? false,
     });
     const [lastSample] = (await store.recent("samples", 1)) as Array<{
+      readonly at?: string;
       readonly memory?: MemoryEvidence;
     }>;
     const stallMemory =
@@ -338,7 +382,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
             stallMarker.availableBytes ?? null,
           )
         : undefined;
-    incident(
+    const started = incident(
       "server_start",
       {
         reason,
@@ -354,10 +398,42 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     await store.flush();
     await NodeFSP.rm(stallFile, { force: true });
     await NodeFSP.rm(options.exitFile, { force: true });
-    await NodeFSP.writeFile(runFile, JSON.stringify({ pid, version, bootId } satisfies RunState), {
-      mode: 0o600,
-    });
+    await NodeFSP.writeFile(
+      runFile,
+      JSON.stringify({ pid, parentPid, version, bootId } satisfies RunState),
+      { mode: 0o600 },
+    );
+    const lastSampleAtMs = Date.parse(lastSample?.at ?? "");
+    return reason !== "crash" || previous === undefined || started === undefined
+      ? undefined
+      : Number.isNaN(lastSampleAtMs)
+        ? undefined
+        : {
+            started,
+            run: {
+              pids: [previous.pid, previous.parentPid].filter((id) => id !== undefined),
+              lastSampleAtMs,
+            },
+          };
   });
+
+  /** Done once this start names what ended the previous run, or cannot. */
+  const previousEndRead = yield* Deferred.make<void>();
+  const { readSecurityKill } = options;
+  // The system log takes seconds to answer, which a starting server does not wait for.
+  yield* (
+    platform !== "darwin" || crashed === undefined || readSecurityKill === undefined
+      ? Effect.void
+      : readSecurityKill(crashed.run).pipe(
+          Effect.map((kill) => {
+            if (kill !== undefined) addSecurityKill(crashed.started, kill);
+          }),
+          Effect.ignoreCause({ log: true }),
+        )
+  ).pipe(
+    Effect.ensuring(Deferred.succeed(previousEndRead, undefined)),
+    Effect.forkScoped({ startImmediately: true }),
+  );
 
   interface TrackedScope {
     readonly firstSeenMs: number;
@@ -706,7 +782,20 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
     },
     sample,
     summary: Effect.fn("CrashRecorder.summary")((limit: number) =>
-      Effect.sync(() => ({ incidents: summaryRing.slice(0, limit) })),
+      Deferred.await(previousEndRead).pipe(
+        Effect.map(() => ({ incidents: summaryRing.slice(0, limit) })),
+      ),
+    ),
+    securityKillSince: Effect.fn("CrashRecorder.securityKillSince")((at: string) =>
+      Deferred.await(previousEndRead).pipe(
+        Effect.map(() => {
+          const sinceMs = Date.parse(at);
+          return summaryRing.findLast(
+            ({ securityKill }) =>
+              securityKill !== undefined && Date.parse(securityKill.at) >= sinceMs,
+          )?.securityKill;
+        }),
+      ),
     ),
   });
 });
@@ -719,12 +808,17 @@ export const layer = Layer.unwrap(
     const { logsDir, baseDir, stateDir } = yield* ServerConfig.ServerConfig;
     const environment = yield* HostProcess.Environment;
     const launcher = yield* ProcessLauncher.ProcessLauncher;
+    const processRunner = yield* ProcessRunner.ProcessRunner;
     return layerWith({
       directory: NodePath.join(logsDir, CRASH_RECORDER_DIRECTORY),
       exitFile: NodePath.join(baseDir, SERVER_EXIT_FILE),
       ownedSlice: ownedAgentSlice(stateDir),
       managed: environment[SERVICE_LAUNCHER_CONTEXT_ENV] !== undefined,
       launcherPid: launcher.currentPid,
+      readSecurityKill: (previous) =>
+        readSecurityKill(previous).pipe(
+          Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
+        ),
     });
   }),
 );

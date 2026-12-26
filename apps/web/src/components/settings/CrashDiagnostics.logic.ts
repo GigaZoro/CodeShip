@@ -26,7 +26,9 @@ export function crashIncidentTitle(incident: ServerCrashIncident): string {
   const { type, reason, subject = "", count = 0, durationMs = 0 } = incident;
   switch (type) {
     case "server_start":
-      return serverStartTitle(reason);
+      return incident.securityKill === undefined
+        ? serverStartTitle(reason)
+        : t("Security software stopped the server");
     case "stall":
       return t("Server froze for {duration}", {
         duration: formatDiagnosticsDuration(durationMs),

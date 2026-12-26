@@ -90,6 +90,7 @@ import { seedLiveParent } from "../orchestration-v2/testkit/LiveParentThread.ts"
 import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as CrashRecorder from "../observability/CrashRecorder.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
@@ -3547,6 +3548,51 @@ it.layer(layerTest, { excludeTestServices: true })("a command run apart from its
             }),
         );
       },
+    );
+
+    it.effect.each([
+      ["a security agent killed", "command-lost-security", true],
+      ["something else ended", "command-lost-unnamed", false],
+    ] as const)("says what is known of a command lost with a server %s", ([, name, killed]) =>
+      Effect.gen(function* () {
+        const chat = yield* liveChat(name);
+        const reaped = yield* childReaps;
+        const started = yield* withServer((runner) =>
+          runner.run(callerOf(chat.threadId), keyed({ command: LOSING_COMMAND })),
+        );
+        const kill = {
+          agent: "sentineld_helper",
+          at: DateTime.formatIso(yield* DateTime.now),
+        };
+        // The agent kills what the server started after the server, up to many minutes later.
+        go(chat);
+        yield* reaped((yield* commandRow(started.taskId))!.pid!);
+        const recorder = yield* CrashRecorder.CrashRecorder;
+        yield* withServer(() => nextWake(chat.threadId)).pipe(
+          Effect.provideService(CrashRecorder.CrashRecorder, {
+            ...recorder,
+            securityKillSince: (at) =>
+              Effect.succeed(killed && Date.parse(at) <= Date.parse(kill.at) ? kill : undefined),
+          }),
+        );
+
+        const task = yield* taskOf(chat.threadId, started.taskId);
+        const result = task?.result ?? "";
+        assert.equal((yield* commandRow(started.taskId))?.status, "lost");
+        assert.include(result, started.logPath);
+        if (!killed) {
+          assert.equal(task?.status, "failed");
+          assert.match(result, /^Ended after at most .* without an exit status: it was killed/);
+          return;
+        }
+        // It may have finished, so it is not called failed.
+        assert.equal(task?.status, "interrupted");
+        assert.include(
+          result,
+          `Result unknown: security software (sentineld_helper) force-stopped CodeShip at ${kill.at}`,
+        );
+        assert.include(result, "check what it changed before you run it again");
+      }),
     );
 
     // As if an unrelated group took the number of the command's once that ended, and left members.

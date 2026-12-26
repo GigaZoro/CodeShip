@@ -145,6 +145,8 @@ const catalog: MessageCatalog = {
   "{actionRequired} of {total} awaiting action": "Очікують дії: {actionRequired} із {total}",
   "{additions} additions, {deletions} deletions": "{additions} додано, {deletions} видалено",
   "{address} · found automatically": "{address} · знайдено автоматично",
+  "{agent} force-stopped it at {time}. Commands that were running may be unfinished. Ask whoever manages this computer why.":
+    "{agent} примусово зупинив застосунок: {time}. Команди, що виконувалися, могли не завершитися. Запитайте в адміністратора цього комп’ютера, чому це сталося.",
   "{alias} is ready over an SSH-managed tunnel.": "{alias} готовий через тунель, яким керує SSH.",
   "{amount} on {environment}": "{amount} у {environment}",
   "{app} help": "Довідка {app}",
@@ -15041,6 +15043,9 @@ const catalog: MessageCatalog = {
   Sections: "Розділи",
   "Secure connection to {host}'s tunnel failed":
     "Не вдалося встановити захищене з’єднання з тунелем {host}",
+  "Security software stopped T3.CodeShip on {host}":
+    "Програма безпеки зупинила T3.CodeShip на {host}",
+  "Security software stopped the server": "Програма безпеки зупинила сервер",
   "See each machine's load and threads on the Machines page":
     "Навантаження й чати кожного комп’ютера дивіться на сторінці «Комп’ютери»",
   "See the {policy}.": "Перегляньте {policy}.",
@@ -16392,6 +16397,7 @@ const catalog: MessageCatalog = {
   "Stopped asking for a secret": "Зупинено запит секрету",
   "Stopped asking the user": "Зупинено надсилання запитання користувачеві",
   "Stopped asking to link an environment": "Зупинено запит на прив’язування середовища",
+  "Stopped by {name}": "Зупинено процесом {name}",
   "Stopped by hand": "Зупинено вручну",
   "Stopped by usage limits": "Зупинено лімітами використання",
   "Stopped canceling a delegated task": "Зупинено скасування делегованого завдання",

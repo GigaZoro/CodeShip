@@ -15,7 +15,9 @@ const INCIDENT_LIMIT = 5;
 
 function incidentDetail(incident: ServerCrashIncident) {
   const { signal, exitCode, stalledAtExit, durationMs, anonBytes, fileBytes, slabBytes } = incident;
+  const { securityKill } = incident;
   return [
+    securityKill === undefined ? null : t("Stopped by {name}", { name: securityKill.agent }),
     signal === undefined ? null : t("Ended by {signal}", { signal }),
     signal === undefined && exitCode !== undefined && incident.reason === "crash"
       ? t("Exited with code {code}", { code: exitCode })

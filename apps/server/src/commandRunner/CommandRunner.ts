@@ -30,6 +30,7 @@ import {
   type OrchestratorMcpRunCommandResult,
 } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerSecurityKill } from "@t3tools/contracts/server";
 import {
   holdProcessGroup,
   isFifoHolderHeld,
@@ -83,6 +84,7 @@ import {
   supersededHeadReason,
 } from "../git/supersededHead.ts";
 import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as CrashRecorder from "../observability/CrashRecorder.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import {
@@ -764,6 +766,7 @@ const make = Effect.gen(function* () {
   const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const agentScope = yield* AgentScope;
+  const crashRecorder = yield* CrashRecorder.CrashRecorder;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const random = yield* SecureRandom.SecureRandom;
@@ -864,6 +867,8 @@ const make = Effect.gen(function* () {
    * command's scope and its counters; null when the exit was not a memory kill.
    */
   const memoryKills = new Map<string, AgentScopeMemoryKill | null>();
+  /** Lost commands a security agent ended with the server, and which agent, for their reports. */
+  const securityKills = new Map<string, ServerSecurityKill>();
   /** Stops only SIGKILL ended, and how long after the stop began, so a retried report says so. */
   const killedStops = new Map<string, Duration.Duration>();
   /** Warnings a stop logged, by task: a pending stop is tried again every wave. */
@@ -1686,6 +1691,7 @@ const make = Effect.gen(function* () {
       cancelReasons.delete(row.task_id);
       closedChats.delete(row.task_id);
       memoryKills.delete(row.task_id);
+      securityKills.delete(row.task_id);
       killedStops.delete(row.task_id);
       stopWarnings.delete(row.task_id);
     }
@@ -1793,6 +1799,7 @@ const make = Effect.gen(function* () {
     const killedAfter = `it was still running ${formatDuration(Duration.toMillis(killedStops.get(row.task_id) ?? killGrace))} after CodeShip asked it to stop.`;
     const reason = row.status === "stopped" ? cancelReasons.get(row.task_id) : undefined;
     const closed = closedChatOf(row);
+    const securityKill = row.status === "lost" ? securityKills.get(row.task_id) : undefined;
     const ending =
       row.status === "unstarted"
         ? `Could not start the command: ${row.launch_error ?? "the server stopped before launch completed."}`
@@ -1828,7 +1835,9 @@ const make = Effect.gen(function* () {
               : row.status === "lost"
                 ? row.lost_reason === "no-pid"
                   ? "The command's deadline passed, but its ownership could not be established. Monitoring ended without stopping any process; the command may still be running."
-                  : `Ended after at most ${elapsed} without an exit status: it was killed, or this machine restarted.`
+                  : securityKill !== undefined
+                    ? `Result unknown: security software (${securityKill.agent}) force-stopped CodeShip at ${securityKill.at}, and this command's shell ended then or soon after without an exit status. The command may have finished, or done only part of its work. Read its log and check what it changed before you run it again. Never try to get around the security software: whoever manages this computer decides what it allows.`
+                    : `Ended after at most ${elapsed} without an exit status: it was killed, or this machine restarted.`
                 : row.exit_code === null
                   ? `Ended after ${elapsed} with an unreadable exit status.`
                   : `Exited with code ${row.exit_code} after ${elapsed}.`;
@@ -1983,7 +1992,9 @@ const make = Effect.gen(function* () {
           ? "completed"
           : row.status === "stopped"
             ? "cancelled"
-            : "failed";
+            : row.status === "lost" && securityKills.has(row.task_id)
+              ? "interrupted"
+              : "failed";
     const report = yield* resultText(row, cleanup);
     // Recorded before the task wakes its agent, so a receipt read on that wake carries the hash.
     const hashed = { ...row, output_tail_sha256: report.outputTailSha256 };
@@ -2503,6 +2514,16 @@ const make = Effect.gen(function* () {
         !memoryKills.has(next.task_id)
       ) {
         memoryKills.set(next.task_id, (yield* agentScope.commandMemoryKill(next.unit)) ?? null);
+      }
+      if (
+        next.status === "lost" &&
+        next.reported_at === null &&
+        (next.lost_reason === "gone" || next.lost_reason === "pid-reused")
+      ) {
+        // The agent can end a command long after the server, so no time of its own says which kill
+        // took it: the first one after a server last saw it alive did.
+        const kill = yield* crashRecorder.securityKillSince(next.last_alive_at ?? next.started_at);
+        if (kill !== undefined) securityKills.set(next.task_id, kill);
       }
       if (
         // A memory kill leaves the command's other processes running in its scope.

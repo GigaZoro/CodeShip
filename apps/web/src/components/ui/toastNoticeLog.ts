@@ -22,6 +22,7 @@ export type NoticeSource =
   | "legacy-thread-migration"
   | "permission-update"
   | "project-clone"
+  | "security-kill"
   | "slow-rpc"
   | "thread-incident"
   | "thread-notification";

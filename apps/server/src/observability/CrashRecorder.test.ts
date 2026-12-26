@@ -7,6 +7,7 @@ import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -475,6 +476,118 @@ describe("CrashRecorder", () => {
       assert.isAbove(sample.memory.memAvailableBytes, 0);
     }).pipe(Effect.provideService(HostProcess.Platform, "win32")),
   );
+
+  describe("after a security agent killed the previous run", () => {
+    const KILL = { agent: "sentineld_helper", at: "1970-01-01T00:00:02.000Z" };
+    /** The desktop app, whose end launchd logs, started a server that never closed. */
+    const crashedApp = (host: Host) => start(host, { roots: undefined, parentPid: 90 });
+
+    it.effect("names the agent in the start's record, its summary and later starts, once", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        // Each start has a time of its own, which tells it from the others.
+        yield* TestClock.adjust("3 seconds");
+        const asked: unknown[] = [];
+        const recorder = yield* start(host, {
+          roots: undefined,
+          pid: 101,
+          parentPid: 91,
+          readSecurityKill: (previous) =>
+            Effect.sync(() => {
+              asked.push(previous);
+              return KILL;
+            }),
+        });
+
+        const { incidents } = yield* recorder.summary(10);
+        assert.deepEqual(asked, [{ pids: [100, 90], lastSampleAtMs: 0 }]);
+        assert.deepInclude(incidents[0], {
+          type: "server_start",
+          reason: "crash",
+          securityKill: KILL,
+        });
+        assert.lengthOf(incidents, 2);
+
+        yield* recorder.sample;
+        const [recorded] = yield* events(host, "server_start");
+        assert.deepInclude(recorded, { reason: "crash", securityKill: KILL });
+        yield* TestClock.adjust("1 second");
+        const later = yield* start(host, {
+          roots: undefined,
+          pid: 102,
+          readSecurityKill: () => Effect.undefined,
+        });
+        const seeded = (yield* later.summary(10)).incidents;
+        assert.deepEqual(
+          seeded.map(({ securityKill }) => securityKill),
+          [undefined, KILL, undefined],
+        );
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect("starts without waiting for the log, and answers once it is read", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        const read = yield* Deferred.make<typeof KILL>();
+        const recorder = yield* start(host, {
+          roots: undefined,
+          pid: 101,
+          readSecurityKill: () => Deferred.await(read),
+        });
+        const asking = yield* recorder
+          .securityKillSince("1970-01-01T00:00:00.000Z")
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        assert.isUndefined(asking.pollUnsafe());
+        yield* Deferred.succeed(read, KILL);
+
+        assert.deepEqual(yield* Fiber.join(asking), KILL);
+        // What was still seen alive after the kill did not end with it.
+        assert.isUndefined(yield* recorder.securityKillSince("1970-01-01T00:00:03.000Z"));
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect("keeps the start as a crash when no agent is named or the lookup breaks", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        for (const [pid, readSecurityKill] of [
+          [101, () => Effect.undefined],
+          [102, () => Effect.die(new Error("no log"))],
+        ] as const) {
+          const recorder = yield* start(host, { roots: undefined, pid, readSecurityKill });
+          const { incidents } = yield* recorder.summary(1);
+          assert.strictEqual(incidents[0]?.reason, "crash");
+          assert.isUndefined(incidents[0]?.securityKill);
+          assert.isUndefined(yield* recorder.securityKillSince("1970-01-01T00:00:00.000Z"));
+        }
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect.each([
+      ["off macOS", "win32", false],
+      ["after a clean stop", "darwin", true],
+    ] as const)("never reads the log %s", ([, platform, stopped]) =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* stopped ? Effect.scoped(crashedApp(host)) : crashedApp(host);
+        let reads = 0;
+        const recorder = yield* start(host, {
+          roots: undefined,
+          pid: 101,
+          readSecurityKill: () =>
+            Effect.sync(() => {
+              reads += 1;
+              return KILL;
+            }),
+        });
+
+        assert.isUndefined((yield* recorder.summary(1)).incidents[0]?.securityKill);
+        assert.strictEqual(reads, 0);
+      }).pipe(Effect.provideService(HostProcess.Platform, platform)),
+    );
+  });
 });
 
 describe("startReason", () => {

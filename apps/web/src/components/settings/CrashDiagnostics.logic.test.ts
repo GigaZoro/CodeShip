@@ -26,6 +26,14 @@ describe("crashIncidentTitle", () => {
     expect(crashIncidentTitle({ at: "2026-12-09T00:00:00Z", type: "server_start" })).toBe(
       "Server started",
     );
+    expect(
+      crashIncidentTitle({
+        at: "2026-12-09T00:00:00Z",
+        type: "server_start",
+        reason: "crash",
+        securityKill: { agent: "sentineld_helper", at: "2026-12-08T23:00:00Z" },
+      }),
+    ).toBe("Security software stopped the server");
   });
 
   it("formats stall, scope_exit, ws_disconnect, and service_membership incidents", () => {
