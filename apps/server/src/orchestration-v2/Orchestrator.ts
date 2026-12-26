@@ -1,4 +1,5 @@
 import * as NodeOS from "node:os";
+import { bootId } from "../environment/ServerEnvironment.ts";
 
 import { threadWork } from "@t3tools/contracts/orchestrationV2";
 import {
@@ -1809,7 +1810,12 @@ const memoryAdmissionAfter = (
 /** A delegation asked for while memory was short waits from when it was asked for. */
 const waitingForMemorySince = (now: DateTime.Utc) => ({ memoryAdmission: { waitingSince: now } });
 
+const pendingReviewSetup = (id: CommandId, head: string) => ({
+  reviewSetup: { id, head, bootId, ready: false },
+});
+
 interface DispatchMessageOptions {
+  readonly reviewHead?: string | undefined;
   readonly bypassUpdateDrain?: boolean;
   /** Its run waits in the memory admission queue instead of starting. */
   readonly waitsForMemory?: boolean;
@@ -12008,6 +12014,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const output = outputSchema === undefined ? {} : { outputSchema };
+    const reviewHead = options?.reviewHead ?? projection.thread.delegatedFrom?.reviewHead;
+    const reviewSetup =
+      reviewHead !== undefined &&
+      nextRunOrdinal(projection) === 1 &&
+      dispatchMode.type === "defer_start" &&
+      dispatchMode.workspaceStrategy?.type === "worktree"
+        ? pendingReviewSetup(command.commandId, reviewHead)
+        : {};
     if (
       (freshContext || command.outputSchema !== undefined) &&
       (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
@@ -12896,7 +12910,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(abortRecovery ? { abortRecovery } : {}),
         ...(recoveryOrigin === null ? {} : { recoveryOrigin: true as const }),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
-          ? { workspacePreparation: dispatchMode.workspaceStrategy }
+          ? { workspacePreparation: dispatchMode.workspaceStrategy, ...reviewSetup }
           : {}),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...(freshContext ? { freshContext: true } : {}),
@@ -13364,7 +13378,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(abortRecovery ? { abortRecovery } : {}),
         ...(recoveryOrigin === null ? {} : { recoveryOrigin: true as const }),
         ...(dispatchMode.type === "defer_start" && dispatchMode.workspaceStrategy !== undefined
-          ? { workspacePreparation: dispatchMode.workspaceStrategy }
+          ? { workspacePreparation: dispatchMode.workspaceStrategy, ...reviewSetup }
           : {}),
         ...(continuedTaskId === undefined ? {} : { delegatedTaskId: continuedTaskId }),
         ...readOnlyGuestRun,
@@ -15077,6 +15091,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // unless they wait for memory: that queue pauses for the drain, and the drain's queue would later
       // start them without asking for memory.
       yield* dispatchMessage(childMessageCommand, events, effects, {
+        reviewHead: review?.subject?.head,
         bypassUpdateDrain: command.completionWake !== "always" || command.waitForMemory === true,
         waitsForMemory: command.waitForMemory === true,
       });
@@ -18512,24 +18527,42 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return { run, attempt, rootNode, providerThread, preparationItem } as const;
   };
 
+  const currentPreparation = Effect.fn("Orchestrator.currentPreparation")(function* (
+    command: Extract<
+      OrchestrationV2Command,
+      {
+        readonly type: "prepared-run.progress" | "prepared-run.release" | "prepared-run.fail";
+      }
+    >,
+  ) {
+    const projection = yield* loadProjectionForCommand(
+      command,
+      ["runs", "attempts", "nodes", "providerThreads", "turnItems"],
+      { turnItemTypes: ["command_execution"], turnItemRunId: command.runId },
+    );
+    const state = preparedRunState(command.runId, "preparing", projection);
+    const setup = state?.run.reviewSetup;
+    // A restart may settle an interrupted preparation as failed, never release it.
+    if (
+      state === null ||
+      setup?.id !== command.reviewSetupId ||
+      (setup && setup.bootId !== bootId && command.type !== "prepared-run.fail")
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: `Run ${command.runId} is not awaiting workspace preparation.`,
+      });
+    }
+    return { projection, state };
+  });
+
   const dispatchPreparedRunProgress = Effect.fn("Orchestrator.dispatchPreparedRunProgress")(
     function* (
       command: Extract<OrchestrationV2Command, { readonly type: "prepared-run.progress" }>,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
     ) {
-      const projection = yield* loadProjectionForCommand(
-        command,
-        ["runs", "attempts", "nodes", "providerThreads", "turnItems"],
-        { turnItemTypes: ["command_execution"], turnItemRunId: command.runId },
-      );
-      const state = preparedRunState(command.runId, "preparing", projection);
-      if (state === null) {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: `Run ${command.runId} is not awaiting workspace preparation.`,
-        });
-      }
+      const { state } = yield* currentPreparation(command);
       const now = yield* DateTime.now;
       yield* emit(
         events,
@@ -18556,19 +18589,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     ) {
-      const projection = yield* loadProjectionForCommand(
-        command,
-        ["runs", "attempts", "nodes", "providerThreads", "turnItems"],
-        { turnItemTypes: ["command_execution"], turnItemRunId: command.runId },
-      );
-      const state = preparedRunState(command.runId, "preparing", projection);
-      if (state === null) {
-        return yield* new OrchestratorDispatchError({
-          commandId: command.commandId,
-          commandType: command.type,
-          cause: `Run ${command.runId} is not awaiting workspace preparation.`,
-        });
-      }
+      const { projection, state } = yield* currentPreparation(command);
       const now = yield* DateTime.now;
       const resolvedRuntimePolicy = yield* runtimePolicy
         .resolve({ thread: projection.thread, modelSelection: state.run.modelSelection })
@@ -18633,6 +18654,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           projection.thread.worktreePath !== null
             ? { worktreePrepared: true as const }
             : {}),
+          ...(state.run.reviewSetup
+            ? { reviewSetup: { ...state.run.reviewSetup, ready: true } }
+            : {}),
         },
       });
       // A run waiting for memory keeps its ready workspace and starts once its turn comes.
@@ -18646,19 +18670,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     command: Extract<OrchestrationV2Command, { readonly type: "prepared-run.fail" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
-    const projection = yield* loadProjectionForCommand(
-      command,
-      ["runs", "attempts", "nodes", "providerThreads", "turnItems"],
-      { turnItemTypes: ["command_execution"], turnItemRunId: command.runId },
-    );
-    const state = preparedRunState(command.runId, "preparing", projection);
-    if (state === null) {
-      return yield* new OrchestratorDispatchError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: `Run ${command.runId} is not awaiting workspace preparation.`,
-      });
-    }
+    const { projection, state } = yield* currentPreparation(command);
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     yield* emitEvent({
@@ -19034,6 +19046,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     });
     const rerunRun: OrchestrationV2Run = {
       ...reopenedRun(run, waitsForMemory, rerun.at),
+      ...(run.reviewSetup && status === "preparing"
+        ? pendingReviewSetup(command.commandId, run.reviewSetup.head)
+        : {}),
       status,
       queuePosition: null,
       startedAt: null,
@@ -19459,6 +19474,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       type: "run.updated",
       payload: {
         ...reopenedRun(failed.run, restart.waitsForMemory, now),
+        ...(failed.run.reviewSetup
+          ? pendingReviewSetup(command.commandId, failed.run.reviewSetup.head)
+          : {}),
         status: "preparing",
         completedAt: null,
       },

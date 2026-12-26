@@ -166,6 +166,7 @@ const claudeAdapter = {
 } as ProviderAdapter.ProviderAdapterV2["Service"];
 
 interface HarnessOptions {
+  readonly reviewCheckout?: () => string | null;
   readonly closeTerminal?: TerminalManager.TerminalManager["Service"]["close"];
   readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapterV2["Service"]>;
   readonly managedFolders?: Layer.Layer<ManagedProjectFolders.ManagedProjectFolders>;
@@ -240,6 +241,14 @@ function makeHarness(options: HarnessOptions = {}) {
   );
   const layerExternalServices = Layer.mergeAll(
     WorktreeSetupTracker.layer,
+    Layer.mock(WorkspaceGuard.WorkspaceGuard)({
+      isLiveWorktree: () =>
+        Effect.sync(() => ({
+          headSha: options.reviewCheckout?.() ?? null,
+          headState: "branch" as const,
+        })),
+      reviewCheckoutProblem: () => Effect.succeed(null),
+    }),
     Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
     Layer.mock(TerminalManager.TerminalManager)({ close: closeTerminal }),
     Layer.mock(CheckpointStore.CheckpointStore)({
@@ -5559,6 +5568,109 @@ it.effect("attributes worktree branch name generation to the launch run's demand
   }),
 );
 
+it.effect("only the current setup can release an implicit local worktree review", () =>
+  Effect.gen(function* () {
+    const head = "b".repeat(40);
+    const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "local-review-",
+    });
+    const retried = yield* Deferred.make<void>();
+    const completion = yield* Deferred.make<{ exitCode: number; durationMs: number }>();
+    let starts = 0;
+    const harness = makeHarness({
+      reviewCheckout: () => head,
+      git: { resolveCommit: () => Effect.succeed({ commitSha: head }) },
+      hasCommit: () => Effect.succeed(true),
+      createWorktree: () => Effect.succeed({ worktree: { path: cwd, refName: "review" } }),
+      runSetup: () =>
+        Effect.gen(function* () {
+          const first = ++starts === 1;
+          if (!first) yield* Deferred.succeed(retried, undefined);
+          return {
+            status: "started" as const,
+            async: true,
+            scriptId: "setup",
+            scriptName: "Setup",
+            scriptCommand: "vp install",
+            terminalId: "setup",
+            cwd,
+            completion: first
+              ? Effect.succeed({ exitCode: 1, durationMs: 1 })
+              : Deferred.await(completion),
+          };
+        }),
+    });
+    yield* Effect.gen(function* () {
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const parent = yield* launches.launch(
+        launchInput({
+          command: "launch:parent",
+          thread: "thread:parent",
+          message: "Review changes",
+        }),
+      );
+      const run = (yield* preparationSettled(parent.threadId)).runs[0]!;
+      const commandId = CommandId.make("delegate:review");
+      yield* threads.dispatch({
+        type: "delegated_task.request",
+        commandId,
+        createdBy: "agent",
+        creationSource: "mcp",
+        parentThreadId: parent.threadId,
+        parentRunId: run.id,
+        parentNodeId: run.rootNodeId!,
+        task: "Review the diff.",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        review: { head },
+        reviewEvidence: { subject: { head } },
+        workspaceStrategy: { type: "worktree", baseRef: head, branch: "review" },
+      });
+      const task = (yield* threads.getThreadProjection(parent.threadId)).subagents[0]!;
+      const threadId = task.childThreadId!;
+      const child = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+      assert.equal(child.reviewSetup?.id, commandId);
+      const target = { threadId, runId: child.id };
+      yield* launches.prepareRun({ ...target, commandId });
+      const failed = yield* preparationSettled(threadId);
+      assert.equal(failed.runs[0]?.status, "failed");
+      assert.equal(starts, 1, JSON.stringify(failed.turnItems));
+      const retry = CommandId.make("retry:review");
+      yield* launches.retryPreparation({ ...target, commandId: retry });
+      yield* Deferred.await(retried);
+      const stale = yield* threads
+        .dispatch({
+          ...target,
+          type: "prepared-run.release",
+          commandId: CommandId.make("delegate:review:release"),
+          reviewSetupId: commandId,
+        })
+        .pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(stale));
+      const pending = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+      assert.equal(pending.status, "preparing");
+      assert.equal(pending.reviewSetup?.id, retry);
+      assert.isFalse(pending.reviewSetup?.ready);
+      const release = CommandId.make("retry:review:release");
+      assert.isEmpty(yield* outbox.listByCommandId(release));
+      yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
+      yield* threads.streamStoredEventsFrom({ threadId }).pipe(
+        Stream.filter((event) => event.commandId === release),
+        Stream.runHead,
+      );
+      const effects = yield* outbox.listByCommandId(release);
+      assert.lengthOf(
+        effects.filter(({ request }) => request.type === "provider-turn.start"),
+        1,
+      );
+      assert.equal(starts, 2);
+    }).pipe(Effect.provide(harness.layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([
   "finishes",
   "finishes after progress",
@@ -5568,6 +5680,10 @@ it.effect.each([
   "is cancelled after progress",
   "fails after progress",
   "changes HEAD after progress",
+  "starts without a completion observer",
+  "reports no exit code",
+  "has no setup action",
+  "is denied setup",
   "hangs",
   "leaves a live marker",
   "has a shared deadline",
@@ -5588,6 +5704,7 @@ it.effect.each([
       yield* fs.writeFileString(path.join(cwd, ".t3", setupMarkers.running), `${process.pid}\n`);
     }
     const harness = makeHarness({
+      reviewCheckout: () => checkout,
       git: { resolveCommit: () => Effect.succeed({ commitSha: checkout }) },
       hasCommit: () => Effect.succeed(true),
       createWorktree: ({ newRefName }) =>
@@ -5595,24 +5712,30 @@ it.effect.each([
       runSetup: () =>
         Deferred.succeed(entered, undefined).pipe(
           Effect.as(
-            scenario === "leaves a live marker"
-              ? { status: "no-script" as const }
-              : {
-                  status: "started" as const,
-                  async: true,
-                  scriptId: "setup",
-                  scriptName: "Setup",
-                  scriptCommand: "vp install",
-                  terminalId: "setup",
-                  cwd,
-                  completion: Deferred.await(completion).pipe(
-                    Effect.onInterrupt(() =>
-                      Effect.sync(() => {
-                        actionInterrupted = true;
-                      }),
-                    ),
-                  ),
-                },
+            scenario === "is denied setup"
+              ? { status: "skipped-for-link" as const }
+              : scenario === "leaves a live marker" || scenario === "has no setup action"
+                ? { status: "no-script" as const }
+                : {
+                    status: "started" as const,
+                    async: true,
+                    scriptId: "setup",
+                    scriptName: "Setup",
+                    scriptCommand: "vp install",
+                    terminalId: "setup",
+                    cwd,
+                    ...(scenario === "starts without a completion observer"
+                      ? {}
+                      : {
+                          completion: Deferred.await(completion).pipe(
+                            Effect.onInterrupt(() =>
+                              Effect.sync(() => {
+                                actionInterrupted = true;
+                              }),
+                            ),
+                          ),
+                        }),
+                  },
           ),
         ),
     });
@@ -5628,16 +5751,38 @@ it.effect.each([
             ? { type: "worktree", baseRef: head, exactCommit: true, branch: "review" }
             : { type: "worktree", baseRef: "main", branch: "review" },
         }),
-        linkOrigin: { sessionId: "mcp-session:linked", label: "Linked laptop" },
+        linkOrigin: {
+          sessionId: "mcp-session:linked",
+          label: "Linked laptop",
+          access: "full-access",
+        },
         delegatedFrom: {
           environmentId: EnvironmentId.make("environment:linked"),
           threadId: ThreadId.make("thread:remote-parent"),
           title: "Remote parent",
+          ...(pinned ? { reviewHead: head } : {}),
         },
       });
       yield* Deferred.await(entered);
       yield* TestClock.adjust("1 second");
       const projection = () => threads.getThreadProjection(launched.threadId);
+      const release = CommandId.make(`${launched.projection.runs[0]?.reviewSetup?.id}:release`);
+      if (
+        scenario === "starts without a completion observer" ||
+        scenario === "has no setup action" ||
+        scenario === "is denied setup"
+      ) {
+        const settled = yield* preparationSettled(launched.threadId);
+        const allowed = scenario === "has no setup action";
+        assert.equal(settled.runs[0]?.status, allowed ? "starting" : "failed");
+        assert.equal(settled.runs[0]?.reviewSetup?.ready, allowed);
+        const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(release);
+        assert.lengthOf(
+          effects.filter(({ request }) => request.type === "provider-turn.start"),
+          allowed ? 1 : 0,
+        );
+        return;
+      }
       if (scenario === "runs unpinned") {
         yield* TestClock.adjust("11 minutes");
         assert.isFalse(actionInterrupted, "timeout interrupted the action's completion observer");
@@ -5674,12 +5819,18 @@ it.effect.each([
         assert.isTrue(actionInterrupted);
       } else if (
         succeeds ||
+        scenario === "reports no exit code" ||
         scenario === "fails after progress" ||
         scenario === "changes HEAD after progress"
       ) {
         if (scenario === "changes HEAD after progress") checkout = "c".repeat(40);
         yield* Deferred.succeed(completion, {
-          exitCode: scenario === "fails after progress" ? 1 : 0,
+          exitCode:
+            scenario === "reports no exit code"
+              ? null
+              : scenario === "fails after progress"
+                ? 1
+                : 0,
           durationMs: 1,
         });
       } else {
@@ -5721,9 +5872,7 @@ it.effect.each([
       }
       const settled = yield* preparationSettled(launched.threadId);
       assert.equal(settled.runs[0]?.status, succeeds ? "starting" : "failed");
-      const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(
-        CommandId.make("command:delegated-setup:release"),
-      );
+      const effects = yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(release);
       assert.lengthOf(
         effects.filter(({ request }) => request.type === "provider-turn.start"),
         succeeds ? 1 : 0,

@@ -321,6 +321,7 @@ it.effect("keeps previously published tool inputs available", () =>
           "capPriority",
           "requiredWorktreeCommit",
           "reviewHead",
+          "requireReviewSetup",
           ...work,
         ]);
       } else if (name === "create_threads") {

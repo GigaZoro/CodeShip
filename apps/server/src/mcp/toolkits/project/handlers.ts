@@ -913,8 +913,10 @@ const launchThread =
         });
       }
       if (
-        input.reviewHead !== undefined &&
-        (requiredCommit !== input.reviewHead || input.outputSchema === undefined)
+        (input.reviewHead !== undefined || input.requireReviewSetup) &&
+        (input.reviewHead === undefined ||
+          requiredCommit !== input.reviewHead ||
+          input.outputSchema === undefined)
       ) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",

@@ -1,12 +1,6 @@
-// @effect-diagnostics nodeBuiltinImport:off - the setup marker needs a bounded read with O_NOFOLLOW and O_NONBLOCK.
-import * as NodeFS from "node:fs";
-import * as NodeFSP from "node:fs/promises";
-import {
-  SETUP_IDLE_LIMIT_MS,
-  SETUP_TOTAL_LIMIT_MS,
-} from "../../../../scripts/lib/worktree-setup-progress.ts";
-import { setupMarkers } from "../../../../scripts/lib/worktree-setup-proof.ts";
-import { isProcessAlive } from "@t3tools/shared/processProbe";
+import { bootId } from "../environment/ServerEnvironment.ts";
+import { verifyReviewCheckout, waitForPinnedSetup } from "../project/pinnedWorktreeSetup.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import {
   CommandId,
   type MessageId,
@@ -169,6 +163,7 @@ type PreparationInput = Pick<
 > & {
   readonly reusedWorktree?: { readonly baseRef: string; readonly exactCommit?: true };
   readonly delegated: boolean;
+  readonly reviewSetup?: OrchestrationV2ThreadProjection["runs"][number]["reviewSetup"];
   /** Set when an agent asked for this run, with the thread it asked from if it has one. */
   readonly askedByAgent?: { readonly threadId: ThreadId | undefined };
 };
@@ -322,55 +317,6 @@ export const resolveExactWorktreeCommit = Effect.fn(
   return yield* resolves;
 });
 
-const minutes = (ms: number) => `${ms / 60_000} minutes`;
-
-// Only this attempt's output extends the wait. A live PID or a noisy script cannot hold it forever.
-const setupDeadline = Effect.fn("ThreadLaunchService.setupDeadline")(function* (
-  lastOutputNanos: Effect.Effect<bigint | null>,
-) {
-  const start = yield* Clock.monotonicTimeNanos;
-  const limit = start + Duration.toNanosUnsafe(Duration.millis(SETUP_TOTAL_LIMIT_MS));
-  const idle = Duration.toNanosUnsafe(Duration.millis(SETUP_IDLE_LIMIT_MS));
-  let remaining = idle;
-  while (remaining > 0n) {
-    yield* Effect.sleep(Duration.nanos(remaining));
-    const now = yield* Clock.monotonicTimeNanos;
-    if (now >= limit) return `${minutes(SETUP_TOTAL_LIMIT_MS)} total`;
-    const last = (yield* lastOutputNanos) ?? start;
-    const deadline = last + idle;
-    remaining = (deadline < limit ? deadline : limit) - now;
-  }
-  return `${minutes(SETUP_IDLE_LIMIT_MS)} without setup output`;
-});
-
-// The marker is worktree content. A nonblocking, bounded read keeps a replaced marker from holding startup.
-const readSetupPid = async (directory: string, marker: string) => {
-  try {
-    if (!(await NodeFSP.lstat(directory)).isDirectory()) return null;
-    if (!(await NodeFSP.lstat(marker)).isFile()) return null;
-    const file = await NodeFSP.open(
-      marker,
-      NodeFS.constants.O_RDONLY |
-        (NodeFS.constants.O_NOFOLLOW ?? 0) |
-        (NodeFS.constants.O_NONBLOCK ?? 0),
-    );
-    try {
-      if (!(await file.stat()).isFile()) return null;
-      const buffer = Buffer.alloc(32);
-      const { bytesRead } = await file.read(buffer);
-      const text = buffer.toString("utf8", 0, bytesRead);
-      const pid = Number(text);
-      return /^[1-9]\d*\n?$/.test(text) && pid <= 2_147_483_647 ? pid : null;
-    } finally {
-      await file.close();
-    }
-  } catch (error) {
-    if (typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT")
-      return null;
-    throw error;
-  }
-};
-
 export class ThreadLaunchService extends Context.Service<
   ThreadLaunchService,
   {
@@ -431,6 +377,7 @@ const make = Effect.gen(function* () {
   const journal = yield* LaunchJournal;
   const projects = yield* ProjectService.ProjectService;
   const setupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+  const guard = yield* WorkspaceGuard.WorkspaceGuard;
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* GitWorkflow.GitWorkflowService;
@@ -848,13 +795,16 @@ const make = Effect.gen(function* () {
     );
 
     const reused = input.reusedWorktree;
+    const review = input.reviewSetup;
     const pinnedCommit =
-      input.workspaceStrategy.type === "worktree" && input.workspaceStrategy.exactCommit
+      review?.head ??
+      (input.workspaceStrategy.type === "worktree" && input.workspaceStrategy.exactCommit
         ? input.workspaceStrategy.baseRef
         : reused?.exactCommit
           ? reused.baseRef
-          : undefined;
-    const waitForPinnedSetup = runId !== null && input.delegated && pinnedCommit !== undefined;
+          : undefined);
+    const blockingSetup =
+      review !== undefined || (runId !== null && input.delegated && pinnedCommit !== undefined);
     const tracked = input.workspaceStrategy.type === "worktree" || reused !== undefined;
     let createdWorktreePath: string | null = null;
     let createdBranch: string | null = null;
@@ -1010,6 +960,7 @@ const make = Effect.gen(function* () {
           yield* threads
             .dispatch({
               type: "prepared-run.progress",
+              reviewSetupId: input.reviewSetup?.id,
               commandId: CommandId.make(`${input.commandId}:progress:worktree`),
               threadId,
               runId,
@@ -1283,6 +1234,16 @@ const make = Effect.gen(function* () {
       }
 
       const verifyPinnedCheckout = Effect.gen(function* () {
+        if (review) {
+          const failed = mapError(input, "provision-worktree", threadId);
+          if (!worktreePath) return yield* failed("Missing review checkout.");
+          return yield* verifyReviewCheckout(
+            guard,
+            project.workspaceRoot,
+            worktreePath,
+            review.head,
+          ).pipe(Effect.mapError(failed));
+        }
         if (pinnedCommit === undefined || worktreePath === null) return;
         const actual = yield* git
           .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
@@ -1439,6 +1400,7 @@ const make = Effect.gen(function* () {
         yield* threads
           .dispatch({
             type: "prepared-run.progress",
+            reviewSetupId: input.reviewSetup?.id,
             commandId: CommandId.make(`${input.commandId}:progress:setup`),
             threadId,
             runId,
@@ -1450,8 +1412,12 @@ const make = Effect.gen(function* () {
       // meanwhile. The setup script and the agent start on the name the thread will show.
       if (branchRename !== null) yield* Fiber.join(branchRename);
       // The saved setup script is the project's code too.
+      const reviewSetupAllowed = review
+        ? Effect.map(projectCommandsNow, (policy) => policy === "permitted")
+        : undefined;
       const skipSetupScript =
-        worktreePath === null || (yield* projectCommandsNow) === "agent-below-full-access";
+        worktreePath === null ||
+        (!review && (yield* projectCommandsNow) === "agent-below-full-access");
       if (skipSetupScript) yield* setupTracker.stageStatus(threadId, "setup-script", "skipped");
       const setup =
         skipSetupScript || worktreePath === null
@@ -1464,6 +1430,7 @@ const make = Effect.gen(function* () {
                 projectId: input.projectId,
                 projectCwd: project.workspaceRoot,
                 worktreePath,
+                ...(reviewSetupAllowed ? { reviewSetupAllowed } : {}),
                 project: {
                   id: project.id,
                   workspaceRoot: project.workspaceRoot,
@@ -1481,57 +1448,10 @@ const make = Effect.gen(function* () {
         exitCode === 0
           ? Effect.void
           : Effect.fail(setupError(`Setup script exited with ${exitCode ?? "no exit code"}.`));
-      if (waitForPinnedSetup && worktreePath !== null) {
-        const markerDir = path.join(worktreePath, ".t3");
-        const running = path.join(markerDir, setupMarkers.running);
-        const readPid = Effect.tryPromise({
-          try: () => readSetupPid(markerDir, running),
-          catch: setupError,
-        }).pipe(
-          Effect.tapError(({ cause }) =>
-            Effect.logWarning("Could not read the worktree setup marker", {
-              threadId,
-              running,
-              cause,
-            }),
-          ),
+      if (blockingSetup && worktreePath !== null) {
+        yield* waitForPinnedSetup(setup, worktreePath, path, fileSystem, reviewSetupAllowed).pipe(
+          Effect.mapError(setupError),
         );
-        // Joining the observer can time out independently of the action it observes.
-        const recording =
-          completion === undefined ? null : yield* completion.pipe(Effect.forkIn(preparationScope));
-        if (recording !== null) stopSetupObserver = Fiber.interrupt(recording);
-        const expired = yield* Effect.gen(function* () {
-          if (recording !== null) {
-            const { exitCode } = yield* Fiber.join(recording);
-            yield* requireSuccessfulSetup(exitCode);
-          }
-          let pid = yield* readPid;
-          while (pid !== null && isProcessAlive(pid)) {
-            yield* Effect.sleep("250 millis");
-            pid = yield* readPid;
-          }
-          if (
-            (yield* fileSystem
-              .exists(path.join(markerDir, setupMarkers.failed))
-              .pipe(Effect.mapError(setupError))) ||
-            (pid !== null &&
-              !(yield* fileSystem
-                .exists(path.join(markerDir, setupMarkers.done))
-                .pipe(Effect.mapError(setupError))))
-          ) {
-            return yield* setupError(
-              "Worktree setup failed. Check Worktree setup before retrying.",
-            );
-          }
-        }).pipe(Effect.raceFirst(setupDeadline(setup?.lastOutputNanos ?? Effect.succeed(null))));
-        if (expired !== undefined) {
-          // Nothing uses the setup once the launch fails. A retry closes its terminal anyway, so the
-          // failure path stops it now instead of leaving it to load the machine unobserved.
-          const stopping = recording !== null && recording.pollUnsafe() === undefined;
-          return yield* setupError(
-            `Worktree setup timed out after ${expired}${stopping ? ", so CodeShip is stopping it" : ". The wait stopped"}. Check Worktree setup before retrying.`,
-          );
-        }
       } else if (completion !== undefined) {
         if (setup?.async) {
           const recording = yield* completion.pipe(
@@ -1563,6 +1483,7 @@ const make = Effect.gen(function* () {
           yield* threads
             .dispatch({
               type: "prepared-run.release",
+              reviewSetupId: input.reviewSetup?.id,
               commandId: CommandId.make(`${input.commandId}:release`),
               threadId,
               runId,
@@ -1678,7 +1599,7 @@ const make = Effect.gen(function* () {
   });
 
   const failPreparedRun = (
-    input: Pick<PreparationInput, "commandId">,
+    input: Pick<PreparationInput, "commandId" | "reviewSetup">,
     threadId: ThreadId,
     runId: RunId | null,
     cause: unknown,
@@ -1693,6 +1614,7 @@ const make = Effect.gen(function* () {
     }
     const persistFailure = threads.dispatch({
       type: "prepared-run.fail",
+      reviewSetupId: input.reviewSetup?.id,
       commandId: CommandId.make(`${input.commandId}:fail`),
       threadId,
       runId,
@@ -1708,7 +1630,12 @@ const make = Effect.gen(function* () {
     });
     const runIsPreparing = threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] }).pipe(
       Effect.map((current) =>
-        current.runs.some((run) => run.id === runId && run.status === "preparing"),
+        current.runs.some(
+          (run) =>
+            run.id === runId &&
+            run.status === "preparing" &&
+            run.reviewSetup?.id === input.reviewSetup?.id,
+        ),
       ),
       // The read can fail in the same outage, which says nothing about the run.
       Effect.catchCause(() => Effect.succeed(true)),
@@ -1769,7 +1696,8 @@ const make = Effect.gen(function* () {
   ) =>
     Ref.modify(scheduledLaunches, (scheduled) => {
       const key = preparationKey(commandId, runId);
-      if (!takeOver && scheduled.has(key)) return [false, scheduled] as const;
+      if (scheduled.has(key) && (!takeOver || scheduled.get(key) === commandId))
+        return [false, scheduled] as const;
       const next = new Map(scheduled);
       next.set(key, commandId);
       return [true, next] as const;
@@ -1817,7 +1745,15 @@ const make = Effect.gen(function* () {
       }
       const afterSequence = yield* threads.getThreadEventSequence(threadId);
       const projection = yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] });
-      if (projection.runs.find((run) => run.id === runId)?.status !== "preparing") return;
+      const current = projection.runs.find((run) => run.id === runId);
+      if (current?.status !== "preparing" || current.reviewSetup?.id !== input.reviewSetup?.id)
+        return;
+      if (input.reviewSetup && input.reviewSetup.bootId !== bootId)
+        return yield* mapError(
+          input,
+          "run-setup-script",
+          threadId,
+        )("Review setup was interrupted by a server restart. Start a fresh review.");
       const interruption = threads
         .streamStoredEventsFrom({ threadId, afterSequence, eventType: "run.updated" })
         .pipe(
@@ -2244,9 +2180,27 @@ const make = Effect.gen(function* () {
       orchestrationV2RunAwaitsMemory(run)
     )
       return;
-    if (!(yield* reservePreparation(input.commandId, run.id, takesOver(run)))) return;
-    yield* scheduleRunPreparation(input, thread, run, workspacePreparation).pipe(
-      Effect.onError(() => releasePreparation(input.commandId, run.id)),
+    const commandId = run.reviewSetup?.id ?? input.commandId;
+    if (
+      !(yield* reservePreparation(
+        commandId,
+        run.id,
+        run.reviewSetup !== undefined || takesOver(run),
+      ))
+    )
+      return;
+    yield* scheduleRunPreparation({ ...input, commandId }, thread, run, workspacePreparation).pipe(
+      Effect.onError(() => releasePreparation(commandId, run.id)),
+      Effect.catchCauseIf(
+        () => run.reviewSetup !== undefined,
+        (cause) =>
+          failPreparedRun(
+            { commandId, reviewSetup: run.reviewSetup },
+            thread.id,
+            run.id,
+            Cause.squash(cause),
+          ),
+      ),
     );
   });
 
@@ -2315,6 +2269,7 @@ const make = Effect.gen(function* () {
         projectId: thread.projectId,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
         delegated: isDelegatedAppThread(thread),
+        reviewSetup: run.reviewSetup,
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
         ...(reuse === null ? {} : { reusedWorktree: reuse.reusedWorktree }),

@@ -1337,6 +1337,15 @@ export const OrchestrationV2Run = Schema.Struct({
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
   /** Setup finished even if a provider later refused the prompt and the thread changed folders. */
   worktreePrepared: Schema.optional(Schema.Literal(true)),
+  /** A retry reopens the same run and attempt. Only its own preparation may release it. */
+  reviewSetup: Schema.optional(
+    Schema.Struct({
+      id: CommandId,
+      head: GitCommitSha,
+      bootId: Schema.String,
+      ready: Schema.Boolean,
+    }),
+  ),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
   memoryAdmission: Schema.optional(OrchestrationV2RunMemoryAdmission),
@@ -4762,6 +4771,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("prepared-run.release"),
+    reviewSetupId: Schema.optional(CommandId),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -4774,6 +4784,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("prepared-run.progress"),
+    reviewSetupId: Schema.optional(CommandId),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,
@@ -4781,6 +4792,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("prepared-run.fail"),
+    reviewSetupId: Schema.optional(CommandId),
     commandId: CommandId,
     threadId: ThreadId,
     runId: RunId,

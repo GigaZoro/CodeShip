@@ -124,6 +124,7 @@ import {
 } from "../../../../scripts/lib/worktree-setup-proof.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as WorkspaceGuard from "../workspace/WorkspaceGuard.ts";
+import { bootId } from "../environment/ServerEnvironment.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import {
   familyHookOperation,
@@ -394,6 +395,8 @@ function makeLocalCommandHarness(input: {
   readonly pinnedReviewWorktree?: true;
   /** The thread runs a review a linked environment delegated here, pinned to this commit. */
   readonly linkedReviewHead?: string;
+  readonly reviewProof?: "absent" | "stale" | "pending";
+  readonly reviewAccess?: boolean;
   readonly reviewCheckoutProblem?: WorkspaceGuard.WorkspaceGuard["Service"]["reviewCheckoutProblem"];
   /** The thread is an assignment-isolated review. */
   readonly reviewAssignment?: boolean;
@@ -426,6 +429,9 @@ function makeLocalCommandHarness(input: {
   const checkpointScopeId = CheckpointScopeId.make("scope-native-account-command");
   const messageId = MessageId.make("message-native-account-command");
   const reviewTaskId = NodeId.make("review-task");
+  const reviewHead =
+    input.linkedReviewHead ??
+    (input.pinnedReviewPath && !input.pinnedReviewWorktree ? undefined : input.pinnedReviewHead);
   const run: OrchestrationV2ThreadProjection["runs"][number] = {
     ...(input.automaticContinuation
       ? { automaticContinuationOfRunId: RunId.make("stopped-run") }
@@ -446,9 +452,19 @@ function makeLocalCommandHarness(input: {
     ...(input.pinnedReviewHead === undefined && input.linkedReviewHead === undefined
       ? {}
       : { outputSchema: { type: "object" } }),
+    ...(reviewHead === undefined || input.reviewProof === "absent"
+      ? {}
+      : {
+          reviewSetup: {
+            head: reviewHead,
+            bootId: input.reviewProof === "stale" ? "past" : bootId,
+            id: CommandId.make("review-setup"),
+            ready: input.reviewProof !== "pending",
+          },
+        }),
     id: runId,
     threadId,
-    ordinal: 2,
+    ordinal: input.linkedReviewHead === undefined ? 2 : 1,
     providerInstanceId: newInstanceId,
     modelSelection: {
       instanceId: newInstanceId,
@@ -1346,10 +1362,18 @@ function makeLocalCommandHarness(input: {
       runtimeMode: thread.runtimeMode,
     } as never),
   );
+  const project = {
+    id: projection.thread.projectId,
+    title: "Test project",
+    scripts: [],
+    defaultModelSelection: null,
+    workspaceRoot: input.workspaceRoot ?? "/tmp/native-account-project",
+    createdAt: DateTime.formatIso(now),
+    updatedAt: DateTime.formatIso(now),
+    deletedAt: null,
+  };
   const getProject = vi.fn<ProjectService.ProjectService["Service"]["getById"]>(() =>
-    Effect.succeedSome({
-      workspaceRoot: input.workspaceRoot ?? "/tmp/native-account-project",
-    } as never),
+    Effect.succeedSome(project),
   );
   const createWorktree = vi.fn<GitWorkflow.GitWorkflowService["Service"]["createWorktree"]>(() =>
     Effect.succeed({} as never),
@@ -1470,6 +1494,19 @@ function makeLocalCommandHarness(input: {
             const guard = yield* WorkspaceGuard.WorkspaceGuard;
             return {
               ...guard,
+              ...(reviewHead !== undefined && input.gitWorkflowMock?.resolveCommit
+                ? {
+                    isLiveWorktree: (cwd: string) =>
+                      input.gitWorkflowMock!.resolveCommit!({ cwd, revision: "HEAD" }).pipe(
+                        Effect.map(({ commitSha }) => ({
+                          headSha: commitSha,
+                          headState: "branch" as const,
+                        })),
+                        Effect.orElseSucceed(() => null),
+                      ),
+                    reviewCheckoutProblem: () => Effect.succeed(null),
+                  }
+                : {}),
               ...(input.reviewCheckoutProblem === undefined
                 ? {}
                 : { reviewCheckoutProblem: input.reviewCheckoutProblem }),
@@ -1478,9 +1515,7 @@ function makeLocalCommandHarness(input: {
                   if (!recreatedBeforeDispatch.pending || input.worktreePath === undefined) return;
                   recreatedBeforeDispatch.pending = false;
                   return {
-                    project: {
-                      workspaceRoot: input.workspaceRoot ?? "/tmp/native-account-project",
-                    } as never,
+                    project,
                     worktreePath: input.worktreePath,
                     notice: undefined,
                   };
@@ -1558,6 +1593,12 @@ function makeLocalCommandHarness(input: {
           getForkSourceRunIds: () => Effect.succeed(parentRecords.runs.map((run) => run.id)),
           listActiveCommandCwds: () => Effect.succeed(input.activeCommandCwds ?? []),
           getThreadRecords,
+          getThreadShell: () =>
+            Effect.succeed({
+              runtimeMode: input.reviewAccess === false ? "approval-required" : "full-access",
+              interactionMode: "default",
+              deletedAt: null,
+            } as never),
           getTurnStartContext,
           getRuntimeRecoveryProjection,
           getPendingProviderTurnRequests: () => Effect.succeed([]),
@@ -9986,6 +10027,88 @@ effectIt.effect.each([
       expect(harness.startRootRun).toHaveBeenCalledTimes(starts);
       expect(harness.settledRuns).toEqual(starts === 1 ? [] : ["failed"]);
     }),
+);
+
+effectIt.effect.each(["absent", "pending", "stale"] as const)(
+  "rejects %s review setup proof before recovery or inference",
+  (reviewProof) =>
+    Effect.gen(function* () {
+      const runSetup = vi.fn(() => Effect.succeed({ status: "no-script" as const }));
+      const harness = makeLocalCommandHarness({
+        text: "Review the commit",
+        nativeTurn: true,
+        linkedReviewHead: pinnedHead,
+        worktreePath: "/tmp/review",
+        reviewProof,
+        recreatedBeforeDispatch: true,
+        runSetup,
+      });
+      yield* harness.start;
+      expect(runSetup).not.toHaveBeenCalled();
+      expect(harness.startRootRun).not.toHaveBeenCalled();
+      expect(harness.settledRuns).toEqual(["failed"]);
+    }),
+);
+
+effectIt.effect.each(["success", "denied", "wrong head", "failed", "timeout"] as const)(
+  "requires fresh, authorized setup after restoring a review checkout (%s)",
+  (scenario) =>
+    Effect.gen(function* () {
+      const completion =
+        yield* Deferred.make<ProjectSetupScriptRunner.ProjectSetupScriptCompletion>();
+      const entered = yield* Deferred.make<void>();
+      const fileSystem = yield* FileSystem.FileSystem;
+      const worktreePath = yield* fileSystem.makeTempDirectoryScoped({
+        prefix: "review-recovery-",
+      });
+      let starts = 0;
+      const harness = makeLocalCommandHarness({
+        text: "Review the commit",
+        nativeTurn: true,
+        linkedReviewHead: pinnedHead,
+        worktreePath,
+        fileSystem,
+        recreatedBeforeDispatch: true,
+        reviewAccess: scenario !== "denied",
+        gitWorkflowMock: {
+          currentBranch: () => Effect.succeed("feature/restore"),
+          resolveCommit: () =>
+            Effect.succeed({ commitSha: scenario === "wrong head" ? "b".repeat(40) : pinnedHead }),
+        },
+        runSetup: (input) =>
+          Effect.gen(function* () {
+            if (!(yield* input.reviewSetupAllowed ?? Effect.succeed(true)))
+              return { status: "skipped-for-link" as const };
+            starts++;
+            yield* Deferred.succeed(entered, undefined);
+            return {
+              status: "started" as const,
+              scriptId: "setup",
+              scriptName: "Setup",
+              scriptCommand: "vp i",
+              cwd: input.worktreePath,
+              terminalId: "setup",
+              async: true,
+              completion: Deferred.await(completion),
+            };
+          }),
+      });
+      const starting = yield* harness.start.pipe(Effect.forkChild);
+      const shouldRun = scenario !== "denied" && scenario !== "wrong head";
+      if (shouldRun) {
+        yield* Deferred.await(entered);
+        yield* TestClock.adjust(scenario === "timeout" ? "11 minutes" : "1 second");
+        expect(harness.startRootRun).not.toHaveBeenCalled();
+        yield* Deferred.succeed(completion, {
+          exitCode: scenario === "failed" ? 1 : 0,
+          durationMs: 1,
+        });
+      }
+      yield* Fiber.join(starting);
+      expect(starts).toBe(shouldRun ? 1 : 0);
+      expect(harness.startRootRun).toHaveBeenCalledTimes(scenario === "success" ? 1 : 0);
+      expect(harness.settledRuns).toEqual(scenario === "success" ? [] : ["failed"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 effectIt.effect("starts a pinned reviewer whose checkout is at the commit", () =>

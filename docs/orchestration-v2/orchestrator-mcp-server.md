@@ -74,8 +74,12 @@ first turn waits for setup to succeed at the requested commit. The wait ends
 after 10 minutes without setup output or 30 minutes in total. A timeout fails
 the launch and stops the setup action it started. CodeShip's own setup script
 writes a line at least every minute while it works, so only a setup that stopped
-making progress goes quiet that long. Worktree delegates
-without an explicit commit follow the project's action settings.
+making progress goes quiet that long. Reviews pinned to the asking thread's HEAD
+or a verified target in their own worktree also wait, even for an asynchronous
+action. The destination must observe a successful exit if setup is configured.
+If setup loses permission or the server restarts before the review starts, request
+a fresh review. Other delegates without an explicit commit follow the project's
+action settings.
 
 A delegate with `role: "implementation"`, or `kind: "fix"` without a more specific
 role, must deliver work: a file change, a commit, a landing, or a blocker handed
@@ -144,7 +148,7 @@ thread's HEAD, or a linked-environment review pinned to `worktreeCommit`. The li
 environment judges its reviewer's first turn, since only it sees that thread, and reports
 it when the run ends; the record here names it as `reviewerEnvironmentId`. Such a review fails
 before launch with an update hint when the linked environment runs a T3.CodeShip too old to
-report that turn. For shared isolation, the target must have the expected HEAD and no
+verify setup or report that turn. For shared isolation, the target must have the expected HEAD and no
 uncommitted tracked changes at admission, turn start, and verdict submission. For worktree
 isolation, turn start checks the named target and the reviewer's own pinned checkout, in the
 linked environment too. The reviewer reads the committed tree at the requested HEAD.

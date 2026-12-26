@@ -187,6 +187,8 @@ export type WorkspaceGuardOutcome =
   | ({ readonly _tag: "recovered" } & RecoveredWorktree);
 
 export interface EnsureOptions {
+  /** A reviewer can only recreate its accepted commit, even if its branch moved. */
+  readonly reviewHead?: string | undefined;
   readonly entryPoint: WorkspaceEntryPoint;
   readonly readOnly?: boolean | undefined;
   /** A person asked for this run, so a tripped circuit breaker gets one more attempt. */
