@@ -224,6 +224,15 @@ To show Claude task lists in the web and desktop apps, add
 **Environment** section in **Settings > Providers & models**. Each update shows as a Tasks
 row in the thread; open it to see every step.
 
+## Tools in chats nobody types in
+
+Every tool a chat starts with is sent to Claude again with each request. Subagents, delegated
+tasks, scheduled chats, chats an agent launched and workflow steps therefore start without the
+Claude Code tools made for a person at the chat: artifact pages, question cards, self-paced
+wake-ups and Claude Code's own workflows. T3.CodeShip's tools cover the same needs there. A chat
+with **Ultracode** on keeps Claude Code's workflows. The tools stay the same when you open such a
+chat and write in it. To get all of them, start a new chat yourself or fork this one.
+
 ## Auto mode
 
 **Auto** on a Claude thread is Claude Code's own auto mode. `disableAutoMode` in Claude's managed,

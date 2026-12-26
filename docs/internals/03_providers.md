@@ -249,6 +249,13 @@ room, since moving gives up the native history. A new path that reuses native hi
 accounts needs the same refusal.
 See [the check](../../apps/server/src/orchestration-v2/Adapters/ClaudeThinkingAccount.ts).
 
+Claude resends every tool definition with each request, and a changed tool list loses the prompt
+cache and needs a new process. So the tools an unattended chat goes without (`CLAUDE_ATTENDED_TOOLS`)
+depend only on marks set when the chat is created, never on who wrote last. Name the built-in tool,
+not only its MCP server: without `Artifact` in the list, Claude Code replaces a refused
+`claude-artifacts` server with larger built-in artifact tools. A test compares the SDK's tool list with
+the reviewed one, so an SDK upgrade that adds a tool fails until someone decides where it loads.
+
 Antigravity separates account profiles per instance while sharing installed executables across the
 environment. It forces file-based credential storage because the native OS keyring entry would
 otherwise be shared across instances. The switch for that is the runtime's own and has changed

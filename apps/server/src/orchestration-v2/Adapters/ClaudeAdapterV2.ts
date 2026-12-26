@@ -950,6 +950,45 @@ export type ClaudeAgentSdkQueryTools = ClaudeAgentSdkQueryToolList | ClaudeAgent
 
 export const CLAUDE_READ_ONLY_ALLOWED_TOOLS = ["Read", "Glob", "Grep"] as const;
 
+/**
+ * Tools that serve a person at the chat, whose definitions an unattended chat would resend with
+ * every request. T3's own tools ask the user, resume later and run other agents there. Naming
+ * Artifact also keeps the account's claude-artifacts MCP server away; leaving out only that
+ * server brings the larger built-in artifact tools back.
+ */
+export const CLAUDE_ATTENDED_TOOLS = [
+  "Artifact",
+  "ArtifactCheck",
+  "ArtifactComments",
+  "ArtifactData",
+  "AskUserQuestion",
+  "ScheduleWakeup",
+  "Workflow",
+] as const;
+
+/**
+ * The tools a chat starts without. It reads only what is fixed when the chat is created, unlike
+ * `threadStartedByUser`: another tool list needs a new process and loses the prompt cache.
+ */
+function claudeToolsLeftOut(input: {
+  readonly appThread: OrchestrationV2AppThread;
+  readonly t3ToolsAvailable: boolean;
+  readonly ultracode: boolean;
+}): ReadonlyArray<string> | undefined {
+  const { appThread } = input;
+  const unattended =
+    isDelegatedAppThread(appThread) ||
+    appThread.workflowRun != null ||
+    appThread.createdBy === "agent" ||
+    // Every scheduled chat, whoever made the schedule.
+    appThread.kind === "run";
+  if (!unattended || !input.t3ToolsAvailable) return undefined;
+  // Ultracode does its work through workflows.
+  return input.ultracode
+    ? CLAUDE_ATTENDED_TOOLS.filter((tool) => tool !== "Workflow")
+    : CLAUDE_ATTENDED_TOOLS;
+}
+
 function claudeAgentSdkQueryToolsForSdk(
   tools: ClaudeAgentSdkQueryTools,
 ): NonNullable<ClaudeQueryOptions["tools"]> {
@@ -4878,6 +4917,7 @@ export interface ClaudeRuntimeQueryPolicy {
   readonly permissionMode: PermissionMode;
   readonly tools?: ClaudeAgentSdkQueryTools;
   readonly allowedTools?: ReadonlyArray<string>;
+  readonly disallowedTools?: ReadonlyArray<string>;
   readonly allowDangerouslySkipPermissions?: true;
   readonly installPermissionCallback: boolean;
 }
@@ -5119,6 +5159,7 @@ function claudeRuntimeQueryPolicyKey(policy: ClaudeRuntimeQueryPolicy): string {
     permissionMode: policy.permissionMode,
     tools: policy.tools,
     allowedTools: policy.allowedTools,
+    disallowedTools: policy.disallowedTools,
     allowDangerouslySkipPermissions: policy.allowDangerouslySkipPermissions,
     installPermissionCallback: policy.installPermissionCallback,
   });
@@ -16875,7 +16916,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   );
             });
             // A restricted review never bypasses permissions, so it reads no settings to decide that.
-            const queryPolicy =
+            const decidedPolicy =
               restrictedReview !== undefined
                 ? claudeRuntimeQueryPolicyForRuntimePolicy(turnInput.runtimePolicy, {
                     bypassDisabled: true,
@@ -16883,15 +16924,24 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                   })
                 : (decidedPolicies.get(flagKey) ??
                   (yield* queryPolicyForTurn(turnInput, flagKey, turnCascade)));
-            decidedPolicies.set(flagKey, queryPolicy);
+            decidedPolicies.set(flagKey, decidedPolicy);
             const mcpOverrides = claudeMcpQueryOverrides({
               mcpSession,
               readOnlySandbox:
                 sandboxPolicyKindForClaudeRuntimePolicy(turnInput.runtimePolicy) === "readOnly",
-              ...(queryPolicy.allowedTools === undefined
+              ...(decidedPolicy.allowedTools === undefined
                 ? {}
-                : { allowedTools: queryPolicy.allowedTools }),
+                : { allowedTools: decidedPolicy.allowedTools }),
             });
+            const disallowedTools = claudeToolsLeftOut({
+              appThread: turnInput.appThread,
+              t3ToolsAvailable: mcpOverrides.mcpServers !== undefined,
+              ultracode: compiledSelection.settings.ultracode === true,
+            });
+            const queryPolicy: ClaudeRuntimeQueryPolicy = {
+              ...decidedPolicy,
+              ...(disallowedTools === undefined ? {} : { disallowedTools }),
+            };
             return {
               launchArgSettings,
               catalog,
@@ -17227,6 +17277,9 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
                     ...(mcpOverrides.allowedTools === undefined
                       ? {}
                       : { allowedTools: mcpOverrides.allowedTools }),
+                    ...(queryPolicy.disallowedTools === undefined
+                      ? {}
+                      : { disallowedTools: queryPolicy.disallowedTools }),
                     ...(mcpOverrides.mcpServers === undefined
                       ? {}
                       : { mcpServers: mcpOverrides.mcpServers }),

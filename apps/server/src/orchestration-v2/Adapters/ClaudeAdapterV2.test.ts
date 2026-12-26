@@ -42,6 +42,8 @@ import * as NodePath from "node:path";
 
 import * as NodeStream from "node:stream";
 
+import * as NodeURL from "node:url";
+
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import { confirmTestBilling, layerWithSpend } from "../../provider/ApiCreditBalance.testkit.ts";
 import * as ApiCreditBalance from "../../provider/ApiCreditBalance.ts";
@@ -1152,6 +1154,14 @@ describe("ClaudeAdapterV2 MCP query overrides", () => {
     assert.notEqual(keyFor("/repos/api"), initialKey);
     assert.notEqual(keyFor("/repos/api"), keyFor("/repos/api-moved"));
     assert.equal(keyFor("/repos/api"), keyFor("/repos/api"));
+    // It fixes its tools too, so a chat switched to Ultracode gets Workflow from a new one.
+    assert.notEqual(
+      ClaudeAdapterV2.claudeEffectiveQueryPolicyKey(
+        { ...queryPolicy, disallowedTools: ["Workflow"] },
+        overrides,
+      ),
+      initialKey,
+    );
   });
 
   it("matches the read-only allowlist to the orchestrator toolkit annotations", () => {
@@ -17539,6 +17549,195 @@ describe("ClaudeAdapterV2 background wake turns", () => {
       ),
     ),
   );
+
+  const parentChat = ThreadId.make("thread-claude-origin-parent");
+  const subagentLineage = {
+    parentThreadId: parentChat,
+    relationshipToParent: "subagent",
+    rootThreadId: parentChat,
+  } as const;
+  const chatOrigins: ReadonlyArray<{
+    readonly origin: string;
+    readonly thread: Partial<OrchestrationV2AppThread>;
+    readonly ultracode?: true;
+    readonly withoutT3Tools?: true;
+    readonly leavesOut: ReadonlyArray<string> | undefined;
+  }> = [
+    { origin: "a chat a person started", thread: {}, leavesOut: undefined },
+    {
+      origin: "a chat imported from a terminal",
+      thread: { createdBy: "system", creationSource: "server" },
+      leavesOut: undefined,
+    },
+    {
+      origin: "a run of an agent's scheduled task",
+      thread: { createdBy: "agent", creationSource: "mcp", kind: "run" },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a run of a person's scheduled task",
+      thread: { kind: "run" },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a delegated chat",
+      thread: { createdBy: "agent", creationSource: "mcp", lineage: subagentLineage },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a chat delegated from a linked environment",
+      thread: {
+        delegatedFrom: {
+          environmentId: EnvironmentId.make("environment-claude-origin-parent"),
+          threadId: parentChat,
+          title: "Parent",
+        },
+      },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a chat an agent launched",
+      thread: {
+        createdBy: "agent",
+        creationSource: "mcp",
+        launchedFrom: { threadId: parentChat },
+      },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a workflow's agent step",
+      thread: {
+        createdBy: "system",
+        creationSource: "server",
+        workflowRun: {
+          environmentId: EnvironmentId.make("environment-claude-origin"),
+          runId: "workflow-run-claude-origin",
+          workflow: "Nightly",
+          step: "Review",
+        },
+      },
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS,
+    },
+    {
+      origin: "a delegated chat with Ultracode, which runs workflows",
+      thread: { createdBy: "agent", creationSource: "mcp", lineage: subagentLineage },
+      ultracode: true,
+      leavesOut: ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS.filter((tool) => tool !== "Workflow"),
+    },
+    {
+      origin: "a delegated chat without the T3 tools that replace them",
+      thread: { createdBy: "agent", creationSource: "mcp", lineage: subagentLineage },
+      withoutT3Tools: true,
+      leavesOut: undefined,
+    },
+  ];
+  it.effect.each(chatOrigins)(
+    "leaves the tools that serve a person at the chat out of unattended ones only: $origin",
+    ({ thread, ultracode, withoutT3Tools, leavesOut }) =>
+      Effect.gen(function* () {
+        const harness = yield* makeWakeHarnessWithOptions();
+        if (withoutT3Tools === undefined) {
+          const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+          yield* mcpSessions.set({
+            environmentId: EnvironmentId.make("environment-claude-origin"),
+            threadId: harness.threadId,
+            providerSessionId: "mcp-session-claude-origin",
+            providerInstanceId: ProviderInstanceId.make("claudeAgent"),
+            endpoint: "http://127.0.0.1:43123/mcp",
+            authorizationHeader: "Bearer origin-token",
+            browserToolsAvailable: false,
+          });
+        }
+        const base = makeClaudeTestTurnInput({
+          threadId: harness.threadId,
+          providerThread: harness.providerThread,
+          now: yield* DateTime.now,
+          attemptId: RunAttemptId.make("attempt-chat-origin"),
+          text: "Add a subtract function.",
+          attachments: [],
+          modelSelection: {
+            ...CLAUDE_TEST_MODEL_SELECTION,
+            model: "claude-opus-5-5",
+            options: ultracode === true ? [{ id: "ultracode", value: true }] : [],
+          },
+        });
+        yield* harness.runtime.startTurn({ ...base, appThread: { ...base.appThread, ...thread } });
+        yield* Queue.offer(
+          harness.sdkMessages,
+          makeResultFrame({ uuid: "00000000-0000-4000-8000-000000000692", result: "Done." }),
+        );
+        yield* Queue.take(harness.terminalReceipts);
+        assert.deepEqual(harness.getOpenedOptions()?.disallowedTools, leavesOut);
+      }).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            IdAllocator.layer,
+            McpProviderSessions.layer,
+            NodeServices.layer,
+            NodeCrypto.layer,
+          ),
+        ),
+      ),
+  );
+
+  // A tool Claude Code adds or renames loads in every unattended chat until someone decides here.
+  it("knows for each built-in tool of the SDK whether an unattended chat needs it", () => {
+    const types = NodeFS.readFileSync(
+      NodePath.join(
+        NodePath.dirname(
+          NodeURL.fileURLToPath(import.meta.resolve("@anthropic-ai/claude-agent-sdk")),
+        ),
+        "sdk-tools.d.ts",
+      ),
+      "utf8",
+    );
+    const union = /export type ToolInputSchemas =([^;]+);/.exec(types)?.[1] ?? "";
+    const known = [...union.matchAll(/\b(\w+)Input\b/g)].map(([, tool]) => tool);
+    const leftOut = ClaudeAdapterV2.CLAUDE_ATTENDED_TOOLS.filter((tool) => known.includes(tool));
+    assert.deepEqual(leftOut, ["Artifact", "AskUserQuestion", "ScheduleWakeup", "Workflow"]);
+    assert.deepEqual(known.filter((tool) => !leftOut.some((name) => name === tool)).toSorted(), [
+      "Agent",
+      "Bash",
+      "ClaudeDesign",
+      "CronCreate",
+      "CronDelete",
+      "CronList",
+      "EnterPlanMode",
+      "EnterWorktree",
+      "ExitPlanMode",
+      "ExitWorktree",
+      "FileEdit",
+      "FileRead",
+      "FileWrite",
+      "Glob",
+      "Grep",
+      "ListMcpResources",
+      "Mcp",
+      "Monitor",
+      "NotebookEdit",
+      "OfferChromeSetup",
+      "Projects",
+      "ProposeGoal",
+      "ProposeSkills",
+      "PushNotification",
+      "ReadMcpResource",
+      "ReadMcpResourceDir",
+      "ReadNotifications",
+      "RefreshMcpTools",
+      "RemoteTrigger",
+      "ReportFindings",
+      "SendFeedback",
+      "ShowOnboardingRolePicker",
+      "TaskCreate",
+      "TaskGet",
+      "TaskList",
+      "TaskStop",
+      "TaskUpdate",
+      "TodoWrite",
+      "WebFetch",
+      "WebSearch",
+    ]);
+  });
 
   it.effect.each(["root", "mcp", "subagent", "remote"] as const)(
     "asks Claude for suggestions only on threads a person drives (%s)",
