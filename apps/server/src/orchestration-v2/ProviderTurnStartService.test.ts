@@ -5101,9 +5101,17 @@ effectIt.effect.each([
         nativeTurn: true,
         restartRetry,
       });
+      if (restartRetry === "unconfirmed") {
+        const seeded = harness.projection();
+        harness.setProjection({
+          ...seeded,
+          runs: seeded.runs.map((run) => ({ ...run, restartDeliveryUnconfirmed: true })),
+        });
+      }
 
       yield* harness.start;
 
+      expect(harness.projection().runs.at(-1)?.restartDeliveryUnconfirmed).toBeUndefined();
       expect(harness.startTurn.mock.calls.map(([turn]) => turn.message.text)).toEqual([
         withInlineContext(note, "Rebase onto main"),
       ]);
@@ -7495,6 +7503,7 @@ effectIt.effect.each([
     yield* harness.start;
     const projection = harness.projection();
     expect(projection.runs.at(-1)?.status).toBe("failed");
+    expect(projection.runs.at(-1)?.startedAt).toBeNull();
     expect(startTurn).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ message: expect.objectContaining({ text: prompt }) }),
     );

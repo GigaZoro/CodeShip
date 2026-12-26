@@ -1,7 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { hasConfirmedProviderStart, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 
 const at = (time: string) => DateTime.makeUnsafe(`2026-01-01T${time}Z`);
 const delegatedCompletion = {
@@ -9,6 +9,13 @@ const delegatedCompletion = {
   parentRunId: "run:parent",
   taskIds: ["task:child"],
 };
+
+it("counts a delivered run even when a later restart cut has no confirmed delivery", () => {
+  const pending = { startedAt: null };
+  const cut = { startedAt: at("10:01:00"), restartDeliveryUnconfirmed: true as const };
+  expect(hasConfirmedProviderStart([pending, cut])).toBe(false);
+  expect(hasConfirmedProviderStart([{ startedAt: at("10:00:00") }, pending, cut])).toBe(true);
+});
 
 describe("queued run delivery order", () => {
   it("delivers completions and queued messages in request order, keeping manual queue order", () => {
