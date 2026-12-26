@@ -4960,6 +4960,31 @@ effectIt.effect.each([true, false])(
     }),
 );
 
+effectIt.effect("cancels a superseded manual resume before opening the provider", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({
+      text: "",
+      manualContinuation: true,
+      nativeResumeUnsupported: true,
+      sideChat: { contextRun: "delivered", unsentResume: true, acceptedResume: true },
+    });
+    const initial = harness.projection();
+    const [source, newer, resume] = initial.runs;
+    harness.setProjection({
+      ...initial,
+      runs: [
+        { ...source!, completedAt: initial.updatedAt },
+        { ...newer!, ordinal: 2, manualContinuationOfRunId: undefined },
+        { ...resume!, ordinal: 3 },
+      ],
+    });
+    yield* harness.start;
+    expect(harness.settledRuns).toEqual(["cancelled"]);
+    expect(harness.open).not.toHaveBeenCalled();
+    expect(harness.projection().turnItems.some((item) => item.type === "error")).toBe(false);
+  }),
+);
+
 effectIt.effect("refuses unsupported resume instead of manufacturing a user prompt", () =>
   Effect.gen(function* () {
     const harness = makeLocalCommandHarness({

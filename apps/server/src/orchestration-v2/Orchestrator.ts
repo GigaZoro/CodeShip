@@ -2445,6 +2445,12 @@ function withoutSection({ section: _, ...stamp }: MonitorPullRequestStamp) {
   return stamp;
 }
 
+function isSupersededResume(run: OrchestrationV2Run, latest: OrchestrationV2Run | null) {
+  return (
+    run.manualContinuationOfRunId !== undefined && run.manualContinuationOfRunId !== latest?.id
+  );
+}
+
 function queuedRunCancellationEvents(
   projection: Pick<OrchestrationV2ThreadProjection, "nodes" | "attempts">,
   run: OrchestrationV2Run,
@@ -2460,7 +2466,12 @@ function queuedRunCancellationEvents(
       ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
-      payload: { ...run, status: "cancelled", queuePosition: null, completedAt: now },
+      payload: {
+        ...withQueueHold(run, false),
+        status: "cancelled",
+        queuePosition: null,
+        completedAt: now,
+      },
     },
   ];
   if (attempt !== undefined && rootNode !== undefined) {
@@ -3850,11 +3861,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly now: DateTime.Utc;
     }) {
       const emitEvent = emit(input.events, input.command);
-      for (const event of queuedRunCancellationEvents(
-        input.projection,
-        withQueueHold(input.run, false),
-        input.now,
-      )) {
+      for (const event of queuedRunCancellationEvents(input.projection, input.run, input.now)) {
         yield* emitEvent(event);
       }
     },
@@ -4033,16 +4040,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
-  const cancelStaleQuestionWakes = Effect.fn("Orchestrator.cancelStaleQuestionWakes")(function* (
+  const cancelStaleQueuedRuns = Effect.fn("Orchestrator.cancelStaleQueuedRuns")(function* (
     projection: OrchestrationV2ThreadProjection,
   ) {
     const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+    const latest = latestExecutedRun(projection.runs);
     for (const run of projection.runs) {
       if (run.status !== "queued") continue;
+      const staleResume = isSupersededResume(run, latest);
       const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
-      if (
-        message === undefined ||
-        !(yield* isStaleQuestionWake(projection, message.id, message.notification).pipe(
+      const staleQuestion =
+        message !== undefined &&
+        (yield* isStaleQuestionWake(projection, message.id, message.notification).pipe(
           // A child thread read must not fail the parent's unrelated next queued run.
           Effect.catchTags({
             OrchestratorProjectionError: (cause) =>
@@ -4051,13 +4060,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 cause,
               }).pipe(Effect.as(false)),
           }),
-        ))
-      )
-        continue;
+        ));
+      if (!staleResume && !staleQuestion) continue;
       yield* emitQueuedRunCancellation({
         command: {
           type: "queued-run.cancel",
-          commandId: CommandId.make(`command:system:stale-question:${run.id}`),
+          commandId: CommandId.make(
+            `command:system:stale-${staleResume ? "resume" : "question"}:${run.id}`,
+          ),
           threadId: projection.thread.id,
           runId: run.id,
         },
@@ -4178,7 +4188,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return;
         }
 
-        if (yield* cancelStaleQuestionWakes(projection)) {
+        if (yield* cancelStaleQueuedRuns(projection)) {
           projection = yield* readCommandProjection(threadId);
         }
         let storedQueuedRun =
@@ -4199,11 +4209,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           isStalePullRequestWatchWake(projection, storedQueuedRun)
         ) {
           yield* writeSystemEvents(
-            queuedRunCancellationEvents(
-              projection,
-              withQueueHold(storedQueuedRun, false),
-              yield* DateTime.now,
-            ),
+            queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
             [],
             CommandId.make(`command:system:stale_pull_request_watch:${storedQueuedRun.id}`),
           );
@@ -5350,6 +5356,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         })();
         yield* writeSystemEvents(
           [
+            ...projection.runs
+              .filter(
+                (run) =>
+                  run.status === "queued" &&
+                  run.id !== queuedRun.id &&
+                  run.manualContinuationOfRunId !== undefined,
+              )
+              .flatMap((run) => queuedRunCancellationEvents(projection, run, now)),
             ...(queuedSelectionChanged || clearsQueuedLimitRecovery
               ? [
                   {
@@ -12531,10 +12545,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               queueBehindRun.status === "failed" &&
               !cancelledByPerson(queueBehindRun, projection.turnItems)))));
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
-    const heldRunsToRelease =
-      sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
-        ? projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true)
-        : [];
+    const releasesQueue = sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved;
     const nowForQueue = yield* DateTime.now;
     const queueSettings =
       queueBehindRun === undefined && startsOrQueuesRun && latestRun?.status === "failed"
@@ -12546,7 +12557,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       startsOrQueuesRun &&
       continuationSourceRunId === undefined &&
       projection.runs.some((run) => {
-        if (run.status !== "queued" || (run.queueHeld === true && heldRunsToRelease.length === 0))
+        // A person's new message replaces a held resume. Only actual messages keep their place.
+        if (
+          run.status !== "queued" ||
+          (run.queueHeld === true &&
+            (!releasesQueue || run.manualContinuationOfRunId !== undefined))
+        )
           return false;
         const waitsOn =
           queueSettings !== null && queuedBehindLimitedTurn(projection, run, queueSettings)
@@ -12596,6 +12612,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (queueBehindRun !== undefined && startsOrQueuesRun) ||
       queueForUpdateDrain ||
       joinsRepoCapQueue;
+    const heldRunsToRelease: Array<OrchestrationV2Run> = [];
+    for (const run of projection.runs) {
+      if (run.status !== "queued") continue;
+      const release = releasesQueue && run.queueHeld === true;
+      if (run.manualContinuationOfRunId !== undefined && (!shouldQueue || release)) {
+        for (const event of queuedRunCancellationEvents(projection, run, nowForQueue)) {
+          projection = applyToProjection(projection, yield* emit(events, command)(event));
+        }
+      } else if (release) {
+        heldRunsToRelease.push(run);
+      }
+    }
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
     // restart command that stops the active run goes first, so nothing queued applies before it.
     // Buffered provider wakes drain output their own provider already produced.
@@ -18844,6 +18872,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (projection.runs.some(isActiveRun)) {
       return "busy";
     }
+    const latest = latestExecutedRun(projection.runs);
+    if (isSupersededResume(run, latest)) {
+      yield* emitQueuedRunCancellation({
+        command,
+        events,
+        projection,
+        run,
+        now: yield* DateTime.now,
+      });
+      return "skip";
+    }
     const repoCapHeld = projection.runs.filter(
       (candidate) => candidate.status === "queued" && candidate.queueHeldByRepoCap === true,
     );
@@ -18874,7 +18913,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* followRestartedRun;
       return "skip";
     }
-    const latest = latestExecutedRun(projection.runs);
     const unsettledFailure =
       latest !== null &&
       latest.status === "failed" &&
@@ -23239,8 +23277,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             cause: `Thread ${command.threadId} is not active.`,
           });
         }
+        const latest = latestExecutedRun(projection.runs);
         if (command.respectRepoCapHold === true) {
-          const latest = latestExecutedRun(projection.runs);
           if (
             latest !== null &&
             (isDelegatedAppThread(projection.thread) ||
@@ -23301,7 +23339,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
         }
-        const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
+        let queued = projection.runs.filter((run) => run.status === "queued");
+        const stale = queued.filter((run) => isSupersededResume(run, latest));
+        if (stale.length > 0) {
+          const roots = yield* loadProjectionForCommand(command, ["nodes", "attempts"], {
+            nodeIds: stale.flatMap((run) => (run.rootNodeId === null ? [] : [run.rootNodeId])),
+          });
+          const now = yield* DateTime.now;
+          for (const run of stale) {
+            yield* emitQueuedRunCancellation({ command, events, projection: roots, run, now });
+          }
+          queued = queued.filter((run) => !isSupersededResume(run, latest));
+          if (queued.length === 0 || (selectedRun && isSupersededResume(selectedRun, latest)))
+            break;
+        }
+        const ordered = queuedRunsInDeliveryOrder({ runs: queued, messages: projection.messages });
+        const nextRun = selectedRun ?? ordered[0];
         const proof = command.queuedAutoRoute;
         let routedRun: OrchestrationV2Run | undefined;
         if (proof || nextRun?.queueNeedsAutoRoute) {
@@ -23367,7 +23420,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
         const now = yield* DateTime.now;
-        const queued = projection.runs.filter((run) => run.status === "queued");
         const drainState = yield* getDrainStateRef(updateDrain);
         const draining = drainHoldsStart(drainState, "automatic");
         // A drain blocks reviving cut runs, but each queued message keeps its own author's drain policy.
@@ -23387,25 +23439,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // The revived message goes first; the one Send now picked still goes right after it.
         const sendNowOrder =
           revived && selectedRun !== undefined
-            ? [
-                selectedRun,
-                ...queuedRunsInDeliveryOrder(projection).filter((run) => run.id !== selectedRun.id),
-              ]
+            ? [selectedRun, ...ordered.filter((run) => run.id !== selectedRun.id)]
             : undefined;
-        const latestFailure = latestExecutedRun(projection.runs);
         for (const stored of queued) {
+          // Send now starts the selected message after commit. Keep a displaced resume held
+          // until that start cancels it, so a concurrent dequeue cannot pick it up first.
+          if (
+            selectedRun !== undefined &&
+            stored.id !== selectedRun.id &&
+            stored.manualContinuationOfRunId !== undefined &&
+            stored.queueHeld === true
+          )
+            continue;
           const run = routedRun?.id === stored.id ? routedRun : stored;
           const position = sendNowOrder?.findIndex((other) => other.id === run.id);
           const message = projection.messages.find(
             (candidate) => candidate.id === run.userMessageId,
           );
           const author = message === undefined ? "automatic" : drainStartedBy(message);
-          const unheld = releaseQueue(
-            run,
-            latestFailure,
-            drainHoldsStart(drainState, author),
-            releasedBy,
-          );
+          const unheld = releaseQueue(run, latest, drainHoldsStart(drainState, author), releasedBy);
           yield* emit(
             events,
             command,

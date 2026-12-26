@@ -122,7 +122,10 @@ import {
   isCodexWorkspaceRoutingFailure,
 } from "../provider/CodexWorkspaceRouting.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
-import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import {
+  latestExecutedRun,
+  latestRootProviderFailure,
+} from "@t3tools/shared/orchestrationV2ThreadError";
 import * as EventSink from "./EventSink.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
@@ -970,6 +973,7 @@ export const layer: Layer.Layer<
           readonly providerInstanceId: OrchestrationV2Run["providerInstanceId"];
           readonly itemProviderThreadId: OrchestrationV2Run["providerThreadId"];
           readonly item:
+            | null
             | Pick<
                 Extract<OrchestrationV2TurnItem, { type: "error" }>,
                 "type" | "title" | "failure"
@@ -985,30 +989,33 @@ export const layer: Layer.Layer<
         const { now, status } = input;
         const nodeId = rootNode?.id ?? run.rootNodeId;
         const started = input.startedAt === undefined ? {} : { startedAt: input.startedAt };
-        const item: OrchestrationV2TurnItem = {
-          id: idAllocator.derive.runSignalTurnItem({ runId: run.id, signal: input.signal }),
-          threadId: projection.thread.id,
-          runId: run.id,
-          nodeId,
-          providerThreadId: input.itemProviderThreadId,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal:
-            Math.max(
-              0,
-              ...projection.turnItems
-                .filter((candidate) => candidate.runId === run.id)
-                .map((candidate) => candidate.ordinal),
-            ) + 1,
-          status,
-          startedAt: now,
-          completedAt: now,
-          updatedAt: now,
-          ...input.item,
-        };
+        const item: OrchestrationV2TurnItem | null =
+          input.item === null
+            ? null
+            : {
+                id: idAllocator.derive.runSignalTurnItem({ runId: run.id, signal: input.signal }),
+                threadId: projection.thread.id,
+                runId: run.id,
+                nodeId,
+                providerThreadId: input.itemProviderThreadId,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal:
+                  Math.max(
+                    0,
+                    ...projection.turnItems
+                      .filter((candidate) => candidate.runId === run.id)
+                      .map((candidate) => candidate.ordinal),
+                  ) + 1,
+                status,
+                startedAt: now,
+                completedAt: now,
+                updatedAt: now,
+                ...input.item,
+              };
         const eventPayloads = [
-          { type: "turn-item.updated", payload: item },
+          ...(item === null ? [] : [{ type: "turn-item.updated" as const, payload: item }]),
           { type: "run.updated", payload: { ...run, status, ...started, completedAt: now } },
           ...(attempt === undefined
             ? []
@@ -1044,7 +1051,7 @@ export const layer: Layer.Layer<
           }),
         );
         const recovery =
-          item.type === "error" && status === "failed"
+          item?.type === "error" && status === "failed"
             ? yield* planRoutingRecovery(projection.thread, run, item.failure, now)
             : undefined;
         const written = yield* eventSink.writeIfRunCurrent({
@@ -1911,6 +1918,27 @@ export const layer: Layer.Layer<
           runId,
           cause: `Run ${runId} is missing its execution projection state.`,
         });
+      }
+      // A pending start may have been admitted before the queue checked for superseded resumes.
+      // The starting run itself already counts as executed.
+      if (
+        run.manualContinuationOfRunId !== undefined &&
+        attempt.reason === "initial" &&
+        projection.runs.some((source) => source.id === run.manualContinuationOfRunId) &&
+        latestExecutedRun(projection.runs.filter((other) => other.id !== run.id))?.id !==
+          run.manualContinuationOfRunId
+      ) {
+        return yield* settleUnstartedRun(
+          { projection, run, attempt, rootNode },
+          {
+            signal: "superseded-resume",
+            status: "cancelled",
+            now: yield* DateTime.now,
+            providerInstanceId: run.providerInstanceId,
+            itemProviderThreadId: run.providerThreadId,
+            item: null,
+          },
+        );
       }
       if (
         carriedSideChatHandoffs.length > 0 &&

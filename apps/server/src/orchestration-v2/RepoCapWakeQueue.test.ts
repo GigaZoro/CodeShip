@@ -1345,6 +1345,102 @@ it.effect("without an admission service the queue starts every held send", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  "current",
+  "superseded at admission",
+  "superseded before queue release",
+  "superseded at dequeue",
+  "overtaken by Send now",
+] as const)("rechecks a manual resume held for the repo cap when %s", (scenario) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const threadId = yield* createIdleThread("held-resume");
+    const [original] = yield* agentSend(threadId, "source", false);
+    assert.isDefined(original);
+    const now = yield* DateTime.now;
+    yield* (yield* EventSink.EventSinkV2).write({
+      events: [
+        {
+          id: EventId.make("event:interrupted"),
+          type: "run.updated",
+          threadId,
+          runId: original.id,
+          occurredAt: now,
+          payload: { ...original, status: "interrupted", startedAt: now, completedAt: now },
+        },
+      ],
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:held-resume"),
+      threadId,
+      messageId: MessageId.make("message:held-resume"),
+      text: "",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "agent",
+      creationSource: "mcp",
+      manualContinuationOfRunId: original.id,
+      holdForRepoCap: true,
+    });
+    const held = (yield* runsOf(threadId))[1]!;
+    assert.isTrue(held.queueHeldByRepoCap);
+    if (scenario.startsWith("superseded")) {
+      yield* writeCompletedRun({
+        threadId,
+        runId: RunId.make("newer"),
+        ordinal: 3,
+        text: "Continue",
+      });
+    }
+    if (scenario === "overtaken by Send now" || scenario === "superseded before queue release") {
+      const [message] = yield* agentSend(threadId, "next", true);
+      assert.isDefined(message);
+      const sent = yield* orchestrator.dispatch(
+        scenario === "overtaken by Send now"
+          ? {
+              type: "queued-run.start",
+              threadId,
+              commandId: CommandId.make("command:send-now"),
+              runId: message.id,
+            }
+          : { type: "queue.resume", threadId, commandId: CommandId.make("command:resume-queue") },
+      );
+      assert.isFalse(
+        sent.storedEvents.some(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === held.id &&
+            event.payload.status === "queued" &&
+            !event.payload.queueHeld,
+        ),
+      );
+      assert.deepEqual(yield* holdsOf(threadId, [message.id]), [["starting", false, false]]);
+    } else if (scenario === "superseded at dequeue") {
+      // Older servers could commit a release before the newer run finished.
+      yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+        id: EventId.make("event:already-released"),
+        type: "run.updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...held, queueHeld: false, queueHeldByRepoCap: undefined },
+      });
+      const [next] = yield* agentSend(threadId, "next", false);
+      assert.equal(next?.status, "starting");
+    } else {
+      yield* orchestrator.dispatch({
+        type: "run.repo-cap-admit",
+        threadId,
+        commandId: CommandId.make("command:admit-resume"),
+        runId: held.id,
+      });
+    }
+    assert.deepEqual(yield* holdsOf(threadId, [held.id]), [
+      [scenario === "current" ? "starting" : "cancelled", false, false],
+    ]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a person's own send starts the held one: app messages are never held back", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

@@ -2959,17 +2959,25 @@ describe("orchestration v2 provider switching", () => {
         ["failed", true, true, true],
         ["interrupted", false, true, false],
         ["interrupted", true, false, true],
+        ["interrupted", "held resume", false, false],
         ["cancelled", false, false, false],
         ["cancelled", true, true, false],
       ] as const
     ).map(
-      ([status, queued, returning, native, broken]) =>
+      ([status, queue, returning, native, broken]) =>
         [
-          `${status}${broken ? " broken" : ""} context ${queued ? "through the queue" : "immediately"} to ${returning ? "a returning" : "a new"} provider via ${native ? "native history" : "text"}`,
-          { status, queued, returning, native, broken },
+          `${status}${broken ? " broken" : ""} context ${queue === "held resume" ? "past a held resume" : queue ? "through the queue" : "immediately"} to ${returning ? "a returning" : "a new"} provider via ${native ? "native history" : "text"}`,
+          {
+            status,
+            queued: queue === true,
+            heldResume: queue === "held resume",
+            returning,
+            native,
+            broken,
+          },
         ] as const,
     ),
-  )("hands off %s", ([, { status, queued, returning, native, broken }]) =>
+  )("hands off %s", ([, { status, queued, heldResume, returning, native, broken }]) =>
     Effect.gen(function* () {
       const cwd = yield* scratchWorkspace(`handoff-${status}-${queued}-${returning}`);
       const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
@@ -2992,7 +3000,10 @@ describe("orchestration v2 provider switching", () => {
           makeTestAdapter({
             instanceId: modelSelection.instanceId,
             driver,
-            capabilities,
+            capabilities:
+              heldResume && modelSelection === targetSelection
+                ? { ...capabilities, turns: { ...capabilities.turns, supportsNativeResume: false } }
+                : capabilities,
             modelSelection,
             responseByRunOrdinal: { [sourceOrdinal]: partialResponse },
             capturedTurns,
@@ -3083,11 +3094,55 @@ describe("orchestration v2 provider switching", () => {
         }
         yield* Deferred.succeed(release, undefined);
         yield* waitForRun(sourceOrdinal, status);
+        if (heldResume) {
+          const [source] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("command:handoff:resume"),
+            threadId,
+            messageId: MessageId.make("message:handoff:resume"),
+            createdBy: "agent",
+            creationSource: "mcp",
+            text: "",
+            attachments: [],
+            modelSelection: targetSelection,
+            dispatchMode: { type: "start_immediately" },
+            manualContinuationOfRunId: source!.id,
+            holdForRepoCap: true,
+          });
+          const held = (yield* orchestrator.getThreadProjection(threadId)).runs[1]!;
+          assert.equal(held.status, "queued");
+          assert.isTrue(held.queueHeldByRepoCap);
+        }
         if (!queued) {
           yield* dispatch("target", "Continue", targetSelection);
         }
-        yield* waitForRun(sourceOrdinal + 1, "completed");
+        if (heldResume) {
+          const after = yield* orchestrator.getThreadProjection(threadId);
+          const resume = after.runs.find((run) => run.manualContinuationOfRunId !== undefined)!;
+          assert.equal(resume.status, "cancelled");
+          assert.isNull(resume.startedAt);
+          assert.isUndefined(resume.queueHeldByRepoCap);
+          assert.equal(
+            after.attempts.find((attempt) => attempt.id === resume.activeAttemptId)?.status,
+            "cancelled",
+          );
+          assert.equal(
+            after.nodes.find((node) => node.id === resume.rootNodeId)?.status,
+            "cancelled",
+          );
+        }
+        const targetOrdinal = sourceOrdinal + (heldResume ? 2 : 1);
+        yield* waitForRun(targetOrdinal, "completed");
         const projection = yield* orchestrator.getThreadProjection(threadId);
+        if (heldResume) {
+          assert.deepEqual(
+            projection.runs.map((run) => run.status),
+            ["interrupted", "cancelled", "completed"],
+          );
+          assert.isFalse(projection.turnItems.some((item) => item.type === "error"));
+          assert.lengthOf(yield* Ref.get(capturedTurns), 2);
+        }
         const targetRun = projection.runs.at(-1)!;
         const handoff = projection.contextHandoffs.find(
           (candidate) => candidate.id === targetRun.contextHandoffId,
@@ -3119,7 +3174,7 @@ describe("orchestration v2 provider switching", () => {
         }
         assert.notInclude(deliveredHistory, "Earlier successful request.");
         yield* dispatch("back", "Finish the remaining work", sourceSelection);
-        yield* waitForRun(sourceOrdinal + 2, "completed");
+        yield* waitForRun(targetOrdinal + 1, "completed");
         const back = (yield* Ref.get(capturedTurns)).at(-1)!;
         if (broken) {
           const source = (yield* Ref.get(capturedTurns)).find(
