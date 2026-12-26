@@ -36,7 +36,9 @@ export const verifyReviewCheckout = Effect.fn("verifyReviewCheckout")(function* 
   const checkout = yield* guard.isLiveWorktree(worktreePath, root);
   if (checkout?.headSha !== head)
     return yield* new PinnedSetupError({
-      message: `The review checkout does not belong to the requested repository at ${head}.`,
+      message: checkout?.headSha
+        ? `The review checkout is at ${checkout.headSha}, but the review requires ${head}.`
+        : `Could not verify a checkout of the requested repository at ${head}.`,
     });
 });
 

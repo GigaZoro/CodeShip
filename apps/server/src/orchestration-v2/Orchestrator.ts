@@ -18549,7 +18549,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A restart may settle an interrupted preparation as failed, never release it.
     if (
       state === null ||
-      setup?.id !== command.reviewSetupId ||
+      ((setup || command.type !== "prepared-run.fail") && setup?.id !== command.reviewSetupId) ||
       (setup && setup.bootId !== bootId && command.type !== "prepared-run.fail")
     ) {
       return yield* new OrchestratorDispatchError({

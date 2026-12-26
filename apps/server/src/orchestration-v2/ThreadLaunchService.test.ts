@@ -5605,6 +5605,77 @@ const localWorktreeReview = Effect.fn("test.launch.localWorktreeReview")(functio
   return { threadId, child, commandId };
 });
 
+it.effect("settles a review when the first preparation read fails", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const { threadId, child, commandId } = yield* localWorktreeReview("b".repeat(40));
+    const threads = yield* ThreadManagement.ThreadManagementService;
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    using records = vi.spyOn(threads, "getThreadRecords");
+    records.mockReturnValueOnce(
+      Effect.fail(new Orchestrator.OrchestratorProjectionError({ threadId, cause: "read failed" })),
+    );
+    yield* launches.prepareRun({ threadId, runId: child.id, commandId });
+    const failed = yield* threads.getThreadProjection(threadId);
+    assert.equal(failed.runs[0]?.status, "failed");
+    assert.isFalse(failed.runs[0]?.reviewSetup?.ready);
+    assert.isTrue(failed.turnItems.some((item) => item.type === "error"));
+    assert.isEmpty(harness.runSetup.mock.calls);
+    assert.isEmpty(harness.createWorktree.mock.calls);
+  }).pipe(Effect.provide(harness.layer));
+});
+
+const linkedLaunchOrigin = (reviewHead?: string) => ({
+  linkOrigin: {
+    sessionId: "mcp-session:linked",
+    label: "Linked laptop",
+    access: "full-access" as const,
+  },
+  delegatedFrom: {
+    environmentId: EnvironmentId.make("environment:linked"),
+    threadId: ThreadId.make("thread:remote-parent"),
+    title: "Remote parent",
+    ...(reviewHead === undefined ? {} : { reviewHead }),
+  },
+});
+
+it.effect.each(["thread shell", "run"] as const)(
+  "settles a newly accepted linked review when reading its %s fails",
+  (read) => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:linked-review");
+      const head = "b".repeat(40);
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      using shell = vi.spyOn(threads, "getThreadShell");
+      using records = vi.spyOn(threads, "getThreadRecords");
+      const failure = Effect.fail(
+        new Orchestrator.OrchestratorProjectionError({ threadId, cause: "read failed" }),
+      );
+      if (read === "thread shell") shell.mockReturnValueOnce(failure);
+      else records.mockReturnValueOnce(failure);
+      yield* launches
+        .launch({
+          ...launchInput({
+            command: "command:linked-review",
+            thread: threadId,
+            message: "Review this worktree",
+            workspace: { type: "worktree", baseRef: head, exactCommit: true, branch: "review" },
+          }),
+          ...linkedLaunchOrigin(head),
+        })
+        .pipe(Effect.flip);
+      const failed = yield* threads.getThreadProjection(threadId);
+      assert.equal(failed.runs[0]?.reviewSetup?.head, head);
+      assert.equal(failed.runs[0]?.status, "failed");
+      assert.isFalse(failed.runs[0]?.reviewSetup?.ready);
+      assert.isEmpty(harness.runSetup.mock.calls);
+      assert.isEmpty(harness.createWorktree.mock.calls);
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
+
 it.effect("a previously admitted review cannot resume interrupted setup after a restart", () => {
   const harness = makeHarness();
   return Effect.gen(function* () {
@@ -5692,6 +5763,15 @@ it.effect("only the current setup can release an implicit local worktree review"
         })
         .pipe(Effect.exit);
       assert.isTrue(Exit.isFailure(stale));
+      using records = vi.spyOn(threads, "getThreadRecords");
+      for (const replay of [CommandId.make("unrelated:admission"), retry]) {
+        records.mockReturnValueOnce(
+          Effect.fail(
+            new Orchestrator.OrchestratorProjectionError({ threadId, cause: "late read" }),
+          ),
+        );
+        yield* launches.prepareRun({ ...target, commandId: replay });
+      }
       const pending = (yield* threads.getThreadProjection(threadId)).runs[0]!;
       assert.equal(pending.status, "preparing");
       assert.equal(pending.reviewSetup?.id, retry);
@@ -5798,17 +5878,7 @@ it.effect.each([
             ? { type: "worktree", baseRef: head, exactCommit: true, branch: "review" }
             : { type: "worktree", baseRef: "main", branch: "review" },
         }),
-        linkOrigin: {
-          sessionId: "mcp-session:linked",
-          label: "Linked laptop",
-          access: "full-access",
-        },
-        delegatedFrom: {
-          environmentId: EnvironmentId.make("environment:linked"),
-          threadId: ThreadId.make("thread:remote-parent"),
-          title: "Remote parent",
-          ...(pinned ? { reviewHead: head } : {}),
-        },
+        ...linkedLaunchOrigin(pinned ? head : undefined),
       });
       yield* Deferred.await(entered);
       yield* TestClock.adjust("1 second");

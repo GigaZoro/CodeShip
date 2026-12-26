@@ -439,16 +439,9 @@ const make = Effect.gen(function* () {
   ) {
     if (input.askedByAgent === undefined)
       return TaskFolders.projectCommandsForLink(input.linkOrigin);
-    const live = (id: ThreadId) =>
-      threads.getThreadShell(id).pipe(
-        Effect.map((shell) => (shell === null || shell.deletedAt !== null ? null : shell)),
-        Effect.orElseSucceed(() => null),
-      );
-    const asker = yield* live(input.askedByAgent.threadId ?? threadId);
-    // A thread that cannot be read might be below Full access, the one that asked included.
-    return TaskFolders.projectCommandsForAgent(
+    return yield* TaskFolders.projectCommandsForRequester(
       input.linkOrigin,
-      asker ?? { runtimeMode: "approval-required", interactionMode: "default" },
+      threads.getThreadShell(input.askedByAgent.threadId ?? threadId),
       maxRuntimeMode,
     );
   });
@@ -1599,7 +1592,7 @@ const make = Effect.gen(function* () {
   });
 
   const failPreparedRun = (
-    input: Pick<PreparationInput, "commandId" | "reviewSetup">,
+    commandId: CommandId,
     threadId: ThreadId,
     runId: RunId | null,
     cause: unknown,
@@ -1607,15 +1600,16 @@ const make = Effect.gen(function* () {
   ) => {
     if (runId === null) {
       return Effect.logWarning("Thread workspace preparation failed", {
-        commandId: input.commandId,
+        commandId,
         threadId,
         cause,
       });
     }
     const persistFailure = threads.dispatch({
       type: "prepared-run.fail",
-      reviewSetupId: input.reviewSetup?.id,
-      commandId: CommandId.make(`${input.commandId}:fail`),
+      // The admitting command identifies this preparation even if its first run read failed.
+      reviewSetupId: commandId,
+      commandId: CommandId.make(`${commandId}:fail`),
       threadId,
       runId,
       failure: {
@@ -1634,7 +1628,7 @@ const make = Effect.gen(function* () {
           (run) =>
             run.id === runId &&
             run.status === "preparing" &&
-            run.reviewSetup?.id === input.reviewSetup?.id,
+            (!run.reviewSetup || run.reviewSetup.id === commandId),
         ),
       ),
       // The read can fail in the same outage, which says nothing about the run.
@@ -1644,7 +1638,7 @@ const make = Effect.gen(function* () {
       Effect.catchCause((persistCause) =>
         Effect.gen(function* () {
           yield* Effect.logWarning("Failed to persist thread workspace preparation failure", {
-            commandId: input.commandId,
+            commandId,
             threadId,
             cause,
             persistCause,
@@ -1779,7 +1773,7 @@ const make = Effect.gen(function* () {
               { commandId: input.commandId, threadId, runId, cause },
             )
           : failPreparedRun(
-              input,
+              input.commandId,
               threadId,
               runId,
               Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
@@ -1997,10 +1991,29 @@ const make = Effect.gen(function* () {
         const threadId =
           claimed.storedEvents.find((stored) => stored.event.type.startsWith("thread."))?.event
             .threadId ?? candidateThreadId;
+        let accepted = claimed;
+        const failNewReview = (cause: Cause.Cause<unknown>) => {
+          // A replay's read failure must not stop another caller's running setup.
+          if (accepted.replayed) return Effect.void;
+          const created = accepted.storedEvents.find(
+            (stored) => stored.event.type === "run.created",
+          );
+          const run = created?.event.type === "run.created" ? created.event.payload : undefined;
+          if (
+            run?.status !== "preparing" ||
+            !run.reviewSetup ||
+            orchestrationV2RunAwaitsMemory(run)
+          )
+            return Effect.void;
+          return failPreparedRun(run.reviewSetup.id, threadId, run.id, Cause.squash(cause));
+        };
         if (input.onMilestone) yield* input.onMilestone("chat_created", threadId);
         const committedThread = yield* threads
           .getThreadShell(threadId)
-          .pipe(Effect.mapError(mapError(input, "resolve-project", threadId)));
+          .pipe(
+            Effect.onError(failNewReview),
+            Effect.mapError(mapError(input, "resolve-project", threadId)),
+          );
         if (committedThread?.projectId !== input.projectId) {
           return yield* mapError(input, "resolve-project", threadId)("Project identity changed.");
         }
@@ -2010,7 +2023,6 @@ const make = Effect.gen(function* () {
         if (initialMessage !== undefined) {
           // A new thread's claim carries its first message. A reused thread or a replayed claim
           // that carried none takes it in a command of its own.
-          let accepted = claimed;
           if (!claimed.storedEvents.some((stored) => stored.event.type === "run.created")) {
             const messageCommandId = CommandId.make(`${input.commandId}:initial-message`);
             const messageReceipt = yield* readReceipt(input, messageCommandId);
@@ -2067,7 +2079,10 @@ const make = Effect.gen(function* () {
             ? null
             : yield* threads
                 .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
-                .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+                .pipe(
+                  Effect.onError(failNewReview),
+                  Effect.mapError(mapError(input, "update-thread", threadId)),
+                );
         const preparingRun = current?.runs.find((run) => run.id === runId);
         // A run an automatic retry gave to the memory admission prepares once it is admitted.
         const shouldSchedule =
@@ -2080,7 +2095,10 @@ const make = Effect.gen(function* () {
             commandId: input.commandId,
             threadId,
             runId: preparingRun.id,
-          }).pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+          }).pipe(
+            Effect.onError(failNewReview),
+            Effect.mapError(mapError(input, "update-thread", threadId)),
+          );
         } else if (shouldSchedule && (yield* reservePreparation(input.commandId, runId))) {
           yield* Effect.gen(function* () {
             const preparationStillRequired =
@@ -2193,13 +2211,7 @@ const make = Effect.gen(function* () {
       Effect.onError(() => releasePreparation(commandId, run.id)),
       Effect.catchCauseIf(
         () => run.reviewSetup !== undefined,
-        (cause) =>
-          failPreparedRun(
-            { commandId, reviewSetup: run.reviewSetup },
-            thread.id,
-            run.id,
-            Cause.squash(cause),
-          ),
+        (cause) => failPreparedRun(commandId, thread.id, run.id, Cause.squash(cause)),
       ),
     );
   });
@@ -2210,9 +2222,16 @@ const make = Effect.gen(function* () {
   ) {
     const scheduled = yield* startRunPreparation(input, takesOver).pipe(Effect.exit);
     if (Exit.isFailure(scheduled)) {
-      yield* failPreparedRun(input, input.threadId, input.runId, Cause.squash(scheduled.cause), {
-        retryPersistence: false,
-      });
+      if ((yield* Ref.get(scheduledLaunches)).get(input.runId) === input.commandId) return;
+      yield* failPreparedRun(
+        input.commandId,
+        input.threadId,
+        input.runId,
+        Cause.squash(scheduled.cause),
+        {
+          retryPersistence: false,
+        },
+      );
     }
   });
 

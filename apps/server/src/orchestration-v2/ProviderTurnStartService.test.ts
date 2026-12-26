@@ -10005,6 +10005,11 @@ effectIt.effect.each([
     expect(harness.open).not.toHaveBeenCalled();
     expect(harness.startRootRun).not.toHaveBeenCalled();
     expect(harness.settledRuns).toEqual(["failed"]);
+    if (worktreePath !== undefined) {
+      const failure = harness.projection().turnItems.find((item) => item.type === "error");
+      expect(failure?.failure.message).toContain(head);
+      expect(failure?.failure.message).toContain(pinnedHead);
+    }
   }),
 );
 

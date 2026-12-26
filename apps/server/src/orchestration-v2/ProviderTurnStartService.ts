@@ -2315,19 +2315,11 @@ export const layer: Layer.Layer<
             Effect.gen(function* () {
               if (reviewSetup) {
                 const askerId = message.senderThreadId ?? projection.thread.id;
-                const reviewSetupAllowed = projectionStore.getThreadShell(askerId).pipe(
-                  Effect.map(
-                    (asker) =>
-                      asker !== null &&
-                      asker.deletedAt === null &&
-                      TaskFolders.projectCommandsForAgent(
-                        projection.thread.linkOrigin,
-                        asker,
-                        serverSettings.managedPolicy?.limits?.maxRuntimeMode,
-                      ) === "permitted",
-                  ),
-                  Effect.orElseSucceed(() => false),
-                );
+                const reviewSetupAllowed = TaskFolders.projectCommandsForRequester(
+                  projection.thread.linkOrigin,
+                  projectionStore.getThreadShell(askerId),
+                  serverSettings.managedPolicy?.limits?.maxRuntimeMode,
+                ).pipe(Effect.map((policy) => policy === "permitted"));
                 return yield* setupRestoredReview(
                   setupTracker,
                   setupScripts,
