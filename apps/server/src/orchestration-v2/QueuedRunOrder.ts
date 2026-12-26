@@ -20,6 +20,12 @@ export function isAutomaticCompletionRun(
   );
 }
 
+export function isSupersededResume(run: OrchestrationV2Run, latest: OrchestrationV2Run | null) {
+  return (
+    run.manualContinuationOfRunId !== undefined && run.manualContinuationOfRunId !== latest?.id
+  );
+}
+
 export function queuedRunsInDeliveryOrder(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
 ): ReadonlyArray<OrchestrationV2Run> {

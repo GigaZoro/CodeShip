@@ -101,7 +101,7 @@ import {
   evaluateRecoveryScarcity,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { isSupersededResume, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import {
@@ -2052,18 +2052,24 @@ const make = Effect.gen(function* () {
         ...(sent.type === "queued-run.start" ? { runIds: [sent.runId] } : {}),
       });
       if (!runs.some((queued) => queued.queueNeedsAutoRoute)) return yield* run;
-      const { thread, messages } = yield* orchestrator.getThreadRecords(
-        sent.threadId,
-        ["messages"],
-        {
-          messageRoles: ["user"],
-          messageIds: runs.map((queued) => queued.userMessageId),
-        },
-      );
+      // Auto must pick the same queue head the orchestrator sees after cancelling stale resumes.
+      const hasResume = runs.some((run) => run.manualContinuationOfRunId !== undefined);
+      const {
+        thread,
+        messages,
+        runs: executed,
+      } = yield* orchestrator.getThreadRecords(sent.threadId, ["messages", "runs"], {
+        runStatuses: [],
+        ...(hasResume ? { includeLatestExecutedRun: true } : {}),
+        messageRoles: ["user"],
+        messageIds: runs.map((queued) => queued.userMessageId),
+      });
+      const latest = latestExecutedRun(executed);
+      const eligible = runs.filter((run) => !isSupersededResume(run, latest));
       const queued =
         sent.type === "queued-run.start"
-          ? runs.find((candidate) => candidate.id === sent.runId)
-          : queuedRunsInDeliveryOrder({ runs, messages })[0];
+          ? eligible.find((candidate) => candidate.id === sent.runId)
+          : queuedRunsInDeliveryOrder({ runs: eligible, messages })[0];
       if (!queued?.queueNeedsAutoRoute) return yield* run;
       const message = messages.find((entry) => entry.id === queued.userMessageId);
       const background = isBackgroundRun(thread, queued, message);
