@@ -11,6 +11,7 @@ import {
   loadBalancingSendWarning,
   multipleModelSendBlock,
   referencedThreadContexts,
+  sendFailureDescription,
 } from "./composerSend.logic";
 
 const local = EnvironmentId.make("local");
@@ -164,5 +165,26 @@ describe("approvalRedirectNotice", () => {
   it("stays quiet when the decline failed or the user left the thread", () => {
     expect(approvalRedirectNotice({ ...settled, declined: false })).toBeNull();
     expect(approvalRedirectNotice(settled)).toBeNull();
+  });
+});
+
+describe("sendFailureDescription", () => {
+  const guidance = "Your new draft was kept.";
+
+  it.each([
+    [{ reason: "Launch refused", guidance }, "Launch refused. Your new draft was kept."],
+    [{ reason: "Launch refused.", guidance }, "Launch refused. Your new draft was kept."],
+    [
+      { reason: "Launch refused.", guidance, closedThreadTitle: "Fix the build" },
+      "Fix the build: Launch refused. Your new draft was kept.",
+    ],
+    [
+      { reason: "Launch refused", closedThreadTitle: "Fix the build" },
+      "Fix the build: Launch refused",
+    ],
+    [{ reason: null, guidance }, guidance],
+    [{ reason: null, closedThreadTitle: "Fix the build" }, "Fix the build"],
+  ])("describes %o", (input, expected) => {
+    expect(sendFailureDescription(input)).toBe(expected);
   });
 });

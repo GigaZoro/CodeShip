@@ -120,3 +120,15 @@ export function approvalRedirectNotice(
   }
   return null;
 }
+
+/** Joins why a send failed with what happened to the draft, after the chat's name once it is closed. */
+export function sendFailureDescription(input: {
+  readonly reason: string | null;
+  readonly guidance?: string;
+  readonly closedThreadTitle?: string | null;
+}): string {
+  const reason = input.reason?.trim();
+  const sentence = reason && input.guidance && !/[.!?…]$/.test(reason) ? `${reason}.` : reason;
+  const detail = [sentence, input.guidance].filter(Boolean).join(" ");
+  return [input.closedThreadTitle, detail].filter(Boolean).join(": ");
+}

@@ -933,6 +933,7 @@ it("offers the restored draft when a send fails while its chat is closed", async
     .element(page.getByRole("heading", { name: "Time format", exact: true }))
     .toBeVisible();
   await rejectPendingCommand("Dispatch failed while away");
+  await expect.element(page.getByText(/Dispatch failed while away/)).toBeVisible();
   await page.getByRole("button", { name: "Open draft" }).click();
   await expect.element(editor).toHaveTextContent("Recover me");
   await expect
@@ -941,6 +942,38 @@ it("offers the restored draft when a send fails while its chat is closed", async
   expect(
     dispatchedCommands().filter((command) => command.type === "message.dispatch"),
   ).toHaveLength(1);
+});
+
+it("shows the failure reason in the Message not sent toast when a new draft is kept (AB#20442)", async () => {
+  const thread = threadWithHistory("kept-draft-reason", 1);
+  using _environment = holdMessageDispatch(thread);
+  await using app = await openSendTest(thread.id);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  await userEvent.click(editor);
+  await userEvent.keyboard("Original message{Enter}");
+  await vi.waitFor(() =>
+    expect(dispatchedCommands().some((command) => command.type === "message.dispatch")).toBe(true),
+  );
+  // Typing a new draft while the previous send is still in flight keeps the new draft on failure.
+  await userEvent.keyboard("Follow-up draft");
+  await expect.element(editor).toHaveTextContent("Follow-up draft");
+  await act(() => app.router.navigate({ to: "/settings/general" }));
+  await expect
+    .element(page.getByRole("heading", { name: "Time format", exact: true }))
+    .toBeVisible();
+  await rejectPendingCommand("Auto needs a verified route for this account and model.");
+  await expect.element(page.getByText("Message not sent")).toBeVisible();
+  await expect
+    .element(
+      page.getByText(
+        /Auto needs a verified route for this account and model\. Your new draft was kept\. Copy the failed message to send it again\./,
+      ),
+    )
+    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Copy message" })).toBeVisible();
+  await page.getByRole("button", { name: "Open draft" }).click();
+  await expect.element(editor).toHaveTextContent("Follow-up draft");
 });
 
 it("does not restore a delivered message if the dispatch reply fails after the server echo", async () => {
