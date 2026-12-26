@@ -23860,7 +23860,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ) {
             return yield* cause;
           }
-          // A rejection would end the worker's retries under this command id for good.
+          // Both workers retry under the same command id. A rejected receipt would end those retries.
+          if (
+            command.type === "prepared-run.fail" &&
+            isStoreReadFailure(cause) &&
+            !isThreadNotFound(cause)
+          ) {
+            return yield* cause;
+          }
           if (isAutomaticContinuation(command) && isStoreReadFailure(cause)) {
             yield* Effect.logWarning("orchestration-v2.automatic-continuation.store-read-failed", {
               threadId: commandThreadId(command),
