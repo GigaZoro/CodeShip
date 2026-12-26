@@ -108,10 +108,14 @@ const PARK_RETRY_AFTER_MS = 15 * 60_000;
 const PARK_RECHECK_MS: Partial<Record<ParkHold, number>> = {
   "local-only": UNMERGED_WORK_RECHECK_MS,
   "recovery-unknown": UNMERGED_WORK_RECHECK_MS,
+  "unlanded-branch": UNMERGED_WORK_RECHECK_MS,
 };
 // One git process lists each folder, so the folders a chat committed in stay well inside the
 // sweep's spawn budget.
 const COMMITTED_BRANCH_FOLDERS_PER_SWEEP = { named: 12, searched: 12 };
+// Looking for a tip on a remote takes about three git processes, so with the folder listings a
+// park's looks stay inside the same budget. A tip past the cap keeps its chat open.
+const PARK_REMOTE_LOOKS = 16;
 
 type ParkHold = ParkedWork.ParkHoldReason | "unsupported-layout" | "unlanded-branch";
 
@@ -653,12 +657,13 @@ export const make = Effect.gen(function* () {
   // A branch a chat left unlanded in any repository holds that chat alone.
   const unlandedBranchHeldUntilMs = new Map<ThreadId, number>();
   const accountedTips = new Set<string>();
-  const makeBranchCheck = () =>
+  const makeBranchCheck = ({ maxRemoteLooks }: { readonly maxRemoteLooks: number }) =>
     makeCommittedBranchCheck({
       driver: gitDriver,
       branchPullRequest: git.branchPullRequest,
       accountedTips,
       maxFolders: COMMITTED_BRANCH_FOLDERS_PER_SWEEP,
+      maxRemoteLooks,
     });
   /**
    * A branch this chat committed to or pushed that no default branch or pull request accounts for.
@@ -1194,9 +1199,10 @@ export const make = Effect.gen(function* () {
             `${queuedPath} is not a single checkout`,
           );
         }
-        // Parking keeps this checkout's branch only; work left in other repositories stays in view.
+        // Parking pins this checkout's branch only, so the chat's other branches need a copy on a
+        // remote to recover them from; one without stays in view.
         const unlanded = yield* findUnlandedBranch(
-          makeBranchCheck(),
+          makeBranchCheck({ maxRemoteLooks: PARK_REMOTE_LOOKS }),
           thread,
           yield* projectStore.listShells(),
         );
@@ -1382,7 +1388,8 @@ export const make = Effect.gen(function* () {
     const projectShells = yield* projectStore.listShells();
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     const projects = new Map(projectShells.map((project) => [project.id, project]));
-    const branchCheck = makeBranchCheck();
+    // A copy on a remote is safe, not finished, so settling looks for none.
+    const branchCheck = makeBranchCheck({ maxRemoteLooks: 0 });
     for (const [key, readAtMs] of quietOpenReadAt) {
       if (nowMs - readAtMs >= QUIET_SYNC_INTERVAL_MS) quietOpenReadAt.delete(key);
     }

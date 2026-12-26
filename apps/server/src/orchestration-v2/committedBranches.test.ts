@@ -122,13 +122,16 @@ const repository = Effect.gen(function* () {
     options: {
       readonly branchPullRequest?: GitManager.GitManager["Service"]["branchPullRequest"];
       readonly maxFolders?: { readonly named: number; readonly searched: number };
+      readonly maxRemoteLooks?: number;
+      readonly accountedTips?: Set<string>;
     } = {},
   ) =>
     makeCommittedBranchCheck({
       driver,
       branchPullRequest: options.branchPullRequest ?? noPullRequest,
-      accountedTips: new Set(),
+      accountedTips: options.accountedTips ?? new Set(),
       maxFolders: options.maxFolders ?? { named: 10, searched: 10 },
+      maxRemoteLooks: options.maxRemoteLooks ?? 0,
     });
   return { root, origin, cwd, git, commit, commitFile, tip, check };
 });
@@ -375,6 +378,76 @@ it.layer(layer)("makeCommittedBranchCheck", (it) => {
       }),
     ),
   );
+
+  describe("in a check that looks on remotes", () => {
+    /** `second` is a branch of its own beside `feature`, both ahead of main. */
+    const twoBranches = Effect.gen(function* () {
+      const fixture = yield* repository;
+      yield* fixture.git(["switch", "-c", "second"]);
+      yield* fixture.commitFile("second.txt");
+      const secondTip = yield* fixture.git(["rev-parse", "HEAD"]);
+      yield* fixture.git(["switch", "main"]);
+      const find = (maxRemoteLooks: number, accountedTips = new Set<string>()) =>
+        fixture.check({ maxRemoteLooks, accountedTips }).findUnlanded({
+          namedFolders: [fixture.cwd],
+          searchedFolders: [],
+          branches: new Set(["feature", "second"]),
+        });
+      return { ...fixture, secondTip, find };
+    });
+
+    it.effect("finds the first branch no remote holds, whatever name the copy has", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { cwd, git, secondTip, find } = yield* twoBranches;
+          yield* git(["push", "origin", "feature"]);
+          assert.deepEqual(yield* find(8), { folder: cwd, branch: "second", tip: secondTip });
+
+          yield* git(["push", "origin", "second:renamed"]);
+          assert.equal(yield* find(8), null);
+        }),
+      ),
+    );
+
+    it.effect("leaves such a branch unlanded for a check that does not look there", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { cwd, git, tip, find } = yield* twoBranches;
+          yield* git(["push", "origin", "feature", "second"]);
+          const accountedTips = new Set<string>();
+          assert.equal(yield* find(8, accountedTips), null);
+          assert.deepEqual(yield* find(0, accountedTips), { folder: cwd, branch: "feature", tip });
+        }),
+      ),
+    );
+
+    it.effect("asks the remote itself, so a branch deleted or unreadable there still counts", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { root, origin, cwd, git, tip, find } = yield* twoBranches;
+          yield* git(["push", "origin", "feature", "second"]);
+          yield* git(["--git-dir", origin, "branch", "-D", "feature", "second"]);
+          assert.deepEqual(yield* find(8), { folder: cwd, branch: "feature", tip });
+
+          yield* git(["push", "origin", "feature", "second"]);
+          yield* git(["remote", "set-url", "origin", `${root}/gone.git`]);
+          assert.deepEqual(yield* find(8), { folder: cwd, branch: "feature", tip });
+        }),
+      ),
+    );
+
+    it.effect("looks for each commit once, up to its cap", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { cwd, git, secondTip, find } = yield* twoBranches;
+          yield* git(["push", "origin", "feature", "second"]);
+          // One listing, then per commit: the remotes, its tracking refs and the remote's answer.
+          assert.isFalse(yield* exceedsGitSpawns(find(8), 1 + 2 * 3));
+          assert.deepEqual(yield* find(1), { folder: cwd, branch: "second", tip: secondTip });
+        }),
+      ),
+    );
+  });
 
   it.effect("defers only a folder the chat named that it could not read", () =>
     Effect.scoped(

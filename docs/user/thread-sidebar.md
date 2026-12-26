@@ -243,11 +243,13 @@ the thread and reports them to the parent in `task_status` and `t3_thread_read` 
 resumed or unsettled.
 
 A chat whose latest commit exists only on this machine stays active and keeps its repository slot.
-Push the branch, under any name, and the next hourly check parks it. The chat also stays active when
-a remote cannot be read, the pointer cannot be saved or the handoff command fails, or when something
-else uses the worktree while parking is under way, such as terminal input, a branch switch or a
-turn. Parking leaves the chat's idle terminals open. Chats that span several repositories are not
-parked yet. Change the delay, or turn parking off, under **Settings → Threads → Auto-settle**.
+So does a chat that wrote to other branches, in any repository, while one of them has work that no
+remote holds. Push the branch, under any name, and the next hourly check parks the chat. It also
+stays active when a remote cannot be read, the pointer cannot be saved or the handoff command fails,
+or when something else uses the worktree while parking is under way, such as terminal input, a
+branch switch or a turn. Parking leaves the chat's idle terminals open. Chats that span several
+repositories are not parked yet. Change the delay, or turn parking off, under **Settings → Threads →
+Auto-settle**.
 
 If you configure a tracker command with `sidebarAutoParkHandoffCommand`, use
 `T3_PARK_IDEMPOTENCY_KEY` to find or create one tracker item per handoff. CodeShip
@@ -724,11 +726,12 @@ the branches a thread committed to or pushed in the commands it ran; a
 repository it only read holds nothing. Such a branch keeps the thread active
 until its commits or the same changes reach that repository's default branch,
 until a pull request ends at the branch's latest commit (open, closed, or merged
-into the default branch), or until you delete the branch. It is checked again
-every hour. When the repository cannot be read, the thread stays active until a
-later check succeeds. Repositories without a remote are not checked, and neither
-is Git run inside a script or a background command, which leaves no record of
-the branch.
+into the default branch), or until you delete the branch. Parking an idle thread
+asks for less: any branch on a remote that holds the latest commit is enough,
+since you can continue from there. The branch is checked again every hour. When
+the repository cannot be read, the thread stays active until a later check
+succeeds. Repositories without a remote are not checked, and neither is Git run
+inside a script or a background command, which leaves no record of the branch.
 
 You can settle or snooze a thread while its environment is offline. The thread shows
 **Pending** (**Waiting to sync** on mobile), and the change is sent when the environment
