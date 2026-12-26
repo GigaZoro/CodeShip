@@ -35,6 +35,7 @@ import {
   abortDisposition,
   GUARD_DRAIN_MS,
   guardCause,
+  guardRequestTimestamp,
   makeAbortContext,
   storedGuardRequest,
   terminalAbortCause,
@@ -1013,10 +1014,10 @@ export const layer: Layer.Layer<
             ? undefined
             : {
                 cause,
-                inFlightAtAbort:
-                  cause.kind === "loop_guard" && input.abortContext
-                    ? input.abortContext.countInFlight(input.openToolItems?.values() ?? [])
-                    : Math.max(
+                ...(cause.kind === "loop_guard" && input.abortContext
+                  ? input.abortContext.inFlight(input.openToolItems?.values() ?? [])
+                  : {
+                      inFlightAtAbort: Math.max(
                         input.openToolItems?.size ?? 0,
                         new Set(
                           [...(input.abandonedTurnItems ?? []), ...(input.lostToolCalls ?? [])].map(
@@ -1024,6 +1025,7 @@ export const layer: Layer.Layer<
                           ),
                         ).size,
                       ),
+                    }),
                 ...input.abortContext?.snapshot(),
                 ...abortDisposition(
                   input.run,
@@ -1456,9 +1458,21 @@ export const layer: Layer.Layer<
         const terminalEvent = yield* Ref.make<ProviderTerminalEvent | null>(null);
         if (priorDecision) runLoopGuardState.abortedDecision = priorDecision;
         if (adopted !== undefined) {
-          abortContext.turn(adopted.providerTurn);
+          const adoptedTurns = [...(adopted.runProviderTurns ?? [adopted.providerTurn])].toSorted(
+            (left, right) => left.ordinal - right.ordinal,
+          );
+          if (!adoptedTurns.some((turn) => turn.id === adopted.providerTurn.id)) {
+            adoptedTurns.push(adopted.providerTurn);
+          }
+          for (const turn of adoptedTurns) abortContext.turn(turn);
           for (const node of adopted.toolNodes ?? []) abortContext.node(node);
-          for (const item of adopted.turnItems) abortContext.observe(item);
+          const adoptedItems = adopted.runTurnItems ?? adopted.turnItems;
+          for (const item of adoptedItems) abortContext.observe(item);
+          if (priorDecision !== null && priorRequest !== undefined) {
+            abortContext.markGuardInterrupt(adoptedItems, {
+              interruptedSince: guardRequestTimestamp(priorRequest),
+            });
+          }
           seedRunLoopGuardState(runLoopGuardState, {
             attemptId: input.attempt.id,
             rootThreadId: input.run.threadId,
@@ -1565,8 +1579,8 @@ export const layer: Layer.Layer<
         // Stored snapshots, so a terminal T3 writes itself can settle them as stored.
         const openToolTurnItems = yield* Ref.make<ReadonlyMap<TurnItemId, OrchestrationV2TurnItem>>(
           new Map(
-            adopted?.turnItems
-              .filter((item) => abortContext.owns(item) && isOpenToolTurnItem(item))
+            (adopted?.runTurnItems ?? adopted?.turnItems)
+              ?.filter((item) => abortContext.owns(item) && isOpenToolTurnItem(item))
               .map((item) => [item.id, item] as const),
           ),
         );
@@ -1860,6 +1874,7 @@ export const layer: Layer.Layer<
               providerThread,
               providerTurnId,
               requestRuntimeRestart: true,
+              cause: "loop-guard",
             })
             .pipe(
               Effect.catchCauseIf(
@@ -1888,6 +1903,7 @@ export const layer: Layer.Layer<
             const providerThread = yield* Ref.get(latestProviderThread);
             const itemOrdinal = (yield* Ref.get(latestTurnItemOrdinal)) + 1;
             const requestEventId = yield* idAllocator.allocate.event();
+            const openAtGuard = [...(yield* Ref.get(openToolTurnItems)).values()];
             const interruptRequestEvent: OrchestrationV2DomainEvent = {
               id: requestEventId,
               type: "turn-item.updated",
@@ -1906,9 +1922,7 @@ export const layer: Layer.Layer<
                 reason: decision.reason,
                 guardAbort: {
                   cause: guardCause(decision),
-                  inFlightAtAbort: abortContext.countInFlight(
-                    (yield* Ref.get(openToolTurnItems)).values(),
-                  ),
+                  ...abortContext.inFlight(openAtGuard),
                   ...abortContext.snapshot(),
                 },
                 occurredAt: now,
@@ -1944,6 +1958,7 @@ export const layer: Layer.Layer<
               ),
             );
             if (!accepted) return;
+            abortContext.markGuardInterrupt(openAtGuard);
             yield* Ref.set(guardAbortRef, decision);
             yield* Effect.logWarning("orchestration-v2.run-loop-guard.aborted", {
               runId: input.run.id,
@@ -2723,6 +2738,7 @@ export const layer: Layer.Layer<
                             providerThread,
                             providerTurnId: routing.rootProviderTurnId,
                             requestRuntimeRestart: true,
+                            ...(guardAbort !== null ? { cause: "loop-guard" as const } : {}),
                           })
                           .pipe(
                             Effect.as(true),

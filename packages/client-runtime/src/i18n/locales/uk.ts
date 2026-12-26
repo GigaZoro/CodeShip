@@ -2586,8 +2586,8 @@ const catalog: MessageCatalog = {
     "Оренда закінчується після вказаної кількості хвилин, навіть якщо пристрій використовується.",
   "A lease ends after the lease minutes even while in use. Saving restarts this host, which releases its devices.":
     "Оренда закінчується після вказаної кількості хвилин, навіть якщо пристрій використовується. Збереження перезапускає цей хост, що звільняє його пристрої.",
-  "A limit whose plan reset is this close is waited out and keeps its banked reset.":
-    "Ліміт, скидання тарифу якого так близько, перечікується, а накопичене скидання зберігається.",
+  "A limit whose plan reset is this close is waited out and uses no banked reset, even one about to expire.":
+    "Ліміт, скидання тарифу якого так близько, перечікується без використання накопичених скидань, навіть якщо їхній термін дії спливає.",
   "A limited thread avoids accounts near their limit and continues on the healthy account with the most remaining headroom, breaking ties by soonest weekly reset and then this order.":
     "Чат, що досяг ліміту, уникає облікових записів на межі ліміту та продовжується на справному обліковому записі з найбільшим залишком квоти; у разі рівності перевага надається найближчому тижневому скиданню, а далі цьому порядку.",
   "A line or record exceeds the 1 MB preview limit.":
@@ -21307,8 +21307,8 @@ const catalog: MessageCatalog = {
   When: "Коли",
   "When {app} opens the sign-in page, choose what it may do and approve with your T3 Connect account.":
     "Коли {app} відкриє сторінку входу, виберіть, що йому дозволено, і схваліть через свій обліковий запис T3 Connect.",
-  "When a Claude or Codex account's limit is out, claim one of its banked resets, but only if the plan reset is further away than the wait below or the reset would otherwise expire unused.":
-    "Коли ліміт облікового запису Claude або Codex вичерпано, використовуйте один із його накопичених скидань, але лише якщо скидання тарифу далі, ніж вказане нижче очікування, або скидання інакше згорить невикористаним.",
+  "When a Claude or Codex account's limit is out, claim one of its banked resets, but only if the plan reset is further away than the wait below.":
+    "Коли ліміт облікового запису Claude або Codex вичерпано, використовуйте один із його накопичених скидань, але лише якщо скидання тарифу далі, ніж вказане нижче очікування.",
   "When a thread hits a usage limit": "Коли чат досягає ліміту використання",
   "When an agent hands work to a child task without naming a model, the task runs on the model set for its role. Unset roles use the thread's own model.":
     "Коли агент передає роботу дочірньому завданню без указання моделі, завдання виконується на моделі, заданій для його ролі. Для незаданих ролей використовується модель самого чату.",

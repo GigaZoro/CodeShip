@@ -296,16 +296,19 @@ const scanSetupTrees = (
         },
       },
     );
-    const abort = () => {
-      void worker.terminate();
-      reject(signal?.reason);
-    };
+    // The caller may move or remove these trees next, so an abort settles once the worker has exited
+    // and released its open file.
+    const abort = () => void worker.terminate();
     signal?.addEventListener("abort", abort, { once: true });
     worker.once("message", resolve);
     worker.once("error", reject);
     worker.once("exit", (code) => {
       signal?.removeEventListener("abort", abort);
-      reject(checkError(`Setup proof scanner exited without a result (${code})`));
+      reject(
+        signal?.aborted
+          ? signal.reason
+          : checkError(`Setup proof scanner exited without a result (${code})`),
+      );
     });
   });
 

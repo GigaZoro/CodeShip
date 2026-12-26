@@ -1221,6 +1221,15 @@ export const OrchestrationV2RunAbort = Schema.Struct({
     }),
   ]),
   inFlightAtAbort: NonNegativeInt,
+  /** Bounded sample (up to `RUN_ABORT_LIMITS.calls`) of the exact calls counted in `inFlightAtAbort`. */
+  inFlightCalls: Schema.optional(
+    Schema.Array(
+      Schema.Struct({
+        tool: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.tool)),
+        input: Schema.String.check(Schema.isMaxLength(RUN_ABORT_LIMITS.snippet)),
+      }),
+    ).check(Schema.isMaxLength(RUN_ABORT_LIMITS.calls)),
+  ),
   calls: Schema.optional(
     Schema.Array(
       Schema.Struct({
@@ -1402,6 +1411,11 @@ export const OrchestrationV2RunAttempt = Schema.Struct({
    * written each time the attempt starts. Absent on attempts from before it was recorded.
    */
   backgroundWorkNote: Schema.optional(Schema.Array(OrchestrationV2BackgroundWorkNote)),
+  /**
+   * Set when this attempt skipped turn-start loop-guard notes (such as a live buffered provider
+   * wake or slash command) so its run does not consume a pending loop-guard note for later prompts.
+   */
+  loopGuardNoteSkipped: Schema.optional(Schema.Literal(true)),
   runId: RunId,
   attemptOrdinal: PositiveInt,
   rootNodeId: NodeId,

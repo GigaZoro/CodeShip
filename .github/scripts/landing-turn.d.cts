@@ -8,6 +8,7 @@ export const STAGING_REF_PREFIX: string;
 export const WIN_CHECK_REF_PREFIX: string;
 export const SYNC_LEASE_REF: string;
 export const SYNC_LEASE_TTL_MS: number;
+export const SYNC_WAIT_MAX_MS: number;
 export function claimSyncLease(options: {
   cwd: string;
   remote: string;

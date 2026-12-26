@@ -1,7 +1,8 @@
-// Production limits cost a test 10 minutes for each call to main a fixture hangs, and 10 more of release or wait
-// retries. Here a call to main has a minute, sized for a loaded machine where a process can take 30 s to start, and
-// origin's first failure ends a wait or a release. A lease call keeps its production minute. A test's own limits win.
-const TEST_LIMITS = { mainCallMs: 60_000, failingMs: 0 };
+// Production limits cost a test 10 minutes for each call to main a fixture hangs, 10 more of release or wait
+// retries, and up to 4 hours waiting on an active sync lease. Here a call to main has a minute, sized for a loaded
+// machine where a process can take 30 s to start, origin's first failure ends a wait or a release, and sync-lease
+// refusals return immediately unless a test overrides syncWaitMaxMs. A lease call keeps its production minute.
+const TEST_LIMITS = { mainCallMs: 60_000, failingMs: 0, syncWaitMaxMs: 0 };
 
 const bound =
   (call) =>

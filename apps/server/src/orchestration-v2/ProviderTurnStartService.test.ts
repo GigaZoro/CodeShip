@@ -54,6 +54,7 @@ import {
   AUTH_REFRESH_FAILED_FAILURE_CODE,
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2Checkpoint,
+  type OrchestrationV2ExecutionNode,
   type OrchestrationV2ProviderFailure,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
@@ -153,6 +154,7 @@ import {
   restartCancelledBackgroundWorkNote,
   restartDelegatedTasksNote,
   restartRetryNoticeId,
+  runAbortNextTurnNote,
 } from "./RestartBackgroundNote.ts";
 import { CONTINUE_PROMPT } from "./RestartContinuation.ts";
 import * as EventSink from "./EventSink.ts";
@@ -180,6 +182,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ProviderTurnStart from "./ProviderTurnStartService.ts";
+import { guardRequestTimestamp, makeAbortContext } from "./RunAbort.ts";
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
@@ -1559,6 +1562,7 @@ function makeLocalCommandHarness(input: {
           getTurnStartContext,
           getTurnItem: () => Effect.succeed(null),
           getRuntimeRecoveryProjection,
+          getPendingProviderTurnRequests: () => Effect.succeed([]),
           getRun,
           getTurnStartHistory: () =>
             input.sideChat !== undefined || input.previousTurn !== undefined
@@ -5294,6 +5298,401 @@ effectIt.effect.each([
         harness.projection().attempts.find((attempt) => attempt.id === harness.attemptId)
           ?.backgroundWorkNote,
       ).toEqual(told ? [{ runId: earlier.id, work: ["id:build"] }] : []);
+    }),
+);
+effectIt.effect.each([
+  { mode: "manual-resume", text: "", sendsNote: true, skipsNote: false },
+  { mode: "slash-compact", text: "/compact", sendsNote: false, skipsNote: true },
+  {
+    mode: "live-buffered-wake",
+    text: "Background notification",
+    sendsNote: false,
+    skipsNote: true,
+  },
+  {
+    mode: "closed-session-wake",
+    text: "Background notification",
+    sendsNote: true,
+    skipsNote: false,
+  },
+  {
+    mode: "after-live-buffered-wake",
+    text: "Continue the task",
+    sendsNote: true,
+    skipsNote: false,
+  },
+  {
+    mode: "after-closed-session-wake",
+    text: "Continue the task",
+    sendsNote: false,
+    skipsNote: false,
+  },
+  {
+    mode: "restart-continuation-after-unsent",
+    text: CONTINUE_PROMPT,
+    sendsNote: true,
+    skipsNote: false,
+  },
+] as const)(
+  "delivers or defers the loop-guard server note cleanly across start modes: %j",
+  ({ mode, text, sendsNote, skipsNote }) =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text,
+        nativeTurn: true,
+        previousMessages: ["Earlier prompt"],
+        manualContinuation: mode === "manual-resume",
+        ...(mode === "live-buffered-wake"
+          ? { createdBy: "agent" as const, sessionLive: true }
+          : mode === "closed-session-wake"
+            ? { createdBy: "agent" as const, sessionLive: false }
+            : {}),
+      });
+      const seeded = harness.projection();
+      const current = seeded.runs[0]!;
+      const guardAbort = {
+        cause: {
+          kind: "loop_guard" as const,
+          code: "tool_call_cap_exceeded" as const,
+          role: "scheduled" as const,
+          observedCount: 151,
+          limit: 150,
+        },
+        inFlightAtAbort: 1,
+        inFlightCalls: [{ tool: "command_execution", input: "execute" }],
+        calls: [{ tool: "command_execution", input: "execute", status: "unknown" as const }],
+      };
+      const guarded = {
+        ...current,
+        id: RunId.make("run-guarded"),
+        ordinal: 1,
+        userMessageId: MessageId.make("message-guarded"),
+        activeAttemptId: RunAttemptId.make("attempt-guarded"),
+        status: "interrupted" as const,
+        abort: guardAbort,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const unsentCancelled = {
+        ...current,
+        id: RunId.make("run-unsent-cancelled"),
+        ordinal: 2,
+        userMessageId: MessageId.make("message-unsent-cancelled"),
+        activeAttemptId: RunAttemptId.make("attempt-unsent-cancelled"),
+        status: "cancelled" as const,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const priorWakeMessageId = MessageId.make("message-prior-wake");
+      const priorWakeRun = {
+        ...current,
+        id: RunId.make("run-prior-wake"),
+        ordinal: 2,
+        userMessageId: priorWakeMessageId,
+        activeAttemptId: RunAttemptId.make("attempt-prior-wake"),
+        status: "completed" as const,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const guardedTurn = {
+        id: ProviderTurnId.make("provider-turn-guarded"),
+        providerThreadId: current.providerThreadId!,
+        nodeId: current.rootNodeId!,
+        runAttemptId: guarded.activeAttemptId,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "interrupted" as const,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const priorWakeTurn = {
+        id: ProviderTurnId.make("provider-turn-prior-wake"),
+        providerThreadId: current.providerThreadId!,
+        nodeId: current.rootNodeId!,
+        runAttemptId: priorWakeRun.activeAttemptId,
+        nativeTurnRef: null,
+        ordinal: 2,
+        status: "completed" as const,
+        startedAt: seeded.updatedAt,
+        completedAt: seeded.updatedAt,
+      };
+      const hasPriorWake =
+        mode === "after-live-buffered-wake" || mode === "after-closed-session-wake";
+      const messages =
+        mode === "live-buffered-wake" || mode === "closed-session-wake"
+          ? seeded.messages.map((message) =>
+              message.id === current.userMessageId
+                ? { ...message, createdBy: "agent" as const, creationSource: "provider" as const }
+                : message,
+            )
+          : hasPriorWake
+            ? [
+                ...seeded.messages,
+                {
+                  ...seeded.messages.find((message) => message.id === current.userMessageId)!,
+                  id: priorWakeMessageId,
+                  runId: priorWakeRun.id,
+                  text: "Background notification",
+                  createdBy: "agent" as const,
+                  creationSource: "provider" as const,
+                },
+              ]
+            : seeded.messages;
+      harness.setProjection({
+        ...seeded,
+        messages,
+        runs: [
+          guarded,
+          ...(mode === "restart-continuation-after-unsent" ? [unsentCancelled] : []),
+          ...(hasPriorWake ? [priorWakeRun] : []),
+          {
+            ...current,
+            ordinal: mode === "restart-continuation-after-unsent" || hasPriorWake ? 3 : 2,
+            ...(mode === "manual-resume" ? { manualContinuationOfRunId: guarded.id } : {}),
+            ...(mode === "restart-continuation-after-unsent"
+              ? { restartContinuationOfRunId: unsentCancelled.id }
+              : {}),
+          },
+        ],
+        attempts: [
+          {
+            ...seeded.attempts[0]!,
+            id: guarded.activeAttemptId,
+            runId: guarded.id,
+            status: "interrupted" as const,
+          },
+          ...(mode === "restart-continuation-after-unsent"
+            ? [
+                {
+                  ...seeded.attempts[0]!,
+                  id: unsentCancelled.activeAttemptId,
+                  runId: unsentCancelled.id,
+                  status: "cancelled" as const,
+                },
+              ]
+            : []),
+          ...(hasPriorWake
+            ? [
+                {
+                  ...seeded.attempts[0]!,
+                  id: priorWakeRun.activeAttemptId,
+                  runId: priorWakeRun.id,
+                  status: "completed" as const,
+                  ...(mode === "after-live-buffered-wake"
+                    ? { loopGuardNoteSkipped: true as const }
+                    : {}),
+                },
+              ]
+            : []),
+          ...seeded.attempts,
+        ],
+        providerTurns: [guardedTurn, ...(hasPriorWake ? [priorWakeTurn] : [])],
+      });
+
+      harness.tryHandlePromptCommand.mockReturnValue(Effect.succeed(false));
+      yield* harness.start;
+
+      const expectedNote = runAbortNextTurnNote(guardAbort)!;
+      const sent = harness.startTurn.mock.calls[0]?.[0];
+      expect(sent).toBeDefined();
+      if (mode === "slash-compact") {
+        expect(sent?.message.text).toBe("/compact");
+      } else if (mode === "live-buffered-wake") {
+        expect(sent?.message.text).toBe("Background notification");
+      } else if (mode === "closed-session-wake") {
+        expect(sent?.message.text).toBe(withInlineContext(expectedNote, "Background notification"));
+      } else if (mode === "after-live-buffered-wake") {
+        expect(sent?.message.text).toBe(withInlineContext(expectedNote, "Continue the task"));
+      } else if (mode === "after-closed-session-wake") {
+        expect(sent?.message.text).toBe("Continue the task");
+      } else if (mode === "manual-resume") {
+        expect(sent?.resume).not.toBe(true);
+        expect(sent?.message.text).toBe(
+          withInlineContext(expectedNote, "Continue where you left off."),
+        );
+      } else {
+        expect(sent?.restartContinuationOfRunId).toBeUndefined();
+        expect(sent?.message.text).toBe(withInlineContext(expectedNote, CONTINUE_PROMPT));
+      }
+      expect(sent?.message.text.includes("loop guard")).toBe(sendsNote);
+      expect(
+        harness.projection().attempts.find((attempt) => attempt.id === harness.attemptId)
+          ?.loopGuardNoteSkipped,
+      ).toBe(skipsNote ? true : undefined);
+    }),
+);
+effectIt.effect(
+  "adopt loads tool nodes from earlier root turns so in-flight counts survive restart adoption",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({ text: "Continue" });
+      const seeded = harness.projection();
+      const beforeGuard = DateTime.makeUnsafe("2026-12-25T10:00:00.000Z");
+      const atGuard = DateTime.makeUnsafe("2026-12-25T10:01:00.000Z");
+      const afterGuard = DateTime.makeUnsafe("2026-12-25T10:01:05.000Z");
+      const current = seeded.runs[0]!;
+      const providerThread = seeded.providerThreads[0]!;
+      const turn1Id = ProviderTurnId.make("adopt-turn-1");
+      const turn2Id = ProviderTurnId.make("adopt-turn-2");
+      const turn1ToolNodeId = NodeId.make("adopt-turn-1-tool-node");
+      const runningRun = {
+        ...current,
+        status: "running" as const,
+        startedAt: beforeGuard,
+        completedAt: null,
+      };
+      const turn1 = {
+        id: turn1Id,
+        providerThreadId: providerThread.id,
+        nodeId: current.rootNodeId!,
+        runAttemptId: harness.attemptId,
+        nativeTurnRef: {
+          driver: providerThread.driver,
+          nativeId: "native-adopt-turn-1",
+          strength: "strong" as const,
+        },
+        ordinal: 1,
+        status: "completed" as const,
+        startedAt: beforeGuard,
+        completedAt: atGuard,
+      };
+      const turn2 = {
+        id: turn2Id,
+        providerThreadId: providerThread.id,
+        nodeId: current.rootNodeId!,
+        runAttemptId: harness.attemptId,
+        nativeTurnRef: {
+          driver: providerThread.driver,
+          nativeId: "native-adopt-turn-2",
+          strength: "strong" as const,
+        },
+        ordinal: 2,
+        status: "running" as const,
+        startedAt: atGuard,
+        completedAt: null,
+      };
+      const turn1ToolNode: OrchestrationV2ExecutionNode = {
+        id: turn1ToolNodeId,
+        threadId: seeded.thread.id,
+        runId: runningRun.id,
+        rootNodeId: current.rootNodeId!,
+        parentNodeId: current.rootNodeId!,
+        providerThreadId: providerThread.id,
+        providerTurnId: turn1Id,
+        kind: "tool_call",
+        status: "running",
+        countsForRun: true,
+        nativeItemRef: null,
+        runtimeRequestId: null,
+        checkpointScopeId: null,
+        startedAt: beforeGuard,
+        completedAt: null,
+      };
+      const turn1OpenEdit = {
+        id: TurnItemId.make("adopt-turn-1-edit"),
+        threadId: seeded.thread.id,
+        runId: runningRun.id,
+        nodeId: turn1ToolNodeId,
+        providerThreadId: providerThread.id,
+        providerTurnId: turn1Id,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "running" as const,
+        title: "Edit file",
+        startedAt: beforeGuard,
+        completedAt: null,
+        updatedAt: beforeGuard,
+        type: "file_change" as const,
+        fileName: "a.ts",
+        diffStr: "+1",
+      };
+      const guardAbort = {
+        cause: {
+          kind: "loop_guard" as const,
+          code: "tool_call_cap_exceeded" as const,
+          role: "delegated" as const,
+          observedCount: 3,
+          limit: 2,
+        },
+        inFlightAtAbort: 1,
+        inFlightCalls: [{ tool: "file_change", input: "edit" }],
+      };
+      const guardRequest = {
+        id: TurnItemId.make("adopt-turn-2-guard-request"),
+        threadId: seeded.thread.id,
+        runId: runningRun.id,
+        nodeId: current.rootNodeId!,
+        providerThreadId: providerThread.id,
+        providerTurnId: turn2Id,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 2,
+        status: "completed" as const,
+        title: "Interrupt requested",
+        startedAt: atGuard,
+        completedAt: atGuard,
+        updatedAt: atGuard,
+        type: "run_interrupt_request" as const,
+        message: "Run aborted by loop guard (delegated tool-call cap: 3/2)",
+        guardAbort,
+      };
+      // `getTurnStartContext` omits tool_call leaf nodes; `adopt` must fetch them via `loadAbortToolNodes`.
+      harness.setProjection({
+        ...seeded,
+        runs: [runningRun],
+        attempts: seeded.attempts.map((attempt) => ({ ...attempt, status: "running" as const })),
+        providerTurns: [turn1, turn2],
+        turnItems: [turn1OpenEdit, guardRequest],
+      });
+      harness.getThreadRecords.mockImplementation((_id, _tables, options) =>
+        Effect.succeed({
+          ...harness.projection(),
+          nodes: [turn1ToolNode].filter(
+            (node) => options?.nodeIds === undefined || options.nodeIds.includes(node.id),
+          ),
+        } as never),
+      );
+      harness.open.mockReturnValueOnce(
+        Effect.succeed({
+          driver: providerThread.driver,
+          adoptTurn: () => Effect.void,
+        } as never),
+      );
+      harness.startRootRun.mockReturnValueOnce(Effect.void);
+
+      yield* harness.withRuntime(
+        Effect.gen(function* () {
+          yield* (yield* ProviderTurnStart.ProviderTurnStartServiceV2).adopt({
+            threadId: seeded.thread.id,
+            runId: runningRun.id,
+          });
+        }),
+      );
+
+      const adopted = harness.startRootRun.mock.calls[0]?.[0]?.adoptRunningTurn;
+      expect(adopted).toBeDefined();
+      expect(adopted?.toolNodes).toEqual([turn1ToolNode]);
+      expect(adopted?.runProviderTurns).toEqual([turn1, turn2]);
+      expect(adopted?.runTurnItems).toEqual([turn1OpenEdit, guardRequest]);
+
+      const abortContext = makeAbortContext(runningRun, guardAbort);
+      for (const turn of adopted!.runProviderTurns!) abortContext.turn(turn);
+      for (const node of adopted!.toolNodes!) abortContext.node(node);
+      for (const item of adopted!.runTurnItems!) abortContext.observe(item);
+      abortContext.markGuardInterrupt(adopted!.runTurnItems!, {
+        interruptedSince: guardRequestTimestamp(guardRequest),
+      });
+      abortContext.observe({
+        ...turn1OpenEdit,
+        status: "interrupted",
+        completedAt: afterGuard,
+        updatedAt: afterGuard,
+      });
+      expect(abortContext.inFlight([])).toEqual({
+        inFlightAtAbort: 1,
+        inFlightCalls: [{ tool: "file_change", input: "edit" }],
+      });
     }),
 );
 effectIt.effect.each([

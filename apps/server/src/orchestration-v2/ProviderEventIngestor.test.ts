@@ -3166,12 +3166,50 @@ it.effect.each([
 );
 
 it.effect.each([
-  { ending: "ended on its own after its turn", status: "completed", cause: undefined, wakes: true },
-  { ending: "was closed by a Stop", status: "completed", cause: "stopped", wakes: false },
-  { ending: "ended on its own during its turn", status: "running", cause: undefined, wakes: false },
+  {
+    ending: "ended on its own after its turn",
+    status: "completed",
+    cause: undefined,
+    wakes: true,
+    expectedTitle: "Agent process ended",
+    expectedLead: "The agent process ended",
+  },
+  {
+    ending: "was closed by a Stop",
+    status: "completed",
+    cause: "stopped",
+    wakes: false,
+    expectedTitle: "Chat stopped",
+    expectedLead: "Stopping the chat ended the agent process",
+  },
+  {
+    ending: "was closed by the loop guard",
+    status: "completed",
+    cause: "loop-guard",
+    wakes: false,
+    expectedTitle: "Stopped by loop guard",
+    expectedLead: "CodeShip's loop guard ended the agent process",
+  },
+  {
+    ending: "was closed by a user Stop even after an earlier guard abort on the run",
+    status: "interrupted",
+    cause: "stopped",
+    wakes: false,
+    hasLoopGuardAbort: true,
+    expectedTitle: "Chat stopped",
+    expectedLead: "Stopping the chat ended the agent process",
+  },
+  {
+    ending: "ended on its own during its turn",
+    status: "running",
+    cause: undefined,
+    wakes: false,
+    expectedTitle: "Agent process ended",
+    expectedLead: "The agent process ended",
+  },
 ] as const)(
   "records the background task lost with a process that $ending, and wakes only a settled run nobody stopped",
-  ({ status, cause, wakes }) =>
+  ({ status, cause, wakes, expectedTitle, expectedLead, ...extra }) =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
       const eventSink = yield* EventSink.EventSinkV2;
@@ -3209,6 +3247,20 @@ it.effect.each([
               rootNodeId: NodeId.make("node:lost-work"),
               activeAttemptId: RunAttemptId.make("attempt:lost-work"),
               status,
+              ...("hasLoopGuardAbort" in extra && extra.hasLoopGuardAbort
+                ? {
+                    abort: {
+                      cause: {
+                        kind: "loop_guard" as const,
+                        code: "tool_call_cap_exceeded" as const,
+                        role: "scheduled" as const,
+                        observedCount: 151,
+                        limit: 150,
+                      },
+                      inFlightAtAbort: 0,
+                    },
+                  }
+                : {}),
               requestedAt: now,
               startedAt: now,
               completedAt: status === "running" ? null : now,
@@ -3260,11 +3312,11 @@ it.effect.each([
       assert.deepEqual(projection.runs[0]?.restartCancelledBackgroundWork, [
         { kind: "task", label: "sleep 600 (id task-1)", id: "task-1" },
       ]);
-      assert.equal(
-        projection.turnItems.find((item) => item.id === backgroundWorkStoppedNoticeId(lostRunId))
-          ?.title,
-        cause === "stopped" ? "Chat stopped" : "Agent process ended",
+      const notice = projection.turnItems.find(
+        (item) => item.id === backgroundWorkStoppedNoticeId(lostRunId),
       );
+      assert.equal(notice?.title, expectedTitle);
+      assert.include(notice?.type === "system_notice" ? notice.message : "", expectedLead);
       const queuedWakes = yield* sql`
         SELECT effect_id FROM orchestration_v2_effect_outbox
         WHERE effect_id = ${EffectOutbox.restartContinuationEffectId(lostRunId)}

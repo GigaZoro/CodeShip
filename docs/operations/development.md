@@ -308,7 +308,10 @@ so on Linux a waiter in a worktree of that clone takes over a lease whose lander
 The weekly [upstream sync](../../automations/upstream-sync.md) goes before other landers on the files it resolves, since every change to them on main is another merge for it.
 While it has files to resolve, it holds a sync lease at `refs/heads/landing-lease/sync` on origin:
 its tranche's upstream commit and run, those files and the ones that import them directly (except for a file more than 50 import, such as a barrel), and an expiry 90 minutes after its last renewal.
-While that lease is live, `land` and `.vite-hooks/pre-push` refuse a push to `main` that changes a leased path, or every push when the run's state file sets `blockAll`, naming the expiry; other pushes land.
+While that lease is live, `.vite-hooks/pre-push` refuses a push to `main` that changes a leased path, or every push when the run's state file sets `blockAll`, naming the expiry; other pushes land.
+`land` watches the sync lease across slot waits, pre-wait checks, Windows checks, speculative checks, queue waits, and under-turn checks so a newly taken overlapping lease stops work promptly and releases any slot, queue entry, or turn.
+When an overlapping sync lease is live, `land` waits outside main's queue, warm checkouts, and worktree lock for up to four hours awake (`phases.syncLeaseWait`, carried across `rebased` relaunches).
+Once the lease clears or expires, `land` rebases onto fresh `main` if needed and resumes automatically; if the awake wait budget runs out, it stops with `sync-lease`.
 A lease expiring more than 100 minutes ahead came from a wrong clock and blocks nothing.
 A push that holds the lease's upstream commit, the sync's own or any made on top of it once landed, passes.
 The sync releases the lease when it lands or holds, and one it stops renewing blocks nothing once it expires, so nobody removes it by hand.
@@ -432,6 +435,10 @@ not download.
   Setup needs the main checkout path before it can write its markers.
 - **Interrupted worktree setup.**
   On Windows, if setup can't verify its private dependency copy, it tries an in-place install and removes the copy when setup finishes, even if the install fails.
+  It prints the reason first, because the second install doubles the setup time.
+  A Windows setup that is short of time skips the proof of its installed files instead of running into its time limit.
+  The worktree works without the proof, but storage cleanup then keeps it.
+  A repeated setup there refuses to replace files it can't verify, so run `vp i` instead.
   A retry also cleans up a recognized `.t3/setup-stage` from a completed or failed run.
   Keep `.t3/setup-stage-cleanup` with the stage. It identifies the directory and tells setup whether to resume removal or leave it alone.
   Storage cleanup holds the worktree while a stage remains.

@@ -953,8 +953,10 @@ account switching on, Auto, scheduled tasks and agent launches therefore prefer 
 account whose sign-ins are in place: a scheduled task that names such an account
 starts on the best other account with room and none to redo, an Auto chat moves
 the same way, and a delegate whose parent chat runs on such an account starts on
-another one. When every account needs a sign-in, the chat stays where it is. Plugin
-servers and servers that can't be signed in to from CodeShip don't count.
+another one. When every account needs a sign-in, the chat stays where it is. A chat stopped by a
+usage limit continues on such an account, without that server's tools, only when no signed-in
+account it may use has plan usage left. Plugin servers and servers that can't be signed in to from
+CodeShip don't count.
 
 An account whose login Codex, Claude or Muse Code rejected shows as signed out in
 **Providers** and **Manual steps**, and Auto and scheduled tasks skip it until you sign in

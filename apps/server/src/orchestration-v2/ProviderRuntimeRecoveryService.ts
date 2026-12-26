@@ -35,6 +35,7 @@ import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import {
   abortDisposition,
   abortNotification,
+  guardRequestTimestamp,
   isAbortRootTurn,
   loadAbortToolNodes,
   makeAbortContext,
@@ -775,19 +776,24 @@ export const make = Effect.gen(function* () {
         turnItemTypes: executionTurnItemTypes,
       },
     );
-    const rootTurns = providerTurns.filter((turn) => isAbortRootTurn(run, turn));
-    const turn = rootTurns.toSorted((left, right) => right.ordinal - left.ordinal)[0];
+    const rootTurns = providerTurns
+      .filter((turn) => isAbortRootTurn(run, turn))
+      .toSorted((left, right) => left.ordinal - right.ordinal);
+    const turn = rootTurns.at(-1);
     if (!turn || !rootTurns.some((candidate) => candidate.id === request.providerTurnId))
       return { ...guard, calls: [] };
     const context = makeAbortContext(run, guard);
-    context.turn(turn);
-    for (const node of yield* loadAbortToolNodes(projections, run, turn, turnItems))
+    for (const rootTurn of rootTurns) context.turn(rootTurn);
+    for (const node of yield* loadAbortToolNodes(projections, run, rootTurns, turnItems))
       context.node(node);
     for (const item of turnItems) context.observe(item);
+    const { inFlightCalls: _staleInFlightCalls, ...baseGuard } = guard;
     return {
-      ...guard,
+      ...baseGuard,
       ...context.snapshot(),
-      inFlightAtAbort: context.countInFlight(turnItems),
+      ...context.inFlight(turnItems, {
+        interruptedSince: guardRequestTimestamp(request),
+      }),
     };
   });
 

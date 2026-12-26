@@ -72,6 +72,35 @@ it.layer(NodeServices.layer)("Antigravity tool files", (it) => {
     }),
   );
 
+  it.effect("opens while another chat on the same login removes the tools it lacks", () =>
+    Effect.gen(function* () {
+      const { fs, path, base, home, acp } = yield* login();
+      const dir = path.join(acp, "mcp", "t3-code");
+      yield* fs.makeDirectory(dir, { recursive: true });
+      yield* fs.writeFileString(path.join(dir, "ci_logs.json"), "{}");
+      yield* fs.writeFileString(path.join(dir, tool), "{}");
+      const files = yield* prepareAntigravityToolFiles(instanceId, base, home).pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          readDirectory: () =>
+            fs
+              .remove(path.join(dir, "ci_logs.json"), { force: true })
+              .pipe(Effect.as(["ci_logs.json", tool])),
+        }),
+      );
+
+      yield* files.preflight(sessionId);
+      expect(yield* fs.readDirectory(dir)).toEqual([tool]);
+      // The tools that stay must still be readable.
+      yield* fs.writeFileString(path.join(dir, tool), "\0");
+      expect(yield* Effect.isFailure(files.preflight(sessionId))).toBe(true);
+      // A link to nowhere is not a removed file.
+      yield* fs.remove(path.join(dir, tool));
+      yield* linkDirectory(path.join(home, "nowhere"), path.join(dir, tool));
+      expect(yield* Effect.isFailure(files.preflight(sessionId))).toBe(true);
+    }),
+  );
+
   it.effect("does not replace a missing sign-in link with a separate brain", () =>
     Effect.gen(function* () {
       const { fs, base, home, brain } = yield* login();

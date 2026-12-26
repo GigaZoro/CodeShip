@@ -221,12 +221,11 @@ To redeem resets without asking, turn on **Redeem usage resets automatically** i
 Recovery**. It is off by default and applies to every Claude and Codex account on that machine.
 When an account's limit is out, CodeShip waits if the limit's plan reset is at most **Wait at most
 N hours for a plan reset** away (48 by default), and otherwise redeems a banked reset that clears
-that limit. It takes the one that expires first, never a paused one, and redeems one that would
-expire unused when a limit it clears runs out for the last time before it expires, whatever the wait.
+that limit. It takes the one that expires first, never a paused one.
 Automatic redemption also waits while another available account of the same provider can run
-an affected model using ordinary plan capacity or API credit. This priority takes precedence even
-when a banked reset is about to expire. Nothing is redeemed while the account can still be used,
-such as when ChatGPT's app limit stopped it, and Claude's weekly 5-hour reset is left for **Use reset**. After a redemption the account's usage is read again and threads waiting on it
+an affected model using ordinary plan capacity or API credit. Both waits hold even when a banked
+reset is about to expire, so one can expire unused; **Use reset** still spends it by hand.
+Nothing is redeemed while the account can still be used, such as when ChatGPT's app limit stopped it, and Claude's weekly 5-hour reset is left for **Use reset**. After a redemption the account's usage is read again and threads waiting on it
 continue; a redemption that used nothing is tried again after 15 minutes. Agents see the last one in `usage`.
 Codex redeems a limit once even when the account is on several machines. Claude cannot tell two
 machines apart, so turn it on on one machine per Claude account.

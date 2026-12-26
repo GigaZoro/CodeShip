@@ -4,6 +4,7 @@ import * as NodeUtil from "node:util";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeWorkerThreads from "node:worker_threads";
 import { isDarwinHost, isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import { expect, it, onTestFinished, vi } from "vite-plus/test";
 import * as setup from "./worktree-setup-proof.ts";
@@ -614,3 +615,42 @@ it.skipIf(isWindowsHost)(
     }
   },
 );
+
+it.runIf(isWindowsHost)("releases the files it reads before it reports a timeout", async () => {
+  const root = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "seal-timeout-"));
+  onTestFinished(() => NodeFSP.rm(root, { recursive: true, force: true }));
+  const modules = NodePath.join(root, "node_modules");
+  await NodeFSP.mkdir(modules);
+  // Hashing these takes longer than the limit, so the scan is stopped while it holds one open.
+  for (const name of ["first.bin", "second.bin", "third.bin"]) {
+    await NodeFSP.writeFile(NodePath.join(modules, name), "");
+    await NodeFSP.truncate(NodePath.join(modules, name), 500 * 1024 ** 2);
+  }
+  const terminate = NodeWorkerThreads.Worker.prototype.terminate;
+  const stopAsked = Promise.withResolvers<void>();
+  const letItStop = Promise.withResolvers<void>();
+  const heldStop = vi
+    .spyOn(NodeWorkerThreads.Worker.prototype, "terminate")
+    .mockImplementation(async function (this: NodeWorkerThreads.Worker) {
+      stopAsked.resolve();
+      await letItStop.promise;
+      return terminate.call(this);
+    });
+  onTestFinished(() => heldStop.mockRestore());
+  let reported = false;
+  const sealing = setup
+    .sealSetupTrees(root, ["node_modules"], AbortSignal.timeout(200))
+    .catch((error: unknown) => {
+      reported = true;
+      return error;
+    });
+
+  await stopAsked.promise;
+  // Real I/O lets a report that did not wait for the worker arrive first.
+  await NodeFSP.stat(modules);
+  expect(reported).toBe(false);
+
+  letItStop.resolve();
+  expect(await sealing).toMatchObject({ name: "TimeoutError" });
+  await NodeFSP.rename(modules, NodePath.join(root, "published"));
+});

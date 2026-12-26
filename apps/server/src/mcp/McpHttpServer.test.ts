@@ -18,6 +18,11 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as McpProviderSession from "@t3tools/provider-core/server/mcpSession";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import {
+  decodeHttpClientMcpExchange,
+  decodeMcpResponseStream,
+  fromHttpClientResponse,
+} from "@t3tools/shared/mcpResponsePayloads";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -1543,11 +1548,8 @@ it.effect("sends progress through a long tool call to a caller that asked for it
       // A proxy that buffers or recompresses the stream would hold the heartbeat back.
       expect(response.headers["cache-control"]).toContain("no-transform");
       const events = yield* Queue.unbounded<unknown>();
-      yield* response.stream.pipe(
-        Stream.decodeText,
-        Stream.splitLines,
-        Stream.filter((line) => line.startsWith("data: ")),
-        Stream.runForEach((line) => Queue.offer(events, JSON.parse(line.slice("data: ".length)))),
+      yield* decodeMcpResponseStream(fromHttpClientResponse(response)).pipe(
+        Stream.runForEach((payload) => Queue.offer(events, payload)),
         Effect.forkScoped,
       );
       expect(yield* Queue.take(events)).toMatchObject({
@@ -2330,14 +2332,7 @@ it.effect("offers agent feedback tools only while the setting is on, to every cl
             ),
           });
           // tool_search answers as a stream, its result after the list_changed notice.
-          const text = yield* response.text;
-          const messages = text.startsWith("data:")
-            ? text
-                .split("\n")
-                .filter((line) => line.startsWith("data:"))
-                .map((line) => JSON.parse(line.slice(5)) as { readonly id?: number })
-            : [JSON.parse(text) as { readonly id?: number }];
-          return messages.find((message) => message.id === 2) as {
+          return (yield* decodeHttpClientMcpExchange(response, { requestId: 2 })) as {
             readonly result?: {
               readonly tools?: ReadonlyArray<{ readonly name: string }>;
               readonly structuredContent?: { readonly tools?: ReadonlyArray<{ name: string }> };
@@ -2864,20 +2859,11 @@ it.effect(
                   ),
                 })
                 .pipe(
-                  Effect.flatMap((response) => response.text),
                   // tool_search answers over SSE, after its list_changed notification.
-                  Effect.map((text) =>
-                    text
-                      .split("\n")
-                      .filter((line) => line.startsWith("data: ") || line.startsWith("{"))
-                      .map(
-                        (line) =>
-                          JSON.parse(line.replace(/^data: /u, "")) as {
-                            id?: number;
-                            method?: string;
-                          },
-                      ),
+                  Effect.flatMap((response) =>
+                    Stream.runCollect(decodeMcpResponseStream(fromHttpClientResponse(response))),
                   ),
+                  Effect.map((all) => Array.from(all) as Array<{ id?: number; method?: string }>),
                 );
             const rpc = (method: string, params: object) =>
               messages(method, params).pipe(

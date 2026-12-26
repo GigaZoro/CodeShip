@@ -215,6 +215,8 @@ async function callTool(name, args) {
   const [serverName, server] = Object.entries(mcpServers).find(([, s]) => s.url) ?? [];
   if (!server) return { serverName: "t3-code", text: `No MCP server for ${name}` };
   let session;
+  const { decodeWebMcpExchangePromise } =
+    await import("../../../../packages/shared/src/mcpResponsePayloads.ts");
   const post = async (body) => {
     const response = await fetch(server.url, {
       method: "POST",
@@ -227,9 +229,11 @@ async function callTool(name, args) {
       body: JSON.stringify({ jsonrpc: "2.0", ...body }),
     });
     session = response.headers.get("mcp-session-id") ?? session;
-    const text = await response.text();
-    const data = text.split("\n").find((line) => line.startsWith("data:"));
-    return text ? JSON.parse(data ? data.slice(5) : text) : undefined;
+    if (body.id === undefined) {
+      await response.body?.cancel().catch(() => undefined);
+      return undefined;
+    }
+    return decodeWebMcpExchangePromise(response, { requestId: body.id });
   };
   await post({
     id: 1,

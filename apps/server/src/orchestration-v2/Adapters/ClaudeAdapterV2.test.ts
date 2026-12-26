@@ -37262,6 +37262,12 @@ describe("ClaudeAdapterV2 background wake turns", () => {
     { ending: "is closed by Stop during a turn", close: "stop", turn: "running" },
     { ending: "is closed by a Stop the turn answers first", close: "stop", turn: "interrupted" },
     { ending: "ends after a Stop the turn answered", close: "stop", turn: "answered" },
+    { ending: "is closed by the loop guard during a turn", close: "loop-guard", turn: "running" },
+    {
+      ending: "is closed by a loop guard the turn answers first",
+      close: "loop-guard",
+      turn: "interrupted",
+    },
     { ending: "is closed by a rollback", close: "rollback", turn: "settled" },
     { ending: "is kept by a rollback it cannot rewind to", close: "no-rollback", turn: "settled" },
   ] as const)("reports the roster as lost when its query $ending", ({ close, turn }) =>
@@ -37418,6 +37424,7 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         } else {
           const stop = harness.runtime.interruptTurn({
             providerThread: settledThread,
+            ...(close === "loop-guard" ? { cause: "loop-guard" as const } : {}),
             ...(turn === "settled"
               ? { providerTurnId: settled.providerTurnId, requestRuntimeRestart: true }
               : {
@@ -37434,11 +37441,17 @@ describe("ClaudeAdapterV2 background wake turns", () => {
         const cleared = yield* nextRoster((tasks) => tasks.length === 0);
         assert.equal(cleared.providerThread.status, "idle");
         assert.deepStrictEqual(marks(cleared.lostBackgroundTasks), lost);
-        assert.equal(cleared.lostBackgroundTasksCause, close === "stop" ? "stopped" : undefined);
+        assert.equal(
+          cleared.lostBackgroundTasksCause,
+          close === "stop" ? "stopped" : close === "loop-guard" ? "loop-guard" : undefined,
+        );
         if (turn !== "settled") {
           // The report rides the roster update that precedes the terminal a failed run stops on.
           const terminal = yield* Queue.take(harness.terminalReceipts);
-          assert.equal(terminal.status, close === "stop" ? "interrupted" : "failed");
+          assert.equal(
+            terminal.status,
+            close === "stop" || close === "loop-guard" ? "interrupted" : "failed",
+          );
           assert.isBelow(harness.events.indexOf(cleared), harness.events.indexOf(terminal));
         }
         // The exit that follows a turn's own report does not report the same work again.

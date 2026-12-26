@@ -5382,8 +5382,8 @@ function isClaudeRootTurnFrame(message: SDKMessage): boolean {
   );
 }
 
-/** What ended a process with tasks unfinished: it ended on its own, or a Stop closed it. */
-type ClaudeLostTasksCause = "process-ended" | "stopped";
+/** What ended a process with tasks unfinished: it ended on its own, or a Stop / loop guard closed it. */
+type ClaudeLostTasksCause = "process-ended" | "stopped" | "loop-guard";
 
 /** A process that ends with tasks unfinished; null when the thread has no running process. */
 interface ClaudeProcessLoss {
@@ -5400,7 +5400,7 @@ function claudeLostBackgroundTasksReport(lost: ClaudeLostBackgroundTasks | undef
   if (lost === undefined || lost.tasks.length === 0) return {};
   return {
     lostBackgroundTasks: lost.tasks,
-    ...(lost.cause === "stopped" ? { lostBackgroundTasksCause: lost.cause } : {}),
+    ...(lost.cause === "process-ended" ? {} : { lostBackgroundTasksCause: lost.cause }),
   };
 }
 
@@ -7073,8 +7073,8 @@ interface ClaudeLiveQueryContext {
   stopping: boolean;
   // The adapter closed this query itself, so its exit is not the process ending on its own.
   closeRequested: boolean;
-  // A Stop closes this query, so the tasks it still runs are reported as stopped.
-  stopRequested: boolean;
+  // A Stop or loop-guard abort closes this query, so unfinished tasks report that cause.
+  stopCause: "stopped" | "loop-guard" | null;
   // A turn that had not attached when the CLI exited fails its start with this cause.
   exitCause: Cause.Cause<ClaudeAgentSdkQueryRunnerError> | undefined;
   readonly subagentsFromEarlierProcesses: ReadonlySet<ActiveClaudeSubagent>;
@@ -12608,11 +12608,11 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
           const subagents = yield* Ref.get(sessionSubagentsByTaskId);
           const buffered = (yield* Ref.get(wakeBuffers)).get(closedQuery.nativeThreadId)?.messages;
           // Any other close reports nothing here: whoever asked for it records what it stops.
-          const lostCause = closedQuery.stopRequested
-            ? ("stopped" as const)
-            : closedQuery.stopping || closedQuery.closeRequested
+          const lostCause =
+            closedQuery.stopCause ??
+            (closedQuery.stopping || closedQuery.closeRequested
               ? undefined
-              : ("process-ended" as const);
+              : ("process-ended" as const));
           const lostTasks =
             lostCause === undefined ? undefined : { cause: lostCause, process: closedQuery };
           if (current === context) {
@@ -15656,9 +15656,14 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               completedAt,
               result: message,
               ...(preserveBackgroundWork ? { preserveBackgroundWork: true as const } : {}),
-              // The Stop that interrupted this turn closes the process next.
+              // The Stop or loop-guard abort that interrupted this turn closes the process next.
               ...(interrupted
-                ? { lostTasks: { cause: "stopped" as const, process: liveQuery } }
+                ? {
+                    lostTasks: {
+                      cause: liveQuery.stopCause ?? ("stopped" as const),
+                      process: liveQuery,
+                    },
+                  }
                 : {}),
               ...(terminalFailure === null ? {} : { failure: terminalFailure }),
             });
@@ -17844,7 +17849,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             permissionMode: queryOptions.permissionMode,
             stopping: false,
             closeRequested: false,
-            stopRequested: false,
+            stopCause: null,
             exitCause: undefined,
             handedOffSubagents: new Set(),
             subagentsFromEarlierProcesses: new Set(
@@ -18779,24 +18784,25 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
             const existing = yield* Ref.get(queryContext);
             const currentTurn = yield* Ref.get(activeTurn);
             const nativeThreadId = turnInput.providerThread.nativeThreadRef?.nativeId ?? null;
+            const stopCause = turnInput.cause ?? "stopped";
             if (currentTurn === null && turnInput.requestRuntimeRestart === true) {
               if (nativeThreadId === null) return;
               if (existing === null || existing.nativeThreadId !== nativeThreadId) {
                 yield* clearWakeStateForNativeThread(nativeThreadId);
                 yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
                   status: "idle",
-                  lostTasks: { cause: "stopped", process: null },
+                  lostTasks: { cause: stopCause, process: null },
                 });
                 return;
               }
-              existing.stopRequested = true;
+              existing.stopCause = stopCause;
               yield* closeLiveQueryForNativeThread(nativeThreadId);
               const current = yield* Ref.get(queryContext);
               if (current === null || current.query === existing.query) {
                 yield* clearWakeStateForNativeThread(nativeThreadId);
                 yield* resetBackgroundTaskStateForNativeThreadProcess(nativeThreadId, {
                   status: "idle",
-                  lostTasks: { cause: "stopped", process: existing },
+                  lostTasks: { cause: stopCause, process: existing },
                 });
               }
               return;
@@ -18818,7 +18824,7 @@ export const makeClaudeAdapterV2 = Effect.fn("makeClaudeAdapterV2")(function* (
               next.add(turnInput.providerTurnId);
               return next;
             });
-            existing.stopRequested = true;
+            existing.stopCause = stopCause;
             if (!(yield* Deferred.isDone(existing.closed))) {
               yield* existing.query.interrupt.pipe(
                 Effect.timeoutOption("10 seconds"),
