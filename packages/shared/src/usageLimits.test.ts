@@ -183,6 +183,18 @@ describe("new thread model fallback", () => {
     expect(picked).toEqual({ instanceId: sibling.instanceId, model: "claude-opus-5-5" });
   });
 
+  it("keeps the saved fallback while its account has not listed its models yet", () => {
+    const unread = { ...available, models: [] };
+    const sibling = { ...available, instanceId: ProviderInstanceId.make("claude_sibling") };
+
+    const { selection: picked } = resolveNewThreadModelSelection({
+      ...defaults,
+      providers: [limited, unread, sibling],
+    });
+
+    expect(picked).toEqual(fallback);
+  });
+
   it("does not move a new thread to a Claude fallback with paid extra usage only", () => {
     const paid = {
       ...available,

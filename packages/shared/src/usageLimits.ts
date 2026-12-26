@@ -866,12 +866,16 @@ export function resolveNewThreadModelSelection(input: {
   const namedFallback = input.providers.find(
     (entry) => entry.instanceId === fallbackSelection.instanceId,
   );
-  const namedModel =
-    namedFallback === undefined
-      ? null
-      : resolveSelectableModel(namedFallback.driver, fallbackSelection.model, namedFallback.models);
-  if (namedModel !== null && usable(namedFallback, namedModel))
-    return adaptFallback(namedFallback, namedModel, fallbackSelection);
+  if (namedFallback !== undefined) {
+    const { driver, models } = namedFallback;
+    // An account that has not listed its models yet cannot rule out the one the person saved.
+    const model =
+      models.length === 0
+        ? fallbackSelection.model
+        : resolveSelectableModel(driver, fallbackSelection.model, models);
+    if (model !== null && usable(namedFallback, model))
+      return adaptFallback(namedFallback, model, fallbackSelection);
+  }
   const fallbackDriver = resolveFallbackProviderDriver({
     instanceId: fallbackSelection.instanceId,
     providers: input.providers,
