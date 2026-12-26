@@ -14,6 +14,7 @@ import {
   appendAutoRouteRefusal,
   isDelegatedAppThread,
   isOrchestrationV2WorkActive,
+  ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2AppThread,
   type OrchestrationV2CheckpointScope,
   type OrchestrationV2ContextHandoff,
@@ -719,6 +720,10 @@ export interface RunExecutionServiceV2StartRootRunInput {
   readonly providerSessionId: ProviderSessionId;
   readonly session: ProviderAdapter.ProviderAdapterV2SessionRuntime;
   readonly run: OrchestrationV2Run;
+  /** The run may already have reached its provider on an earlier attempt. */
+  readonly previousStartedAt: OrchestrationV2Run["startedAt"];
+  readonly previousRestartDeliveryUnconfirmed?: true | undefined;
+  readonly isPrePromptStartFailure?: (error: unknown) => boolean;
   readonly rootNode: OrchestrationV2ExecutionNode;
   readonly checkpointScope: OrchestrationV2CheckpointScope;
   readonly providerThread: OrchestrationV2ProviderThread;
@@ -1281,11 +1286,6 @@ export const layer: Layer.Layer<
       },
     );
 
-    // Commands plan from the run they read under this lock; deciding and committing the terminal
-    // under it keeps a provider terminal from landing between such a read and its write.
-    const writeFinalRunEvents = (input: Parameters<typeof commitFinalRunEvents>[0]) =>
-      threadCommands.withLock(input.run.threadId, commitFinalRunEvents(input)).pipe(Effect.flatten);
-
     const captureRunBaseline = Effect.fn("RunExecutionService.captureBaseline")(function* (
       input: RunBaselineInput,
     ) {
@@ -1316,6 +1316,30 @@ export const layer: Layer.Layer<
           Effect.map(Fiber.join),
         ),
       startRootRun: Effect.fn("RunExecutionService.startRootRun")(function* (input) {
+        const writeFinalRunEvents = (
+          final: Parameters<typeof commitFinalRunEvents>[0] & {
+            readonly unstartedBeforePrompt?: boolean;
+          },
+        ) => {
+          const unstartedBeforePrompt =
+            input.adoptRunningTurn === undefined &&
+            final.terminal.status === "failed" &&
+            (final.unstartedBeforePrompt === true ||
+              final.terminal.failure?.code === ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE);
+          const run = unstartedBeforePrompt
+            ? {
+                ...final.run,
+                startedAt: input.previousStartedAt,
+                ...(input.previousRestartDeliveryUnconfirmed
+                  ? { restartDeliveryUnconfirmed: true as const }
+                  : {}),
+              }
+            : final.run;
+          // A command must not see a provider terminal land between its read and write.
+          return threadCommands
+            .withLock(run.threadId, commitFinalRunEvents({ ...final, run }))
+            .pipe(Effect.flatten);
+        };
         const rootTurnOrigin: ProviderUsageAnalytics.ProviderTurnOrigin = {
           createdBy: input.message.createdBy,
           creationSource: input.message.creationSource,
@@ -1395,6 +1419,7 @@ export const layer: Layer.Layer<
                   }),
                   input.providerTurnOrdinal * 100 + 1,
                 ),
+                unstartedBeforePrompt: true,
                 failureItemPersisted: false,
                 refreshAfterTurn,
                 writeIfRunCurrent: {
@@ -3092,14 +3117,16 @@ export const layer: Layer.Layer<
                       const error = Cause.squash(cause);
                       const retry = input.retryRefusedAutoStart;
                       const decision = input.run.autoRoute;
+                      const preSendRejection =
+                        ProviderAdapter.isTurnStartError(error) &&
+                        (error.beforePrompt === true ||
+                          isConfirmedPreSendOptionOrModelRejection(error));
                       const canReroute =
                         decision !== undefined &&
                         !start.ownershipFailed &&
                         input.nativeThreadHasTurns !== true &&
                         retry !== undefined &&
-                        ProviderAdapter.isTurnStartError(error) &&
-                        (error.beforePrompt === true ||
-                          isConfirmedPreSendOptionOrModelRejection(error)) &&
+                        preSendRejection &&
                         // Offline, every account fails the same check; network recovery reruns this one.
                         !isAutoAccountCheckOffline(error) &&
                         error.runId === input.run.id &&
@@ -3121,6 +3148,12 @@ export const layer: Layer.Layer<
                       const failure = start.ownershipFailed
                         ? makeProviderFailure({ cause: error, class: "unknown" })
                         : yield* input.startFailure(error);
+                      const unstartedBeforePrompt =
+                        Exit.isFailure(start.turn) ||
+                        preSendRejection ||
+                        input.isPrePromptStartFailure?.(error) === true ||
+                        (ProviderAdapter.isTurnStartError(error) &&
+                          error.refusedBeforePrompt === true);
                       const [providerThread, latestItemOrdinal, openSubagents] = yield* Effect.all([
                         Ref.get(latestProviderThread),
                         Ref.get(latestTurnItemOrdinal),
@@ -3139,6 +3172,7 @@ export const layer: Layer.Layer<
                         openRunOwnedSubagents: openSubagents,
                         terminal: makeFailedTerminalEvent(failure, latestItemOrdinal + 1),
                         planFailureRecovery: input.planFailureRecovery,
+                        unstartedBeforePrompt,
                         failureItemPersisted: false,
                         refreshAfterTurn,
                       });

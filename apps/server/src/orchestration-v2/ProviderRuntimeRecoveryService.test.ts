@@ -35,6 +35,7 @@ import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
+import { hasConfirmedProviderStart } from "./QueuedRunOrder.ts";
 import { runAbortNextTurnNote } from "./RestartBackgroundNote.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1360,6 +1361,10 @@ it.effect.each([
       status: terminalized ? "cancelled" : resent ? "starting" : "queued",
       startedAt: scenario === "starting-steered" ? startedAt : null,
     });
+    if (scenario === "starting-steered") {
+      assert.isDefined(runEvent);
+      assert.isTrue(hasConfirmedProviderStart([runEvent.payload]));
+    }
     assert.isEmpty(command.effects);
     assert.deepEqual(
       written.map((effect) => effect.request),

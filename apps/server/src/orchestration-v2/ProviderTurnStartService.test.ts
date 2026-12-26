@@ -432,6 +432,7 @@ function makeLocalCommandHarness(input: {
       : {}),
     ...(input.manualContinuation ? { manualContinuationOfRunId: RunId.make("stopped-run") } : {}),
     ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
+    ...(input.restartRetry === "unconfirmed" ? { restartDeliveryUnconfirmed: true } : {}),
     ...(input.queueReleasedBy && { queueReleasedBy: input.queueReleasedBy }),
     ...(input.memoryAdmission === undefined ? {} : { memoryAdmission: input.memoryAdmission }),
     ...(input.queueReleasedForFailure
@@ -460,7 +461,7 @@ function makeLocalCommandHarness(input: {
     activeAttemptId: attemptId,
     status: "starting",
     requestedAt: now,
-    startedAt: null,
+    startedAt: input.steeringRestart ? now : null,
     completedAt: null,
     checkpointId: null,
     contextHandoffId: null,
@@ -5104,6 +5105,7 @@ effectIt.effect.each([
 
       yield* harness.start;
 
+      expect(harness.projection().runs.at(-1)?.restartDeliveryUnconfirmed).toBeUndefined();
       expect(harness.startTurn.mock.calls.map(([turn]) => turn.message.text)).toEqual([
         withInlineContext(note, "Rebase onto main"),
       ]);
@@ -7444,10 +7446,30 @@ effectIt.effect.each([
     code: "authentication_failed",
     failureClass: "provider_error",
   },
-])("classifies a fresh Codex turn/start rejection ($label)", (test) =>
+  {
+    label: "retry after an unconfirmed restart",
+    restartRetry: "unconfirmed" as const,
+    message: "workspace routing discovery failed",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+    failureClass: "transport_error",
+  },
+  {
+    label: "steer after a delivered prompt",
+    steeringRestart: true,
+    message: "workspace routing discovery failed",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+    failureClass: "transport_error",
+  },
+])("classifies a Codex turn/start rejection ($label)", (test) =>
   Effect.gen(function* () {
     const prompt = "Keep the original prompt.";
-    const harness = makeLocalCommandHarness({ text: prompt, nativeTurn: true });
+    const harness = makeLocalCommandHarness({
+      text: prompt,
+      nativeTurn: true,
+      ...(test.steeringRestart ? { steeringRestart: true } : {}),
+      ...(test.restartRetry ? { restartRetry: test.restartRetry } : {}),
+    });
+    const previousStart = test.steeringRestart ? harness.projection().updatedAt : null;
     const rejection = CodexAppServerRequestError.fromProtocolError(
       { code: -32603, message: test.message },
       "turn/start",
@@ -7495,8 +7517,16 @@ effectIt.effect.each([
     yield* harness.start;
     const projection = harness.projection();
     expect(projection.runs.at(-1)?.status).toBe("failed");
+    expect(projection.runs.at(-1)?.startedAt).toEqual(previousStart);
+    expect(projection.runs.at(-1)?.restartDeliveryUnconfirmed).toBe(
+      test.restartRetry ? true : undefined,
+    );
     expect(startTurn).toHaveBeenCalledExactlyOnceWith(
-      expect.objectContaining({ message: expect.objectContaining({ text: prompt }) }),
+      expect.objectContaining({
+        message: expect.objectContaining({
+          text: test.restartRetry ? withInlineContext(RESTART_RESEND_NOTE, prompt) : prompt,
+        }),
+      }),
     );
     const terminal = projection.turnItems.find((item) => item.type === "error");
     expect(terminal?.failure).toMatchObject({ class: test.failureClass, code: test.code });

@@ -51,6 +51,7 @@ import {
   supersededRun,
   toldBackgroundWork,
 } from "./RestartBackgroundNote.ts";
+import { hasConfirmedProviderStart } from "./QueuedRunOrder.ts";
 
 export const CONTINUE_PROMPT =
   "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it.";
@@ -247,7 +248,7 @@ export function restartRerunRun(
   );
   if (
     run === undefined ||
-    run.startedAt !== null ||
+    hasConfirmedProviderStart([run]) ||
     run.usageLimitContinuationOfRunId !== undefined ||
     !promptNeverDelivered(run, projection.providerTurns) ||
     projection.thread.providerInstanceId !== run.providerInstanceId
