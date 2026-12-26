@@ -251,18 +251,42 @@ function boundDynamicValue(value: unknown): unknown {
     : truncateDetail(json, MAX_ON_DEMAND_BYTES);
 }
 
+function fitTruncatedTextBlock(
+  source: string,
+  markers: ReadonlyArray<{ readonly type: "image"; readonly mimeType: string }>,
+): string {
+  const envelopeBytes = (text: string) =>
+    Buffer.byteLength(JSON.stringify([{ type: "text", text }, ...markers]), "utf8");
+  if (envelopeBytes(source) <= MAX_ON_DEMAND_BYTES) return source;
+  // JSON escaping can expand quotes or control chars, so binary-search a raw UTF-8 budget.
+  let low = TRUNCATION_MARKER_BYTES;
+  let high = Math.min(MAX_ON_DEMAND_BYTES, Buffer.byteLength(source, "utf8")) - 1;
+  let best = TRANSPORT_TRUNCATION_MARKER;
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidate = truncateDetail(source, mid) ?? "";
+    if (envelopeBytes(candidate) <= MAX_ON_DEMAND_BYTES) {
+      best = candidate;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+  return best;
+}
+
+function boundOmittedToolResult(omitted: unknown, bounded: unknown): unknown {
+  if (typeof bounded !== "string" || typeof omitted === "string") return bounded;
+  const images = toolOutputImages(omitted);
+  if (images.length === 0) return bounded;
+  const markers = images.map((image) => ({ type: "image" as const, mimeType: image.mimeType }));
+  return [{ type: "text", text: fitTruncatedTextBlock(bounded, markers) }, ...markers];
+}
+
 /** Preserve ordered image markers in truncated output so clients can load images by index. */
 function boundToolResult(output: unknown): unknown {
   const omitted = omitToolOutputImageData(output);
-  const bounded = boundDynamicValue(omitted);
-  if (typeof bounded !== "string" || typeof omitted === "string") return bounded;
-  const images = toolOutputImages(omitted);
-  return images.length === 0
-    ? bounded
-    : [
-        { type: "text", text: bounded },
-        ...images.map((image) => ({ type: "image", mimeType: image.mimeType })),
-      ];
+  return boundOmittedToolResult(omitted, boundDynamicValue(omitted));
 }
 
 /** Retention stores the wire shape, so a stored omission marker means the full output is gone. */
@@ -311,20 +335,18 @@ export function classifyMcpAppToolOutput(
     return { kind: "keep", app, result: output.result };
   }
   const omitted = omitToolOutputImageData(output.result);
-  if (boundDynamicValue(omitted) === omitted) {
+  const bounded = boundDynamicValue(omitted);
+  if (bounded === omitted) {
     return { kind: "omitted", app, result: omitted };
   }
-  return { kind: "oversized", app, result: output.result };
+  return { kind: "oversized", app, result: boundOmittedToolResult(omitted, bounded) };
 }
 
 function boundToolOutput(output: unknown): unknown {
   const mcp = classifyMcpAppToolOutput(output);
   if (mcp === null) return boundToolResult(output);
   // The app receives this result, so its image data stays unless it is too large to send.
-  return {
-    [MCP_APP_OUTPUT_KEY]: mcp.app,
-    result: mcp.kind === "oversized" ? boundToolResult(mcp.result) : mcp.result,
-  };
+  return { [MCP_APP_OUTPUT_KEY]: mcp.app, result: mcp.result };
 }
 
 export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {

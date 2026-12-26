@@ -1,4 +1,5 @@
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   readToolOutputImage,
@@ -116,12 +117,10 @@ export function stripUnservedToolOutputImageBytes(
   const mcp = classifyMcpAppToolOutput(item.output);
   if (mcp !== null) {
     if (mcp.kind === "keep") return item;
-    if (mcp.kind === "omitted") {
-      return {
-        ...item,
-        output: { ...(item.output as UnknownRecord), result: mcp.result },
-      };
-    }
+    return {
+      ...item,
+      output: { [MCP_APP_OUTPUT_KEY]: mcp.app, result: mcp.result },
+    };
   }
   const output = strip(
     item.output,

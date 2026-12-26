@@ -410,14 +410,46 @@ describe("stripUnservedToolOutputImageBytes", () => {
       expect(turnItemDetailResult(pass2)).toEqual(detailBefore);
     }
 
-    // At 262,145 bytes (1 byte over MAX_ON_DEMAND_BYTES), delivery already truncates the result,
-    // so both unserved image payloads strip cleanly and a second pass is a no-op.
+    // At 262,145 bytes (1 byte over MAX_ON_DEMAND_BYTES), delivery truncates the result;
+    // ingest uses the same canonical bounded result so detail output stays identical across passes.
     const overLimit = makeBoundaryItem(262_145);
+    const overDetailBefore = turnItemDetailResult(overLimit);
     const overPass1 = stripUnservedToolOutputImageBytes(overLimit);
     const overPass2 = stripUnservedToolOutputImageBytes(overPass1);
     expect(overPass1).not.toBe(overLimit);
     expect(overPass2).toBe(overPass1);
     expect(JSON.stringify(overPass1)).not.toContain(primaryBase64);
-    expect(JSON.stringify(overPass1)).not.toContain(thumbBase64);
+    expect(turnItemDetailResult(overPass1)).toEqual(overDetailBefore);
+    expect(turnItemDetailResult(overPass2)).toEqual(overDetailBefore);
+
+    // Oversized MCP App outputs with JSON-escaped quotes and multiple image markers stay within
+    // MAX_ON_DEMAND_BYTES and preserve detail equality across passes.
+    const escapedOversized = toolItem(
+      {
+        [MCP_APP_OUTPUT_KEY]: app,
+        result: {
+          content: [
+            { type: "image", mimeType: "image/png", data: primaryBase64 },
+            { type: "image", mimeType: "image/jpeg", data: primaryBase64 },
+          ],
+          structuredContent: {
+            quoted: '"'.repeat(200_000),
+          },
+        },
+      },
+      "charts.render",
+    );
+    const escapedDetailBefore = turnItemDetailResult(escapedOversized);
+    const escapedPass1 = stripUnservedToolOutputImageBytes(escapedOversized);
+    const escapedPass2 = stripUnservedToolOutputImageBytes(escapedPass1);
+    const escapedResult = (outputOf(escapedPass1) as { readonly result: unknown }).result;
+    expect(escapedPass1).not.toBe(escapedOversized);
+    expect(escapedPass2).toBe(escapedPass1);
+    expect(Buffer.byteLength(JSON.stringify(escapedResult), "utf8")).toBeLessThanOrEqual(
+      256 * 1024,
+    );
+    expect(JSON.stringify(escapedPass1)).not.toContain(primaryBase64);
+    expect(turnItemDetailResult(escapedPass1)).toEqual(escapedDetailBefore);
+    expect(turnItemDetailResult(escapedPass2)).toEqual(escapedDetailBefore);
   });
 });

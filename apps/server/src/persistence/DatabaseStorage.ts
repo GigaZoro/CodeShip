@@ -165,10 +165,7 @@ const make = Effect.gen(function* () {
     };
   });
   // Deduplicates the 7-day disk exhaustion and disk-check failure warnings across per-minute status publishes.
-  let lastGrowthWarning: {
-    readonly warnedAtNanos: bigint;
-    readonly dailyGrowthBytes: number;
-  } | null = null;
+  let lastGrowthWarningAtNanos: bigint | null = null;
   let lastDiskCheckFailureAtNanos: bigint | null = null;
   const publishStatus = Effect.gen(function* () {
     if (!doctorTargetsThisDatabase) return;
@@ -207,11 +204,10 @@ const make = Effect.gen(function* () {
         const freeBytes = freeResult.success;
         if (growth * GROWTH_WARNING_HORIZON_DAYS >= freeBytes) {
           const shouldWarn =
-            lastGrowthWarning === null ||
-            lastGrowthWarning.dailyGrowthBytes !== growth ||
-            nowNanos - lastGrowthWarning.warnedAtNanos >= SIZE_SAMPLE_INTERVAL_NANOS;
+            lastGrowthWarningAtNanos === null ||
+            nowNanos - lastGrowthWarningAtNanos >= SIZE_SAMPLE_INTERVAL_NANOS;
           if (shouldWarn) {
-            lastGrowthWarning = { warnedAtNanos: nowNanos, dailyGrowthBytes: growth };
+            lastGrowthWarningAtNanos = nowNanos;
             yield* Effect.logWarning(
               "Database growth could exhaust free disk space within 7 days",
               {
@@ -224,11 +220,11 @@ const make = Effect.gen(function* () {
             );
           }
         } else {
-          lastGrowthWarning = null;
+          lastGrowthWarningAtNanos = null;
         }
       }
     } else {
-      lastGrowthWarning = null;
+      lastGrowthWarningAtNanos = null;
       lastDiskCheckFailureAtNanos = null;
     }
     // Every set reaches each open Storage page; most passes change nothing.

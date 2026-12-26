@@ -476,14 +476,14 @@ it.effect("warns once per day when seven days of database growth would fill the 
       SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
     `;
     const bytes = layout!.bytes;
-    // Two samples one day apart showing 2 GiB/day growth.
+    // Two samples one day apart showing 2 GiB/day growth, with the next daily sample due in 2 min.
     yield* sql`
       INSERT INTO database_size_samples (sampled_at, database_bytes)
-      VALUES (${startupTime - 1.5 * day}, ${bytes - 2 * gib}),
-             (${startupTime - 0.5 * day}, ${bytes})
+      VALUES (${startupTime - 2 * day + 2 * minute}, ${bytes - 3 * gib}),
+             (${startupTime - day + 2 * minute}, ${bytes - 1 * gib})
     `;
 
-    let freeBytes = 10 * gib; // 5 days remaining (< 7 days)
+    let freeBytes = 8 * gib; // 4 days remaining (< 7 days)
     const warnings: Array<Record<string, unknown>> = [];
     const captureLogger = Logger.make(({ message }) => {
       if (
@@ -504,20 +504,38 @@ it.effect("warns once per day when seven days of database growth would fill the 
       );
       assert.lengthOf(warnings, 1);
       assert.equal(warnings[0]?.dailyGrowthBytes, 2 * gib);
-      assert.equal(warnings[0]?.freeDiskBytes, 10 * gib);
+      assert.equal(warnings[0]?.freeDiskBytes, 8 * gib);
 
-      // Per-minute status publishes do not repeat the same warning.
+      // Crossing the daily sample boundary changes dailyGrowthBytes (2 GiB/day -> ~1.5 GiB/day)
+      // while still projected to exhaust disk within 7 days; cooldown must not re-warn early.
       yield* TestClock.adjust(2 * minute);
+      const afterSample = yield* storage.status.pipe(
+        Stream.filter((status) => status !== null),
+        Stream.runHead,
+      );
+      const updatedGrowth = Option.getOrThrow(afterSample).dailyGrowthBytes;
+      assert.isNotNull(updatedGrowth);
+      assert.notEqual(updatedGrowth, 2 * gib);
+      assert.isAtLeast(updatedGrowth! * 7, freeBytes);
       assert.lengthOf(warnings, 1);
+
+      // Still inside the 24-hour monotonic cooldown window.
+      yield* TestClock.adjust(day - 3 * minute);
+      assert.lengthOf(warnings, 1);
+
+      // Once 24 monotonic hours elapse during a continuous breach, warn again with the new rate.
+      yield* TestClock.adjust(minute);
+      assert.lengthOf(warnings, 2);
+      assert.equal(warnings[1]?.dailyGrowthBytes, updatedGrowth);
 
       // Freeing disk above the 7-day horizon clears the warning latch; dipping back warns again.
       freeBytes = 30 * gib;
       yield* TestClock.adjust(minute);
-      assert.lengthOf(warnings, 1);
-      freeBytes = 8 * gib;
-      yield* TestClock.adjust(minute);
       assert.lengthOf(warnings, 2);
-      assert.equal(warnings[1]?.freeDiskBytes, 8 * gib);
+      freeBytes = 6 * gib;
+      yield* TestClock.adjust(minute);
+      assert.lengthOf(warnings, 3);
+      assert.equal(warnings[2]?.freeDiskBytes, 6 * gib);
     }).pipe(
       Effect.provide(
         growthLayer.pipe(
