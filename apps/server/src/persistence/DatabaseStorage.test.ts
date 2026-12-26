@@ -57,10 +57,10 @@ it.effect("a new database returns freed pages online without losing data", () =>
     yield* sql`CREATE TABLE retained (value TEXT)`;
     yield* sql`INSERT INTO retained VALUES ('keep')`;
     yield* sql`CREATE TABLE discarded (value BLOB)`;
-    yield* sql`INSERT INTO discarded VALUES (zeroblob(6291456))`;
+    yield* sql`INSERT INTO discarded VALUES (zeroblob(20971520))`;
     yield* sql`DROP TABLE discarded`;
     const before = yield* freePages;
-    assert.isAbove(before, 1024);
+    assert.isAbove(before, 4096);
     const spans: Array<Tracer.NativeSpan> = [];
     const tracer = Tracer.make({
       span(options) {
@@ -70,13 +70,13 @@ it.effect("a new database returns freed pages online without losing data", () =>
       },
     });
     yield* storage.reclaim.pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
-    assert.equal(before - (yield* freePages), 1024);
+    assert.equal(before - (yield* freePages), 4096);
     assert.lengthOf(spans, 1);
     assert.deepEqual(
       spans.map((span) => span.name),
       ["DatabaseStorage.reclaim"],
     );
-    assert.equal(spans[0]?.attributes.get("db.reclaimed_pages"), 1024);
+    assert.equal(spans[0]?.attributes.get("db.reclaimed_pages"), 4096);
     yield* storage.reclaim;
     assert.equal(yield* freePages, 0);
     assert.deepEqual(yield* sql`SELECT value FROM retained`, [{ value: "keep" }]);
@@ -464,4 +464,154 @@ it.effect(
       assert.notInclude(spans, "DatabaseStorage.readFragmentedBytes");
       assert.isTrue(skippedLog.fragmentationScanSkipped);
     }).pipe(Effect.provide(testConfig.pipe(Layer.provideMerge(NodeServices.layer)))),
+);
+
+it.effect("warns once per day when seven days of database growth would fill the volume", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(startupTime);
+    const sql = yield* SqlClient.SqlClient;
+    const day = 24 * 60 * minute;
+    const gib = 1024 ** 3;
+    const [layout] = yield* sql<{ readonly bytes: number }>`
+      SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
+    `;
+    const bytes = layout!.bytes;
+    // Two samples one day apart showing 2 GiB/day growth.
+    yield* sql`
+      INSERT INTO database_size_samples (sampled_at, database_bytes)
+      VALUES (${startupTime - 1.5 * day}, ${bytes - 2 * gib}),
+             (${startupTime - 0.5 * day}, ${bytes})
+    `;
+
+    let freeBytes = 10 * gib; // 5 days remaining (< 7 days)
+    const warnings: Array<Record<string, unknown>> = [];
+    const captureLogger = Logger.make(({ message }) => {
+      if (
+        Array.isArray(message) &&
+        message[0] === "Database growth could exhaust free disk space within 7 days" &&
+        typeof message[1] === "object" &&
+        message[1] !== null
+      ) {
+        warnings.push(message[1] as Record<string, unknown>);
+      }
+    });
+
+    yield* Effect.gen(function* () {
+      const storage = yield* DatabaseStorage.DatabaseStorage;
+      yield* storage.status.pipe(
+        Stream.filter((status) => status !== null),
+        Stream.runHead,
+      );
+      assert.lengthOf(warnings, 1);
+      assert.equal(warnings[0]?.dailyGrowthBytes, 2 * gib);
+      assert.equal(warnings[0]?.freeDiskBytes, 10 * gib);
+
+      // Per-minute status publishes do not repeat the same warning.
+      yield* TestClock.adjust(2 * minute);
+      assert.lengthOf(warnings, 1);
+
+      // Freeing disk above the 7-day horizon clears the warning latch; dipping back warns again.
+      freeBytes = 30 * gib;
+      yield* TestClock.adjust(minute);
+      assert.lengthOf(warnings, 1);
+      freeBytes = 8 * gib;
+      yield* TestClock.adjust(minute);
+      assert.lengthOf(warnings, 2);
+      assert.equal(warnings[1]?.freeDiskBytes, 8 * gib);
+    }).pipe(
+      Effect.provide(
+        growthLayer.pipe(
+          Layer.provide(Logger.layer([captureLogger], { mergeWithExisting: false })),
+        ),
+      ),
+      Effect.provideService(DatabaseStorage.FreeDiskBytes, () => Effect.sync(() => freeBytes)),
+    );
+  }).pipe(
+    Effect.provide(
+      Layer.mergeAll(Sqlite.layerMemory, testConfig).pipe(Layer.provideMerge(NodeServices.layer)),
+    ),
+  ),
+);
+
+it.effect(
+  "warns when disk free-space monitoring fails, keeps publishing status, and recovers",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startupTime);
+      const sql = yield* SqlClient.SqlClient;
+      const day = 24 * 60 * minute;
+      const gib = 1024 ** 3;
+      const [layout] = yield* sql<{ readonly bytes: number }>`
+      SELECT page_count * page_size AS bytes FROM pragma_page_count, pragma_page_size
+    `;
+      const bytes = layout!.bytes;
+      yield* sql`
+      INSERT INTO database_size_samples (sampled_at, database_bytes)
+      VALUES (${startupTime - 1.5 * day}, ${bytes - 2 * gib}),
+             (${startupTime - 0.5 * day}, ${bytes})
+    `;
+
+      let probeState: { readonly ok: false } | { readonly ok: true; readonly freeBytes: number } = {
+        ok: false,
+      };
+      const failureWarnings: Array<Record<string, unknown>> = [];
+      const exhaustionWarnings: Array<Record<string, unknown>> = [];
+      const captureLogger = Logger.make(({ message }) => {
+        if (!Array.isArray(message) || typeof message[1] !== "object" || message[1] === null)
+          return;
+        if (
+          message[0] ===
+          "Database disk free-space check failed; growth exhaustion alert unavailable"
+        ) {
+          failureWarnings.push(message[1] as Record<string, unknown>);
+        } else if (message[0] === "Database growth could exhaust free disk space within 7 days") {
+          exhaustionWarnings.push(message[1] as Record<string, unknown>);
+        }
+      });
+
+      yield* Effect.gen(function* () {
+        const storage = yield* DatabaseStorage.DatabaseStorage;
+        const status = yield* storage.status.pipe(
+          Stream.filter((entry) => entry !== null),
+          Stream.runHead,
+        );
+        assert.equal(Option.getOrThrow(status).dailyGrowthBytes, 2 * gib);
+        assert.lengthOf(failureWarnings, 1);
+        assert.lengthOf(exhaustionWarnings, 0);
+
+        // Deduplicated across per-minute publishes while the failure persists.
+        yield* TestClock.adjust(2 * minute);
+        assert.lengthOf(failureWarnings, 1);
+
+        // Recovery clears the failure latch and immediately triggers exhaustion detection.
+        probeState = { ok: true, freeBytes: 8 * gib };
+        yield* TestClock.adjust(minute);
+        assert.lengthOf(exhaustionWarnings, 1);
+
+        // A subsequent monitoring failure warns again.
+        probeState = { ok: false };
+        yield* TestClock.adjust(minute);
+        assert.lengthOf(failureWarnings, 2);
+      }).pipe(
+        Effect.provide(
+          growthLayer.pipe(
+            Layer.provide(Logger.layer([captureLogger], { mergeWithExisting: false })),
+          ),
+        ),
+        Effect.provideService(DatabaseStorage.FreeDiskBytes, (directory) =>
+          probeState.ok
+            ? Effect.succeed(probeState.freeBytes)
+            : Effect.fail(
+                new DatabaseMaintenance.DiskSpaceCheckError({
+                  path: directory,
+                  cause: new Error("EACCES"),
+                }),
+              ),
+        ),
+      );
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(Sqlite.layerMemory, testConfig).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
 );

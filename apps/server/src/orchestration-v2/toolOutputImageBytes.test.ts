@@ -1,5 +1,6 @@
 import { NodeId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
 import {
   MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH,
   MAX_TOOL_OUTPUT_IMAGES,
@@ -8,6 +9,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
+import { turnItemDetailResult } from "./WireProjection.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 
 const PNG_BYTES = 3_000;
@@ -33,7 +35,10 @@ const itemBase = {
   updatedAt: now,
 } as const;
 
-function toolItem(output: unknown, toolName = "Read"): OrchestrationV2TurnItem {
+function toolItem(
+  output: unknown,
+  toolName = "Read",
+): Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }> {
   return {
     ...itemBase,
     type: "dynamic_tool",
@@ -100,6 +105,110 @@ describe("stripUnservedToolOutputImageBytes", () => {
     expect(outputOf(stripUnservedToolOutputImageBytes(item))).toEqual({
       content: [{ text: { text: "captured" } }, { image: { sizeBytes: PNG_BYTES } }],
     });
+  });
+
+  it("strips image blocks on items with viewedImagePath even in served content positions", () => {
+    const wrappedRead: OrchestrationV2TurnItem = {
+      ...toolItem({
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/png", data: PNG_BASE64 },
+          },
+        ],
+        structuredContent: {
+          type: "image",
+          file: {
+            base64: PNG_BASE64,
+            type: "image/png",
+            originalSize: PNG_BYTES,
+          },
+        },
+      }),
+      viewedImagePath: "/tmp/shot.png",
+    };
+
+    const strippedWrapped = stripUnservedToolOutputImageBytes(wrappedRead);
+    expect(outputOf(strippedWrapped)).toEqual({
+      content: [
+        {
+          type: "image",
+          source: { type: "base64", media_type: "image/png", sizeBytes: PNG_BYTES },
+        },
+      ],
+      structuredContent: {
+        type: "image",
+        file: {
+          type: "image/png",
+          originalSize: PNG_BYTES,
+          sizeBytes: PNG_BYTES,
+        },
+      },
+    });
+    expect(JSON.stringify(strippedWrapped).includes(PNG_BASE64)).toBe(false);
+
+    const bareArrayRead: OrchestrationV2TurnItem = {
+      ...toolItem([
+        {
+          type: "image",
+          source: { type: "base64", media_type: "image/jpeg", data: PADDED_BASE64 },
+        },
+      ]),
+      viewedImagePath: "/tmp/shot.jpg",
+    };
+
+    expect(outputOf(stripUnservedToolOutputImageBytes(bareArrayRead))).toEqual([
+      {
+        type: "image",
+        source: { type: "base64", media_type: "image/jpeg", sizeBytes: PNG_BYTES + 1 },
+      },
+    ]);
+  });
+
+  it("preserves MCP App image data within the detail limit and strips oversized MCP App images", () => {
+    const smallChartBase64 = Buffer.alloc(68, 4).toString("base64");
+    const appRef = {
+      attachmentId: "app-html",
+      server: "repro",
+      tool: "chart",
+      resourceUri: "ui://repro/chart",
+    };
+    const smallMcpApp = toolItem(
+      {
+        t3McpApp: appRef,
+        result: {
+          content: [
+            { type: "text", text: "chart" },
+            { type: "image", mimeType: "image/png", data: smallChartBase64 },
+          ],
+        },
+      },
+      "mcp__repro__chart",
+    );
+
+    expect(stripUnservedToolOutputImageBytes(smallMcpApp)).toBe(smallMcpApp);
+
+    // Exceeds WireProjection's 256 KiB MAX_ON_DEMAND_BYTES limit so the app host never gets raw bytes.
+    const hugeChartBase64 = Buffer.alloc(220_000, 6).toString("base64");
+    const hugeMcpApp = toolItem(
+      {
+        t3McpApp: appRef,
+        result: {
+          content: [{ type: "image", mimeType: "image/png", data: hugeChartBase64 }],
+        },
+      },
+      "mcp__repro__chart",
+    );
+
+    const strippedHuge = stripUnservedToolOutputImageBytes(hugeMcpApp);
+    expect(outputOf(strippedHuge)).toEqual({
+      t3McpApp: appRef,
+      result: {
+        content: [{ type: "image", mimeType: "image/png" }],
+      },
+    });
+    expect(turnItemDetailResult(strippedHuge)).toEqual(turnItemDetailResult(hugeMcpApp));
+    expect(stripUnservedToolOutputImageBytes(strippedHuge)).toBe(strippedHuge);
   });
 
   it("keeps the screenshots a tool-output-image asset serves", () => {
@@ -212,5 +321,103 @@ describe("stripUnservedToolOutputImageBytes", () => {
 
     expect(outputOf(item)).toEqual(snapshot);
     expect(stripped.result[0]).toBe(untouched);
+  });
+
+  it("preserves surviving structuredContent thumbnail in partially bounded MCP App results while stripping omitted primary image", () => {
+    const primaryBase64 = Buffer.alloc(220_000, 3).toString("base64"); // ~293 KB base64 (> 256 KiB MAX_ON_DEMAND_BYTES)
+    const thumbBase64 = Buffer.alloc(68, 5).toString("base64");
+    const app = {
+      attachmentId: "att-charts-render",
+      server: "charts",
+      tool: "render",
+      resourceUri: "ui://charts/render",
+    };
+    const item = toolItem(
+      {
+        [MCP_APP_OUTPUT_KEY]: app,
+        result: {
+          content: [{ type: "image", mimeType: "image/png", data: primaryBase64 }],
+          structuredContent: {
+            thumbnail: { type: "image", mimeType: "image/png", data: thumbBase64 },
+          },
+        },
+      },
+      "charts.render",
+    );
+
+    const detailBefore = turnItemDetailResult(item);
+    expect(JSON.stringify(detailBefore)).toContain(thumbBase64);
+    expect(JSON.stringify(detailBefore)).not.toContain(primaryBase64);
+
+    const stripped = stripUnservedToolOutputImageBytes(item);
+    expect(stripped).not.toBe(item);
+    expect(JSON.stringify(stripped)).not.toContain(primaryBase64);
+    expect(JSON.stringify(stripped)).toContain(thumbBase64);
+    expect(turnItemDetailResult(stripped)).toEqual(detailBefore);
+    expect(stripUnservedToolOutputImageBytes(stripped)).toBe(stripped);
+  });
+
+  it("remains idempotent and preserves full detail equality across two passes at MAX_ON_DEMAND_BYTES boundaries", () => {
+    const primaryBase64 = Buffer.alloc(220_000, 3).toString("base64");
+    const thumbBase64 = Buffer.alloc(68, 5).toString("base64");
+    const app = {
+      attachmentId: "att-charts-boundary",
+      server: "charts",
+      tool: "render",
+      resourceUri: "ui://charts/render",
+    };
+    const makeBoundaryItem = (targetOmittedBytes: number) => {
+      const emptyOmitted = {
+        content: [{ type: "image", mimeType: "image/png" }],
+        structuredContent: {
+          thumbnail: { type: "image", mimeType: "image/png", data: thumbBase64 },
+          pad: "",
+        },
+      };
+      const padLength =
+        targetOmittedBytes - Buffer.byteLength(JSON.stringify(emptyOmitted), "utf8");
+      return toolItem(
+        {
+          [MCP_APP_OUTPUT_KEY]: app,
+          result: {
+            content: [{ type: "image", mimeType: "image/png", data: primaryBase64 }],
+            structuredContent: {
+              thumbnail: { type: "image", mimeType: "image/png", data: thumbBase64 },
+              pad: "x".repeat(padLength),
+            },
+          },
+        },
+        "charts.render",
+      );
+    };
+
+    // At 262,143 and 262,144 bytes (MAX_ON_DEMAND_BYTES), canonical omission adds zero bytes so
+    // detail delivery and a second stripping pass both keep the structuredContent thumbnail intact.
+    for (const boundaryBytes of [262_143, 262_144]) {
+      const item = makeBoundaryItem(boundaryBytes);
+      const detailBefore = turnItemDetailResult(item);
+      expect(JSON.stringify(detailBefore)).toContain(thumbBase64);
+      expect(JSON.stringify(detailBefore)).not.toContain(primaryBase64);
+
+      const pass1 = stripUnservedToolOutputImageBytes(item);
+      const pass2 = stripUnservedToolOutputImageBytes(pass1);
+
+      expect(pass1).not.toBe(item);
+      expect(pass2).toBe(pass1);
+      expect(JSON.stringify(pass1)).not.toContain(primaryBase64);
+      expect(JSON.stringify(pass1)).toContain(thumbBase64);
+      expect(turnItemDetailResult(pass1)).toEqual(detailBefore);
+      expect(turnItemDetailResult(pass2)).toEqual(detailBefore);
+    }
+
+    // At 262,145 bytes (1 byte over MAX_ON_DEMAND_BYTES), delivery already truncates the result,
+    // so both unserved image payloads strip cleanly and a second pass is a no-op.
+    const overLimit = makeBoundaryItem(262_145);
+    const overPass1 = stripUnservedToolOutputImageBytes(overLimit);
+    const overPass2 = stripUnservedToolOutputImageBytes(overPass1);
+    expect(overPass1).not.toBe(overLimit);
+    expect(overPass2).toBe(overPass1);
+    expect(JSON.stringify(overPass1)).not.toContain(primaryBase64);
+    expect(JSON.stringify(overPass1)).not.toContain(thumbBase64);
   });
 });

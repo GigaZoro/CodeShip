@@ -16,7 +16,11 @@ import {
   dedupeSubagentBodies,
   dedupeTurnItemBodies,
 } from "@t3tools/shared/orchestrationV2DedupedBodies";
-import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
+import {
+  MCP_APP_OUTPUT_KEY,
+  readMcpAppReference,
+  type McpAppReference,
+} from "@t3tools/shared/mcpApp";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import {
   commandIndicatesFailure,
@@ -291,18 +295,35 @@ export function turnItemDetailResult(
     : { item: projectTurnItemForDetail(item) };
 }
 
-function boundToolOutput(output: unknown): unknown {
-  if (typeof output !== "object" || output === null || !("result" in output)) {
-    return boundToolResult(output);
-  }
+/** Classifies an MCP App tool output so ingest stripping matches on-demand delivery verbatim. */
+export function classifyMcpAppToolOutput(
+  output: unknown,
+):
+  | { readonly kind: "keep"; readonly app: McpAppReference; readonly result: unknown }
+  | { readonly kind: "omitted"; readonly app: McpAppReference; readonly result: unknown }
+  | { readonly kind: "oversized"; readonly app: McpAppReference; readonly result: unknown }
+  | null {
+  if (typeof output !== "object" || output === null || !("result" in output)) return null;
   const app =
     MCP_APP_OUTPUT_KEY in output ? readMcpAppReference(output[MCP_APP_OUTPUT_KEY]) : undefined;
-  if (app === undefined) return boundToolResult(output);
+  if (app === undefined) return null;
+  if (boundDynamicValue(output.result) === output.result) {
+    return { kind: "keep", app, result: output.result };
+  }
+  const omitted = omitToolOutputImageData(output.result);
+  if (boundDynamicValue(omitted) === omitted) {
+    return { kind: "omitted", app, result: omitted };
+  }
+  return { kind: "oversized", app, result: output.result };
+}
+
+function boundToolOutput(output: unknown): unknown {
+  const mcp = classifyMcpAppToolOutput(output);
+  if (mcp === null) return boundToolResult(output);
   // The app receives this result, so its image data stays unless it is too large to send.
-  const fits = boundDynamicValue(output.result) === output.result;
   return {
-    [MCP_APP_OUTPUT_KEY]: app,
-    result: fits ? output.result : boundToolResult(output.result),
+    [MCP_APP_OUTPUT_KEY]: mcp.app,
+    result: mcp.kind === "oversized" ? boundToolResult(mcp.result) : mcp.result,
   };
 }
 

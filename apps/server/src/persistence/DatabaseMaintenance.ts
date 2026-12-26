@@ -423,7 +423,7 @@ const sqliteTempDirectory = Effect.gen(function* () {
   return ".";
 });
 
-const freeBytes = (directory: string) =>
+export const freeDiskBytes = (directory: string) =>
   Effect.tryPromise({
     try: () => NodeFSP.statfs(directory),
     catch: (cause) => new DiskSpaceCheckError({ path: directory, cause }),
@@ -441,8 +441,8 @@ export const reclaimSpaceShortfall = Effect.fn("DatabaseMaintenance.reclaimSpace
     const tempDirectory = yield* sqliteTempDirectory;
     const copyBytes = Math.ceil(liveBytes * 1.1);
     const [databaseFree, tempFree, databaseDevice, tempDevice] = yield* Effect.all([
-      freeBytes(databaseDirectory),
-      freeBytes(tempDirectory),
+      freeDiskBytes(databaseDirectory),
+      freeDiskBytes(tempDirectory),
       fs.stat(databaseDirectory).pipe(Effect.map((info) => info.dev)),
       fs.stat(tempDirectory).pipe(Effect.map((info) => info.dev)),
     ]);

@@ -5,6 +5,8 @@ import {
   toolOutputImageBlocks,
 } from "@t3tools/shared/toolOutput";
 
+import { classifyMcpAppToolOutput } from "./WireProjection.ts";
+
 const IMAGE_MIME_KEYS = ["mimeType", "mime_type", "media_type", "type"] as const;
 const IMAGE_BODY_KEYS = new Set(["data", "blob", "base64"]);
 const MAX_DEPTH = 32;
@@ -44,10 +46,12 @@ function base64DecodedLength(encoded: string): number {
 
 interface StripContext {
   readonly output: unknown;
+  readonly serveBlocks: boolean;
   served: ReadonlyArray<unknown> | undefined;
 }
 
 function isServed(context: StripContext, record: UnknownRecord): boolean {
+  if (!context.serveBlocks) return false;
   context.served ??= toolOutputImageBlocks(context.output);
   if (!context.served.includes(record)) return false;
   const data = readToolOutputImage(record)?.data;
@@ -101,14 +105,33 @@ function strip(
   return next ?? record;
 }
 
-/** Image bytes are stored twice; retain only size-limited toolOutputImageBlocks that are served.
- * Read-file previews use viewedImagePath, and context handoffs skip tools. */
+/** Image bytes are stored twice; retain only size-limited toolOutputImageBlocks that are served
+ * and canonical MCP App results forwarded to the app host. Read-file previews use viewedImagePath. */
 export function stripUnservedToolOutputImageBytes(
   item: OrchestrationV2TurnItem,
 ): OrchestrationV2TurnItem {
   if (item.type !== "dynamic_tool" || typeof item.output !== "object" || item.output === null) {
     return item;
   }
-  const output = strip(item.output, undefined, { output: item.output, served: undefined }, 0);
+  const mcp = classifyMcpAppToolOutput(item.output);
+  if (mcp !== null) {
+    if (mcp.kind === "keep") return item;
+    if (mcp.kind === "omitted") {
+      return {
+        ...item,
+        output: { ...(item.output as UnknownRecord), result: mcp.result },
+      };
+    }
+  }
+  const output = strip(
+    item.output,
+    undefined,
+    {
+      output: item.output,
+      serveBlocks: item.viewedImagePath === undefined,
+      served: undefined,
+    },
+    0,
+  );
   return output === item.output ? item : { ...item, output };
 }
