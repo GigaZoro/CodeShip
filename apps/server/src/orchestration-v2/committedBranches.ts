@@ -244,30 +244,7 @@ export function makeCommittedBranchCheck({
       Effect.orElseSucceed(() => false),
     );
 
-  // As for a chat's own worktree, a pull request at the tip accounts for the branch: an open one
-  // ships it and a closed one set it aside on purpose.
-  const accountedFor = Effect.fnUntraced(
-    function* (folder: string, listing: Listing, branch: string, tip: string) {
-      if (!(yield* lacksWork(folder, listing, tip))) return true;
-      // The default branch may be behind its remote, so the work may have landed since.
-      if (
-        (yield* memo(fetches, folder, fetchDefaultBranch(folder, listing))) &&
-        !(yield* lacksWork(folder, listing, tip))
-      ) {
-        return true;
-      }
-      const pullRequest = yield* branchPullRequest(
-        { cwd: folder, branch },
-        { freshGitState: true },
-      );
-      if (pullRequest?.headSha !== tip) return false;
-      return pullRequest.state !== "merged" || pullRequest.baseRef === listing.defaultBranch;
-    },
-    Effect.orElseSucceed(() => false),
-  );
-
   const isOnRemote = Effect.fnUntraced(function* (folder: string, branch: string, tip: string) {
-    if (tipsOnRemote.has(tip)) return true;
     if (remoteLooks >= maxRemoteLooks) return false;
     remoteLooks += 1;
     const copy = yield* findRemoteCopy(driver, { cwd: folder, commit: tip, branch });
@@ -275,6 +252,36 @@ export function makeCommittedBranchCheck({
     tipsOnRemote.add(tip);
     return true;
   });
+
+  // As for a chat's own worktree, a pull request at the tip delivers the branch: an open one ships
+  // it and a closed one set it aside on purpose. null: nothing accounts for the tip.
+  const accountFor = Effect.fnUntraced(
+    function* (folder: string, listing: Listing, branch: string, tip: string) {
+      // Read here first, so landed work spends no look and is remembered for every later check.
+      const unlanded = yield* lacksWork(folder, listing, tip).pipe(
+        Effect.orElseSucceed(() => null),
+      );
+      if (unlanded === false) return "delivered" as const;
+      if (yield* isOnRemote(folder, branch, tip)) return "copied" as const;
+      if (unlanded === null) return null;
+      // The default branch may be behind its remote, so the work may have landed since.
+      if (
+        (yield* memo(fetches, folder, fetchDefaultBranch(folder, listing))) &&
+        !(yield* lacksWork(folder, listing, tip))
+      ) {
+        return "delivered" as const;
+      }
+      const pullRequest = yield* branchPullRequest(
+        { cwd: folder, branch },
+        { freshGitState: true },
+      );
+      if (pullRequest?.headSha !== tip) return null;
+      return pullRequest.state !== "merged" || pullRequest.baseRef === listing.defaultBranch
+        ? ("delivered" as const)
+        : null;
+    },
+    Effect.orElseSucceed(() => null),
+  );
 
   const findUnlanded: CommittedBranchCheck["findUnlanded"] = Effect.fnUntraced(function* ({
     branches,
@@ -299,15 +306,14 @@ export function makeCommittedBranchCheck({
       if (listing === null || listing === "failed") continue;
       for (const { branch, tip } of matches(listing, branches, kind)) {
         const key = `${folder}\0${tip}`;
-        if (accountedTips.has(key) || (yield* isOnRemote(folder, branch, tip))) continue;
-        if (yield* accountedFor(folder, listing, branch, tip)) {
-          accountedTips.add(key);
-          if (accountedTips.size > ACCOUNTED_TIPS_REMEMBERED) {
-            accountedTips.delete(accountedTips.values().next().value!);
-          }
-          continue;
+        if (accountedTips.has(key) || tipsOnRemote.has(tip)) continue;
+        const account = yield* accountFor(folder, listing, branch, tip);
+        if (account === null) return { folder, branch, tip };
+        if (account === "copied") continue;
+        accountedTips.add(key);
+        if (accountedTips.size > ACCOUNTED_TIPS_REMEMBERED) {
+          accountedTips.delete(accountedTips.values().next().value!);
         }
-        return { folder, branch, tip };
       }
     }
     return deferred ? "deferred" : null;

@@ -436,13 +436,27 @@ it.layer(layer)("makeCommittedBranchCheck", (it) => {
       ),
     );
 
+    it.effect("spends no look on a landed branch and remembers only that one", () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { cwd, git, commit, tip, find } = yield* twoBranches;
+          yield* commit("main moved on");
+          yield* git(["-c", "user.email=t@t", "-c", "user.name=t", "cherry-pick", tip]);
+          yield* git(["push", "origin", "main", "second"]);
+          const accountedTips = new Set<string>();
+          assert.equal(yield* find(1, accountedTips), null);
+          assert.deepEqual([...accountedTips], [`${cwd}\0${tip}`]);
+        }),
+      ),
+    );
+
     it.effect("looks for each commit once, up to its cap", () =>
       Effect.scoped(
         Effect.gen(function* () {
           const { cwd, git, secondTip, find } = yield* twoBranches;
           yield* git(["push", "origin", "feature", "second"]);
-          // One listing, then per commit: the remotes, its tracking refs and the remote's answer.
-          assert.isFalse(yield* exceedsGitSpawns(find(8), 1 + 2 * 3));
+          // One listing, then per commit: cherry, the remotes, its tracking refs and the remote.
+          assert.isFalse(yield* exceedsGitSpawns(find(8), 1 + 2 * 4));
           assert.deepEqual(yield* find(1), { folder: cwd, branch: "second", tip: secondTip });
         }),
       ),
