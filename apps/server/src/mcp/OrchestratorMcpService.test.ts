@@ -8807,6 +8807,63 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
+    it.effect("creates, lists and resets a passive schedule without losing intent on edits", () =>
+      Effect.gen(function* () {
+        const callerId = ThreadId.make("thread:scheduled-intent");
+        const caller = idleThreadProjection({ ...liveThreadShell(callerId), projectId });
+        const stored = yield* Ref.make(existing);
+        const saved = yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(
+            service(
+              masterRepository,
+              saved,
+              [],
+              {
+                getThreadRecords: () => Effect.succeed(caller),
+              },
+              {
+                list: () => Ref.get(stored).pipe(Effect.map((task) => ({ tasks: [task] }))),
+                upsert: (input) =>
+                  Ref.updateAndGet(stored, (task) =>
+                    input.intent === undefined
+                      ? task
+                      : { ...task, intent: input.intent, threadId: input.threadId ?? null },
+                  ).pipe(Effect.map((task) => ({ task }))),
+              },
+            ),
+          ),
+        );
+        const fromChat: McpInvocationScope = {
+          ...client,
+          thread: {
+            threadId: callerId,
+            providerSessionId: "provider:scheduled-intent",
+            providerInstanceId: caller.thread.providerInstanceId,
+          },
+          client: undefined,
+        };
+        const created = yield* mcp.scheduleTask(fromChat, {
+          projectId,
+          prompt: "Measure build times",
+          schedule,
+          intent: "research",
+        });
+        assert.isNull(created.boundThreadId);
+        const scheduledTaskId = created.scheduledTaskId;
+        yield* mcp.updateScheduledTask(client, { scheduledTaskId, title: "Timings" });
+        const listed = yield* mcp.listScheduledTasks(client, { projectId });
+        const reset = yield* mcp.updateScheduledTask(client, {
+          scheduledTaskId,
+          intent: "implementation",
+        });
+        assert.deepEqual(
+          [created.intent, listed.tasks[0]?.intent, reset.intent],
+          ["research", "research", "implementation"],
+        );
+      }),
+    );
+
     it.effect("saves a group, keeps it when an update leaves it out, and clears it on null", () =>
       Effect.gen(function* () {
         const stored = yield* Ref.make(existing);

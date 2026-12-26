@@ -42,7 +42,7 @@ import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
-import { isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
+import { intentOfThread, isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { repoCapQueueHeldMessage } from "../../../orchestration-v2/Orchestrator.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
@@ -93,14 +93,6 @@ const topOfPinnedRunKey = Effect.fn("mcp.topOfPinnedRunKey")(function* (
   const pinnedKeys = index.flatMap((entry) => (entry.pinnedAt == null ? [] : [entry.pinOrderKey]));
   return topOfPinnedRunOrderKey(pinnedKeys) ?? undefined;
 });
-
-const intentOfThread = (
-  thread: Pick<OrchestrationV2AppThread, "tags" | "reviewAssignment" | "interactionMode">,
-): ThreadIntent =>
-  thread.reviewAssignment !== undefined
-    ? "review"
-    : ((thread.tags ?? []).map(passiveIntentOfTag).find((intent) => intent !== undefined) ??
-      (thread.interactionMode === "plan" ? "plan" : "implementation"));
 
 const threadConfiguration = (thread: OrchestrationV2AppThread) => ({
   threadId: thread.id,

@@ -1,5 +1,9 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
-import { isNonImplementationTag } from "@t3tools/contracts/repoCap";
+import {
+  type ThreadIntent,
+  isNonImplementationTag,
+  passiveIntentOfTag,
+} from "@t3tools/contracts/repoCap";
 import { gitSubcommand } from "@t3tools/shared/git";
 import { tokenizeShellList } from "../process/shellList.ts";
 
@@ -422,6 +426,14 @@ export function provesCheckPassed(
   }
   return checked;
 }
+
+export const intentOfThread = (
+  thread: Pick<OrchestrationV2AppThread, "tags" | "reviewAssignment" | "interactionMode">,
+): ThreadIntent =>
+  thread.reviewAssignment !== undefined
+    ? "review"
+    : ((thread.tags ?? []).map(passiveIntentOfTag).find((intent) => intent !== undefined) ??
+      (thread.interactionMode === "plan" ? "plan" : "implementation"));
 
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */
 export function isNonImplementationThread(

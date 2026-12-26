@@ -623,6 +623,7 @@ function scheduledTaskSummary(
     enabled: task.enabled,
     projectId: task.projectId,
     boundThreadId: task.threadId,
+    intent: task.intent ?? "implementation",
     freshSession: scheduledTaskThreadMode(task) === "fresh_session",
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
@@ -3963,7 +3964,10 @@ const make = Effect.gen(function* () {
       }
       const bindToCurrentThread =
         input.bindToCurrentThread ??
-        (input.shared !== true && parent !== undefined && parent.thread.projectId === projectId);
+        (input.shared !== true &&
+          passiveIntentOf(input.intent) === undefined &&
+          parent !== undefined &&
+          parent.thread.projectId === projectId);
       if (bindToCurrentThread && (parent === undefined || parent.thread.projectId !== projectId)) {
         return yield* failure(
           "invalid_request",
@@ -4053,6 +4057,7 @@ const make = Effect.gen(function* () {
           ? {}
           : { delegateProviders: input.delegateProviders }),
         ...(input.maxLiveRuns === undefined ? {} : { maxLiveRuns: input.maxLiveRuns }),
+        ...(input.intent === undefined ? {} : { intent: input.intent }),
         ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
         ...(input.routingConstraints === undefined
           ? {}
@@ -4372,6 +4377,7 @@ const make = Effect.gen(function* () {
             ? {}
             : { delegateProviders: input.delegateProviders }),
           ...(input.maxLiveRuns === undefined ? {} : { maxLiveRuns: input.maxLiveRuns }),
+          ...(input.intent === undefined ? {} : { intent: input.intent }),
           ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
           ...(input.routingConstraints === undefined
             ? {}

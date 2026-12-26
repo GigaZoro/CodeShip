@@ -166,6 +166,21 @@ describe("planSharedScheduledTaskSync", () => {
     expect(op?.key).not.toBe(planSharedScheduledTaskSync([snap(A, [complete]), snap(B)])[0]?.key);
   });
 
+  it("fills a missing intent at the same revision and delivers an explicit reset", () => {
+    const source = { ...shared("1"), intent: "research" as const };
+    expect(planSharedScheduledTaskSync([snap(B, [shared("1")]), snap(A, [source])])).toMatchObject([
+      { environmentId: B, input: { type: "upsert", task: { intent: "research" } } },
+    ]);
+    expect(
+      planSharedScheduledTaskSync([
+        snap(A, [{ ...shared("2"), intent: "implementation" }]),
+        snap(B, [source]),
+      ]),
+    ).toMatchObject([
+      { environmentId: B, input: { type: "upsert", task: { intent: "implementation" } } },
+    ]);
+  });
+
   it("restores drain metadata on an upgraded recipient at the same revision", () => {
     const source = { ...shared("1"), capExemption: "drain" as const };
     const legacy = { ...source, capExemption: null };

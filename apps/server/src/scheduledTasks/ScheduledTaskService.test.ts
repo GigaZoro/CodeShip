@@ -3272,16 +3272,16 @@ it.effect.each([
   },
 );
 
-it.effect(
-  "a task whose live-run limit is 2 starts a second chat, skips a third and counts an ended chat that resumes",
-  () =>
+it.effect.each([undefined, "review"] as const)(
+  "a task whose live-run limit is 2 starts a second chat, skips a third and counts an ended chat that resumes (intent %s)",
+  (intent) =>
     withRunConditions(
       () => Effect.succeed(FOUND_WORK),
       ({ service, poll, launches, chatRuns, threadRuns, whenTask }) =>
         Effect.gen(function* () {
           yield* Ref.set(chatRuns, { statuses: ["running"], continuationPending: false });
           yield* service.upsert(
-            conditionTask({ runCondition: null, maxLiveRuns: 2 }),
+            conditionTask({ runCondition: null, maxLiveRuns: 2, intent }),
             ScheduledTaskService.CHANGED_IN_APP,
           );
           const fireNext = Effect.gen(function* () {

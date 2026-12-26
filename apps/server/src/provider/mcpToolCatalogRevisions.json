@@ -113,5 +113,10 @@
     "darwin": "00f8cf080cdf87cface034a8bcdc1ab0c5498f1dedc14d00108002793c1654da",
     "linux": "00f8cf080cdf87cface034a8bcdc1ab0c5498f1dedc14d00108002793c1654da",
     "win32": "56856c05e350b7ecf85086095ad964a43c4e2a6b886de7fa3fdccdcc4205321a"
+  },
+  {
+    "darwin": "dd75504c7e57c4bb07ac6bdcbd4af938aa5821e101c4c7a057fa16f12178dc85",
+    "linux": "dd75504c7e57c4bb07ac6bdcbd4af938aa5821e101c4c7a057fa16f12178dc85",
+    "win32": "440a90e5db54cb7ad6cfbf7ab4a2aca4dff02893f27cd103492144c0f0db68eb"
   }
 ]

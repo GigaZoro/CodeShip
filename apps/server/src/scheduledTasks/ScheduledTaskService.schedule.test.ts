@@ -1781,6 +1781,7 @@ const FOUND_WORK = { outcome: "run", failure: null, exitCode: 0, detail: null } 
 const checkedTaskComesDue = (
   check: typeof FOUND_NO_WORK | typeof FOUND_WORK,
   short: {
+    readonly intent?: ScheduledTask["intent"];
     readonly accounts?: Layer.Layer<never>;
     readonly memory?: Layer.Layer<MemoryAdmission.MemoryAdmission>;
   },
@@ -1821,7 +1822,10 @@ const checkedTaskComesDue = (
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       const { task } = yield* service.upsert(
-        yield* historyTask("Checked", { runCondition: { command: "node ~/check.mjs" } }),
+        yield* historyTask("Checked", {
+          intent: short.intent,
+          runCondition: { command: "node ~/check.mjs" },
+        }),
         ScheduledTaskService.CHANGED_IN_APP,
       );
       const movedOn = yield* service.subscribeList().pipe(
@@ -1850,11 +1854,19 @@ const checkedTaskComesDue = (
 it.effect.each([
   { answer: "found no work", check: FOUND_NO_WORK, skipReason: "no_work" },
   { answer: "found work", check: FOUND_WORK, skipReason: "usage_limited" },
+  {
+    answer: "found research work",
+    check: FOUND_WORK,
+    skipReason: "usage_limited",
+    intent: "research",
+  },
 ] as const)(
   "a task out of usage still runs its check and records the check that $answer",
-  ({ check, skipReason }) =>
+  (scenario) =>
     Effect.gen(function* () {
+      const { check, skipReason } = scenario;
       const { runs, checks, launched } = yield* checkedTaskComesDue(check, {
+        intent: "intent" in scenario ? scenario.intent : undefined,
         accounts: Layer.mock(AccountRouting.AccountRouting)({
           scheduledRunBlock: () =>
             Effect.succeed({
@@ -3049,6 +3061,50 @@ it.effect(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("checks a passive schedule's bound thread on save and again after retagging", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
+    const tags = yield* Ref.make<string[]>([]);
+    const layer = runHistoryLayer(
+      () => Effect.die("a bound run never launches"),
+      Layer.empty,
+      MemoryAdmission.layerTest(),
+      layerSharedTaskDependencies(),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        getThreadShell: () =>
+          Ref.get(tags).pipe(
+            Effect.map(
+              (current) =>
+                ({
+                  projectId: "project-run-history",
+                  deletedAt: null,
+                  archivedAt: null,
+                  tags: current,
+                }) as never,
+            ),
+          ),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const input = yield* historyTask("Research", {
+        schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+        threadId: "thread:bound",
+        intent: "research",
+      });
+      const save = service.upsert(input, ScheduledTaskService.CHANGED_IN_APP);
+      expect((yield* save.pipe(Effect.flip)).message).toContain("different intent");
+      yield* Ref.set(tags, ["research"]);
+      const { task } = yield* save;
+      yield* Ref.set(tags, []);
+      yield* TestClock.adjust("35 seconds");
+      expect(yield* finishedRuns(service, task.id)).toMatchObject([
+        { outcome: "failed", error: expect.stringContaining("different intent") },
+      ]);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("admits a run bound to a thread as a wake of that thread", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
@@ -3162,9 +3218,11 @@ it.effect(
       yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
       const launched = yield* Ref.make<ReadonlyArray<string>>([]);
       const blocked = yield* Ref.make(true);
+      const tags = new Map<string, ReadonlyArray<string> | undefined>();
       const layer = runHistoryLayer(
         (input) =>
           Ref.update(launched, (titles) => [...titles, input.title]).pipe(
+            Effect.tap(() => Effect.sync(() => tags.set(input.title, input.tags))),
             Effect.as({
               threadId: ThreadId.make(`thread-${input.title}`),
               resumed: false,
@@ -3224,6 +3282,15 @@ it.effect(
           ScheduledTaskService.CHANGED_IN_APP,
         );
 
+        const intents = ["research", "review", "plan", "design", "brainstorm"];
+        const passive = yield* Effect.forEach(intents, (intent) =>
+          historyTask(intent, {
+            schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            intent,
+          }).pipe(
+            Effect.flatMap((input) => service.upsert(input, ScheduledTaskService.CHANGED_IN_APP)),
+          ),
+        );
         const listed = (yield* service.list()).tasks;
         const byId = (tasks: ReadonlyArray<ScheduledTask>, id: string) =>
           tasks.find((entry) => entry.id === id);
@@ -3241,6 +3308,7 @@ it.effect(
         const firstTick = yield* settled(
           (tasks) =>
             byId(tasks, once.id)?.nextRunAt !== once.nextRunAt &&
+            passive.every(({ task }) => byId(tasks, task.id)?.nextRunAt !== task.nextRunAt) &&
             byId(tasks, planTask.id)?.lastRunStatus === "succeeded" &&
             byId(tasks, brokenMainTask.id)?.lastRunStatus === "succeeded" &&
             byId(tasks, incidentTask.id)?.lastRunStatus === "succeeded",
@@ -3252,6 +3320,9 @@ it.effect(
           expect.arrayContaining(["Plan", "BrokenMain", "Incident"]),
         );
         expect(yield* Ref.get(launched)).not.toContain("Once");
+        expect(intents.map((intent) => tags.get(intent))).toEqual(
+          intents.map((intent) => [intent]),
+        );
         expect((yield* service.listRuns({ id: once.id })).runs).toEqual([
           expect.objectContaining({
             trigger: "scheduled",
@@ -3431,7 +3502,15 @@ it.effect.each(["repo_capacity", "machine_full", "main_red"] as const)(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect.each(["sharing change", "project change", "pause", "no work", "successful run"] as const)(
+const capacityWaitChanges = [
+  "sharing change",
+  "project change",
+  "passive intent",
+  "pause",
+  "no work",
+  "successful run",
+] as const;
+it.effect.each(capacityWaitChanges)(
   "ends a capacity wait on %s and leaves the next opening available",
   (change) =>
     Effect.gen(function* () {
@@ -3512,6 +3591,8 @@ it.effect.each(["sharing change", "project change", "pause", "no work", "success
         } else if (change === "project change") {
           const { task } = yield* save("Renamed", { id, projectId: "project-other" });
           expect(task.nextRunAt).toBe("2026-11-10T12:12:00.000Z");
+        } else if (change === "passive intent") {
+          yield* save("Research", { id, intent: "research" });
         } else if (change === "pause") {
           yield* service.setEnabled({ id, enabled: false }, ScheduledTaskService.CHANGED_IN_APP);
         } else {
@@ -3589,6 +3670,31 @@ it.effect.each([
     reviewSkip: "memory",
   },
   {
+    name: "passive intent under late memory pressure",
+    mode: "shadow",
+    seats: 4,
+    shortage: linuxMemory,
+    intent: "research",
+    reviewOutcome: "skipped",
+    reviewSkip: "memory",
+  },
+  {
+    name: "passive intent on a full machine",
+    seats: 0,
+    shortage: null,
+    intent: "review",
+    reviewOutcome: "succeeded",
+    reviewSkip: null,
+  },
+  {
+    name: "passive intent on a full disk",
+    seats: 4,
+    shortage: null,
+    intent: "review",
+    reviewOutcome: "skipped",
+    reviewSkip: "disk_full",
+  },
+  {
     name: "plan mode on a full machine",
     seats: 0,
     shortage: null,
@@ -3598,7 +3704,7 @@ it.effect.each([
   },
 ])(
   "admits scheduled review work according to its purpose with $name",
-  ({ seats, shortage, reviewOutcome, reviewSkip, mode, interactionMode, slowCheck }) =>
+  ({ seats, shortage, reviewOutcome, reviewSkip, mode, interactionMode, intent, slowCheck }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
       const projectId = ProjectId.make("project-run-history");
@@ -3619,6 +3725,11 @@ it.effect.each([
               }),
             ),
             Layer.succeed(HostProcess.Platform, "linux"),
+            Layer.succeed(HostResources.WorkspaceStatFs, async () => ({
+              blocks: 4 * 1024 ** 3,
+              bsize: 1,
+              bavail: reviewSkip === "disk_full" ? 1234 : 3 * 1024 ** 3,
+            })),
             admissionMemory,
             Layer.mock(ProjectService.ProjectService)({
               getWithRepositoryIdentity: () =>
@@ -3696,7 +3807,7 @@ it.effect.each([
               ? {}
               : { runCondition: { command: "node review.mjs needs-run" } }),
             ...(interactionMode === undefined ? {} : { interactionMode }),
-            capExemption: "drain",
+            ...(intent === undefined ? { capExemption: "drain" } : { intent }),
           }),
           ScheduledTaskService.CHANGED_IN_APP,
         );
@@ -3744,9 +3855,11 @@ it.effect.each([
         // Only a drain that already found work protects a seat across a recheck.
         if (implementation !== null)
           expect(yield* finishedRuns(service, implementation.id)).toMatchObject([
-            seats === 0 || slowCheck
-              ? { outcome: "skipped", skipReason: slowCheck ? "drain_priority" : "machine_full" }
-              : { outcome: "succeeded", skipReason: null },
+            reviewSkip === "disk_full"
+              ? { outcome: "skipped", skipReason: "disk_full" }
+              : seats === 0 || slowCheck
+                ? { outcome: "skipped", skipReason: slowCheck ? "drain_priority" : "machine_full" }
+                : { outcome: "succeeded", skipReason: null },
           ]);
         if (reviewSkip === "machine_full") {
           const drainWarnings = () =>
@@ -3916,9 +4029,13 @@ it.effect.each(["shadow", "enforce"] as const)(
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect(
-  "defers in checkThenRun if repo hits cap during runCondition and reserves a repo slot across scheduled launches",
-  () =>
+it.effect.each([
+  { before: undefined, after: undefined },
+  { before: "research", after: "implementation" },
+  { before: "implementation", after: "research" },
+] as const)(
+  "rechecks capacity after a run condition ($before to $after) and reserves a slot across scheduled launches",
+  ({ before, after }) =>
     Effect.gen(function* () {
       const start = Date.parse("2026-11-10T12:00:00.000Z");
       yield* TestClock.setTime(start);
@@ -3930,6 +4047,7 @@ it.effect(
       const launchEntered = yield* Deferred.make<void>();
       const releaseLaunch = yield* Deferred.make<void>();
       const launched = yield* Ref.make<ReadonlyArray<string>>([]);
+      const checkedTags = yield* Ref.make<ReadonlyArray<string> | undefined>(undefined);
 
       const existingThreads = new Map<ThreadId, OrchestrationV2AppThread>(
         (["thread:sched-1", "thread:sched-2", "thread:sched-3", "thread:sched-4"] as const).map(
@@ -4010,8 +4128,12 @@ it.effect(
         (input) =>
           Effect.gen(function* () {
             yield* Ref.update(launched, (titles) => [...titles, input.title]);
-            yield* Deferred.succeed(launchEntered, undefined);
-            yield* Deferred.await(releaseLaunch);
+            if (input.title === "Checked") {
+              yield* Ref.set(checkedTags, input.tags);
+            } else {
+              yield* Deferred.succeed(launchEntered, undefined);
+              yield* Deferred.await(releaseLaunch);
+            }
             return { threadId: ThreadId.make(`thread:${input.title}`), resumed: false } as never;
           }),
         Layer.empty,
@@ -4043,13 +4165,13 @@ it.effect(
         const service = yield* ScheduledTaskService.ScheduledTaskService;
         const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
 
-        // 1. Task with runCondition starts checking at 3/4, repo hits 4/4 before check finishes ->
-        // checkThenRun defers with skipReason:"repo_capacity" and preserves the check answer.
+        const checkedInput = yield* historyTask("Checked", {
+          intent: before,
+          schedule: { type: "once", runAt: "2026-11-10T12:00:20.000Z" },
+          runCondition: { command: "node ~/check.mjs" },
+        });
         const { task: checkedTask } = yield* service.upsert(
-          yield* historyTask("Checked", {
-            schedule: { type: "once", runAt: "2026-11-10T12:00:20.000Z" },
-            runCondition: { command: "node ~/check.mjs" },
-          }),
+          checkedInput,
           ScheduledTaskService.CHANGED_IN_APP,
         );
         const checkedDeferred = yield* service.subscribeList().pipe(
@@ -4064,21 +4186,44 @@ it.effect(
         yield* Deferred.await(checkEntered);
         // Repo fills to 4/4 while runCondition is running.
         yield* Ref.set(activeCount, 4);
+        if (after !== undefined) {
+          yield* service.upsert(
+            { ...checkedInput, id: checkedTask.id, intent: after },
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+        }
         yield* Deferred.succeed(releaseCheck, undefined);
+        if (after !== undefined) {
+          yield* service.subscribeList().pipe(
+            Stream.filter(
+              ({ tasks }) => tasks.find((t) => t.id === checkedTask.id)?.runCheckStartedAt === null,
+            ),
+            Stream.runHead,
+          );
+          expect((yield* service.listRuns({ id: checkedTask.id })).runs).toEqual([]);
+          yield* TestClock.adjust("5 seconds");
+        }
         yield* Fiber.join(checkedDeferred);
 
-        expect(yield* Ref.get(launched)).not.toContain("Checked");
-        expect((yield* service.listRuns({ id: checkedTask.id })).runs).toEqual([
-          expect.objectContaining({
-            trigger: "scheduled",
-            outcome: "skipped",
-            skipReason: "repo_capacity",
-            check: expect.objectContaining({ outcome: "run", exitCode: 0 }),
-            threadId: null,
-          }),
-        ]);
+        if (after === "research") {
+          expect(yield* finishedRuns(service, checkedTask.id)).toMatchObject([
+            { outcome: "succeeded", skipReason: null },
+          ]);
+          expect(yield* Ref.get(checkedTags)).toEqual(["research"]);
+        } else {
+          expect(yield* Ref.get(launched)).not.toContain("Checked");
+          expect((yield* service.listRuns({ id: checkedTask.id })).runs).toMatchObject([
+            {
+              trigger: "scheduled",
+              outcome: "skipped",
+              skipReason: "repo_capacity",
+              check: { outcome: "run", exitCode: 0 },
+              threadId: null,
+            },
+          ]);
+        }
 
-        // Two slots free up. Checked has the first retry, so Reserved can use the spare.
+        // Two slots free up. Reserved can use the spare even if Checked has the first retry.
         yield* Ref.set(activeCount, 2);
         const { task: reservedTask } = yield* service.upsert(
           yield* historyTask("Reserved", {

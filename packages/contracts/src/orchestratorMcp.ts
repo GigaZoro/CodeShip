@@ -1655,6 +1655,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   }),
   delegateProviders: Schema.optional(OrchestratorMcpDelegateProviders),
   maxLiveRuns: Schema.optional(OrchestratorMcpMaxLiveRuns),
+  intent: Schema.optional(ThreadIntent),
   capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)).annotate({
     description:
@@ -1758,6 +1759,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   }),
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
+  intent: Schema.optional(ThreadIntent),
   capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   liveRuns: Schema.optional(NonNegativeInt).annotate({
@@ -2009,6 +2011,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
   freshSession: Schema.optional(Schema.Boolean),
+  intent: OrchestratorMcpScheduleTaskInput.fields.intent,
   capExemption: OrchestratorMcpScheduleTaskInput.fields.capExemption,
   routingConstraints: OrchestratorMcpScheduleTaskInput.fields.routingConstraints,
 });

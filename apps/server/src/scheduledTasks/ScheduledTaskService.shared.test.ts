@@ -444,6 +444,28 @@ it.effect("saves, keeps, and clears a description without changing the prompt or
   ),
 );
 
+it.effect("relays passive intent and an explicit reset across old copies and local edits", () =>
+  withService((service) =>
+    Effect.gen(function* () {
+      const at = "2026-09-10T00:00:00.000Z";
+      const relayedIntent = service
+        .sharedCopies(OTHER as never, { recordPuller: false })
+        .pipe(Effect.map(({ tasks }) => tasks[0]?.intent));
+      yield* service.applyShared(copy(at));
+      expect(yield* relayedIntent).toBeUndefined();
+      yield* service.applyShared(copy(at, { intent: "review" }));
+      expect(yield* relayedIntent).toBe("review");
+      yield* service.applyShared(copy("2026-09-11T00:00:00.000Z"));
+      yield* service.upsert(upsertInput({ title: "Edited" }), ScheduledTaskService.CHANGED_IN_APP);
+      expect((yield* taskOf(service))?.intent).toBe("review");
+      yield* service.applyShared(copy("2026-09-12T00:00:00.000Z", { intent: "implementation" }));
+      expect(yield* relayedIntent).toBe("implementation");
+      yield* service.applyShared(copy("2026-09-12T00:00:00.000Z"));
+      expect((yield* taskOf(service))?.intent).toBe("implementation");
+    }),
+  ),
+);
+
 it.effect("relays an old copy without turning its omitted description into a clear", () =>
   withService((service) =>
     Effect.gen(function* () {

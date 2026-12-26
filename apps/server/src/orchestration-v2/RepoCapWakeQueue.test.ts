@@ -1968,6 +1968,7 @@ it.effect(
           RepoConcurrencyAdmission.RepoConcurrencyAdmission,
           RepoConcurrencyAdmission.RepoConcurrencyAdmission.of({
             check: () => Effect.die("unused"),
+            checkDisk: () => Effect.die("unused"),
             repositoryOf: (input) => Effect.succeed(input.projectId),
             withReservation: (input, use) =>
               Effect.gen(function* () {

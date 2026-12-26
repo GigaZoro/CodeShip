@@ -618,6 +618,10 @@ export class RepoConcurrencyAdmission extends Context.Service<
       ReadonlyArray<AdmissionJournal.RecentAdmissionDecision>
     >;
     readonly check: (input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>;
+    /** Passive work needs space for its checkout but holds no implementation seat. */
+    readonly checkDisk: (
+      input: RepoConcurrencyCheckInput,
+    ) => Effect.Effect<RepoConcurrencyDecision | undefined>;
     /**
      * The share of its implementation seats each machine has taken, read fresh and journaled
      * nowhere. A linked machine that did not answer, or publishes no seats, is left out.
@@ -2737,6 +2741,9 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
 
   return RepoConcurrencyAdmission.of({
     check,
+    checkDisk: Effect.fn("RepoConcurrencyAdmission.checkDisk")((input) =>
+      checkDisks(input, 1).pipe(Effect.map(({ refusal }) => refusal)),
+    ),
     beginDrainRetry,
     finishDrainCheck,
     seatShares,
@@ -2801,9 +2808,11 @@ export const layerTest = (
 
   const repositoryOf: RepoConcurrencyAdmission["Service"]["repositoryOf"] = (input) =>
     Effect.succeed(projectRepositoryKey(input.projectId));
+  const checkDisk = Effect.fn("RepoConcurrencyAdmission.checkDisk")(() => Effect.undefined);
   if (typeof impl === "function") {
     return Layer.succeed(RepoConcurrencyAdmission, {
       check: honorExempt(impl),
+      checkDisk,
       repositoryOf,
       withReservation: defaultWithReservation(honorExempt(impl)),
     });
@@ -2822,6 +2831,7 @@ export const layerTest = (
   );
   return Layer.succeed(RepoConcurrencyAdmission, {
     check,
+    checkDisk: impl?.checkDisk ?? checkDisk,
     repositoryOf: impl?.repositoryOf ?? repositoryOf,
     withReservation: impl?.withReservation ?? defaultWithReservation(check),
     ...(impl?.seatShares === undefined ? {} : { seatShares: impl.seatShares }),
