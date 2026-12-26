@@ -16,6 +16,7 @@ import {
   ACCOUNT_ORDER_CASES,
   ACCOUNT_ORDER_DRIVER,
   ACCOUNT_ORDER_NOW,
+  accountOrderSettings,
 } from "./testing/accountOrder.ts";
 import {
   type LimitAccount,
@@ -3645,12 +3646,17 @@ describe("accountFailoverStatus", () => {
   });
   const status = (
     providers: readonly ServerProvider[],
-    settings: { failoverLimitedThreads?: boolean; order?: readonly string[] } = {},
+    settings: {
+      failoverLimitedThreads?: boolean;
+      order?: readonly string[];
+      interactiveOnly?: readonly string[];
+    } = {},
   ) =>
     accountFailoverStatus({
       driver: providers[0]?.driver ?? codex,
       providers,
       settings: {
+        ...accountOrderSettings(providers, settings.interactiveOnly),
         failoverLimitedThreads: settings.failoverLimitedThreads ?? true,
         providerInstanceFailoverOrder: (settings.order ?? []).map((id) =>
           ProviderInstanceId.make(id),
@@ -3756,7 +3762,7 @@ describe("accountFailoverStatus", () => {
     const result = accountFailoverStatus({
       driver: ACCOUNT_ORDER_DRIVER,
       providers: testCase.accounts,
-      settings: { failoverLimitedThreads: true, providerInstanceFailoverOrder: [] },
+      settings: accountOrderSettings(testCase.accounts, testCase.interactiveOnly),
       now: ACCOUNT_ORDER_NOW,
     });
 
@@ -3852,6 +3858,33 @@ describe("accountFailoverStatus", () => {
       { kind: "exhausted", until: "2026-09-03T14:00:00.000Z" },
     ],
     [
+      "a limited account kept for chats a person sends still moves its chats",
+      [account("a", { usageLimits: limitedUntil("2026-09-03T14:00:00.000Z") }), account("b")],
+      { interactiveOnly: ["a"] },
+      { kind: "switched", active: "b", limited: ["a"], until: "2026-09-03T14:00:00.000Z" },
+    ],
+    [
+      "room on an account kept for chats a person sends moves no thread",
+      [account("a", { usageLimits: limitedUntil("2026-09-03T16:00:00.000Z") }), account("b")],
+      { interactiveOnly: ["b"] },
+      { kind: "exhausted", until: "2026-09-03T16:00:00.000Z" },
+    ],
+    [
+      "no thread waits for an account kept for chats a person sends",
+      [
+        account("a", { usageLimits: limitedUntil("2026-09-03T16:00:00.000Z") }),
+        account("b", { usageLimits: limitedUntil("2026-09-03T14:00:00.000Z") }),
+      ],
+      { interactiveOnly: ["b"] },
+      { kind: "exhausted", until: "2026-09-03T16:00:00.000Z" },
+    ],
+    [
+      "accounts that are all kept for chats a person sends switch nothing",
+      [account("a", { usageLimits: limitedUntil("2026-09-03T16:00:00.000Z") }), account("b")],
+      { interactiveOnly: ["a", "b"] },
+      null,
+    ],
+    [
       "an unknown reset limits until the hold ends",
       [account("a", { usageLimits: limitedUntil(undefined) }), account("b")],
       {},
@@ -3895,15 +3928,10 @@ describe("accountFailoverStatus", () => {
       });
     expect(
       ids(
-        accountFailoverStatus({
-          driver: ProviderDriverKind.make("claudeAgent"),
-          providers: [
-            claude("a", limitedUntil("2026-09-05T00:00:00.000Z", "seven_day_opus")),
-            claude("b", limitedUntil("2026-09-05T00:00:00.000Z", "seven_day_sonnet")),
-          ],
-          settings: { failoverLimitedThreads: true, providerInstanceFailoverOrder: [] },
-          now,
-        }),
+        status([
+          claude("a", limitedUntil("2026-09-05T00:00:00.000Z", "seven_day_opus")),
+          claude("b", limitedUntil("2026-09-05T00:00:00.000Z", "seven_day_sonnet")),
+        ]),
       ),
     ).toEqual({ kind: "ready", active: "a" });
   });
@@ -3923,15 +3951,7 @@ describe("accountFailoverStatus", () => {
           })),
         },
       });
-    const check = (providers: readonly ServerProvider[]) =>
-      ids(
-        accountFailoverStatus({
-          driver: ProviderDriverKind.make("antigravity"),
-          providers,
-          settings: { failoverLimitedThreads: true, providerInstanceFailoverOrder: [] },
-          now,
-        }),
-      );
+    const check = (providers: readonly ServerProvider[]) => ids(status(providers));
 
     // Third-party pool exhausted, Gemini pool still has room -> account remains ready.
     expect(

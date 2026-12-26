@@ -7,7 +7,7 @@ import {
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import { snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
-import { canAccountRun } from "@t3tools/shared/serverSettings";
+import { canAccountTakeTurn } from "@t3tools/shared/serverSettings";
 import { AUTH_REFRESH_FAILURE_COOLDOWN_MS } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -230,7 +230,7 @@ export function signedInResumeCommand({
   );
   if (
     account === undefined ||
-    !canAccountRun(account, input.settings, thread.projectId) ||
+    !canAccountTakeTurn(account, input.settings, thread.projectId, { nowMs: input.nowMs }) ||
     !(Date.parse(account.checkedAt) > DateTime.toEpochMillis(thread.latestRunCompletedAt))
   )
     return null;

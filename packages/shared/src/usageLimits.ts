@@ -30,13 +30,14 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import {
-  canAccountRun,
+  canAccountTakeTurn,
   isAccountReady,
   orderProviderInstancesForFailover,
   resolveFallbackProviderDriver,
   supportsAccountFailover,
 } from "./serverSettings.ts";
 import { msg, t, tn } from "./i18n.ts";
+import { isLoginExpired } from "./providerLoginExpiry.ts";
 import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 import {
   acceptedOptionSelections,
@@ -375,6 +376,7 @@ function usedUpWindows(provider: ServerProvider | undefined, now: number) {
     const allowedAt = Date.parse(limits.accountReadAt ?? limits.checkedAt);
     return {
       end,
+      live,
       windows: usedUp.filter(
         (window) =>
           !accountWide(window) &&
@@ -382,11 +384,16 @@ function usedUpWindows(provider: ServerProvider | undefined, now: number) {
       ),
     };
   }
-  if (limits.usageAllowed !== false || usedUp.some(accountWide)) return { end, windows: usedUp };
+  if (limits.usageAllowed !== false || usedUp.some(accountWide))
+    return { end, live, windows: usedUp };
   // Its no outranks them too: the fullest account-wide windows hold the account until they reset.
   const held = live.filter(accountWide);
   const fullest = Math.max(...held.map((window) => window.usedPercent));
-  return { end, windows: [...usedUp, ...held.filter((window) => window.usedPercent === fullest)] };
+  return {
+    end,
+    live,
+    windows: [...usedUp, ...held.filter((window) => window.usedPercent === fullest)],
+  };
 }
 
 function latestEnding(
@@ -630,13 +637,16 @@ export function compareQuotaRoom(a: QuotaRoom, b: QuotaRoom) {
 }
 
 /** What an account's next turn would spend, in the order it is spent. */
-const PLAN_USAGE = 0;
-const API_CREDIT = 1;
-const PREPAID_CREDITS = 2;
+export const ACCOUNT_FUNDING = { plan: 0, apiCredit: 1, prepaidCredits: 2 } as const;
+export type AccountFunding = (typeof ACCOUNT_FUNDING)[keyof typeof ACCOUNT_FUNDING];
 
-export interface AccountStanding extends QuotaRoom {
-  readonly funding: typeof PLAN_USAGE | typeof API_CREDIT | typeof PREPAID_CREDITS;
+/** What work on an account costs its owner: what it spends, then a sign-in it would need. */
+export interface AccountTier {
+  readonly funding: AccountFunding;
   readonly signInNeeded: boolean;
+}
+
+export interface AccountStanding extends AccountTier, QuotaRoom {
   /** Its running turns are expected to use what is left, so another turn waits for the others. */
   readonly crowded: boolean;
   /** When its weekly allowance is lost, null when no reading says. */
@@ -661,10 +671,10 @@ export function accountStanding(
     remaining === null ? null : Math.max(0, remaining - activeRuns * ACTIVE_RUN_HEADROOM_PENALTY);
   return {
     funding: context.onCredits
-      ? PREPAID_CREDITS
+      ? ACCOUNT_FUNDING.prepaidCredits
       : shouldUseClaudeApiCredits(provider, now, model, context.planRefused)
-        ? API_CREDIT
-        : PLAN_USAGE,
+        ? ACCOUNT_FUNDING.apiCredit
+        : ACCOUNT_FUNDING.plan,
     signInNeeded: context.signInNeeded ?? false,
     draining: softDrainingUsageWindow(provider, now, model) !== undefined,
     room,
@@ -672,6 +682,10 @@ export function accountStanding(
     reset: nextWeeklyResetMs(provider, now, model),
   };
 }
+
+/** The part of `compareAccounts` that may move work off an account that can still take it. */
+export const compareAccountTiers = (a: AccountTier, b: AccountTier) =>
+  a.funding - b.funding || Number(a.signInNeeded) - Number(b.signInNeeded);
 
 const compareResets = (a: AccountStanding, b: AccountStanding) =>
   a.reset === b.reset ? 0 : (a.reset ?? Infinity) - (b.reset ?? Infinity);
@@ -681,10 +695,9 @@ const compareResets = (a: AccountStanding, b: AccountStanding) =>
  * sign-in and health tier, the week that ends first goes first, since what is left of it is lost;
  * room only breaks a tie. Sort the accounts in saved order to settle the rest.
  */
-export function compareAccounts(a: AccountStanding, b: AccountStanding): number {
+function compareAccounts(a: AccountStanding, b: AccountStanding): number {
   return (
-    a.funding - b.funding ||
-    Number(a.signInNeeded) - Number(b.signInNeeded) ||
+    compareAccountTiers(a, b) ||
     quotaTier(a) - quotaTier(b) ||
     Number(a.crowded) - Number(b.crowded) ||
     compareResets(a, b) ||
@@ -692,9 +705,45 @@ export function compareAccounts(a: AccountStanding, b: AccountStanding): number 
   );
 }
 
-/** Whether spending `a` before `b` saves usage, which is what moves a chat that could stay on `b`. */
-export function compareAccountSpending(a: AccountStanding, b: AccountStanding): number {
-  return a.funding - b.funding || compareResets(a, b);
+/**
+ * Whether a chat that could stay on `current` moves to `best`: only to an account ranked above it,
+ * and not for more room alone, which would move chats back and forth as accounts are used.
+ */
+export function leavesForBetterAccount(best: AccountStanding, current: AccountStanding): boolean {
+  return (
+    compareAccounts(best, current) < 0 &&
+    (compareAccountTiers(best, current) < 0 || compareResets(best, current) < 0)
+  );
+}
+
+/** Accounts of one provider in the order work reaches them: `compareAccounts`, then saved order. */
+export function rankAccounts<
+  T extends { readonly instanceId: ProviderInstanceId; readonly standing: AccountStanding },
+>(savedOrder: ReadonlyArray<ProviderInstanceId>, accounts: ReadonlyArray<T>): ReadonlyArray<T> {
+  return [...orderProviderInstancesForFailover(savedOrder, accounts)].sort((a, b) =>
+    compareAccounts(a.standing, b.standing),
+  );
+}
+
+/**
+ * `rankAccounts` from the accounts' last-read usage alone, for a pick made before the turn router
+ * can add recorded refusals, running turns and MCP sign-ins. Pass only accounts with room.
+ */
+export function accountsInWorkOrder<
+  T extends { readonly provider: ServerProvider; readonly model: string },
+>(
+  savedOrder: ReadonlyArray<ProviderInstanceId>,
+  accounts: ReadonlyArray<T>,
+  now: number,
+): ReadonlyArray<T> {
+  return rankAccounts(
+    savedOrder,
+    accounts.map((account) => ({
+      account,
+      instanceId: account.provider.instanceId,
+      standing: accountStanding(account.provider, now, account.model),
+    })),
+  ).map(({ account }) => account);
 }
 
 /** Codex's spend control: the most of its prepaid credits a workspace member may spend each month. */
@@ -769,10 +818,11 @@ export function resolveNewThreadModelSelection(input: {
     entry !== undefined &&
     isSubscriptionAccount(entry) &&
     (input.settings
-      ? canAccountRun(entry, input.settings, input.projectId ?? null, {
+      ? canAccountTakeTurn(entry, input.settings, input.projectId ?? null, {
+          nowMs: input.now,
           background: input.background,
         })
-      : isAccountReady(entry)) &&
+      : isAccountReady(entry) && !isLoginExpired(entry.auth.loginExpiresAt, input.now)) &&
     hasAutomaticUsageRoom(entry, input.now, model);
   // A fallback can only take the thread on an included account that lists the model.
   const anyAccountUsable = (driver: ServerProvider["driver"], model: string) =>
@@ -831,29 +881,27 @@ export function resolveNewThreadModelSelection(input: {
     providerInstances: input.settings?.providerInstances,
   });
   if (fallbackDriver === undefined) return unchanged;
-  const peers = input.providers.filter(
-    (entry) =>
-      entry.driver === fallbackDriver &&
-      entry.instanceId !== fallbackSelection.instanceId &&
-      entry.instanceId !== provider.instanceId,
+  const peers = input.providers.flatMap((entry) => {
+    if (
+      entry.driver !== fallbackDriver ||
+      entry.instanceId === fallbackSelection.instanceId ||
+      entry.instanceId === provider.instanceId
+    )
+      return [];
+    const model = resolveSelectableModel(entry.driver, fallbackSelection.model, entry.models);
+    return model !== null && usable(entry, model) ? [{ provider: entry, model }] : [];
+  });
+  const [peer] = accountsInWorkOrder(
+    input.settings?.providerInstanceFailoverOrder ?? [],
+    peers,
+    input.now,
   );
-  const orderedPeers = input.settings
-    ? orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, peers)
-    : peers;
-  for (const candidate of orderedPeers) {
-    const model = resolveSelectableModel(
-      candidate.driver,
-      fallbackSelection.model,
-      candidate.models,
-    );
-    if (model === null || !usable(candidate, model)) continue;
-    return adaptFallback(candidate, model, {
-      ...fallbackSelection,
-      instanceId: candidate.instanceId,
-      model,
-    });
-  }
-  return unchanged;
+  if (peer === undefined) return unchanged;
+  return adaptFallback(peer.provider, peer.model, {
+    ...fallbackSelection,
+    instanceId: peer.provider.instanceId,
+    model: peer.model,
+  });
 }
 
 /** The fallback keeps the default's effort level when its own model offers that level. */
@@ -2787,6 +2835,15 @@ export function compareAccountUsagePriority(
   );
 }
 
+/** The settings that decide which accounts a limited thread may move to. */
+type AccountFailoverSettings = Pick<
+  ServerSettings,
+  | "failoverLimitedThreads"
+  | "providerInstanceFailoverOrder"
+  | "providerInstances"
+  | "projectSettingsOverrides"
+>;
+
 export type AccountFailoverStatus =
   /** `expiryOrder`: an API account can run, so turns that name it still follow billing order. */
   | { readonly kind: "off"; readonly expiryOrder: boolean }
@@ -2802,36 +2859,28 @@ export type AccountFailoverStatus =
     }
   | { readonly kind: "exhausted"; readonly until: string | null };
 
-/** When a limited account has room again: its last exhausted window's end, as routing counts it. */
+/**
+ * When the last window holding every model of this account ends, undefined when some model has room.
+ * Antigravity limits each model pool apart, so its first pool back frees it.
+ */
+function accountHeldUntil(provider: ServerProvider, now: number): number | undefined {
+  const used = usedUpWindows(provider, now);
+  if (used === null) return undefined;
+  const held = exhaustedUsageWindow(provider, now, null);
+  if (held !== undefined) return used.end(held);
+  if (provider.driver !== "antigravity") return undefined;
+  const pools = used.live.filter((window) => !usageWindowAppliesToModel(provider, window, null));
+  return pools.length > 0 && pools.every((window) => used.windows.includes(window))
+    ? Math.min(...pools.map(used.end))
+    : undefined;
+}
+
+/** When a limited account has room again, null when no reading says, undefined when it has room. */
 function limitedUntil(provider: ServerProvider, now: number): string | null | undefined {
   if (isPayPerUseAccount(provider))
     return hasUsableApiCredit(provider, now) ? undefined : (provider.payPerUse?.cycleEnd ?? null);
   if (hasUsableApiCredit(provider, now)) return undefined;
-  const limits = provider.usageLimits;
-  let latest: number | undefined;
-  let earliestPoolEnd: number | undefined;
-  let hasLivePoolWindow = false;
-  let allPoolWindowsExhausted = true;
-  for (const window of limits?.windows ?? []) {
-    const end = usageWindowLimitEnd(limits!, window);
-    if (end <= now) continue;
-    if (usageWindowAppliesToModel(provider, window, null)) {
-      if (window.usedPercent >= 100) latest = Math.max(latest ?? end, end);
-      continue;
-    }
-    if (provider.driver === "antigravity") {
-      const scope = usageWindowScope(provider.driver, window);
-      if (scope === "spending-cap" || scope === "unknown") continue;
-      hasLivePoolWindow = true;
-      if (window.usedPercent < 100) {
-        allPoolWindowsExhausted = false;
-      } else {
-        earliestPoolEnd = Math.min(earliestPoolEnd ?? end, end);
-      }
-    }
-  }
-  const until =
-    latest ?? (hasLivePoolWindow && allPoolWindowsExhausted ? earliestPoolEnd : undefined);
+  const until = accountHeldUntil(provider, now);
   if (until !== undefined) return DateTime.formatIso(DateTime.makeUnsafe(until));
   return hasUnresolvedPlanRefusal(provider, null) ? null : undefined;
 }
@@ -2847,14 +2896,12 @@ function earliest(times: ReadonlyArray<string | null>): string | null {
  * Where "Switch accounts at usage limits" sends a limited `driver` thread, judged from the accounts'
  * last-read usage windows. The server also skips an account whose last run stopped on a limit,
  * which clients cannot see. Null when the provider has no second subscription account to switch to.
+ * An account kept for chats a person sends takes no moved thread, but its own threads still move.
  */
 export function accountFailoverStatus(input: {
   readonly driver: ProviderDriverKind;
   readonly providers: readonly ServerProvider[];
-  readonly settings: Pick<
-    ServerSettings,
-    "failoverLimitedThreads" | "providerInstanceFailoverOrder"
-  >;
+  readonly settings: AccountFailoverSettings;
   readonly now: number;
 }): AccountFailoverStatus | null {
   if (!supportsAccountFailover(input.driver)) return null;
@@ -2867,50 +2914,56 @@ export function accountFailoverStatus(input: {
       enabled.filter(isSubscriptionAccount),
     ),
   ];
+  const canTakeTurn = (account: ServerProvider) =>
+    canAccountTakeTurn(account, input.settings, null, { nowMs: input.now });
   // Turns that name an API account follow billing order while a grant can take the work.
   const expiryOrder = enabled.some(
     (account) =>
       (isPayPerUseAccount(account) || hasUsableApiCredit(account, input.now)) &&
-      isAccountReady(account),
+      canTakeTurn(account),
   );
   if (!input.settings.failoverLimitedThreads) {
     if (planAccounts.length < 2 && !(expiryOrder && planAccounts.length >= 1)) return null;
     return { kind: "off", expiryOrder: expiryOrder && planAccounts.length >= 1 };
   }
   if (planAccounts.length < 2) return null;
-  const limited: ServerProvider[] = [];
-  const returns: Array<string | null> = [];
-  let best:
-    | {
-        readonly provider: ServerProvider;
-        readonly standing: AccountStanding;
-        readonly limitedCount: number;
-      }
-    | undefined;
+  const takesMovedThreads = (account: ServerProvider) =>
+    isProviderInstanceBackgroundAllowed(input.settings, account.instanceId);
+  const limited: Array<{ readonly account: ServerProvider; readonly until: string | null }> = [];
+  const open: Array<{
+    readonly instanceId: ProviderInstanceId;
+    readonly account: ServerProvider;
+    readonly standing: AccountStanding;
+    readonly limitedAbove: number;
+  }> = [];
   for (const account of planAccounts) {
-    if (!isAccountReady(account)) continue;
+    if (!canTakeTurn(account)) continue;
     const until = limitedUntil(account, input.now);
-    if (until !== undefined) {
-      limited.push(account);
-      returns.push(until);
-      continue;
-    }
-    const standing = accountStanding(account, input.now, null);
-    if (!best || compareAccounts(standing, best.standing) < 0)
-      best = { provider: account, standing, limitedCount: limited.length };
+    if (until !== undefined) limited.push({ account, until });
+    else if (takesMovedThreads(account))
+      open.push({
+        instanceId: account.instanceId,
+        account,
+        standing: accountStanding(account, input.now, null),
+        limitedAbove: limited.length,
+      });
   }
-  if (best) {
-    const { provider: active, limitedCount } = best;
-    return limitedCount === 0
-      ? { kind: "ready", active }
+  const [best] = rankAccounts(input.settings.providerInstanceFailoverOrder, open);
+  if (best !== undefined) {
+    const above = limited.slice(0, best.limitedAbove);
+    return above.length === 0
+      ? { kind: "ready", active: best.account }
       : {
           kind: "switched",
-          active,
-          limited: limited.slice(0, limitedCount),
-          until: earliest(returns.slice(0, limitedCount)),
+          active: best.account,
+          limited: above.map(({ account }) => account),
+          until: earliest(above.map(({ until }) => until)),
         };
   }
-  return limited.length === 0 ? null : { kind: "exhausted", until: earliest(returns) };
+  const returning = limited.filter(({ account }) => takesMovedThreads(account));
+  return returning.length === 0
+    ? null
+    : { kind: "exhausted", until: earliest(returning.map(({ until }) => until)) };
 }
 
 export interface AccountFailoverEntry {
@@ -2928,10 +2981,7 @@ export function collectAccountFailover(
       readonly entry: { readonly target: { readonly label: string } };
       readonly serverConfig: {
         readonly providers: readonly ServerProvider[];
-        readonly settings: Pick<
-          ServerSettings,
-          "failoverLimitedThreads" | "providerInstanceFailoverOrder"
-        >;
+        readonly settings: AccountFailoverSettings;
         readonly environment: {
           readonly capabilities: { readonly usageLimitAccountFailover?: boolean | undefined };
         };

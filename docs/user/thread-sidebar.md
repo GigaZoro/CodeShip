@@ -918,9 +918,9 @@ open until that reset, the thread continues on another signed-in account of that
 that has room to run. It takes the account whose weekly allowance resets soonest, however far
 off that reset is, because what is left of that week is lost first. When two reset together, the
 one with more quota left goes first, and then the saved account order decides. Accounts near their
-limit (soft-draining) and accounts without a live reading come after the others, but an account in
-the last 24 hours of its week is not held back for being near its limit. Plan usage goes before
-included API credits, and those before prepaid credits. A reset less than
+limit (soft-draining) and accounts without a live reading come after the others. In the last 24
+hours of an account's week its weekly limit no longer holds it back, but a session limit still does.
+Plan usage goes before included API credits, and those before prepaid credits. A reset less than
 five minutes away is waited out instead. An account that hit a limit is skipped
 until it resets. When the provider gives no reset, CodeShip holds the account for five
 hours from the refusal, or for its shortest reported usage window when that is shorter.

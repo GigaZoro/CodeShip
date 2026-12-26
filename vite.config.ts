@@ -45,16 +45,17 @@ const RESTRICTED_ACCOUNT_RANKING_IMPORTS = {
   importNames: [
     "accountHeadroomPercent",
     "accountStanding",
-    "compareAccounts",
-    "compareAccountSpending",
+    "compareAccountTiers",
     "compareAccountUsagePriority",
     "compareQuotaRoom",
     "expiringPlanReset",
+    "leavesForBetterAccount",
     "quotaTier",
+    "rankAccounts",
     "softDrainingUsageWindow",
   ],
   message:
-    "Take accounts in the order AccountRouting's accountsWithRoom returns, or accountFailoverStatus on a client. A second order sends work to another account than the rest of the app.",
+    "Take accounts in the order AccountRouting's accountsWithRoom returns, accountsInWorkOrder before the turn router runs, or accountFailoverStatus on a client. A second order sends work to another account than the rest of the app.",
 };
 
 const SHARED_RESTRICTED_IMPORT_PATHS = [

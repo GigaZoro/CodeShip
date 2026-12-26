@@ -40,6 +40,7 @@ import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
+import { isLoginExpired } from "@t3tools/shared/providerLoginExpiry";
 import { isAccountReady } from "@t3tools/shared/serverSettings";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -2145,7 +2146,7 @@ export const layer = Layer.effect(
               !scoped.enabled ||
               !scoped.installed ||
               scoped.auth.status === "unauthenticated" ||
-              (scoped.auth.loginExpiresAt && Date.parse(scoped.auth.loginExpiresAt) <= at) ||
+              isLoginExpired(scoped.auth.loginExpiresAt, at) ||
               !Equal.equals(usageAccountIdentity(scoped), usageAccountIdentity(current)) ||
               scoped.instanceId !== provider.instanceId ||
               scoped.driver !== provider.driver ||

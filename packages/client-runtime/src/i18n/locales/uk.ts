@@ -2526,8 +2526,8 @@ const catalog: MessageCatalog = {
     "Оренда закінчується після вказаної кількості хвилин, навіть якщо пристрій використовується. Збереження перезапускає цей хост, що звільняє його пристрої.",
   "A limit whose plan reset is this close is waited out and uses no banked reset, even one about to expire.":
     "Ліміт, скидання тарифу якого так близько, перечікується без використання накопичених скидань, навіть якщо їхній термін дії спливає.",
-  "A limited thread continues on the account whose weekly limit resets soonest, leaving accounts near their limit for last. Ties go to the account with the most usage left, then to this order.":
-    "Чат, що досяг ліміту, продовжується на обліковому записі, тижневий ліміт якого скидається найраніше; облікові записи на межі ліміту йдуть останніми. За однакового часу скидання вибирається той, де залишилося більше квоти, а далі діє цей порядок.",
+  "A limited thread continues on the account whose weekly limit resets soonest. Accounts near a limit go last, but a weekly limit stops counting in its final 24 hours. Ties go to the account with the most usage left, then to this order.":
+    "Чат, що досяг ліміту, продовжується на обліковому записі, тижневий ліміт якого скидається найраніше. Облікові записи на межі ліміту йдуть останніми, але тижневий ліміт не враховується в останні 24 години перед скиданням. За однакового часу скидання вибирається той, де залишилося більше квоти, а далі діє цей порядок.",
   "A line or record exceeds the 1 MB preview limit.":
     "Рядок або запис перевищує ліміт попереднього перегляду в 1 МБ.",
   "A link reaches one machine and stops there.": "Зв’язок веде лише до одного комп’ютера.",

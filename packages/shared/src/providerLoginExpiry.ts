@@ -8,6 +8,10 @@ export type ProviderLoginExpiry =
   | { readonly state: "expiring"; readonly expiresAt: string; readonly daysLeft: number }
   | { readonly state: "expired"; readonly expiresAt: string };
 
+/** Whether a provider's login ended, so its next turn fails until the person signs in again. */
+export const isLoginExpired = (loginExpiresAt: string | undefined, nowMs: number): boolean =>
+  providerLoginExpiry(loginExpiresAt, nowMs)?.state === "expired";
+
 /** Reads a provider's `auth.loginExpiresAt` against the clock; undefined when it has none. */
 export function providerLoginExpiry(
   loginExpiresAt: string | undefined,

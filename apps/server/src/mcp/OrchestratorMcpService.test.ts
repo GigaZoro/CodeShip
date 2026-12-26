@@ -60,6 +60,7 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
+import { ACCOUNT_FUNDING } from "@t3tools/shared/usageLimits";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -5405,7 +5406,12 @@ describe("OrchestratorMcpService provider resolution", () => {
               Ref.get(limit).pipe(
                 Effect.map((limited) =>
                   limited === null
-                    ? [{ ...selection, mcpSignInsNeeded: [], onCredits: false }]
+                    ? [
+                        {
+                          ...selection,
+                          standing: { funding: ACCOUNT_FUNDING.plan, signInNeeded: false },
+                        },
+                      ]
                     : [],
                 ),
               ),
@@ -7780,6 +7786,14 @@ describe("OrchestratorMcpService provider resolution", () => {
             candidateDriver: driver,
           },
           {
+            name: "inherited-needs-mcp-sign-in-beside-api-credit",
+            inheritedEnabled: true,
+            peerEnabled: true,
+            explicit: false,
+            selectedInstanceId: codexInstanceId,
+            candidateDriver: driver,
+          },
+          {
             name: "inherited-on-prepaid-credits",
             inheritedEnabled: true,
             peerEnabled: true,
@@ -7860,8 +7874,13 @@ describe("OrchestratorMcpService provider resolution", () => {
                         {
                           instanceId: codexAltInstanceId,
                           model: "codex-alt-model",
-                          mcpSignInsNeeded: [],
-                          onCredits: false,
+                          standing: {
+                            funding:
+                              testCase.name === "inherited-needs-mcp-sign-in-beside-api-credit"
+                                ? ACCOUNT_FUNDING.apiCredit
+                                : ACCOUNT_FUNDING.plan,
+                            signInNeeded: false,
+                          },
                         },
                       ]
                     : []),
@@ -7870,9 +7889,13 @@ describe("OrchestratorMcpService provider resolution", () => {
                         {
                           instanceId: codexInstanceId,
                           model: "gpt-5.4",
-                          mcpSignInsNeeded:
-                            testCase.name === "inherited-needs-mcp-sign-in" ? ["threadpage"] : [],
-                          onCredits: testCase.name === "inherited-on-prepaid-credits",
+                          standing: {
+                            funding:
+                              testCase.name === "inherited-on-prepaid-credits"
+                                ? ACCOUNT_FUNDING.prepaidCredits
+                                : ACCOUNT_FUNDING.plan,
+                            signInNeeded: testCase.name.startsWith("inherited-needs-mcp-sign-in"),
+                          },
                         },
                       ]
                     : []),

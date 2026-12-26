@@ -1,6 +1,7 @@
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProviderUsageWindow } from "@t3tools/contracts/providerUsageLimits";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettings } from "@t3tools/contracts/settings";
 import * as DateTime from "effect/DateTime";
 
 const HOUR = 60 * 60_000;
@@ -93,10 +94,32 @@ export const payPerUseAccount = (id: string, balanceState: "available" | "exhaus
     payPerUse: { ...apiCredit(72), balanceState },
   });
 
-interface AccountOrderCase {
+/** An account whose next turn spends API credit, since its grant ends before its week. */
+export const creditedAccount = (id: string) =>
+  weeklyAccount(id, 90, 30, { overrides: { payPerUse: apiCredit(12) } });
+
+/** Settings that switch between `accounts` in the order given. */
+export const accountOrderSettings = (
+  accounts: ReadonlyArray<ServerProvider>,
+  interactiveOnly: ReadonlyArray<string> = [],
+): ServerSettings => ({
+  ...DEFAULT_SERVER_SETTINGS,
+  providerInstances: Object.fromEntries(
+    accounts.map(({ instanceId, driver, enabled }) => [
+      instanceId,
+      { driver, enabled, allowBackground: !interactiveOnly.includes(instanceId) },
+    ]),
+  ),
+  providerInstanceFailoverOrder: accounts.map(({ instanceId }) => instanceId),
+  failoverLimitedThreads: true,
+});
+
+export interface AccountOrderCase {
   readonly name: string;
   /** Accounts of one provider in saved order. */
   readonly accounts: ReadonlyArray<ServerProvider>;
+  /** Accounts kept for chats a person sends, which no automatic path uses. */
+  readonly interactiveOnly?: ReadonlyArray<string>;
   /** The order in which work reaches them. */
   readonly expected: ReadonlyArray<string>;
 }
@@ -156,10 +179,7 @@ export const ACCOUNT_ORDER_CASES: ReadonlyArray<AccountOrderCase> = [
   },
   {
     name: "an account whose next turn would spend API credit after plan usage",
-    accounts: [
-      weeklyAccount("credited", 90, 30, { overrides: { payPerUse: apiCredit(12) } }),
-      weeklyAccount("draining", 7, 144),
-    ],
+    accounts: [creditedAccount("credited"), weeklyAccount("draining", 7, 144)],
     expected: ["draining", "credited"],
   },
   {
@@ -171,5 +191,37 @@ export const ACCOUNT_ORDER_CASES: ReadonlyArray<AccountOrderCase> = [
     name: "the saved order when the weeks end together with equal room",
     accounts: [weeklyAccount("first", 50, 144), weeklyAccount("second", 50, 144)],
     expected: ["first", "second"],
+  },
+  {
+    name: "no account whose login ended since it was last checked",
+    accounts: [
+      weeklyAccount("lapsed", 60, 30, {
+        overrides: {
+          auth: { status: "authenticated", funding: "included", loginExpiresAt: inHours(-0.1) },
+        },
+      }),
+      weeklyAccount("later", 61, 144),
+    ],
+    expected: ["later"],
+  },
+  {
+    name: "no account kept for chats a person sends",
+    accounts: [weeklyAccount("reserved", 60, 30), weeklyAccount("later", 61, 144)],
+    interactiveOnly: ["reserved"],
+    expected: ["later"],
+  },
+  {
+    name: "an account its provider reopened before the reset its full week gave",
+    accounts: [
+      weeklyAccount("draining", 7, 144),
+      orderedAccount("reopened", {
+        usageLimits: {
+          checkedAt: inHours(0),
+          usageAllowed: true,
+          windows: [{ ...usageWindow("weekly", 0, 30), observedAt: inHours(-1) }],
+        },
+      }),
+    ],
+    expected: ["reopened", "draining"],
   },
 ];

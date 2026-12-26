@@ -59,7 +59,7 @@ export function AccountFailoverSettings({
               key={accounts[0]!.driver}
               title={t("{provider} account order", { provider: name })}
               description={t(
-                "A limited thread continues on the account whose weekly limit resets soonest, leaving accounts near their limit for last. Ties go to the account with the most usage left, then to this order.",
+                "A limited thread continues on the account whose weekly limit resets soonest. Accounts near a limit go last, but a weekly limit stops counting in its final 24 hours. Ties go to the account with the most usage left, then to this order.",
               )}
             >
               <ol className="flex flex-col gap-1 pt-2 pb-2">

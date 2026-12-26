@@ -2726,29 +2726,22 @@ const make = Effect.gen(function* () {
           background: true,
           requesterThreadId: input.parent.thread.id,
         });
-        // A parent account that would spend prepaid credits, or must sign in to an MCP server again
-        // and so start the child without its tools, is left for an account that ranks above it:
-        // plan usage before credits, which cost money, then no sign-in to redo.
-        const rank = (candidate: (typeof withRoom)[number]) =>
-          (candidate.onCredits ? 2 : 0) + (candidate.mcpSignInsNeeded.length > 0 ? 1 : 0);
-        const parent = withRoom.find((candidate) => candidate.instanceId === inherited.instanceId);
-        const parentRank = parent === undefined ? 0 : rank(parent);
-        if (!parentCanRun || parentRank > 0) {
-          for (const candidate of withRoom) {
-            if (parentCanRun && rank(candidate) >= parentRank) continue;
-            if (!healthyCandidates.some((provider) => provider.instanceId === candidate.instanceId))
-              continue;
-            if (
-              !(yield* threadManagement.isProviderInstanceEnabledForProject({
-                projectId: input.parent.thread.projectId,
-                instanceId: candidate.instanceId,
-              }))
-            )
-              continue;
-            instanceId = candidate.instanceId;
-            driverModel = candidate.model;
-            break;
-          }
+        for (const candidate of AccountRouting.delegateAccounts(withRoom, {
+          instanceId: inherited.instanceId,
+          canRun: parentCanRun,
+        })) {
+          if (!healthyCandidates.some((provider) => provider.instanceId === candidate.instanceId))
+            continue;
+          if (
+            !(yield* threadManagement.isProviderInstanceEnabledForProject({
+              projectId: input.parent.thread.projectId,
+              instanceId: candidate.instanceId,
+            }))
+          )
+            continue;
+          instanceId = candidate.instanceId;
+          driverModel = candidate.model;
+          break;
         }
       }
     }

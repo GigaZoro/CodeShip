@@ -22,7 +22,7 @@ import type {
   ProviderMcpManagement,
   ProviderMcpSignIn,
 } from "@t3tools/provider-core/server/driver";
-import { providerLoginExpiry } from "@t3tools/shared/providerLoginExpiry";
+import { isLoginExpired } from "@t3tools/shared/providerLoginExpiry";
 import * as Cache from "effect/Cache";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -55,7 +55,7 @@ export const canListMcpServers = (provider: ServerProvider, nowMs: number) =>
   provider.installed &&
   provider.availability !== "unavailable" &&
   provider.auth.status === "authenticated" &&
-  providerLoginExpiry(provider.auth.loginExpiresAt, nowMs)?.state !== "expired";
+  !isLoginExpired(provider.auth.loginExpiresAt, nowMs);
 
 const ORIGIN_ORDER: Record<ProviderMcpServer["origin"], number> = {
   config: 0,

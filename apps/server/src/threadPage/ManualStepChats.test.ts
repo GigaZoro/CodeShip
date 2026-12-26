@@ -249,9 +249,46 @@ describe("ManualStepChats", () => {
     }),
   );
 
+  it.effect("starts on the account whose week ends first when no default model is configured", () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const weekly = (usedPercent: number, hours: number) => ({
+        usageLimits: {
+          checkedAt: DateTime.formatIso(now),
+          windows: [
+            {
+              id: "seven_day",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent,
+              resetsAt: DateTime.formatIso(DateTime.add(now, { hours })),
+            },
+          ],
+        },
+      });
+      const limited = ProviderInstanceId.make("claude_limited");
+      const { launches } = yield* start(
+        [
+          provider(signedOut, weekly(10, 144)),
+          provider(limited, weekly(100, 5)),
+          provider(signedIn, weekly(60, 34)),
+        ],
+        { settings: { providerInstances: { [limited]: { driver: claude } } } },
+      );
+      expect(launches[0]?.modelSelection).toEqual({ instanceId: signedIn, model: "large" });
+    }),
+  );
+
   it.effect.each([
     ["is turned off", { enabled: false }, provider(signedOut)],
     ["is signed out", {}, provider(signedOut, { auth: { status: "unauthenticated" } })],
+    [
+      "has a lapsed login",
+      {},
+      provider(signedOut, {
+        auth: { status: "authenticated", loginExpiresAt: "1969-12-31T00:00:00.000Z" },
+      }),
+    ],
   ] as const)("skips a default model whose account %s", ([, instance, defaultAccount]) =>
     Effect.gen(function* () {
       const { launches } = yield* start([defaultAccount, provider(signedIn)], {

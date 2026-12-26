@@ -5982,7 +5982,7 @@ describe("MCP sign-ins in the layer", () => {
       );
     }),
   );
-  it.effect("says which servers each account with room must sign in to", () =>
+  it.effect("says which accounts with room must sign in to an MCP server again", () =>
     Effect.gen(function* () {
       const { layer } = yield* harness;
       const accounts = yield* Effect.gen(function* () {
@@ -5994,11 +5994,11 @@ describe("MCP sign-ins in the layer", () => {
         });
       }).pipe(Effect.provide(layer));
       assert.deepEqual(
-        accounts.map((account) => [account.instanceId, account.mcpSignInsNeeded]),
+        accounts.map((account) => [account.instanceId, account.standing.signInNeeded]),
         [
-          [primary, []],
-          [second, []],
-          [third, [THREADPAGE]],
+          [primary, false],
+          [second, false],
+          [third, true],
         ],
       );
     }),

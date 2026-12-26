@@ -2358,6 +2358,22 @@ describe("signedInResumeCommand", () => {
         ),
       },
     ],
+    [
+      "the account's login ended after that check",
+      {
+        providers: providers.map((candidate) =>
+          candidate.instanceId === "claudeAgent"
+            ? {
+                ...candidate,
+                auth: {
+                  ...candidate.auth,
+                  loginExpiresAt: DateTime.formatIso(DateTime.makeUnsafe(now - 60_000)),
+                },
+              }
+            : candidate,
+        ),
+      },
+    ],
     // The account's status was read before the rejection reached it.
     [
       "no check ran since the stop",

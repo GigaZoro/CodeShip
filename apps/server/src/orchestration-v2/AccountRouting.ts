@@ -53,7 +53,7 @@ import {
   withModelSelectionOptions,
 } from "@t3tools/shared/model";
 import {
-  canAccountRun,
+  canAccountTakeTurn,
   isAccountReady,
   isMetaOrchestratorModel,
   orderProviderInstancesForFailover,
@@ -65,6 +65,10 @@ import {
   supportsAccountFailover,
 } from "@t3tools/shared/serverSettings";
 import {
+  ACCOUNT_FUNDING,
+  type AccountFunding,
+  type AccountStanding,
+  type AccountTier,
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
   codexCreditStanding,
   hasIncludedUsage,
@@ -76,8 +80,9 @@ import {
   isPayPerUseAccount,
   exhaustedUsageWindow,
   accountStanding,
-  compareAccounts,
-  compareAccountSpending,
+  compareAccountTiers,
+  leavesForBetterAccount,
+  rankAccounts,
   isCodexCloudAccount,
   isMeteredAntigravity,
   isSubscriptionAccount,
@@ -629,7 +634,7 @@ const isBackgroundContext = (input: {
 }): boolean => input.background === true || input.scheduled === true;
 
 /** The model this account would run for `model`, usage limits aside, or null when it cannot. */
-type ModelAdmissionInput = Pick<AccountRoutingContext, "settings"> & {
+type ModelAdmissionInput = Pick<AccountRoutingContext, "settings" | "nowMs"> & {
   readonly projectId: ProjectId;
   readonly model: string;
   readonly background?: boolean | undefined;
@@ -640,7 +645,8 @@ type ModelAdmissionInput = Pick<AccountRoutingContext, "settings"> & {
 
 function runnableModel(provider: ServerProvider, input: ModelAdmissionInput): string | null {
   if (
-    !canAccountRun(provider, input.settings, input.projectId, {
+    !canAccountTakeTurn(provider, input.settings, input.projectId, {
+      nowMs: input.nowMs,
       background: isBackgroundContext(input),
     })
   )
@@ -727,11 +733,7 @@ export function automaticAccountEligibility(
     Pick<AccountRoutingContext, "workspaceFunding" | "workspaceFundingByModel">,
 ) {
   const model = runnableModel(provider, input);
-  if (
-    model === null ||
-    (provider.auth.loginExpiresAt && Date.parse(provider.auth.loginExpiresAt) <= input.nowMs)
-  )
-    return { kind: "account_unavailable" } as const;
+  if (model === null) return { kind: "account_unavailable" } as const;
   if (isCodexCloudAccount(provider)) return { kind: "metered" } as const;
   const { funding, source } = autoFundingEvidence(provider, model, input);
   if (isPayPerUseAccount(provider)) return { kind: "metered" } as const;
@@ -948,6 +950,7 @@ export function accountsWithRoom(
   readonly model: string;
   /** New work on it spends the prepaid credits the user allowed, not plan usage. */
   readonly onCredits: boolean;
+  readonly standing: AccountStanding;
 }> {
   if (input.funding !== "verified" && !driverKnowsModelRoom(input, input.driver, input.model)) {
     if (observe)
@@ -967,9 +970,25 @@ export function accountsWithRoom(
       },
     ];
   });
-  return orderProviderInstancesForFailover(input.settings.providerInstanceFailoverOrder, eligible)
-    .toSorted((a, b) => compareAccounts(a.standing, b.standing))
-    .map(({ instanceId, model, onCredits }) => ({ instanceId, model, onCredits }));
+  return rankAccounts(input.settings.providerInstanceFailoverOrder, eligible);
+}
+
+/**
+ * Where a delegate that names only its parent's provider may run, best first. A parent that can run
+ * it keeps it, unless it would spend credits or must sign in to an MCP server again and so start
+ * the child without its tools: then an account of a better tier takes it.
+ */
+export function delegateAccounts<
+  T extends { readonly instanceId: ProviderInstanceId; readonly standing: AccountTier },
+>(
+  withRoom: ReadonlyArray<T>,
+  parent: { readonly instanceId: ProviderInstanceId; readonly canRun: boolean },
+): ReadonlyArray<T> {
+  if (!parent.canRun) return withRoom;
+  const own = withRoom.find((account) => account.instanceId === parent.instanceId);
+  return own === undefined
+    ? []
+    : withRoom.filter((account) => compareAccountTiers(account.standing, own.standing) < 0);
 }
 
 function accountSearchEligibility(provider: ServerProvider, input: AccountSearch) {
@@ -1099,8 +1118,8 @@ export interface AccountRouteInput extends AccountRoutingContext, McpSignIns {
 
 /**
  * Where a selection that names a pay-per-use account runs: a thread keeps an account with room
- * unless a better-billed one ranks above it, or while it has plan room and holds its thinking; else
- * the top one with room. A named plan account is the caller's choice and stays. With none, it keeps
+ * unless one ranked above it spends better or loses its week sooner, or while it has plan room and
+ * holds its thinking; else the top one with room. A named plan account is the caller's choice and stays. With none, it keeps
  * a plan account that can still run, else the one whose limit ends first. Auto selections resolve through `AutoQuotaRouting` instead.
  */
 export function routeAccount(input: AccountRouteInput): ModelSelection {
@@ -1136,24 +1155,10 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
         const pinned =
           input.currentHoldsThinking === true && hasIncludedUsage(current, input.nowMs, model);
         if (pinned) return keep;
-        // Plan usage comes first, then no sign-in, so the top one is the move or there is none.
         const top = withRoom[0];
         if (top === undefined || top.instanceId === current.instanceId) return keep;
-        const better = input.providers.find((provider) => provider.instanceId === top.instanceId);
         const onCredits = runsOnCredits(current, input, canonicalModel(current, model));
-        if (
-          better &&
-          compareAccountSpending(
-            standingFor(better, input, top.model, top.onCredits),
-            standingFor(current, input, model, onCredits),
-          ) < 0
-        ) {
-          return top;
-        }
-        const signedIn = pendingSignIns(input, current.instanceId).length === 0;
-        return !signedIn &&
-          pendingSignIns(input, top.instanceId).length === 0 &&
-          (onCredits || !top.onCredits)
+        return leavesForBetterAccount(top.standing, standingFor(current, input, model, onCredits))
           ? top
           : keep;
       }
@@ -1161,18 +1166,18 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
     const top = withRoom[0];
     if (top === undefined) return undefined;
     const namedModel = runnableModel(named, search);
-    if (namedModel !== null && accountLimitEnd(named, input, namedModel) === null) {
-      const topProvider = input.providers.find(
-        (provider) => provider.instanceId === top.instanceId,
-      );
-      if (
-        topProvider &&
-        compareAccountUsagePriority(topProvider, named, input.nowMs, namedModel) > 0
-      ) {
-        return { instanceId: named.instanceId, model: namedModel };
-      }
-    }
-    return top;
+    // The API account the caller named goes first only while its grant ends before every plan.
+    const namedFirst =
+      namedModel !== null &&
+      accountLimitEnd(named, input, namedModel) === null &&
+      withRoom.every(({ instanceId }) => {
+        const plan = input.providers.find((provider) => provider.instanceId === instanceId);
+        return (
+          plan !== undefined &&
+          compareAccountUsagePriority(plan, named, input.nowMs, namedModel) > 0
+        );
+      });
+    return namedFirst ? { instanceId: named.instanceId, model: namedModel } : top;
   };
   const pickTarget = () => {
     const picked = pickWithRoom();
@@ -1324,21 +1329,26 @@ function routeNamedLaunch(input: AccountRoutingContext & McpSignIns & LaunchInpu
     driver: current.driver,
     model: input.selection.model,
   }).filter((account) => account.instanceId !== current.instanceId);
-  const onPlan = (account: (typeof others)[number]) => !account.onCredits;
-  const signedIn = (account: (typeof others)[number]) =>
-    pendingSignIns(input, account.instanceId).length === 0;
-  const target =
-    disallowedForBackground || signedOut || limited
-      ? others[0]
-      : onCredits
-        ? (others.find(onPlan) ?? (mcpServers.length > 0 ? others.find(signedIn) : undefined))
-        : others.find((account) => signedIn(account) && onPlan(account));
+  const mustLeave = disallowedForBackground || signedOut || limited;
+  const own = standingFor(
+    current,
+    input,
+    canonicalModel(current, input.selection.model),
+    onCredits,
+  );
+  // An account that can take the launch gives it up only for one that saves credits or a sign-in.
+  const target = mustLeave
+    ? others[0]
+    : others.find(
+        ({ standing }) =>
+          compareAccountTiers(standing, own) < 0 && (onCredits || !standing.signInNeeded),
+      );
   if (target !== undefined) {
     return {
       selection: { ...input.selection, instanceId: target.instanceId, model: target.model },
       failover: signedOut
         ? { reason: "signedOut" }
-        : disallowedForBackground || limited || (onCredits && onPlan(target))
+        : disallowedForBackground || limited || (onCredits && !target.onCredits)
           ? { reason: "usageLimit" }
           : { reason: "mcpSignIn", mcpServers },
     };
@@ -1412,7 +1422,10 @@ export function unresolvedFallbackSelections(
     const eligibleOfDriver = driverProviders.filter(
       (provider) =>
         isSubscriptionAccount(provider) &&
-        canAccountRun(provider, input.settings, input.projectId, { background }),
+        canAccountTakeTurn(provider, input.settings, input.projectId, {
+          nowMs: input.nowMs,
+          background,
+        }),
     );
     if (eligibleOfDriver.length === 0) {
       push({
@@ -1460,7 +1473,10 @@ function crossProviderSearches(
   const eligible = input.providers.filter(
     (provider) =>
       provider.driver !== primaryDriver &&
-      canAccountRun(provider, input.settings, input.projectId, options),
+      canAccountTakeTurn(provider, input.settings, input.projectId, {
+        nowMs: input.nowMs,
+        ...options,
+      }),
   );
   const searches = (input.fallbackModelSelections ?? []).flatMap((selection) => {
     const named = eligible.find((provider) => provider.instanceId === selection.instanceId);
@@ -1530,6 +1546,7 @@ function crossProviderRoutes(
 ): ReadonlyArray<{
   readonly selection: ModelSelection;
   readonly driver: ProviderDriverKind;
+  readonly funding: AccountFunding;
   readonly onCredits: boolean;
   readonly tierDistance: number;
 }> {
@@ -1586,6 +1603,7 @@ function crossProviderRoutes(
         {
           selection: routedSelection,
           driver,
+          funding: account.standing.funding,
           onCredits,
           tierDistance,
         },
@@ -1735,14 +1753,14 @@ type LimitFailoverInput = AccountRoutingContext &
 
 interface LimitFailoverPick {
   readonly selection: ModelSelection;
-  readonly onCredits: boolean;
+  readonly funding: AccountFunding;
 }
 
 /**
  * Failover target for an existing chat at a usage limit, never on a pay-per-use account. Plan usage
  * comes before prepaid credits: a same-provider account, then the Auto model nearest the task's tier.
  * A chat that names its provider keeps its model there and leaves only for another's plan usage.
- * Plan usage on an account that must sign in to an MCP server again comes after signed-in accounts'.
+ * An account that must sign in to an MCP server again takes it only to save credits.
  */
 export function autoLimitFailoverTarget(
   context: LimitFailoverInput,
@@ -1752,10 +1770,12 @@ export function autoLimitFailoverTarget(
     (provider) => pendingSignIns(context, provider.instanceId).length === 0,
   );
   const ready = searchLimitFailover(context, signedIn, observe);
-  if ((ready && !ready.onCredits) || signedIn.length === context.providers.length)
+  if (ready?.funding === ACCOUNT_FUNDING.plan || signedIn.length === context.providers.length)
     return ready?.selection;
   const widened = searchLimitFailover(context, context.providers, observe);
-  return (widened?.onCredits === false ? widened : (ready ?? widened))?.selection;
+  const savesCredits =
+    widened !== undefined && (ready === undefined || widened.funding < ready.funding);
+  return (savesCredits ? widened : ready)?.selection;
 }
 
 function searchLimitFailover(
@@ -1785,8 +1805,8 @@ function searchLimitFailover(
         current.driver,
         input.routingConstraints,
       ).filter((profile) => canonicalModel(current, profile.model) !== original);
-  let plan: { readonly selection: ModelSelection; readonly tierDistance: number } | undefined;
-  let credit: ModelSelection | undefined;
+  let plan: (LimitFailoverPick & { readonly tierDistance: number }) | undefined;
+  let credit: LimitFailoverPick | undefined;
   for (const profile of [input.selection, ...alternatives]) {
     const sameModel = !("tierDistance" in profile);
     const accounts = accountsWithRoom(
@@ -1803,16 +1823,19 @@ function searchLimitFailover(
       (account) => (!sameModel && !input.recheck) || account.instanceId !== current.instanceId,
     );
     if (!target) continue;
-    const selection = {
-      ...selectionForAccount(input.providers, target, profile.options),
-      quotaAwareAuto: true as const,
+    const pick: LimitFailoverPick = {
+      selection: {
+        ...selectionForAccount(input.providers, target, profile.options),
+        quotaAwareAuto: true,
+      },
+      funding: target.standing.funding,
     };
     if (target.onCredits) {
-      credit ??= selection;
+      credit ??= pick;
       continue;
     }
-    if (sameModel) return { selection, onCredits: false };
-    plan = { selection, tierDistance: profile.tierDistance };
+    if (sameModel) return pick;
+    plan = { ...pick, tierDistance: profile.tierDistance };
     break;
   }
   const cross = input.ownProviderOnly
@@ -1822,14 +1845,11 @@ function searchLimitFailover(
         current.driver,
         { allowWhenFailoverOff: true, ...(observe ? { observe } : {}) },
       )[0];
-  if (plan && (!cross || cross.onCredits || plan.tierDistance <= cross.tierDistance)) {
-    return { selection: plan.selection, onCredits: false };
-  }
-  if (!cross || (cross.onCredits && (credit || named)))
-    return credit && { selection: credit, onCredits: true };
+  if (plan && (!cross || cross.onCredits || plan.tierDistance <= cross.tierDistance)) return plan;
+  if (!cross || (cross.onCredits && (credit || named))) return credit;
   return {
     selection: { ...cross.selection, quotaAwareAuto: true },
-    onCredits: cross.onCredits,
+    funding: cross.funding,
   };
 }
 
@@ -2130,10 +2150,10 @@ export function startedAutoRoute(
     (account) =>
       account.instanceId !== current.instanceId &&
       !account.onCredits &&
-      pendingSignIns(input, account.instanceId).length === 0 &&
       acceptsRecovery(account.instanceId, account.model),
   );
-  if (target !== undefined) {
+  // Every account after one that must sign in must too, or spends API credit: full routing decides.
+  if (target !== undefined && !target.standing.signInNeeded) {
     return {
       kind: "same_provider",
       selection: selectionForAccount(input.providers, target, owner.options),
@@ -2145,7 +2165,8 @@ export function startedAutoRoute(
 
 /** The fallback model selection, when it or another account of its provider can take the launch now. */
 function fallbackLaunch(
-  input: AccountRoutingContext & { readonly projectId: ProjectId; readonly background?: boolean },
+  input: AccountRoutingContext &
+    McpSignIns & { readonly projectId: ProjectId; readonly background?: boolean },
   signedOut: ServerProvider,
 ): ModelSelection | null {
   const fallback = input.settings.fallbackModelSelection;
@@ -2156,30 +2177,29 @@ function fallbackLaunch(
     providerInstances: input.settings.providerInstances,
   });
   if (driver === undefined) return null;
-  const named = input.providers.find((candidate) => candidate.instanceId === fallback.instanceId);
-  const ordered = orderProviderInstancesForFailover(
-    input.settings.providerInstanceFailoverOrder,
-    input.providers.filter(
-      (candidate) =>
-        candidate.driver === driver &&
-        candidate.instanceId !== signedOut.instanceId &&
-        candidate.instanceId !== fallback.instanceId &&
-        !isPayPerUseAccount(candidate),
-    ),
-  );
-  const candidates =
-    named !== undefined && named.instanceId !== signedOut.instanceId && !isPayPerUseAccount(named)
-      ? [named, ...ordered]
-      : ordered;
-  for (const provider of candidates) {
+  const usable = input.providers.flatMap((provider) => {
+    if (
+      provider.driver !== driver ||
+      provider.instanceId === signedOut.instanceId ||
+      isPayPerUseAccount(provider)
+    )
+      return [];
     const model = runnableModel(provider, { ...input, model: fallback.model });
-    if (model === null || accountLimitEnd(provider, input, model) !== null) continue;
-    const base = { ...fallback, instanceId: provider.instanceId, model };
-    const descriptors = provider.models.find((entry) => entry.slug === model)?.capabilities
-      ?.optionDescriptors;
-    return withModelSelectionOptions(base, acceptedOptionSelections(descriptors, fallback.options));
-  }
-  return null;
+    if (model === null || accountLimitEnd(provider, input, model) !== null) return [];
+    const standing = standingFor(provider, input, model, runsOnCredits(provider, input, model));
+    return [{ instanceId: provider.instanceId, provider, model, standing }];
+  });
+  const target =
+    usable.find(({ instanceId }) => instanceId === fallback.instanceId) ??
+    rankAccounts(input.settings.providerInstanceFailoverOrder, usable)[0];
+  if (target === undefined) return null;
+  const { instanceId, provider, model } = target;
+  const descriptors = provider.models.find((entry) => entry.slug === model)?.capabilities
+    ?.optionDescriptors;
+  return withModelSelectionOptions(
+    { ...fallback, instanceId, model },
+    acceptedOptionSelections(descriptors, fallback.options),
+  );
 }
 
 export interface LaunchLimit {
@@ -2318,7 +2338,10 @@ function delegateWait(
     input.providers.flatMap((provider) =>
       provider.driver === driver &&
       !isPayPerUseAccount(provider) &&
-      canAccountRun(provider, input.settings, input.projectId, { background: true })
+      canAccountTakeTurn(provider, input.settings, input.projectId, {
+        nowMs: input.nowMs,
+        background: true,
+      })
         ? [
             {
               instanceId: provider.instanceId,
@@ -2751,9 +2774,7 @@ export class AccountRouting extends Context.Service<
       ReadonlyArray<{
         readonly instanceId: ProviderInstanceId;
         readonly model: string;
-        readonly mcpSignInsNeeded: ReadonlyArray<string>;
-        /** New work on it spends the prepaid credits the user turned on, not plan usage. */
-        readonly onCredits: boolean;
+        readonly standing: AccountTier;
       }>
     >;
     /** Account-wide usage limits for the requester's new work, ending at the provider reset or T3 hold end. */
@@ -3131,6 +3152,7 @@ export const layer = Layer.effect(
           if (isPayPerUseAccount(provider) || isCodexCloudAccount(provider)) continue;
           const model = runnableModel(provider, {
             settings: input.settings,
+            nowMs: input.nowMs,
             projectId: input.projectId,
             model: requestedModel,
             background: input.background,
@@ -4009,7 +4031,11 @@ export const layer = Layer.effect(
             const scoped = providers.flatMap((provider) => {
               if (provider.driver !== input.driver || provider.auth.fundingScope !== "workspace")
                 return [];
-              const model = runnableModel(provider, { ...input, settings });
+              const model = runnableModel(provider, {
+                ...input,
+                settings,
+                nowMs: DateTime.toEpochMillis(now),
+              });
               return model === null ? [] : [{ provider, model }];
             });
             const readings = yield* Effect.forEach(
@@ -4044,11 +4070,7 @@ export const layer = Layer.effect(
             choices.length > 1
               ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers, input.driver)
               : null;
-          const ranked = activeRuns?.size ? accountsWithRoom({ ...context, activeRuns }) : choices;
-          return ranked.map((account) => ({
-            ...account,
-            mcpSignInsNeeded: pendingSignIns({ mcpSignInsNeeded }, account.instanceId),
-          }));
+          return activeRuns?.size ? accountsWithRoom({ ...context, activeRuns }) : choices;
         },
         (effect) =>
           effect.pipe(

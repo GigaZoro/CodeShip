@@ -42,6 +42,7 @@ import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { deepMerge } from "./Struct.ts";
 import { fromLenientJson } from "./schemaJson.ts";
+import { isLoginExpired } from "./providerLoginExpiry.ts";
 import {
   antigravityModelFamily,
   createModelSelection,
@@ -244,8 +245,8 @@ export function isAccountReady(account: RunnableAccount): boolean {
 }
 
 /**
- * Whether this account can take a turn in the project (null: on this machine), usage limits and
- * models aside.
+ * Whether this account is set up to take turns in the project (null: on this machine), usage limits
+ * and models aside. A picker that sends work asks `canAccountTakeTurn`, which also reads the clock.
  */
 export function canAccountRun(
   account: RunnableAccount,
@@ -254,6 +255,19 @@ export function canAccountRun(
   options?: { readonly background?: boolean | undefined },
 ): boolean {
   return isAccountReady(account) && isAccountEnabledIn(account, settings, projectId, options);
+}
+
+/** `canAccountRun` for work sent at `nowMs`: an account whose login has ended fails its next turn. */
+export function canAccountTakeTurn(
+  account: RunnableAccount,
+  settings: Pick<ServerSettings, "providerInstances" | "projectSettingsOverrides">,
+  projectId: ProjectId | null,
+  { nowMs, ...options }: { readonly nowMs: number; readonly background?: boolean | undefined },
+): boolean {
+  return (
+    canAccountRun(account, settings, projectId, options) &&
+    !isLoginExpired(account.auth.loginExpiresAt, nowMs)
+  );
 }
 
 // Both `claude-opus-5-5` and the older `claude-4.6-opus` naming.

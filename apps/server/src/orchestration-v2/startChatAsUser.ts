@@ -9,8 +9,13 @@ import { DEFAULT_PROVIDER_INTERACTION_MODE } from "@t3tools/contracts/providerPo
 import type { ServerProvider } from "@t3tools/contracts/server";
 import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
-import { canAccountRun } from "@t3tools/shared/serverSettings";
-import { isPayPerUseAccount, resolveNewThreadModelSelection } from "@t3tools/shared/usageLimits";
+import { canAccountTakeTurn } from "@t3tools/shared/serverSettings";
+import {
+  accountsInWorkOrder,
+  hasAutomaticUsageRoom,
+  isPayPerUseAccount,
+  resolveNewThreadModelSelection,
+} from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -73,29 +78,43 @@ function runnableSelection(
   providers: Providers,
   settings: ServerSettingsValue,
   projectId: ProjectId,
+  nowMs: number,
 ): ModelSelection | null {
   // The turn router selects the account for quota-aware Auto after reading live allowances.
   if (selection.quotaAwareAuto === true) return selection;
   const own = providers.find((provider) => provider.instanceId === selection.instanceId);
   if (own === undefined) return null;
-  return canAccountRun(own, settings, projectId) ? selection : null;
+  return canAccountTakeTurn(own, settings, projectId, { nowMs }) ? selection : null;
 }
 
-/** The first non-pay-per-use account that can run a turn, on its default model. */
+/**
+ * The first provider with a non-pay-per-use account that can run a turn, on the account of it that
+ * work reaches first and that account's default model.
+ */
 function firstRunnableSelection(
   providers: Providers,
   settings: ServerSettingsValue,
   projectId: ProjectId,
+  nowMs: number,
 ): ModelSelection | null {
-  for (const provider of providers) {
-    if (isPayPerUseAccount(provider)) continue;
+  const runnable = providers.flatMap((provider) => {
     const model =
       provider.models.find((candidate) => candidate.isDefault)?.slug ?? provider.models[0]?.slug;
-    if (model !== undefined && canAccountRun(provider, settings, projectId)) {
-      return { instanceId: provider.instanceId, model };
-    }
-  }
-  return null;
+    return model !== undefined &&
+      !isPayPerUseAccount(provider) &&
+      canAccountTakeTurn(provider, settings, projectId, { nowMs })
+      ? [{ provider, model }]
+      : [];
+  });
+  const [first] = runnable;
+  if (first === undefined) return null;
+  const withRoom = runnable.filter(
+    ({ provider, model }) =>
+      provider.driver === first.provider.driver && hasAutomaticUsageRoom(provider, nowMs, model),
+  );
+  const { provider, model } =
+    accountsInWorkOrder(settings.providerInstanceFailoverOrder, withRoom, nowMs)[0] ?? first;
+  return { instanceId: provider.instanceId, model };
 }
 
 const failure = (reason: StartChatAsUserError["reason"], detail: string) =>
@@ -130,8 +149,8 @@ export const makeResumeChatAsUser = Effect.gen(function* () {
 });
 
 /**
- * Starts a chat as the user, on the project's default model or else the first account that can
- * run it. For features that start a chat on the user's behalf.
+ * Starts a chat as the user, on the project's default model or else the account
+ * `firstRunnableSelection` picks. For features that start a chat on the user's behalf.
  */
 export const makeStartChatAsUser = Effect.gen(function* () {
   const environment = yield* ServerEnvironment.ServerEnvironment;
@@ -183,19 +202,20 @@ export const makeStartChatAsUser = Effect.gen(function* () {
       started === null || started.deletedAt !== null ? null : started.modelSelection;
     const pickModel = Effect.gen(function* () {
       const providers = yield* providerRegistry.getProviders;
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
       const preferred = resolveNewThreadModelSelection({
         defaultSelection: defaults.defaultModelSelection,
         fallbackSelection: defaults.fallbackModelSelection,
         providers,
         settings: defaults,
         projectId,
-        now: DateTime.toEpochMillis(yield* DateTime.now),
+        now: nowMs,
       }).selection;
       return (
         (preferred === null
           ? null
-          : runnableSelection(preferred, providers, defaults, projectId)) ??
-        firstRunnableSelection(providers, defaults, projectId)
+          : runnableSelection(preferred, providers, defaults, projectId, nowMs)) ??
+        firstRunnableSelection(providers, defaults, projectId, nowMs)
       );
     });
     const modelSelection = startedModel ?? (yield* pickModel);
