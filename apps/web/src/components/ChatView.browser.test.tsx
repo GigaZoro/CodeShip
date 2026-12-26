@@ -4,6 +4,7 @@ import {
   scopeProjectRef,
   scopeThreadRef,
 } from "@t3tools/client-runtime/environment";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   EnvironmentId,
   IssueTrackerKind,
@@ -14,6 +15,9 @@ import {
   WS_METHODS,
   type IssueDetail,
   type IssueRef,
+  type PreviewListInput,
+  type PreviewOpenInput,
+  type PreviewSessionSnapshot,
   type ThreadIssueLink,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -28,6 +32,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
+import { openUrlInPreview } from "~/browser/openFileInPreview";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
@@ -38,10 +43,13 @@ import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import stylesheet from "~/index.css?inline";
 import { environmentContextRecord } from "~/lib/composerContextRecords";
 import { startWorkspaceFocus } from "~/lib/workspaceFocus";
+import { usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";
+import { readThreadPreviewState, resetPreviewStateForTests } from "~/previewStateStore";
 import { usePromptStashStore } from "~/promptStashStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { previewEnvironment } from "~/state/preview";
 import { environmentThreadDetails } from "~/state/threads";
 import {
   ENVIRONMENT_ID,
@@ -1191,6 +1199,86 @@ it("selecting a side-chat tab focuses that side chat's composer", async () => {
   await userEvent.click(screen.getByRole("button", { name: side.title, exact: true }));
   await expect.element(sideEditor).toHaveFocus();
   await expect.element(mainEditor).toHaveTextContent("main draft");
+});
+
+it("floats the page a side chat's tab opens over that side chat, not beside it", async () => {
+  const parent = threadWithHistory("links-parent", 1);
+  const side = {
+    ...threadWithHistory("links-side", 1),
+    sideChatOf: parent.id,
+    olderSettled: true as const,
+  };
+  const tab = (tabId: string, url: string): PreviewSessionSnapshot => ({
+    threadId: side.id,
+    tabId,
+    navStatus: { _tag: "Success", url, title: tabId },
+    canGoBack: false,
+    canGoForward: false,
+    updatedAt: "2026-01-01T00:00:00.000Z",
+  });
+  await page.viewport(1400, 900);
+  using _environment = installFakeEnvironment([parent, side], { serverBrowser: true });
+  using _list = answerRpc(WS_METHODS.previewList, ({ threadId }: PreviewListInput) =>
+    Effect.succeed({
+      sessions: threadId === side.id ? [tab("tab-agent", "https://example.com/")] : [],
+      serverEpoch: "server-a",
+      revision: 1,
+    }),
+  );
+  using _open = answerRpc(WS_METHODS.previewOpen, ({ threadId, url }: PreviewOpenInput) => {
+    expect(threadId).toBe(side.id);
+    return Effect.succeed(tab(`tab-${new URL(url!).pathname.slice(1)}`, url!));
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const parentRef = scopeThreadRef(ENVIRONMENT_ID, parent.id);
+  const sideRef = scopeThreadRef(ENVIRONMENT_ID, side.id);
+  using _previews = {
+    [Symbol.dispose]: () => {
+      usePreviewMiniPlayerStore.getState().removeThread(sideRef);
+      resetPreviewStateForTests();
+    },
+  };
+  useRightPanelStore.getState().openThread(parentRef, side.id);
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${parent.id}`] }),
+  );
+  await router.load();
+  await using screen = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  const pane = screen.getByTestId("side-thread-pane");
+  await expect
+    .element(pane.getByRole("textbox", { name: `Message ${side.title}`, exact: true }))
+    .toBeVisible();
+  // The pane follows the side chat's tabs, though its own panel is not on screen.
+  await expect.poll(() => readThreadPreviewState(sideRef).activeTabId).toBe("tab-agent");
+
+  const openLink = (path: string, background: boolean) =>
+    act(async () => {
+      const result = await openUrlInPreview({
+        threadRef: sideRef,
+        url: `https://example.com/${path}`,
+        openerTabId: "tab-agent",
+        background,
+        openPreview: (input) => runAtomCommand(appAtomRegistry, previewEnvironment.open, input),
+      });
+      expect(result._tag).toBe("Success");
+    });
+  const player = pane.getByRole("region", { name: "Floating browser preview" });
+  await openLink("agents-link", true);
+  expect(readThreadPreviewState(sideRef).sessions).toHaveProperty("tab-agents-link");
+  await expect.element(player).not.toBeInTheDocument();
+
+  await openLink("persons-link", false);
+  await expect.element(player).toBeVisible();
+  // The side chat's own panel would open out of sight.
+  await expect
+    .element(pane.getByRole("button", { name: "Open preview in right panel", includeHidden: true }))
+    .not.toBeInTheDocument();
 });
 
 it("a side chat opened as its own page is headed by its name in the UI language", async () => {

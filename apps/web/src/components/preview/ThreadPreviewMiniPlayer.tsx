@@ -14,8 +14,7 @@ import {
   useState,
 } from "react";
 
-import { create } from "zustand";
-import { useAtomValue } from "@effect/atom-react";
+import { useAtomSet, useAtomValue } from "@effect/atom-react";
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 
 import { useChatCanvas } from "../chat/ChatCanvasContext";
@@ -80,6 +79,10 @@ import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 interface Props {
   readonly threadRef: ScopedThreadRef;
   readonly miniPlayer: PreviewMiniPlayerState;
+  /** A chat embedded in another thread's panel, which floats a player of its own beside that thread's. */
+  readonly embedded: boolean;
+  /** Whether opening this thread's right panel brings it on screen. */
+  readonly canOpenInPanel: boolean;
 }
 
 const frameCornerRadius = () => PREVIEW_MINI_PLAYER_CORNER_RADIUS;
@@ -98,21 +101,29 @@ const RESIZE_HANDLES: ReadonlyArray<{
   { direction: "southeast", className: "-bottom-2 -right-2 size-4 cursor-nwse-resize" },
 ];
 
-// What the stream reports about its source. It lives outside the player so the
-// chat canvas lays out the frame from the same source size the player uses. One
-// slot is enough, since only the shown thread renders a player, and it keeps the
-// store from collecting an entry for every tab a session ever streamed.
-const useStreamedSourceSize = create<{
-  readonly key: string;
-  readonly viewport: PreviewStreamViewport;
-} | null>(() => null);
+const STREAMED_VIEWPORT_IDLE_TTL_MS = 5 * 60_000;
+
+// What each player's stream reports about its source. It lives outside the player so the chat
+// canvas lays out the frame from the same source size the player uses. Kept a while without a
+// player, so returning to a thread does not lay its frame out from a default size first.
+const streamedViewportAtom = Atom.family((key: string) =>
+  Atom.make<PreviewStreamViewport | null>(null).pipe(
+    Atom.setIdleTTL(STREAMED_VIEWPORT_IDLE_TTL_MS),
+    Atom.withLabel(`preview-streamed-viewport:${key}`),
+  ),
+);
 
 // The source size a resize in progress lays the frame out from, so a source that changes shape
-// under a held handle cannot resize the player by itself. Same single slot as above.
-const useHeldSourceSize = create<{
-  readonly key: string;
-  readonly source: PreviewMiniPlayerSize;
-} | null>(() => null);
+// under a held handle cannot resize the player by itself.
+const heldSourceSizeAtom = Atom.family((key: string) =>
+  Atom.make<PreviewMiniPlayerSize | null>(null).pipe(
+    Atom.withLabel(`preview-held-source-size:${key}`),
+  ),
+);
+
+const NO_SOURCE_SIZE_ATOM = Atom.make<PreviewMiniPlayerSize | null>(null).pipe(
+  Atom.withLabel("preview-source-size:none"),
+);
 
 const NO_DEVICE_SCREEN_ATOM = Atom.make<DeviceScreenSize | null>(null).pipe(
   Atom.withLabel("device-stream-screen:none"),
@@ -121,14 +132,16 @@ const NO_DEVICE_SCREEN_ATOM = Atom.make<DeviceScreenSize | null>(null).pipe(
 const streamedSourceKey = (threadRef: ScopedThreadRef, sourceKey: string) =>
   `${scopedThreadKey(threadRef)}\u0000${sourceKey}`;
 
-// The mini player's device stream view, named so the canvas can read the
-// screen size that view reports. Not per thread: only the active thread's player
-// mounts, so switching threads that float the same device keeps its stream.
+// The mini player's device stream view, named so the canvas can read the screen
+// size that view reports. Not per thread, so switching threads that float the same
+// device keeps its stream. The main chat and the one embedded beside it are on
+// screen together, and one stream cannot draw in both, so each has its own view.
 const miniPlayerDeviceViewId = (
   threadRef: ScopedThreadRef,
   source: Extract<PreviewMiniPlayerSource, { kind: "device" }>,
+  embedded: boolean,
 ) =>
-  `preview-mini-player\u0000${deviceScreenKey(threadRef.environmentId, source.hostId, source.deviceId)}`;
+  `preview-mini-player${embedded ? ":embedded" : ""}\u0000${deviceScreenKey(threadRef.environmentId, source.hostId, source.deviceId)}`;
 
 function useBrowserMiniPlayerSource(threadRef: ScopedThreadRef | null, tabId: string | null) {
   const previewState = useThreadPreviewState(threadRef);
@@ -147,13 +160,12 @@ function useBrowserMiniPlayerSource(threadRef: ScopedThreadRef | null, tabId: st
     threadRef !== null &&
     snapshot?.runtime === "server" &&
     !rendersServerTabNatively(threadRef.environmentId, primaryEnvironmentId, snapshot);
-  const streamViewport = useStreamedSourceSize((state) =>
-    threadRef &&
-    tabId !== null &&
-    state?.key ===
-      streamedSourceKey(threadRef, previewMiniPlayerSourceKey(browserMiniPlayerSource(tabId)))
-      ? state.viewport
-      : null,
+  const streamViewport = useAtomValue(
+    threadRef && tabId !== null
+      ? streamedViewportAtom(
+          streamedSourceKey(threadRef, previewMiniPlayerSourceKey(browserMiniPlayerSource(tabId))),
+        )
+      : NO_SOURCE_SIZE_ATOM,
   );
   const sourceSize: PreviewMiniPlayerSize =
     serverTab && streamViewport
@@ -170,6 +182,7 @@ function useBrowserMiniPlayerSource(threadRef: ScopedThreadRef | null, tabId: st
 export function useThreadPreviewCanvasSource(
   threadRef: ScopedThreadRef | null,
   miniPlayer: PreviewMiniPlayerState | null,
+  embedded: boolean,
 ): ChatCanvasPreview | null {
   const source = miniPlayer?.source ?? null;
   const browser = useBrowserMiniPlayerSource(
@@ -179,13 +192,13 @@ export function useThreadPreviewCanvasSource(
   const sourceKey = source ? previewMiniPlayerSourceKey(source) : null;
   const screen = useAtomValue(
     threadRef && source?.kind === "device"
-      ? deviceStreamScreenAtom(miniPlayerDeviceViewId(threadRef, source))
+      ? deviceStreamScreenAtom(miniPlayerDeviceViewId(threadRef, source, embedded))
       : NO_DEVICE_SCREEN_ATOM,
   );
-  const heldSource = useHeldSourceSize((state) =>
-    threadRef && sourceKey !== null && state?.key === streamedSourceKey(threadRef, sourceKey)
-      ? state.source
-      : null,
+  const heldSource = useAtomValue(
+    threadRef && sourceKey !== null
+      ? heldSourceSizeAtom(streamedSourceKey(threadRef, sourceKey))
+      : NO_SOURCE_SIZE_ATOM,
   );
   if (!miniPlayer || !source || sourceKey === null) return null;
   if (source.kind === "browser" && !browser.snapshot) return null;
@@ -202,26 +215,21 @@ export function useThreadPreviewCanvasSource(
   };
 }
 
-export function ThreadPreviewMiniPlayer({ threadRef, miniPlayer }: Props) {
-  const { source } = miniPlayer;
+export function ThreadPreviewMiniPlayer(props: Props) {
+  const { source } = props.miniPlayer;
   return source.kind === "browser" ? (
-    <BrowserMiniPlayer
-      key={source.tabId}
-      threadRef={threadRef}
-      tabId={source.tabId}
-      miniPlayer={miniPlayer}
-    />
+    <BrowserMiniPlayer key={source.tabId} {...props} tabId={source.tabId} />
   ) : (
-    <DeviceMiniPlayer
-      key={previewMiniPlayerSourceKey(source)}
-      threadRef={threadRef}
-      source={source}
-      miniPlayer={miniPlayer}
-    />
+    <DeviceMiniPlayer key={previewMiniPlayerSourceKey(source)} {...props} source={source} />
   );
 }
 
-function BrowserMiniPlayer({ threadRef, tabId, miniPlayer }: Props & { readonly tabId: string }) {
+function BrowserMiniPlayer({
+  threadRef,
+  tabId,
+  miniPlayer,
+  canOpenInPanel,
+}: Props & { readonly tabId: string }) {
   const httpBaseUrl = useEnvironmentHttpBaseUrl(threadRef.environmentId);
   const { serverEpoch, snapshot, desktopOverlay, serverTab, sourceSize } =
     useBrowserMiniPlayerSource(threadRef, tabId);
@@ -233,9 +241,10 @@ function BrowserMiniPlayer({ threadRef, tabId, miniPlayer }: Props & { readonly 
   const serverSurfaceRef = useRef<ServerBrowserHandle | null>(null);
   const serverPictureInPicture =
     useServerPictureInPictureKey() === serverPictureInPictureKey(threadRef.threadId, tabId);
-  const viewportKey = streamedSourceKey(
-    threadRef,
-    previewMiniPlayerSourceKey(browserMiniPlayerSource(tabId)),
+  const setStreamedViewport = useAtomSet(
+    streamedViewportAtom(
+      streamedSourceKey(threadRef, previewMiniPlayerSourceKey(browserMiniPlayerSource(tabId))),
+    ),
   );
 
   const openInPanel = () => {
@@ -288,7 +297,7 @@ function BrowserMiniPlayer({ threadRef, tabId, miniPlayer }: Props & { readonly 
       sourceSize={sourceSize}
       label={t("Floating browser preview")}
       recording={recording}
-      onOpenInPanel={openInPanel}
+      onOpenInPanel={canOpenInPanel ? openInPanel : null}
       pillActions={
         canPopOut ? (
           <SharedTooltipTrigger
@@ -327,14 +336,10 @@ function BrowserMiniPlayer({ threadRef, tabId, miniPlayer }: Props & { readonly 
               followSize={false}
               controlPosition="bottom"
               onViewport={(viewport) =>
-                useStreamedSourceSize.setState(
-                  (state) =>
-                    state?.key === viewportKey &&
-                    state.viewport.width === viewport.width &&
-                    state.viewport.height === viewport.height
-                      ? state
-                      : { key: viewportKey, viewport },
-                  true,
+                setStreamedViewport((current) =>
+                  current?.width === viewport.width && current.height === viewport.height
+                    ? current
+                    : viewport,
                 )
               }
               onPopup={(popupTabId) => showPreviewPopup(threadRef, popupTabId, "floating")}
@@ -377,9 +382,11 @@ function DeviceMiniPlayer({
   threadRef,
   source,
   miniPlayer,
+  embedded,
+  canOpenInPanel,
 }: Props & { readonly source: Extract<PreviewMiniPlayerSource, { kind: "device" }> }) {
   const { state: deviceState } = useDeviceState(threadRef.environmentId);
-  const viewId = miniPlayerDeviceViewId(threadRef, source);
+  const viewId = miniPlayerDeviceViewId(threadRef, source, embedded);
   const screen = useAtomValue(deviceStreamScreenAtom(viewId));
   const sourceSize = resolveDeviceMiniPlayerSourceSize(source.platform, screen);
   const device = deviceState.devices.find(
@@ -406,7 +413,7 @@ function DeviceMiniPlayer({
       miniPlayer={miniPlayer}
       sourceSize={sourceSize}
       label={t("Floating device preview")}
-      onOpenInPanel={openInPanel}
+      onOpenInPanel={canOpenInPanel ? openInPanel : null}
       cornerRadius={cornerRadius}
     >
       {() => (
@@ -447,7 +454,8 @@ function MiniPlayerShell({
   readonly miniPlayer: PreviewMiniPlayerState;
   readonly sourceSize: PreviewMiniPlayerSize;
   readonly label: string;
-  readonly onOpenInPanel: () => void;
+  /** Null when no panel on screen can show this thread's preview. */
+  readonly onOpenInPanel: (() => void) | null;
   readonly pillActions?: ReactNode;
   readonly recording?: boolean;
   readonly cornerRadius?: (frame: PreviewMiniPlayerSize) => number;
@@ -472,7 +480,7 @@ function MiniPlayerShell({
   }, [pillOpen]);
   const container = canvas?.container ?? null;
   const sourceKey = previewMiniPlayerSourceKey(miniPlayer.source);
-  const heldSourceKey = streamedSourceKey(threadRef, sourceKey);
+  const setHeldSource = useAtomSet(heldSourceSizeAtom(streamedSourceKey(threadRef, sourceKey)));
   const frame = canvas?.previewKey === sourceKey ? canvas.layout.frame : null;
 
   const radius = frame ? cornerRadius(frame) : PREVIEW_MINI_PLAYER_CORNER_RADIUS;
@@ -494,7 +502,7 @@ function MiniPlayerShell({
       handle.releasePointerCapture(gesture.pointerId);
     }
     if (gesture.direction === null) return gesture;
-    useHeldSourceSize.setState((state) => (state?.key === heldSourceKey ? null : state), true);
+    setHeldSource(null);
     const settled =
       frame && container
         ? settlePreviewMiniPlayerResize({
@@ -520,9 +528,9 @@ function MiniPlayerShell({
     window.addEventListener("blur", endInterruptedGesture);
     return () => {
       window.removeEventListener("blur", endInterruptedGesture);
-      useHeldSourceSize.setState((state) => (state?.key === heldSourceKey ? null : state), true);
+      setHeldSource(null);
     };
-  }, [heldSourceKey]);
+  }, [setHeldSource]);
 
   const beginGesture = (
     event: ReactPointerEvent<HTMLElement>,
@@ -541,9 +549,7 @@ function MiniPlayerShell({
       moved: false,
     };
     captureRef.current = event.currentTarget;
-    if (direction !== null) {
-      useHeldSourceSize.setState({ key: heldSourceKey, source: sourceSize }, true);
-    }
+    if (direction !== null) setHeldSource(sourceSize);
     event.currentTarget.setPointerCapture(event.pointerId);
     event.preventDefault();
     event.stopPropagation();
@@ -639,20 +645,22 @@ function MiniPlayerShell({
                   <span className="size-2 rounded-full bg-destructive motion-safe:animate-status-pulse" />
                 </span>
               ) : null}
-              <SharedTooltipTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon-xs"
-                    aria-label={t("Open preview in right panel")}
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onClick={onOpenInPanel}
-                  />
-                }
-                label={<>{t("Open in right panel")}</>}
-              >
-                <PanelRightIcon />
-              </SharedTooltipTrigger>
+              {onOpenInPanel ? (
+                <SharedTooltipTrigger
+                  render={
+                    <Button
+                      variant="ghost"
+                      size="icon-xs"
+                      aria-label={t("Open preview in right panel")}
+                      onPointerDown={(event) => event.stopPropagation()}
+                      onClick={onOpenInPanel}
+                    />
+                  }
+                  label={<>{t("Open in right panel")}</>}
+                >
+                  <PanelRightIcon />
+                </SharedTooltipTrigger>
+              ) : null}
               {pillActions}
               <SharedTooltipTrigger
                 render={

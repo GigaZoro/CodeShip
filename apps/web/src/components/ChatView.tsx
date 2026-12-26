@@ -1254,7 +1254,8 @@ export default function ChatView(props: ChatViewProps) {
   const renderedRightPanelSurfaces = rightPanelPresence.value?.surfaces ?? [];
   const previewMiniPlayerVisible = shouldRenderPreviewMiniPlayer(
     activePreviewMiniPlayer?.source ?? null,
-    renderedRightPanelSurface,
+    // An embedded chat's own panel is off screen, whatever it last showed.
+    embedded ? null : renderedRightPanelSurface,
   );
   const canMaximizeRightPanel = rightPanelOpen;
   // An embedded side chat has no panel; a stale maximized flag would hide its own column.
@@ -2195,7 +2196,11 @@ export default function ChatView(props: ChatViewProps) {
     (activePreviewMiniPlayer.source.kind === "device" || canOperatePreview)
       ? activePreviewMiniPlayer
       : null;
-  const canvasPreview = useThreadPreviewCanvasSource(activeThreadRef, shownPreviewMiniPlayer);
+  const canvasPreview = useThreadPreviewCanvasSource(
+    activeThreadRef,
+    shownPreviewMiniPlayer,
+    embedded,
+  );
   const threadPanelInlineOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(state, activeThreadRef, "inline", draftId !== null),
   );
@@ -4600,14 +4605,16 @@ export default function ChatView(props: ChatViewProps) {
               </div>
             </div>
 
-            {canOperatePreview && activeThreadRef && activeEnvironmentServerBrowser && !embedded ? (
+            {canOperatePreview && activeThreadRef && activeEnvironmentServerBrowser ? (
               <PreviewSessionSync threadRef={activeThreadRef} />
             ) : null}
-            {activeThreadRef && shownPreviewMiniPlayer && !embedded ? (
+            {activeThreadRef && shownPreviewMiniPlayer ? (
               <ThreadPreviewMiniPlayer
                 key={`${activeThreadKey}:${previewMiniPlayerSourceKey(shownPreviewMiniPlayer.source)}`}
                 threadRef={activeThreadRef}
                 miniPlayer={shownPreviewMiniPlayer}
+                embedded={embedded}
+                canOpenInPanel={!embedded || parentPanel.revealsOwnPanel === true}
               />
             ) : null}
 

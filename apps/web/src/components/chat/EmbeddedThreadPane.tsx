@@ -3,7 +3,6 @@ import { XIcon } from "lucide-react";
 import type { ReactNode } from "react";
 
 import { ComposerHandleContext } from "../../composerHandleContext";
-import type { SideChatParentPanel } from "../../lib/sideChatPane";
 import ChatView from "../ChatView";
 import { Button } from "../ui/button";
 import { BackgroundThreadContext } from "./backgroundThread";
@@ -36,15 +35,14 @@ export function EmbeddedThreadPane(props: {
   );
 }
 
-/** The caller registers where the chat's panel actions go (`hostRightPanel` or `embedRightPanelThread`). */
+/** The caller routes the chat's panel actions with `embedRightPanelThread`. */
 export function EmbeddedThreadChat(props: {
   readonly threadRef: ScopedThreadRef;
   readonly hostRef: ScopedThreadRef;
-  readonly parentPanel?: SideChatParentPanel;
 }) {
-  const { threadRef, hostRef, parentPanel } = props;
+  const { threadRef, hostRef } = props;
   const { environmentId, threadId } = threadRef;
-  const embedded = { ...parentPanel, hostRef };
+  const embedded = { hostRef, revealsOwnPanel: true };
   return (
     <BackgroundThreadContext value>
       <ComposerHandleContext value={null}>

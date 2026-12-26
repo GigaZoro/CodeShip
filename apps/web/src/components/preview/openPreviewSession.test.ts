@@ -11,10 +11,12 @@ import * as browserDefaults from "~/browser/browserDefaults";
 import {
   BrowserSettingsReadError,
   openFileInPreview,
+  type OpenPreviewMutation,
   openUrlInPreview,
 } from "~/browser/openFileInPreview";
 import * as previewRuntime from "~/browser/previewRuntime";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { selectThreadPreviewMiniPlayer, usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";
 import {
   hostRightPanel,
   selectActiveRightPanelSurface,
@@ -218,6 +220,58 @@ describe("openUrlInPreview from a link", () => {
       expect(
         selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, threadRef)?.kind,
       ).toBe("preview");
+    },
+  );
+
+  // The server gives a new tab its opener's agent only within the opener's own thread.
+  it.each([true, false])(
+    "keeps a tab opened from a side chat's tab in the side chat (background: %s)",
+    async (background) => {
+      const sideChatRef = { ...threadRef, threadId: "side-chat" as ScopedThreadRef["threadId"] };
+      using _unhost = { [Symbol.dispose]: hostRightPanel(sideChatRef, threadRef) };
+      using _closePlayer = {
+        [Symbol.dispose]: () => usePreviewMiniPlayerStore.getState().close(sideChatRef),
+      };
+      applyPreviewServerSnapshot(sideChatRef, {
+        ...snapshot,
+        threadId: sideChatRef.threadId,
+        tabId: "tab-agent",
+        automationOwner: "agent-1",
+      });
+      const openPreview = vi.fn<OpenPreviewMutation>(async () =>
+        AsyncResult.success({ ...snapshot, threadId: sideChatRef.threadId }),
+      );
+
+      await openUrlInPreview({
+        openPreview,
+        threadRef: sideChatRef,
+        url: "https://t3.chat/",
+        openerTabId: "tab-agent",
+        background,
+        agentOpened: background,
+      });
+
+      expect(openPreview).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: expect.objectContaining({
+            threadId: sideChatRef.threadId,
+            openerTabId: "tab-agent",
+          }),
+        }),
+      );
+      expect(openPreview.mock.calls[0]![0].input.agentOpened).toBe(background || undefined);
+      expect(readThreadPreviewState(threadRef).sessions).toEqual({});
+      expect(readThreadPreviewState(sideChatRef).activeTabId).toBe(
+        background ? "tab-agent" : snapshot.tabId,
+      );
+      // The parent's panel cannot show the side chat's tabs.
+      expect(
+        selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, threadRef),
+      ).toBeFalsy();
+      expect(
+        selectThreadPreviewMiniPlayer(usePreviewMiniPlayerStore.getState().byThreadKey, sideChatRef)
+          ?.source,
+      ).toEqual(background ? undefined : { kind: "browser", tabId: snapshot.tabId });
     },
   );
 

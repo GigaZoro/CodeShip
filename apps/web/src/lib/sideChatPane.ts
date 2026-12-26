@@ -35,6 +35,8 @@ export interface SideChatParentPanel {
 /** An embedded chat's containing panel and the thread whose panel it is. */
 export interface EmbeddedChatHost extends SideChatParentPanel {
   readonly hostRef: ScopedThreadRef;
+  /** Opening the chat's own right panel moves the chat to the main view, where that panel shows. */
+  readonly revealsOwnPanel?: boolean;
 }
 
 /**

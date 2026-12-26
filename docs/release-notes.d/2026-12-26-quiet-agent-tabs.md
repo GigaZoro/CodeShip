@@ -4,3 +4,4 @@
 - An agent's browser tab no longer asks you where to save a file, and a window its page opens waits until T3.CodeShip is in front and never takes the focus.
 - Tabs an agent opens start muted. Unmute one from its tab menu when you want to hear it.
 - An agent's page no longer puts message boxes, permission questions, certificate warnings or passkey prompts over your work. Use the tab yourself, or press Reload in it, to be asked.
+- A link you open from a side chat's browser tab now floats over that side chat.

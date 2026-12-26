@@ -125,6 +125,7 @@ const makeServerConfig = (
     readonly monitoringPages?: boolean;
     readonly monitoringFixChats?: boolean;
     readonly monitoringFixChatHistory?: boolean;
+    readonly serverBrowser?: boolean;
   } = {},
 ): ServerConfig => ({
   ...decodeServerConfig({
@@ -935,6 +936,8 @@ export function installFakeEnvironment(
     readonly providers?: ReadonlyArray<unknown>;
     /** Advertises Monitoring; a test answers its RPCs with `answerRpc`. */
     readonly monitoring?: boolean;
+    /** Advertises the server's browser; a test answers its preview RPCs with `answerRpc`. */
+    readonly serverBrowser?: boolean;
     /** Threads show their messages but stay syncing until `emitThreadSynchronized`. */
     readonly holdThreadSync?: boolean;
     /** Delivered immediately when the app subscribes to VCS status. */
@@ -950,6 +953,7 @@ export function installFakeEnvironment(
       monitoringPages: options?.monitoring === true,
       monitoringFixChats: options?.monitoring === true,
       monitoringFixChatHistory: options?.monitoring === true,
+      serverBrowser: options?.serverBrowser === true,
     }),
     keybindings: options?.keybindings ?? DEFAULT_RESOLVED_KEYBINDINGS,
     // The client holds a socket snapshot back until the sync ends, but shows an HTTP one at once.

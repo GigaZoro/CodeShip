@@ -18,6 +18,7 @@ import { AsyncResult } from "effect/reactivity";
 
 import { resolveAssetUrl } from "~/assets/assetUrls";
 import { isPreviewAvailableFor, previewRuntimeFor } from "~/browser/previewRuntime";
+import { browserMiniPlayerSource, usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";
 import {
   applyPreviewServerSnapshot,
   readThreadPreviewState,
@@ -67,7 +68,9 @@ export async function openUrlInPreview<E>(input: {
   readonly agentOpened?: boolean | undefined;
 }): Promise<AtomCommandResult<void, E | BrowserSettingsReadError>> {
   // Read before any await: a side chat pane that unmounts meanwhile drops its host mapping.
-  const threadRef = rightPanelHostRef(input.threadRef);
+  const panelRef = rightPanelHostRef(input.threadRef);
+  // A tab's own link stays in that tab's thread, where the server finds the agent that owns it.
+  const threadRef = input.openerTabId === undefined ? panelRef : input.threadRef;
   const defaults = await resolveBrowserDefaults().catch(
     (cause: unknown) => new BrowserSettingsReadError({ cause }),
   );
@@ -110,7 +113,12 @@ export async function openUrlInPreview<E>(input: {
       return;
     }
     applyPreviewServerSnapshot(threadRef, snapshot);
-    useRightPanelStore.getState().openBrowser(threadRef, snapshot.tabId);
+    // The parent's panel shows only the parent's tabs, so a side chat's tab floats over that chat.
+    if (threadRef !== panelRef) {
+      usePreviewMiniPlayerStore.getState().open(threadRef, browserMiniPlayerSource(snapshot.tabId));
+    } else {
+      useRightPanelStore.getState().openBrowser(threadRef, snapshot.tabId);
+    }
   });
 }
 
