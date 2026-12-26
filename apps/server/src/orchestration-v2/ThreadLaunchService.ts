@@ -81,7 +81,7 @@ import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import type * as Orchestrator from "./Orchestrator.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
@@ -1596,7 +1596,7 @@ const make = Effect.gen(function* () {
     threadId: ThreadId,
     runId: RunId | null,
     cause: unknown,
-    options: { readonly retryPersistence?: boolean; readonly cancelledByPerson?: boolean } = {},
+    options: { readonly beforeScheduling?: boolean; readonly cancelledByPerson?: boolean } = {},
   ) => {
     if (runId === null) {
       return Effect.logWarning("Thread workspace preparation failed", {
@@ -1622,18 +1622,6 @@ const make = Effect.gen(function* () {
         ...(options.cancelledByPerson === true ? { cancelledByPerson: true } : {}),
       },
     });
-    const runIsPreparing = threads.getThreadRecords(threadId, ["runs"], { runIds: [runId] }).pipe(
-      Effect.map((current) =>
-        current.runs.some(
-          (run) =>
-            run.id === runId &&
-            run.status === "preparing" &&
-            (!run.reviewSetup || run.reviewSetup.id === commandId),
-        ),
-      ),
-      // The read can fail in the same outage, which says nothing about the run.
-      Effect.catchCause(() => Effect.succeed(true)),
-    );
     return persistFailure.pipe(
       Effect.catchCause((persistCause) =>
         Effect.gen(function* () {
@@ -1643,25 +1631,26 @@ const make = Effect.gen(function* () {
             cause,
             persistCause,
           });
-          if (
-            options.retryPersistence === false ||
-            Cause.hasInterruptsOnly(persistCause) ||
-            !(yield* runIsPreparing)
-          )
-            return;
-          // A full disk rejects this write as well, and nothing else moves the run out of
-          // "preparing", so it would hold the thread's queue until a restart. Retry until
-          // storage recovers or the run settles another way.
-          yield* persistFailure.pipe(
+          if (Cause.hasInterruptsOnly(persistCause)) return;
+          // The same outage can prevent both the write and the read that checks its owner.
+          // Before scheduling, only a review has a durable preparation ID to check on retry.
+          const retry = Effect.gen(function* () {
+            const current = yield* threads
+              .getThreadRecords(threadId, ["runs"], { runIds: [runId] })
+              .pipe(Effect.catchIf(Orchestrator.isThreadNotFound, () => Effect.succeed(null)));
+            const run = current?.runs.find((candidate) => candidate.id === runId);
+            if (run?.status !== "preparing") return;
+            if (run.reviewSetup && run.reviewSetup.id !== commandId) return;
+            if (options.beforeScheduling) {
+              if (!run.reviewSetup || (yield* Ref.get(scheduledLaunches)).get(runId) === commandId)
+                return;
+            }
+            yield* persistFailure;
+          }).pipe(
             // Storage failures can be defects; retry both failure channels.
             Effect.catchCauseIf(
               (retryCause) => !Cause.hasInterruptsOnly(retryCause),
-              (retryCause) =>
-                runIsPreparing.pipe(
-                  Effect.flatMap((preparing) =>
-                    preparing ? Effect.fail(retryCause) : Effect.void,
-                  ),
-                ),
+              (retryCause) => Effect.fail(retryCause),
             ),
             Effect.retry(
               Schedule.exponential("1 second").pipe(
@@ -1674,6 +1663,8 @@ const make = Effect.gen(function* () {
             // Callers reach this from finalizers; shutdown must still be able to stop it.
             Effect.interruptible,
           );
+          if (options.beforeScheduling) yield* Effect.forkIn(retry, preparationScope);
+          else yield* retry;
         }),
       ),
     );
@@ -2005,7 +1996,9 @@ const make = Effect.gen(function* () {
             orchestrationV2RunAwaitsMemory(run)
           )
             return Effect.void;
-          return failPreparedRun(run.reviewSetup.id, threadId, run.id, Cause.squash(cause));
+          return failPreparedRun(run.reviewSetup.id, threadId, run.id, Cause.squash(cause), {
+            beforeScheduling: true,
+          });
         };
         if (input.onMilestone) yield* input.onMilestone("chat_created", threadId);
         const committedThread = yield* threads
@@ -2211,7 +2204,10 @@ const make = Effect.gen(function* () {
       Effect.onError(() => releasePreparation(commandId, run.id)),
       Effect.catchCauseIf(
         () => run.reviewSetup !== undefined,
-        (cause) => failPreparedRun(commandId, thread.id, run.id, Cause.squash(cause)),
+        (cause) =>
+          failPreparedRun(commandId, thread.id, run.id, Cause.squash(cause), {
+            beforeScheduling: true,
+          }),
       ),
     );
   });
@@ -2229,7 +2225,7 @@ const make = Effect.gen(function* () {
         input.runId,
         Cause.squash(scheduled.cause),
         {
-          retryPersistence: false,
+          beforeScheduling: true,
         },
       );
     }

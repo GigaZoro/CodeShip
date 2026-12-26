@@ -5570,7 +5570,10 @@ it.effect("attributes worktree branch name generation to the launch run's demand
   }),
 );
 
-const localWorktreeReview = Effect.fn("test.launch.localWorktreeReview")(function* (head: string) {
+const localWorktreeReview = Effect.fn("test.launch.localWorktreeReview")(function* (
+  head: string,
+  waitForMemory = false,
+) {
   const launches = yield* ThreadLaunch.ThreadLaunchService;
   const threads = yield* ThreadManagement.ThreadManagementService;
   const parent = yield* launches.launch(
@@ -5596,6 +5599,7 @@ const localWorktreeReview = Effect.fn("test.launch.localWorktreeReview")(functio
     interactionMode: "default",
     review: { head },
     reviewEvidence: { subject: { head } },
+    ...(waitForMemory ? { waitForMemory: true as const } : {}),
     workspaceStrategy: { type: "worktree", baseRef: head, branch: "review" },
   });
   const task = (yield* threads.getThreadProjection(parent.threadId)).subagents[0]!;
@@ -5624,6 +5628,83 @@ it.effect("settles a review when the first preparation read fails", () => {
     assert.isEmpty(harness.createWorktree.mock.calls);
   }).pipe(Effect.provide(harness.layer));
 });
+
+it.effect.each(["direct delegation", "memory admission", "a replacement setup"] as const)(
+  "records a review failure only for the current setup after storage recovers during %s",
+  (admission) => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const held = admission === "memory admission";
+      const { threadId, child, commandId } = yield* localWorktreeReview("b".repeat(40), held);
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const launches = yield* ThreadLaunch.ThreadLaunchService;
+      const target = {
+        threadId,
+        runId: child.id,
+        commandId: held ? CommandId.make("admit:review") : commandId,
+      };
+      if (held) yield* threads.dispatch({ type: "run.memory-admit", ...target });
+      const admitted = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+      assert.equal(admitted.reviewSetup?.id, target.commandId);
+      const read = threads.getThreadRecords;
+      const write = threads.dispatch;
+      let offline = true;
+      let writes = 0;
+      using records = vi.spyOn(threads, "getThreadRecords");
+      records.mockImplementation((id, fields, filter) =>
+        Effect.suspend(() =>
+          offline
+            ? Effect.fail(
+                new Orchestrator.OrchestratorProjectionError({ threadId, cause: "offline" }),
+              )
+            : read(id, fields, filter),
+        ),
+      );
+      using dispatch = vi.spyOn(threads, "dispatch");
+      dispatch.mockImplementation((command) =>
+        Effect.suspend(() => {
+          if (command.type === "prepared-run.fail") {
+            writes++;
+            if (offline) return Effect.die("SQLITE_FULL");
+          }
+          return write(command);
+        }),
+      );
+      yield* launches.prepareRun(target);
+      yield* TestClock.adjust("0 seconds");
+      assert.equal(writes, 1);
+      offline = false;
+      const replacement = admission === "a replacement setup";
+      const retry = CommandId.make("retry:review");
+      if (replacement) {
+        // A second caller persisted the failure and retried before the delayed write woke up.
+        yield* write({
+          ...target,
+          type: "prepared-run.fail",
+          commandId: CommandId.make(`${target.commandId}:fail`),
+          reviewSetupId: target.commandId,
+          failure: {
+            class: "transport_error",
+            message: "Storage offline",
+            code: null,
+            retryable: true,
+          },
+        });
+        yield* write({ ...target, type: "prepared-run.retry", commandId: retry });
+      }
+      yield* TestClock.adjust("1 second");
+      const current = yield* threads.getThreadProjection(threadId);
+      assert.equal(writes, replacement ? 1 : 2);
+      assert.equal(current.runs[0]?.status, replacement ? "preparing" : "failed");
+      assert.equal(current.runs[0]?.reviewSetup?.id, replacement ? retry : target.commandId);
+      assert.isFalse(current.runs[0]?.reviewSetup?.ready);
+      if (!replacement) assert.isTrue(current.turnItems.some((item) => item.type === "error"));
+      assert.isEmpty(harness.runSetup.mock.calls);
+      const release = CommandId.make(`${target.commandId}:release`);
+      assert.isEmpty(yield* (yield* EffectOutbox.EffectOutboxV2).listByCommandId(release));
+    }).pipe(Effect.provide(harness.layer));
+  },
+);
 
 const linkedLaunchOrigin = (reviewHead?: string) => ({
   linkOrigin: {
