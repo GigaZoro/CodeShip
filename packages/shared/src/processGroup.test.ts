@@ -60,10 +60,10 @@ const closed = (stream: NodeJS.EventEmitter) => {
   return Effect.promise(() => close);
 };
 
-const output = (child: NodeChildProcess.ChildProcess) => {
+const output = (child: NodeChildProcess.ChildProcess, from: "stdout" | "stderr" = "stdout") => {
   let text = "";
-  child.stdout!.setEncoding("utf8").on("data", (chunk: string) => (text += chunk));
-  return closed(child.stdout!).pipe(Effect.map(() => text));
+  child[from]!.setEncoding("utf8").on("data", (chunk: string) => (text += chunk));
+  return closed(child[from]!).pipe(Effect.map(() => text));
 };
 
 const holderPipe = (child: NodeChildProcess.ChildProcess, fd: number) =>
@@ -486,6 +486,24 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32" || !holds)(
           yield* expectRunsAsNode(unknownLocale);
         }
       }).pipe(Effect.scoped),
+    );
+
+    it.live("keeps what bash says under job control off the command's stderr", () =>
+      Effect.gen(function* () {
+        // macOS refuses a job's group only now and then. Bash's trace shows each time whether what
+        // it prints with job control on could reach the command's stderr.
+        const launch = { command: "sh", args: ["-c", "echo from the command >&2"] };
+        const held = holdProcessGroup(launch, { fd: 3 })!;
+        const child = NodeChildProcess.spawn(held.command, ["-x", ...held.args], {
+          ...spawnOptionsOf(launch),
+          stdio: ["ignore", "ignore", "pipe", "pipe"],
+        });
+        holderPipe(child, 3).resume().end(HOLDER_LINES.quit);
+
+        const traced = yield* output(child, "stderr");
+        expect(traced).toContain("\nfrom the command\n");
+        expect(traced).not.toContain("set -m");
+      }),
     );
 
     it.live("keeps the group to the end of a command whose environment sets TMOUT", () =>
