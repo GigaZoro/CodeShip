@@ -1,3 +1,43 @@
+## 2026-12-25 — Antigravity chats that start together on one account both open
+
+- When two Antigravity chats on the same account started within a few seconds of each other, one of them could fail before it did any work, with "Antigravity could not read its MCP tool files. Check the Antigravity profile folder permissions and sign in again." Nothing was wrong with the permissions or the sign-in: the other chat had just removed a tool file that it does not use from the folder the two share. CodeShip now goes on to the next tool file. If the tool file it checks is there but cannot be read, the chat still stops with that message.
+
+## 2026-12-25 — Faster failure-capture audits on large databases
+
+- `t3 report-failure --audit` now runs through targeted partial and covering SQLite indexes and evaluates each failed delegate's turn-item lookup at most once via materialized CTEs instead of scanning large history tables or reparsing `payload_json` blobs, preventing 15-second audit timeouts on multi-gigabyte databases and speeding up live subagent failure triggers.
+
+## 2026-12-25 — Limited chats no longer wait beside an account that only needs a tool sign-in
+
+- With **Switch to another account, else resume when the limit resets** on, a chat out of usage now continues on an account that must sign in to an MCP server again (such as ThreadPage) when no other account has plan usage left. It runs there without that server's tools. Before, the chat waited for the reset: a chat on a named account offered that account under **Continue on**, and an **Auto** chat waited without saying why.
+- Accounts whose sign-ins are in place still come first, on any provider the chat may use. Plan usage behind a tool sign-in now comes before prepaid credits.
+
+## 2026-12-25 — Loop-guard stops tell the next turn the guard stopped it, not the user
+
+- When CodeShip's loop guard stops a run (tool-call cap, turn cap, or thrash circuit breaker), the first turn that follows now receives a server note explaining that the loop guard stopped the previous run, not the user, naming the cap, count, and any calls that were in flight so the agent continues instead of waiting for confirmation.
+- Lost background-work notices now report `Stopped by loop guard` when the loop guard ended the agent process, keeping `Chat stopped` exclusively for user Stops.
+
+## 2026-12-25 — Automatic resets always respect the wait for a plan reset
+
+- **Redeem usage resets automatically** no longer spends a banked Claude or Codex reset when the limit's plan reset is within **Wait at most N hours for a plan reset** (48 by default). Before, it still spent one that was about to expire. That reset may now expire unused; **Use reset** still spends it by hand.
+- The same wait now decides for banked 5-hour resets: with a wait shorter than 5 hours, one can be claimed when the 5-hour limit resets later than that.
+
+## 2026-12-25 — Landings watch upstream sync leases and wait outside the queue
+
+- Maintainers: `landing-turn.cjs land` now watches `refs/heads/landing-lease/sync` across local checkout slot waits, pre-wait checks, Windows checks, speculative checks, queue waits, and under-turn checks, stopping overlapping work promptly and releasing any slot, queue entry, or turn.
+- Maintainers: instead of failing immediately with `sync-lease` while an upstream sync holds overlapping paths, `land` now waits outside `main`'s queue, warm checkouts, and worktree lock for up to four hours awake (`phases.syncLeaseWait`, carried across `rebased` relaunches), then rebases onto fresh `main` if needed and resumes automatically. No change to the app.
+
+## 2026-12-25 — Unified MCP SSE response decoding and differential conformance corpus
+
+- Unified MCP HTTP/SSE response decoding across linked environments (`PeerMcpClient`), the ACP stdio and MCP-over-ACP bridges, and provider test harnesses onto `effect/encoding/Sse` with shared total-byte caps, strict single-leading-space stripping, JSON-RPC request-ID matching, and retryable WHATWG EOF truncation handling.
+- Fixed the standalone Pi MCP extension's inline SSE/JSON decoder to handle multi-line `data:` events, enforce byte caps, ignore interleaved server `ping` requests, and match replies by JSON-RPC request ID.
+- Added a shared WHATWG/MCP differential conformance corpus exercising all MCP SSE consumers over identical hostile-stream fixtures.
+
+## 2026-12-25 — Setting up a worktree on Windows installs the dependencies once
+
+- On Windows, setting up a new CodeShip worktree always installed the dependencies twice: the first copy was thrown away without a word, because pnpm records full paths there and the setup would not move them. On a busy computer that could take more than 30 minutes, and the chat failed with "Worktree setup timed out". The setup now moves those paths and keeps the first install.
+- When the setup can't use its first copy, it now says why before it installs again.
+- The last check of the installed files stops while the setup still has time to finish, so it can no longer make the setup time out.
+
 ## 2026-12-25 — Shared host check-slot pool, priority sync checks, and resilient test-cache publishing
 
 - Maintainers: `vp run check:changed` now sizes its shared slot-file pool from one host-level ceiling (`check_slots.max_workers` or total host memory and cores) instead of each process's cgroup `availableMemory()`, while keeping per-run concurrency as that run's own worker cap and removing a duplicate stale-temp-dir sweep.

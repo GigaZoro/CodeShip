@@ -1,3 +1,0 @@
-## 2026-12-25 — Antigravity chats that start together on one account both open
-
-- When two Antigravity chats on the same account started within a few seconds of each other, one of them could fail before it did any work, with "Antigravity could not read its MCP tool files. Check the Antigravity profile folder permissions and sign in again." Nothing was wrong with the permissions or the sign-in: the other chat had just removed a tool file that it does not use from the folder the two share. CodeShip now goes on to the next tool file. If the tool file it checks is there but cannot be read, the chat still stops with that message.
