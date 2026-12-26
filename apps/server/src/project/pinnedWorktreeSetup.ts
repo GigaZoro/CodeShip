@@ -38,8 +38,6 @@ export const verifyReviewCheckout = Effect.fn("verifyReviewCheckout")(function* 
     return yield* new PinnedSetupError({
       message: `The review checkout does not belong to the requested repository at ${head}.`,
     });
-  const problem = yield* guard.reviewCheckoutProblem({ path: worktreePath, head });
-  if (problem !== null) return yield* new PinnedSetupError({ message: problem });
 });
 
 /** Restoration happens after release, outside the original preparation's cancellation scope. */

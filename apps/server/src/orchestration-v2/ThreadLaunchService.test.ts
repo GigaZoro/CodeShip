@@ -10,6 +10,7 @@ import { installWorktreeDependencies } from "../../../../scripts/lib/install-wor
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   ProjectId,
   RunId,
@@ -88,6 +89,7 @@ import * as Orchestrator from "./Orchestrator.ts";
 const isAutoRouteUnavailableError = Schema.is(Orchestrator.OrchestratorAutoRouteUnavailableError);
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -247,7 +249,6 @@ function makeHarness(options: HarnessOptions = {}) {
           headSha: options.reviewCheckout?.() ?? null,
           headState: "branch" as const,
         })),
-      reviewCheckoutProblem: () => Effect.succeed(null),
     }),
     Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({ get: () => Effect.succeed(null) }),
     Layer.mock(TerminalManager.TerminalManager)({ close: closeTerminal }),
@@ -395,6 +396,7 @@ function makeHarness(options: HarnessOptions = {}) {
   );
   return {
     layer: Layer.merge(layerLaunch, layerWithoutLaunch),
+    layerOrchestrator,
     layerLaunch,
     layerWithoutLaunch,
     createWorktree,
@@ -5568,6 +5570,74 @@ it.effect("attributes worktree branch name generation to the launch run's demand
   }),
 );
 
+const localWorktreeReview = Effect.fn("test.launch.localWorktreeReview")(function* (head: string) {
+  const launches = yield* ThreadLaunch.ThreadLaunchService;
+  const threads = yield* ThreadManagement.ThreadManagementService;
+  const parent = yield* launches.launch(
+    launchInput({
+      command: "launch:parent",
+      thread: "thread:parent",
+      message: "Review changes",
+    }),
+  );
+  const run = (yield* preparationSettled(parent.threadId)).runs[0]!;
+  const commandId = CommandId.make("delegate:review");
+  yield* threads.dispatch({
+    type: "delegated_task.request",
+    commandId,
+    createdBy: "agent",
+    creationSource: "mcp",
+    parentThreadId: parent.threadId,
+    parentRunId: run.id,
+    parentNodeId: run.rootNodeId!,
+    task: "Review the diff.",
+    modelSelection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    review: { head },
+    reviewEvidence: { subject: { head } },
+    workspaceStrategy: { type: "worktree", baseRef: head, branch: "review" },
+  });
+  const task = (yield* threads.getThreadProjection(parent.threadId)).subagents[0]!;
+  const threadId = task.childThreadId!;
+  const child = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+  assert.equal(child.reviewSetup?.id, commandId);
+  return { threadId, child, commandId };
+});
+
+it.effect("a previously admitted review cannot resume interrupted setup after a restart", () => {
+  const harness = makeHarness();
+  return Effect.gen(function* () {
+    const { threadId, child, commandId } = yield* localWorktreeReview("b".repeat(40));
+    const launches = yield* ThreadLaunch.ThreadLaunchService;
+    const eventSink = yield* EventSink.EventSinkV2;
+    yield* eventSink.write({
+      commandId: CommandId.make("command:old-preparation"),
+      events: [
+        {
+          id: EventId.make("event:old-preparation"),
+          type: "run.updated",
+          threadId,
+          runId: child.id,
+          providerInstanceId: child.providerInstanceId,
+          occurredAt: yield* DateTime.now,
+          payload: { ...child, reviewSetup: { ...child.reviewSetup!, bootId: "previous-server" } },
+        },
+      ],
+    });
+    yield* launches.prepareRun({ threadId, runId: child.id, commandId });
+    const failed = yield* preparationSettled(threadId);
+    assert.equal(failed.runs[0]?.status, "failed");
+    assert.isTrue(
+      failed.turnItems.some(
+        (item) => item.type === "error" && item.failure.message.includes("server restart"),
+      ),
+    );
+    assert.isEmpty(harness.runSetup.mock.calls);
+    assert.isEmpty(harness.createWorktree.mock.calls);
+  }).pipe(Effect.provide(Layer.merge(harness.layerOrchestrator, harness.layer)));
+});
+
 it.effect("only the current setup can release an implicit local worktree review", () =>
   Effect.gen(function* () {
     const head = "b".repeat(40);
@@ -5604,35 +5674,7 @@ it.effect("only the current setup can release an implicit local worktree review"
       const launches = yield* ThreadLaunch.ThreadLaunchService;
       const threads = yield* ThreadManagement.ThreadManagementService;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
-      const parent = yield* launches.launch(
-        launchInput({
-          command: "launch:parent",
-          thread: "thread:parent",
-          message: "Review changes",
-        }),
-      );
-      const run = (yield* preparationSettled(parent.threadId)).runs[0]!;
-      const commandId = CommandId.make("delegate:review");
-      yield* threads.dispatch({
-        type: "delegated_task.request",
-        commandId,
-        createdBy: "agent",
-        creationSource: "mcp",
-        parentThreadId: parent.threadId,
-        parentRunId: run.id,
-        parentNodeId: run.rootNodeId!,
-        task: "Review the diff.",
-        modelSelection,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        review: { head },
-        reviewEvidence: { subject: { head } },
-        workspaceStrategy: { type: "worktree", baseRef: head, branch: "review" },
-      });
-      const task = (yield* threads.getThreadProjection(parent.threadId)).subagents[0]!;
-      const threadId = task.childThreadId!;
-      const child = (yield* threads.getThreadProjection(threadId)).runs[0]!;
-      assert.equal(child.reviewSetup?.id, commandId);
+      const { threadId, child, commandId } = yield* localWorktreeReview(head);
       const target = { threadId, runId: child.id };
       yield* launches.prepareRun({ ...target, commandId });
       const failed = yield* preparationSettled(threadId);

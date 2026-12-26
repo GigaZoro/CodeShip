@@ -77,9 +77,10 @@ writes a line at least every minute while it works, so only a setup that stopped
 making progress goes quiet that long. Reviews pinned to the asking thread's HEAD
 or a verified target in their own worktree also wait, even for an asynchronous
 action. The destination must observe a successful exit if setup is configured.
-If setup loses permission or the server restarts before the review starts, request
-a fresh review. Other delegates without an explicit commit follow the project's
-action settings.
+Reviews still queued for an update or memory begin setup when admitted, even
+after a restart. If setup loses permission or a restart interrupts preparation,
+request a fresh review. Other delegates without an explicit commit follow the
+project's action settings.
 
 A delegate with `role: "implementation"`, or `kind: "fix"` without a more specific
 role, must deliver work: a file change, a commit, a landing, or a blocker handed

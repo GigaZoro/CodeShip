@@ -2270,9 +2270,9 @@ export const layer: Layer.Layer<
           ? { threadId: lineage.parentThreadId, id: run.delegatedTaskId ?? forkedFrom.nodeId }
           : undefined;
       // A review delegated here from a linked environment names its pinned commit itself.
-      const linkedReviewHead = run.ordinal === 1 ? delegatedFrom?.reviewHead : undefined;
+      const linkedReviewHead = delegatedFrom?.reviewHead;
       const subject: OrchestrationV2ReviewSubject | undefined =
-        run.outputSchema === undefined
+        run.ordinal !== 1 || run.outputSchema === undefined
           ? undefined
           : linkedReviewHead !== undefined
             ? { head: linkedReviewHead }

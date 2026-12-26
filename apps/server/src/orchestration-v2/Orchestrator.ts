@@ -5111,6 +5111,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         } = queuedRun.queueHeldByRepoCap === true ? withQueueHold(queuedRun, false) : queuedRun;
         const startingRun: OrchestrationV2Run = {
           ...queuedRunBase,
+          // A drain can span a restart. No setup ran while the review was queued.
+          ...(needsWorkspacePreparation && queuedRun.reviewSetup
+            ? pendingReviewSetup(commandId, queuedRun.reviewSetup.head)
+            : {}),
           ...guestRunRestriction(projection, queuedMessage),
           providerThreadId: queuedProviderThread.id,
           ordinal,
@@ -18807,6 +18811,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const admitted: OrchestrationV2Run = {
       ...run,
+      ...(run.status === "preparing" && run.reviewSetup
+        ? pendingReviewSetup(command.commandId, run.reviewSetup.head)
+        : {}),
       memoryAdmission: { waitingSince: run.memoryAdmission?.waitingSince ?? now, admittedAt: now },
     };
     yield* emit(

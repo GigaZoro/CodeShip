@@ -395,6 +395,7 @@ function makeLocalCommandHarness(input: {
   readonly pinnedReviewWorktree?: true;
   /** The thread runs a review a linked environment delegated here, pinned to this commit. */
   readonly linkedReviewHead?: string;
+  readonly reviewFollowUp?: boolean;
   readonly reviewProof?: "absent" | "stale" | "pending";
   readonly reviewAccess?: boolean;
   readonly reviewCheckoutProblem?: WorkspaceGuard.WorkspaceGuard["Service"]["reviewCheckoutProblem"];
@@ -464,7 +465,11 @@ function makeLocalCommandHarness(input: {
         }),
     id: runId,
     threadId,
-    ordinal: input.linkedReviewHead === undefined ? 2 : 1,
+    ordinal:
+      input.reviewFollowUp ||
+      (input.linkedReviewHead === undefined && input.pinnedReviewHead === undefined)
+        ? 2
+        : 1,
     providerInstanceId: newInstanceId,
     modelSelection: {
       instanceId: newInstanceId,
@@ -1504,7 +1509,6 @@ function makeLocalCommandHarness(input: {
                         })),
                         Effect.orElseSucceed(() => null),
                       ),
-                    reviewCheckoutProblem: () => Effect.succeed(null),
                   }
                 : {}),
               ...(input.reviewCheckoutProblem === undefined
@@ -10111,26 +10115,48 @@ effectIt.effect.each(["success", "denied", "wrong head", "failed", "timeout"] as
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-effectIt.effect("starts a pinned reviewer whose checkout is at the commit", () =>
-  Effect.gen(function* () {
-    const resolveCommit = vi.fn(() => Effect.succeed({ commitSha: pinnedHead }));
-    const harness = makeLocalCommandHarness({
-      text: "Review the commit",
-      nativeTurn: true,
-      delegatedChild: true,
-      pinnedReviewHead: pinnedHead,
-      worktreePath: "/tmp/review",
-      gitWorkflowMock: {
-        currentBranch: () => Effect.succeed("feature/restore"),
-        resolveCommit,
-      },
-    });
+effectIt.effect(
+  "a structured follow-up does not inherit the opening review's setup requirement",
+  () =>
+    Effect.gen(function* () {
+      const harness = makeLocalCommandHarness({
+        text: "Summarize the result",
+        nativeTurn: true,
+        delegatedChild: true,
+        pinnedReviewHead: pinnedHead,
+        reviewProof: "absent",
+        reviewFollowUp: true,
+        worktreePath: "/tmp/reviewer",
+      });
+      yield* harness.start;
+      expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+    }),
+);
 
-    yield* harness.start;
+effectIt.effect(
+  "starts a pinned reviewer at the commit even when setup generated tracked changes",
+  () =>
+    Effect.gen(function* () {
+      const resolveCommit = vi.fn(() => Effect.succeed({ commitSha: pinnedHead }));
+      const harness = makeLocalCommandHarness({
+        text: "Review the commit",
+        nativeTurn: true,
+        delegatedChild: true,
+        pinnedReviewHead: pinnedHead,
+        reviewCheckoutProblem: () =>
+          Effect.succeed("The review target has uncommitted tracked changes."),
+        worktreePath: "/tmp/review",
+        gitWorkflowMock: {
+          currentBranch: () => Effect.succeed("feature/restore"),
+          resolveCommit,
+        },
+      });
 
-    expect(resolveCommit).toHaveBeenCalledWith({ cwd: "/tmp/review", revision: "HEAD" });
-    expect(harness.startRootRun).toHaveBeenCalledTimes(1);
-  }),
+      yield* harness.start;
+
+      expect(resolveCommit).toHaveBeenCalledWith({ cwd: "/tmp/review", revision: "HEAD" });
+      expect(harness.startRootRun).toHaveBeenCalledTimes(1);
+    }),
 );
 
 effectIt.effect.each([
