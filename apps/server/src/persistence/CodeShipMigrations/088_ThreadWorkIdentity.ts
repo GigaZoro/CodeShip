@@ -1,3 +1,4 @@
+import { titleWorkKeys } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { scheduledTaskWorkKey } from "../../scheduledTasks/scheduledTaskWorkKey.ts";
@@ -58,12 +59,6 @@ function unique(values: ReadonlyArray<string>) {
   return keys.size === 1 ? values[0] : undefined;
 }
 
-function issueKey(title: string | undefined) {
-  return unique(
-    Array.from((title ?? "").matchAll(/\bAB#([1-9][0-9]{0,15})\b/gi), (match) => "AB#" + match[1]),
-  );
-}
-
 /** Separate planning from updates so the exact lookup can run against a read-only snapshot. */
 export const planWorkKeys = Effect.gen(function* () {
   const rows = yield* candidates;
@@ -76,10 +71,15 @@ export const planWorkKeys = Effect.gen(function* () {
       const issues = (thread.issues ?? []).filter(
         (i) => i.tracker === "azure-devops" && /^[1-9][0-9]{0,15}$/.test(i.key),
       );
-      const key =
-        unique(issues.map((issue) => "AB#" + issue.key)) ??
-        issueKey(thread.title) ??
-        unique(prs.flatMap((pr) => issueKey(pr.snapshot?.title) ?? []));
+      const references = [
+        ...issues.map((issue) => "AB#" + issue.key),
+        ...titleWorkKeys(thread.title),
+        ...prs.flatMap((pr) => titleWorkKeys(pr.snapshot?.title)),
+      ];
+      // Links are distinct by tracker, host and scope. Even two equal numbers can name
+      // different items. Neither a title nor a shared PR resolves conflicting links.
+      const multipleLinks = (thread.issues?.length ?? 0) > 1;
+      const key = multipleLinks ? undefined : unique(references);
       const processKey = row.task_id ? scheduledTaskWorkKey(row.task_id) : undefined;
       return [
         row.thread_id,
@@ -87,6 +87,7 @@ export const planWorkKeys = Effect.gen(function* () {
           active: row.active === 1,
           explicit: thread.workKey,
           key,
+          ambiguous: multipleLinks || (key === undefined && references.length > 0),
           processKey,
           urls,
           parent: thread.lineage?.parentThreadId ?? thread.launchedFrom?.threadId,
@@ -113,7 +114,10 @@ export const planWorkKeys = Effect.gen(function* () {
       const thread = threads.get(cursor);
       if (!thread) break;
       if (thread.explicit || thread.processKey) return thread.explicit ?? thread.processKey;
-      key = thread.key ?? unique(thread.urls.flatMap((url) => [...(prKeys.get(url) ?? [])])) ?? key;
+      if (!thread.ambiguous) {
+        key =
+          thread.key ?? unique(thread.urls.flatMap((url) => [...(prKeys.get(url) ?? [])])) ?? key;
+      }
       cursor = thread.parent;
     }
     return key;

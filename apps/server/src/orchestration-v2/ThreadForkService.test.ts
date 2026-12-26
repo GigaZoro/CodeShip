@@ -114,7 +114,7 @@ function makeSourceProjection(sourceRun: OrchestrationV2Run): OrchestrationV2Thr
 const planFork = (
   sourceRun: OrchestrationV2Run,
   sourceProjection = makeSourceProjection(sourceRun),
-  options: { readonly sideChat?: boolean } = {},
+  options: { readonly sideChat?: boolean; readonly title?: string } = {},
 ) =>
   Effect.gen(function* () {
     const service = yield* ThreadForkService.ThreadForkServiceV2;
@@ -128,13 +128,36 @@ const planFork = (
       },
       transferId: ContextTransferId.make("context-transfer:fork-snoozed-source"),
       targetThreadId,
-      title: "Awake fork",
       ...options,
       createdBy: "user",
       creationSource: "mobile",
       createdAt: forkCreatedAt,
     });
   }).pipe(Effect.provide(ThreadForkService.layer));
+
+it.effect("uses the fork title only when there is no inherited work key", () =>
+  Effect.gen(function* () {
+    const run = makeSourceRun("completed");
+    const source = makeSourceProjection(run);
+    const options = { title: "Verify AB#14136" };
+    const fork = yield* planFork(run, source, options);
+    assert.equal(fork.targetThread.workKey, "AB#14136");
+    const side = yield* planFork(
+      run,
+      { ...source, thread: { ...source.thread, workKey: "adhoc:research" } },
+      { ...options, sideChat: true },
+    );
+    assert.equal(side.targetThread.workKey, "adhoc:research");
+    const conflict = yield* planFork(run, source, { title: "AB#1 and AB#2" });
+    assert.isUndefined(conflict.targetThread.workKey);
+    const automatic = yield* planFork(run, {
+      ...source,
+      thread: { ...source.thread, title: "Fix AB#3", settledOverride: "settled" },
+    });
+    assert.equal(automatic.targetThread.title, "Fix AB#3 fork");
+    assert.equal(automatic.targetThread.workKey, "AB#3");
+  }),
+);
 
 it.effect("resets a fork's pin, snooze, settle and delegation state but keeps its origin", () =>
   Effect.gen(function* () {

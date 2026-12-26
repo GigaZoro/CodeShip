@@ -250,6 +250,27 @@ export const ThreadWork = Schema.Struct({
 });
 export type ThreadWork = typeof ThreadWork.Type;
 
+/** Keep conflicting references distinct from an absent reference during backfill. */
+export function titleWorkKeys(title: string | undefined) {
+  return Array.from(
+    (title ?? "").matchAll(/\bAB#([1-9][0-9]{0,15})\b/gi),
+    (match) => "AB#" + match[1],
+  );
+}
+
+/** Infer once at creation. Reading, replaying or renaming a chat cannot change its identity. */
+export function launchWork(
+  input: ThreadWork & { readonly title?: string | undefined },
+  parent?: Pick<ThreadWork, "workKey">,
+): ThreadWork {
+  const work = threadWork(input, parent);
+  if (work.workKey !== undefined) return work;
+  const keys = new Set(titleWorkKeys(input.title));
+  if (keys.size !== 1) return work;
+  const [workKey] = keys;
+  return { ...work, workKey };
+}
+
 /** A child may name its own key. Its kind and round always describe its own work. */
 export function threadWork(input: ThreadWork, parent?: Pick<ThreadWork, "workKey">): ThreadWork {
   const workKey = input.workKey ?? parent?.workKey;
