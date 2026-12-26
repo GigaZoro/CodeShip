@@ -217,8 +217,12 @@ the orchestrator also enforces the drain barrier alongside scheduled starts:
   person typed starts when the queue moves. A manual update's drain, the automatic update's
   handoff and the lease after it hold those too, since the server stops within minutes. When a
   drain holding everything ends inside an automatic one, the held people's messages start then.
-  Who sent a start is read from the message (`typedByPersonInClient`); commands that carry no
-  author, such as queue commands and answers to a question, count as automatic.
+  The drain checks the message author (`typedByPersonInClient`). Commands without an author,
+  such as queue commands and answers to a question, count as automatic. When a person uses Send
+  now or resumes an agent's launch waiting for a repository slot, even an automatic drain can
+  delay it. Only their latest selection skips the slot and memory waits when the drain ends.
+  Stopping or cancelling the run clears that choice. An edit clears it too unless a person made
+  the edit in the app.
 - Running turns, tool approvals, and `mode: "wait"` child delegations spawned by an active turn are
   never blocked, so in-flight turns can finish cleanly without deadlocking.
 - If a drain clears without restarting, the orchestrator's reactive `watchDraining` watcher releases
@@ -290,9 +294,12 @@ edit or a newer version leaves the file unreadable. The
 continues a cut turn only with matching durable run, provider thread, session, and native
 resume identity. A run cut before any provider turn recorded its prompt (preparing its
 workspace, waiting on `provider-turn.start`, or running before its first turn) needs none
-of that: `prepared-run.retry` starts the same run again with its own message, model and
-workspace, so the timeline gains no copy of the message and scheduled-occurrence links
-stay intact. The prompt is sent only after the run is persisted as `running`, so a run cut
+of that. `prepared-run.retry` reuses the same run, message, model and workspace, so the
+timeline gains no duplicate and scheduled-occurrence links stay intact. If the repository
+cap held the launch and no attempt reached the provider, automatic recovery returns it
+to the repository queue. It must regain a slot and pass memory admission before preparing
+a workspace or sending the prompt. A later attempt that fails before sending cannot undo
+an earlier delivery. The prompt is sent only after the run is persisted as `running`, so a run cut
 before that never sent it; one cut later may have, and from then until a provider turn
 records delivery each restart resends it with a note that the agent may already have it.
 An unconfirmed `/goal` is not replayed, because it reaches the provider verbatim and

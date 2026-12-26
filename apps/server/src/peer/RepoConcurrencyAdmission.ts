@@ -589,6 +589,26 @@ export function formatRepoCapQueuedReason(decision: RepoConcurrencyDecision): st
   return `${describeRepoConcurrencyFull(decision)} ${REPO_CAP_QUEUED_ADVICE}`;
 }
 
+const REPO_CAP_HELD_START_ADVICE =
+  "It waits in the repository queue and starts by itself when a slot frees. Do not resubmit it.";
+
+/**
+ * A free slot cannot clear red checks on main or fit an oversized batch.
+ * A blocker reservation already wakes its caller to retry.
+ */
+export const holdsAgentStartAtCap = (decision: RepoConcurrencyDecision): boolean =>
+  decision.gateFailure !== "main_red" &&
+  decision.batchLimit === undefined &&
+  decision.reservation === undefined;
+
+/** Why an agent's new task or thread waits for a repository slot instead of starting. */
+export function formatRepoCapHeldStartReason(decision: RepoConcurrencyDecision): string {
+  return `${describeRepoConcurrencyFull(decision)} ${REPO_CAP_HELD_START_ADVICE}`;
+}
+
+/** The same reason for a reader that has the held run but not the decision that held it. */
+export const REPO_CAP_HELD_START_REASON = `Its repository is at its implementation limit. ${REPO_CAP_HELD_START_ADVICE}`;
+
 const fallbackOnNonInterrupt = <A, E, R>(
   effect: Effect.Effect<A, E, R>,
   fallback: () => A,

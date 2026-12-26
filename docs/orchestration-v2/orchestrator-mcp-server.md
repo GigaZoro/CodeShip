@@ -335,8 +335,16 @@ id to pass. Name a new thread parameter by that rule; the contract test in
 
 ## Policy And Idempotency
 
+At the repository limit, an ordinary local agent request through `delegate_task`,
+`t3_thread_launch` with a message or `create_threads` with prompts can return
+`queued` with a `queuedReason`. The server has saved the run and will start it
+when capacity allows. Do not resubmit it. A `repo_capacity_full` refusal with a
+blocker reservation works differently. The server wakes the caller to retry
+when its place is available.
+
 ```text
 capability_denied
+repo_capacity_full
 parent_not_active
 provider_unavailable
 model_unavailable

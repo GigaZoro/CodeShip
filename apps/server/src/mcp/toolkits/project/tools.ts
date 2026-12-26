@@ -305,6 +305,10 @@ const ThreadLaunchTool = Tool.make("t3_thread_launch", {
     modelSelection: ModelSelection,
     runId: Schema.NullOr(RunId),
     status: Schema.NullOr(OrchestrationV2RunStatus),
+    queuedReason: Schema.optional(Schema.String).annotate({
+      description:
+        "A queued thread starts by itself when a repository slot frees. Do not launch it again.",
+    }),
     /** The linked machine a worktree launch that named none was placed on, least loaded. */
     environmentId: Schema.optional(EnvironmentId),
     existingForScopeKey: Schema.optional(Schema.Literal(true)).annotate({

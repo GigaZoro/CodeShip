@@ -45,7 +45,10 @@ import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmissio
 import { intentOfThread, isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { repoCapQueueHeldMessage } from "../../../orchestration-v2/Orchestrator.ts";
-import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
+import {
+  awaitsRepoCapLaunch,
+  queuedRunsInDeliveryOrder,
+} from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
 import { ThreadToolkit } from "./tools.ts";
 import { SettlementRequests } from "../../../peer/SettlementRequests.ts";
@@ -179,7 +182,9 @@ const setThreadIntent = Effect.fn("mcp.setThreadIntent")(function* (input: {
 const resumeQueue = Effect.fn("mcp.resumeQueue")(function* (
   threads: ThreadManagement.ThreadManagementService["Service"],
   thread: OrchestrationV2AppThread,
+  caller: OrchestrationV2ThreadShell | undefined,
   queuedRunId: RunId | undefined,
+  heldLaunch: boolean,
 ) {
   const send = Effect.fn("mcp.resumeQueue.send")(function* (repoSlotAdmitted: boolean) {
     const command = {
@@ -195,33 +200,31 @@ const resumeQueue = Effect.fn("mcp.resumeQueue")(function* (
     );
     return { sequence };
   });
-  return yield* send(false).pipe(
-    Effect.catchTags({
-      OrchestratorRepoCapAdmissionRequiredError: () =>
-        isNonImplementationThread(thread)
-          ? send(true)
-          : Effect.gen(function* () {
-              const { caller } = yield* readCaller();
-              return yield* withRepoSlotOrUserRequest({
-                admission: yield* Effect.serviceOption(
-                  RepoConcurrencyAdmission.RepoConcurrencyAdmission,
-                ),
-                projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
-                projectId: thread.projectId,
-                wakeThreadId: thread.id,
-                caller,
-                runId: caller?.activeRunId ?? null,
-                use: () => send(true),
-              });
-            }),
-    }),
+  const reserve = Effect.gen(function* () {
+    if (isNonImplementationThread(thread)) return yield* send(true);
+    return yield* withRepoSlotOrUserRequest({
+      admission: yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
+      projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+      projectId: thread.projectId,
+      wakeThreadId: thread.id,
+      caller,
+      runId: caller?.activeRunId ?? null,
+      use: () => send(true),
+    });
+  });
+  const resume = heldLaunch
+    ? reserve
+    : send(false).pipe(
+        Effect.catchTags({ OrchestratorRepoCapAdmissionRequiredError: () => reserve }),
+      );
+  return yield* resume.pipe(
     Effect.mapError((error) =>
       error._tag !== "OrchestratorMcpFailure"
         ? dispatchFailure(error)
         : RepoConcurrencyAdmission.isRepoCapacityFull(error)
           ? new OrchestratorMcpFailure({
               code: "repo_capacity_full",
-              message: `This thread's worktree was never set up, and setting it up again needs a repository slot. Send the thread a message instead: it waits for a slot and sets the worktree up then. ${error.message}`,
+              message: `Starting this queue needs a repository slot. Send the thread a message instead and it will wait for a slot. ${error.message}`,
               ...(error.gateFailure && { gateFailure: error.gateFailure }),
             })
           : error,
@@ -637,17 +640,32 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         if (input.action === "resume") {
           // Starting a message that waits for a repository slot by hand would exceed the cap; the
           // repo-cap queue starts it when a slot frees.
-          const { threads, projection } = yield* readThread(input.threadId, ["runs", "messages"]);
-          const waitingForSlot = queuedRunsInDeliveryOrder(projection).filter(
-            (run) => run.queueHeldByRepoCap === true,
-          );
+          const { scope, caller, threads, projection } = yield* readThread(input.threadId, [
+            "runs",
+            "messages",
+          ]);
+          const queued = queuedRunsInDeliveryOrder(projection);
+          const waitingForSlot = queued.filter((run) => run.queueHeldByRepoCap === true);
           if (waitingForSlot.length > 0) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
               message: repoCapQueueHeldMessage(waitingForSlot.length),
             });
           }
-          return yield* resumeQueue(threads, projection.thread, input.queuedRunId);
+          return yield* resumeQueue(
+            threads,
+            projection.thread,
+            caller,
+            input.queuedRunId,
+            queued.length > 0 &&
+              awaitsRepoCapLaunch(projection.runs) &&
+              RepoConcurrencyAdmission.wakesIdleImplementationThread({
+                target: projection,
+                senderThreadId: caller?.id,
+                linkedCaller: scope.client?.linked === true,
+                mode: "queue",
+              }),
+          );
         }
         const runId = yield* required(input.queuedRunId, "queuedRunId");
         switch (input.action) {

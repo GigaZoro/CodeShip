@@ -8023,6 +8023,29 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                       AND item.status IN ('pending', 'running', 'waiting')
                       AND item.run_id IS NOT NULL
                   )
+                  -- Keep an unstarted held launch visible until the thread's provider first runs.
+                  OR CASE
+                    WHEN run.status IN ('cancelled', 'failed', 'interrupted')
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_runs AS started
+                        WHERE started.thread_id = ${threadId}
+                          AND started.status IN ('completed', 'running', 'waiting')
+                      )
+                    THEN (
+                      CASE WHEN json_valid(run.payload_json)
+                        THEN json_extract(run.payload_json, '$.repoCapLaunch') IS NOT NULL
+                        ELSE 0 END
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_runs AS started
+                        WHERE started.thread_id = ${threadId}
+                          AND started.status NOT IN ('completed', 'running', 'waiting')
+                          AND CASE WHEN json_valid(started.payload_json)
+                            THEN json_type(started.payload_json, '$.startedAt') != 'null'
+                              AND json_extract(started.payload_json, '$.restartDeliveryUnconfirmed') IS NOT 1
+                            ELSE 0 END
+                      )
+                    )
+                    ELSE 0 END
                 )
               ORDER BY run.ordinal ASC
             `,
@@ -13325,7 +13348,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               -- A run that never started left the worktree as it was.
               AND r.status <> 'queued'
               AND NOT (
-                r.status = 'cancelled' AND json_extract(r.payload_json, '$.startedAt') IS NULL
+                r.status = 'cancelled'
+                AND CASE WHEN json_valid(r.payload_json)
+                  THEN (
+                    json_extract(r.payload_json, '$.startedAt') IS NULL
+                    OR json_extract(r.payload_json, '$.restartDeliveryUnconfirmed') IS 1
+                  )
+                  ELSE 0 END
               )
             ORDER BY r.ordinal DESC
             LIMIT 1
@@ -13359,9 +13388,39 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                           SELECT 1 FROM orchestration_v2_projection_runs r
                           WHERE r.thread_id = child.thread_id
                             AND (r.status IN ('preparing', 'starting', 'running', 'waiting')
-                              OR (r.status = 'queued' AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1))
+                              OR (r.status = 'queued' AND CASE WHEN json_valid(r.payload_json)
+                                THEN json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                                ELSE 1 END))
                         )
                       )
+                      -- While awaitsRepoCapLaunch holds, counting the parent for this child
+                      -- could take the only seat the child needs to start.
+                      OR CASE
+                        WHEN NOT EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs r
+                          WHERE r.thread_id = child.thread_id
+                            AND r.status IN ('completed', 'preparing', 'starting', 'running', 'waiting', 'rolled_back')
+                        )
+                        THEN (
+                          EXISTS (
+                            SELECT 1 FROM orchestration_v2_projection_runs r
+                            WHERE r.thread_id = child.thread_id
+                              AND r.status IN ('queued', 'cancelled', 'interrupted', 'failed')
+                              AND CASE WHEN json_valid(r.payload_json)
+                                THEN json_extract(r.payload_json, '$.repoCapLaunch') IS NOT NULL
+                                ELSE 0 END
+                          )
+                          AND NOT EXISTS (
+                            SELECT 1 FROM orchestration_v2_projection_runs r
+                            WHERE r.thread_id = child.thread_id
+                              AND r.status IN ('queued', 'cancelled', 'interrupted', 'failed')
+                              AND CASE WHEN json_valid(r.payload_json)
+                                THEN json_extract(r.payload_json, '$.startedAt') IS NOT NULL
+                                  AND json_extract(r.payload_json, '$.restartDeliveryUnconfirmed') IS NOT 1
+                                ELSE 1 END
+                          )
+                        )
+                        ELSE 0 END
                     )
                 )
             ) THEN 'active delegate'
@@ -13375,14 +13434,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 AND held.type = 'error'
                 AND json_extract(held.payload_json, '$.failure.class') = 'usage_limit'
                 AND julianday(json_extract(held.payload_json, '$.failure.resetAt')) > julianday(${nowIso})
-                AND held.node_id IS json_extract(r.payload_json, '$.rootNodeId')
+                AND held.node_id IS CASE WHEN json_valid(r.payload_json)
+                  THEN json_extract(r.payload_json, '$.rootNodeId') END
                 AND r.status = 'running'
             ) OR (
               EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_runs r
                 WHERE r.thread_id = t.thread_id
                   AND r.status = 'queued'
-                  AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                  AND CASE WHEN json_valid(r.payload_json)
+                    THEN json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                    ELSE 1 END
               )
               AND (
                 SELECT json_extract(failure.payload_json, '$.failure.class')
@@ -13408,11 +13470,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                     SELECT 1 FROM orchestration_v2_projection_runs other
                     WHERE other.thread_id = stopped.thread_id
                       AND other.status = 'queued'
-                      AND json_extract(other.payload_json, '$.queueHeld') IS NOT 1
+                      AND CASE WHEN json_valid(other.payload_json)
+                        THEN json_extract(other.payload_json, '$.queueHeld') IS NOT 1
+                        ELSE 1 END
                       AND other.provider_instance_id IS NOT stopped.provider_instance_id
                   )
                   AND failure.type = 'error' AND failure.status = 'failed'
-                  AND failure.node_id IS json_extract(stopped.payload_json, '$.rootNodeId')
+                  AND failure.node_id IS CASE WHEN json_valid(stopped.payload_json)
+                    THEN json_extract(stopped.payload_json, '$.rootNodeId') END
                 ORDER BY failure.updated_at DESC, failure.ordinal DESC, failure.turn_item_id DESC
                 LIMIT 1
               ) = 'usage_limit'
@@ -13421,7 +13486,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
               SELECT 1 FROM orchestration_v2_projection_runs r
               WHERE r.thread_id = t.thread_id
                 AND r.status = 'queued'
-                AND json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                AND CASE WHEN json_valid(r.payload_json)
+                  THEN json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                  ELSE 1 END
             ) THEN 'queued turn'
             WHEN EXISTS (
               SELECT 1 FROM json_each(t.payload_json, '$.pullRequests') link
@@ -13437,6 +13504,76 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
           AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled'
           AND json_extract(t.payload_json, '$.settledAt') IS NULL
+          -- A thread whose first message waits held, for a repository slot or after Stop, has
+          -- changed nothing, so it holds no slot, even in a checkout another thread's changes
+          -- fill; the start that releases it is admitted for one. A launch the cap held keeps
+          -- holding none once its messages are cancelled or Stop ended its start before its
+          -- provider started (awaitsRepoCapLaunch), until one waits to start.
+          AND NOT CASE
+            WHEN NOT EXISTS (SELECT 1 FROM command_runs c WHERE c.thread_id = t.thread_id)
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs r
+                WHERE r.thread_id = t.thread_id
+                  AND r.status IN ('completed', 'preparing', 'starting', 'running', 'waiting', 'rolled_back')
+              )
+            THEN (
+              (
+                EXISTS (
+                  SELECT 1 FROM orchestration_v2_projection_runs r
+                  WHERE r.thread_id = t.thread_id
+                    AND r.status = 'queued'
+                    AND CASE WHEN json_valid(r.payload_json)
+                      THEN json_extract(r.payload_json, '$.queueHeld') IS 1
+                      ELSE 0 END
+                )
+                OR (
+                  EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs r
+                    WHERE r.thread_id = t.thread_id
+                      AND r.status IN ('queued', 'cancelled', 'interrupted', 'failed')
+                      AND CASE WHEN json_valid(r.payload_json)
+                        THEN json_extract(r.payload_json, '$.repoCapLaunch') IS NOT NULL
+                        ELSE 0 END
+                  )
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs r
+                    WHERE r.thread_id = t.thread_id
+                      AND r.status = 'queued'
+                      AND CASE WHEN json_valid(r.payload_json)
+                        THEN json_extract(r.payload_json, '$.queueHeld') IS NOT 1
+                        ELSE 1 END
+                  )
+                )
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM orchestration_v2_projection_runs r
+                WHERE r.thread_id = t.thread_id
+                  AND r.status IN ('cancelled', 'interrupted', 'failed')
+                  AND NOT (
+                    CASE WHEN json_valid(r.payload_json)
+                      THEN (
+                        json_extract(r.payload_json, '$.startedAt') IS NULL
+                        OR json_extract(r.payload_json, '$.restartDeliveryUnconfirmed') IS 1
+                      )
+                      ELSE 0 END
+                    AND (
+                      r.status = 'cancelled'
+                      OR (
+                        r.status IN ('interrupted', 'failed')
+                        AND EXISTS (
+                          SELECT 1 FROM orchestration_v2_projection_runs launch
+                          WHERE launch.thread_id = t.thread_id
+                            AND launch.status IN ('queued', 'cancelled', 'interrupted', 'failed')
+                            AND CASE WHEN json_valid(launch.payload_json)
+                              THEN json_extract(launch.payload_json, '$.repoCapLaunch') IS NOT NULL
+                              ELSE 0 END
+                        )
+                      )
+                    )
+                  )
+              )
+            )
+            ELSE 0 END
       `;
         return rows.map((row) => ({
           threadId: ThreadId.make(row.thread_id),

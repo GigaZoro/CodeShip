@@ -101,7 +101,11 @@ import {
   evaluateRecoveryScarcity,
   threadStartedByUser,
 } from "./RecoveryResumeGuard.ts";
-import { isSupersededResume, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  intendedQueuedRun,
+  isSupersededResume,
+  queuedRunsInDeliveryOrder,
+} from "./QueuedRunOrder.ts";
 import { excludesQuotaVendor } from "./chooseQuotaDestination.ts";
 import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import {
@@ -2066,10 +2070,10 @@ const make = Effect.gen(function* () {
       });
       const latest = latestExecutedRun(executed);
       const eligible = runs.filter((run) => !isSupersededResume(run, latest));
-      const queued =
-        sent.type === "queued-run.start"
-          ? eligible.find((candidate) => candidate.id === sent.runId)
-          : queuedRunsInDeliveryOrder({ runs: eligible, messages })[0];
+      const queued = intendedQueuedRun(
+        queuedRunsInDeliveryOrder({ runs: eligible, messages }),
+        sent.type === "queued-run.start" ? sent.runId : undefined,
+      );
       if (!queued?.queueNeedsAutoRoute) return yield* run;
       const message = messages.find((entry) => entry.id === queued.userMessageId);
       const background = isBackgroundRun(thread, queued, message);

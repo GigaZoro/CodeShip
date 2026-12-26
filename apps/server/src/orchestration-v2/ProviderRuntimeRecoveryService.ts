@@ -44,6 +44,7 @@ import {
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -61,7 +62,7 @@ import {
   restartStopRequested,
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { hasConfirmedProviderStart, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -854,7 +855,7 @@ export const make = Effect.gen(function* () {
       ]);
       const detail = `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before the provider work completed.`;
       const commandId = CommandId.make(
-        `command:runtime-reconcile:${trigger}:${projection.thread.id}:${DateTime.formatIso(now)}`,
+        `command:runtime-reconcile:${trigger}:${projection.thread.id}:${DateTime.formatIso(now)}:${yield* randomUuidV4}`,
       );
       const allocateEventId = () =>
         ids.allocate.event().pipe(
@@ -929,19 +930,24 @@ export const make = Effect.gen(function* () {
       const retryableRuns = unstartedRuns.filter((run) =>
         retryableMessageIds.has(run.userMessageId),
       );
-      // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
-      const unattendedRuns = continueAfterRestart
-        ? unstartedRuns.filter((run) =>
-            queuedMessages.some(
-              (message) =>
-                message.id === run.userMessageId &&
-                !retryableMessageIds.has(message.id) &&
-                message.notification === undefined &&
-                message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
-            ),
-          )
-        : [];
+      // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead,
+      // except an unstarted held launch which returns through the repository queue.
+      const hasUnstartedRepoCapLaunch =
+        !hasConfirmedProviderStart(projection.runs) &&
+        projection.runs.some((run) => run.repoCapLaunch !== undefined);
+      const unattendedRuns =
+        continueAfterRestart && !hasUnstartedRepoCapLaunch
+          ? unstartedRuns.filter((run) =>
+              queuedMessages.some(
+                (message) =>
+                  message.id === run.userMessageId &&
+                  !retryableMessageIds.has(message.id) &&
+                  message.notification === undefined &&
+                  message.delegatedCompletion === undefined &&
+                  (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
+              ),
+            )
+          : [];
       const resentRuns: Array<OrchestrationV2ThreadProjection["runs"][number]> = [];
       const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
       for (const run of unattendedRuns) {
@@ -1290,6 +1296,13 @@ export const make = Effect.gen(function* () {
               ),
             }
           : undefined;
+        const recordsServerRecoveryNotice =
+          run.status !== "queued" && !unsentResumeRunIds.includes(run.id);
+        const {
+          repoCapStartedByPerson: _personStart,
+          cancelledByRestart: priorRestartCut,
+          ...runBase
+        } = run;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -1298,8 +1311,13 @@ export const make = Effect.gen(function* () {
           providerInstanceId: run.providerInstanceId,
           occurredAt: now,
           payload: {
-            ...run,
+            ...runBase,
             status,
+            ...(status === "cancelled" && recordsServerRecoveryNotice
+              ? { cancelledByRestart: true }
+              : priorRestartCut === false
+                ? { cancelledByRestart: false }
+                : {}),
             ...(abort ? { abort } : {}),
             queuePosition: null,
             completedAt: stoppedAt,
@@ -1407,7 +1425,7 @@ export const make = Effect.gen(function* () {
           });
         }
         // Queued runs and unsent resumes leave no visible turn behind, so there is nothing to explain.
-        if (run.status === "queued" || unsentResumeRunIds.includes(run.id)) continue;
+        if (!recordsServerRecoveryNotice) continue;
         events.push({
           id: yield* allocateEventId(),
           type: "turn-item.updated",
