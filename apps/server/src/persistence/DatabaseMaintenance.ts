@@ -104,6 +104,45 @@ export type DatabaseCompactStep =
   | "rebuild-search"
   | "checkpoint";
 
+/** Fragmentation threshold at which offline compaction runs a full VACUUM; overridden in tests. */
+export const FullVacuumFragmentationThresholdBytes = Context.Reference<number>(
+  "t3/persistence/DatabaseMaintenance/FullVacuumFragmentationThresholdBytes",
+  { defaultValue: () => DATABASE_COMPACTION_RECOMMENDED_BYTES },
+);
+
+type OfflineVacuumMode = "full" | "incremental";
+type OfflineVacuumPlan = "full" | "incremental-or-full" | "incremental";
+
+/** Shared decision policy for offline compaction once cleanup has finished. */
+const selectOfflineVacuumMode = (input: {
+  readonly incrementalVacuumEnabled: boolean;
+  readonly fragmentedBytes: number;
+  readonly thresholdBytes?: number;
+}): OfflineVacuumMode =>
+  !input.incrementalVacuumEnabled ||
+  input.fragmentedBytes >= (input.thresholdBytes ?? DATABASE_COMPACTION_RECOMMENDED_BYTES)
+    ? "full"
+    : "incremental";
+
+/**
+ * Predicts whether offline compaction will definitely run full VACUUM, definitely stay in-place,
+ * or may escalate to full VACUUM if cleanup pushes intra-page fragmentation over the threshold.
+ */
+export const planOfflineVacuum = (input: {
+  readonly incrementalVacuumEnabled: boolean;
+  readonly databaseBytes: number;
+  readonly reclaimableBytes: number;
+  readonly fragmentedBytes: number;
+  readonly thresholdBytes?: number;
+}): OfflineVacuumPlan => {
+  const threshold = input.thresholdBytes ?? DATABASE_COMPACTION_RECOMMENDED_BYTES;
+  if (selectOfflineVacuumMode({ ...input, thresholdBytes: threshold }) === "full") {
+    return "full";
+  }
+  const liveBytes = Math.max(0, input.databaseBytes - input.reclaimableBytes);
+  return input.fragmentedBytes + liveBytes >= threshold ? "incremental-or-full" : "incremental";
+};
+
 export class DatabaseMaintenance extends Context.Service<
   DatabaseMaintenance,
   {
@@ -294,10 +333,15 @@ const make = Effect.gen(function* () {
           deletedEventCount: store.deletedEventCount + history.deletedEventCount,
         };
         const modeRows = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
-        const autoVacuum = modeRows[0]?.auto_vacuum ?? 0;
-        const fragmentedBytes = autoVacuum === 2 ? yield* readFragmentedBytes : 0;
+        const incrementalVacuumEnabled = (modeRows[0]?.auto_vacuum ?? 0) === 2;
+        const fragmentedBytes = incrementalVacuumEnabled ? yield* readFragmentedBytes : 0;
+        const thresholdBytes = yield* FullVacuumFragmentationThresholdBytes;
         const needsFullVacuum =
-          autoVacuum !== 2 || fragmentedBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES;
+          selectOfflineVacuumMode({
+            incrementalVacuumEnabled,
+            fragmentedBytes,
+            thresholdBytes,
+          }) === "full";
         if (needsFullVacuum) {
           yield* onStep("vacuum");
           // VACUUM is required to enable incremental auto_vacuum on existing databases or defragment pages.

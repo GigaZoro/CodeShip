@@ -4466,6 +4466,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
                 payload_json = excluded.payload_json,
                 inline_work_output = excluded.inline_work_output
             `;
+              if (
+                event.payload.type === "command_execution" ||
+                event.payload.type === "dynamic_tool"
+              ) {
+                yield* sql`
+                  DELETE FROM orchestration_v2_thread_output_retention
+                  WHERE thread_id = ${event.payload.threadId}
+                `;
+              }
               if (itemPayload.type === "error" || itemPayload.status === "failed") {
                 yield* freezeTurnIdentities(sql, {
                   item: itemPayload.id,

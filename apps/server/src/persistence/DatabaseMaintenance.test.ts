@@ -579,39 +579,320 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
           assert.isBelow(eventRow!.bytes, 4_096);
           assert.isBelow(itemRow!.bytes, 4_096);
         }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath, readonly: true })));
-
-        // Even if cursors are already past MAX(rowid) and the event was already stripped, inspect()
-        // and compact() still detect and repair a raw projection row left behind.
-        yield* Effect.gen(function* () {
-          const sql = yield* SqlClient.SqlClient;
-          yield* sql`
-            UPDATE orchestration_v2_projection_turn_items
-            SET payload_json = ${JSON.stringify({
-              title: "Read",
-              toolName: "Read",
-              viewedImagePath: "/workspace/huge.png",
-              input: { file_path: "/workspace/huge.png" },
-              output: {
-                content: [
-                  {
-                    type: "image",
-                    source: { type: "base64", media_type: "image/png", data: readBase64 },
-                  },
-                ],
-              },
-              startedAt: now,
-              completedAt: now,
-              nativeItemRef: null,
-            })}
-            WHERE turn_item_id = ${`${threadId}:read`}
-          `;
-          yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
-        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
-
-        assert.isAbove((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 700_000);
-        yield* maintenance.compact(dbPath, { toolOutputAfterDays: 7 });
-        assert.equal((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 0);
       }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "inspects and repairs a raw projection row offline even when saved backfill cursors are past MAX(rowid)",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+          const baseDir = yield* fs.makeTempDirectoryScoped({
+            prefix: "t3-compact-cursor-behind-",
+          });
+          const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
+          const now = DateTime.makeUnsafe("2026-11-13T00:00:00.000Z");
+          const threadId = ThreadId.make("thread:cursor-behind");
+          const instanceId = ProviderInstanceId.make("claudeAgent");
+          const readBase64 = Buffer.alloc(600_000, 7).toString("base64");
+          const itemId = TurnItemId.make(`${threadId}:read`);
+
+          yield* Effect.gen(function* () {
+            const sink = yield* EventSink.EventSinkV2;
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make("event:cb:created"),
+                  type: "thread.created",
+                  threadId,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: threadId,
+                    projectId: ProjectId.make("project:cb"),
+                    title: "Chat with post-cursor raw projection",
+                    providerInstanceId: instanceId,
+                    modelSelection: { instanceId, model: "claude-opus-5-6" },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: null,
+                    activeProviderThreadId: null,
+                    lineage: {
+                      rootThreadId: threadId,
+                      parentThreadId: null,
+                      relationshipToParent: null,
+                    },
+                    forkedFrom: null,
+                    createdBy: "user",
+                    creationSource: "web",
+                    createdAt: now,
+                    updatedAt: now,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                },
+                {
+                  id: EventId.make("event:cb:read"),
+                  type: "turn-item.updated",
+                  threadId,
+                  occurredAt: now,
+                  payload: {
+                    id: itemId,
+                    threadId,
+                    runId: null,
+                    nodeId: null,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 1,
+                    status: "completed",
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                    title: "Read",
+                    type: "dynamic_tool",
+                    toolName: "Read",
+                    viewedImagePath: "/workspace/huge.png",
+                    input: { file_path: "/workspace/huge.png" },
+                    output: {
+                      content: [
+                        {
+                          type: "image",
+                          source: { type: "base64", media_type: "image/png", sizeBytes: 600_000 },
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            });
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+          }).pipe(
+            Effect.provide(
+              EventSink.layer.pipe(
+                Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+                Layer.provideMerge(Sqlite.layerFromPath(dbPath)),
+              ),
+            ),
+          );
+
+          // Advance cursors via an initial compact, then reintroduce raw bytes only in the projection row.
+          yield* maintenance.compact(dbPath, { toolOutputAfterDays: 7 });
+          yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE orchestration_v2_projection_turn_items
+              SET payload_json = ${JSON.stringify({
+                title: "Read",
+                toolName: "Read",
+                viewedImagePath: "/workspace/huge.png",
+                input: { file_path: "/workspace/huge.png" },
+                output: {
+                  content: [
+                    {
+                      type: "image",
+                      source: { type: "base64", media_type: "image/png", data: readBase64 },
+                    },
+                  ],
+                },
+                startedAt: now,
+                completedAt: now,
+                nativeItemRef: null,
+              })}
+              WHERE turn_item_id = ${itemId}
+            `;
+            yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+
+          assert.isAbove((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 700_000);
+          yield* maintenance.compact(dbPath, { toolOutputAfterDays: 7 });
+          assert.equal((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 0);
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "completes offline compaction and strips active Read images when an archived chat has >1,000-level nested JSON",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+          const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-compact-deep-json-" });
+          const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
+          const oldAt = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+          const now = DateTime.makeUnsafe("2026-11-13T00:00:00.000Z");
+          const archivedThreadId = ThreadId.make("thread:archived-deep-json");
+          const activeThreadId = ThreadId.make("thread:active-img-alongside-deep");
+          const instanceId = ProviderInstanceId.make("claudeAgent");
+          const readBase64 = Buffer.alloc(60_000, 5).toString("base64");
+          let deepInput: unknown = "leaf";
+          for (let depth = 0; depth < 1_005; depth += 1) deepInput = [deepInput];
+
+          yield* Effect.gen(function* () {
+            const sink = yield* EventSink.EventSinkV2;
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make("event:dj-off:t1"),
+                  type: "thread.created",
+                  threadId: archivedThreadId,
+                  providerInstanceId: instanceId,
+                  occurredAt: oldAt,
+                  payload: {
+                    id: archivedThreadId,
+                    projectId: ProjectId.make("project:dj-off"),
+                    title: "Archived deep chat",
+                    providerInstanceId: instanceId,
+                    modelSelection: { instanceId, model: "claude-opus-5-6" },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: null,
+                    activeProviderThreadId: null,
+                    lineage: {
+                      rootThreadId: archivedThreadId,
+                      parentThreadId: null,
+                      relationshipToParent: null,
+                    },
+                    forkedFrom: null,
+                    createdBy: "user",
+                    creationSource: "web",
+                    createdAt: oldAt,
+                    updatedAt: oldAt,
+                    archivedAt: oldAt,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                },
+                {
+                  id: EventId.make("event:dj-off:deep-item"),
+                  type: "turn-item.updated",
+                  threadId: archivedThreadId,
+                  occurredAt: oldAt,
+                  payload: {
+                    id: TurnItemId.make(`${archivedThreadId}:deep`),
+                    threadId: archivedThreadId,
+                    runId: null,
+                    nodeId: null,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 1,
+                    status: "completed",
+                    startedAt: oldAt,
+                    completedAt: oldAt,
+                    updatedAt: oldAt,
+                    title: "Read",
+                    type: "dynamic_tool",
+                    toolName: "Read",
+                    viewedImagePath: "/workspace/archived-deep.png",
+                    input: deepInput,
+                    output: {
+                      content: [
+                        {
+                          type: "image",
+                          source: { type: "base64", media_type: "image/png", data: readBase64 },
+                        },
+                      ],
+                    },
+                  },
+                },
+                {
+                  id: EventId.make("event:dj-off:t2"),
+                  type: "thread.created",
+                  threadId: activeThreadId,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: activeThreadId,
+                    projectId: ProjectId.make("project:dj-off"),
+                    title: "Active chat with Read image",
+                    providerInstanceId: instanceId,
+                    modelSelection: { instanceId, model: "claude-opus-5-6" },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: null,
+                    activeProviderThreadId: null,
+                    lineage: {
+                      rootThreadId: activeThreadId,
+                      parentThreadId: null,
+                      relationshipToParent: null,
+                    },
+                    forkedFrom: null,
+                    createdBy: "user",
+                    creationSource: "web",
+                    createdAt: now,
+                    updatedAt: now,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                },
+                {
+                  id: EventId.make("event:dj-off:active-img"),
+                  type: "turn-item.updated",
+                  threadId: activeThreadId,
+                  occurredAt: now,
+                  payload: {
+                    id: TurnItemId.make(`${activeThreadId}:img`),
+                    threadId: activeThreadId,
+                    runId: null,
+                    nodeId: null,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 1,
+                    status: "completed",
+                    startedAt: now,
+                    completedAt: now,
+                    updatedAt: now,
+                    title: "Read",
+                    type: "dynamic_tool",
+                    toolName: "Read",
+                    viewedImagePath: "/workspace/active.png",
+                    input: { file_path: "/workspace/active.png" },
+                    output: {
+                      content: [
+                        {
+                          type: "image",
+                          source: { type: "base64", media_type: "image/png", data: readBase64 },
+                        },
+                      ],
+                    },
+                  },
+                },
+              ],
+            });
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+          }).pipe(
+            Effect.provide(
+              EventSink.layer.pipe(
+                Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+                Layer.provideMerge(Sqlite.layerFromPath(dbPath)),
+              ),
+            ),
+          );
+
+          assert.isAbove((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 150_000);
+          yield* maintenance.compact(dbPath, { toolOutputAfterDays: 7 });
+          assert.equal((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 0);
+        }).pipe(Effect.scoped),
     );
   },
 );

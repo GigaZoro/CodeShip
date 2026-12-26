@@ -249,6 +249,37 @@ describe("stripUnservedToolOutputImageBytes", () => {
     ]);
   });
 
+  it("strips unserved image bodies nested beneath more than 1,000 array/object levels without overflowing", () => {
+    let nestedImage: unknown = {
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: PNG_BASE64 },
+    };
+    let nestedClean: unknown = {
+      type: "image",
+      source: { type: "base64", media_type: "image/png", sizeBytes: PNG_BYTES },
+    };
+    for (let depth = 0; depth < 1_005; depth += 1) {
+      nestedImage = depth % 2 === 0 ? [nestedImage] : { layer: nestedImage };
+      nestedClean = depth % 2 === 0 ? [nestedClean] : { layer: nestedClean };
+    }
+
+    const dirtyItem: OrchestrationV2TurnItem = {
+      ...toolItem(nestedImage),
+      viewedImagePath: "/tmp/deep.png",
+    };
+    const stripped = stripUnservedToolOutputImageBytes(dirtyItem);
+    expect(stripped).not.toBe(dirtyItem);
+    expect(JSON.stringify(stripped).includes(PNG_BASE64)).toBe(false);
+    expect(JSON.stringify(stripped).includes(`"sizeBytes":${PNG_BYTES}`)).toBe(true);
+
+    // Clean deeply nested outputs must preserve structural sharing (return the original item).
+    const cleanItem: OrchestrationV2TurnItem = {
+      ...toolItem(nestedClean),
+      viewedImagePath: "/tmp/deep.png",
+    };
+    expect(stripUnservedToolOutputImageBytes(cleanItem)).toBe(cleanItem);
+  });
+
   it("strips a served-position image larger than an asset may serve", () => {
     const oversized = "A".repeat(MAX_TOOL_OUTPUT_IMAGE_BASE64_LENGTH + 4);
     const servable = { type: "image", data: PNG_BASE64, mimeType: "image/png" };

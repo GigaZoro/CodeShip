@@ -620,8 +620,8 @@ it.effect("stops pruning a chat that reopens mid-pass and keeps events newer tha
     );
     assert.deepEqual(yield* marks, []);
 
-    // Unpinned, the next pass finishes the chat. The full-output event that lands mid-pass is
-    // newer than the pass, so it stays as written and a rebuild keeps the same timeline.
+    // Unpinned, the next pass prunes items from before it, leaves the mid-pass event as written,
+    // and withholds the completion mark so a same-timestamp late write is picked up on the next pass.
     yield* write({
       id: EventId.make("event:retention:reopened:unpinned"),
       type: "thread.unpinned",
@@ -640,7 +640,7 @@ it.effect("stops pruning a chat that reopens mid-pass and keeps events newer tha
           payload: commands[0]!,
         }),
       }),
-      { threadCount: 1, itemCount: 1, eventCount: 51, unreadableItemCount: 0 },
+      { threadCount: 0, itemCount: 1, eventCount: 51, unreadableItemCount: 0 },
     );
     const after = yield* stored;
     assert.deepEqual(
@@ -648,8 +648,18 @@ it.effect("stops pruning a chat that reopens mid-pass and keeps events newer tha
       before.map((item, index) => (index === 0 ? item : projectTurnItemForWire(item!))),
     );
     assert.deepEqual(yield* outputEventItemIds, [commands[0]!.id]);
-    assert.deepEqual(yield* marks, [{ thread_id: thread.id }]);
+    assert.deepEqual(yield* marks, []);
     assert.deepEqual(yield* stored, after);
+
+    // Follow-up pass finishes the unmarked thread, pruning the late same-timestamp item and event.
+    assert.deepEqual(yield* maintenance.pruneColdThreadToolOutput({ idleBefore }), {
+      threadCount: 1,
+      itemCount: 1,
+      eventCount: 1,
+      unreadableItemCount: 0,
+    });
+    assert.deepEqual(yield* outputEventItemIds, []);
+    assert.deepEqual(yield* marks, [{ thread_id: thread.id }]);
   }).pipe(Effect.provide(layerTest)),
 );
 
