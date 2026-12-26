@@ -25,7 +25,6 @@ import type {
   DesktopPreviewScreenshotArtifact,
   DesktopPreviewTabDefaults,
   PreviewForwardedShortcut,
-  PreviewAutomationLoadError,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { matchesKeybindingShortcut } from "@t3tools/shared/keybindings";
@@ -122,6 +121,7 @@ export interface PreviewTabState {
   capturing: boolean;
   favicon?: DesktopPreviewFavicon;
   serverTab?: { readonly threadId: string; readonly tabId: string };
+  agentOpened?: boolean;
   updatedAt: string;
 }
 
@@ -615,14 +615,19 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const displayMediaHandlerSessions = new WeakSet<Session>();
   let frameCaptureWindowOpen = true;
   let currentMainWindow: BrowserWindow | undefined;
+  /** Popups agents led to, hidden until the person is back in the app. */
+  const quietPopups = new Set<BrowserWindow>();
+  let stopAwaitingFocus = () => {};
   let mainWindowCleanupFiber: Fiber.Fiber<void, never> | undefined;
   const tabLifecycleLocks = new Map<
     string,
     { readonly semaphore: Semaphore.Semaphore; users: number }
   >();
   const tabLifecycleGenerations = new Map<string, number>();
-  // A guest can fail its first load before registerWebview installs its tab listeners.
-  const guestLoadFailures = new Map<number, PreviewAutomationLoadError>();
+  /** The page each guest opens once a tab registers it. */
+  const firstUrls = new WeakMap<Electron.WebContents, string>();
+  /** Tabs the person sent to a page before their guest was there to credit them. */
+  const personSentTabs = new Set<string>();
 
   const attempt = <A>(errorContext: PreviewOperationContext, evaluate: () => A) =>
     Effect.try({
@@ -1196,6 +1201,25 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     return { kind: "Success", url, title };
   };
 
+  const showQuietPopups = (parent: BrowserWindow) => {
+    for (const popup of quietPopups) {
+      // The window it waited behind can have been replaced meanwhile.
+      if (popup.getParentWindow() !== parent) popup.setParentWindow(parent);
+      popup.showInactive();
+    }
+    quietPopups.clear();
+  };
+  /** Shown while the person is elsewhere, a popup would cover the app they are in instead. */
+  const showQuietPopupsInApp = () => {
+    stopAwaitingFocus();
+    const parent = currentMainWindow;
+    if (quietPopups.size === 0 || !parent || parent.isDestroyed()) return;
+    if (parent.isFocused()) return showQuietPopups(parent);
+    const onFocus = () => showQuietPopups(parent);
+    parent.once("focus", onFocus);
+    stopAwaitingFocus = () => parent.off("focus", onFocus);
+  };
+
   const attachListeners = Effect.fn("PreviewManager.attachListeners")(function* (
     tabId: string,
     wc: Electron.WebContents,
@@ -1222,6 +1246,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     ) {
       if (wc.isDestroyed()) return;
       const computedNavStatus = computeNavStatus(wc);
+      const loading = wc.isLoadingMainFrame();
       const canGoBack = wc.navigationHistory.canGoBack();
       const canGoForward = wc.navigationHistory.canGoForward();
       const updatedAt = yield* currentIso;
@@ -1236,7 +1261,10 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           current.navStatus.kind === "LoadFailed" &&
           computedNavStatus.kind === "Success"
             ? current.navStatus
-            : computedNavStatus;
+            : // A guest has no URL of its own until its first page commits.
+              loading && current.navStatus.kind === "Loading" && computedNavStatus.kind === "Idle"
+              ? current.navStatus
+              : computedNavStatus;
         const clearFavicon =
           confirmedNavigation &&
           current.favicon !== undefined &&
@@ -1522,6 +1550,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       );
     };
     const humanInput = (_event: unknown, rawSignal?: unknown): void => {
+      browserHost.pageInput(wc);
       runFork(handleHumanInput(rawSignal));
     };
     // Chromium navigates the outermost WebContents (the host app) on thumb buttons, even from guest iframes.
@@ -1561,8 +1590,30 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         !isPreviewEditingShortcut(input, hostPlatform) || !holdsKeyboardFocus(contents),
       );
     };
+    /** Keeps a popup the agent led to silent and behind the person's work until they turn to it. */
+    const openQuietly = (window: Electron.BrowserWindow): void => {
+      const popup = window.webContents;
+      popup.setAudioMuted(true);
+      // Such as to finish a sign-in the agent started; from then on the popup is theirs.
+      window.once("focus", () => {
+        popup.setAudioMuted(false);
+        browserHost.personActed(popup);
+      });
+      quietPopups.add(window);
+      window.once("closed", () => {
+        quietPopups.delete(window);
+        showQuietPopupsInApp();
+      });
+      showQuietPopupsInApp();
+    };
     // Popups inherit Electron's unrestricted window handler; block nested popups to bound the chain.
-    const windowCreated = (window: Electron.BrowserWindow): void => {
+    const windowCreated = (
+      window: Electron.BrowserWindow,
+      { options }: Electron.DidCreateWindowDetails,
+    ): void => {
+      const quiet = options.show === false;
+      browserHost.claimGuest(window.webContents, quiet ? "agent" : "person");
+      if (quiet) openQuietly(window);
       window.webContents.setIgnoreMenuShortcuts(true);
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
       window.webContents.on("before-input-event", (_event, input) => {
@@ -1691,6 +1742,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
               action: "allow",
               overrideBrowserWindowOptions: {
                 ...POPUP_WINDOW_OPTIONS,
+                show: !browserHost.agentLedPage(wc),
                 ...(currentMainWindow && !currentMainWindow.isDestroyed()
                   ? { parent: currentMainWindow }
                   : {}),
@@ -1699,15 +1751,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           }
           if (action === "deny") return { action: "deny" };
           if (action === "new-tab") {
+            const agentOpened = browserHost.agentLedPage(wc);
             runFork(
               emitOpenLink({
                 tabId,
                 url: details.url,
-                // A person's own click or key leaves the guest a focused frame; GuestInput hands
-                // focus back after the agent's press, so a foreground tab would take it again.
-                background:
-                  details.disposition === "background-tab" ||
-                  (wc.focusedFrame === null && browserHost.agentLedPage(wc)),
+                background: details.disposition === "background-tab" || agentOpened,
+                ...(agentOpened ? { agentOpened } : {}),
               }),
             );
             return { action: "deny" };
@@ -1758,6 +1808,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         currentMainWindow = window;
         frameCaptureWindowOpen = true;
         browserHost.setMainWindow(window.webContents);
+        showQuietPopupsInApp();
         window.once("closed", () => {
           if (currentMainWindow !== window) return;
           currentMainWindow = undefined;
@@ -1800,7 +1851,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           pictureInPicture: false,
           colorScheme: defaults?.colorScheme ?? "system",
           ...(defaults?.serverTab === undefined ? {} : { serverTab: defaults.serverTab }),
-          audioMuted: false,
+          ...(defaults?.agentOpened ? { agentOpened: true } : {}),
+          // The person did not ask to hear what an agent's page plays; the tab's speaker button unmutes it.
+          audioMuted: defaults?.agentOpened ?? false,
           audible: false,
           controller: "none",
           capturing: false,
@@ -1832,6 +1885,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     if (!(yield* SynchronizedRef.get(tabsRef)).has(tabId)) return;
     clearPendingRecording(tabId);
     annotationSendEnabled.delete(tabId);
+    personSentTabs.delete(tabId);
     yield* Effect.all(
       [
         cancelPickElement(tabId),
@@ -1905,6 +1959,30 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     );
   });
 
+  /**
+   * A guest's first page waits for its tab, so nothing it opens, plays, downloads or asks comes
+   * before the tab says whose it is.
+   */
+  const loadFirstPage = Effect.fn("PreviewManager.loadFirstPage")(function* (
+    tabId: string,
+    wc: Electron.WebContents,
+    url: string | null,
+    registered: PreviewNavStatus,
+  ) {
+    firstUrls.delete(wc);
+    if (url === null || wc.getURL() === url) return;
+    const status = (yield* SynchronizedRef.get(tabsRef)).get(tabId)?.navStatus;
+    // A navigation that came meanwhile has loaded its own page.
+    if (!status || (status !== registered && status.kind !== "Idle")) return;
+    runFork(
+      attemptPromise(
+        { operation: "registerWebview.loadFirstPage", tabId, webContentsId: wc.id },
+        () => wc.loadURL(url),
+        // The page's own events report a failure.
+      ).pipe(Effect.ignore),
+    );
+  });
+
   const registerWebviewUnlocked = Effect.fn("PreviewManager.registerWebviewUnlocked")(function* (
     tabId: string,
     webContentsId: number,
@@ -1969,7 +2047,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     yield* attempt({ operation: "registerWebview.restoreZoomFactor", tabId, webContentsId }, () =>
       wc.setZoomFactor(currentTab.zoomFactor),
     );
-    // Replacement guests start unmuted; restore mute before publishing them.
+    browserHost.claimGuest(wc, currentTab.agentOpened ? "agent" : "person");
     yield* attempt({ operation: "registerWebview.restoreAudioMuted", tabId, webContentsId }, () =>
       wc.setAudioMuted(currentTab.audioMuted),
     );
@@ -1993,18 +2071,20 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
             tabs,
           ] as const;
         }
-        const pendingUrl = current.navStatus.kind === "Loading" ? current.navStatus.url : null;
-        const failure = guestLoadFailures.get(webContentsId);
+        const pendingUrl =
+          current.navStatus.kind === "Loading"
+            ? current.navStatus.url
+            : (firstUrls.get(wc) ?? null);
         const { favicon: _favicon, ...currentWithoutFavicon } = current;
         const next: PreviewTabState = {
           ...currentWithoutFavicon,
           webContentsId,
           navStatus:
-            failure && (pendingUrl === null || pendingUrl === failure.url)
-              ? { kind: "LoadFailed", title: wc.getTitle(), ...failure }
-              : pendingUrl === null
+            current.navStatus.kind === "Loading"
+              ? current.navStatus
+              : pendingUrl === null || pendingUrl === "about:blank"
                 ? computeNavStatus(wc)
-                : current.navStatus,
+                : { kind: "Loading", url: pendingUrl, title: "" },
           canGoBack: wc.navigationHistory.canGoBack(),
           canGoForward: wc.navigationHistory.canGoForward(),
           audible: attachedAudible,
@@ -2029,6 +2109,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       return yield* new PreviewTabNotFoundError({ tabId });
     }
     const { state: registered, pendingUrl } = registration.value;
+    if (personSentTabs.delete(tabId)) browserHost.personActed(wc);
+    // Before the server hears of the tab: it waits for a first page that has started.
+    yield* loadFirstPage(tabId, wc, pendingUrl, registered.navStatus);
     // Concurrent actions targeted the previous guest; reconcile this one with committed zoom and mute.
     yield* assertTabZoom(tabId);
     yield* assertTabAudioMuted(tabId).pipe(Effect.ignore);
@@ -2040,19 +2123,6 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       wc.send(ANNOTATION_THEME_CHANNEL, annotationTheme);
       wc.send(ANNOTATION_SEND_ENABLED_CHANNEL, annotationSendEnabled.get(tabId) === true);
     });
-    const latestNavStatus = (yield* SynchronizedRef.get(tabsRef)).get(tabId)?.navStatus;
-    if (
-      pendingUrl &&
-      latestNavStatus?.kind === "Loading" &&
-      latestNavStatus.url === pendingUrl &&
-      wc.getURL() !== pendingUrl
-    ) {
-      runFork(
-        attemptPromise({ operation: "registerWebview.loadPendingUrl", tabId, webContentsId }, () =>
-          wc.loadURL(pendingUrl),
-        ).pipe(Effect.ignore),
-      );
-    }
   });
 
   const registerWebview = Effect.fn("PreviewManager.registerWebview")(function* (
@@ -2111,25 +2181,14 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     },
   );
 
-  // URL tabs can paint before registerWebview; set the background at attach time.
   const prepareWebview = Effect.fn("PreviewManager.prepareWebview")(function* (
     wc: Electron.WebContents,
+    firstUrl?: string,
   ) {
+    if (firstUrl) firstUrls.set(wc, firstUrl);
     yield* rendererHistory.register(wc, { surface: "preview" });
     const webContentsId = wc.id;
-    wc.on("did-start-navigation", (event) => {
-      if (event.isMainFrame && !event.isSameDocument) guestLoadFailures.delete(webContentsId);
-    });
-    wc.on("did-fail-load", (_event, code, description, validatedUrl, isMainFrame) => {
-      if (code === -3 || !isMainFrame) return;
-      guestLoadFailures.set(webContentsId, {
-        url: validatedUrl || wc.getURL(),
-        code,
-        description,
-      });
-    });
     wc.once("destroyed", () => {
-      guestLoadFailures.delete(webContentsId);
       debuggerReattaches.delete(webContentsId);
       runFork(
         Effect.gen(function* () {
@@ -2177,6 +2236,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       normalizePreviewUrl(rawUrl),
     );
     const updatedAt = yield* currentIso;
+    // Before the tab's state, so a guest that registers meanwhile finds it.
+    personSentTabs.add(tabId);
     const pending = yield* SynchronizedRef.modify(tabsRef, (tabs) => {
       const current = tabs.get(tabId);
       const next: PreviewTabState = {
@@ -2199,6 +2260,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         capturing: current?.capturing ?? false,
         ...(current?.favicon ? { favicon: current.favicon } : {}),
         ...(current?.serverTab ? { serverTab: current.serverTab } : {}),
+        ...(current?.agentOpened ? { agentOpened: true } : {}),
         updatedAt,
       };
       return [
@@ -2216,6 +2278,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       yield* detachDestroyedWebContents(tabId, webContentsId);
       return;
     }
+    personSentTabs.delete(tabId);
+    browserHost.personActed(wc);
     yield* leaveBusyPage(wc);
     if (wc.getURL() === url) {
       yield* attempt({ operation: "navigate.reload", tabId, webContentsId: wc.id }, () =>
@@ -2258,6 +2322,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     use: (wc: Electron.WebContents) => void,
   ) {
     const wc = yield* requireWebContents(tabId);
+    browserHost.personActed(wc);
     yield* leaveBusyPage(wc);
     yield* attempt({ operation, tabId, webContentsId: wc.id }, () => use(wc));
   });
@@ -4010,7 +4075,11 @@ export class PreviewManager extends Context.Service<
       tabId: string,
       webContentsId: number,
     ) => Effect.Effect<void, PreviewManagerError>;
-    readonly prepareWebview: (webContents: Electron.WebContents) => Effect.Effect<void>;
+    /** Takes a guest before it loads anything; `firstUrl` waits until its tab registers it. */
+    readonly prepareWebview: (
+      webContents: Electron.WebContents,
+      firstUrl?: string,
+    ) => Effect.Effect<void>;
     readonly navigate: (tabId: string, url: string) => Effect.Effect<void, PreviewManagerError>;
     readonly goBack: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly goForward: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
@@ -4143,10 +4212,22 @@ export const make = Effect.gen(function* PreviewManagerMake() {
   const placeServerDownloads = (session: Electron.Session) => {
     if (downloadSessions.has(session)) return;
     downloadSessions.add(session);
-    session.on("will-download", (_event, item, source) => {
-      // Decided before the server's path is set: placing it consumes the guid.
+    session.on("will-download", (event, item, source) => {
       const human = browserHost.humanStartedDownload(source);
-      if (!browserHost.placeDownload(source, item) || !human) return;
+      if (!browserHost.placeDownload(source, item)) {
+        // Electron then asks the person where to save it, which only a download of theirs may do.
+        const agents =
+          browserHost.guestOpener(source) === "agent" || browserHost.agentLedPage(source);
+        if (human || !agents) return;
+        event.preventDefault();
+        runForkDownload(
+          Effect.logWarning("An agent's download was cancelled: nothing was ready to take it.", {
+            webContentsId: source.id,
+          }),
+        );
+        return;
+      }
+      if (!human) return;
       item.once("done", (_doneEvent, state) => {
         if (state !== "completed") return;
         runForkDownload(

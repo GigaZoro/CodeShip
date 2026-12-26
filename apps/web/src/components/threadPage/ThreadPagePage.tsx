@@ -171,7 +171,7 @@ function ThreadPageBrowser({
       void (async () => {
         try {
           // The tab is created asynchronously; registering earlier fails with PreviewTabNotFoundError.
-          await lease.ready;
+          await lease.ready();
           if (disposed) return;
           let webContentsId: number;
           try {
@@ -185,6 +185,8 @@ function ThreadPageBrowser({
           }
         } catch (error) {
           console.error("Failed to register the ThreadPage webview", error);
+          // The page loads only once registered, so offer the reload that makes a new webview.
+          if (!disposed) setCrashed(true);
         }
       })();
     };
