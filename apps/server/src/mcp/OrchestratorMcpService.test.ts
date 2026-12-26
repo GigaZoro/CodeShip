@@ -8807,6 +8807,21 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
+    it.effect("lists the effective intent of a plan-mode schedule", () =>
+      Effect.gen(function* () {
+        const saved = yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(
+            service(masterRepository, saved, [{ ...existing, interactionMode: "plan" }]),
+          ),
+        );
+        assert.equal(
+          (yield* mcp.listScheduledTasks(client, { projectId })).tasks[0]?.intent,
+          "plan",
+        );
+      }),
+    );
+
     it.effect("creates, lists and resets a passive schedule without losing intent on edits", () =>
       Effect.gen(function* () {
         const callerId = ThreadId.make("thread:scheduled-intent");

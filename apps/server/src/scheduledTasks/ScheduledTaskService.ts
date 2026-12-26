@@ -151,7 +151,7 @@ import { typedByPersonInClient } from "../orchestration-v2/CommandPolicy.ts";
 import { originalDemandId } from "../orchestration-v2/demandId.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
 import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
-import { intentOfThread } from "../peer/ThreadIntent.ts";
+import { intentOfThread, scheduledTaskIntent } from "../peer/ThreadIntent.ts";
 import * as PromptFileReader from "./PromptFileReader.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -3413,9 +3413,9 @@ export const layer = Layer.effect(
     const requireDestinationThread = Effect.fn("ScheduledTaskService.requireDestinationThread")(
       function* (
         threadId: ThreadId,
-        projectId: ProjectId,
         taskId: ScheduledTaskId,
         intent: ScheduledTask["intent"],
+        bindInProject?: ProjectId,
       ) {
         const thread = yield* threadManagement
           .getThreadShell(threadId)
@@ -3427,13 +3427,13 @@ export const layer = Layer.effect(
         if (thread === null || thread.deletedAt !== null) {
           return yield* taskError("That thread no longer exists.", { taskId });
         }
-        if (thread.archivedAt !== null) {
+        if (bindInProject !== undefined && thread.archivedAt !== null) {
           return yield* taskError(
             "That thread is archived. Unarchive it or pick another destination.",
             { taskId },
           );
         }
-        if (thread.projectId !== projectId) {
+        if (bindInProject !== undefined && thread.projectId !== bindInProject) {
           return yield* taskError("That thread belongs to a different project.", { taskId });
         }
         if (intent !== undefined && intentOfThread(thread) !== intent) {
@@ -3442,6 +3442,7 @@ export const layer = Layer.effect(
             { taskId },
           );
         }
+        return thread;
       },
     );
 
@@ -3482,7 +3483,7 @@ export const layer = Layer.effect(
         const active = previous.task;
         const passive = passiveIntentOf(active.intent);
         // A save after admission must not turn a slot-free launch into an implementation.
-        if (trigger === "scheduled" && passive !== passiveIntentOf(task.intent)) {
+        if (trigger === "scheduled" && scheduledTaskIntent(active) !== scheduledTaskIntent(task)) {
           return { task: active, threadId: null, dispatchFailed: false };
         }
         // Every start waits out a fleet pause, so "verified" means nothing can start here. An
@@ -3758,6 +3759,13 @@ export const layer = Layer.effect(
 
         yield* milestone("prompt_ready", Result.isSuccess(prompt) ? "read" : "failed");
 
+        const readDestination = (
+          threadId: ThreadId,
+        ): Effect.Effect<OrchestrationV2ThreadShell | null, ScheduledTaskError> =>
+          active.intent === undefined
+            ? readBoundThread(threadId)
+            : requireDestinationThread(threadId, active.id, scheduledTaskIntent(active));
+
         // A bound thread can move to another project (No project to a project) while
         // this fires. Follow it; one move needs at most two retries. Same ids replay safely.
         const sendBound = (
@@ -3765,7 +3773,10 @@ export const layer = Layer.effect(
           projectId: ProjectId,
           text: string,
           retries: number,
-        ): ReturnType<typeof threadManagement.sendToThread> =>
+        ): Effect.Effect<
+          ThreadManagementService.ThreadManagementSendResult,
+          Effect.Error<ReturnType<typeof threadManagement.sendToThread>> | ScheduledTaskError
+        > =>
           threadManagement
             .sendToThread({
               projectId,
@@ -3797,8 +3808,7 @@ export const layer = Layer.effect(
                 ThreadManagementThreadNotFoundError: (error) =>
                   retries === 0
                     ? Effect.fail(error)
-                    : threadManagement.getThreadShell(threadId).pipe(
-                        Effect.orElseSucceed(() => null),
+                    : readDestination(threadId).pipe(
                         Effect.flatMap((shell) =>
                           shell === null || shell.projectId === projectId
                             ? Effect.fail(error)
@@ -3879,14 +3889,7 @@ export const layer = Layer.effect(
             : yield* Effect.exit(
                 Effect.gen(function* () {
                   // A bound chat can be retagged between runs.
-                  if (active.intent !== undefined) {
-                    yield* requireDestinationThread(
-                      target.threadId,
-                      active.projectId,
-                      active.id,
-                      active.intent,
-                    );
-                  }
+                  if (active.intent !== undefined) yield* readDestination(target.threadId);
                   yield* sendBound(target.threadId, active.projectId, prompt.success, 2);
                   return target.threadId;
                 }),
@@ -4635,10 +4638,22 @@ export const layer = Layer.effect(
           return;
         }
         const input = yield* repoAdmissionInput(task);
+        const holdIfDeferralFails = <E>(effect: Effect.Effect<boolean, E>) =>
+          effect.pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              (cause) =>
+                Effect.logWarning(
+                  "Could not record repository concurrency deferral for schedule task run",
+                  { taskId: task.id, cause },
+                ).pipe(Effect.as(true)),
+            ),
+          );
         if (input === null) {
           return yield* HostResources.withNewWorkspaceDiskReservation(
             Effect.gen(function* () {
-              if (!(yield* skippedForPassiveResources(task, fire, checked))) yield* run();
+              if (!(yield* holdIfDeferralFails(skippedForPassiveResources(task, fire, checked))))
+                yield* run();
             }),
           );
         }
@@ -4667,20 +4682,10 @@ export const layer = Layer.effect(
           return;
         }
         if (!outcome.admitted) {
-          return yield* recordRepoCapacityDeferral(task, fire, outcome.decision, checked).pipe(
-            Effect.catchCauseIf(
-              (cause) => !Cause.hasInterruptsOnly(cause),
-              (cause) =>
-                Effect.logWarning(
-                  "Could not record repository concurrency deferral for schedule task run",
-                  {
-                    taskId: task.id,
-                    cause,
-                  },
-                ),
-            ),
-            Effect.asVoid,
+          yield* holdIfDeferralFails(
+            recordRepoCapacityDeferral(task, fire, outcome.decision, checked),
           );
+          return;
         }
         if (outcome.value._tag === "Failure") {
           return yield* Effect.failCause(outcome.value.cause);
@@ -7024,11 +7029,17 @@ export const layer = Layer.effect(
       }
       // An unchanged destination is not rechecked, so a task on an archived thread stays editable.
       const intent = input.intent ?? existingTask?.intent;
+      const expectedIntent =
+        intent === undefined
+          ? undefined
+          : scheduledTaskIntent({ intent, interactionMode: input.interactionMode });
       if (
         threadId !== null &&
-        (threadId !== existingTask?.threadId || intent !== existingTask?.intent)
+        (threadId !== existingTask?.threadId ||
+          intent !== existingTask?.intent ||
+          (intent !== undefined && input.interactionMode !== existingTask?.interactionMode))
       ) {
-        yield* requireDestinationThread(threadId, input.projectId, id, intent);
+        yield* requireDestinationThread(threadId, id, expectedIntent, input.projectId);
       }
       // Refused on save rather than at run time; a disabled task can still be saved, so one
       // stored above the ceiling can be turned off before its mode is lowered. A task bound to a

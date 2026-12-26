@@ -300,6 +300,14 @@ it.effect("keeps previously published tool inputs available", () =>
         publishedSchema = withoutOptionalFields(inputSchema, ["clientRequestId"]);
       } else if (name === "schedule_task") {
         publishedSchema = withoutOptionalFields(inputSchema, ["intent"]);
+        // The binding input is unchanged. Earlier help predates passive schedules.
+        const binding = publishedSchema.properties.bindToCurrentThread as Record<string, unknown>;
+        expect(binding.description).toContain("unshared implementation");
+        publishedSchema.properties.bindToCurrentThread = {
+          ...binding,
+          description:
+            "Post here, else new thread per run. Unset: true in own project, else false; updates keep it.",
+        };
       } else if (name === "orchestrator_capabilities") {
         publishedSchema = withoutOptionalFields(inputSchema, ["view"]);
       } else if (name === "t3_command_run") {

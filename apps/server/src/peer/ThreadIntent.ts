@@ -1,7 +1,9 @@
 import type { OrchestrationV2AppThread } from "@t3tools/contracts/orchestrationV2";
+import type { ScheduledTask } from "@t3tools/contracts/scheduledTask";
 import {
   type ThreadIntent,
   isNonImplementationTag,
+  passiveIntentOf,
   passiveIntentOfTag,
 } from "@t3tools/contracts/repoCap";
 import { gitSubcommand } from "@t3tools/shared/git";
@@ -427,13 +429,20 @@ export function provesCheckPassed(
   return checked;
 }
 
+const modeIntent = (mode: ScheduledTask["interactionMode"]) =>
+  mode === "plan" ? "plan" : "implementation";
+
+export const scheduledTaskIntent = (
+  task: Pick<ScheduledTask, "intent" | "interactionMode">,
+): ThreadIntent => passiveIntentOf(task.intent) ?? modeIntent(task.interactionMode);
+
 export const intentOfThread = (
   thread: Pick<OrchestrationV2AppThread, "tags" | "reviewAssignment" | "interactionMode">,
 ): ThreadIntent =>
   thread.reviewAssignment !== undefined
     ? "review"
     : ((thread.tags ?? []).map(passiveIntentOfTag).find((intent) => intent !== undefined) ??
-      (thread.interactionMode === "plan" ? "plan" : "implementation"));
+      modeIntent(thread.interactionMode));
 
 /** A thread that holds no repository slot, so it may not land or run check:changed either. */
 export function isNonImplementationThread(

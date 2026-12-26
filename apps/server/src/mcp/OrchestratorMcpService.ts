@@ -240,6 +240,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { occurrenceSlot } from "../scheduledTasks/Schedule.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
+import { scheduledTaskIntent } from "../peer/ThreadIntent.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
@@ -623,7 +624,7 @@ function scheduledTaskSummary(
     enabled: task.enabled,
     projectId: task.projectId,
     boundThreadId: task.threadId,
-    intent: task.intent ?? "implementation",
+    intent: scheduledTaskIntent(task),
     freshSession: scheduledTaskThreadMode(task) === "fresh_session",
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
