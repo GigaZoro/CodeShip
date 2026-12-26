@@ -119,6 +119,12 @@ const snapshot = Effect.fn("failures.cli.test.snapshot")(function* (root: string
   );
 });
 
+/** A snapshot that lets files change their contents, as a report changes the ledger. */
+const exceptContents = (entries: Effect.Success<ReturnType<typeof snapshot>>) =>
+  entries.map(({ name, type, mode, modified }) =>
+    type === "Directory" ? { name, type, mode, modified } : { name, type, mode },
+  );
+
 /** A home that holds only its database. */
 const makeBareHome = Effect.fn("failures.cli.test.makeBareHome")(function* () {
   const fs = yield* FileSystem.FileSystem;
@@ -158,18 +164,20 @@ it.live("answers ledger commands without the full CLI and leaves the home as it 
     const { baseDir, filename } = yield* makeBareHome();
     const atHome = ["--base-dir", baseDir];
 
+    // Hold the database open, as the app does: SQLite adds its own -wal and -shm files for a lone reader.
+    using app = new NodeSqlite.DatabaseSync(filename);
+    const countEvents = () => app.prepare("SELECT count(*) AS events FROM failure_events").get();
+    expect(countEvents()).toEqual({ events: 0 });
+    yield* fs.chmod(path.join(baseDir, "userdata"), 0o755);
+    const bare = yield* snapshot(baseDir);
+
     const reported = yield* runEntryPoint(["report-failure", ...atHome], {
       stdin: yield* gateReport("gate:one"),
     });
     expect(reported).toMatchObject({ exitCode: 0, stdout: "", fullCli: [] });
-
-    // Hold the database open, as the app does: SQLite adds its own -wal and -shm files for a lone reader.
-    using app = new NodeSqlite.DatabaseSync(filename);
-    expect(app.prepare("SELECT count(*) AS events FROM failure_events").get()).toEqual({
-      events: 1,
-    });
-    yield* fs.chmod(path.join(baseDir, "userdata"), 0o755);
+    expect(countEvents()).toEqual({ events: 1 });
     const before = yield* snapshot(baseDir);
+    expect(exceptContents(before)).toEqual(exceptContents(bare));
 
     const reads = [
       ["failure-receipts"],
@@ -197,14 +205,20 @@ it.live("reports a missing ledger without creating a home, and leaves help to th
     const root = yield* fs.makeTempDirectoryScoped({ prefix: "failure-cli-empty-" });
     const env = { T3CODE_HOME: path.join(root, "home") };
 
-    const [receipts, help] = yield* Effect.all(
+    const stdin = yield* gateReport("gate:one");
+    const [help, receipts, ...reports] = yield* Effect.all(
       [
-        runEntryPoint(["failure-receipts"], { env }),
         runEntryPoint(["failure-receipts", "--help"], { env }),
+        runEntryPoint(["failure-receipts"], { env }),
+        runEntryPoint(["report-failure"], { env, stdin }),
+        runEntryPoint(["report-failure", "--audit"], { env }),
+        runEntryPoint(["report-failure", "--summary"], { env }),
       ],
       { concurrency: 2 },
     );
-    expect(receipts).toMatchObject({ exitCode: 1, fullCli: [] });
+    for (const result of [receipts, ...reports]) {
+      expect(result).toMatchObject({ exitCode: 1, fullCli: [] });
+    }
     expect(receipts.stdout + receipts.stderr).toContain(
       "Could not read the local failure ledger. Check the cursor and database version.",
     );
