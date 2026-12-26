@@ -11,7 +11,10 @@ const repoRoot = path.join(__dirname, "../..");
 const EXPECTED = "26.13.1";
 const WRONG = "24.0.0";
 
-/** Runs the check in a workspace of its own, with a `node` that reports `firstOnPath` first on PATH. */
+/**
+ * Runs the check in a workspace of its own, with a `node` that reports `firstOnPath` first on PATH. Like the Vite+
+ * shims, it reports the version in the folder's `shim-pin` file instead where there is one.
+ */
 function runCheck(t, { firstOnPath, packages = { a: {}, b: {} } }) {
   const root = fs.mkdtempSync(path.join(tmpdir(), "t3-node-runtime-test-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -27,10 +30,11 @@ function runCheck(t, { firstOnPath, packages = { a: {}, b: {} } }) {
   write("pnpm-workspace.yaml", "packages:\n  - packages/*\n");
   for (const [name, manifest] of Object.entries(packages)) {
     write(`packages/${name}/package.json`, JSON.stringify({ name, ...manifest }));
+    if (manifest.engines) write(`packages/${name}/shim-pin`, `v${manifest.engines.node}\n`);
   }
   // Windows resolves `node` through PATHEXT and skips the extensionless file.
-  write("bin/node.cmd", `@echo v${firstOnPath}\r\n`);
-  write("bin/node", `#!/bin/sh\necho v${firstOnPath}\n`, 0o755);
+  write("bin/node.cmd", `@if exist shim-pin (type shim-pin) else (echo v${firstOnPath})\r\n`);
+  write("bin/node", `#!/bin/sh\ncat shim-pin 2>/dev/null || echo v${firstOnPath}\n`, 0o755);
   // On Windows the check's shell probe makes Node print a deprecation warning of its own.
   const env = { ...process.env, NODE_NO_WARNINGS: "1" };
   const pathKey = Object.keys(env).find((key) => key.toLowerCase() === "path") ?? "PATH";
@@ -68,6 +72,7 @@ test("a package that pins another Node gets its manifest fix, not the PATH fix",
   assert.equal(status, 1);
   assert.deepEqual(lines, [
     `packages/b: set devEngines.runtime to node ${EXPECTED}; keep engines.node as the published support range.`,
+    `packages/b: resolved v${WRONG}, expected v${EXPECTED}.`,
   ]);
 });
 
