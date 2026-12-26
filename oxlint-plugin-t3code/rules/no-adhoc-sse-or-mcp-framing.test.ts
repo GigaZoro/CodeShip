@@ -1109,6 +1109,17 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
+    "reports nested grouped captures around data in positive newline character class regex",
+    `
+      export function parseNestedGroupData(body: string) {
+        return Array.from(body.matchAll(/(?:^|[\\r\\n])(?<key>(data)): ?([^\\r\\n]+)/g), (m) =>
+          JSON.parse(m[2]!),
+        );
+      }
+    `,
+  );
+
+  rule.invalid(
     "reports body.split(/^data: ?/m) using an SSE data regex as the split separator",
     `
       export function parseSplitDataRegex(body: string) {
@@ -1298,6 +1309,19 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
+    "reports object literal containing only a bound helper property",
+    `
+      function read(line: string) {
+        return line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+      }
+      const handlers = { read: read.bind(null) };
+      export function decodeViaBoundObjectProp(raw: string) {
+        return raw.split("\\n").map(handlers.read);
+      }
+    `,
+  );
+
+  rule.invalid(
     "reports direct new Reader().read(line) instance method invocation",
     `
       class Reader {
@@ -1357,6 +1381,92 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
       ) {
         if (type === "text/event-stream" && allowPassThrough) return response;
         return await response.text();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports SSE body read when nullish coalescing puts an unknown pass flag on the left",
+    `
+      export async function readAfterNullishLeft(
+        pass: boolean | undefined,
+        t: string,
+        r: Response,
+      ) {
+        if (pass ?? t === "text/event-stream") return r;
+        return await r.text();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports SSE branch calling a body-reading helper inside an inline .then callback",
+    `
+      function read(r: Response) {
+        return r.text();
+      }
+      export function proxyThenRead(t: string, r: Response) {
+        if (t === "text/event-stream") {
+          return Promise.resolve(r).then((x) => read(x));
+        }
+        return r.json();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports parser helper with an unparsed fallback return path before JSON.parse",
+    `
+      function maybeParse(line: string) {
+        if (!line.startsWith("{")) return line;
+        return JSON.parse(line) as { value?: string };
+      }
+      export function loadMixed(raw: string) {
+        return raw
+          .split("\\n")
+          .map(maybeParse)
+          .filter((item) => typeof item === "string" && item.startsWith("data:"));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports .map projection returning a raw unparsed line on an NDJSON collection",
+    `
+      export function loadUnprovenProjection(raw: string, fallback: string) {
+        return raw
+          .split("\\n")
+          .map((line) => JSON.parse(line) as { value?: string })
+          .map((rec) => rec.value ?? fallback)
+          .filter((value) => value.startsWith("data:"));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports reassigned NDJSON let variable overwritten with a raw line",
+    `
+      export function loadReassigned(raw: string) {
+        for (const line of raw.split("\\n")) {
+          let val = (JSON.parse(line) as { value: string }).value;
+          val = line;
+          if (val.startsWith("data:")) return val;
+        }
+        return null;
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports SSE body read when an Accept header variable is reassigned from content-type",
+    `
+      export async function readReassignedAccept(req: Request, res: Response) {
+        let accept = req.headers.get("accept");
+        accept = res.headers.get("content-type");
+        if (accept?.includes("text/event-stream")) {
+          return await res.text();
+        }
+        return "";
       }
     `,
   );
@@ -1479,17 +1589,28 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
           .some((part) => part.trim() === "text/event-stream");
         return { acceptsSse, parsed };
       }
+      export function handleConstAcceptMedia(req: Request, raw: string) {
+        const media = "text/event-stream";
+        const wants = req.headers.get("accept")?.includes(media);
+        return {
+          wants,
+          values: raw
+            .split("\\n")
+            .map((line) => JSON.parse(line) as { value: string })
+            .filter(({ value }) => value.startsWith("data:")),
+        };
+      }
     `,
   );
 
   rule.valid(
-    "allows named-capture data-URI regexes with escaped MIME character classes",
+    "allows named-capture data-URI regexes with escaped MIME character classes and escaped punctuation",
     `
       export function extractNamedMime(raw: string) {
-        return raw.split("\\n").map(
-          (line) =>
-            /^data:(?<mime>[\\w.+-]+\\/[\\w.+-]+),(?<payload>.*)$/.exec(line)?.groups?.mime,
-        );
+        return raw.split("\\n").map((line) => ({
+          basic: /^data:(?<mime>[\\w.+-]+\\/[\\w.+-]+),(?<payload>.*)$/.exec(line)?.groups?.mime,
+          escaped: /^data:(?<mime>[\\w.\\-+]+\\/[\\w.\\-+]+),(?<payload>.*)$/.exec(line)?.groups?.mime,
+        }));
       }
     `,
   );
@@ -1525,6 +1646,49 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
         return stream.pipe(Stream.decodeText(), Stream.pipeThroughChannel(Sse.decode()));
       }
       export function bad(type: string, response: Response) {
+        if (type === "text/event-stream") return response.text();
+        return response.json();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports ad-hoc SSE consumer even when a shared dispatcher calls a canonical Sse.decode() consumer in another branch",
+    `
+      import * as Stream from "effect/Stream";
+      import * as Sse from "effect/encoding/Sse";
+      function canonicalConsumer(stream: Stream.Stream<Uint8Array>) {
+        return stream.pipe(Stream.decodeText(), Stream.pipeThroughChannel(Sse.decode()));
+      }
+      function adHocConsumer(type: string, response: Response) {
+        if (type === "text/event-stream") return response.text();
+        return response.json();
+      }
+      export function dispatch(
+        useCanonical: boolean,
+        stream: Stream.Stream<Uint8Array>,
+        type: string,
+        response: Response,
+      ) {
+        return useCanonical ? canonicalConsumer(stream) : adHocConsumer(type, response);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports ad-hoc SSE branch even when an earlier exiting branch in the same function uses Sse.decode()",
+    `
+      import * as Stream from "effect/Stream";
+      import * as Sse from "effect/encoding/Sse";
+      export function dispatchInline(
+        mode: string,
+        type: string,
+        stream: Stream.Stream<Uint8Array>,
+        response: Response,
+      ) {
+        if (mode === "canonical") {
+          return stream.pipe(Stream.decodeText(), Stream.pipeThroughChannel(Sse.decode()));
+        }
         if (type === "text/event-stream") return response.text();
         return response.json();
       }
@@ -1770,19 +1934,33 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
       return countReferenceScans() - before;
     };
 
+    const candidateComparisonsLinting = (source: string) => {
+      const cases: Array<() => unknown> = [];
+      RuleTester.describe = (_name, run) => run();
+      RuleTester.it = (_name, run) => cases.push(run);
+      new RuleTester().run("t3code/no-adhoc-sse-or-mcp-framing", sseRule, {
+        valid: [{ code: source, filename: "fixture.ts" }],
+        invalid: [],
+      });
+      const before = countCandidateComparisons();
+      for (const run of cases) run();
+      return countCandidateComparisons() - before;
+    };
+
     const generateNonSseSource = (count: number) => {
       const lines: Array<string> = [
         "declare const seed: number;",
+        'const key = "metadata";',
         "const id = (x: number) => x;",
         "export function eq(x: unknown, y: unknown) { return x === y; }",
         "export function ordinary(a: string, b: string, obj: Record<string, string>, k: string) {",
-        '  if (a === b) return obj[k]?.trim().toLowerCase() ?? "";',
+        '  if (a === b || a === key) return obj[k]?.trim().toLowerCase() ?? "";',
         '  return a.startsWith("https://") ? a.slice(8) : b.split(",").join(";");',
         "}",
       ];
       for (let i = 0; i < count; i += 1) {
         lines.push(`const v${i} = id(${i === 0 ? "seed" : `v${i - 1}`});`);
-        lines.push(`const eq${i} = v${i} === seed;`);
+        lines.push(`const eq${i} = v${i} === seed || String(v${i}) === key;`);
         lines.push(`void eq${i};`);
       }
       lines.push(`export const tail = v${count - 1};`);
@@ -1820,7 +1998,7 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
       assert.isAbove(half, 0, detail);
       // Quadratic scope.references.find grows ~4x when doubling N; indexed lookups grow ~2x.
       assert.isAtMost(full, 2.5 * half, detail);
-      assert.isAtMost(full, 20 * 400, detail);
+      assert.isAtMost(full, 24 * 400, detail);
     });
 
     it("keeps shared utils.ts variableReference lookups linear for other rules (no-wall-clock-duration)", () => {
@@ -1843,19 +2021,6 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
     });
 
     it("keeps candidate matching linear when one function has hundreds of splitters and valid URI checks", () => {
-      const candidateComparisonsLinting = (source: string) => {
-        const cases: Array<() => unknown> = [];
-        RuleTester.describe = (_name, run) => run();
-        RuleTester.it = (_name, run) => cases.push(run);
-        new RuleTester().run("t3code/no-adhoc-sse-or-mcp-framing", sseRule, {
-          valid: [{ code: source, filename: "fixture.ts" }],
-          invalid: [],
-        });
-        const before = countCandidateComparisons();
-        for (const run of cases) run();
-        return countCandidateComparisons() - before;
-      };
-
       const makeRepeatedUriFile = (count: number) => {
         const lines: Array<string> = ["export function batch(raw: string, urls: Array<string>) {"];
         for (let i = 0; i < count; i += 1) {
@@ -1877,19 +2042,6 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
     });
 
     it("keeps NDJSON helper provenance checks linear for N checks and N parsed-field calls", () => {
-      const candidateComparisonsLinting = (source: string) => {
-        const cases: Array<() => unknown> = [];
-        RuleTester.describe = (_name, run) => run();
-        RuleTester.it = (_name, run) => cases.push(run);
-        new RuleTester().run("t3code/no-adhoc-sse-or-mcp-framing", sseRule, {
-          valid: [{ code: source, filename: "fixture.ts" }],
-          invalid: [],
-        });
-        const before = countCandidateComparisons();
-        for (const run of cases) run();
-        return countCandidateComparisons() - before;
-      };
-
       const makeNdjsonHelperFile = (count: number) => {
         const helperLines = ["function checkAll(value: string) {"];
         for (let i = 0; i < count; i += 1) {
@@ -1918,20 +2070,58 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
       assert.isAtMost(full, 2.5 * half, detail);
     });
 
-    it("keeps early-return SSE guard reachability O(N log N) for N guards and N JSON reads", () => {
-      const candidateComparisonsLinting = (source: string) => {
-        const cases: Array<() => unknown> = [];
-        RuleTester.describe = (_name, run) => run();
-        RuleTester.it = (_name, run) => cases.push(run);
-        new RuleTester().run("t3code/no-adhoc-sse-or-mcp-framing", sseRule, {
-          valid: [{ code: source, filename: "fixture.ts" }],
-          invalid: [],
-        });
-        const before = countCandidateComparisons();
-        for (const run of cases) run();
-        return countCandidateComparisons() - before;
+    it("keeps NDJSON pipelines sharing a helper linear for N checks and N pipelines", () => {
+      const makeSharedNdjsonPipelineFile = (count: number) => {
+        const helperLines = ["function checkAll(value: string) {"];
+        for (let i = 0; i < count; i += 1) {
+          helperLines.push(`  if (value.startsWith("data:")) return ${i};`);
+        }
+        helperLines.push("  return -1;");
+        helperLines.push("}");
+
+        const callerLines = ["export function loadAll(raw: string) {"];
+        for (let i = 0; i < count; i += 1) {
+          callerLines.push(
+            `  const r${i} = raw.split("\\n").map((line) => JSON.parse(line) as { value: string }).filter(({ value }) => checkAll(value) >= 0); void r${i};`,
+          );
+        }
+        callerLines.push("}");
+        return [...helperLines, ...callerLines].join("\n");
       };
 
+      const half = candidateComparisonsLinting(makeSharedNdjsonPipelineFile(200));
+      const full = candidateComparisonsLinting(makeSharedNdjsonPipelineFile(400));
+      const detail = `${half} comparisons for 200 checks/pipelines, ${full} comparisons for 400 checks/pipelines`;
+      assert.isAbove(half, 0, detail);
+      assert.isAtMost(full, 2.5 * half, detail);
+    });
+
+    it("keeps repeated predicate helper checks and caller fan-out O(N log N)", () => {
+      const makePredicateFanOutFile = (count: number) => {
+        const predLines = ["function isSse(ct: string, n: number) {"];
+        for (let i = 0; i < count; i += 1) {
+          predLines.push(`  if (n === ${i}) return ct.includes("text/event-stream");`);
+        }
+        predLines.push("  return false;");
+        predLines.push("}");
+
+        const callerLines: Array<string> = [];
+        for (let i = 0; i < count; i += 1) {
+          callerLines.push(
+            `export async function proxy${i}(ct: string, res: Response) { if (isSse(ct, ${i})) return res; return await res.json(); }`,
+          );
+        }
+        return [...predLines, ...callerLines].join("\n");
+      };
+
+      const half = candidateComparisonsLinting(makePredicateFanOutFile(200));
+      const full = candidateComparisonsLinting(makePredicateFanOutFile(400));
+      const detail = `${half} comparisons for 200 predicate checks/callers, ${full} comparisons for 400 predicate checks/callers`;
+      assert.isAbove(half, 0, detail);
+      assert.isAtMost(full, 2.6 * half, detail);
+    });
+
+    it("keeps early-return SSE guard reachability O(N log N) for N guards and N JSON reads", () => {
       const makeEarlyReturnProxyFile = (count: number) => {
         const lines: Array<string> = [
           "export async function proxyMany(responses: Array<Response>) {",

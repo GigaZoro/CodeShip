@@ -107,21 +107,22 @@ const STRING_TRANSFORM_METHODS = new Set([
 ]);
 
 // Cheap syntax-level gate so ordinary non-SSE files exit Program:exit with 0 scope reference scans.
-const POTENTIAL_SSE_STRING_SYNTAX = /[\r\n]|\\[rn]|data|event-stream|splitLines|createInterface/iu;
-const POTENTIAL_SSE_REGEX_SYNTAX = /\\r|\\n|data|event-stream/iu;
+const POTENTIAL_SSE_STRING_SYNTAX =
+  /[\r\n]|\\[rn]|^data$|data\)*:|event-stream|splitLines|createInterface/iu;
+const POTENTIAL_SSE_REGEX_SYNTAX = /\\r|\\n|data\)*:|event-stream/iu;
 
 const NEWLINE_REGEX_PATTERN = /\\r|\\n/u;
 const BLANK_LINE_SPLIT_REGEX_PATTERN = /(?:\\r\??\\n|\\n){2}|(?:\\r){2}/u;
 // Match SSE `data:` after a start-of-line anchor, newline escape, or positive newline character
-// class (`[\r\n]`), allowing grouped captures before/around `data` while excluding `[^data:]`.
+// class (`[\r\n]`), allowing arbitrarily nested grouped captures around `data` while excluding `[^data:]`.
 const SSE_DATA_LINE_REGEX_PATTERN =
-  /(?:(?:^|[|(])\^|\\[rn]\??|\[(?:\\r|\\n)+\][+*?]?)(?:\)|\((?:\?(?:[=:!]|<[^>]+>))?)*(?:\\s\*|\[[ \t\\t]*\]\*| )?data\)?:/u;
+  /(?:(?:^|[|(])\^|\\[rn]\??|\[(?:\\r|\\n)+\][+*?]?)(?:\)|\((?:\?(?:[=:!]|<[^>]+>))?)*(?:\\s\*|\[[ \t\\t]*\]\*| )?data\)*:/u;
 const BARE_DATA_SCHEME_REGEX = /^\^data:$/iu;
 // Structural RFC 2397 data-URI hint: allows unnamed, non-capturing, lookaround, and named capture
-// groups after `data:` before a media type, escaped MIME character classes (`[\w.+-]+\/[\w.+-]+,`),
+// groups after `data:` before a media type, escaped MIME character classes (`[\w.\-+]+\/[\w.\-+]+,`),
 // a mediatype negated class stopping at `,`/`;`, or `;base64` / `;charset=`.
 const DATA_URI_REGEX_HINT =
-  /data:(?:\((?:\?(?:[=:!]|<[^>]+>))?)*(?:(?:image|video|audio|text|application|font|multipart)(?:\|(?:image|video|audio|text|application|font|multipart))*\)?\\?\/|\[\^[^\]\r\n]*[,;]|(?:[^\s\\]|\\[wdsWD])+\\?\/[^\r\n]*[,;])|data:[^\r\n]*;(?:base64\b|charset=)/iu;
+  /data:(?:\((?:\?(?:[=:!]|<[^>]+>))?)*(?:(?:image|video|audio|text|application|font|multipart)(?:\|(?:image|video|audio|text|application|font|multipart))*\)?\\?\/|\[\^[^\]\r\n]*[,;]|(?:[^\s\\]|\\[^rn\s])+\\?\/[^\r\n]*[,;])|data:[^\r\n]*;(?:base64\b|charset=)/iu;
 const URI_RECEIVER_NAME_PATTERN = /(?:url|uri|src|href|image|img|icon|avatar)/iu;
 const URI_SCHEME_PREFIXES = [
   "http:",
@@ -458,6 +459,48 @@ function isJsonParseCall(sourceCode: SourceCode, node: unknown): boolean {
   );
 }
 
+function collectFunctionReturnStatements(
+  node: ESTree.Node | null | undefined,
+  out: Array<ESTree.ReturnStatement>,
+): void {
+  if (node === null || node === undefined) return;
+  switch (node.type) {
+    case "ReturnStatement":
+      out.push(node);
+      return;
+    case "BlockStatement":
+      for (const stmt of node.body) collectFunctionReturnStatements(stmt, out);
+      return;
+    case "IfStatement":
+      collectFunctionReturnStatements(node.consequent, out);
+      collectFunctionReturnStatements(node.alternate, out);
+      return;
+    case "SwitchStatement":
+      for (const switchCase of node.cases) {
+        for (const stmt of switchCase.consequent) {
+          collectFunctionReturnStatements(stmt, out);
+        }
+      }
+      return;
+    case "TryStatement":
+      collectFunctionReturnStatements(node.block, out);
+      if (node.handler !== null) collectFunctionReturnStatements(node.handler.body, out);
+      collectFunctionReturnStatements(node.finalizer, out);
+      return;
+    case "ForStatement":
+    case "ForInStatement":
+    case "ForOfStatement":
+    case "WhileStatement":
+    case "DoWhileStatement":
+    case "LabeledStatement":
+    case "WithStatement":
+      collectFunctionReturnStatements(node.body, out);
+      return;
+    default:
+      return;
+  }
+}
+
 function functionReturnsExpression(
   fn: ESTree.Node,
   predicate: (expr: unknown) => boolean,
@@ -472,7 +515,8 @@ function functionReturnsExpression(
     fn.body !== null &&
     fn.body.type === "BlockStatement"
   ) {
-    const returns = fn.body.body.filter((stmt) => stmt.type === "ReturnStatement");
+    const returns: Array<ESTree.ReturnStatement> = [];
+    collectFunctionReturnStatements(fn.body, returns);
     return returns.length > 0 && returns.every((stmt) => predicate(stmt.argument));
   }
   return false;
@@ -537,6 +581,15 @@ function isHarmlessFallbackLiteral(node: unknown): boolean {
   return expr.type === "UnaryExpression" && expr.operator === "void";
 }
 
+function isNullishLiteral(node: unknown): boolean {
+  const unwrapped = unwrapExpression(node);
+  if (Option.isNone(unwrapped)) return false;
+  const expr = unwrapped.value;
+  if (expr.type === "Literal" && expr.value === null) return true;
+  if (expr.type === "Identifier" && expr.name === "undefined") return true;
+  return expr.type === "UnaryExpression" && expr.operator === "void";
+}
+
 function isFalsyLiteral(node: unknown): boolean {
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped)) return false;
@@ -547,8 +600,29 @@ function isFalsyLiteral(node: unknown): boolean {
   ) {
     return true;
   }
-  if (expr.type === "Identifier" && expr.name === "undefined") return true;
-  return expr.type === "UnaryExpression" && expr.operator === "void";
+  return isNullishLiteral(expr);
+}
+
+function variableHasNonAcceptWrite(
+  sourceCode: SourceCode,
+  variable: Variable,
+  acceptHeaderVars: ReadonlySet<Variable>,
+): boolean {
+  for (const ref of variable.references) {
+    if (!ref.isWrite() || ref.init) continue;
+    const parent = ref.identifier.parent;
+    if (
+      parent?.type === "AssignmentExpression" &&
+      parent.left === ref.identifier &&
+      parent.operator === "=" &&
+      (isAcceptHeaderExpression(sourceCode, parent.right, acceptHeaderVars) ||
+        isHarmlessFallbackLiteral(parent.right))
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
 }
 
 function isAcceptHeaderExpression(
@@ -648,7 +722,7 @@ function isAcceptHeaderExpression(
 function isDerivedFromJsonParse(
   sourceCode: SourceCode,
   node: unknown,
-  jsonParsedVars: ReadonlySet<Variable>,
+  hasParsedVar: (variable: Variable) => boolean,
   isJsonParserCall?: (call: ESTree.CallExpression) => boolean,
   depth = 0,
 ): boolean {
@@ -661,13 +735,13 @@ function isDerivedFromJsonParse(
 
   if (expr.type === "Identifier") {
     const variable = resolveVariableReference(sourceCode, expr);
-    if (variable !== undefined && jsonParsedVars.has(variable)) return true;
+    if (variable !== undefined && hasParsedVar(variable)) return true;
     const resolved = resolveConstAliases(sourceCode, expr);
     if (Option.isSome(resolved) && resolved.value !== expr) {
       return isDerivedFromJsonParse(
         sourceCode,
         resolved.value,
-        jsonParsedVars,
+        hasParsedVar,
         isJsonParserCall,
         depth + 1,
       );
@@ -679,7 +753,7 @@ function isDerivedFromJsonParse(
     return isDerivedFromJsonParse(
       sourceCode,
       expr.object,
-      jsonParsedVars,
+      hasParsedVar,
       isJsonParserCall,
       depth + 1,
     );
@@ -687,23 +761,55 @@ function isDerivedFromJsonParse(
 
   if (expr.type === "LogicalExpression") {
     if (expr.operator === "??" || expr.operator === "||") {
-      return isDerivedFromJsonParse(
+      const leftParsed = isDerivedFromJsonParse(
         sourceCode,
         expr.left,
-        jsonParsedVars,
+        hasParsedVar,
         isJsonParserCall,
         depth + 1,
       );
+      const rightParsed = isDerivedFromJsonParse(
+        sourceCode,
+        expr.right,
+        hasParsedVar,
+        isJsonParserCall,
+        depth + 1,
+      );
+      if (leftParsed && rightParsed) return true;
+      if (leftParsed) return isHarmlessFallbackLiteral(expr.right);
+      if (rightParsed) return isHarmlessFallbackLiteral(expr.left);
+      return false;
     }
     if (expr.operator === "&&") {
       return isDerivedFromJsonParse(
         sourceCode,
         expr.right,
-        jsonParsedVars,
+        hasParsedVar,
         isJsonParserCall,
         depth + 1,
       );
     }
+    return false;
+  }
+
+  if (expr.type === "ConditionalExpression") {
+    const consParsed = isDerivedFromJsonParse(
+      sourceCode,
+      expr.consequent,
+      hasParsedVar,
+      isJsonParserCall,
+      depth + 1,
+    );
+    const altParsed = isDerivedFromJsonParse(
+      sourceCode,
+      expr.alternate,
+      hasParsedVar,
+      isJsonParserCall,
+      depth + 1,
+    );
+    if (consParsed && altParsed) return true;
+    if (consParsed) return isHarmlessFallbackLiteral(expr.alternate);
+    if (altParsed) return isHarmlessFallbackLiteral(expr.consequent);
     return false;
   }
 
@@ -716,7 +822,7 @@ function isDerivedFromJsonParse(
         return isDerivedFromJsonParse(
           sourceCode,
           callee.value.object,
-          jsonParsedVars,
+          hasParsedVar,
           isJsonParserCall,
           depth + 1,
         );
@@ -821,9 +927,33 @@ function hasAnyNodeOutsideRange(
   return idx < sortedNodes.length;
 }
 
+function variableHasNonParsedWrite(
+  sourceCode: SourceCode,
+  variable: Variable,
+  hasParsedVar: (v: Variable) => boolean,
+  isJsonParserCall?: (call: ESTree.CallExpression) => boolean,
+): boolean {
+  for (const ref of variable.references) {
+    if (!ref.isWrite() || ref.init) continue;
+    const parent = ref.identifier.parent;
+    if (
+      parent?.type === "AssignmentExpression" &&
+      parent.left === ref.identifier &&
+      parent.operator === "=" &&
+      (isDerivedFromJsonParse(sourceCode, parent.right, hasParsedVar, isJsonParserCall) ||
+        isHarmlessFallbackLiteral(parent.right))
+    ) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 function hasReachableNodeInSorted(
   guard: BranchGuard | undefined,
   sortedNodes: ReadonlyArray<ESTree.Node>,
+  strictSseOnly = false,
 ): boolean {
   if (sortedNodes.length === 0) return false;
   if (guard === undefined) {
@@ -831,10 +961,29 @@ function hasReachableNodeInSorted(
     return true;
   }
   if (guard.kind === "cond") {
+    if (strictSseOnly) {
+      const sseBranch = guard.whenSse === "true" ? guard.expr.consequent : guard.expr.alternate;
+      return hasAnyNodeInRange(sortedNodes, sseBranch.range[0], sseBranch.range[1]);
+    }
     const nonSseBranch = guard.whenSse === "true" ? guard.expr.alternate : guard.expr.consequent;
     return hasAnyNodeOutsideRange(sortedNodes, nonSseBranch.range[0], nonSseBranch.range[1]);
   }
   const { stmt, whenSse, dominatesEnd } = guard;
+  if (strictSseOnly) {
+    if (whenSse === "true") {
+      if (statementAlwaysExits(stmt.consequent) || stmt.alternate !== null) {
+        return hasAnyNodeInRange(sortedNodes, stmt.consequent.range[0], stmt.consequent.range[1]);
+      }
+      return hasAnyNodeInRange(sortedNodes, stmt.consequent.range[0], dominatesEnd);
+    }
+    if (stmt.alternate !== null) {
+      const end = statementAlwaysExits(stmt.alternate)
+        ? stmt.alternate.range[1]
+        : Math.max(stmt.alternate.range[1], dominatesEnd);
+      return hasAnyNodeInRange(sortedNodes, stmt.alternate.range[0], end);
+    }
+    return hasAnyNodeInRange(sortedNodes, stmt.consequent.range[1], dominatesEnd);
+  }
   if (whenSse === "true") {
     if (hasAnyNodeInRange(sortedNodes, stmt.consequent.range[0], stmt.consequent.range[1])) {
       return true;
@@ -880,12 +1029,24 @@ interface EventStreamTypeCheckCandidate {
 }
 
 function markAcceptOnlyLiteral(
+  sourceCode: SourceCode,
   acceptOnlyLiterals: Set<ESTree.Node>,
+  acceptConstReads: Map<Variable, Set<ESTree.Node>>,
   node: ESTree.Node | undefined,
 ): void {
   const unwrapped = unwrapExpression(node);
-  if (Option.isSome(unwrapped)) {
-    acceptOnlyLiterals.add(unwrapped.value);
+  if (Option.isNone(unwrapped)) return;
+  acceptOnlyLiterals.add(unwrapped.value);
+  if (unwrapped.value.type === "Identifier") {
+    const variable = resolveVariableReference(sourceCode, unwrapped.value);
+    if (variable !== undefined) {
+      let reads = acceptConstReads.get(variable);
+      if (reads === undefined) {
+        reads = new Set();
+        acceptConstReads.set(variable, reads);
+      }
+      reads.add(unwrapped.value);
+    }
   }
 }
 
@@ -897,6 +1058,7 @@ function classifyPrefixEvidence(
   literalArg: ESTree.Node | undefined,
   acceptHeaderVars: ReadonlySet<Variable>,
   acceptOnlyLiterals: Set<ESTree.Node>,
+  acceptConstReads: Map<Variable, Set<ESTree.Node>>,
   sseDataChecks: Array<SseDataCheckCandidate>,
   eventStreamTypeChecks: Array<EventStreamTypeCheckCandidate>,
   ssePayloadEvidenceNodes: Array<ESTree.Node>,
@@ -910,7 +1072,7 @@ function classifyPrefixEvidence(
   }
   if (isEventStreamString(prefix)) {
     if (isAcceptHeaderExpression(sourceCode, targetExpr, acceptHeaderVars)) {
-      markAcceptOnlyLiteral(acceptOnlyLiterals, literalArg);
+      markAcceptOnlyLiteral(sourceCode, acceptOnlyLiterals, acceptConstReads, literalArg);
     } else {
       eventStreamTypeChecks.push({ node, negated });
     }
@@ -1568,8 +1730,13 @@ export default defineRule({
         }
 
         // Pre-populate Accept header provenance only when the file actually references
-        // `text/event-stream`, so non-event-stream files pay zero scope lookups here.
+        // `text/event-stream`, rejecting any variable that is reassigned to a non-Accept value.
         const acceptHeaderVars = new Set<Variable>();
+        const addSafeAcceptVar = (variable: Variable) => {
+          if (!variableHasNonAcceptWrite(sourceCode, variable, acceptHeaderVars)) {
+            acceptHeaderVars.add(variable);
+          }
+        };
         if (fileHasEventStreamSyntax) {
           for (const decl of varDeclarators) {
             if (decl.id.type === "ObjectPattern") {
@@ -1581,7 +1748,7 @@ export default defineRule({
                   collectPatternIdentifiers(prop.value, ids);
                   for (const variable of sourceCode.getDeclaredVariables(decl)) {
                     if (variable.identifiers.some((id) => ids.has(id))) {
-                      acceptHeaderVars.add(variable);
+                      addSafeAcceptVar(variable);
                     }
                   }
                 }
@@ -1591,7 +1758,7 @@ export default defineRule({
               isAcceptHeaderExpression(sourceCode, decl.init, acceptHeaderVars)
             ) {
               for (const variable of sourceCode.getDeclaredVariables(decl)) {
-                acceptHeaderVars.add(variable);
+                addSafeAcceptVar(variable);
               }
             }
           }
@@ -1602,7 +1769,7 @@ export default defineRule({
               isAcceptHeaderExpression(sourceCode, decl.init, acceptHeaderVars)
             ) {
               for (const variable of sourceCode.getDeclaredVariables(decl)) {
-                acceptHeaderVars.add(variable);
+                addSafeAcceptVar(variable);
               }
             }
           }
@@ -1637,15 +1804,22 @@ export default defineRule({
                 collectPatternIdentifiers(cb.value.params[0], ids);
                 for (const variable of sourceCode.getDeclaredVariables(cb.value)) {
                   if (variable.identifiers.some((id) => ids.has(id))) {
-                    acceptHeaderVars.add(variable);
+                    addSafeAcceptVar(variable);
                   }
                 }
               }
             }
           }
+          // Prune any variable whose writes depend on another variable that was not safe.
+          for (const variable of acceptHeaderVars) {
+            if (variableHasNonAcceptWrite(sourceCode, variable, acceptHeaderVars)) {
+              acceptHeaderVars.delete(variable);
+            }
+          }
         }
 
         const acceptOnlyLiterals = new Set<ESTree.Node>();
+        const acceptConstReads = new Map<Variable, Set<ESTree.Node>>();
         const sseDataChecks: Array<SseDataCheckCandidate> = [];
         const eventStreamTypeChecks: Array<EventStreamTypeCheckCandidate> = [];
         const colonIndexChecks: Array<ESTree.Node> = [];
@@ -1660,7 +1834,7 @@ export default defineRule({
         ) => {
           if (EVENT_STREAM_REGEX_PATTERN.test(regex.pattern)) {
             if (isAcceptHeaderExpression(sourceCode, targetExpr, acceptHeaderVars)) {
-              markAcceptOnlyLiteral(acceptOnlyLiterals, literalArg);
+              markAcceptOnlyLiteral(sourceCode, acceptOnlyLiterals, acceptConstReads, literalArg);
             } else {
               eventStreamTypeChecks.push({ node, negated: false });
             }
@@ -1710,13 +1884,13 @@ export default defineRule({
             : Option.none();
           if (Option.isSome(left) && isEventStreamString(left.value)) {
             if (isAcceptHeaderExpression(sourceCode, node.right, acceptHeaderVars)) {
-              markAcceptOnlyLiteral(acceptOnlyLiterals, node.left);
+              markAcceptOnlyLiteral(sourceCode, acceptOnlyLiterals, acceptConstReads, node.left);
             } else {
               eventStreamTypeChecks.push({ node, negated: isNegatedOp });
             }
           } else if (Option.isSome(right) && isEventStreamString(right.value)) {
             if (isAcceptHeaderExpression(sourceCode, node.left, acceptHeaderVars)) {
-              markAcceptOnlyLiteral(acceptOnlyLiterals, node.right);
+              markAcceptOnlyLiteral(sourceCode, acceptOnlyLiterals, acceptConstReads, node.right);
             } else {
               eventStreamTypeChecks.push({ node, negated: isNegatedOp });
             }
@@ -1741,6 +1915,7 @@ export default defineRule({
               prefixCheck.value.literalArg,
               acceptHeaderVars,
               acceptOnlyLiterals,
+              acceptConstReads,
               sseDataChecks,
               eventStreamTypeChecks,
               ssePayloadEvidenceNodes,
@@ -1856,6 +2031,7 @@ export default defineRule({
                   firstArg,
                   acceptHeaderVars,
                   acceptOnlyLiterals,
+                  acceptConstReads,
                   sseDataChecks,
                   eventStreamTypeChecks,
                   ssePayloadEvidenceNodes,
@@ -1877,7 +2053,12 @@ export default defineRule({
               if (Option.isSome(arg)) {
                 if (isEventStreamString(arg.value)) {
                   if (isAcceptHeaderExpression(sourceCode, callee.value.object, acceptHeaderVars)) {
-                    markAcceptOnlyLiteral(acceptOnlyLiterals, firstArg);
+                    markAcceptOnlyLiteral(
+                      sourceCode,
+                      acceptOnlyLiterals,
+                      acceptConstReads,
+                      firstArg,
+                    );
                   } else {
                     eventStreamTypeChecks.push({ node, negated: false });
                   }
@@ -1953,6 +2134,50 @@ export default defineRule({
                 }
               }
             }
+          }
+        }
+
+        // Resolve const variables whose every read occurred inside an exempted Accept check so
+        // their underlying `"text/event-stream"` literal never leaks into response evidence.
+        if (acceptConstReads.size > 0) {
+          const acceptedConstVars = new Set<Variable>();
+          for (let pass = 0; pass < 4; pass += 1) {
+            let changed = false;
+            for (const [variable, reads] of acceptConstReads) {
+              if (acceptedConstVars.has(variable)) continue;
+              const def = variable.defs.find((d) => d.type === "Variable");
+              if (
+                def === undefined ||
+                def.node.type !== "VariableDeclarator" ||
+                def.node.parent?.type !== "VariableDeclaration" ||
+                def.node.parent.kind !== "const" ||
+                def.node.init === null
+              ) {
+                continue;
+              }
+              const allReads = variable.references.filter((ref) => ref.isRead());
+              if (allReads.length === 0) continue;
+              const allAcceptOnly = allReads.every((ref) => reads.has(ref.identifier));
+              if (!allAcceptOnly) continue;
+              acceptedConstVars.add(variable);
+              changed = true;
+              const initUnwrapped = unwrapExpression(def.node.init);
+              if (Option.isSome(initUnwrapped)) {
+                acceptOnlyLiterals.add(initUnwrapped.value);
+                if (initUnwrapped.value.type === "Identifier") {
+                  const upstream = resolveVariableReference(sourceCode, initUnwrapped.value);
+                  if (upstream !== undefined) {
+                    let upstreamReads = acceptConstReads.get(upstream);
+                    if (upstreamReads === undefined) {
+                      upstreamReads = new Set();
+                      acceptConstReads.set(upstream, upstreamReads);
+                    }
+                    upstreamReads.add(initUnwrapped.value);
+                  }
+                }
+              }
+            }
+            if (!changed) break;
           }
         }
 
@@ -2057,9 +2282,9 @@ export default defineRule({
               map.set(name.value, fnNode);
             }
           }
-          if (map.size > 0) {
-            objectMethods.set(objExpr, map);
-          }
+          // Pre-allocate the method map so variable bindings registered below automatically observe
+          // bound/aliased callable properties resolved in the second pass (including chained objects).
+          objectMethods.set(objExpr, map);
         }
 
         for (const decl of varDeclarators) {
@@ -2235,6 +2460,32 @@ export default defineRule({
           }
         }
 
+        // Register object method maps (including newly populated bound/aliased properties) and
+        // object aliases onto their declared variables before resolving local callable aliases.
+        for (const decl of varDeclarators) {
+          if (decl.id.type !== "Identifier") continue;
+          const init = unwrapExpression(decl.init);
+          if (Option.isNone(init)) continue;
+          if (init.value.type === "ObjectExpression") {
+            const methods = objectMethods.get(init.value);
+            if (methods !== undefined) {
+              for (const variable of sourceCode.getDeclaredVariables(decl)) {
+                varToObjectMethods.set(variable, methods);
+              }
+            }
+          } else if (init.value.type === "Identifier") {
+            const targetVar = resolveVariableReference(sourceCode, init.value);
+            const methods = targetVar === undefined ? undefined : varToObjectMethods.get(targetVar);
+            if (methods !== undefined) {
+              for (const variable of sourceCode.getDeclaredVariables(decl)) {
+                if (!varToObjectMethods.has(variable)) {
+                  varToObjectMethods.set(variable, methods);
+                }
+              }
+            }
+          }
+        }
+
         for (const decl of varDeclarators) {
           if (decl.id.type !== "Identifier") continue;
           const targetFn = resolveCallableExpr(decl.init);
@@ -2249,7 +2500,8 @@ export default defineRule({
 
         // Propagate JSON.parse provenance through direct initializers, destructuring of parsed
         // records (`const { value } = record`), named parser helpers (`parseLine(line)` and
-        // `.map(parse)`), field projections, and downstream collection callbacks.
+        // `.map(parse)`), proven field projections, and downstream collection callbacks.
+        const isJsonParsedVar = (variable: Variable): boolean => jsonParsedVars.has(variable);
         const isJsonParserCall = (call: ESTree.CallExpression): boolean => {
           const fn = resolveCallableExpr(call.callee);
           return fn !== undefined && jsonParserFns.has(fn);
@@ -2273,13 +2525,43 @@ export default defineRule({
           if (
             (expr.type === "ArrowFunctionExpression" || expr.type === "FunctionExpression") &&
             functionReturnsExpression(expr, (ret) =>
-              isDerivedFromJsonParse(sourceCode, ret, jsonParsedVars, isJsonParserCall),
+              isDerivedFromJsonParse(sourceCode, ret, isJsonParsedVar, isJsonParserCall),
             )
           ) {
             return true;
           }
           const resolvedFn = resolveCallableExpr(expr);
           return resolvedFn !== undefined && jsonParserFns.has(resolvedFn);
+        };
+
+        const callbackProjectsParsedValue = (node: unknown): boolean => {
+          const resolved = resolveCallableExpr(node);
+          if (resolved === undefined) return false;
+          if (
+            resolved.type !== "ArrowFunctionExpression" &&
+            resolved.type !== "FunctionExpression" &&
+            resolved.type !== "FunctionDeclaration"
+          ) {
+            return false;
+          }
+          const firstParam = resolved.params[0];
+          if (firstParam === undefined) return false;
+          const paramIds = new Set<ESTree.Node>();
+          collectPatternIdentifiers(firstParam, paramIds);
+          const paramVars = new Set<Variable>();
+          for (const variable of sourceCode.getDeclaredVariables(resolved)) {
+            if (variable.identifiers.some((id) => paramIds.has(id))) {
+              paramVars.add(variable);
+            }
+          }
+          return functionReturnsExpression(resolved, (ret) =>
+            isDerivedFromJsonParse(
+              sourceCode,
+              ret,
+              (v) => paramVars.has(v) || jsonParsedVars.has(v),
+              isJsonParserCall,
+            ),
+          );
         };
 
         const isJsonParsedCollectionExpr = (node: unknown, depth = 0): boolean => {
@@ -2302,8 +2584,14 @@ export default defineRule({
               const method = resolvePropertyName(sourceCode, callee.value.property);
               if (Option.contains(method, "map")) {
                 if (callbackProducesJsonParsed(expr.arguments[0])) return true;
-                // Field projection `.map(rec => rec.value)` preserves parsed provenance.
-                if (isJsonParsedCollectionExpr(callee.value.object, depth + 1)) return true;
+                // Only preserve parsed provenance when the `.map` callback is proven to project
+                // from its parsed element parameter (not returning raw/unparsed lines).
+                if (
+                  isJsonParsedCollectionExpr(callee.value.object, depth + 1) &&
+                  callbackProjectsParsedValue(expr.arguments[0])
+                ) {
+                  return true;
+                }
               }
               if (Option.contains(method, "filter") || Option.contains(method, "slice")) {
                 return isJsonParsedCollectionExpr(callee.value.object, depth + 1);
@@ -2316,9 +2604,17 @@ export default defineRule({
         for (let pass = 0; pass < 3; pass += 1) {
           let changed = false;
           for (const decl of varDeclarators) {
-            if (isDerivedFromJsonParse(sourceCode, decl.init, jsonParsedVars, isJsonParserCall)) {
+            if (isDerivedFromJsonParse(sourceCode, decl.init, isJsonParsedVar, isJsonParserCall)) {
               for (const variable of sourceCode.getDeclaredVariables(decl)) {
-                if (!jsonParsedVars.has(variable)) {
+                if (
+                  !jsonParsedVars.has(variable) &&
+                  !variableHasNonParsedWrite(
+                    sourceCode,
+                    variable,
+                    isJsonParsedVar,
+                    isJsonParserCall,
+                  )
+                ) {
                   jsonParsedVars.add(variable);
                   changed = true;
                 }
@@ -2335,10 +2631,18 @@ export default defineRule({
           for (const forOf of forOfStatements) {
             if (
               isJsonParsedCollectionExpr(forOf.right) ||
-              isDerivedFromJsonParse(sourceCode, forOf.right, jsonParsedVars, isJsonParserCall)
+              isDerivedFromJsonParse(sourceCode, forOf.right, isJsonParsedVar, isJsonParserCall)
             ) {
               for (const variable of sourceCode.getDeclaredVariables(forOf.left)) {
-                if (!jsonParsedVars.has(variable)) {
+                if (
+                  !jsonParsedVars.has(variable) &&
+                  !variableHasNonParsedWrite(
+                    sourceCode,
+                    variable,
+                    isJsonParsedVar,
+                    isJsonParserCall,
+                  )
+                ) {
                   jsonParsedVars.add(variable);
                   changed = true;
                 }
@@ -2460,7 +2764,7 @@ export default defineRule({
             allArgsFromJsonParse =
               parent.arguments.length > 0 &&
               parent.arguments.every((arg) =>
-                isDerivedFromJsonParse(sourceCode, arg, jsonParsedVars, isJsonParserCall),
+                isDerivedFromJsonParse(sourceCode, arg, isJsonParsedVar, isJsonParserCall),
               );
           } else if (parent.arguments.includes(effective as ESTree.Expression)) {
             const parentCallee = unwrapExpression(parent.callee);
@@ -2547,48 +2851,81 @@ export default defineRule({
           return result;
         };
 
-        // Shared relationship-key extraction used identically by presence and sorted-owner indexes.
-        // Putting `pipeRoot` into the same `groups` set as caller ancestors guarantees symmetric
-        // evidence matching across inline pipeline stages, helpers, and callers.
-        interface RelationshipKeys {
-          readonly own: ESTree.Node | undefined;
-          readonly parent: ESTree.Node | undefined;
-          readonly groups: ReadonlyArray<ESTree.Node>;
-        }
-        const relationshipCache = new WeakMap<ESTree.Node, RelationshipKeys>();
-        const relationshipKeysOf = (node: ESTree.Node): RelationshipKeys => {
-          let cached = relationshipCache.get(node);
+        // Shared owner-level relationship groups cached once per owner so N checks inside a
+        // helper never rematerialize or re-scan its ancestor/pipeline list quadratically.
+        const ownerGroupsCache = new Map<ESTree.Node, ReadonlyArray<ESTree.Node>>();
+        const ownerGroupsOf = (
+          own: ESTree.Node,
+          chain: ReadonlyArray<ESTree.Node>,
+        ): ReadonlyArray<ESTree.Node> => {
+          const cached = ownerGroupsCache.get(own);
           if (cached !== undefined) return cached;
-          const chain = chainOf(node);
-          const own = chain[0] ?? topLevelStatement(node);
-          const parent = parentOwnerOf(node);
-          const groupSet = new Set<ESTree.Node>();
-          if (own !== undefined) {
-            for (const ancestor of ancestorsOfOwner(own)) groupSet.add(ancestor);
-          }
-          if (chain[0] !== undefined && chain[1] !== undefined && isReturnedClosure(chain[0])) {
+          const groupSet = new Set<ESTree.Node>(ancestorsOfOwner(own));
+          if (chain[0] === own && chain[1] !== undefined && isReturnedClosure(own)) {
             for (const ancestor of ancestorsOfOwner(chain[1])) groupSet.add(ancestor);
           }
-          const pipe = pipeRootOf(node);
-          if (pipe !== undefined) {
-            groupSet.add(pipe);
-          }
-          cached = { own, parent, groups: [...groupSet] };
-          relationshipCache.set(node, cached);
-          return cached;
+          const groups = [...groupSet];
+          ownerGroupsCache.set(own, groups);
+          return groups;
         };
 
         const createPresenceIndex = (nodes: ReadonlyArray<ESTree.Node>) => {
+          if (nodes.length === 0) {
+            return {
+              hasInSameOwner(_queryNode: ESTree.Node): boolean {
+                candidateComparisons += 1;
+                return false;
+              },
+              hasLinked(_queryNode: ESTree.Node): boolean {
+                candidateComparisons += 1;
+                return false;
+              },
+            };
+          }
+
           const byOwnOwner = new Set<ESTree.Node>();
           const byGroup = new Set<ESTree.Node>();
           const byParentOfChild = new Set<ESTree.Node>();
+          const indexedOwners = new Set<ESTree.Node>();
 
           for (const node of nodes) {
-            const keys = relationshipKeysOf(node);
-            if (keys.own !== undefined) byOwnOwner.add(keys.own);
-            if (keys.parent !== undefined) byParentOfChild.add(keys.parent);
-            for (const group of keys.groups) byGroup.add(group);
+            const chain = chainOf(node);
+            const own = chain[0] ?? topLevelStatement(node);
+            const parent = parentOwnerOf(node);
+            if (own !== undefined) byOwnOwner.add(own);
+            if (parent !== undefined) byParentOfChild.add(parent);
+            const pipe = pipeRootOf(node);
+            if (pipe !== undefined) byGroup.add(pipe);
+            if (own !== undefined && !indexedOwners.has(own)) {
+              indexedOwners.add(own);
+              for (const group of ownerGroupsOf(own, chain)) {
+                byGroup.add(group);
+              }
+            }
           }
+
+          // Memoize owner-level group membership once per distinct owner so N checks inside a
+          // shared helper never re-scan its caller/pipeline list N times.
+          const ownerLinkedCache = new Map<ESTree.Node, boolean>();
+          const isOwnerLinked = (own: ESTree.Node, chain: ReadonlyArray<ESTree.Node>): boolean => {
+            const cached = ownerLinkedCache.get(own);
+            if (cached !== undefined) {
+              candidateComparisons += 1;
+              return cached;
+            }
+            let linked = byParentOfChild.has(own);
+            if (!linked) {
+              for (const group of ownerGroupsOf(own, chain)) {
+                candidateComparisons += 1;
+                if (byGroup.has(group) || byParentOfChild.has(group)) {
+                  linked = true;
+                  break;
+                }
+              }
+            }
+            ownerLinkedCache.set(own, linked);
+            return linked;
+          };
 
           return {
             hasInSameOwner(queryNode: ESTree.Node): boolean {
@@ -2597,50 +2934,74 @@ export default defineRule({
               return own !== undefined && byOwnOwner.has(own);
             },
             hasLinked(queryNode: ESTree.Node): boolean {
-              const keys = relationshipKeysOf(queryNode);
+              const chain = chainOf(queryNode);
+              const own = chain[0] ?? topLevelStatement(queryNode);
+              const parent = parentOwnerOf(queryNode);
               candidateComparisons += 1;
-              if (keys.own !== undefined && byParentOfChild.has(keys.own)) return true;
-              if (keys.parent !== undefined && byOwnOwner.has(keys.parent)) return true;
-              for (const group of keys.groups) {
+              if (parent !== undefined && byOwnOwner.has(parent)) return true;
+              const pipe = pipeRootOf(queryNode);
+              if (pipe !== undefined) {
                 candidateComparisons += 1;
-                if (byGroup.has(group) || byParentOfChild.has(group)) return true;
+                if (byGroup.has(pipe) || byParentOfChild.has(pipe)) return true;
               }
-              return false;
+              return own !== undefined && isOwnerLinked(own, chain);
             },
           };
         };
 
         /**
          * Branch-aware sorted evidence index for O(log N) reachability checks in a function's
-         * direct body, inline callbacks, and called helpers (never scans full buckets linearly).
+         * direct body, inline callbacks (arbitrarily nested), and called helpers.
          */
-        const createReachabilityIndex = (nodes: ReadonlyArray<ESTree.Node>) => {
-          // Direct execution points inside each owner (including inline pipeline callbacks
-          // projected to their call site in the enclosing owner), sorted by range[0].
+        const createReachabilityIndex = (
+          nodes: ReadonlyArray<ESTree.Node>,
+          options?: { readonly allowCallerFallback?: boolean; readonly strictSseOnly?: boolean },
+        ) => {
+          const allowCallerFallback = options?.allowCallerFallback ?? true;
+          const strictSseOnly = options?.strictSseOnly ?? false;
           const directByOwner = new Map<ESTree.Node, Array<ESTree.Node>>();
           const ownersWithEvidence = new Set<ESTree.Node>();
-          const pushDirect = (owner: ESTree.Node, execPoint: ESTree.Node) => {
-            let list = directByOwner.get(owner);
+          const pushToMap = (
+            map: Map<ESTree.Node, Array<ESTree.Node>>,
+            owner: ESTree.Node,
+            execPoint: ESTree.Node,
+          ) => {
+            let list = map.get(owner);
             if (list === undefined) {
               list = [];
-              directByOwner.set(owner, list);
+              map.set(owner, list);
             }
             list.push(execPoint);
-            ownersWithEvidence.add(owner);
+          };
+
+          const projectThroughInlineCallbacks = (
+            map: Map<ESTree.Node, Array<ESTree.Node>>,
+            startOwner: ESTree.Node,
+            startPoint: ESTree.Node,
+            markOwner: boolean,
+          ) => {
+            let currentOwner: ESTree.Node = startOwner;
+            let currentPoint: ESTree.Node = startPoint;
+            while (
+              isPipelineCallback(sourceCode, currentOwner) &&
+              currentOwner.parent !== null &&
+              currentOwner.parent !== undefined
+            ) {
+              const enclosing = parentOwnerOf(currentPoint);
+              currentPoint = currentOwner.parent;
+              if (enclosing === undefined) break;
+              pushToMap(map, enclosing, currentPoint);
+              if (markOwner) ownersWithEvidence.add(enclosing);
+              currentOwner = enclosing;
+            }
           };
 
           for (const node of nodes) {
             const own = ownKeyOf(node);
             if (own !== undefined) {
-              pushDirect(own, node);
-              if (
-                isPipelineCallback(sourceCode, own) &&
-                own.parent !== null &&
-                own.parent !== undefined
-              ) {
-                const parent = parentOwnerOf(node);
-                if (parent !== undefined) pushDirect(parent, own.parent);
-              }
+              pushToMap(directByOwner, own, node);
+              ownersWithEvidence.add(own);
+              projectThroughInlineCallbacks(directByOwner, own, node, true);
             }
           }
 
@@ -2649,31 +3010,54 @@ export default defineRule({
           }
 
           // For each caller owner, collect sorted call-site nodes invoking any helper (up to
-          // depth 2) that owns evidence.
+          // depth 2) that reaches evidence, projecting call sites inside inline callbacks
+          // (such as `Promise.resolve(r).then(x => read(x))`) into their enclosing owner.
           const helperCallSitesByCaller = new Map<ESTree.Node, Array<ESTree.Node>>();
           const ownersReachingEvidence = new Set<ESTree.Node>(ownersWithEvidence);
+          const addReachingOwner = (owner: ESTree.Node) => {
+            if (ownersReachingEvidence.has(owner)) return;
+            ownersReachingEvidence.add(owner);
+            for (const ancestor of ancestorsOfOwner(owner)) {
+              ownersReachingEvidence.add(ancestor);
+            }
+          };
           for (const evidenceOwner of ownersWithEvidence) {
             for (const ancestor of ancestorsOfOwner(evidenceOwner)) {
               ownersReachingEvidence.add(ancestor);
             }
           }
+          // Propagate through inline pipeline callbacks (`function read(r) { return p.then(x => inner(x)); }`)
+          // so callers of `read` also see `read` as reaching evidence.
+          for (const reaching of Array.from(ownersReachingEvidence)) {
+            let current: ESTree.Node = reaching;
+            while (
+              isPipelineCallback(sourceCode, current) &&
+              current.parent !== null &&
+              current.parent !== undefined
+            ) {
+              const enclosing = ownKeyOf(current.parent);
+              if (enclosing === undefined) break;
+              addReachingOwner(enclosing);
+              current = enclosing;
+            }
+          }
           for (const [target, sites] of callSitesByTarget) {
             if (!ownersReachingEvidence.has(target)) continue;
             for (const site of sites) {
-              let list = helperCallSitesByCaller.get(site.caller);
-              if (list === undefined) {
-                list = [];
-                helperCallSitesByCaller.set(site.caller, list);
-              }
-              list.push(site.callNode);
+              pushToMap(helperCallSitesByCaller, site.caller, site.callNode);
+              projectThroughInlineCallbacks(
+                helperCallSitesByCaller,
+                site.caller,
+                site.callNode,
+                false,
+              );
             }
           }
           for (const list of helperCallSitesByCaller.values()) {
             list.sort((a, b) => a.range[0] - b.range[0]);
           }
 
-          // Fallback group presence for pipeline-sibling links when no branch guard exists.
-          const presence = createPresenceIndex(nodes);
+          const presence = allowCallerFallback ? createPresenceIndex(nodes) : undefined;
 
           return {
             hasReachable(
@@ -2682,36 +3066,119 @@ export default defineRule({
               queryNode: ESTree.Node,
             ): boolean {
               if (owner === undefined) {
-                return presence.hasLinked(queryNode);
+                return presence !== undefined && presence.hasLinked(queryNode);
               }
               const direct = directByOwner.get(owner);
-              if (direct !== undefined && hasReachableNodeInSorted(guard, direct)) {
+              if (direct !== undefined && hasReachableNodeInSorted(guard, direct, strictSseOnly)) {
                 return true;
               }
               const helperCalls = helperCallSitesByCaller.get(owner);
-              if (helperCalls !== undefined && hasReachableNodeInSorted(guard, helperCalls)) {
+              if (
+                helperCalls !== undefined &&
+                hasReachableNodeInSorted(guard, helperCalls, strictSseOnly)
+              ) {
                 return true;
               }
-              return guard === undefined ? presence.hasLinked(queryNode) : false;
+              return guard === undefined && presence !== undefined
+                ? presence.hasLinked(queryNode)
+                : false;
             },
           };
         };
 
-        interface GuardedOrigin {
-          readonly owner: ESTree.Node | undefined;
-          readonly guard: BranchGuard | undefined;
-          readonly queryNode: ESTree.Node;
-        }
+        const splitterIndex = createPresenceIndex(newlineSplitters.map((entry) => entry.node));
+        const eventStreamCheckIndex = createPresenceIndex(
+          eventStreamTypeChecks.map((entry) => entry.node),
+        );
+        const eventStreamLiteralIndex = createPresenceIndex(responseEventStreamLiterals);
+        const ssePayloadIndex = createPresenceIndex(ssePayloadEvidenceNodes);
+        const dataUriIndex = createPresenceIndex(dataUriEvidenceNodes);
+        const colonIndex = createPresenceIndex(colonIndexChecks);
+        const nonDataFieldIndex = createPresenceIndex(
+          fieldNameChecks.filter((entry) => entry.field !== "data").map((entry) => entry.node),
+        );
 
-        const traceGuardsForCondition = (
+        const splitterReachIndex =
+          eventStreamTypeChecks.length > 0
+            ? createReachabilityIndex(newlineSplitters.map((entry) => entry.node))
+            : undefined;
+        // Restrict canonical SSE exemptions strictly to the consumer itself and helpers it calls
+        // on the SSE branch (never borrowing a sibling branch's decoder through a shared caller).
+        const canonicalSseReachIndex =
+          eventStreamTypeChecks.length > 0 && canonicalSseUseNodes.length > 0
+            ? createReachabilityIndex(canonicalSseUseNodes, {
+                allowCallerFallback: false,
+                strictSseOnly: true,
+              })
+            : undefined;
+        const bodyWorkReachIndex =
+          eventStreamTypeChecks.length > 0
+            ? createReachabilityIndex([
+                ...bodyReadOrParseNodes,
+                ...ssePayloadEvidenceNodes,
+                ...sseDataChecks.map((check) => check.node),
+                ...colonIndexChecks,
+              ])
+            : undefined;
+
+        const evaluateOriginReport = (
+          owner: ESTree.Node | undefined,
+          guard: BranchGuard | undefined,
+          queryNode: ESTree.Node,
+        ): boolean => {
+          if (
+            splitterReachIndex !== undefined &&
+            splitterReachIndex.hasReachable(owner, guard, queryNode)
+          ) {
+            return true;
+          }
+          const hasCanonicalUse =
+            canonicalSseReachIndex !== undefined &&
+            canonicalSseReachIndex.hasReachable(owner, guard, queryNode);
+          return (
+            !hasCanonicalUse &&
+            bodyWorkReachIndex !== undefined &&
+            bodyWorkReachIndex.hasReachable(owner, guard, queryNode)
+          );
+        };
+
+        // Memoized predicate-helper and logical-spine evaluation so repeated checks inside one
+        // predicate helper or fan-out across N callers never evaluate origins quadratically.
+        const conditionReportCache = new Map<ESTree.Node, Map<SseTruth, boolean>>();
+        const getCachedConditionReport = (key: ESTree.Node, truth: SseTruth): boolean | undefined =>
+          conditionReportCache.get(key)?.get(truth);
+        const setCachedConditionReport = (
+          key: ESTree.Node,
+          truth: SseTruth,
+          value: boolean,
+        ): void => {
+          let byTruth = conditionReportCache.get(key);
+          if (byTruth === undefined) {
+            byTruth = new Map();
+            conditionReportCache.set(key, byTruth);
+          }
+          byTruth.set(truth, value);
+        };
+        const predicateInProgress = new Set<ESTree.Node>();
+
+        const shouldReportCondition = (
           startNode: ESTree.Node,
           initialTruth: SseTruth,
           depth = 0,
-        ): Array<GuardedOrigin> => {
-          if (depth > 4)
-            return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+        ): boolean => {
+          if (depth > 4) {
+            return evaluateOriginReport(ownKeyOf(startNode), undefined, startNode);
+          }
           let current: ESTree.Node = startNode;
           let truth: SseTruth = initialTruth;
+          const logicalPath: Array<{ readonly node: ESTree.Node; readonly truth: SseTruth }> = [];
+          const cacheLogicalPath = (result: boolean): boolean => {
+            for (const entry of logicalPath) {
+              setCachedConditionReport(entry.node, entry.truth, result);
+            }
+            return result;
+          };
+
           while (current.parent !== null && current.parent !== undefined) {
             const parent = current.parent;
             if (isExpressionWrapper(parent)) {
@@ -2745,16 +3212,16 @@ export default defineRule({
                 current = parent;
                 continue;
               }
-              return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+              return cacheLogicalPath(
+                evaluateOriginReport(ownKeyOf(startNode), undefined, startNode),
+              );
             }
             if (parent.type === "LogicalExpression") {
-              const other = parent.left === current ? parent.right : parent.left;
+              const isLeft = parent.left === current;
+              const other = isLeft ? parent.right : parent.left;
               if (parent.operator === "&&") {
                 truth = truth === "false" ? "false" : "unknown";
-                current = parent;
-                continue;
-              }
-              if (parent.operator === "||" || parent.operator === "??") {
+              } else if (parent.operator === "||") {
                 if (truth === "true") {
                   truth = "true";
                 } else if (truth === "false" && isFalsyLiteral(other)) {
@@ -2762,39 +3229,50 @@ export default defineRule({
                 } else {
                   truth = "unknown";
                 }
-                current = parent;
-                continue;
+              } else if (parent.operator === "??") {
+                // `current ?? other`: non-nullish LHS wins; `other ?? current`: non-nullish falsy
+                // LHS (`false`, `0`, `""`) blocks RHS unless `other` is literally null/undefined.
+                if (isLeft) {
+                  if (truth === "true") {
+                    truth = "true";
+                  } else if (truth === "false" && isFalsyLiteral(other)) {
+                    truth = "false";
+                  } else {
+                    truth = "unknown";
+                  }
+                } else if (!isNullishLiteral(other)) {
+                  truth = "unknown";
+                }
+              } else {
+                return cacheLogicalPath(
+                  evaluateOriginReport(ownKeyOf(startNode), undefined, startNode),
+                );
               }
-              return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+              const cached = getCachedConditionReport(parent, truth);
+              if (cached !== undefined) {
+                candidateComparisons += 1;
+                return cacheLogicalPath(cached);
+              }
+              logicalPath.push({ node: parent, truth });
+              current = parent;
+              continue;
             }
             if (parent.type === "IfStatement" && parent.test === current) {
-              if (truth === "unknown") {
-                return [{ owner: ownKeyOf(parent), guard: undefined, queryNode: parent }];
-              }
-              return [
-                {
-                  owner: ownKeyOf(parent),
-                  guard: {
-                    kind: "if",
-                    stmt: parent,
-                    whenSse: truth,
-                    dominatesEnd: dominatedBlockEnd(parent),
-                  },
-                  queryNode: parent,
-                },
-              ];
+              const guard: BranchGuard | undefined =
+                truth === "unknown"
+                  ? undefined
+                  : {
+                      kind: "if",
+                      stmt: parent,
+                      whenSse: truth,
+                      dominatesEnd: dominatedBlockEnd(parent),
+                    };
+              return cacheLogicalPath(evaluateOriginReport(ownKeyOf(parent), guard, parent));
             }
             if (parent.type === "ConditionalExpression" && parent.test === current) {
-              if (truth === "unknown") {
-                return [{ owner: ownKeyOf(parent), guard: undefined, queryNode: parent }];
-              }
-              return [
-                {
-                  owner: ownKeyOf(parent),
-                  guard: { kind: "cond", expr: parent, whenSse: truth },
-                  queryNode: parent,
-                },
-              ];
+              const guard: BranchGuard | undefined =
+                truth === "unknown" ? undefined : { kind: "cond", expr: parent, whenSse: truth };
+              return cacheLogicalPath(evaluateOriginReport(ownKeyOf(parent), guard, parent));
             }
             if (
               parent.type === "VariableDeclarator" &&
@@ -2807,61 +3285,59 @@ export default defineRule({
               if (variable !== undefined) {
                 const reads = variable.references.filter((ref) => ref.isRead());
                 if (reads.length === 1 && reads[0] !== undefined) {
-                  return traceGuardsForCondition(reads[0].identifier, truth, depth + 1);
+                  return cacheLogicalPath(
+                    shouldReportCondition(reads[0].identifier, truth, depth + 1),
+                  );
                 }
               }
-              return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+              return cacheLogicalPath(
+                evaluateOriginReport(ownKeyOf(startNode), undefined, startNode),
+              );
             }
-            // Propagate simple predicate-return helpers (`function isEventStream(ct) { return ... }`)
-            // into their callers' branch guards.
+            // Propagate predicate-return helpers (`function isEventStream(ct) { return ... }`)
+            // into their callers' branch guards, memoized per (predFn, truth).
             if (
               (parent.type === "ReturnStatement" && parent.argument === current) ||
               (parent.type === "ArrowFunctionExpression" && parent.body === current)
             ) {
               const predFn = parent.type === "ArrowFunctionExpression" ? parent : ownKeyOf(parent);
               if (predFn !== undefined) {
+                const cached = getCachedConditionReport(predFn, truth);
+                if (cached !== undefined) {
+                  candidateComparisons += 1;
+                  return cacheLogicalPath(cached);
+                }
                 const sites = callSitesByTarget.get(predFn);
-                if (sites !== undefined && sites.length > 0) {
-                  const origins: Array<GuardedOrigin> = [];
-                  for (const site of sites) {
-                    origins.push(...traceGuardsForCondition(site.callNode, truth, depth + 1));
+                if (sites !== undefined && sites.length > 0 && !predicateInProgress.has(predFn)) {
+                  predicateInProgress.add(predFn);
+                  let result = false;
+                  try {
+                    const seenCallNodes = new Set<ESTree.Node>();
+                    for (const site of sites) {
+                      if (seenCallNodes.has(site.callNode)) continue;
+                      seenCallNodes.add(site.callNode);
+                      if (shouldReportCondition(site.callNode, truth, depth + 1)) {
+                        result = true;
+                        break;
+                      }
+                    }
+                  } finally {
+                    predicateInProgress.delete(predFn);
                   }
-                  return origins;
+                  setCachedConditionReport(predFn, truth, result);
+                  return cacheLogicalPath(result);
                 }
               }
-              return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+              return cacheLogicalPath(
+                evaluateOriginReport(ownKeyOf(startNode), undefined, startNode),
+              );
             }
-            return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+            return cacheLogicalPath(
+              evaluateOriginReport(ownKeyOf(startNode), undefined, startNode),
+            );
           }
-          return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+          return cacheLogicalPath(evaluateOriginReport(ownKeyOf(startNode), undefined, startNode));
         };
-
-        const splitterIndex = createPresenceIndex(newlineSplitters.map((entry) => entry.node));
-        const eventStreamCheckIndex = createPresenceIndex(
-          eventStreamTypeChecks.map((entry) => entry.node),
-        );
-        const eventStreamLiteralIndex = createPresenceIndex(responseEventStreamLiterals);
-        const ssePayloadIndex = createPresenceIndex(ssePayloadEvidenceNodes);
-        const dataUriIndex = createPresenceIndex(dataUriEvidenceNodes);
-        const colonIndex = createPresenceIndex(colonIndexChecks);
-        const nonDataFieldIndex = createPresenceIndex(
-          fieldNameChecks.filter((entry) => entry.field !== "data").map((entry) => entry.node),
-        );
-        const canonicalSseUseIndex = createPresenceIndex(canonicalSseUseNodes);
-
-        const splitterReachIndex =
-          eventStreamTypeChecks.length > 0
-            ? createReachabilityIndex(newlineSplitters.map((entry) => entry.node))
-            : undefined;
-        const bodyWorkReachIndex =
-          eventStreamTypeChecks.length > 0
-            ? createReachabilityIndex([
-                ...bodyReadOrParseNodes,
-                ...ssePayloadEvidenceNodes,
-                ...sseDataChecks.map((check) => check.node),
-                ...colonIndexChecks,
-              ])
-            : undefined;
 
         // Memoized per-owner invocation provenance so repeated checks inside one NDJSON helper
         // never re-scan all invocation sites quadratically.
@@ -2914,7 +3390,7 @@ export default defineRule({
                 isDerivedFromJsonParse(
                   sourceCode,
                   check.targetExpr,
-                  jsonParsedVars,
+                  isJsonParsedVar,
                   isJsonParserCall,
                 ) ||
                 isCalledOnlyWithJsonParsedArgs(check.node)
@@ -2934,27 +3410,7 @@ export default defineRule({
 
         for (const typeCheck of eventStreamTypeChecks) {
           const initialTruth: SseTruth = typeCheck.negated ? "false" : "true";
-          const origins = traceGuardsForCondition(typeCheck.node, initialTruth);
-          let shouldReport = false;
-          for (const origin of origins) {
-            const hasReachableSplitter =
-              splitterReachIndex !== undefined &&
-              splitterReachIndex.hasReachable(origin.owner, origin.guard, origin.queryNode);
-            if (hasReachableSplitter) {
-              shouldReport = true;
-              break;
-            }
-            const hasCanonicalUse = canonicalSseUseIndex.hasLinked(origin.queryNode);
-            if (
-              !hasCanonicalUse &&
-              bodyWorkReachIndex !== undefined &&
-              bodyWorkReachIndex.hasReachable(origin.owner, origin.guard, origin.queryNode)
-            ) {
-              shouldReport = true;
-              break;
-            }
-          }
-          if (shouldReport) {
+          if (shouldReportCondition(typeCheck.node, initialTruth)) {
             reportOnce(typeCheck.node);
           }
         }
