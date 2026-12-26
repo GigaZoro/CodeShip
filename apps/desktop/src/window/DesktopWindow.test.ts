@@ -265,6 +265,10 @@ function layerTest(input: {
   readonly onCopyText?: (text: string) => Effect.Effect<void>;
   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
   readonly previewZoomReapplies?: number[];
+  readonly preparedWebviews?: Array<{
+    readonly webContents: Electron.WebContents;
+    readonly firstUrl: string | undefined;
+  }>;
   readonly onReveal?: (window: Electron.BrowserWindow) => void;
   readonly focusedWindow?: Electron.BrowserWindow;
   readonly fallbackWindow?: Electron.BrowserWindow;
@@ -390,7 +394,10 @@ function layerTest(input: {
         Layer.mock(PreviewManager.PreviewManager)({
           getBrowserSession: () => Effect.succeed({} as Electron.Session),
           setMainWindow: input.setPreviewMainWindow ?? (() => Effect.void),
-          prepareWebview: () => Effect.void,
+          prepareWebview: (webContents, firstUrl) =>
+            Effect.sync(() => {
+              input.preparedWebviews?.push({ webContents, firstUrl });
+            }),
           isBrowserPartition: (partition) => partition.startsWith("persist:t3code-preview-"),
           getBrowserPartition: () => Effect.succeed("persist:t3code-preview-test"),
           reapplyZoom: () =>
@@ -1709,6 +1716,45 @@ describe("DesktopWindow", () => {
           );
         }).pipe(Effect.provide(Layer.merge(layer, NodeServices.layer)));
       }),
+  );
+
+  it.effect("attaches a guest blank and hands its first page to the preview manager", () =>
+    Effect.gen(function* () {
+      const main = makeFakeBrowserWindow();
+      const preparedWebviews: Array<{
+        webContents: Electron.WebContents;
+        firstUrl: string | undefined;
+      }> = [];
+      const layer = layerTest({
+        window: main.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        preparedWebviews,
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        const willAttach = main.webContentsListeners.get("will-attach-webview");
+        const didAttach = main.webContentsListeners.get("did-attach-webview");
+        if (!willAttach || !didAttach) return yield* Effect.die("webview listeners are missing");
+
+        const opened = ["https://example.com/clip", "https://example.com/report"].map((src) => {
+          const params = { partition: "persist:t3code-preview-test", src };
+          willAttach({ preventDefault: () => {} }, {}, params);
+          // A guest that keeps its URL loads it before anyone knows whose tab it is.
+          assert.equal(params.src, "");
+          const { webContents } = makeFakeBrowserWindow().window;
+          didAttach({}, webContents);
+          return { webContents, firstUrl: src };
+        });
+        assert.equal(preparedWebviews.length, opened.length);
+        for (const [index, { webContents, firstUrl }] of opened.entries()) {
+          assert.strictEqual(preparedWebviews[index]?.webContents, webContents);
+          assert.equal(preparedWebviews[index]?.firstUrl, firstUrl);
+        }
+      }).pipe(Effect.provide(layer));
+    }),
   );
 
   it.effect("opens safe off-origin renderer navigations in the system browser", () =>

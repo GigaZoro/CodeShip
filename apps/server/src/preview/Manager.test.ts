@@ -264,6 +264,22 @@ it.layer(layer)("PreviewManager", (it) => {
     }),
   );
 
+  it.effect("remembers that an agent led to a tab in a person's own page", () =>
+    Effect.gen(function* () {
+      const threadId = freshThreadId();
+      const manager = yield* PreviewManager.PreviewManager;
+      const url = "https://example.org/";
+      const led = yield* manager.open({ threadId, url, runtime: "server", agentOpened: true });
+      const own = yield* manager.open({ threadId, url, runtime: "server" });
+
+      expect(led.agentOpened).toBe(true);
+      expect(led.automationOwner).toBeUndefined();
+      expect(own.agentOpened).toBeUndefined();
+      const { sessions } = yield* manager.list({ threadId });
+      expect(sessions.find(({ tabId }) => tabId === led.tabId)?.agentOpened).toBe(true);
+    }),
+  );
+
   it.effect("does not take an owner from an opener in another thread", () =>
     Effect.gen(function* () {
       const manager = yield* PreviewManager.PreviewManager;

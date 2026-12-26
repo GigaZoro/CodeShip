@@ -438,6 +438,7 @@ contextBridge.exposeInMainWorld("desktopBridge", {
         tabId,
         zoomFactor: defaults?.zoomFactor,
         serverTab: defaults?.serverTab,
+        agentOpened: defaults?.agentOpened,
         colorScheme: defaults?.colorScheme,
       }),
     closeTab: (tabId) => ipcRenderer.invoke(IpcChannels.PREVIEW_CLOSE_TAB_CHANNEL, { tabId }),
