@@ -7,6 +7,8 @@ import {
   type MergedIssueList,
 } from "@t3tools/client-runtime/state/issues";
 import { useAtomValue } from "@effect/atom-react";
+import { workstreamIssueTargets } from "@t3tools/client-runtime/chat-workstreams";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { selectEnvironmentQueryData } from "@t3tools/client-runtime/state/runtime";
 import type { EnvironmentId, IssueState, ThreadIssueLink } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -42,6 +44,18 @@ export function useLinkedIssueDetail(
 }
 
 const emptySidebarIssueState = Atom.make<IssueState | null>(null);
+
+/** Reuse the badge's cached detail. A missing or unreadable link must never hide a chat. */
+export function useWorkstreamLabels(threads: readonly EnvironmentThreadShell[]) {
+  const configs = useServerConfigs();
+  const { targets, limited } = workstreamIssueTargets(
+    threads.filter(
+      (thread) => configs.get(thread.environmentId)?.environment.capabilities.issues === true,
+    ),
+  );
+  const labels = useAtomValue(issueEnvironment.workstreamLabels(targets));
+  return { labels, limited };
+}
 
 export function useSidebarLinkedIssueState(
   environmentId: EnvironmentId,

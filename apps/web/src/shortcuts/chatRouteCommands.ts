@@ -2,6 +2,7 @@ import { t } from "~/i18n";
 import { AuthPreviewOperateScope, type EnvironmentId } from "@t3tools/contracts";
 
 import { resolveSidebarGrouping } from "@t3tools/contracts/settings";
+import * as Schema from "effect/Schema";
 import type { AnyRouter } from "@tanstack/react-router";
 
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
@@ -10,7 +11,11 @@ import { isPreviewAvailableFor } from "../browser/previewRuntime";
 import { isCommandPaletteOpen, openCommandPalette } from "../commandPaletteBus";
 import { useComposerDraftStore } from "../composerDraftStore";
 import { dispatchPreviewAction, type PreviewAction } from "../components/preview/previewActionBus";
-import { newThreadAsksForProject } from "../components/Sidebar.logic";
+import {
+  newThreadAsksForProject,
+  SIDEBAR_WORKSTREAMS_KEY,
+  visibleSidebarGrouping,
+} from "../components/Sidebar.logic";
 import { isAppModalPage } from "../components/sidebar/mainAppLocation";
 import { isBrowserSurfaceFocused } from "../lib/previewFocus";
 import {
@@ -20,6 +25,7 @@ import {
 } from "../hooks/useHandleNewThread";
 import { createScratchProjectActions } from "../hooks/useScratchProject";
 import { getClientSettings } from "../hooks/useSettings";
+import { readLocalStorageValue } from "../hooks/useLocalStorage";
 import { startNewThreadFromContext } from "../lib/chatThreadActions";
 import { selectProjectGroupingSettings } from "@t3tools/client-runtime/state/project-grouping";
 import { selectActiveRightPanel, useRightPanelStore } from "../rightPanelStore";
@@ -123,7 +129,10 @@ export function installChatRouteCommands(router: AnyRouter): () => void {
     const groups = readProjectGroups();
     if (
       newThreadAsksForProject(
-        resolveSidebarGrouping(getClientSettings()),
+        visibleSidebarGrouping(
+          resolveSidebarGrouping(getClientSettings()),
+          readLocalStorageValue(SIDEBAR_WORKSTREAMS_KEY, false, Schema.Boolean),
+        ),
         groups.filter((group) => !group.archived).length,
         groups.length,
       )

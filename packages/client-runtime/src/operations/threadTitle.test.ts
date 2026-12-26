@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { threadTitleTextFromPrompt } from "./threadTitle.ts";
+import { launchWork } from "@t3tools/contracts/orchestrationV2";
+import { deriveThreadTitleSeed, threadTitleTextFromPrompt } from "./threadTitle.ts";
+
+it("does not mistake the visible prefix of a cut work item for another work item", () => {
+  const title = deriveThreadTitleSeed({
+    text: "Check why the sidebar grouping loses chats AB#14136 after a restart",
+    attachments: [],
+  });
+  expect(title).toMatch(/AB#1413\.\.\.$/);
+  expect(launchWork({ title }).workKey).toBeUndefined();
+});
 
 describe("threadTitleTextFromPrompt", () => {
   it("names a mentioned model by its slug, without the reference syntax", () => {

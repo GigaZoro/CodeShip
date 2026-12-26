@@ -1,3 +1,4 @@
+import { resolveWorkReference } from "@t3tools/contracts/orchestrationV2";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { scheduledTaskWorkKey } from "../../scheduledTasks/scheduledTaskWorkKey.ts";
@@ -58,12 +59,6 @@ function unique(values: ReadonlyArray<string>) {
   return keys.size === 1 ? values[0] : undefined;
 }
 
-function issueKey(title: string | undefined) {
-  return unique(
-    Array.from((title ?? "").matchAll(/\bAB#([1-9][0-9]{0,15})\b/gi), (match) => "AB#" + match[1]),
-  );
-}
-
 /** Separate planning from updates so the exact lookup can run against a read-only snapshot. */
 export const planWorkKeys = Effect.gen(function* () {
   const rows = yield* candidates;
@@ -73,20 +68,13 @@ export const planWorkKeys = Effect.gen(function* () {
       const prs = thread.pullRequests?.filter((pr) => pr.source !== "stack-dismissed") ?? [];
       const urls = prs.map((pr) => pr.url);
       if (thread.linkedPullRequest?.url) urls.push(thread.linkedPullRequest.url);
-      const issues = (thread.issues ?? []).filter(
-        (i) => i.tracker === "azure-devops" && /^[1-9][0-9]{0,15}$/.test(i.key),
-      );
-      const key =
-        unique(issues.map((issue) => "AB#" + issue.key)) ??
-        issueKey(thread.title) ??
-        unique(prs.flatMap((pr) => issueKey(pr.snapshot?.title) ?? []));
       const processKey = row.task_id ? scheduledTaskWorkKey(row.task_id) : undefined;
       return [
         row.thread_id,
         {
           active: row.active === 1,
           explicit: thread.workKey,
-          key,
+          ...resolveWorkReference(thread),
           processKey,
           urls,
           parent: thread.lineage?.parentThreadId ?? thread.launchedFrom?.threadId,
@@ -113,7 +101,10 @@ export const planWorkKeys = Effect.gen(function* () {
       const thread = threads.get(cursor);
       if (!thread) break;
       if (thread.explicit || thread.processKey) return thread.explicit ?? thread.processKey;
-      key = thread.key ?? unique(thread.urls.flatMap((url) => [...(prKeys.get(url) ?? [])])) ?? key;
+      if (!thread.ambiguous) {
+        key =
+          thread.key ?? unique(thread.urls.flatMap((url) => [...(prKeys.get(url) ?? [])])) ?? key;
+      }
       cursor = thread.parent;
     }
     return key;

@@ -55,6 +55,7 @@ import {
   SIDEBAR_CHAT_NESTING,
   sidebarChatRows,
   sidebarChatFamilies,
+  sidebarWorkstreamRows,
   type SidebarChatRow,
   setSidebarChatFamilyFocus,
   useSidebarChatFamilyFocus,
@@ -209,6 +210,11 @@ import { updateClientSettings, useClientSettings, useSidebarGrouping } from "../
 import { useCopyToClipboard } from "../hooks/useCopyToClipboard";
 import { useLocalStorage } from "../hooks/useLocalStorage";
 import {
+  groupChatWorkstreams,
+  type ChatWorkstream,
+} from "@t3tools/client-runtime/chat-workstreams";
+import { useWorkstreamLabels } from "../state/issues";
+import {
   useEnvironmentIdentities,
   useConnectedEnvironmentIds,
   useEnvironmentMachines,
@@ -285,6 +291,8 @@ import {
   matchesSidebarThreadFilters,
   sidebarSectionsListThread,
   SIDEBAR_FOLDER_PREVIEW_COUNT,
+  SIDEBAR_WORKSTREAMS_KEY,
+  visibleSidebarGrouping,
   sidebarFolderExpansionKeys,
   sidebarMachineFolderKey,
   sidebarMachineProjectFolderKey,
@@ -404,6 +412,7 @@ import {
   SidebarMachineFolderHeader,
   SidebarProjectFolderHeader,
   SidebarUserFolderHeader,
+  SidebarWorkstreamHeader,
   sidebarFolderMoreRowId,
   sidebarMachineNeedsPairing,
   sidebarFolderRowId,
@@ -574,6 +583,7 @@ function routeThreadOnly(
 
 /** Machine folders hold project folders when both are set. */
 interface SidebarThreadGrouping {
+  readonly workstreams?: boolean;
   readonly projects: {
     readonly groups: readonly SidebarProjectSnapshot[];
     // Keeps folders with no active threads, so a project the user filtered to or pinned can start one.
@@ -619,7 +629,16 @@ interface SidebarUserFolder extends SidebarFolderContents {
   readonly entry: ThreadFolderEntry;
 }
 
-type SidebarFolder = SidebarProjectFolder | SidebarMachineFolder | SidebarUserFolder;
+interface SidebarWorkstreamFolder extends SidebarFolderContents {
+  readonly kind: "workstream";
+  readonly stream: ChatWorkstream;
+}
+
+type SidebarFolder =
+  | SidebarProjectFolder
+  | SidebarMachineFolder
+  | SidebarUserFolder
+  | SidebarWorkstreamFolder;
 
 type SidebarFolderState = Pick<SidebarFolderContents, "key" | "expansionKeys" | "collapsed">;
 
@@ -700,9 +719,9 @@ export function useSidebarThreads(input: {
     return result.rows.map((row) => row.thread);
   };
   // Every chat in display order with its family's root, so a folder caps whole families.
-  const chatFamilies = (list: readonly EnvironmentThreadShell[]) => {
+  const chatFamilies = (list: readonly EnvironmentThreadShell[], groupUnlisted: boolean) => {
     if (!nestChildChats) return null;
-    const families = sidebarChatFamilies(list, true);
+    const families = sidebarChatFamilies(list, groupUnlisted);
     for (const thread of families.unlisted) unlisted.push(thread);
     const rootOf = new Map<EnvironmentThreadShell, string>();
     let rootKey = "";
@@ -776,7 +795,8 @@ export function useSidebarThreads(input: {
     hiddenTaskThreadKeys,
     optimisticDrop,
     workingShelfEnabled,
-    sortActiveBySend: grouping.projects !== null || grouping.machines !== null,
+    sortActiveBySend:
+      grouping.workstreams === true || grouping.projects !== null || grouping.machines !== null,
     nowMs: input.nowMs,
   });
 
@@ -835,7 +855,7 @@ export function useSidebarThreads(input: {
     settled: allSettledThreads,
   });
   const activeThreads = userFolderSplit.active;
-  const flat = grouping.machines === null && grouping.projects === null;
+  const flat = !grouping.workstreams && grouping.machines === null && grouping.projects === null;
   // Keep the Working shelf as a shortcut when the family also lists a working child.
   const activeList =
     flat && nestChildChats && workingThreads.length > 0
@@ -902,7 +922,7 @@ export function useSidebarThreads(input: {
     expansionKeys: readonly string[],
     threads: readonly EnvironmentThreadShell[],
     expanded: boolean,
-    batch = false,
+    { batch = false, groupUnlisted = true }: { batch?: boolean; groupUnlisted?: boolean } = {},
   ): SidebarFolderContents => {
     if (!expanded) {
       return {
@@ -915,7 +935,7 @@ export function useSidebarThreads(input: {
       };
     }
     const target = targets?.folders?.get(key);
-    const families = chatFamilies(threads);
+    const families = chatFamilies(threads, groupUnlisted);
     const listed = families?.threads ?? threads;
     const preview = capSidebarFolderThreads(
       listed,
@@ -1006,13 +1026,9 @@ export function useSidebarThreads(input: {
   const userFolders = userFolderSplit.folders.map(({ entry, threads }): SidebarUserFolder => {
     const key = sidebarUserFolderKey(entry.key);
     return {
-      ...folderContents(
-        key,
-        [key],
-        threads,
-        resolveProjectExpanded(projectExpandedById, [key]),
-        filtered,
-      ),
+      ...folderContents(key, [key], threads, resolveProjectExpanded(projectExpandedById, [key]), {
+        batch: filtered,
+      }),
       kind: "user",
       entry,
     };
@@ -1024,8 +1040,30 @@ export function useSidebarThreads(input: {
   const folderThreads = folderCandidates.filter(
     (thread) => !userFolderThreadKeys.has(threadShellKey(thread)),
   );
-  const folders: Array<SidebarProjectFolder | SidebarMachineFolder> | null =
-    grouping.machines !== null
+  const { rows, roots } = sidebarWorkstreamRows(
+    grouping.workstreams ? folderThreads : EMPTY_THREADS,
+    nestChildChats,
+  );
+  const { labels, limited } = useWorkstreamLabels(roots);
+  const folders: Array<
+    SidebarProjectFolder | SidebarMachineFolder | SidebarWorkstreamFolder
+  > | null = grouping.workstreams
+    ? groupChatWorkstreams(rows, labels).map((stream): SidebarWorkstreamFolder => {
+        const key = "workstream:" + stream.key;
+        return {
+          kind: "workstream",
+          stream,
+          ...folderContents(
+            key,
+            [key],
+            stream.threads,
+            resolveProjectExpanded(projectExpandedById, [key]),
+            // Even a child without a listed parent has a home in a workstream.
+            { groupUnlisted: false },
+          ),
+        };
+      })
+    : grouping.machines !== null
       ? grouping.projects !== null
         ? groupSidebarThreadsByMachineAndProject({
             machines: grouping.machines.machines,
@@ -1056,7 +1094,7 @@ export function useSidebarThreads(input: {
         : null;
   // Every folder in list order, machine folders before the project folders they hold.
   const folderList =
-    folders?.flatMap((folder) =>
+    folders?.flatMap<SidebarFolder>((folder) =>
       folder.kind === "machine" ? [folder, ...folder.projects] : [folder],
     ) ?? null;
   const visibleUnlisted = unlistedExpanded
@@ -1072,7 +1110,11 @@ export function useSidebarThreads(input: {
   // Project folders inside closed machine folders count too, so "all" means all.
   const allProjectFolders: readonly SidebarFolderState[] =
     folders?.flatMap((folder) =>
-      folder.kind === "project" ? [folder] : folder.projectFolderStates,
+      folder.kind === "project"
+        ? [folder]
+        : folder.kind === "machine"
+          ? folder.projectFolderStates
+          : [],
     ) ?? [];
   // A working thread keeps its row in its folder; its Working shelf row is a copy.
   const workingCopyKeys = new Set(
@@ -1168,6 +1210,7 @@ export function useSidebarThreads(input: {
     toggleWorkingShelf: () => setWorkingShelfExpanded((value) => !value),
     folders,
     folderList,
+    workstreamLabelsLimited: limited,
     /** With `siblings`, every folder beside this one follows it, as Alt-click does in a file tree. */
     toggleFolder: (key: string, siblings = false) => {
       const folder = allFolderList.find((candidate) => candidate.key === key);
@@ -1197,7 +1240,7 @@ export function useSidebarThreads(input: {
         [
           ...userFolders.flatMap((folder) => folder.expansionKeys),
           ...(folders ?? []).flatMap((folder) =>
-            folder.kind === "machine" ? folder.expansionKeys : [],
+            folder.kind === "project" ? [] : folder.expansionKeys,
           ),
           ...allProjectFolders.flatMap((folder) => folder.expansionKeys),
         ],
@@ -1714,7 +1757,12 @@ export default function Sidebar({
       );
     },
   });
-  const groupBy = useSidebarGrouping();
+  const [workstreams, setWorkstreams] = useLocalStorage(
+    SIDEBAR_WORKSTREAMS_KEY,
+    false,
+    Schema.Boolean,
+  );
+  const groupBy = visibleSidebarGrouping(useSidebarGrouping(), workstreams);
   const machines = useSidebarMachines();
   const folderRowsMultiline = useClientSettings((settings) => settings.boringSidebarMultilineRows);
   const newThreadContext = useHandleNewThread();
@@ -2125,6 +2173,7 @@ export default function Sidebar({
     toggleWorkingShelf,
     folders,
     folderList,
+    workstreamLabelsLimited,
     userFolders,
     toggleFolder,
     allProjectFolders,
@@ -2176,6 +2225,7 @@ export default function Sidebar({
     familyKeys: chatFamilyFocus?.keys ?? null,
     nowMs,
     grouping: {
+      workstreams,
       projects: groupBy.project
         ? {
             groups:
@@ -4776,24 +4826,32 @@ export default function Sidebar({
                     finalFocus={(closeType) => closeType === "keyboard"}
                     render={<TooltipScrollDismissArea holdPositionOnExit />}
                   >
-                    <div className="flex items-center gap-2 px-2.5 pt-2">
-                      <span className="shrink-0 text-xs text-muted-foreground">
-                        {t("Group by")}
-                      </span>
-                      <ToggleGroup
-                        aria-label={t("Group threads")}
-                        className="flex-1 *:flex-1"
-                        value={[groupBy.project ? "project" : "none"]}
-                        onValueChange={(next) => {
-                          // Pressing the chosen item again reports no value; the choice stays.
-                          if (next[0] !== undefined)
-                            updateClientSettings({ sidebarGroupByProject: next[0] === "project" });
-                        }}
-                      >
-                        <Toggle value="none">{t("None")}</Toggle>
-                        <Toggle value="project">{t("Project")}</Toggle>
-                      </ToggleGroup>
-                    </div>
+                    <label className="flex items-center justify-between gap-2 px-2.5 pt-2 text-xs text-muted-foreground">
+                      {t("Group by workstream")}
+                      <Switch size="sm" checked={workstreams} onCheckedChange={setWorkstreams} />
+                    </label>
+                    {!workstreams ? (
+                      <div className="flex items-center gap-2 px-2.5 pt-2">
+                        <span className="shrink-0 text-xs text-muted-foreground">
+                          {t("Group by")}
+                        </span>
+                        <ToggleGroup
+                          aria-label={t("Group threads")}
+                          className="flex-1 *:flex-1"
+                          value={[groupBy.project ? "project" : "none"]}
+                          onValueChange={(next) => {
+                            // Pressing the chosen item again reports no value; the choice stays.
+                            if (next[0] !== undefined)
+                              updateClientSettings({
+                                sidebarGroupByProject: next[0] === "project",
+                              });
+                          }}
+                        >
+                          <Toggle value="none">{t("None")}</Toggle>
+                          <Toggle value="project">{t("Project")}</Toggle>
+                        </ToggleGroup>
+                      </div>
+                    ) : null}
                     <div className="flex items-center justify-between gap-2 px-2.5 pt-2 text-xs text-muted-foreground">
                       <span>{t("Status")}</span>
                       <Select
@@ -4892,7 +4950,7 @@ export default function Sidebar({
                         </div>
                       </fieldset>
                     ) : null}
-                    {offersSidebarMachineGrouping(machines.length, groupBy) ? (
+                    {!workstreams && offersSidebarMachineGrouping(machines.length, groupBy) ? (
                       <label className="flex items-center justify-between gap-2 px-2.5 pt-2 text-xs text-muted-foreground">
                         {t("Group by machine")}
                         <Switch
@@ -5643,6 +5701,16 @@ export default function Sidebar({
                       }
                       if (item.marker === "active-placeholder") pushUserFolders();
                       if (folders !== null && item.marker === "active-placeholder") {
+                        if (workstreamLabelsLimited) {
+                          items.push(
+                            <li
+                              key="workstream-limit"
+                              className="list-none px-(--sidebar-row-content-inset) pt-2 text-xs text-sidebar-muted-foreground"
+                            >
+                              {t("Checking labels for up to 32 issues.")}
+                            </li>,
+                          );
+                        }
                         const pushProjectFolder = (folder: SidebarProjectFolder) => {
                           items.push(
                             <SidebarProjectFolderHeader
@@ -5670,6 +5738,23 @@ export default function Sidebar({
                           pushFolderMoreRow(folder, folder.member !== null);
                         };
                         for (const folder of folders) {
+                          if (folder.kind === "workstream") {
+                            items.push(
+                              <SidebarWorkstreamHeader
+                                key={folder.key}
+                                stream={folder.stream}
+                                folderKey={folder.key}
+                                collapsed={folder.collapsed}
+                                hiddenThreads={folder.hiddenThreads}
+                                onToggle={toggleFolder}
+                              />,
+                            );
+                            for (const thread of folder.threads) {
+                              items.push(renderThreadRow(thread, "active", folder));
+                            }
+                            pushFolderMoreRow(folder, false);
+                            continue;
+                          }
                           if (folder.kind === "project") {
                             pushProjectFolder(folder);
                             continue;

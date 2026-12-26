@@ -10,6 +10,7 @@ import type {
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
   isOrchestrationV2WorkActive,
+  launchWork,
   latestProviderTurnForAttempt,
   type OrchestrationV2Actor,
   type OrchestrationV2AppThread,
@@ -79,6 +80,7 @@ export function makeSubagentChildThread(input: {
   } = input.parentThread;
   return {
     ...inherited,
+    ...launchWork({ title: input.title }, inherited),
     createdBy: input.createdBy,
     creationSource: input.creationSource,
     id: input.childThreadId,

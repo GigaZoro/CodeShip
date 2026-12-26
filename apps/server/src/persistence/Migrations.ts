@@ -249,6 +249,7 @@ import CodeShipMigration0108 from "./CodeShipMigrations/108_CommandShell.ts";
 import CodeShipMigration0109 from "./CodeShipMigrations/109_CommandSlotRefusals.ts";
 import CodeShipMigration0110 from "./CodeShipMigrations/110_CaptureAuditIndexes.ts";
 import CodeShipMigration0111 from "./CodeShipMigrations/111_ScheduledTaskIntent.ts";
+import CodeShipMigration0112 from "./CodeShipMigrations/112_RefreshThreadWorkIdentity.ts";
 
 const migrationEntries = [
   [1, "OrchestrationEvents", Migration0001],
@@ -485,6 +486,7 @@ const codeShipMigrationEntries = [
   [109, "CommandSlotRefusals", CodeShipMigration0109],
   [110, "CaptureAuditIndexes", CodeShipMigration0110],
   [111, "ScheduledTaskIntent", CodeShipMigration0111],
+  [112, "RefreshThreadWorkIdentity", CodeShipMigration0112],
 ] as const;
 
 export const codeShipMigrationManifest = codeShipMigrationEntries.map(
