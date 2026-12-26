@@ -1,11 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- A read-only local CLI also works when the daemon has stopped.
 import * as NodeCrypto from "node:crypto";
 import * as NodeSqlite from "node:sqlite";
-import * as Schema from "effect/Schema";
-import { printJson } from "../cli/thread.ts";
-import * as Effect from "effect/Effect";
-import { Command, Flag, GlobalFlag } from "effect/cli";
-import { authLocationFlags, resolveCliAuthConfig } from "../cli/config.ts";
 import { classifyEffortRefusal } from "../provider/CodexEffortRefusal.ts";
 import { exportFailure } from "./failureExport.ts";
 import type { FailureCauseKey } from "./causeKey.ts";
@@ -222,32 +217,8 @@ function readReceiptPage(db: NodeSqlite.DatabaseSync, after: number) {
   };
 }
 
-class ReceiptReadError extends Schema.TaggedError<ReceiptReadError>()("ReceiptReadError", {}) {
-  override get message() {
-    return "Could not read the local failure ledger. Check the cursor and database version.";
-  }
+/** Reads one page from the ledger file, which a running or stopped server may own. */
+export function readReceipts(dbPath: string, after: number) {
+  using db = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true, timeout: 5000 });
+  return receiptPage(db, after);
 }
-
-export const failureReceiptsCommand = Command.make("failure-receipts", {
-  ...authLocationFlags,
-  after: Flag.Int("after").pipe(Flag.withDefault(0)),
-}).pipe(
-  Command.withDescription(
-    "Read one bounded, redacted failure ledger page after a confirmed sequence number.",
-  ),
-  Command.withHandler(
-    Effect.fn("cli.failureReceipts")(function* (flags) {
-      const config = yield* resolveCliAuthConfig(flags, yield* GlobalFlag.LogLevel, {
-        quietLogs: true,
-      });
-      const page = yield* Effect.try({
-        try: () => {
-          using db = new NodeSqlite.DatabaseSync(config.dbPath, { readOnly: true, timeout: 5000 });
-          return receiptPage(db, flags.after);
-        },
-        catch: () => new ReceiptReadError({}),
-      });
-      yield* printJson(page);
-    }),
-  ),
-);
