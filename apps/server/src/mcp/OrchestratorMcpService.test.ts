@@ -6959,11 +6959,17 @@ describe("OrchestratorMcpService provider resolution", () => {
   );
 
   it.live.each([
-    { name: "parent instance", parentEnabled: true, model: "gpt-5.4" },
-    { name: "alternate instance", parentEnabled: false, model: "gpt-5.5" },
+    { name: "parent instance", parentEnabled: true, model: "gpt-5.4", clipped: false },
+    { name: "alternate instance", parentEnabled: false, model: "gpt-5.5", clipped: false },
+    {
+      name: "unkeyed parent with a clipped title",
+      parentEnabled: true,
+      model: "gpt-5.4",
+      clipped: true,
+    },
   ])(
     "replays accepted creation on the $name without authorizing new disabled work",
-    ({ parentEnabled, model }) =>
+    ({ parentEnabled, model, clipped }) =>
       Effect.scoped(
         Effect.gen(function* () {
           const altInstanceId = ProviderInstanceId.make("codex-alt");
@@ -7065,8 +7071,13 @@ describe("OrchestratorMcpService provider resolution", () => {
               commandId: CommandId.make("parent:create"),
               threadId: parentThreadId,
               projectId,
-              title: "MCP parent",
-              workKey: "AB#9452",
+              // A new root created after the backfill must give its children the same identity.
+              title: clipped
+                ? "MCP parent"
+                : parentEnabled
+                  ? "MCP parent AB#99"
+                  : "MCP parent AB#9452",
+              ...(parentEnabled && !clipped ? { workKey: "AB#9452" } : {}),
               kind: "brainstorm",
               round: 3,
               modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
@@ -7087,7 +7098,12 @@ describe("OrchestratorMcpService provider resolution", () => {
               dispatchMode: { type: "start_immediately" },
             });
             const request = {
-              threads: [{ target: { driverKind: driver, model } }],
+              threads: [
+                {
+                  target: { driverKind: driver, model },
+                  ...(clipped ? { title: `${"a".repeat(70)} AB#14136 details` } : {}),
+                },
+              ],
               clientRequestId: "create-retry",
               kind: "slice" as const,
             };
@@ -7122,7 +7138,8 @@ describe("OrchestratorMcpService provider resolution", () => {
             const started = yield* service.createThreads(scope, withPrompt);
             assert.equal(started.threads[0]?.threadId, child.threadId);
             const before = yield* orchestrator.getThreadProjection(child.threadId);
-            assert.equal(before.thread.workKey, "AB#9452");
+            if (clipped) assert.match(before.thread.title, /AB#141\.\.\.$/);
+            assert.equal(before.thread.workKey, clipped ? undefined : "AB#9452");
             assert.equal(before.thread.kind, "slice");
             assert.isUndefined(before.thread.round);
             assert.deepEqual(before.runs[0]?.modelSelection, selection);

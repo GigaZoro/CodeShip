@@ -3,13 +3,18 @@ import { expect } from "e2e";
 import * as Effect from "effect/Effect";
 
 import { T3_HOME } from "../e2e.config.ts";
-import { rpcClient, runPromise, test, WEB } from "./t3.ts";
+import { rpcClient, runPromise, test, uuid, WEB } from "./t3.ts";
 
 test(
   "Settling the last chat hides its folder but keeps its history searchable",
   WEB,
   async ({ t3, app, screen, browser }) => {
     const project = await t3.project("Workspace");
+    const latency = await t3.thread({
+      project,
+      title: "Check startup latency AB#14136",
+      messages: ["Compare startup timing"],
+    });
     const active = await t3.thread({
       project,
       title: "Release checklist",
@@ -28,6 +33,25 @@ test(
     await runPromise(
       Effect.gen(function* () {
         const client = yield* rpcClient(T3_HOME, app.baseUrl ?? "");
+        const { thread } = yield* client["orchestration.getThreadProjection"]({
+          threadId: ThreadId.make(latency.threadId),
+        });
+        expect(thread.workKey).toBe("AB#14136");
+        yield* client["orchestration.dispatchCommand"]({
+          type: "thread.create",
+          commandId: CommandId.make(yield* uuid),
+          threadId: ThreadId.make(yield* uuid),
+          projectId: thread.projectId,
+          title: "Weekly report",
+          workKey: "process:weekly",
+          createdBy: "user",
+          creationSource: "web",
+          modelSelection: thread.modelSelection,
+          runtimeMode: thread.runtimeMode,
+          interactionMode: thread.interactionMode,
+          branch: null,
+          worktreePath: null,
+        });
         for (const [thread, folder] of [
           [active, "Landing"],
           [done, "Delivery speed"],
@@ -54,6 +78,27 @@ test(
     await expect(screen.getByText("Landing", { exact: true })).toBeVisible({ timeout: 60_000 });
     await app.screenshot("active-folders");
     await expect(screen.getByText("Delivery speed", { exact: true })).not.toBeVisible();
+    const filter = screen.getByRole("combobox", /^Filter (and group threads|threads by project)/);
+    const toggleStreams = async () => {
+      await filter.tap();
+      await screen.getByRole("switch", "Group by workstream").tap();
+      await browser.keyboard.press("Escape");
+    };
+    await toggleStreams();
+    const scheduled = screen.getByRole("button", /^Scheduled work/);
+    await expect(scheduled).toBeVisible();
+    const stream = screen.getByRole("button", /^Unclassified/);
+    const row = screen.getByRole("button", /^Check startup latency/);
+    await expect(row).toBeVisible();
+    await stream.tap();
+    await expect(row).not.toBeVisible();
+    await expect(screen.getByRole("button", /^Weekly report/)).toBeVisible();
+    await expect(screen.getByText("Landing", { exact: true })).toBeVisible();
+    await app.screenshot("active-workstreams");
+    await toggleStreams();
+    await expect(stream).not.toBeVisible();
+    await expect(scheduled).not.toBeVisible();
+    await expect(row).toBeVisible();
     await screen.getByRole("button", "Settled 2").tap();
     const otherRow = screen.getByRole("button", "Earlier release", { exact: false });
     await expect(otherRow).toBeVisible();
@@ -66,7 +111,6 @@ test(
       screen.getByRole("button", "Previous latency check", { exact: false }),
     ).toBeVisible();
     await app.screenshot("settled-history");
-    const filter = screen.getByRole("combobox", /^Filter (and group threads|threads by project)/);
     const manage = screen.getByRole("combobox", "Manage folders");
     await filter.tap();
     await manage.tap();

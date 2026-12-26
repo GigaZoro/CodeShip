@@ -186,7 +186,7 @@ it("starts a subagent child without its parent's linked issues and pull requests
     activeProviderThreadId: null,
     providerInstanceId: childProviderInstanceId,
     modelSelection: childModelSelection,
-    title: "Child",
+    title: "Child AB#31",
     now: childCreatedAt,
     createdBy: "agent",
     creationSource: "mcp",
@@ -194,6 +194,7 @@ it("starts a subagent child without its parent's linked issues and pull requests
 
   // Absent, as on any thread that never linked an issue.
   assert.notProperty(childThread, "issues");
+  assert.equal(childThread.workKey, "AB#31");
   assert.deepEqual(childThread.pullRequests, []);
 });
 

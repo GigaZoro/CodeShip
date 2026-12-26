@@ -136,6 +136,12 @@ export function sidebarChatFamilies(
   return { listed, unlisted };
 }
 
+export function sidebarWorkstreamRows(threads: readonly EnvironmentThreadShell[], nest: boolean) {
+  if (!nest) return { rows: threads.map((thread) => ({ thread, depth: 0 })), roots: threads };
+  const { listed } = sidebarChatFamilies(threads, false);
+  return { rows: listed, roots: listed.filter((row) => row.depth === 0).map((row) => row.thread) };
+}
+
 export function sidebarChatRows(
   threads: readonly EnvironmentThreadShell[],
   options: {

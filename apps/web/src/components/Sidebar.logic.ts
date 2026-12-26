@@ -1019,6 +1019,13 @@ export function isSidebarNestedLinkClick(target: EventTarget | null): boolean {
   return nodeClosest(parent, "a[href]") !== null;
 }
 
+export const SIDEBAR_WORKSTREAMS_KEY = "t3code:sidebar-workstreams";
+
+/** Workstreams temporarily replace the saved folders, including for the New thread shortcut. */
+export function visibleSidebarGrouping(saved: SidebarGrouping, workstreams: boolean) {
+  return workstreams ? { project: false, machine: false } : saved;
+}
+
 /** Project folders already show where a new thread lands. Elsewhere the "New thread in" picker opens unless exactly one project is open, or there are none. */
 export function newThreadAsksForProject(
   grouping: SidebarGrouping,
