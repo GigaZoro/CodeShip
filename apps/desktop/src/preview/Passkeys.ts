@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 
 import { PASSKEY_CREATE_CHANNEL, PASSKEY_GET_CHANNEL } from "./GuestProtocol.ts";
+import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
 import type { PasskeyBackend, PasskeyCeremonyContext } from "./PasskeyBackend.ts";
 import { macPasskeyBackend } from "./PasskeyBackendMac.ts";
 import type { PasskeyCeremonyResult } from "./PasskeyBridge.ts";
@@ -59,8 +60,11 @@ const accountLabel = (account: Electron.WebAuthnAccount) =>
     ? `${account.displayName} (${account.name})`
     : (account.name ?? account.displayName ?? t("Unnamed passkey"));
 
+const pageOf = (frame: WebFrameMain | null) =>
+  frame ? electronWebContents.fromFrame(frame) : undefined;
+
 const ownerWindow = (frame: WebFrameMain | null) => {
-  const contents = frame ? electronWebContents.fromFrame(frame) : undefined;
+  const contents = pageOf(frame);
   const owner = contents?.hostWebContents ?? contents;
   return owner ? BrowserWindow.fromWebContents(owner) : null;
 };
@@ -120,6 +124,7 @@ const backendFor = (platform: NodeJS.Platform): PasskeyBackend | undefined =>
 const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
   const fileSystem = yield* FileSystem.FileSystem;
+  const browserHost = yield* DesktopBrowserHost.DesktopBrowserHost;
 
   const metadata =
     environment.platform === "darwin" && environment.isPackaged
@@ -149,6 +154,12 @@ const make = Effect.gen(function* () {
       if (sessionsWithHandlers.has(session)) return;
       sessionsWithHandlers.add(session);
       session.on("select-webauthn-account", (_event, details, callback) => {
+        const page = pageOf(details.frame);
+        // Picking an account, or the Touch ID prompt after it, would interrupt the person.
+        if (page && browserHost.agentLedPage(page)) {
+          callback();
+          return;
+        }
         // The request stays pending until the callback runs, so it must run once.
         void chooseAccount(details).then(
           (credentialId) => callback(credentialId),
@@ -172,6 +183,8 @@ const make = Effect.gen(function* () {
         if (!isTrustworthyOrigin(origin) || ceremonyPending || !guest.isFocused()) {
           return notAllowed;
         }
+        // An agent's press leaves the guest focused too, and Touch ID would interrupt the person.
+        if (browserHost.agentLedPage(guest)) return notAllowed;
         if (typeof publicKey !== "object" || publicKey === null) {
           return { success: false, error: "TypeError" };
         }

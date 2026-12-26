@@ -71,6 +71,7 @@ import {
   PREVIEW_PICTURE_IN_PICTURE_FRAME_CHANNEL,
 } from "../ipc/channels.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
+import { interceptPageDialogs } from "./PageDialogs.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 import * as BrowserSession from "./BrowserSession.ts";
 import {
@@ -1201,6 +1202,19 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     return { kind: "Success", url, title };
   };
 
+  const holdPageDialogs = (contents: Electron.WebContents) => {
+    const held = interceptPageDialogs(contents, {
+      opened: (dialog) => browserHost.pageDialogOpened(contents, dialog),
+      closed: () => browserHost.pageDialogClosed(contents),
+    });
+    if (held) return;
+    runFork(
+      Effect.logWarning("Electron's page dialogs cannot be held back; agents' pages show them.", {
+        webContentsId: contents.id,
+      }),
+    );
+  };
+
   const showQuietPopups = (parent: BrowserWindow) => {
     for (const popup of quietPopups) {
       // The window it waited behind can have been replaced meanwhile.
@@ -1555,6 +1569,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     };
     // Chromium navigates the outermost WebContents (the host app) on thumb buttons, even from guest iframes.
     const beforeMouse = (event: Electron.Event, mouse: Electron.MouseInputEvent): void => {
+      // The page itself reports nothing while a dialog holds it.
+      if (mouse.type === "mouseDown") browserHost.pressedBehindDialog(wc);
       // Electron reports thumb buttons as "back" and "forward", which its typings omit.
       const button: string | undefined = mouse.button;
       if (button !== "back" && button !== "forward") return;
@@ -1613,6 +1629,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     ): void => {
       const quiet = options.show === false;
       browserHost.claimGuest(window.webContents, quiet ? "agent" : "person");
+      holdPageDialogs(window.webContents);
       if (quiet) openQuietly(window);
       window.webContents.setIgnoreMenuShortcuts(true);
       window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -2186,6 +2203,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     firstUrl?: string,
   ) {
     if (firstUrl) firstUrls.set(wc, firstUrl);
+    holdPageDialogs(wc);
     yield* rendererHistory.register(wc, { surface: "preview" });
     const webContentsId = wc.id;
     wc.once("destroyed", () => {

@@ -25,6 +25,8 @@ export interface CdpRelayTarget {
 export interface CdpRelayConnection {
   readonly receive: (raw: string) => void;
   readonly event: (method: string, params: unknown, sessionId: string | undefined) => void;
+  /** Whether the client asked for the page; until then it hears none of its events. */
+  readonly attached: () => boolean;
 }
 
 interface CdpCommand {
@@ -327,5 +329,6 @@ export function createCdpRelayConnection(
       for (const [id, kind] of sessions)
         if (kind === "page") send({ method, params, sessionId: id });
     },
+    attached: () => attached,
   };
 }
