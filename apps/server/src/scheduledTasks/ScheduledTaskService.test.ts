@@ -2022,6 +2022,7 @@ interface ChatRuns {
   >;
   /** The places in `statuses` of the runs that only compact the chat. */
   readonly compactions?: ReadonlyArray<number>;
+  readonly refusedAtIndex?: number;
   /** The provider still works in the background on something a turn started. */
   readonly background?: true;
   readonly continuationPending: boolean;
@@ -2132,6 +2133,7 @@ const withRunConditions = <A, E>(
                   statuses,
                   requests = [],
                   compactions = [],
+                  refusedAtIndex,
                   background,
                   deleted,
                   quiet,
@@ -2202,7 +2204,10 @@ const withRunConditions = <A, E>(
                     ordinal: index + 1,
                     status,
                     // "cancelled" here is a queued run nobody needs any more.
-                    startedAt: status === "queued" || status === "cancelled" ? null : now,
+                    startedAt:
+                      status === "queued" || status === "cancelled" || index === refusedAtIndex
+                        ? null
+                        : now,
                     userMessageId: `message:chat:${index}`,
                     demandId: demandAt(index),
                     ...(requests[index] === "resume"
@@ -3006,6 +3011,14 @@ it.effect.each([
     name: "was interrupted and goes on because a person asked it to",
     statuses: ["interrupted", "running"],
     requests: ["task", "person"],
+    continuationPending: false,
+    skips: true,
+  },
+  {
+    name: "had a refused wake and goes on because a person asked it to",
+    statuses: ["completed", "failed", "running"],
+    requests: ["task", "task", "person"],
+    refusedAtIndex: 1,
     continuationPending: false,
     skips: true,
   },

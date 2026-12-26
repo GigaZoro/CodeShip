@@ -24,7 +24,7 @@ import {
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { backgroundWorkHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
-import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
+import { runRanAfter, runStartedOrFailed } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { derive } from "./IdAllocator.ts";
@@ -287,7 +287,7 @@ export function delegatedTaskReportRuns(
     .filter(
       (candidate) =>
         candidate.id !== run.id &&
-        candidate.startedAt !== null &&
+        runStartedOrFailed(candidate) &&
         candidate.status !== "rolled_back" &&
         !monitorRuns.has(candidate.id) &&
         runRanAfter(run, candidate),
@@ -494,7 +494,7 @@ export function delegatedTaskProgress(projection: {
   const awaitsUserRun = workRuns.some((run) => held(run) && userRunIds.has(run.id));
   const children = delegatedWorkPending(projection);
   const resultRun = workRuns
-    .filter((run) => terminal(run.status) && (run.startedAt !== null || run.ordinal === 1))
+    .filter((run) => terminal(run.status) && (runStartedOrFailed(run) || run.ordinal === 1))
     .toSorted((a, b) => (runRanAfter(a, b) ? -1 : runRanAfter(b, a) ? 1 : 0))[0];
   return {
     state:

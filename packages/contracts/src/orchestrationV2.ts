@@ -1316,6 +1316,8 @@ export const OrchestrationV2Run = Schema.Struct({
   contextHandoffId: Schema.NullOr(ContextHandoffId),
   automaticContinuationOfRunId: Schema.optional(RunId),
   restartContinuationOfRunId: Schema.optional(RunId),
+  /** A restart cut a running prompt before any attempt recorded a provider turn. */
+  restartDeliveryUnconfirmed: Schema.optional(Schema.Literal(true)),
   manualContinuationOfRunId: Schema.optional(RunId),
   usageLimitContinuationOfRunId: Schema.optional(RunId),
   /** True when a recovery caller (server worker or external recovery agent) started this run. */
@@ -1333,6 +1335,8 @@ export const OrchestrationV2Run = Schema.Struct({
   ),
   delegatedCompletion: Schema.optional(OrchestrationV2DelegatedCompletionCohort),
   workspacePreparation: Schema.optional(OrchestrationV2ThreadLaunchWorkspaceStrategy),
+  /** Setup finished even if a provider later refused the prompt and the thread changed folders. */
+  worktreePrepared: Schema.optional(Schema.Literal(true)),
   /** Starts a new provider conversation; earlier runs stay visible but never reach the provider. */
   freshContext: Schema.optional(Schema.Boolean),
   memoryAdmission: Schema.optional(OrchestrationV2RunMemoryAdmission),

@@ -491,7 +491,7 @@ function causedBy(error: unknown, matches: (cause: object) => boolean): boolean 
  * The provider refused the start before the prompt reached it, by its own report. A Claude query
  * that ends before the turn attaches (such as a rejected resume point) never received it either.
  */
-const refusedBeforePrompt = (error: unknown): boolean =>
+export const refusedBeforePrompt = (error: unknown): boolean =>
   causedBy(
     error,
     (cause) =>
@@ -4885,8 +4885,9 @@ export const layer: Layer.Layer<
           createdAt: activeProviderThread.createdAt,
           updatedAt: now,
         };
+        const { restartDeliveryUnconfirmed: _unconfirmed, ...startingRun } = activeRun;
         const runningRun: OrchestrationV2Run = {
-          ...activeRun,
+          ...startingRun,
           providerThreadId: runningProviderThread.id,
           status: "running",
           startedAt: activeRun.startedAt ?? now,
@@ -5396,6 +5397,9 @@ export const layer: Layer.Layer<
         session,
         prepareTurn,
         run: runningRun,
+        previousStartedAt: activeRun.startedAt,
+        previousRestartDeliveryUnconfirmed: activeRun.restartDeliveryUnconfirmed,
+        isPrePromptStartFailure: refusedBeforePrompt,
         rootNode: runningRootNode,
         checkpointScope,
         providerThread: runningProviderThread,
@@ -5590,6 +5594,8 @@ export const layer: Layer.Layer<
             providerSessionId,
             session,
             run,
+            previousStartedAt: run.startedAt,
+            isPrePromptStartFailure: refusedBeforePrompt,
             rootNode,
             checkpointScope,
             providerThread,

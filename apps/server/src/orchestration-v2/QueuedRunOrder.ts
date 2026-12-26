@@ -4,6 +4,13 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 
+/** A restart can retain a run's start time for background work without proving delivery. */
+export function hasConfirmedProviderStart(
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "startedAt" | "restartDeliveryUnconfirmed">>,
+): boolean {
+  return runs.some((run) => run.startedAt !== null && run.restartDeliveryUnconfirmed !== true);
+}
+
 export function isAutomaticCompletionRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
   run: OrchestrationV2Run,

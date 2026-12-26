@@ -169,6 +169,11 @@ export function threadErrorSummary(
   };
 }
 
+/** A refused prompt has a failure to report even when no provider turn started. */
+export function runStartedOrFailed(run: Pick<OrchestrationV2Run, "startedAt" | "status">): boolean {
+  return run.startedAt !== null || run.status === "failed";
+}
+
 export function latestExecutedRun(
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): OrchestrationV2Run | null {
@@ -179,6 +184,15 @@ export function latestExecutedRun(
     if (latest === null || runRanAfter(run, latest)) latest = run;
   }
   return latest;
+}
+
+/** Older runs only recorded a provider start as evidence that worktree setup succeeded. */
+export function worktreePreparationIncomplete(run: OrchestrationV2Run): boolean {
+  return (
+    run.workspacePreparation?.type === "worktree" &&
+    run.worktreePrepared !== true &&
+    run.startedAt === null
+  );
 }
 
 /**
@@ -196,8 +210,7 @@ export function orchestrationV2WorktreePending(
     (latest?.status === "preparing" ||
       latest?.status === "failed" ||
       latest?.status === "interrupted") &&
-    latest.startedAt === null &&
-    latest.workspacePreparation?.type === "worktree"
+    worktreePreparationIncomplete(latest)
   );
 }
 
