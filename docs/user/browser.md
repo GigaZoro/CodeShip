@@ -28,4 +28,6 @@ Agents can open tabs, navigate, click, type, inspect accessibility snapshots, an
 
 - Toggle **Settings → Browser → Agent browser access** (per environment or project override; takes effect when the next agent session starts).
 - **Floating preview**: By default, agent-opened tabs float over chat (**Settings → Browser → Auto-show floating preview**). Turn this off to open them in the right panel instead.
+- **Quiet by default**: On desktop, tabs an agent opens start muted (unmute one from its tab menu), and files the agent downloads stay out of your Downloads folder. A download you start yourself in the page is saved there and shown in your file manager. A click of yours within a few seconds of the agent's input counts as the agent's, so take control and wait a moment before you download something. A download the agent has no way to receive is cancelled instead of asking you where to save it.
+- **Pop-ups**: On desktop, a window the agent's page opens waits, silent, until T3.CodeShip is in front, and then appears without taking the focus. Click it to use it, for example to finish signing in.
 - **Take control**: Click **Take control** before interacting with an agent's tab, and release control when you want the agent to resume.

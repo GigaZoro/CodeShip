@@ -7,6 +7,7 @@ import {
   type DesktopPreviewBridge,
   type PreviewSessionSnapshot,
 } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { act, fakeTimers, render } from "../../test/render";
@@ -17,6 +18,7 @@ const mocks = vi.hoisted(() => ({
   createTab: vi.fn<DesktopPreviewBridge["createTab"]>(),
   closeTab: vi.fn<DesktopPreviewBridge["closeTab"]>(),
   registerWebview: vi.fn<DesktopPreviewBridge["registerWebview"]>(),
+  setShown: vi.fn<DesktopPreviewBridge["setShown"]>(),
   getPreviewConfig: vi.fn<DesktopPreviewBridge["getPreviewConfig"]>(),
 }));
 
@@ -35,6 +37,12 @@ vi.mock(import("~/localApi"), async (original) => {
   };
 });
 
+// This window's own server, whose tabs it renders itself.
+vi.mock(import("~/state/primaryEnvironment"), async (original) => ({
+  ...(await original()),
+  primaryEnvironmentIdAtom: Atom.make(EnvironmentId.make("host-webview-order")) as never,
+}));
+
 // The Electron desktop bridge; a browser has none.
 vi.mock(import("~/components/preview/previewBridge"), async (original) => ({
   ...(await original()),
@@ -42,6 +50,7 @@ vi.mock(import("~/components/preview/previewBridge"), async (original) => ({
     createTab: mocks.createTab,
     closeTab: mocks.closeTab,
     registerWebview: mocks.registerWebview,
+    setShown: mocks.setShown,
     getPreviewConfig: mocks.getPreviewConfig,
     onStateChange: () => () => {},
   } as never,
@@ -81,6 +90,7 @@ function setup(): Disposable {
   mocks.createTab.mockReset().mockResolvedValue(undefined);
   mocks.closeTab.mockReset().mockResolvedValue(undefined);
   mocks.registerWebview.mockReset().mockResolvedValue(undefined);
+  mocks.setShown.mockReset().mockResolvedValue(undefined);
   mocks.getPreviewConfig.mockReset().mockResolvedValue({
     partition: "persist:t3-preview-default",
     webPreferences: "contextIsolation=yes",
@@ -161,4 +171,83 @@ describe("ElectronBrowserHost", () => {
     expect(after).toHaveLength(2);
     expect(after.every((node, index) => node.isSameNode(before[index]!))).toBe(true);
   });
+
+  it("tells the desktop app which tabs an agent opened", async () => {
+    using _state = setup();
+    reconcilePreviewServerSessions(threadRef, {
+      sessions: [
+        { ...snapshot("tab_person", "2026-01-01T00:00:01.000Z"), runtime: "server" },
+        {
+          ...snapshot("tab_agent", "2026-01-01T00:00:02.000Z"),
+          runtime: "server",
+          automationOwner: "agent-1",
+        },
+        {
+          ...snapshot("tab_link", "2026-01-01T00:00:03.000Z"),
+          runtime: "server",
+          agentOpened: true,
+        },
+      ],
+      serverEpoch: "server-a",
+      revision: 1,
+    });
+    await using _screen = await renderHost();
+
+    await vi.waitFor(() => expect(mocks.createTab).toHaveBeenCalledTimes(3));
+    expect(mocks.createTab).toHaveBeenCalledWith(
+      expect.stringContaining("tab_agent"),
+      expect.objectContaining({
+        serverTab: { threadId: threadRef.threadId, tabId: "tab_agent" },
+        agentOpened: true,
+      }),
+    );
+    expect(mocks.createTab).toHaveBeenCalledWith(
+      expect.stringContaining("tab_link"),
+      expect.objectContaining({ agentOpened: true }),
+    );
+    const [, person] = mocks.createTab.mock.calls.find(([id]) => id.includes("tab_person"))!;
+    expect(person?.serverTab).toEqual({ threadId: threadRef.threadId, tabId: "tab_person" });
+    expect(person?.agentOpened).toBeUndefined();
+  });
+
+  it.each(["registered", "created"])(
+    "replaces a tab's webview when it was not %s",
+    async (step) => {
+      using _state = setup();
+      using error = vi.spyOn(console, "error").mockImplementation(() => {});
+      const failing = step === "created" ? mocks.createTab : mocks.registerWebview;
+      failing.mockRejectedValueOnce(new Error("The tab is gone."));
+      reconcilePreviewServerSessions(threadRef, {
+        sessions: [snapshot("tab_1", "2026-01-01T00:00:01.000Z")],
+        serverEpoch: "server-a",
+        revision: 1,
+      });
+      await using screen = await renderHost();
+      const webview = () => screen.container.querySelector("webview")!;
+      // Electron gives its webview element a guest; this browser's has none.
+      const attachGuest = (id: number) =>
+        act(async () => {
+          const element = Object.assign(webview(), { getWebContentsId: () => id });
+          element.dispatchEvent(new Event("did-attach"));
+          await vi.waitFor(() =>
+            expect(mocks.registerWebview).toHaveBeenLastCalledWith(expect.any(String), id),
+          );
+        });
+
+      // The desktop never loads the page of a guest it could not register.
+      const blank = webview();
+      if (step === "registered") await attachGuest(5);
+      await vi.waitFor(() => expect(webview().isSameNode(blank)).toBe(false));
+      expect(error).toHaveBeenCalledWith(
+        "Failed to register the browser tab's webview",
+        expect.any(Error),
+      );
+
+      const replacement = webview();
+      await attachGuest(6);
+      await vi.waitFor(() => expect(mocks.setShown).toHaveBeenCalled());
+      expect(webview().isSameNode(replacement)).toBe(true);
+      expect(failing).toHaveBeenCalledTimes(2);
+    },
+  );
 });
