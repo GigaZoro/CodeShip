@@ -251,13 +251,8 @@ function boundDynamicValue(value: unknown): unknown {
     : truncateDetail(json, MAX_ON_DEMAND_BYTES);
 }
 
-function fitTruncatedTextBlock(
-  source: string,
-  markers: ReadonlyArray<{ readonly type: "image"; readonly mimeType: string }>,
-): string {
-  const envelopeBytes = (text: string) =>
-    Buffer.byteLength(JSON.stringify([{ type: "text", text }, ...markers]), "utf8");
-  if (envelopeBytes(source) <= MAX_ON_DEMAND_BYTES) return source;
+function fitTruncatedJsonText(source: string, serializedBytes: (text: string) => number): string {
+  if (serializedBytes(source) <= MAX_ON_DEMAND_BYTES) return source;
   // JSON escaping can expand quotes or control chars, so binary-search a raw UTF-8 budget.
   let low = TRUNCATION_MARKER_BYTES;
   let high = Math.min(MAX_ON_DEMAND_BYTES, Buffer.byteLength(source, "utf8")) - 1;
@@ -265,7 +260,7 @@ function fitTruncatedTextBlock(
   while (low <= high) {
     const mid = Math.floor((low + high) / 2);
     const candidate = truncateDetail(source, mid) ?? "";
-    if (envelopeBytes(candidate) <= MAX_ON_DEMAND_BYTES) {
+    if (serializedBytes(candidate) <= MAX_ON_DEMAND_BYTES) {
       best = candidate;
       low = mid + 1;
     } else {
@@ -276,11 +271,21 @@ function fitTruncatedTextBlock(
 }
 
 function boundOmittedToolResult(omitted: unknown, bounded: unknown): unknown {
-  if (typeof bounded !== "string" || typeof omitted === "string") return bounded;
-  const images = toolOutputImages(omitted);
-  if (images.length === 0) return bounded;
+  if (bounded === omitted || typeof bounded !== "string") return bounded;
+  const images = typeof omitted === "string" ? [] : toolOutputImages(omitted);
+  if (images.length === 0) {
+    return fitTruncatedJsonText(bounded, (text) => Buffer.byteLength(JSON.stringify(text), "utf8"));
+  }
   const markers = images.map((image) => ({ type: "image" as const, mimeType: image.mimeType }));
-  return [{ type: "text", text: fitTruncatedTextBlock(bounded, markers) }, ...markers];
+  return [
+    {
+      type: "text",
+      text: fitTruncatedJsonText(bounded, (text) =>
+        Buffer.byteLength(JSON.stringify([{ type: "text", text }, ...markers]), "utf8"),
+      ),
+    },
+    ...markers,
+  ];
 }
 
 /** Preserve ordered image markers in truncated output so clients can load images by index. */

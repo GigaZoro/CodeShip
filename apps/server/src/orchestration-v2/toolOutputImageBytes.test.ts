@@ -451,5 +451,29 @@ describe("stripUnservedToolOutputImageBytes", () => {
     expect(JSON.stringify(escapedPass1)).not.toContain(primaryBase64);
     expect(turnItemDetailResult(escapedPass1)).toEqual(escapedDetailBefore);
     expect(turnItemDetailResult(escapedPass2)).toEqual(escapedDetailBefore);
+
+    // Markerless quote-heavy oversized MCP App results (both structured and raw string) must stay
+    // within MAX_ON_DEMAND_BYTES after JSON serialization so storage never balloons.
+    for (const markerlessResult of [
+      { content: [{ type: "text", text: '"'.repeat(131_053) }] },
+      '"'.repeat(300_000),
+      "\u0000".repeat(300_000),
+    ]) {
+      const markerless = toolItem(
+        { [MCP_APP_OUTPUT_KEY]: app, result: markerlessResult },
+        "charts.render",
+      );
+      const detailBefore = turnItemDetailResult(markerless);
+      const pass1 = stripUnservedToolOutputImageBytes(markerless);
+      const pass2 = stripUnservedToolOutputImageBytes(pass1);
+      const storedResult = (outputOf(pass1) as { readonly result: unknown }).result;
+      expect(pass1).not.toBe(markerless);
+      expect(pass2).toBe(pass1);
+      expect(Buffer.byteLength(JSON.stringify(storedResult), "utf8")).toBeLessThanOrEqual(
+        256 * 1024,
+      );
+      expect(turnItemDetailResult(pass1)).toEqual(detailBefore);
+      expect(turnItemDetailResult(pass2)).toEqual(detailBefore);
+    }
   });
 });
