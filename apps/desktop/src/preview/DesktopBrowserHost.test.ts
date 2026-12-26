@@ -56,6 +56,24 @@ const command = (
     }),
   );
 };
+/** Subscribes the server's client to the page, whose events it hears from then on. */
+const listenToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
+  host.handleCommandLine(
+    encodeJson({
+      type: "cdp",
+      ...key,
+      message: encodeJson({ id: 0, method: "Target.setAutoAttach", params: {} }),
+    }),
+  );
+/** A dialog that records how it was answered. */
+const pageDialog = () => {
+  const answers: Array<"shown" | "cancelled"> = [];
+  const dialog: DesktopBrowserHost.PageDialog = {
+    show: () => void answers.push("shown"),
+    dismiss: () => void answers.push("cancelled"),
+  };
+  return { answers, dialog };
+};
 
 /** What a relay's end undoes on the page's debugger, as Chrome would for a client that left. */
 const RELAY_RESETS: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
@@ -2183,6 +2201,103 @@ describe("DesktopBrowserHost", () => {
       host.personActed(source);
       expect(host.agentLedPage(source)).toBe(false);
       expect(host.humanStartedDownload(source)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("shows a page's dialog to the person only when the page follows them", () =>
+    Effect.gen(function* () {
+      const host = yield* makeDrawnHost;
+      const agents = makeDebuggee();
+      const persons = makeDebuggee();
+      host.claimGuest(agents.tab.webContents, "agent");
+      host.attach(key, agents.tab);
+      host.claimGuest(persons.tab.webContents, "person");
+      host.attach({ ...key, tabId: "persons" }, persons.tab);
+
+      const asked = pageDialog();
+      host.pageDialogOpened(persons.tab.webContents, asked.dialog);
+      expect(asked.answers).toEqual(["shown"]);
+
+      // No agent is connected to answer it.
+      const unattended = pageDialog();
+      host.pageDialogOpened(agents.tab.webContents, unattended.dialog);
+      expect(unattended.answers).toEqual(["cancelled"]);
+
+      // Connected, but nobody told the agent of the dialog.
+      yield* command(host, 1, "DOM.getDocument");
+      agents.emit("Page.javascriptDialogOpening", { type: "alert" });
+      const unheard = pageDialog();
+      host.pageDialogOpened(agents.tab.webContents, unheard.dialog);
+      expect(unheard.answers).toEqual(["cancelled"]);
+      agents.emit("Page.javascriptDialogClosed", { result: false });
+      yield* listenToPage(host);
+      const unreported = pageDialog();
+      host.pageDialogOpened(agents.tab.webContents, unreported.dialog);
+      expect(unreported.answers).toEqual(["cancelled"]);
+
+      host.personActed(agents.tab.webContents);
+      const takenOver = pageDialog();
+      host.pageDialogOpened(agents.tab.webContents, takenOver.dialog);
+      expect(takenOver.answers).toEqual(["shown"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("leaves a dialog in an agent's page to the agent until it cannot answer", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const host = yield* makeDrawnHost;
+      const debuggee = makeDebuggee();
+      const source = debuggee.tab.webContents;
+      host.claimGuest(source, "agent");
+      host.attach(key, debuggee.tab);
+      yield* listenToPage(host);
+      const open = Effect.gen(function* () {
+        now.mockReturnValue(performance.now() + 60_000);
+        yield* command(host, 1, "Runtime.evaluate");
+        debuggee.emit("Page.javascriptDialogOpening", { type: "confirm" });
+        const held = pageDialog();
+        host.pageDialogOpened(source, held.dialog);
+        expect(held.answers).toEqual([]);
+        return held.answers;
+      });
+
+      // The agent answers it, so nothing is left for anyone else to answer.
+      const answered = yield* open;
+      debuggee.emit("Page.javascriptDialogClosed", { result: true });
+      host.pageDialogClosed(source);
+      host.personActed(source);
+      expect(answered).toEqual([]);
+
+      // The person presses in the page the dialog holds, but the agent's own press shows nothing.
+      const pressed = yield* open;
+      host.pressedBehindDialog(source);
+      expect(pressed).toEqual([]);
+      now.mockReturnValue(performance.now() + 60_000);
+      host.pressedBehindDialog(source);
+      expect(pressed).toEqual(["shown"]);
+      debuggee.emit("Page.javascriptDialogClosed", { result: true });
+
+      // A reload would wait for the answer forever.
+      const reloaded = yield* open;
+      host.personActed(source);
+      expect(reloaded).toEqual(["cancelled"]);
+      debuggee.emit("Page.javascriptDialogClosed", { result: false });
+
+      const released = yield* open;
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      expect(released).toEqual(["cancelled"]);
+
+      // The next client never heard of the dialog that opened before it came.
+      yield* listenToPage(host);
+      const late = pageDialog();
+      host.pageDialogOpened(source, late.dialog);
+      expect(late.answers).toEqual(["cancelled"]);
+      debuggee.emit("Page.javascriptDialogClosed", { result: false });
+
+      const detached = yield* open;
+      host.detach(key);
+      expect(detached).toEqual(["cancelled"]);
     }).pipe(Effect.scoped),
   );
 

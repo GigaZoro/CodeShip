@@ -311,6 +311,12 @@ const makeTestHostWebContents = (): TestHostWebContents => {
   };
 };
 
+/** The one listener of Electron's that asks a page's dialogs, as every guest and popup has. */
+const electronDialogListener = () => ({
+  listeners: () => [() => {}],
+  removeAllListeners: vi.fn(),
+});
+
 const makeTestPreviewWebContents = (
   capturePage: () => Promise<TestCapturedPreviewImage>,
   id = 42,
@@ -334,6 +340,7 @@ const makeTestPreviewWebContents = (
     isCurrentlyAudible: () => false,
     on: vi.fn(),
     off: vi.fn(),
+    ...electronDialogListener(),
     ipc: { on: vi.fn(), off: vi.fn() },
     send: webviewSend,
     navigationHistory: { canGoBack: () => false, canGoForward: () => false },
@@ -350,14 +357,15 @@ const makeTestPreviewWebContents = (
   } as unknown as TestPreviewWebContents;
 };
 
-/** A blank guest whose events reach the manager and a debugger. */
+/** A blank guest whose events reach the manager, Electron's own dialog box and a debugger. */
 const makeEmittingGuest = (id: number) => {
   const mock: Partial<TestPreviewWebContents> = makeTestPreviewWebContents(async () => {
     throw new Error("unused");
   }, id);
-  for (const own of ["on", "off"] as const) delete mock[own];
+  for (const own of ["on", "off", "listeners", "removeAllListeners"] as const) delete mock[own];
   let url = "";
   let loading = false;
+  const showBox = vi.fn<(info: unknown, answer: unknown) => void>();
   const loadURL = vi.fn(async (_url: string) => {
     loading = true;
   });
@@ -379,12 +387,14 @@ const makeEmittingGuest = (id: number) => {
     setAudioMuted,
     debugger: guestDebugger,
   });
+  events.on("-run-dialog", showBox);
   return {
     wc: events as unknown as Electron.WebContents,
     events,
     debugger: guestDebugger,
     loadURL,
     setAudioMuted,
+    showBox,
     /** The page at `next` commits and finishes loading. */
     commit: (next: string) => {
       url = next;
@@ -780,6 +790,9 @@ describe("PreviewManager", () => {
                 guestOpener: () => undefined,
                 pageInput: () => {},
                 personActed: () => {},
+                pageDialogOpened: () => {},
+                pageDialogClosed: () => {},
+                pressedBehindDialog: () => {},
                 humanStartedDownload: () => true,
                 agentLedPage: () => false,
                 placeDownload: () => true,
@@ -1807,6 +1820,7 @@ describe("PreviewManager", () => {
       isCurrentlyAudible: () => false,
       on: vi.fn(),
       off: vi.fn(),
+      ...electronDialogListener(),
       once: (event: string, listener: () => void) => {
         listeners.set(event, listener);
       },
@@ -2216,6 +2230,102 @@ describe("PreviewManager", () => {
         expect(guest.loadURL).not.toHaveBeenCalled();
       }),
     ),
+  );
+
+  effectIt.effect("asks the person nothing for an agent's page until they turn to it", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      const openGuest = (id: number, agentOpened: boolean) =>
+        Effect.gen(function* () {
+          const guest = makeEmittingGuest(id);
+          fromId.mockReturnValue(guest.wc);
+          const serverTab = { threadId: "thread-1", tabId: `server-tab-${id}` };
+          yield* manager.createTab(`tab_${id}`, { agentOpened, serverTab });
+          yield* manager.prepareWebview(guest.wc);
+          yield* manager.registerWebview(`tab_${id}`, id);
+          /** Whether Electron's box asked, or what the page was answered. */
+          const ask = () => {
+            guest.showBox.mockClear();
+            const answer = vi.fn<(accept: boolean, text: string) => void>();
+            guest.events.emit("-run-dialog", { messageText: "Leave?" }, answer);
+            return { answer, asked: () => guest.showBox.mock.calls.length > 0 };
+          };
+          return { guest, serverTab, ask };
+        });
+
+      const persons = yield* openGuest(42, false);
+      const question = persons.ask();
+      expect(question.asked()).toBe(true);
+      expect(question.answer).not.toHaveBeenCalled();
+      expect(persons.guest.showBox).toHaveBeenCalledWith(
+        { messageText: "Leave?" },
+        question.answer,
+      );
+
+      const agents = yield* openGuest(43, true);
+      const unattended = agents.ask();
+      expect(unattended.asked()).toBe(false);
+      expect(unattended.answer.mock.calls).toEqual([[false, ""]]);
+
+      // With an agent connected, the dialog is its to answer.
+      yield* host.handleCommandLine(
+        JSON.stringify({
+          type: "cdp",
+          ...agents.serverTab,
+          message: JSON.stringify({ id: 0, method: "Target.setAutoAttach", params: {} }),
+        }),
+      );
+      yield* host.handleCommandLine(
+        JSON.stringify({
+          type: "cdp",
+          ...agents.serverTab,
+          message: JSON.stringify({
+            id: 1,
+            method: "Runtime.evaluate",
+            sessionId: "t3-preview-page",
+          }),
+        }),
+      );
+      const held = () => {
+        agents.guest.debugger.emit("message", {}, "Page.javascriptDialogOpening", {}, "");
+        const dialog = agents.ask();
+        expect(dialog.asked()).toBe(false);
+        expect(dialog.answer).not.toHaveBeenCalled();
+        return dialog;
+      };
+      const pressed = held();
+      now.mockReturnValue(1_060_000);
+      agents.guest.events.emit(
+        "before-mouse-event",
+        { preventDefault: vi.fn() },
+        { type: "mouseDown", button: "left" },
+      );
+      expect(pressed.asked()).toBe(true);
+      agents.guest.events.emit("-cancel-dialogs");
+
+      // The person turned to the page, so it asks them until the agent acts again.
+      expect(agents.ask().asked()).toBe(true);
+      agents.guest.events.emit("-cancel-dialogs");
+      now.mockReturnValue(1_120_000);
+      yield* host.handleCommandLine(
+        JSON.stringify({
+          type: "cdp",
+          ...agents.serverTab,
+          message: JSON.stringify({
+            id: 2,
+            method: "Runtime.evaluate",
+            sessionId: "t3-preview-page",
+          }),
+        }),
+      );
+      const left = held();
+      yield* manager.navigate("tab_43", "https://example.com/elsewhere");
+      expect(left.answer.mock.calls).toEqual([[false, ""]]);
+      expect(left.asked()).toBe(false);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
   effectIt.effect("ignores audio state from a replaced guest", () =>
@@ -3031,6 +3141,7 @@ describe("PreviewManager", () => {
                 },
                 webContents: {
                   on: vi.fn(),
+                  ...electronDialogListener(),
                   setAudioMuted: vi.fn(),
                   setIgnoreMenuShortcuts: vi.fn(),
                   setWindowOpenHandler: vi.fn(),
