@@ -4874,8 +4874,9 @@ export const layer: Layer.Layer<
           createdAt: activeProviderThread.createdAt,
           updatedAt: now,
         };
+        const { restartDeliveryUnconfirmed, ...startingRun } = activeRun;
         const runningRun: OrchestrationV2Run = {
-          ...activeRun,
+          ...startingRun,
           providerThreadId: runningProviderThread.id,
           status: "running",
           startedAt: activeRun.startedAt ?? now,
@@ -5385,6 +5386,9 @@ export const layer: Layer.Layer<
         session,
         prepareTurn,
         run: runningRun,
+        previousStartedAt: activeRun.startedAt,
+        previousRestartDeliveryUnconfirmed: restartDeliveryUnconfirmed,
+        isPrePromptStartFailure: refusedBeforePrompt,
         rootNode: runningRootNode,
         checkpointScope,
         providerThread: runningProviderThread,
@@ -5579,6 +5583,7 @@ export const layer: Layer.Layer<
             providerSessionId,
             session,
             run,
+            previousStartedAt: run.startedAt,
             rootNode,
             checkpointScope,
             providerThread,

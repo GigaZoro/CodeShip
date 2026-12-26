@@ -1316,6 +1316,8 @@ export const OrchestrationV2Run = Schema.Struct({
   contextHandoffId: Schema.NullOr(ContextHandoffId),
   automaticContinuationOfRunId: Schema.optional(RunId),
   restartContinuationOfRunId: Schema.optional(RunId),
+  /** A restart cut a running prompt before any attempt recorded a provider turn. */
+  restartDeliveryUnconfirmed: Schema.optional(Schema.Literal(true)),
   manualContinuationOfRunId: Schema.optional(RunId),
   usageLimitContinuationOfRunId: Schema.optional(RunId),
   /** True when a recovery caller (server worker or external recovery agent) started this run. */

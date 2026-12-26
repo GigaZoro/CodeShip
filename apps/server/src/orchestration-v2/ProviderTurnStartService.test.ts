@@ -5101,9 +5101,17 @@ effectIt.effect.each([
         nativeTurn: true,
         restartRetry,
       });
+      if (restartRetry === "unconfirmed") {
+        const seeded = harness.projection();
+        harness.setProjection({
+          ...seeded,
+          runs: seeded.runs.map((run) => ({ ...run, restartDeliveryUnconfirmed: true })),
+        });
+      }
 
       yield* harness.start;
 
+      expect(harness.projection().runs.at(-1)?.restartDeliveryUnconfirmed).toBeUndefined();
       expect(harness.startTurn.mock.calls.map(([turn]) => turn.message.text)).toEqual([
         withInlineContext(note, "Rebase onto main"),
       ]);
@@ -7444,10 +7452,24 @@ effectIt.effect.each([
     code: "authentication_failed",
     failureClass: "provider_error",
   },
+  {
+    label: "retry after an unconfirmed restart",
+    message: "workspace routing discovery failed",
+    code: ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
+    failureClass: "transport_error",
+  },
 ])("classifies a fresh Codex turn/start rejection ($label)", (test) =>
   Effect.gen(function* () {
     const prompt = "Keep the original prompt.";
     const harness = makeLocalCommandHarness({ text: prompt, nativeTurn: true });
+    const unconfirmed = test.label === "retry after an unconfirmed restart";
+    if (unconfirmed) {
+      const seeded = harness.projection();
+      harness.setProjection({
+        ...seeded,
+        runs: seeded.runs.map((run) => ({ ...run, restartDeliveryUnconfirmed: true })),
+      });
+    }
     const rejection = CodexAppServerRequestError.fromProtocolError(
       { code: -32603, message: test.message },
       "turn/start",
@@ -7495,6 +7517,8 @@ effectIt.effect.each([
     yield* harness.start;
     const projection = harness.projection();
     expect(projection.runs.at(-1)?.status).toBe("failed");
+    expect(projection.runs.at(-1)?.startedAt).toBeNull();
+    expect(projection.runs.at(-1)?.restartDeliveryUnconfirmed).toBe(unconfirmed || undefined);
     expect(startTurn).toHaveBeenCalledExactlyOnceWith(
       expect.objectContaining({ message: expect.objectContaining({ text: prompt }) }),
     );
