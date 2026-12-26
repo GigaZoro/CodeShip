@@ -38,6 +38,7 @@ const formatElapsed = (nanos: bigint) => {
 const COMPACT_STEP_LABELS: Record<DatabaseMaintenance.DatabaseCompactStep, string> = {
   "prune-events": "Removing superseded events",
   vacuum: "Rewriting the database file",
+  "incremental-vacuum": "Reclaiming freed database pages in place",
   "rebuild-search": "Rebuilding the search index",
   checkpoint: "Flushing the write-ahead log",
 };
@@ -80,8 +81,13 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
   const databasePath = paths.dbPath;
   const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
   const status = yield* maintenance.inspect(paths.dbPath);
+  const unstrippedToolImageBytes = status.unstrippedToolImageBytes;
   yield* Console.log(
-    `Database: ${formatBytes(status.databaseBytes)}, ${formatBytes(status.reclaimableBytes)} free, about ${formatBytes(status.fragmentedBytes)} fragmented.`,
+    `Database: ${formatBytes(status.databaseBytes)}, ${formatBytes(status.reclaimableBytes)} free, about ${formatBytes(status.fragmentedBytes)} fragmented${
+      unstrippedToolImageBytes > 0
+        ? `, ${formatBytes(unstrippedToolImageBytes)} unstripped tool images`
+        : ""
+    }.`,
   );
   const path = yield* Path.Path;
   yield* readWorktreeReleaseQueueHealth(path.dirname(paths.dbPath), paths.dbPath).pipe(
@@ -113,24 +119,31 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
       );
     }
   }
+  const needsFullVacuum =
+    !status.incrementalVacuumEnabled ||
+    status.fragmentedBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES;
   const repairs = [
     ...(status.incrementalVacuumEnabled &&
     status.reclaimableBytes === 0 &&
-    status.fragmentedBytes < DATABASE_COMPACTION_RECOMMENDED_BYTES
+    status.fragmentedBytes < DATABASE_COMPACTION_RECOMMENDED_BYTES &&
+    unstrippedToolImageBytes === 0
       ? []
       : [
           {
             id: "database" as const,
             title: "Reclaim database space",
-            description: `${
-              status.incrementalVacuumEnabled
-                ? "Removes old tool output, then returns unused space to disk."
-                : "Removes old tool output, then returns unused space to disk and turns on automatic shrinking."
-            }\n  Rewrites the whole ${formatBytes(status.databaseBytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.`,
+            description: needsFullVacuum
+              ? `${
+                  status.incrementalVacuumEnabled
+                    ? "Removes old tool output, then returns unused space to disk."
+                    : "Removes old tool output, then returns unused space to disk and turns on automatic shrinking."
+                }\n  Rewrites the whole ${formatBytes(status.databaseBytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.`
+              : "Removes old tool output and unserved tool images, then returns freed pages in place without rewriting the whole database.\n  Pauses the background service, if installed, while it runs.",
             recommended:
               !status.incrementalVacuumEnabled ||
               status.reclaimableBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES ||
-              status.fragmentedBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES,
+              status.fragmentedBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES ||
+              unstrippedToolImageBytes > 0,
           },
         ]),
     ...(status.legacyDatabaseBytes === null ||

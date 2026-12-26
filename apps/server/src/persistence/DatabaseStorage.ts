@@ -263,6 +263,18 @@ const make = Effect.gen(function* () {
     );
   });
 
+  const stripStoredToolOutputImages = Effect.fn("DatabaseStorage.stripStoredToolOutputImages")(
+    function* (betweenPages: Effect.Effect<void>) {
+      const result = yield* maintenance.stripStoredToolOutputImageBytes({ betweenPages });
+      if (result.itemCount > 0 || result.eventCount > 0 || result.unreadableItemCount > 0) {
+        yield* Effect.logInfo("Stripped unserved image bytes from stored tool outputs", result);
+      }
+    },
+    Effect.catch((cause) =>
+      Effect.logWarning("Stored tool output image stripping failed", { cause }),
+    ),
+  );
+
   const pruneToolOutput = Effect.fn("DatabaseStorage.pruneToolOutput")(
     function* (betweenPages: Effect.Effect<void>) {
       const result = yield* ProjectionMaintenance.pruneToolOutputAfterDays(
@@ -290,8 +302,9 @@ const make = Effect.gen(function* () {
 
   // Even a pass that deletes nothing scans the event store. Persist completion
   // so restarting does not trigger another scan before the six-hour interval.
-  // Versioned: a stamp from before passes purged deleted threads must not delay the first purge.
-  const compactedAtPath = path.join(path.dirname(config.dbPath), "compacted-at-v2");
+  // Versioned: a stamp from before passes purged deleted threads or stripped unserved tool
+  // output image bytes must not delay the first cleanup.
+  const compactedAtPath = path.join(path.dirname(config.dbPath), "compacted-at-v3");
   const compact = Effect.gen(function* () {
     let sliceStarted = yield* Clock.monotonicTimeNanos;
     const betweenPages = Effect.gen(function* () {
@@ -304,6 +317,7 @@ const make = Effect.gen(function* () {
     const result = yield* maintenance.pruneEventStore(betweenPages);
     yield* compactIdleHistory(betweenPages);
     yield* pruneToolOutput(betweenPages);
+    yield* stripStoredToolOutputImages(betweenPages);
     const completedAt = yield* Clock.currentTimeMillis;
     yield* fs.writeFileString(compactedAtPath, String(completedAt)).pipe(Effect.ignore);
     if (

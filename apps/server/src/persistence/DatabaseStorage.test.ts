@@ -92,6 +92,8 @@ const compactionLayer = (
         pruneEventStore,
         pruneColdThreadToolOutput: () => Effect.succeed(emptyRetention),
         compactColdThreadHistory: () => Effect.succeed({ threadCount: 0, deletedEventCount: 0 }),
+        stripStoredToolOutputImageBytes: () =>
+          Effect.succeed({ itemCount: 0, eventCount: 0, unreadableItemCount: 0 }),
         purgeDeletedThread: () => Effect.succeed(0),
       }),
     ),
@@ -115,7 +117,7 @@ it.effect("remembers completion only after the paced pass finishes", () =>
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const config = yield* ServerConfig.ServerConfig;
-    const timestampPath = path.join(path.dirname(config.dbPath), "compacted-at-v2");
+    const timestampPath = path.join(path.dirname(config.dbPath), "compacted-at-v3");
     const betweenPagesReached = yield* Deferred.make<void>();
     const completed = yield* Deferred.make<void>();
     const timestampWritten = yield* Deferred.make<void>();
@@ -359,6 +361,103 @@ it.effect(
 );
 
 it.effect(
+  "strips unserved tool image bytes after upgrading from compacted-at-v2 without waiting six hours",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(startupTime);
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      yield* fs.makeDirectory(path.dirname(config.dbPath), { recursive: true });
+      // The previous version compacted a minute ago under v2, before image backfilling existed.
+      yield* fs.writeFileString(
+        path.join(path.dirname(config.dbPath), "compacted-at-v2"),
+        String(startupTime - minute),
+      );
+      const readBase64 = Buffer.alloc(6_000, 7).toString("base64");
+      const at = DateTime.formatIso(DateTime.makeUnsafe(startupTime - 2 * minute));
+      const payload = JSON.stringify({
+        id: "turn-item:upgrade-read",
+        threadId: "thread:upgrade-read",
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: "Read",
+        startedAt: at,
+        completedAt: at,
+        updatedAt: at,
+        type: "dynamic_tool",
+        toolName: "Read",
+        viewedImagePath: "/workspace/shot.png",
+        input: { file_path: "/workspace/shot.png" },
+        output: {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: readBase64 },
+            },
+          ],
+        },
+      });
+
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_turn_items (
+            turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json
+          ) VALUES (
+            'turn-item:upgrade-read', 'thread:upgrade-read', 1, 'dynamic_tool', 'completed',
+            ${at}, ${payload}
+          )
+        `;
+        yield* sql`
+          INSERT INTO orchestration_events (
+            event_id, aggregate_kind, stream_id, stream_version, event_type,
+            occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+          ) VALUES (
+            'event:upgrade-read', 'thread', 'thread:upgrade-read', 1, 'turn-item.updated',
+            ${at}, 'server', ${payload}, '{}', 2
+          )
+        `;
+        yield* DatabaseStorage.DatabaseStorage;
+
+        yield* TestClock.adjust(5 * minute);
+
+        const [itemRow] = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id = 'turn-item:upgrade-read'
+        `;
+        const [eventRow] = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_events
+          WHERE event_id = 'event:upgrade-read'
+        `;
+        assert.isFalse(itemRow!.payload_json.includes(readBase64));
+        assert.isFalse(eventRow!.payload_json.includes(readBase64));
+        assert.isTrue(yield* fs.exists(path.join(path.dirname(config.dbPath), "compacted-at-v3")));
+      }).pipe(
+        Effect.provide(
+          DatabaseStorage.layer.pipe(
+            Layer.provide(ProjectionMaintenance.layer),
+            Layer.provideMerge(Sqlite.layerMemory),
+          ),
+        ),
+      );
+    }).pipe(
+      Effect.provide(
+        testConfig.pipe(
+          Layer.provideMerge(NodeServices.layer),
+          Layer.provideMerge(ServerSettings.layerTest()),
+        ),
+      ),
+    ),
+);
+
+it.effect(
   "runs event-store pruning before per-thread passes and traces background dbstat reads",
   () =>
     Effect.gen(function* () {
@@ -399,6 +498,11 @@ it.effect(
               Effect.sync(() => {
                 order.push("pruneColdThreadToolOutput");
                 return emptyRetention;
+              }),
+            stripStoredToolOutputImageBytes: () =>
+              Effect.sync(() => {
+                order.push("stripStoredToolOutputImageBytes");
+                return { itemCount: 0, eventCount: 0, unreadableItemCount: 0 };
               }),
             purgeDeletedThread: () => Effect.succeed(0),
           }),
@@ -450,13 +554,14 @@ it.effect(
         "pruneEventStore",
         "compactColdThreadHistory",
         "pruneColdThreadToolOutput",
+        "stripStoredToolOutputImageBytes",
       ]);
       assert.deepEqual(dbstatInBackground, [true]);
       assert.include(spans, "DatabaseStorage.readFragmentedBytes");
       assert.isUndefined(scannedLog.fragmentationScanSkipped);
 
       // Above the online scan cap, compaction skips the full-file dbstat scan.
-      yield* fs.remove(path.join(path.dirname(config.dbPath), "compacted-at-v2"), { force: true });
+      yield* fs.remove(path.join(path.dirname(config.dbPath), "compacted-at-v3"), { force: true });
       dbstatInBackground.length = 0;
       spans.length = 0;
       const skippedLog = yield* runPass(1);

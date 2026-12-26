@@ -1,4 +1,7 @@
-import { StorageCleanupSettings } from "@t3tools/contracts/settings";
+import {
+  DATABASE_COMPACTION_RECOMMENDED_BYTES,
+  StorageCleanupSettings,
+} from "@t3tools/contracts/settings";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -94,7 +97,12 @@ export class DiskSpaceCheckError extends Schema.TaggedError<DiskSpaceCheckError>
 
 type LegacyOnlyRecords = { readonly projects: number; readonly threads: number };
 
-export type DatabaseCompactStep = "prune-events" | "vacuum" | "rebuild-search" | "checkpoint";
+export type DatabaseCompactStep =
+  | "prune-events"
+  | "vacuum"
+  | "incremental-vacuum"
+  | "rebuild-search"
+  | "checkpoint";
 
 export class DatabaseMaintenance extends Context.Service<
   DatabaseMaintenance,
@@ -105,6 +113,8 @@ export class DatabaseMaintenance extends Context.Service<
         readonly reclaimableBytes: number;
         /** Estimated unused bytes in partly filled pages; only a full VACUUM returns them. */
         readonly fragmentedBytes: number;
+        /** Bytes of unserved tool-output image payloads pending backfill stripping. */
+        readonly unstrippedToolImageBytes: number;
         readonly incrementalVacuumEnabled: boolean;
         /** Size of the database from before 0.1.0 still kept beside it, or null. */
         readonly legacyDatabaseBytes: number | null;
@@ -149,6 +159,7 @@ const readStorage = Effect.gen(function* () {
     databaseBytes: (pages[0]?.page_count ?? 0) * pageSize,
     reclaimableBytes: (free[0]?.freelist_count ?? 0) * pageSize,
     fragmentedBytes: yield* readFragmentedBytes,
+    unstrippedToolImageBytes: yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes,
     incrementalVacuumEnabled: mode[0]?.auto_vacuum === 2,
   };
 });
@@ -277,16 +288,46 @@ const make = Effect.gen(function* () {
         const store = yield* maintenance.pruneEventStore();
         const history = yield* ProjectionMaintenance.compactIdleThreadHistory();
         yield* ProjectionMaintenance.pruneToolOutputAfterDays(toolOutputAfterDays);
+        yield* maintenance.stripStoredToolOutputImageBytes({ fullScan: true });
         const summary = {
           ...store,
           deletedEventCount: store.deletedEventCount + history.deletedEventCount,
         };
-        yield* onStep("vacuum");
-        // VACUUM is required to enable incremental auto_vacuum on existing databases.
-        yield* sql`PRAGMA auto_vacuum = INCREMENTAL`;
-        yield* sql`VACUUM`;
-        yield* onStep("rebuild-search");
-        yield* rebuildMessageSearch(sql);
+        const modeRows = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
+        const autoVacuum = modeRows[0]?.auto_vacuum ?? 0;
+        const fragmentedBytes = autoVacuum === 2 ? yield* readFragmentedBytes : 0;
+        const needsFullVacuum =
+          autoVacuum !== 2 || fragmentedBytes >= DATABASE_COMPACTION_RECOMMENDED_BYTES;
+        if (needsFullVacuum) {
+          yield* onStep("vacuum");
+          // VACUUM is required to enable incremental auto_vacuum on existing databases or defragment pages.
+          yield* sql`PRAGMA auto_vacuum = INCREMENTAL`;
+          yield* sql`VACUUM`;
+          // VACUUM can renumber rowids on tables without an INTEGER PRIMARY KEY; keep the cursor synced.
+          yield* sql`
+            UPDATE orchestration_v2_projection_metadata
+            SET last_sequence = COALESCE(
+              (SELECT MAX(rowid) FROM orchestration_v2_projection_turn_items),
+              0
+            )
+            WHERE projection_name = ${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}
+          `;
+          yield* onStep("rebuild-search");
+          yield* rebuildMessageSearch(sql);
+        } else {
+          yield* onStep("incremental-vacuum");
+          // Already in incremental auto_vacuum with low page fragmentation: return freelist pages
+          // in place without rewriting the whole database file.
+          for (;;) {
+            const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+            const available = free[0]?.freelist_count ?? 0;
+            if (available === 0) break;
+            const batch = Math.min(256, available);
+            for (let index = 0; index < batch; index++) {
+              yield* sql`PRAGMA incremental_vacuum(1)`;
+            }
+          }
+        }
         yield* onStep("checkpoint");
         yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
         return summary;

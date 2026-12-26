@@ -452,5 +452,166 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
         assert.isBelow(result.afterBytes, result.beforeBytes - COMMAND_OUTPUT_BYTES);
       }).pipe(Effect.scoped),
     );
+
+    it.effect("strips unserved Read image bytes from active chats offline before VACUUM", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-compact-read-image-" });
+        const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
+        const now = DateTime.makeUnsafe("2026-11-13T00:00:00.000Z");
+        const threadId = ThreadId.make("thread:active-read-image");
+        const instanceId = ProviderInstanceId.make("claudeAgent");
+        const readBase64 = Buffer.alloc(600_000, 7).toString("base64");
+        const events: ReadonlyArray<OrchestrationV2DomainEvent> = [
+          {
+            id: EventId.make("event:active-img:created"),
+            type: "thread.created",
+            threadId,
+            providerInstanceId: instanceId,
+            occurredAt: now,
+            payload: {
+              id: threadId,
+              projectId: ProjectId.make("project:active-img"),
+              title: "Active chat with Read image",
+              providerInstanceId: instanceId,
+              modelSelection: { instanceId, model: "claude-opus-5-6" },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+              activeProviderThreadId: null,
+              lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+              forkedFrom: null,
+              createdBy: "user",
+              creationSource: "web",
+              createdAt: now,
+              updatedAt: now,
+              archivedAt: null,
+              settledOverride: null,
+              settledAt: null,
+              lastVisitedAt: null,
+              deletedAt: null,
+            },
+          },
+          {
+            id: EventId.make("event:active-img:read"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`${threadId}:read`),
+              threadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              title: "Read",
+              type: "dynamic_tool",
+              toolName: "Read",
+              viewedImagePath: "/workspace/huge.png",
+              input: { file_path: "/workspace/huge.png" },
+              output: {
+                content: [
+                  {
+                    type: "image",
+                    source: { type: "base64", media_type: "image/png", data: readBase64 },
+                  },
+                ],
+                structuredContent: {
+                  type: "image",
+                  file: { base64: readBase64, type: "image/png", originalSize: 600_000 },
+                },
+              },
+            },
+          },
+        ];
+
+        yield* Effect.gen(function* () {
+          const sink = yield* EventSink.EventSinkV2;
+          yield* sink.write({ events });
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+        }).pipe(
+          Effect.provide(
+            EventSink.layer.pipe(
+              Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+              Layer.provideMerge(Sqlite.layerFromPath(dbPath)),
+            ),
+          ),
+        );
+
+        const inspectedBefore = yield* maintenance.inspect(dbPath);
+        assert.isAbove(inspectedBefore.unstrippedToolImageBytes, 2_000_000);
+        assert.isTrue(inspectedBefore.incrementalVacuumEnabled);
+
+        const steps: Array<string> = [];
+        const result = yield* maintenance.compact(dbPath, { toolOutputAfterDays: 7 }, (step) =>
+          Effect.sync(() => {
+            steps.push(step);
+          }),
+        );
+        // Incremental auto_vacuum + low fragmentation reclaims freed overflow pages in place without full VACUUM.
+        assert.deepEqual(steps, ["prune-events", "incremental-vacuum", "checkpoint"]);
+        // Both event and projection stored ~1.6 MB of base64 each (~3.2 MB total) on an active chat.
+        assert.isBelow(result.afterBytes, result.beforeBytes - 2_000_000);
+        assert.equal((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 0);
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          const [eventRow] = yield* sql<{ readonly bytes: number }>`
+            SELECT octet_length(payload_json) AS bytes
+            FROM orchestration_events
+            WHERE event_id = 'event:active-img:read'
+          `;
+          const [itemRow] = yield* sql<{ readonly bytes: number }>`
+            SELECT octet_length(payload_json) AS bytes
+            FROM orchestration_v2_projection_turn_items
+            WHERE turn_item_id = ${`${threadId}:read`}
+          `;
+          assert.isBelow(eventRow!.bytes, 4_096);
+          assert.isBelow(itemRow!.bytes, 4_096);
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath, readonly: true })));
+
+        // Even if cursors are already past MAX(rowid) and the event was already stripped, inspect()
+        // and compact() still detect and repair a raw projection row left behind.
+        yield* Effect.gen(function* () {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = ${JSON.stringify({
+              title: "Read",
+              toolName: "Read",
+              viewedImagePath: "/workspace/huge.png",
+              input: { file_path: "/workspace/huge.png" },
+              output: {
+                content: [
+                  {
+                    type: "image",
+                    source: { type: "base64", media_type: "image/png", data: readBase64 },
+                  },
+                ],
+              },
+              startedAt: now,
+              completedAt: now,
+              nativeItemRef: null,
+            })}
+            WHERE turn_item_id = ${`${threadId}:read`}
+          `;
+          yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+        }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
+
+        assert.isAbove((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 700_000);
+        yield* maintenance.compact(dbPath, { toolOutputAfterDays: 7 });
+        assert.equal((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 0);
+      }).pipe(Effect.scoped),
+    );
   },
 );

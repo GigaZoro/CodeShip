@@ -13,10 +13,21 @@ import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 
+import { EventId, ProjectId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as DateTime from "effect/DateTime";
+import * as SqlClient from "effect/sql/SqlClient";
+
 import * as BootService from "../cloud/bootService.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { runDoctor } from "./doctor.ts";
 import { publishServer } from "./service.testkit.ts";
+import * as DatabaseMaintenanceModule from "../persistence/DatabaseMaintenance.ts";
 import { DatabaseMaintenance } from "../persistence/DatabaseMaintenance.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
 import { WORKTREE_OWNERSHIP_SCHEMA_SQL } from "../persistence/CodeShipMigrations/078_WorktreeOwnership.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
@@ -75,6 +86,7 @@ const doctor = (input: {
               databaseBytes: 2000,
               reclaimableBytes: 1000,
               fragmentedBytes: 0,
+              unstrippedToolImageBytes: 0,
               incrementalVacuumEnabled: false,
               legacyOnlyRecords: null,
               legacyDatabaseBytes: 4000,
@@ -231,6 +243,7 @@ it.effect(
                     databaseBytes: 2000,
                     reclaimableBytes: 1000,
                     fragmentedBytes: 0,
+                    unstrippedToolImageBytes: 0,
                     incrementalVacuumEnabled: false,
                     legacyDatabaseBytes: 4000,
                     legacyOnlyRecords: { projects: 0, threads: 0 },
@@ -303,6 +316,7 @@ it.effect("reports sizes just under the next unit in that unit", () =>
                 databaseBytes: 1024 ** 3 - 4096,
                 reclaimableBytes: 1024 ** 2 - 512,
                 fragmentedBytes: 0,
+                unstrippedToolImageBytes: 0,
                 incrementalVacuumEnabled: true,
                 legacyDatabaseBytes: null,
                 legacyOnlyRecords: null,
@@ -352,6 +366,7 @@ it.effect("warns how long reclaiming can take and reports each step with its ela
                 databaseBytes: 12.8 * 1024 ** 3,
                 reclaimableBytes: 0,
                 fragmentedBytes: 0,
+                unstrippedToolImageBytes: 0,
                 incrementalVacuumEnabled: false,
                 legacyDatabaseBytes: null,
                 legacyOnlyRecords: null,
@@ -398,4 +413,148 @@ it.effect("warns how long reclaiming can take and reports each step with its ela
       "each compaction step must print one line with the elapsed time as it starts",
     );
   }).pipe(Effect.provide(layerHost)),
+);
+
+it.effect(
+  "--fix detects and shrinks a database bloated with unstripped Read images even with zero free pages",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-doctor-read-images-" });
+      const userdataDir = path.join(baseDir, "userdata");
+      yield* fs.makeDirectory(userdataDir, { recursive: true });
+      const dbPath = path.join(userdataDir, "statev2.sqlite");
+      const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:doctor-read-images");
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      const readBase64 = Buffer.alloc(300_000, 7).toString("base64");
+      const events: Array<OrchestrationV2DomainEvent> = [
+        {
+          id: EventId.make("event:doctor-img:created"),
+          type: "thread.created",
+          threadId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: threadId,
+            projectId: ProjectId.make("project:doctor-img"),
+            title: "Active chat with Read images",
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        },
+        ...Array.from({ length: 4 }, (_, index): OrchestrationV2DomainEvent => ({
+          id: EventId.make(`event:doctor-img:read:${index}`),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`${threadId}:read:${index}`),
+            threadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index + 1,
+            status: "completed",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            title: "Read",
+            type: "dynamic_tool",
+            toolName: "Read",
+            viewedImagePath: `/workspace/shot-${index}.png`,
+            input: { file_path: `/workspace/shot-${index}.png` },
+            output: {
+              content: [
+                {
+                  type: "image",
+                  source: { type: "base64", media_type: "image/png", data: readBase64 },
+                },
+              ],
+            },
+          },
+        })),
+      ];
+
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.write({ events });
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+      }).pipe(
+        Effect.provide(
+          EventSink.layer.pipe(
+            Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+            Layer.provideMerge(Sqlite.layerFromPath(dbPath)),
+          ),
+        ),
+      );
+
+      const beforeSize = Number((yield* fs.stat(dbPath)).size);
+      const doctorDeps = Layer.mergeAll(
+        Layer.mock(BootService.BootService)({
+          withStopped: (operation) =>
+            operation.pipe(Effect.map((result) => ({ result, restarted: false }))),
+        }),
+        DatabaseMaintenanceModule.layer,
+      );
+      const paths = {
+        baseDir,
+        settingsPath: path.join(userdataDir, "settings.json"),
+        dbPath,
+        serverRuntimeStatePath: path.join(userdataDir, "server-runtime.json"),
+      };
+
+      const fixLogs: Array<string> = [];
+      yield* runDoctor(paths, { fix: true, dryRun: false, interactive: false }).pipe(
+        Effect.provide(doctorDeps),
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          log: (...args: ReadonlyArray<unknown>) => fixLogs.push(args.join(" ")),
+          warn: () => {},
+        }),
+      );
+      const fixOutput = fixLogs.join("\n");
+      assert.include(fixOutput, "unstripped tool images");
+      assert.include(fixOutput, "Reclaim database space (recommended)");
+      assert.include(fixOutput, "without rewriting the whole database");
+      assert.include(fixOutput, "Reclaiming freed database pages in place");
+      assert.notInclude(fixOutput, "Rewriting the database file");
+      assert.notInclude(fixOutput, "Nothing to repair.");
+
+      const afterSize = Number((yield* fs.stat(dbPath)).size);
+      assert.isBelow(afterSize, beforeSize - 2_000_000);
+
+      // A follow-up dry run now sees zero pending unstripped images.
+      const afterLogs: Array<string> = [];
+      yield* runDoctor(paths, { fix: false, dryRun: true, interactive: false }).pipe(
+        Effect.provide(doctorDeps),
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          log: (...args: ReadonlyArray<unknown>) => afterLogs.push(args.join(" ")),
+          warn: () => {},
+        }),
+      );
+      assert.include(afterLogs.join("\n"), "Nothing to repair.");
+    }).pipe(Effect.provide(layerHost)),
 );

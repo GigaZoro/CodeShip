@@ -15,6 +15,8 @@ import type {
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -30,6 +32,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { turnItemDetailResult } from "./WireProjection.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 
 const database = SqlitePersistence.layerMemory;
@@ -831,5 +834,1780 @@ it.effect(
       // 1 reference-scan window + 1 kept-heads pause + 1 pruneEvents page + 2 legacy-prune empty pages = 5.
       // Without filtering thread.created out of the pruneEvents scan, 120 kept rows add 2+ extra pages.
       assert.isAtMost(prunePagePauses, 5);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "strips unserved image bytes from stored turn items and events regardless of chat age",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventStore = yield* EventStore.EventStoreV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:image-backfill-active");
+      const readBase64 = Buffer.alloc(12_000, 5).toString("base64");
+      const screenshotBase64 = Buffer.alloc(9_000, 8).toString("base64");
+
+      // Active (unsettled, unarchived) chat written straight to EventSink, bypassing ProviderEventIngestor.
+      const readItem: OrchestrationV2TurnItem = {
+        id: TurnItemId.make("turn-item:backfill:read"),
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: "Read",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "dynamic_tool",
+        toolName: "Read",
+        viewedImagePath: "/workspace/screenshot.png",
+        input: { file_path: "/workspace/screenshot.png" },
+        output: {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: readBase64 },
+            },
+          ],
+          structuredContent: {
+            type: "image",
+            file: { base64: readBase64, type: "image/png", originalSize: 12_000 },
+          },
+        },
+      };
+      const screenshotItem: OrchestrationV2TurnItem = {
+        ...readItem,
+        id: TurnItemId.make("turn-item:backfill:screenshot"),
+        ordinal: 2,
+        title: "device_screenshot",
+        toolName: "mcp__t3-code__device_screenshot",
+        viewedImagePath: undefined,
+        input: {},
+        output: {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: screenshotBase64 },
+            },
+          ],
+        },
+      };
+      yield* sink.write({
+        events: [
+          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:bf:thread") },
+          {
+            id: EventId.make("event:bf:read"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: readItem,
+          },
+          {
+            id: EventId.make("event:bf:screenshot"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: screenshotItem,
+          },
+        ],
+      });
+      // Unreadable JSON row in turn items must be counted, not abort the pass.
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_turn_items (
+          turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json
+        ) VALUES (
+          'turn-item:backfill:corrupt', ${threadId}, 3, 'dynamic_tool', 'completed',
+          ${DateTime.formatIso(now)}, '{"output":"image/png", broken'
+        )
+      `;
+
+      const first = yield* maintenance.stripStoredToolOutputImageBytes();
+      assert.deepEqual(first, { itemCount: 1, eventCount: 1, unreadableItemCount: 1 });
+
+      const projectedRead = yield* projections.getTurnItem({ threadId, itemId: readItem.id });
+      const projectedShot = yield* projections.getTurnItem({ threadId, itemId: screenshotItem.id });
+      assert.deepEqual(projectedRead?.type === "dynamic_tool" ? projectedRead.output : null, {
+        content: [
+          {
+            type: "image",
+            source: { type: "base64", media_type: "image/png", sizeBytes: 12_000 },
+          },
+        ],
+        structuredContent: {
+          type: "image",
+          file: { type: "image/png", originalSize: 12_000, sizeBytes: 12_000 },
+        },
+      });
+      assert.equal(JSON.stringify(projectedRead).includes(readBase64), false);
+      assert.equal(JSON.stringify(projectedShot).includes(screenshotBase64), true);
+
+      const storedEvents = yield* eventStore
+        .read({ threadId, eventType: "turn-item.updated" })
+        .pipe(Stream.runCollect);
+      const eventsJson = JSON.stringify(Array.from(storedEvents, (stored) => stored.event));
+      assert.equal(eventsJson.includes(readBase64), false);
+      assert.equal(eventsJson.includes(screenshotBase64), true);
+
+      // Cursors are persisted, so a repeat pass is a fast no-op and does not rescan the corrupt row.
+      let repeatPauses = 0;
+      const repeat = yield* maintenance.stripStoredToolOutputImageBytes({
+        betweenPages: Effect.sync(() => {
+          repeatPauses += 1;
+        }),
+      });
+      assert.deepEqual(repeat, { itemCount: 0, eventCount: 0, unreadableItemCount: 0 });
+      assert.equal(repeatPauses, 0);
+
+      // A later raw unstripped item past the saved cursors is still stripped on the next pass.
+      const laterRead: OrchestrationV2TurnItem = {
+        ...readItem,
+        id: TurnItemId.make("turn-item:backfill:later"),
+        ordinal: 4,
+      };
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:bf:later"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: laterRead,
+          },
+        ],
+      });
+      const second = yield* maintenance.stripStoredToolOutputImageBytes();
+      assert.deepEqual(second, { itemCount: 1, eventCount: 1, unreadableItemCount: 0 });
+    }).pipe(Effect.provide(layerTest)),
+);
+
+// Shared targeted race fixture: arms only after the intended read query runs and pauses the
+// very next writer transaction (never read-only background snapshots), avoiding global tx counts.
+function makeWriteTransactionRace<E>(
+  sql: SqlClient.SqlClient,
+  armAfterQuery: (query: string) => boolean,
+  onBeforeWrite: (hitCount: number) => Effect.Effect<void, E>,
+  maxHits = 1,
+) {
+  let armed = false;
+  let hits = 0;
+  const transformer: Statement.Transformer = (statement) => {
+    const [query] = statement.compile();
+    if (hits < maxHits && armAfterQuery(query)) {
+      armed = true;
+    }
+    return Effect.succeed(statement);
+  };
+  const fn = ((strings: TemplateStringsArray, ...args: ReadonlyArray<unknown>) =>
+    sql(strings, ...args)) as unknown as SqlClient.SqlClient;
+  Object.defineProperties(fn, Object.getOwnPropertyDescriptors(sql));
+  Object.setPrototypeOf(fn, Object.getPrototypeOf(sql));
+  Object.defineProperty(fn, "withTransaction", {
+    configurable: true,
+    enumerable: true,
+    writable: true,
+    value: <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      Effect.gen(function* () {
+        const inBackground = yield* NodeSqliteClient.Background;
+        if (!inBackground && armed && hits < maxHits) {
+          armed = false;
+          hits += 1;
+          yield* onBeforeWrite(hits).pipe(Effect.orDie);
+        }
+        return yield* sql.withTransaction(effect);
+      }),
+  });
+  return {
+    layer: Layer.fresh(ProjectionMaintenance.layer).pipe(
+      Layer.provide(Layer.succeed(SqlClient.SqlClient, fn)),
+    ),
+    transformer,
+  };
+}
+
+it.effect("does not overwrite a turn item modified concurrently during image stripping", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const later = DateTime.add(now, { seconds: 5 });
+      const threadId = ThreadId.make("thread:image-backfill-race");
+      const readBase64 = Buffer.alloc(6_000, 3).toString("base64");
+      const itemId = TurnItemId.make("turn-item:backfill:race");
+      const initial: OrchestrationV2TurnItem = {
+        id: itemId,
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "running",
+        title: "Read",
+        startedAt: now,
+        completedAt: null,
+        updatedAt: now,
+        type: "dynamic_tool",
+        toolName: "Read",
+        viewedImagePath: "/workspace/live.png",
+        input: { file_path: "/workspace/live.png" },
+        output: {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: readBase64 },
+            },
+          ],
+        },
+      };
+      yield* sink.write({
+        events: [
+          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:bfr:t") },
+          {
+            id: EventId.make("event:bfr:1"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: initial,
+          },
+        ],
+      });
+
+      const beforeUpdateTx = yield* Deferred.make<void, Error>();
+      const release = yield* Deferred.make<void>();
+      const race = makeWriteTransactionRace(
+        sql,
+        (query) =>
+          query.includes("FROM orchestration_v2_projection_turn_items") &&
+          query.includes("WHERE rowid IN") &&
+          !query.includes("octet_length"),
+        () =>
+          Deferred.succeed(beforeUpdateTx, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      );
+
+      const pass = yield* Effect.flatMap(ProjectionMaintenance.ProjectionMaintenanceV2, (m) =>
+        m.stripStoredToolOutputImageBytes(),
+      ).pipe(
+        Effect.provide(race.layer),
+        Effect.provideService(Statement.CurrentTransformer, race.transformer),
+        Effect.onExit((exit) =>
+          Deferred.fail(beforeUpdateTx, new Error(`strip pass exited early: ${String(exit)}`)).pipe(
+            Effect.ignore,
+          ),
+        ),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(beforeUpdateTx);
+      // Concurrent live completion writes fresh metadata before the backfill UPDATE runs.
+      const completed: OrchestrationV2TurnItem = {
+        ...initial,
+        status: "completed",
+        completedAt: later,
+        updatedAt: later,
+        output: { content: [{ type: "text", text: "live final output" }] },
+      };
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:bfr:2"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: later,
+            payload: completed,
+          },
+        ],
+      });
+      yield* Deferred.succeed(release, undefined);
+      const result = yield* Fiber.join(pass);
+      assert.equal(result.itemCount, 0);
+
+      const current = yield* projections.getTurnItem({ threadId, itemId });
+      assert.deepEqual(current?.type === "dynamic_tool" ? current.output : null, {
+        content: [{ type: "text", text: "live final output" }],
+      });
+      assert.equal(current?.status, "completed");
+    }),
+  ).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "does not overwrite an equal-length same-timestamp projection update during image stripping",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = yield* DateTime.now;
+        const readBase64 = Buffer.alloc(60, 7).toString("base64"); // 80 base64 chars
+
+        const eqThread = ThreadId.make("thread:image-backfill-equal-len");
+        const eqItemId = TurnItemId.make("turn-item:backfill:equal-len");
+        const oldOutput = {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: readBase64 },
+            },
+          ],
+          caption: "old-caption",
+        };
+        const eqItem: OrchestrationV2TurnItem = {
+          id: eqItemId,
+          threadId: eqThread,
+          runId: null,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "completed",
+          title: "Read",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          type: "dynamic_tool",
+          toolName: "Read",
+          viewedImagePath: "/workspace/eq.png",
+          input: { file_path: "/workspace/eq.png" },
+          output: oldOutput,
+        };
+        yield* sink.write({
+          events: [
+            {
+              ...threadCreated(makeThread(eqThread, now), now),
+              id: EventId.make("event:bfeq:thread"),
+            },
+            {
+              id: EventId.make("event:bfeq:1"),
+              type: "turn-item.updated",
+              threadId: eqThread,
+              occurredAt: now,
+              payload: eqItem,
+            },
+          ],
+        });
+        const [beforeRow] = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id = ${eqItemId}
+        `;
+        const oldLen = Buffer.byteLength(beforeRow!.payload_json);
+        const replacementBase = {
+          ...eqItem,
+          output: { content: [{ type: "text", text: "" }], caption: "new-caption" },
+        };
+        const baseStoredLen = Buffer.byteLength(
+          JSON.stringify({
+            nativeItemRef: null,
+            title: "Read",
+            startedAt: DateTime.formatIso(now),
+            completedAt: DateTime.formatIso(now),
+            toolName: "Read",
+            viewedImagePath: "/workspace/eq.png",
+            input: { file_path: "/workspace/eq.png" },
+            output: replacementBase.output,
+          }),
+        );
+        const padLen = Math.max(0, oldLen - baseStoredLen);
+        const equalLenReplacement: OrchestrationV2TurnItem = {
+          ...eqItem,
+          output: {
+            content: [{ type: "text", text: "p".repeat(padLen) }],
+            caption: "new-caption",
+          },
+        };
+
+        const beforeItemTx = yield* Deferred.make<void, Error>();
+        const releaseItemTx = yield* Deferred.make<void>();
+        const race = makeWriteTransactionRace(
+          sql,
+          (query) =>
+            query.includes("FROM orchestration_v2_projection_turn_items") &&
+            query.includes("WHERE rowid IN") &&
+            !query.includes("octet_length"),
+          () =>
+            Deferred.succeed(beforeItemTx, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseItemTx)),
+            ),
+        );
+        const itemPass = yield* Effect.flatMap(ProjectionMaintenance.ProjectionMaintenanceV2, (m) =>
+          m.stripStoredToolOutputImageBytes(),
+        ).pipe(
+          Effect.provide(race.layer),
+          Effect.provideService(Statement.CurrentTransformer, race.transformer),
+          Effect.onExit((exit) =>
+            Deferred.fail(beforeItemTx, new Error(`item pass exited: ${String(exit)}`)).pipe(
+              Effect.ignore,
+            ),
+          ),
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(beforeItemTx);
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make("event:bfeq:2"),
+              type: "turn-item.updated",
+              threadId: eqThread,
+              occurredAt: now,
+              payload: equalLenReplacement,
+            },
+          ],
+        });
+        const [replacedRow] = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id = ${eqItemId}
+        `;
+        assert.equal(Buffer.byteLength(replacedRow!.payload_json), oldLen);
+        yield* Deferred.succeed(releaseItemTx, undefined);
+        const itemResult = yield* Fiber.join(itemPass);
+        assert.equal(itemResult.itemCount, 0);
+        const afterEq = yield* projections.getTurnItem({ threadId: eqThread, itemId: eqItemId });
+        assert.deepEqual(
+          afterEq?.type === "dynamic_tool" ? afterEq.output : null,
+          equalLenReplacement.output,
+        );
+      }),
+    ).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("does not corrupt a concurrent purgeDeletedThread tombstone during image stripping", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const eventStore = yield* EventStore.EventStoreV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const purgedThread = makeThread(ThreadId.make("thread:image-backfill-purge-race"), now);
+      yield* sink.write({
+        events: [{ ...threadCreated(purgedThread, now), id: EventId.make("event:bfp:created") }],
+      });
+      yield* deleteThread(purgedThread, now);
+      // Late tool event becomes the stream head; purgeDeletedThread will convert it to a tombstone.
+      const lateItem = makeReadImageItem(
+        purgedThread.id,
+        "turn-item:backfill:purge-head",
+        1,
+        now,
+        60,
+        7,
+      );
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:bfp:late"),
+            type: "turn-item.updated",
+            threadId: purgedThread.id,
+            occurredAt: now,
+            payload: lateItem,
+          },
+        ],
+      });
+      // Strip projections first so the pass proceeds straight to the event UPDATE transaction.
+      yield* sql`
+          INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+          VALUES (
+            ${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR},
+            1,
+            (SELECT MAX(rowid) FROM orchestration_v2_projection_turn_items),
+            ${DateTime.formatIso(now)}
+          )
+          ON CONFLICT(projection_name) DO UPDATE SET
+            last_sequence = excluded.last_sequence,
+            updated_at = excluded.updated_at
+        `;
+
+      const beforeEventTx = yield* Deferred.make<void, Error>();
+      const releaseEventTx = yield* Deferred.make<void>();
+      const race = makeWriteTransactionRace(
+        sql,
+        (query) =>
+          query.includes("SELECT sequence, payload_json") &&
+          query.includes("FROM orchestration_events"),
+        () =>
+          Deferred.succeed(beforeEventTx, undefined).pipe(
+            Effect.andThen(Deferred.await(releaseEventTx)),
+          ),
+      );
+      const eventPass = yield* Effect.flatMap(ProjectionMaintenance.ProjectionMaintenanceV2, (m) =>
+        m.stripStoredToolOutputImageBytes(),
+      ).pipe(
+        Effect.provide(race.layer),
+        Effect.provideService(Statement.CurrentTransformer, race.transformer),
+        Effect.onExit((exit) =>
+          Deferred.fail(beforeEventTx, new Error(`event pass exited: ${String(exit)}`)).pipe(
+            Effect.ignore,
+          ),
+        ),
+        Effect.forkScoped,
+      );
+      yield* Deferred.await(beforeEventTx);
+      yield* maintenance.purgeDeletedThread(purgedThread.id);
+      yield* Deferred.succeed(releaseEventTx, undefined);
+      const eventResult = yield* Fiber.join(eventPass);
+      assert.equal(eventResult.eventCount, 0);
+
+      const replayed = yield* eventStore
+        .read({ threadId: purgedThread.id })
+        .pipe(Stream.runCollect);
+      assert.equal(Array.from(replayed).at(-1)?.event.type, "thread.deleted");
+    }),
+  ).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "preserves MCP App chart images, reconciles reused rowids, and respects the batch byte budget",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const eventStore = yield* EventStore.EventStoreV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const threadId = ThreadId.make("thread:image-backfill-edges");
+      const chartBase64 = Buffer.alloc(68, 4).toString("base64");
+      const mcpAppItem: OrchestrationV2TurnItem = {
+        id: TurnItemId.make("turn-item:backfill:mcp-app"),
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: "chart",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "dynamic_tool",
+        toolName: "mcp__repro__chart",
+        input: {},
+        output: {
+          t3McpApp: {
+            attachmentId: "app-html",
+            server: "repro",
+            tool: "chart",
+            resourceUri: "ui://repro/chart",
+          },
+          result: {
+            content: [
+              { type: "text", text: "chart" },
+              { type: "image", mimeType: "image/png", data: chartBase64 },
+            ],
+          },
+        },
+      };
+      const makeReadItem = (
+        id: string,
+        ordinal: number,
+        bytes: number,
+      ): OrchestrationV2TurnItem => ({
+        id: TurnItemId.make(id),
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal,
+        status: "completed",
+        title: "Read",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "dynamic_tool",
+        toolName: "Read",
+        viewedImagePath: `/workspace/${id}.png`,
+        input: { file_path: `/workspace/${id}.png` },
+        output: {
+          content: [
+            {
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: "image/png",
+                data: Buffer.alloc(bytes, 7).toString("base64"),
+              },
+            },
+          ],
+        },
+      });
+
+      // Pass 1: MCP App image stays intact in both tables and in turnItemDetailResult.
+      const firstRead = makeReadItem("turn-item:backfill:reused-1", 2, 1_500);
+      yield* sink.write({
+        events: [
+          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:bfe:t") },
+          {
+            id: EventId.make("event:bfe:mcp"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: mcpAppItem,
+          },
+          {
+            id: EventId.make("event:bfe:r1"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: firstRead,
+          },
+        ],
+      });
+      const pass1 = yield* maintenance.stripStoredToolOutputImageBytes();
+      assert.deepEqual(pass1, { itemCount: 1, eventCount: 1, unreadableItemCount: 0 });
+
+      const storedMcp = yield* projections.getTurnItem({ threadId, itemId: mcpAppItem.id });
+      assert.equal(JSON.stringify(storedMcp).includes(chartBase64), true);
+      assert.equal(JSON.stringify(turnItemDetailResult(storedMcp)).includes(chartBase64), true);
+      const mcpEvents = yield* eventStore
+        .read({ threadId, eventType: "turn-item.updated" })
+        .pipe(Stream.runCollect);
+      assert.equal(JSON.stringify(Array.from(mcpEvents)).includes(chartBase64), true);
+
+      // Pass 2: delete the item at the lower rowid and insert a new raw image item reusing that rowid,
+      // plus update an existing item in place at a rowid <= saved cursor.
+      const [firstRowId] = yield* sql<{ readonly rowid: number }>`
+        SELECT rowid FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${firstRead.id}
+      `;
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${firstRead.id}`;
+      const reusedItem = makeReadItem("turn-item:backfill:reused-2", 3, 2_000);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:bfe:r2"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: reusedItem,
+          },
+        ],
+      });
+      // Force the reused item onto the deleted lower rowid to simulate SQLite rowid reuse.
+      yield* sql`
+        UPDATE orchestration_v2_projection_turn_items
+        SET rowid = ${firstRowId!.rowid}
+        WHERE turn_item_id = ${reusedItem.id}
+      `;
+      const pass2 = yield* maintenance.stripStoredToolOutputImageBytes();
+      assert.deepEqual(pass2, { itemCount: 1, eventCount: 1, unreadableItemCount: 0 });
+      const cleanedReused = yield* projections.getTurnItem({ threadId, itemId: reusedItem.id });
+      assert.equal(
+        JSON.stringify(cleanedReused).includes(Buffer.alloc(2_000, 7).toString("base64")),
+        false,
+      );
+
+      // Pass 3: mixed-size and oversized batches stay within ToolOutputImageStripBatchMaxBytes.
+      const mediumA = makeReadItem("turn-item:backfill:batch-a", 4, 4_500); // ~6 KB base64
+      const mediumB = makeReadItem("turn-item:backfill:batch-b", 5, 4_500); // ~6 KB base64
+      const oversized = makeReadItem("turn-item:backfill:batch-big", 6, 15_000); // ~20 KB base64 (> 10 KB budget)
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:bfe:ba"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: mediumA,
+          },
+          {
+            id: EventId.make("event:bfe:bb"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: mediumB,
+          },
+          {
+            id: EventId.make("event:bfe:bc"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: oversized,
+          },
+        ],
+      });
+
+      const fetchedBatchSizes: Array<number> = [];
+      const observeBatches: Statement.Transformer = (statement) => {
+        const [query, params] = statement.compile();
+        if (
+          query.includes("FROM orchestration_v2_projection_turn_items") &&
+          query.includes("WHERE rowid IN") &&
+          !query.includes("octet_length")
+        ) {
+          fetchedBatchSizes.push(params.length);
+        }
+        return Effect.succeed(statement);
+      };
+      const pass3 = yield* maintenance
+        .stripStoredToolOutputImageBytes()
+        .pipe(
+          Effect.provideService(ProjectionMaintenance.ToolOutputImageStripBatchMaxBytes, 10_000),
+          Effect.provideService(Statement.CurrentTransformer, observeBatches),
+        );
+      assert.deepEqual(pass3, { itemCount: 3, eventCount: 3, unreadableItemCount: 0 });
+      // Each 6 KB item plus the 20 KB oversized item must run in its own 1-row batch under a 10 KB cap.
+      assert.deepEqual(fetchedBatchSizes, [1, 1, 1]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+function makeReadImageItem(
+  threadId: ThreadId,
+  id: string,
+  ordinal: number,
+  at: DateTime.Utc,
+  rawBytes: number,
+  fill = 7,
+): Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }> {
+  return {
+    id: TurnItemId.make(id),
+    threadId,
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal,
+    status: "completed",
+    title: "Read",
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
+    type: "dynamic_tool",
+    toolName: "Read",
+    viewedImagePath: `/workspace/${id}.png`,
+    input: { file_path: `/workspace/${id}.png` },
+    output: {
+      content: [
+        {
+          type: "image",
+          source: {
+            type: "base64",
+            media_type: "image/png",
+            data: Buffer.alloc(rawBytes, fill).toString("base64"),
+          },
+        },
+      ],
+    },
+  };
+}
+
+function makePlainReadToolItem(
+  threadId: ThreadId,
+  id: string,
+  at: DateTime.Utc,
+  output: unknown,
+): Extract<OrchestrationV2TurnItem, { readonly type: "dynamic_tool" }> {
+  return {
+    id: TurnItemId.make(id),
+    threadId,
+    runId: null,
+    nodeId: null,
+    providerThreadId: null,
+    providerTurnId: null,
+    nativeItemRef: null,
+    parentItemId: null,
+    ordinal: 1,
+    status: "completed",
+    title: "Read",
+    startedAt: at,
+    completedAt: at,
+    updatedAt: at,
+    type: "dynamic_tool",
+    toolName: "Read",
+    input: { file_path: "/workspace/notes.txt" },
+    ...(output === undefined ? {} : { output }),
+  };
+}
+
+it.effect(
+  "cold-thread retention does not overwrite a concurrent same-timestamp MCP App replacement and withholds the completion mark",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const oldAt = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const idleBefore = DateTime.makeUnsafe("2026-10-10T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:retention-race:mcp");
+      const itemId = TurnItemId.make("turn-item:retention-race:mcp");
+      const readItem = makePlainReadToolItem(threadId, itemId, oldAt, {
+        text: "stale read output ".repeat(50),
+      });
+      const mcpReplacement: OrchestrationV2TurnItem = {
+        ...readItem,
+        title: "Chart",
+        toolName: "charts.render",
+        input: { query: "sales" },
+        output: {
+          [MCP_APP_OUTPUT_KEY]: {
+            attachmentId: "att-rr-mcp",
+            server: "charts",
+            tool: "render",
+            resourceUri: "ui://charts/render",
+          },
+          result: { content: [{ type: "text", text: "live mcp app result" }] },
+        },
+      };
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(threadId, oldAt), archivedAt: oldAt }, oldAt),
+            id: EventId.make("event:rr:mcp:t"),
+          },
+          {
+            id: EventId.make("event:rr:mcp:i1"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldAt,
+            payload: readItem,
+          },
+        ],
+      });
+
+      const beforeProjWrite = yield* Deferred.make<void, Error>();
+      const allowProjWrite = yield* Deferred.make<void, Error>();
+      const race = makeWriteTransactionRace(
+        sql,
+        (query) =>
+          query.includes("FROM orchestration_v2_projection_turn_items") &&
+          query.includes("stored_json"),
+        () =>
+          Deferred.succeed(beforeProjWrite, undefined).pipe(
+            Effect.andThen(Deferred.await(allowProjWrite)),
+          ),
+      );
+
+      const fiber = yield* Effect.forkChild(
+        Effect.gen(function* () {
+          const racingMaint = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+          return yield* racingMaint.pruneColdThreadToolOutput({ idleBefore });
+        }).pipe(
+          Effect.provide(race.layer),
+          Effect.provideService(Statement.CurrentTransformer, race.transformer),
+          Effect.onExit(() =>
+            Deferred.fail(beforeProjWrite, new Error("ended early")).pipe(Effect.ignore),
+          ),
+        ),
+      );
+
+      yield* Deferred.await(beforeProjWrite);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:rr:mcp:i2"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldAt,
+            payload: mcpReplacement,
+          },
+        ],
+      });
+      yield* Deferred.succeed(allowProjWrite, undefined);
+      const pass1 = yield* Fiber.join(fiber);
+
+      assert.equal(pass1.threadCount, 0);
+      const survivingMcp = yield* projections.getTurnItem({ threadId, itemId });
+      assert.equal(JSON.stringify(survivingMcp).includes("live mcp app result"), true);
+      const marks = yield* sql<{ readonly thread_id: string }>`
+        SELECT thread_id FROM orchestration_v2_thread_output_retention WHERE thread_id = ${threadId}
+      `;
+      assert.lengthOf(marks, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "cold-thread retention reconciles pre-race events and withholds the completion mark when a same-timestamp revision removes output",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const oldAt = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const idleBefore = DateTime.makeUnsafe("2026-10-10T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:retention-race:no-output");
+      const itemId = TurnItemId.make("turn-item:retention-race:no-output");
+      const bulkyPayload = "Z".repeat(30_000);
+      const bulkyItem = makePlainReadToolItem(threadId, itemId, oldAt, { text: bulkyPayload });
+      const outputlessItem = makePlainReadToolItem(threadId, itemId, oldAt, undefined);
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(threadId, oldAt), archivedAt: oldAt }, oldAt),
+            id: EventId.make("event:rr:noout:t"),
+          },
+          {
+            id: EventId.make("event:rr:noout:i1"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldAt,
+            payload: bulkyItem,
+          },
+        ],
+      });
+
+      const beforeProjWrite = yield* Deferred.make<void, Error>();
+      const allowProjWrite = yield* Deferred.make<void, Error>();
+      const race = makeWriteTransactionRace(
+        sql,
+        (query) =>
+          query.includes("FROM orchestration_v2_projection_turn_items") &&
+          query.includes("stored_json"),
+        () =>
+          Deferred.succeed(beforeProjWrite, undefined).pipe(
+            Effect.andThen(Deferred.await(allowProjWrite)),
+          ),
+      );
+
+      const fiber = yield* Effect.forkChild(
+        Effect.gen(function* () {
+          const racingMaint = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+          return yield* racingMaint.pruneColdThreadToolOutput({ idleBefore });
+        }).pipe(
+          Effect.provide(race.layer),
+          Effect.provideService(Statement.CurrentTransformer, race.transformer),
+          Effect.onExit(() =>
+            Deferred.fail(beforeProjWrite, new Error("ended early")).pipe(Effect.ignore),
+          ),
+        ),
+      );
+
+      yield* Deferred.await(beforeProjWrite);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:rr:noout:i2"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldAt,
+            payload: outputlessItem,
+          },
+        ],
+      });
+      yield* Deferred.succeed(allowProjWrite, undefined);
+      const pass1 = yield* Fiber.join(fiber);
+
+      // Pass 1 must withhold the completion mark while still pruning the pre-race 30 KB event.
+      assert.equal(pass1.threadCount, 0);
+      assert.equal(pass1.eventCount, 1);
+      const marksAfterPass1 = yield* sql<{ readonly thread_id: string }>`
+        SELECT thread_id FROM orchestration_v2_thread_output_retention WHERE thread_id = ${threadId}
+      `;
+      assert.lengthOf(marksAfterPass1, 0);
+      const eventsAfterPass1 = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_events WHERE stream_id = ${threadId}
+      `;
+      assert.isFalse(eventsAfterPass1.some((row) => row.payload_json.includes(bulkyPayload)));
+
+      // Pass 2 completes cleanly and writes the completion mark with zero bulky events remaining.
+      const pass2 = yield* maintenance.pruneColdThreadToolOutput({ idleBefore });
+      assert.equal(pass2.threadCount, 1);
+      const marksAfterPass2 = yield* sql<{ readonly thread_id: string }>`
+        SELECT thread_id FROM orchestration_v2_thread_output_retention WHERE thread_id = ${threadId}
+      `;
+      assert.lengthOf(marksAfterPass2, 1);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("cold-thread retention preserves concurrent purgeDeletedThread tombstones", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const sink = yield* EventSink.EventSinkV2;
+    const eventStore = yield* EventStore.EventStoreV2;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const oldAt = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+    const idleBefore = DateTime.makeUnsafe("2026-10-10T00:00:00.000Z");
+    const threadId = ThreadId.make("thread:retention-race:purge");
+    const itemId = TurnItemId.make("turn-item:retention-race:purge");
+    yield* sink.write({
+      events: [
+        {
+          ...threadCreated({ ...makeThread(threadId, oldAt), deletedAt: oldAt }, oldAt),
+          id: EventId.make("event:rr:purge:t"),
+        },
+        {
+          id: EventId.make("event:rr:purge:i1"),
+          type: "turn-item.updated",
+          threadId,
+          occurredAt: oldAt,
+          payload: makePlainReadToolItem(threadId, itemId, oldAt, {
+            text: "stale read output ".repeat(50),
+          }),
+        },
+      ],
+    });
+
+    const beforeEventWrite = yield* Deferred.make<void, Error>();
+    const allowEventWrite = yield* Deferred.make<void, Error>();
+    const race = makeWriteTransactionRace(
+      sql,
+      (query) =>
+        query.includes("SELECT sequence, payload_json") &&
+        query.includes("FROM orchestration_events"),
+      () =>
+        Deferred.succeed(beforeEventWrite, undefined).pipe(
+          Effect.andThen(Deferred.await(allowEventWrite)),
+        ),
+    );
+
+    const fiber = yield* Effect.forkChild(
+      Effect.gen(function* () {
+        const racingMaint = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        return yield* racingMaint.pruneColdThreadToolOutput({ idleBefore });
+      }).pipe(
+        Effect.provide(race.layer),
+        Effect.provideService(Statement.CurrentTransformer, race.transformer),
+        Effect.onExit(() =>
+          Deferred.fail(beforeEventWrite, new Error("ended early")).pipe(Effect.ignore),
+        ),
+      ),
+    );
+
+    yield* Deferred.await(beforeEventWrite);
+    yield* maintenance.purgeDeletedThread(threadId);
+    yield* Deferred.succeed(allowEventWrite, undefined);
+    yield* Fiber.join(fiber);
+
+    const decodedEvents = yield* eventStore.read({ threadId }).pipe(Stream.runCollect);
+    assert.isAtLeast(Array.from(decodedEvents).length, 1);
+    assert.isTrue(
+      Array.from(decodedEvents).some((stored) => stored.event.type === "thread.deleted"),
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "cold-thread retention enforces ToolOutputImageStripBatchMaxBytes on projection fetches, event fetches, and conflict rereads",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const oldAt = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const idleBefore = DateTime.makeUnsafe("2026-10-10T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:retention-budget");
+      const items = [0, 1, 2].map((index) => ({
+        ...makePlainReadToolItem(threadId, `turn-item:ret-budget:${index}`, oldAt, {
+          text: String(index).repeat(26_000),
+        }),
+        ordinal: index + 1,
+      }));
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(threadId, oldAt), archivedAt: oldAt }, oldAt),
+            id: EventId.make("event:ret-budget:t"),
+          },
+          ...items.map((item, index) => ({
+            id: EventId.make(`event:ret-budget:i${index}`),
+            type: "turn-item.updated" as const,
+            threadId,
+            occurredAt: oldAt,
+            payload: item,
+          })),
+        ],
+      });
+
+      const fetchedPayloadCounts: Array<number> = [];
+      const race = makeWriteTransactionRace(
+        sql,
+        (query) =>
+          query.includes("SELECT sequence, payload_json") &&
+          query.includes("FROM orchestration_events"),
+        () =>
+          Effect.gen(function* () {
+            // Mutate event payloads right before event UPDATE so missed-sequence reread runs.
+            for (const [index, item] of items.entries()) {
+              yield* sql`
+                UPDATE orchestration_events
+                SET payload_json = ${JSON.stringify({
+                  ...item,
+                  output: { text: String(index + 5).repeat(26_000) },
+                })}
+                WHERE stream_id = ${threadId}
+                  AND event_type = 'turn-item.updated'
+                  AND json_extract(payload_json, '$.id') = ${item.id}
+              `;
+            }
+          }),
+      );
+      const observeAndRace: Statement.Transformer = (statement, client, fiber, span) => {
+        const [query, params] = statement.compile();
+        if (
+          query.includes("payload_json") &&
+          !query.includes("octet_length") &&
+          !query.includes("UPDATE") &&
+          (query.includes("WHERE turn_item_id IN") || query.includes("WHERE sequence IN"))
+        ) {
+          fetchedPayloadCounts.push(params.length);
+        }
+        return race.transformer(statement, client, fiber, span);
+      };
+
+      const pass = yield* Effect.gen(function* () {
+        const racingMaint = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        return yield* racingMaint.pruneColdThreadToolOutput({ idleBefore });
+      }).pipe(
+        Effect.provide(race.layer),
+        Effect.provideService(ProjectionMaintenance.ToolOutputImageStripBatchMaxBytes, 60_000),
+        Effect.provideService(Statement.CurrentTransformer, observeAndRace),
+      );
+
+      assert.equal(pass.threadCount, 0);
+      assert.isAtLeast(fetchedPayloadCounts.length, 4);
+      // 3 x ~26 KB = ~78 KB exceeds 60 KB, so no projection/event/reread query may fetch all 3 rows.
+      assert.isAtMost(Math.max(...fetchedPayloadCounts), 2);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "backfill preserves partially bounded MCP App thumbnails across two full passes at MAX_ON_DEMAND_BYTES boundaries",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:backfill-mcp-boundary");
+      const primaryBase64 = Buffer.alloc(220_000, 3).toString("base64");
+      const thumbBase64 = Buffer.alloc(68, 5).toString("base64");
+      const app = {
+        attachmentId: "att-backfill-boundary",
+        server: "charts",
+        tool: "render",
+        resourceUri: "ui://charts/render",
+      };
+      const emptyOmitted = {
+        content: [{ type: "image", mimeType: "image/png" }],
+        structuredContent: {
+          thumbnail: { type: "image", mimeType: "image/png", data: thumbBase64 },
+          pad: "",
+        },
+      };
+      const padLength = 262_144 - Buffer.byteLength(JSON.stringify(emptyOmitted), "utf8");
+      const mcpItem: OrchestrationV2TurnItem = {
+        id: TurnItemId.make("turn-item:backfill-mcp-262144"),
+        threadId,
+        runId: null,
+        nodeId: null,
+        providerThreadId: null,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 1,
+        status: "completed",
+        title: "Render",
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "dynamic_tool",
+        toolName: "charts.render",
+        input: { chart: "boundary" },
+        output: {
+          [MCP_APP_OUTPUT_KEY]: app,
+          result: {
+            content: [{ type: "image", mimeType: "image/png", data: primaryBase64 }],
+            structuredContent: {
+              thumbnail: { type: "image", mimeType: "image/png", data: thumbBase64 },
+              pad: "x".repeat(padLength),
+            },
+          },
+        },
+      };
+      const detailBefore = turnItemDetailResult(mcpItem);
+      yield* sink.write({
+        events: [
+          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:bmcp:t") },
+          {
+            id: EventId.make("event:bmcp:i"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: mcpItem,
+          },
+        ],
+      });
+
+      const pass1 = yield* maintenance.stripStoredToolOutputImageBytes({ fullScan: true });
+      const pass2 = yield* maintenance.stripStoredToolOutputImageBytes({ fullScan: true });
+      assert.deepEqual(pass1, { itemCount: 1, eventCount: 1, unreadableItemCount: 0 });
+      assert.deepEqual(pass2, { itemCount: 0, eventCount: 0, unreadableItemCount: 0 });
+
+      const stored = yield* projections.getTurnItem({ threadId, itemId: mcpItem.id });
+      const [eventRow] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_events WHERE event_id = 'event:bmcp:i'
+      `;
+      assert.isFalse(JSON.stringify(stored).includes(primaryBase64));
+      assert.isTrue(JSON.stringify(stored).includes(thumbBase64));
+      assert.isFalse(eventRow!.payload_json.includes(primaryBase64));
+      assert.isTrue(eventRow!.payload_json.includes(thumbBase64));
+      assert.deepEqual(turnItemDetailResult(stored), detailBefore);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "backfill keeps double-conflicted reused-rowid projection repairs durable until a later pass succeeds",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:backfill-double-conflict");
+      const anchor = makeReadImageItem(threadId, "turn-item:dc:anchor", 1, now, 1_500);
+      yield* sink.write({
+        events: [
+          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:dc:t") },
+          {
+            id: EventId.make("event:dc:anchor"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: anchor,
+          },
+        ],
+      });
+      yield* maintenance.stripStoredToolOutputImageBytes();
+
+      const [anchorRow] = yield* sql<{ readonly rowid: number }>`
+        SELECT rowid FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${anchor.id}
+      `;
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${anchor.id}`;
+      const conflictItem = makeReadImageItem(threadId, "turn-item:dc:target", 2, now, 12_000, 1);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:dc:target"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: conflictItem,
+          },
+        ],
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_turn_items
+        SET rowid = ${anchorRow!.rowid}
+        WHERE turn_item_id = ${conflictItem.id}
+      `;
+
+      const race = makeWriteTransactionRace(
+        sql,
+        (query) =>
+          query.includes("FROM orchestration_v2_projection_turn_items") &&
+          query.includes("WHERE turn_item_id IN") &&
+          !query.includes("octet_length"),
+        (hit) => {
+          const replacement = makeReadImageItem(threadId, conflictItem.id, 2, now, 12_000, hit + 2);
+          return sql`
+            UPDATE orchestration_v2_projection_turn_items
+            SET payload_json = ${JSON.stringify({
+              title: replacement.title,
+              toolName: replacement.toolName,
+              viewedImagePath: replacement.viewedImagePath,
+              input: replacement.input,
+              output: replacement.output,
+              startedAt: now,
+              completedAt: now,
+              nativeItemRef: null,
+            })}
+            WHERE turn_item_id = ${conflictItem.id}
+          `.pipe(Effect.asVoid);
+        },
+        2,
+      );
+
+      const conflictPass = yield* Effect.gen(function* () {
+        const racingMaint = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        return yield* racingMaint.stripStoredToolOutputImageBytes();
+      }).pipe(
+        Effect.provide(race.layer),
+        Effect.provideService(Statement.CurrentTransformer, race.transformer),
+      );
+      assert.deepEqual(conflictPass, { itemCount: 0, eventCount: 0, unreadableItemCount: 0 });
+      assert.isAbove(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 15_000);
+
+      const recoveryPass = yield* maintenance.stripStoredToolOutputImageBytes();
+      assert.deepEqual(recoveryPass, { itemCount: 1, eventCount: 1, unreadableItemCount: 0 });
+      assert.equal(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "pruneEventStore rewinds the projection image-strip cursor for unstripped reused-rowid items without rewinding on already-stripped Claude Read rows",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const oldDay = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:prune-cursor-rewind");
+
+      // Already-stripped Claude Read row keeps `"type":"base64"` with no raw `"data":` body.
+      const cleanReadItem: OrchestrationV2TurnItem = {
+        ...makePlainReadToolItem(threadId, "turn-item:prune:clean-claude", oldDay, {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", sizeBytes: 12_000 },
+            },
+          ],
+        }),
+        viewedImagePath: "/workspace/clean.png",
+      };
+      const headItem = {
+        ...makePlainReadToolItem(threadId, "turn-item:prune:head", oldDay, { text: "stream head" }),
+        ordinal: 2,
+      };
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated(makeThread(threadId, oldDay), oldDay),
+            id: EventId.make("event:pc:t"),
+          },
+          {
+            id: EventId.make("event:pc:clean"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: cleanReadItem,
+          },
+          {
+            id: EventId.make("event:pc:head"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: headItem,
+          },
+        ],
+      });
+      const [maxSeqClean] = yield* sql<{ readonly seq: number }>`
+        SELECT MAX(sequence) AS seq FROM orchestration_events
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', 1, ${maxSeqClean!.seq}, ${DateTime.formatIso(oldDay)}),
+               ('event-log-prune-mark', 1, ${maxSeqClean!.seq}, ${DateTime.formatIso(oldDay)}),
+               (${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}, 1, 1001, ${DateTime.formatIso(oldDay)})
+        ON CONFLICT(projection_name) DO UPDATE SET
+          last_sequence = excluded.last_sequence,
+          updated_at = excluded.updated_at
+      `;
+      yield* TestClock.setTime(Date.parse("2026-10-03T00:00:00.000Z"));
+      yield* maintenance.pruneEventStore();
+
+      const [cursorAfterClean] = yield* sql<{ readonly last_sequence: number }>`
+        SELECT last_sequence FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}
+      `;
+      assert.equal(cursorAfterClean?.last_sequence, 1001);
+
+      // Now prune an event whose projection still holds raw image bytes below cursor 1001.
+      const dirtyItem = makeReadImageItem(threadId, "turn-item:prune:dirty", 3, oldDay, 6_000, 9);
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make("event:pc:dirty"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: dirtyItem,
+          },
+          {
+            id: EventId.make("event:pc:head2"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: { ...headItem, id: TurnItemId.make("turn-item:prune:head2"), ordinal: 4 },
+          },
+        ],
+      });
+      const [dirtyRow] = yield* sql<{ readonly rowid: number }>`
+        SELECT rowid FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${dirtyItem.id}
+      `;
+      const [maxSeqDirty] = yield* sql<{ readonly seq: number }>`
+        SELECT MAX(sequence) AS seq FROM orchestration_events
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', 1, ${maxSeqDirty!.seq}, ${DateTime.formatIso(oldDay)}),
+               ('event-log-prune-mark', 1, ${maxSeqDirty!.seq}, ${DateTime.formatIso(oldDay)})
+        ON CONFLICT(projection_name) DO UPDATE SET
+          last_sequence = excluded.last_sequence,
+          updated_at = excluded.updated_at
+      `;
+      yield* maintenance.pruneEventStore();
+
+      const [cursorAfterDirty] = yield* sql<{ readonly last_sequence: number }>`
+        SELECT last_sequence FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}
+      `;
+      assert.equal(cursorAfterDirty?.last_sequence, dirtyRow!.rowid - 1);
+      const afterPrunePass = yield* maintenance.stripStoredToolOutputImageBytes();
+      assert.equal(afterPrunePass.itemCount, 1);
+      assert.equal(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "pruneEventStore handles deeply nested (>1,000-level) and malformed JSON payloads without aborting or skipping image cleanup",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const oldDay = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:deep-json-prune");
+      let deepInput: unknown = "leaf";
+      for (let depth = 0; depth < 1_005; depth += 1) deepInput = [deepInput];
+
+      const deepItem: OrchestrationV2TurnItem = {
+        ...makeReadImageItem(threadId, "turn-item:deep:image", 1, oldDay, 6_000, 8),
+        input: deepInput,
+      };
+      const headItem = {
+        ...makePlainReadToolItem(threadId, "turn-item:deep:head", oldDay, { text: "head" }),
+        ordinal: 2,
+      };
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated(makeThread(threadId, oldDay), oldDay),
+            id: EventId.make("event:dj:t"),
+          },
+          {
+            id: EventId.make("event:dj:deep"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: deepItem,
+          },
+          {
+            id: EventId.make("event:dj:head"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: headItem,
+          },
+        ],
+      });
+      // Also insert a truly malformed JSON event row in the prunable range.
+      yield* sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          'event:dj:malformed', 'thread', ${threadId}, 99, 'turn-item.updated',
+          ${DateTime.formatIso(oldDay)}, 'server', '{broken-json', '{}', 2
+        )
+      `;
+      const [maxSeqRow] = yield* sql<{ readonly seq: number }>`
+        SELECT MAX(sequence) AS seq FROM orchestration_events
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', 1, ${maxSeqRow!.seq}, ${DateTime.formatIso(oldDay)}),
+               ('event-log-prune-mark', 1, ${maxSeqRow!.seq}, ${DateTime.formatIso(oldDay)}),
+               (${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}, 1, 1001, ${DateTime.formatIso(oldDay)})
+        ON CONFLICT(projection_name) DO UPDATE SET
+          last_sequence = excluded.last_sequence,
+          updated_at = excluded.updated_at
+      `;
+      yield* TestClock.setTime(Date.parse("2026-10-03T00:00:00.000Z"));
+      const pruned = yield* maintenance.pruneEventStore();
+      assert.isAtLeast(pruned.deletedEventCount, 2);
+
+      // Cursor rewound conservatively so the deeply nested Read image projection still strips cleanly.
+      const stripPass = yield* maintenance.stripStoredToolOutputImageBytes();
+      assert.equal(stripPass.itemCount, 1);
+      assert.equal(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "backfill re-budgets reconciliation projection fetches after pauses when queued rows grow concurrently",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:reconcile-pause-growth");
+      const anchors = [0, 1, 2].map((index) =>
+        makeReadImageItem(threadId, `turn-item:rpg:anchor:${index}`, index + 1, now, 1_000, 1),
+      );
+      yield* sink.write({
+        events: [
+          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:rpg:t") },
+          ...anchors.map((item, index) => ({
+            id: EventId.make(`event:rpg:a:${index}`),
+            type: "turn-item.updated" as const,
+            threadId,
+            occurredAt: now,
+            payload: item,
+          })),
+        ],
+      });
+      yield* maintenance.stripStoredToolOutputImageBytes();
+
+      // Reuse all three anchor rowids below the saved item cursor so the event scan drives reconciliation.
+      const anchorRows = yield* sql<{ readonly rowid: number; readonly turn_item_id: string }>`
+        SELECT rowid, turn_item_id FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${threadId}
+        ORDER BY rowid ASC
+      `;
+      yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id = ${threadId}`;
+      const targets = [0, 1, 2].map((index) =>
+        makeReadImageItem(
+          threadId,
+          `turn-item:rpg:target:${index}`,
+          10 + index,
+          now,
+          11_000,
+          2 + index,
+        ),
+      );
+      yield* sink.write({
+        events: targets.map((item, index) => ({
+          id: EventId.make(`event:rpg:t:${index}`),
+          type: "turn-item.updated" as const,
+          threadId,
+          occurredAt: now,
+          payload: item,
+        })),
+      });
+      for (const [index, target] of targets.entries()) {
+        yield* sql`
+          UPDATE orchestration_v2_projection_turn_items
+          SET rowid = ${anchorRows[index]!.rowid}
+          WHERE turn_item_id = ${target.id}
+        `;
+      }
+
+      // Start targets[0] at ~53 KB (batch 1 = 1 row) and targets[1], targets[2] at ~15 KB each
+      // (30 KB combined pre-pause, then grow both to ~40 KB each = 80 KB > 60 KB during pause).
+      const initialBig0 = makeReadImageItem(threadId, targets[0]!.id, 10, now, 40_000, 9);
+      yield* sql`
+        UPDATE orchestration_v2_projection_turn_items
+        SET payload_json = ${JSON.stringify({
+          title: initialBig0.title,
+          toolName: initialBig0.toolName,
+          viewedImagePath: initialBig0.viewedImagePath,
+          input: initialBig0.input,
+          output: initialBig0.output,
+          startedAt: now,
+          completedAt: now,
+          nativeItemRef: null,
+        })}
+        WHERE turn_item_id = ${targets[0]!.id}
+      `;
+
+      let grewDuringPause = false;
+      const reconcileFetchCounts: Array<number> = [];
+      const observeFetches: Statement.Transformer = (statement) => {
+        const [query, params] = statement.compile();
+        if (
+          query.includes("FROM orchestration_v2_projection_turn_items") &&
+          query.includes("WHERE turn_item_id IN") &&
+          !query.includes("octet_length")
+        ) {
+          reconcileFetchCounts.push(params.length);
+        }
+        return Effect.succeed(statement);
+      };
+
+      const pass = yield* maintenance
+        .stripStoredToolOutputImageBytes({
+          betweenPages: Effect.gen(function* () {
+            if (grewDuringPause || reconcileFetchCounts.length === 0) return;
+            grewDuringPause = true;
+            // Grow targets[1] and targets[2] to ~40 KB base64 each (~80 KB combined > 60 KB cap).
+            for (const target of targets.slice(1)) {
+              const bigger = makeReadImageItem(
+                threadId,
+                target.id,
+                target.ordinal,
+                now,
+                30_000,
+                12,
+              );
+              yield* sql`
+                UPDATE orchestration_v2_projection_turn_items
+                SET payload_json = ${JSON.stringify({
+                  title: bigger.title,
+                  toolName: bigger.toolName,
+                  viewedImagePath: bigger.viewedImagePath,
+                  input: bigger.input,
+                  output: bigger.output,
+                  startedAt: now,
+                  completedAt: now,
+                  nativeItemRef: null,
+                })}
+                WHERE turn_item_id = ${target.id}
+              `;
+            }
+          }).pipe(Effect.orDie),
+        })
+        .pipe(
+          Effect.provideService(ProjectionMaintenance.ToolOutputImageStripBatchMaxBytes, 60_000),
+          Effect.provideService(Statement.CurrentTransformer, observeFetches),
+        );
+
+      assert.isTrue(grewDuringPause);
+      assert.deepEqual(pass, { itemCount: 3, eventCount: 3, unreadableItemCount: 0 });
+      // Every single reconciliation fetch must stay at 1 row once rows grow to ~40 KB under the 60 KB cap.
+      assert.deepEqual(reconcileFetchCounts, [1, 1, 1]);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "backfill enforces ToolOutputImageStripBatchMaxBytes on growing projection conflict retries",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:backfill-grow-retry");
+      const growItems = [0, 1, 2].map((index) =>
+        makeReadImageItem(threadId, `turn-item:grow:${index}`, index + 1, now, 3_000, 4 + index),
+      );
+      yield* sink.write({
+        events: [
+          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:gr:t") },
+          ...growItems.map((item, index) => ({
+            id: EventId.make(`event:gr:${index}`),
+            type: "turn-item.updated" as const,
+            threadId,
+            occurredAt: now,
+            payload: item,
+          })),
+        ],
+      });
+
+      const retryFetchCounts: Array<number> = [];
+      const race = makeWriteTransactionRace(
+        sql,
+        (query) =>
+          query.includes("FROM orchestration_v2_projection_turn_items") &&
+          query.includes("WHERE rowid IN") &&
+          !query.includes("octet_length"),
+        () =>
+          Effect.forEach(growItems, (item, index) => {
+            const bigger = makeReadImageItem(threadId, item.id, index + 1, now, 18_750, 10 + index);
+            return sql`
+              UPDATE orchestration_v2_projection_turn_items
+              SET payload_json = ${JSON.stringify({
+                title: bigger.title,
+                toolName: bigger.toolName,
+                viewedImagePath: bigger.viewedImagePath,
+                input: bigger.input,
+                output: bigger.output,
+                startedAt: now,
+                completedAt: now,
+                nativeItemRef: null,
+              })}
+              WHERE turn_item_id = ${item.id}
+            `;
+          }).pipe(Effect.asVoid),
+      );
+      const observeAndRace: Statement.Transformer = (statement, client, fiber, span) => {
+        const [query, params] = statement.compile();
+        if (
+          query.includes("FROM orchestration_v2_projection_turn_items") &&
+          query.includes("WHERE turn_item_id IN") &&
+          !query.includes("octet_length")
+        ) {
+          retryFetchCounts.push(params.length);
+        }
+        return race.transformer(statement, client, fiber, span);
+      };
+
+      const growPass = yield* Effect.gen(function* () {
+        const racingMaint = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        return yield* racingMaint.stripStoredToolOutputImageBytes();
+      }).pipe(
+        Effect.provide(race.layer),
+        Effect.provideService(ProjectionMaintenance.ToolOutputImageStripBatchMaxBytes, 60_000),
+        Effect.provideService(Statement.CurrentTransformer, observeAndRace),
+      );
+
+      assert.equal(growPass.itemCount, 3);
+      assert.isAtLeast(retryFetchCounts.length, 2);
+      assert.isAtMost(Math.max(...retryFetchCounts), 2);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "backfill invokes betweenPages after every event batch even when projections need no reconciliation",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:backfill-empty-pace");
+      const paceItems = [0, 1, 2, 3].map((index) =>
+        makeReadImageItem(threadId, `turn-item:pace:${index}`, index + 1, now, 4_500, 15 + index),
+      );
+      yield* sink.write({
+        events: [
+          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:ep:t") },
+          ...paceItems.map((item, index) => ({
+            id: EventId.make(`event:ep:${index}`),
+            type: "turn-item.updated" as const,
+            threadId,
+            occurredAt: now,
+            payload: item,
+          })),
+        ],
+      });
+      for (const item of paceItems) {
+        yield* sql`
+          UPDATE orchestration_v2_projection_turn_items
+          SET payload_json = ${JSON.stringify({
+            title: "Read",
+            toolName: "Read",
+            input: { file_path: "/workspace/plain.txt" },
+            output: { text: "plain text" },
+            startedAt: now,
+            completedAt: now,
+            nativeItemRef: null,
+          })}
+          WHERE turn_item_id = ${item.id}
+        `;
+      }
+
+      let betweenPagesCount = 0;
+      const pacePass = yield* maintenance
+        .stripStoredToolOutputImageBytes({
+          betweenPages: Effect.sync(() => {
+            betweenPagesCount += 1;
+          }),
+        })
+        .pipe(
+          Effect.provideService(ProjectionMaintenance.ToolOutputImageStripBatchMaxBytes, 7_000),
+        );
+      assert.equal(pacePass.eventCount, 4);
+      assert.isAtLeast(betweenPagesCount, 4);
     }).pipe(Effect.provide(layerTest)),
 );

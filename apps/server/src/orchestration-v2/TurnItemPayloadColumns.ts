@@ -18,6 +18,48 @@ export const TURN_ITEM_PAYLOAD_COLUMN_KEYS: ReadonlyArray<string> = TURN_ITEM_PA
   ([key]) => key,
 );
 
+export interface TurnItemPayloadColumnRow {
+  readonly turn_item_id: string;
+  readonly thread_id: string;
+  readonly run_id: string | null;
+  readonly node_id: string | null;
+  readonly provider_thread_id: string | null;
+  readonly provider_turn_id: string | null;
+  readonly parent_item_id: string | null;
+  readonly ordinal: number;
+  readonly type: string;
+  readonly status: string;
+  readonly updated_at: string;
+  readonly payload_json: string;
+}
+
+/** Rebuilds the full turn-item payload object in JS from one raw `payload_json` fetch plus row columns. */
+export function hydrateTurnItemPayloadObject(
+  row: TurnItemPayloadColumnRow,
+): Record<string, unknown> | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.payload_json);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  return {
+    ...(parsed as Record<string, unknown>),
+    id: row.turn_item_id,
+    threadId: row.thread_id,
+    runId: row.run_id,
+    nodeId: row.node_id,
+    providerThreadId: row.provider_thread_id,
+    providerTurnId: row.provider_turn_id,
+    parentItemId: row.parent_item_id,
+    ordinal: row.ordinal,
+    type: row.type,
+    status: row.status,
+    updatedAt: row.updated_at,
+  };
+}
+
 export function stripTurnItemPayloadColumns(payload: Record<string, unknown> | string): string {
   const rest = {
     ...(typeof payload === "string" ? (JSON.parse(payload) as Record<string, unknown>) : payload),
