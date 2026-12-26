@@ -28,12 +28,26 @@ it.each([".", "apps/server"])(
       accountOrder,
       'export { accountStanding } from "@t3tools/shared/usageLimits";\n',
     );
+    // An order can also be built from the ranking facts alone, without a ranking function.
+    const standingOrder = NodePath.join(probes, "standingOrder.ts");
+    NodeFS.writeFileSync(
+      standingOrder,
+      [
+        'import type { AccountTier } from "@t3tools/shared/usageLimits";',
+        "export const signedInFirst = (accounts: ReadonlyArray<{ standing: AccountTier }>) =>",
+        "  accounts.toSorted(",
+        "    (a, b) => Number(a.standing.signInNeeded) - Number(b.standing.signInNeeded),",
+        "  );",
+        "",
+      ].join("\n"),
+    );
     // Only the probes should fail. The other files need root-relative rule exceptions.
     const [command, args] = localVitePlusCommand([
       "lint",
       "--format=json",
       source,
       accountOrder,
+      standingOrder,
       NodePath.join(root, "apps/server/src/ws.ts"),
       NodePath.join(root, "apps/server/src/orchestration-v2/AccountRouting.ts"),
       NodePath.join(root, "apps/server/src/persistence/Migrations/055_OrchestrationV2.ts"),
@@ -55,6 +69,7 @@ it.each([".", "apps/server"])(
         .toSorted(([left = ""], [right = ""]) => left.localeCompare(right)),
     ).toEqual([
       ["eslint(no-restricted-imports)", "accountOrder.ts"],
+      ["eslint(no-restricted-imports)", "standingOrder.ts"],
       ["t3code(no-global-process-runtime)", "probe.ts"],
     ]);
   },

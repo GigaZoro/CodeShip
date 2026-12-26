@@ -5,3 +5,4 @@
 - Between accounts, plan usage now always goes before included API credits, even when the credits expire first. Accounts near a limit still go last, but a weekly limit stops counting in the last 24 hours of that week.
 - An account whose sign-in has expired, or one you keep for chats you send yourself, is no longer named in **Usage → Limits** as the account a limited chat moves to, and CodeShip no longer picks an account with an expired sign-in.
 - A task that names a provider's API account now runs on a plan account whenever any plan's usage would be lost before the API credits.
+- A child task started on a provider now leaves its parent's account when that account is used up or its sign-in has ended. Moves CodeShip makes by itself, and new chats that need an account chosen for them, no longer land on a pay-as-you-go API account while a plan account can run the work.

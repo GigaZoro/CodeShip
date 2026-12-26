@@ -14,6 +14,7 @@ import {
   accountsInWorkOrder,
   hasAutomaticUsageRoom,
   isPayPerUseAccount,
+  isSubscriptionAccount,
   resolveNewThreadModelSelection,
 } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
@@ -88,8 +89,8 @@ function runnableSelection(
 }
 
 /**
- * The first provider with a non-pay-per-use account that can run a turn, on the account of it that
- * work reaches first and that account's default model.
+ * The first provider with a plan account that can run a turn, on the account of it that work
+ * reaches first and that account's default model. A metered account goes only when no plan can.
  */
 function firstRunnableSelection(
   providers: Providers,
@@ -106,9 +107,11 @@ function firstRunnableSelection(
       ? [{ provider, model }]
       : [];
   });
-  const [first] = runnable;
+  const plans = runnable.filter(({ provider }) => isSubscriptionAccount(provider));
+  const candidates = plans.length > 0 ? plans : runnable;
+  const [first] = candidates;
   if (first === undefined) return null;
-  const withRoom = runnable.filter(
+  const withRoom = candidates.filter(
     ({ provider, model }) =>
       provider.driver === first.provider.driver && hasAutomaticUsageRoom(provider, nowMs, model),
   );

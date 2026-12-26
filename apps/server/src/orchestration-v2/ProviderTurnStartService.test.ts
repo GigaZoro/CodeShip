@@ -69,7 +69,6 @@ import { gitOutputLine } from "@t3tools/shared/git";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as NetService from "@t3tools/shared/Net";
-import { ACCOUNT_FUNDING } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
@@ -8480,7 +8479,6 @@ function makeUsageLimitFailoverHarness(input: {
       (input.accountsWithRoom ?? []).map((candidate) => ({
         instanceId: candidate.instanceId,
         model: candidate.model,
-        standing: { funding: ACCOUNT_FUNDING.plan, signInNeeded: false },
       })),
     ),
   );

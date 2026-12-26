@@ -7,7 +7,7 @@ import {
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerSettings as ServerSettingsValue } from "@t3tools/contracts/settings";
 import { snoozeHoldsStop } from "@t3tools/shared/orchestrationV2ThreadError";
-import { canAccountTakeTurn } from "@t3tools/shared/serverSettings";
+import { canAccountTakeTurn, isAccountSignedOut } from "@t3tools/shared/serverSettings";
 import { AUTH_REFRESH_FAILURE_COOLDOWN_MS } from "@t3tools/shared/usageLimits";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -102,7 +102,7 @@ function waitsOnSignedOutAccount(thread: SignedOutInput["thread"], nowMs: number
 /**
  * The search for another account a thread stopped by a rejected login or a transient OAuth refresh
  * failure could move to, or null when it stays: only before the agent did any work, which a new
- * account would repeat. A rejected login moves while the account reads signed out; a transient
+ * account would repeat. A rejected login moves while the account must sign in again; a transient
  * OAuth refresh failure moves during its short cooldown without marking the account signed out.
  */
 function signedOutSearch({ thread, ...input }: SignedOutInput) {
@@ -122,9 +122,9 @@ function signedOutSearch({ thread, ...input }: SignedOutInput) {
     if (!withinCooldown) return null;
     return otherAccountSearch(input, thread, current);
   }
-  return current.auth.status !== "unauthenticated"
-    ? null
-    : otherAccountSearch(input, thread, current);
+  return isAccountSignedOut(current, input.nowMs)
+    ? otherAccountSearch(input, thread, current)
+    : null;
 }
 
 /**

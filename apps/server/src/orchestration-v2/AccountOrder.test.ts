@@ -2,6 +2,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
   ACCOUNT_ORDER_CASES,
@@ -11,6 +12,8 @@ import {
   type AccountOrderCase,
   accountOrderSettings,
   creditedAccount,
+  lapsedAccount,
+  meteredAccount,
   orderedAccount,
   payPerUseAccount,
   weeklyAccount,
@@ -42,6 +45,8 @@ const signedOut = orderedAccount("signedOut", {
   status: "error",
   auth: { status: "unauthenticated" },
 });
+/** Its provider still reports it signed in, but its login has ended. */
+const lapsed = lapsedAccount("ownLapsed");
 const spentApi = payPerUseAccount("spentApi", "exhausted");
 const limitedCodex: ServerProvider = {
   ...weeklyAccount("codex", 0, 100),
@@ -75,12 +80,53 @@ const contextFor = (scene: Scene, others: ReadonlyArray<ServerProvider> = [limit
   };
 };
 
-const search = (scene: Scene) => ({
-  ...contextFor(scene, []),
+const search = (scene: Scene, others: ReadonlyArray<ServerProvider> = []) => ({
+  ...contextFor(scene, others),
   background: true,
   driver: ACCOUNT_ORDER_DRIVER,
   model: ACCOUNT_ORDER_MODEL,
 });
+
+const linearSignIn: ProviderMcpServer = {
+  name: "linear",
+  status: "needsAuth",
+  origin: "config",
+  canSignIn: true,
+  canSignOut: false,
+  removable: false,
+};
+
+/** Asks the routing service, which lists the accounts' MCP servers and running turns itself. */
+const askRouting = Effect.fnUntraced(function* <A>(
+  scene: Scene,
+  others: ReadonlyArray<ServerProvider>,
+  ask: (routing: AccountRouting.AccountRouting["Service"]) => Effect.Effect<A>,
+  fallbackModelSelection: ModelSelection | null = null,
+) {
+  yield* TestClock.setTime(ACCOUNT_ORDER_NOW);
+  const { providers, settings } = contextFor(scene, others);
+  const servers = (instanceId: ProviderInstanceId) =>
+    Effect.succeedSome(scene.signInsNeeded?.includes(instanceId) ? [linearSignIn] : []);
+  const layer = AccountRouting.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ServerSettings.layerTest({ ...settings, fallbackModelSelection }),
+        Layer.mock(ProviderMcp.ProviderMcp)({ discover: servers, listLoaded: servers }),
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+          getRunsUnderwayOn: () => Effect.succeed([]),
+        }),
+        Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed(providers) }),
+      ),
+    ),
+  );
+  return yield* Effect.gen(function* () {
+    return yield* ask(yield* AccountRouting.AccountRouting);
+  }).pipe(Effect.provide(layer));
+});
+
+const idsOf = (accounts: ReadonlyArray<{ readonly instanceId: ProviderInstanceId }>) =>
+  accounts.map(({ instanceId }) => String(instanceId));
 
 const limitedThread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
   id: threadId,
@@ -102,22 +148,24 @@ const limitedThread: ProjectionStore.ProjectionLimitRecoveryCandidate = {
   snoozedUntil: null,
 };
 
-const signedOutThread: ProjectionStore.ProjectionSignedOutCandidate = {
+const signedOutThread = (
+  account: ServerProvider,
+): ProjectionStore.ProjectionSignedOutCandidate => ({
   id: threadId,
   projectId,
-  providerInstanceId: signedOut.instanceId,
-  modelSelection: { ...onLimited, instanceId: signedOut.instanceId },
+  providerInstanceId: account.instanceId,
+  modelSelection: { ...onLimited, instanceId: account.instanceId },
   archivedAt: null,
   settledOverride: null,
   snoozedUntil: null,
   latestRunId: runId,
-  latestRunProviderInstanceId: signedOut.instanceId,
+  latestRunProviderInstanceId: account.instanceId,
   latestRunCompletedAt: stoppedAt,
   latestRunUserMessageId: MessageId.make("message:account-order"),
   workDone: false,
   authRefreshFailovers: 0,
   message: { text: "Go on", context: { version: 1, records: [] }, attachments: [] },
-};
+});
 
 const recheck = (reach: AccountRouting.LimitReach) => ({
   threadLimited: true,
@@ -159,11 +207,28 @@ const recover = (
   return command?.type === "message.dispatch" ? command.modelSelection : undefined;
 };
 
-/** The accounts a delegate that names only the provider may take from the account of `parent`. */
-const delegate = (scene: Scene, parent: { readonly id: string; readonly canRun: boolean }) =>
-  AccountRouting.delegateAccounts(AccountRouting.accountsWithRoom(search(scene)), {
-    instanceId: ProviderInstanceId.make(parent.id),
-    canRun: parent.canRun,
+/** A launch on an account of the scene's provider that can no longer sign in. */
+const launchFrom = (scene: Scene, account: ServerProvider) =>
+  AccountRouting.failoverLimitedLaunch({
+    ...contextFor(scene, [account]),
+    scheduled: true,
+    selection: { ...onLimited, instanceId: account.instanceId },
+  }).selection;
+
+/** Where a chat goes after its account's login failed its latest run. */
+const leaveSignedOut = (scene: Scene, account: ServerProvider) => {
+  const command = signedOutFailoverCommand({
+    ...contextFor(scene, [account]),
+    thread: signedOutThread(account),
+  });
+  return command?.type === "message.dispatch" ? command.modelSelection : undefined;
+};
+
+/** The accounts a delegate that names only the provider of `parent` may take, best first. */
+const delegate = (scene: Scene, parent: string, others: ReadonlyArray<ServerProvider> = []) =>
+  AccountRouting.delegateAccounts({
+    ...search(scene, others),
+    parentInstanceId: ProviderInstanceId.make(parent),
   });
 
 const STARTED_AUTO = "a message to a started Auto chat";
@@ -209,7 +274,16 @@ const PATHS: ReadonlyArray<Path> = [
   ],
   [
     "a delegate that names only the provider of a limited parent",
-    (scene) => delegate(scene, { id: "limited", canRun: false })[0],
+    (scene) => delegate(scene, "limited", [limited])[0],
+  ],
+  [
+    "a delegate that names only the provider of a parent whose login has ended",
+    (scene) => delegate(scene, "ownLapsed", [lapsed])[0],
+  ],
+  ["a scheduled launch that names a signed-out account", (scene) => launchFrom(scene, signedOut)],
+  [
+    "a scheduled launch that names an account whose login has ended",
+    (scene) => launchFrom(scene, lapsed),
   ],
   [
     "a message to a limited chat on a fixed account",
@@ -258,56 +332,24 @@ const PATHS: ReadonlyArray<Path> = [
       return route.kind === "same_provider" ? route.selection : undefined;
     },
   ],
-  [
-    "a chat whose account signed out",
-    (scene) => {
-      const command = signedOutFailoverCommand({
-        ...contextFor(scene, [signedOut]),
-        thread: signedOutThread,
-      });
-      return command?.type === "message.dispatch" ? command.modelSelection : undefined;
-    },
-  ],
+  ["a chat whose account signed out", (scene) => leaveSignedOut(scene, signedOut)],
+  ["a chat whose account's login has ended", (scene) => leaveSignedOut(scene, lapsed)],
 ];
 
 describe("the order in which work reaches the accounts of one provider", () => {
   describe.each(ACCOUNT_ORDER_CASES)("$name", (testCase) => {
     it.effect("the order the routing service returns", () =>
       Effect.gen(function* () {
-        yield* TestClock.setTime(ACCOUNT_ORDER_NOW);
-        const { providers, settings } = contextFor(testCase);
-        const layer = AccountRouting.layer.pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              ServerSettings.layerTest(settings),
-              Layer.mock(ProviderMcp.ProviderMcp)({
-                discover: () => Effect.succeedSome([]),
-                listLoaded: () => Effect.succeedSome([]),
-              }),
-              Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
-                getRunsUnderwayOn: () => Effect.succeed([]),
-              }),
-              Layer.mock(ProviderRegistry.ProviderRegistry)({
-                getProviders: Effect.succeed(providers),
-              }),
-            ),
-          ),
-        );
-        const ranked = yield* Effect.gen(function* () {
-          const routing = yield* AccountRouting.AccountRouting;
-          return yield* routing.accountsWithRoom({
+        const ranked = yield* askRouting(testCase, [limited], (routing) =>
+          routing.accountsWithRoom({
             driver: ACCOUNT_ORDER_DRIVER,
             projectId,
             model: ACCOUNT_ORDER_MODEL,
             background: true,
-          });
-        }).pipe(Effect.provide(layer));
-
-        assert.deepEqual(
-          ranked.map(({ instanceId }) => String(instanceId)),
-          [...testCase.expected],
+          }),
         );
+
+        assert.deepEqual(idsOf(ranked), [...testCase.expected]);
       }),
     );
 
@@ -324,13 +366,11 @@ describe("the order in which work reaches the accounts of one provider", () => {
       }),
     );
 
-    assert.deepEqual(
-      ranked.map(({ instanceId }) => String(instanceId)),
-      ["later", "sooner"],
-    );
+    assert.deepEqual(idsOf(ranked), ["later", "sooner"]);
   });
 
-  // A started Auto chat has Auto choose again instead, which weighs other providers too.
+  // A started Auto chat has Auto choose again instead: its order counts an API-credit grant as
+  // included usage and weighs other providers too.
   it.each(PATHS)(
     "%s spends plan usage that needs an MCP sign-in before API credit",
     (name, target) => {
@@ -357,6 +397,53 @@ describe("the order in which work reaches the accounts of one provider", () => {
     assert.equal(routed.instanceId, expected);
   });
 
+  it("a launch whose API-credit account needs an MCP sign-in goes to plan usage that needs one too", () => {
+    const routed = launch(
+      {
+        accounts: [
+          creditedAccount("named"),
+          creditedAccount("signedIn"),
+          weeklyAccount("plan", 60, 144),
+        ],
+        signInsNeeded: ["named", "plan"],
+      },
+      { selection: { ...onLimited, instanceId: ProviderInstanceId.make("named") } },
+    );
+
+    assert.equal(routed.instanceId, "plan");
+  });
+
+  it.effect("reads the MCP sign-ins of the provider a signed-out launch falls back to", () =>
+    Effect.gen(function* () {
+      const { selection } = yield* askRouting(
+        {
+          accounts: [weeklyAccount("sooner", 60, 30), weeklyAccount("later", 61, 144)],
+          signInsNeeded: ["sooner"],
+        },
+        [signedOutCodex, limited],
+        (routing) => routing.failoverLaunch({ selection: onCodex, projectId }),
+        onLimited,
+      );
+
+      assert.equal(selection.instanceId, "later");
+    }),
+  );
+
+  it.each([
+    ["signed out", signedOut],
+    ["reached the end of its login", lapsed],
+  ])("keeps a queued message on its account with room after the account %s", (_name, account) => {
+    const selection = { ...onLimited, instanceId: account.instanceId };
+
+    const route = AccountRouting.failoverLimitedLaunch({
+      ...contextFor({ accounts: [weeklyAccount("other", 60, 30)] }, [account]),
+      selection,
+      recheck: { ...recheck({ kind: "any_provider" }), threadLimited: false },
+    });
+
+    assert.deepEqual(route.selection, selection);
+  });
+
   it("sends a burst of launches to the next account once the first has no room for more", () => {
     const accounts = [weeklyAccount("later", 61, 144), weeklyAccount("sooner", 60, 30)];
     const activeRuns = new Map<ProviderInstanceId, number>();
@@ -369,9 +456,10 @@ describe("the order in which work reaches the accounts of one provider", () => {
     assert.deepEqual(Object.fromEntries(activeRuns), { sooner: 10, later: 4 });
   });
 
-  it("never moves a chat to a pay-per-use account", () => {
-    const paid = payPerUseAccount("api", "available");
-
+  it.each([
+    ["pay-per-use", payPerUseAccount("api", "available")],
+    ["metered", meteredAccount("api")],
+  ])("never moves a chat to a %s account", (_name, paid) => {
     const targets = PATHS.map(([name, target]) => [name, target({ accounts: [paid] })?.instanceId]);
 
     assert.deepEqual(
@@ -438,19 +526,22 @@ describe("routeAccount", () => {
   });
 });
 
-describe("delegateAccounts", () => {
-  const parent = { id: "parent", canRun: true };
-
-  it.each([
+describe("the account of a delegate that names only its parent's provider", () => {
+  const cases: ReadonlyArray<[name: string, scene: Scene, expected: string]> = [
     [
       "stays on a parent that can run, although another week ends sooner",
       { accounts: [weeklyAccount("parent", 60, 144), weeklyAccount("sooner", 60, 30)] },
-      [],
+      "parent",
+    ],
+    [
+      "stays on a metered parent that can run",
+      { accounts: [meteredAccount("parent"), weeklyAccount("plan", 60, 30)] },
+      "parent",
     ],
     [
       "leaves API credit for plan usage",
       { accounts: [creditedAccount("parent"), weeklyAccount("plan", 60, 144)] },
-      ["plan"],
+      "plan",
     ],
     [
       "leaves an account that needs an MCP sign-in for one that does not",
@@ -458,7 +549,7 @@ describe("delegateAccounts", () => {
         accounts: [weeklyAccount("parent", 60, 30), weeklyAccount("signedIn", 60, 144)],
         signInsNeeded: ["parent"],
       },
-      ["signedIn"],
+      "signedIn",
     ],
     [
       "does not spend API credit to avoid an MCP sign-in",
@@ -466,23 +557,41 @@ describe("delegateAccounts", () => {
         accounts: [weeklyAccount("parent", 60, 30), creditedAccount("credited")],
         signInsNeeded: ["parent"],
       },
-      [],
+      "parent",
     ],
     [
-      "stays on a parent that can run but is not in the list",
+      "leaves a parent at its limit",
+      { accounts: [weeklyAccount("parent", 0, 144), weeklyAccount("other", 60, 30)] },
+      "other",
+    ],
+    [
+      "leaves a parent whose login has ended",
+      { accounts: [lapsedAccount("parent"), weeklyAccount("other", 60, 144)] },
+      "other",
+    ],
+    [
+      "leaves a parent kept for chats a person sends",
       {
-        accounts: [weeklyAccount("parent", 60, 144), weeklyAccount("sooner", 60, 30)],
+        accounts: [weeklyAccount("parent", 60, 30), weeklyAccount("other", 60, 144)],
         interactiveOnly: ["parent"],
       },
-      [],
+      "other",
     ],
-  ] satisfies ReadonlyArray<[string, Scene, ReadonlyArray<string>]>)(
-    "%s",
-    (_name, scene, expected) => {
-      assert.deepEqual(
-        delegate(scene, parent).map(({ instanceId }) => String(instanceId)),
-        [...expected],
+  ];
+
+  it.effect.each(cases)("%s", ([, scene, expected]) =>
+    Effect.gen(function* () {
+      const accounts = yield* askRouting(scene, [], (routing) =>
+        routing.accountsWithRoom({
+          driver: ACCOUNT_ORDER_DRIVER,
+          projectId,
+          model: ACCOUNT_ORDER_MODEL,
+          background: true,
+          parentInstanceId: ProviderInstanceId.make("parent"),
+        }),
       );
-    },
+
+      assert.equal(accounts[0]?.instanceId, expected);
+    }),
   );
 });

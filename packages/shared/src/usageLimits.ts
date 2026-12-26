@@ -376,7 +376,6 @@ function usedUpWindows(provider: ServerProvider | undefined, now: number) {
     const allowedAt = Date.parse(limits.accountReadAt ?? limits.checkedAt);
     return {
       end,
-      live,
       windows: usedUp.filter(
         (window) =>
           !accountWide(window) &&
@@ -384,14 +383,12 @@ function usedUpWindows(provider: ServerProvider | undefined, now: number) {
       ),
     };
   }
-  if (limits.usageAllowed !== false || usedUp.some(accountWide))
-    return { end, live, windows: usedUp };
+  if (limits.usageAllowed !== false || usedUp.some(accountWide)) return { end, windows: usedUp };
   // Its no outranks them too: the fullest account-wide windows hold the account until they reset.
   const held = live.filter(accountWide);
   const fullest = Math.max(...held.map((window) => window.usedPercent));
   return {
     end,
-    live,
     windows: [...usedUp, ...held.filter((window) => window.usedPercent === fullest)],
   };
 }
@@ -869,12 +866,12 @@ export function resolveNewThreadModelSelection(input: {
   const namedFallback = input.providers.find(
     (entry) => entry.instanceId === fallbackSelection.instanceId,
   );
-  if (namedFallback && usable(namedFallback, fallbackSelection.model)) {
-    const resolvedModel =
-      resolveSelectableModel(namedFallback.driver, fallbackSelection.model, namedFallback.models) ??
-      fallbackSelection.model;
-    return adaptFallback(namedFallback, resolvedModel, fallbackSelection);
-  }
+  const namedModel =
+    namedFallback === undefined
+      ? null
+      : resolveSelectableModel(namedFallback.driver, fallbackSelection.model, namedFallback.models);
+  if (namedModel !== null && usable(namedFallback, namedModel))
+    return adaptFallback(namedFallback, namedModel, fallbackSelection);
   const fallbackDriver = resolveFallbackProviderDriver({
     instanceId: fallbackSelection.instanceId,
     providers: input.providers,
@@ -2859,20 +2856,61 @@ export type AccountFailoverStatus =
     }
   | { readonly kind: "exhausted"; readonly until: string | null };
 
+/** When a limit stops holding, and whether that time is a guess rather than one the provider read. */
+export interface LimitEnd {
+  readonly end: number;
+  readonly estimated: boolean;
+}
+
+/** When the used-up usage windows stop limiting `model` (null: account-wide), or null if none does. */
+export function usedUpWindowEnd(
+  provider: ServerProvider,
+  now: number,
+  model: string | null,
+): LimitEnd | null {
+  const window = exhaustedUsageWindow(provider, now, model);
+  if (window === undefined || provider.usageLimits === undefined) return null;
+  return {
+    end: usageWindowLimitEnd(provider.usageLimits, window),
+    estimated: window.resetsAt === undefined,
+  };
+}
+
 /**
- * When the last window holding every model of this account ends, undefined when some model has room.
- * Antigravity limits each model pool apart, so its first pool back frees it.
+ * Providers that meter models strictly by quota pools (e.g. Antigravity's Gemini and third-party
+ * pools) have no account-wide window. When every advertised model is limited, the account itself
+ * has no room until the earliest model's limit ends.
  */
+export function pooledModelsLimitEnd(
+  provider: ServerProvider,
+  modelLimitEnd: (model: string) => LimitEnd | null,
+): LimitEnd | null {
+  const scopes = (provider.usageLimits?.windows ?? []).map((window) =>
+    usageWindowScope(provider.driver, window),
+  );
+  if (
+    scopes.includes("account") ||
+    scopes.every((scope) => scope === "model" || scope === "spending-cap" || scope === "unknown")
+  )
+    return null;
+  let earliest: LimitEnd | null = null;
+  for (const { slug } of provider.models) {
+    const limit = modelLimitEnd(slug);
+    if (limit === null) return null;
+    if (
+      earliest === null ||
+      limit.end < earliest.end ||
+      (limit.end === earliest.end && !limit.estimated && earliest.estimated)
+    )
+      earliest = limit;
+  }
+  return earliest;
+}
+
+/** When this account's used-up windows leave room for some model again, undefined when one has it. */
 function accountHeldUntil(provider: ServerProvider, now: number): number | undefined {
-  const used = usedUpWindows(provider, now);
-  if (used === null) return undefined;
-  const held = exhaustedUsageWindow(provider, now, null);
-  if (held !== undefined) return used.end(held);
-  if (provider.driver !== "antigravity") return undefined;
-  const pools = used.live.filter((window) => !usageWindowAppliesToModel(provider, window, null));
-  return pools.length > 0 && pools.every((window) => used.windows.includes(window))
-    ? Math.min(...pools.map(used.end))
-    : undefined;
+  const limitEnd = (model: string | null) => usedUpWindowEnd(provider, now, model);
+  return (limitEnd(null) ?? pooledModelsLimitEnd(provider, limitEnd))?.end;
 }
 
 /** When a limited account has room again, null when no reading says, undefined when it has room. */

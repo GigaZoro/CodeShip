@@ -94,6 +94,18 @@ export const payPerUseAccount = (id: string, balanceState: "available" | "exhaus
     payPerUse: { ...apiCredit(72), balanceState },
   });
 
+/** An account billed per token by its API key, which no automatic path moves work to. */
+export const meteredAccount = (id: string) =>
+  orderedAccount(id, { auth: { status: "authenticated", type: "apiKey" } });
+
+/** An account its last check found signed in, whose login has ended since. */
+export const lapsedAccount = (id: string) =>
+  weeklyAccount(id, 60, 30, {
+    overrides: {
+      auth: { status: "authenticated", funding: "included", loginExpiresAt: inHours(-0.1) },
+    },
+  });
+
 /** An account whose next turn spends API credit, since its grant ends before its week. */
 export const creditedAccount = (id: string) =>
   weeklyAccount(id, 90, 30, { overrides: { payPerUse: apiCredit(12) } });
@@ -194,15 +206,17 @@ export const ACCOUNT_ORDER_CASES: ReadonlyArray<AccountOrderCase> = [
   },
   {
     name: "no account whose login ended since it was last checked",
-    accounts: [
-      weeklyAccount("lapsed", 60, 30, {
-        overrides: {
-          auth: { status: "authenticated", funding: "included", loginExpiresAt: inHours(-0.1) },
-        },
-      }),
-      weeklyAccount("later", 61, 144),
-    ],
+    accounts: [lapsedAccount("lapsed"), weeklyAccount("later", 61, 144)],
     expected: ["later"],
+  },
+  {
+    name: "no metered account, even when every plan is near its limit",
+    accounts: [
+      meteredAccount("metered"),
+      weeklyAccount("emptier", 5, 144),
+      weeklyAccount("draining", 7, 144),
+    ],
+    expected: ["draining", "emptier"],
   },
   {
     name: "no account kept for chats a person sends",
@@ -223,5 +237,65 @@ export const ACCOUNT_ORDER_CASES: ReadonlyArray<AccountOrderCase> = [
       }),
     ],
     expected: ["reopened", "draining"],
+  },
+];
+
+const poolWindow = (
+  id: "gemini-5h" | "gemini-weekly" | "3p-5h" | "3p-weekly",
+  usedPercent: number,
+  resetsInHours: number,
+): ServerProviderUsageWindow => ({
+  id,
+  kind: id.endsWith("weekly") ? "weekly" : "session",
+  scope: id.startsWith("gemini") ? "gemini-default" : "third-party",
+  label: id,
+  usedPercent,
+  windowDurationMins: id.endsWith("weekly") ? 7 * 24 * 60 : 5 * 60,
+  resetsAt: inHours(resetsInHours),
+});
+
+const listedModel = (slug: string) => ({ slug, name: slug, isCustom: false, capabilities: null });
+
+/** One Antigravity account, which meters Gemini and third-party models apart. */
+export const pooledAccount = (
+  id: string,
+  windows: ReadonlyArray<ServerProviderUsageWindow>,
+): ServerProvider =>
+  orderedAccount(id, {
+    driver: ProviderDriverKind.make("antigravity"),
+    models: [listedModel("gemini-4-neon"), listedModel("claude-opus-5-5")],
+    usageLimits: { checkedAt: inHours(0), source: "antigravity-acp", windows },
+  });
+
+/** When routing and the switch notice must say a pooled account has room again. */
+export const POOLED_ACCOUNT_CASES: ReadonlyArray<{
+  readonly name: string;
+  readonly windows: ReadonlyArray<ServerProviderUsageWindow>;
+  /** Null while one of its models has room. */
+  readonly limitedUntil: string | null;
+}> = [
+  {
+    name: "the first weekly reset when both weeks are used up beside an idle session",
+    windows: [
+      poolWindow("gemini-weekly", 100, 28),
+      poolWindow("3p-weekly", 100, 4),
+      poolWindow("3p-5h", 0, 3),
+    ],
+    limitedUntil: inHours(4),
+  },
+  {
+    name: "the first pool's weekly reset when its session ends sooner",
+    windows: [
+      poolWindow("gemini-5h", 100, 2),
+      poolWindow("gemini-weekly", 100, 28),
+      poolWindow("3p-5h", 100, 3),
+      poolWindow("3p-weekly", 100, 50),
+    ],
+    limitedUntil: inHours(28),
+  },
+  {
+    name: "room while one pool has some left",
+    windows: [poolWindow("gemini-weekly", 60, 28), poolWindow("3p-weekly", 100, 4)],
+    limitedUntil: null,
   },
 ];

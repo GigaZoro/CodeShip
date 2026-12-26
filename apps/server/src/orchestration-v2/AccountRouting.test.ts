@@ -45,6 +45,11 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import type { ProviderMcpServer } from "@t3tools/contracts/providerMcp";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import {
+  ACCOUNT_ORDER_NOW,
+  POOLED_ACCOUNT_CASES,
+  pooledAccount,
+} from "@t3tools/shared/testing/accountOrder";
+import {
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
   METER_REFUSAL_MIN_HOLD_MS,
   meterReadingShowsRoom,
@@ -1289,6 +1294,42 @@ describe("limits from usage meters without a prior runtime refusal (AB#10467)", 
     ),
   );
 });
+
+it.effect.each(POOLED_ACCOUNT_CASES)(
+  "limits name when a pooled account has room again: $name",
+  ({ windows, limitedUntil }) =>
+    Effect.gen(function* () {
+      const pooled = pooledAccount("pooled", windows);
+      yield* TestClock.setTime(ACCOUNT_ORDER_NOW);
+
+      const { accounts } = yield* Effect.gen(function* () {
+        const routing = yield* AccountRouting.AccountRouting;
+        return yield* routing.limits();
+      }).pipe(
+        Effect.provide(
+          AccountRouting.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                Layer.mock(ProviderMcp.ProviderMcp)({}),
+                ServerSettings.layerTest(),
+                Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                  getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
+                }),
+                Layer.mock(ProviderRegistry.ProviderRegistry)({
+                  getProviders: Effect.succeed([pooled]),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      assert.deepEqual(
+        [...accounts],
+        limitedUntil === null ? [] : [[pooled.instanceId, limitedUntil]],
+      );
+    }),
+);
 
 it.effect.each([
   {
@@ -5982,28 +6023,6 @@ describe("MCP sign-ins in the layer", () => {
       );
     }),
   );
-  it.effect("says which accounts with room must sign in to an MCP server again", () =>
-    Effect.gen(function* () {
-      const { layer } = yield* harness;
-      const accounts = yield* Effect.gen(function* () {
-        const routing = yield* AccountRouting.AccountRouting;
-        return yield* routing.accountsWithRoom({
-          driver: claude,
-          projectId,
-          model: "claude-opus-5-5",
-        });
-      }).pipe(Effect.provide(layer));
-      assert.deepEqual(
-        accounts.map((account) => [account.instanceId, account.standing.signInNeeded]),
-        [
-          [primary, false],
-          [second, false],
-          [third, true],
-        ],
-      );
-    }),
-  );
-
   it.effect(
     "skips an account whose usage_limit refusal was recorded silently in SQLite without a visible error item",
     () =>

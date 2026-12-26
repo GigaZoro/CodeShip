@@ -17,6 +17,8 @@ import {
   ACCOUNT_ORDER_DRIVER,
   ACCOUNT_ORDER_NOW,
   accountOrderSettings,
+  POOLED_ACCOUNT_CASES,
+  pooledAccount,
 } from "./testing/accountOrder.ts";
 import {
   type LimitAccount,
@@ -153,6 +155,34 @@ describe("new thread model fallback", () => {
       ).toEqual({ ...gemini, instanceId: included.instanceId });
     },
   );
+  it.each([
+    ["does not list it", "claude-opus-5-5", { models: listing("claude-sonnet-5") }],
+    [
+      "has no room for the model its alias names",
+      "best",
+      {
+        usageLimits: {
+          checkedAt: nowIso,
+          windows: [{ ...window, id: "seven_day_opus", kind: "weekly" as const, usedPercent: 100 }],
+        },
+      },
+    ],
+  ])("goes to a sibling when the saved fallback's account %s", (_name, model, overrides) => {
+    const opus = {
+      ...available,
+      models: listing("claude-opus-5-5").map((entry) => ({ ...entry, aliases: ["best"] })),
+    };
+    const sibling = { ...opus, instanceId: ProviderInstanceId.make("claude_sibling") };
+
+    const { selection: picked } = resolveNewThreadModelSelection({
+      ...defaults,
+      fallbackSelection: { ...fallback, model },
+      providers: [limited, { ...opus, ...overrides }, sibling],
+    });
+
+    expect(picked).toEqual({ instanceId: sibling.instanceId, model: "claude-opus-5-5" });
+  });
+
   it("does not move a new thread to a Claude fallback with paid extra usage only", () => {
     const paid = {
       ...available,
@@ -3769,6 +3799,26 @@ describe("accountFailoverStatus", () => {
     expect(ids(result)).toEqual({ kind: "ready", active: testCase.expected[0] });
   });
 
+  it.each(POOLED_ACCOUNT_CASES)("names when a pooled account has room again: $name", (testCase) => {
+    const accounts = [
+      pooledAccount("pooled", testCase.windows),
+      pooledAccount("reserved", testCase.windows),
+    ];
+
+    const result = accountFailoverStatus({
+      driver: accounts[0]!.driver,
+      providers: accounts,
+      settings: accountOrderSettings(accounts, ["reserved"]),
+      now: ACCOUNT_ORDER_NOW,
+    });
+
+    expect(ids(result)).toEqual(
+      testCase.limitedUntil === null
+        ? { kind: "ready", active: "pooled" }
+        : { kind: "exhausted", until: testCase.limitedUntil },
+    );
+  });
+
   it("never reports a pay-per-use account as a switching target", () => {
     const driver = ProviderDriverKind.make("claudeAgent");
     expect(
@@ -3941,16 +3991,10 @@ describe("accountFailoverStatus", () => {
       id: string,
       windows: ReadonlyArray<{ id: string; usedPercent: number; resetsAt: string }>,
     ) =>
-      account(id, {
-        driver: ProviderDriverKind.make("antigravity"),
-        usageLimits: {
-          checkedAt: "2026-09-03T11:00:00.000Z",
-          windows: windows.map((entry) => ({
-            ...window,
-            ...entry,
-          })),
-        },
-      });
+      pooledAccount(
+        id,
+        windows.map((entry) => ({ ...window, ...entry })),
+      );
     const check = (providers: readonly ServerProvider[]) => ids(status(providers));
 
     // Third-party pool exhausted, Gemini pool still has room -> account remains ready.

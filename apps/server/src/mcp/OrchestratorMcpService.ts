@@ -2708,28 +2708,15 @@ const make = Effect.gen(function* () {
           ? inherited.model
           : candidates.find((provider) => provider.instanceId === instanceId)?.models[0]?.slug);
       if (driverModel !== undefined && Option.isSome(accountRouting)) {
-        const parentCanRun =
-          instanceId === inherited.instanceId &&
-          inheritedCandidate !== undefined &&
-          resolveSelectableModel(requestedDriver, driverModel, inheritedCandidate.models) !==
-            null &&
-          (yield* accountRouting.value.launchLimit({
-            projectId: input.parent.thread.projectId,
-            selection: { instanceId, model: driverModel },
-            background: true,
-            requesterThreadId: input.parent.thread.id,
-          })) === null;
-        const withRoom = yield* accountRouting.value.accountsWithRoom({
+        const accounts = yield* accountRouting.value.accountsWithRoom({
           driver: requestedDriver,
           projectId: input.parent.thread.projectId,
           model: driverModel,
           background: true,
           requesterThreadId: input.parent.thread.id,
+          parentInstanceId: inherited.instanceId,
         });
-        for (const candidate of AccountRouting.delegateAccounts(withRoom, {
-          instanceId: inherited.instanceId,
-          canRun: parentCanRun,
-        })) {
+        for (const candidate of accounts) {
           if (!healthyCandidates.some((provider) => provider.instanceId === candidate.instanceId))
             continue;
           if (
@@ -2740,7 +2727,7 @@ const make = Effect.gen(function* () {
           )
             continue;
           instanceId = candidate.instanceId;
-          driverModel = candidate.model;
+          if (instanceId !== inherited.instanceId) driverModel = candidate.model;
           break;
         }
       }

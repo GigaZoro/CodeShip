@@ -60,7 +60,6 @@ import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
-import { ACCOUNT_FUNDING } from "@t3tools/shared/usageLimits";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -5403,18 +5402,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             failoverLaunch: (input) =>
               Effect.succeed({ selection: input.selection, failover: null }),
             accountsWithRoom: () =>
-              Ref.get(limit).pipe(
-                Effect.map((limited) =>
-                  limited === null
-                    ? [
-                        {
-                          ...selection,
-                          standing: { funding: ACCOUNT_FUNDING.plan, signInNeeded: false },
-                        },
-                      ]
-                    : [],
-                ),
-              ),
+              Ref.get(limit).pipe(Effect.map((limited) => (limited === null ? [selection] : []))),
           }),
           ServerSettings.layerTest(),
         );
@@ -7778,23 +7766,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             candidateDriver: driver,
           },
           {
-            name: "inherited-needs-mcp-sign-in",
-            inheritedEnabled: true,
-            peerEnabled: true,
-            explicit: false,
-            selectedInstanceId: codexAltInstanceId,
-            candidateDriver: driver,
-          },
-          {
-            name: "inherited-needs-mcp-sign-in-beside-api-credit",
-            inheritedEnabled: true,
-            peerEnabled: true,
-            explicit: false,
-            selectedInstanceId: codexInstanceId,
-            candidateDriver: driver,
-          },
-          {
-            name: "inherited-on-prepaid-credits",
+            name: "routing-leaves-inherited",
             inheritedEnabled: true,
             peerEnabled: true,
             explicit: false,
@@ -7867,37 +7839,15 @@ describe("OrchestratorMcpService provider resolution", () => {
                   assert.isFalse(input.discoverMcpSignIns);
                   return { selection: input.selection, failover: null };
                 }),
-              accountsWithRoom: () =>
+              accountsWithRoom: ({ parentInstanceId }) =>
                 Effect.succeed([
-                  ...(testCase.peerEnabled
-                    ? [
-                        {
-                          instanceId: codexAltInstanceId,
-                          model: "codex-alt-model",
-                          standing: {
-                            funding:
-                              testCase.name === "inherited-needs-mcp-sign-in-beside-api-credit"
-                                ? ACCOUNT_FUNDING.apiCredit
-                                : ACCOUNT_FUNDING.plan,
-                            signInNeeded: false,
-                          },
-                        },
-                      ]
+                  ...(testCase.inheritedEnabled &&
+                  testCase.name !== "routing-leaves-inherited" &&
+                  parentInstanceId === codexInstanceId
+                    ? [{ instanceId: codexInstanceId, model: "gpt-5.4" }]
                     : []),
-                  ...(testCase.inheritedEnabled
-                    ? [
-                        {
-                          instanceId: codexInstanceId,
-                          model: "gpt-5.4",
-                          standing: {
-                            funding:
-                              testCase.name === "inherited-on-prepaid-credits"
-                                ? ACCOUNT_FUNDING.prepaidCredits
-                                : ACCOUNT_FUNDING.plan,
-                            signInNeeded: testCase.name.startsWith("inherited-needs-mcp-sign-in"),
-                          },
-                        },
-                      ]
+                  ...(testCase.peerEnabled
+                    ? [{ instanceId: codexAltInstanceId, model: "codex-alt-model" }]
                     : []),
                 ]),
             }),

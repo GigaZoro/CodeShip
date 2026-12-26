@@ -43,6 +43,10 @@ const ACCOUNT_RANKING_FILES = [
 const RESTRICTED_ACCOUNT_RANKING_IMPORTS = {
   name: "@t3tools/shared/usageLimits",
   importNames: [
+    "ACCOUNT_FUNDING",
+    "AccountFunding",
+    "AccountStanding",
+    "AccountTier",
     "accountHeadroomPercent",
     "accountStanding",
     "compareAccountTiers",

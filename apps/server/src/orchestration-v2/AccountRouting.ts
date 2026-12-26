@@ -55,6 +55,7 @@ import {
 import {
   canAccountTakeTurn,
   isAccountReady,
+  isAccountSignedOut,
   isMetaOrchestratorModel,
   orderProviderInstancesForFailover,
   quotaAwareAutoProfiles,
@@ -68,7 +69,6 @@ import {
   ACCOUNT_FUNDING,
   type AccountFunding,
   type AccountStanding,
-  type AccountTier,
   AUTH_REFRESH_FAILURE_COOLDOWN_MS,
   codexCreditStanding,
   hasIncludedUsage,
@@ -82,6 +82,8 @@ import {
   accountStanding,
   compareAccountTiers,
   leavesForBetterAccount,
+  type LimitEnd,
+  pooledModelsLimitEnd,
   rankAccounts,
   isCodexCloudAccount,
   isMeteredAntigravity,
@@ -94,7 +96,7 @@ import {
   usageObservationFresh,
   usageWindowLimitEnd,
   usageWindowAppliesToModel,
-  usageWindowScope,
+  usedUpWindowEnd,
 } from "@t3tools/shared/usageLimits";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -190,12 +192,6 @@ const APP_CAP_RETRY_MS = 60 * 60_000;
 
 const limitEndIso = (end: number) =>
   Number.isFinite(end) ? DateTime.formatIso(DateTime.makeUnsafe(end)) : null;
-
-/** When a limit stops holding, and whether that time is a guess rather than one the provider read. */
-interface LimitEnd {
-  readonly end: number;
-  readonly estimated: boolean;
-}
 
 /** When a refusal stops holding: its future reset, else the bounded hold from the refusal. */
 export function recordedUsageLimitEnd(
@@ -298,60 +294,18 @@ function runsOnCredits(provider: ServerProvider, input: LimitInput, model: strin
   );
 }
 
-/** When the used-up usage windows stop limiting `model` (null: account-wide), or null if none does. */
-function usedUpWindowEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
-  const window = exhaustedUsageWindow(provider, input.nowMs, model);
-  if (window === undefined || provider.usageLimits === undefined) return null;
-  return {
-    end: usageWindowLimitEnd(provider.usageLimits, window),
-    estimated: window.resetsAt === undefined,
-  };
-}
+/** When the plan itself has room for `model`, whatever credits the account could spend before that. */
+const planWindowLimitEnd = (provider: ServerProvider, input: LimitInput, model: string | null) =>
+  usedUpWindowEnd(provider, input.nowMs, model);
 
 /**
- * `usedUpWindowEnd`, or null while the account can run on prepaid credits the user allowed and
+ * `planWindowLimitEnd`, or null while the account can run on prepaid credits the user allowed and
  * has left, or on included Claude API credits. Paid Claude extra usage is not plan room.
  */
 function windowLimitEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
   return runsOnCredits(provider, input, model) || hasUsableApiCredit(provider, input.nowMs)
     ? null
-    : usedUpWindowEnd(provider, input, model);
-}
-
-/**
- * Providers that meter models strictly by quota pools (e.g. Antigravity's Gemini and third-party
- * pools) have no account-wide window. When every advertised model is limited, the account itself
- * has no room until the earliest model's limit ends.
- */
-function allPooledModelsLimitedDetail(
-  provider: ServerProvider,
-  input: LimitInput,
-  windowEndFor: typeof windowLimitEnd,
-): LimitEnd | null {
-  if (provider.models.length === 0) return null;
-  const windows = provider.usageLimits?.windows ?? [];
-  let hasPoolWindow = false;
-  for (const window of windows) {
-    const scope = usageWindowScope(provider.driver, window);
-    if (scope === "account") return null;
-    if (scope !== "model" && scope !== "spending-cap" && scope !== "unknown") {
-      hasPoolWindow = true;
-    }
-  }
-  if (!hasPoolWindow) return null;
-  let earliest: LimitEnd | null = null;
-  for (const entry of provider.models) {
-    const modelDetail = usageLimitDetail(provider, input, entry.slug, windowEndFor);
-    if (modelDetail === null) return null;
-    if (
-      earliest === null ||
-      modelDetail.end < earliest.end ||
-      (modelDetail.end === earliest.end && !modelDetail.estimated && earliest.estimated)
-    ) {
-      earliest = modelDetail;
-    }
-  }
-  return earliest;
+    : planWindowLimitEnd(provider, input, model);
 }
 
 /** Active transient OAuth refresh cooldown end for this account, or null when none holds. */
@@ -401,7 +355,9 @@ function accountLimitDetail(
   const usageDetail =
     direct !== null || model !== undefined
       ? direct
-      : allPooledModelsLimitedDetail(provider, input, windowEndFor);
+      : pooledModelsLimitEnd(provider, (slug) =>
+          usageLimitDetail(provider, input, slug, windowEndFor),
+        );
   if (usageDetail === null) return refreshCooldown;
   return refreshCooldown !== null && refreshCooldown.end > usageDetail.end
     ? refreshCooldown
@@ -941,17 +897,18 @@ const standingFor = (
     activeRuns: input.activeRuns?.get(provider.instanceId),
   });
 
-/** The accounts that can take the work, in the order it reaches them. */
-export function accountsWithRoom(
-  input: AccountSearch & McpSignIns,
-  observe?: ObserveAccount,
-): ReadonlyArray<{
+interface AccountWithRoom {
   readonly instanceId: ProviderInstanceId;
   readonly model: string;
   /** New work on it spends the prepaid credits the user allowed, not plan usage. */
   readonly onCredits: boolean;
-  readonly standing: AccountStanding;
-}> {
+}
+
+/** `accountsWithRoom` with what ranked each account, which stays in this module. */
+function rankedAccounts(
+  input: AccountSearch & McpSignIns,
+  observe?: ObserveAccount,
+): ReadonlyArray<AccountWithRoom & { readonly standing: AccountStanding }> {
   if (input.funding !== "verified" && !driverKnowsModelRoom(input, input.driver, input.model)) {
     if (observe)
       for (const provider of input.providers) observe(provider.instanceId, "unsupported_driver");
@@ -973,22 +930,48 @@ export function accountsWithRoom(
   return rankAccounts(input.settings.providerInstanceFailoverOrder, eligible);
 }
 
+const withoutStanding = ({ instanceId, model, onCredits }: AccountWithRoom): AccountWithRoom => ({
+  instanceId,
+  model,
+  onCredits,
+});
+
+/** The accounts that can take the work, in the order it reaches them. */
+export function accountsWithRoom(
+  input: AccountSearch & McpSignIns,
+  observe?: ObserveAccount,
+): ReadonlyArray<AccountWithRoom> {
+  return rankedAccounts(input, observe).map(withoutStanding);
+}
+
 /**
- * Where a delegate that names only its parent's provider may run, best first. A parent that can run
- * it keeps it, unless it would spend credits or must sign in to an MCP server again and so start
- * the child without its tools: then an account of a better tier takes it.
+ * Where a delegate that names only its parent's provider may run, best first. A parent that can
+ * take it goes before every account of its own tier, whichever week ends sooner. It gives the
+ * child up only to spare credits, or an MCP sign-in the child would start without.
  */
-export function delegateAccounts<
-  T extends { readonly instanceId: ProviderInstanceId; readonly standing: AccountTier },
->(
-  withRoom: ReadonlyArray<T>,
-  parent: { readonly instanceId: ProviderInstanceId; readonly canRun: boolean },
-): ReadonlyArray<T> {
-  if (!parent.canRun) return withRoom;
-  const own = withRoom.find((account) => account.instanceId === parent.instanceId);
-  return own === undefined
-    ? []
-    : withRoom.filter((account) => compareAccountTiers(account.standing, own.standing) < 0);
+export function delegateAccounts(
+  input: AccountSearch & McpSignIns & { readonly parentInstanceId: ProviderInstanceId },
+): ReadonlyArray<AccountWithRoom> {
+  const ranked = rankedAccounts(input);
+  const parent = input.providers.find(
+    (provider) =>
+      provider.instanceId === input.parentInstanceId &&
+      provider.driver === input.driver &&
+      !isPayPerUseAccount(provider),
+  );
+  const model = parent === undefined ? null : runnableModel(parent, input);
+  if (parent === undefined || model === null || accountLimitEnd(parent, input, model) !== null)
+    return ranked.map(withoutStanding);
+  const onCredits = runsOnCredits(parent, input, model);
+  const own = standingFor(parent, input, model, onCredits);
+  const others = ranked.filter(({ instanceId }) => instanceId !== parent.instanceId);
+  const goesFirst = ({ standing }: (typeof others)[number]) =>
+    compareAccountTiers(standing, own) < 0;
+  return [
+    ...others.filter(goesFirst).map(withoutStanding),
+    { instanceId: parent.instanceId, model, onCredits },
+    ...others.filter((account) => !goesFirst(account)).map(withoutStanding),
+  ];
 }
 
 function accountSearchEligibility(provider: ServerProvider, input: AccountSearch) {
@@ -1144,8 +1127,8 @@ export function routeAccount(input: AccountRouteInput): ModelSelection {
   const backgroundSearch = { ...search, background: true };
   const withRoom =
     input.observe && input.settings.failoverLimitedThreads
-      ? accountsWithRoom(backgroundSearch, input.observe)
-      : accountsWithRoom(backgroundSearch);
+      ? rankedAccounts(backgroundSearch, input.observe)
+      : rankedAccounts(backgroundSearch);
   const pickWithRoom = () => {
     if (current !== undefined && !isPayPerUseAccount(current)) {
       const model = modelWithRoom(current, search);
@@ -1316,14 +1299,14 @@ function routeNamedLaunch(input: AccountRoutingContext & McpSignIns & LaunchInpu
   if (!input.settings.failoverLimitedThreads && !disallowedForBackground) {
     return stay;
   }
-  const signedOut = current.enabled && current.auth.status === "unauthenticated";
+  const signedOut = current.enabled && isAccountSignedOut(current, input.nowMs);
   const limited = accountLimitEnd(current, input, input.selection.model) !== null;
   const onCredits =
     !limited && runsOnCredits(current, input, canonicalModel(current, input.selection.model));
   const mcpServers = pendingSignIns(input, current.instanceId);
   if (!disallowedForBackground && !signedOut && !limited && !onCredits && mcpServers.length === 0)
     return stay;
-  const others = accountsWithRoom({
+  const others = rankedAccounts({
     ...input,
     background: true,
     driver: current.driver,
@@ -1339,10 +1322,7 @@ function routeNamedLaunch(input: AccountRoutingContext & McpSignIns & LaunchInpu
   // An account that can take the launch gives it up only for one that saves credits or a sign-in.
   const target = mustLeave
     ? others[0]
-    : others.find(
-        ({ standing }) =>
-          compareAccountTiers(standing, own) < 0 && (onCredits || !standing.signInNeeded),
-      );
+    : others.find(({ standing }) => compareAccountTiers(standing, own) < 0);
   if (target !== undefined) {
     return {
       selection: { ...input.selection, instanceId: target.instanceId, model: target.model },
@@ -1555,7 +1535,7 @@ function crossProviderRoutes(
       ...search,
       selection,
       driver,
-      accounts: accountsWithRoom(
+      accounts: rankedAccounts(
         {
           ...input,
           background: true,
@@ -1809,7 +1789,7 @@ function searchLimitFailover(
   let credit: LimitFailoverPick | undefined;
   for (const profile of [input.selection, ...alternatives]) {
     const sameModel = !("tierDistance" in profile);
-    const accounts = accountsWithRoom(
+    const accounts = rankedAccounts(
       {
         ...input,
         driver: current.driver,
@@ -2140,7 +2120,7 @@ export function startedAutoRoute(
   if (canStay && acceptsRecovery(current.instanceId, admission.model)) {
     return { kind: "stay", selection: owner };
   }
-  const target = accountsWithRoom({
+  const target = rankedAccounts({
     ...input,
     funding: "verified",
     background: true,
@@ -2163,7 +2143,10 @@ export function startedAutoRoute(
   return canStay ? { kind: "stay", selection: owner } : { kind: "reroute" };
 }
 
-/** The fallback model selection, when it or another account of its provider can take the launch now. */
+/**
+ * The fallback model selection, when its account or a plan account of its provider can take the
+ * launch now. Only the account the person saved may be billed by use.
+ */
 function fallbackLaunch(
   input: AccountRoutingContext &
     McpSignIns & { readonly projectId: ProjectId; readonly background?: boolean },
@@ -2184,7 +2167,11 @@ function fallbackLaunch(
       isPayPerUseAccount(provider)
     )
       return [];
-    const model = runnableModel(provider, { ...input, model: fallback.model });
+    const admission = { ...input, model: fallback.model };
+    const model =
+      provider.instanceId === fallback.instanceId
+        ? runnableModel(provider, admission)
+        : usableModel(provider, admission);
     if (model === null || accountLimitEnd(provider, input, model) !== null) return [];
     const standing = standingFor(provider, input, model, runsOnCredits(provider, input, model));
     return [{ instanceId: provider.instanceId, provider, model, standing }];
@@ -2274,7 +2261,7 @@ function selectionAccounts(
       {
         instanceId: provider.instanceId,
         end,
-        planEnd: accountLimitDetail(provider, input, model, usedUpWindowEnd)?.end ?? null,
+        planEnd: accountLimitDetail(provider, input, model, planWindowLimitEnd)?.end ?? null,
       },
     ];
   });
@@ -2758,7 +2745,8 @@ export class AccountRouting extends Context.Service<
     >;
     /**
      * Subscription accounts that can run this model, in the order work reaches them
-     * (`compareAccounts`).
+     * (`compareAccounts`). For a delegate that names only its parent's provider, pass the parent's
+     * account: `delegateAccounts` decides whether the child stays on it.
      */
     readonly accountsWithRoom: (
       input: {
@@ -2769,14 +2757,9 @@ export class AccountRouting extends Context.Service<
         readonly funding?: "verified";
         /** The destination directory of the actual launch, including a worktree. */
         readonly cwd?: string;
+        readonly parentInstanceId?: ProviderInstanceId;
       } & CreditRequest,
-    ) => Effect.Effect<
-      ReadonlyArray<{
-        readonly instanceId: ProviderInstanceId;
-        readonly model: string;
-        readonly standing: AccountTier;
-      }>
-    >;
+    ) => Effect.Effect<ReadonlyArray<Pick<AccountWithRoom, "instanceId" | "model">>>;
     /** Account-wide usage limits for the requester's new work, ending at the provider reset or T3 hold end. */
     readonly limits: (input?: CreditRequest) => Effect.Effect<{
       readonly accounts: ReadonlyMap<ProviderInstanceId, string | null>;
@@ -4065,12 +4048,17 @@ export const layer = Layer.effect(
             nowMs: DateTime.toEpochMillis(now),
             creditAccess: yield* readCreditAccess(settings, providers, input.requesterThreadId),
           };
-          const choices = accountsWithRoom(context);
+          const { parentInstanceId } = input;
+          const rank = (search: typeof context & Pick<AccountRoutingContext, "activeRuns">) =>
+            parentInstanceId === undefined
+              ? accountsWithRoom(search)
+              : delegateAccounts({ ...search, parentInstanceId });
+          const choices = rank(context);
           const activeRuns =
             choices.length > 1
               ? yield* readActiveRunCounts(projections.getRunsUnderwayOn, providers, input.driver)
               : null;
-          return activeRuns?.size ? accountsWithRoom({ ...context, activeRuns }) : choices;
+          return activeRuns?.size ? rank({ ...context, activeRuns }) : choices;
         },
         (effect) =>
           effect.pipe(
@@ -4456,13 +4444,9 @@ export const layer = Layer.effect(
             return yield* finish(mcpSignInsNeeded);
           }
           const route = failoverLimitedLaunch({ ...context, mcpSignInsNeeded: new Map() });
-          const crossProvider =
-            route.failover?.reason === "usageLimit" &&
-            route.failover.crossProviderFrom !== undefined;
-          const destinationDriver = crossProvider
-            ? (providers.find((provider) => provider.instanceId === route.selection.instanceId)
-                ?.driver ?? driver)
-            : driver;
+          const destinationDriver =
+            providers.find((provider) => provider.instanceId === route.selection.instanceId)
+              ?.driver ?? driver;
           const mcpSignInsNeeded = yield* readMcpSignIns(mcp, {
             ...context,
             mode: "discover",

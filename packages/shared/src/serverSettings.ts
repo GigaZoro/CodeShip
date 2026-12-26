@@ -244,6 +244,13 @@ export function isAccountReady(account: RunnableAccount): boolean {
   );
 }
 
+/** Whether the account must sign in again: its provider says so, or its login has ended by `nowMs`. */
+export function isAccountSignedOut(account: Pick<ServerProvider, "auth">, nowMs: number): boolean {
+  return (
+    account.auth.status === "unauthenticated" || isLoginExpired(account.auth.loginExpiresAt, nowMs)
+  );
+}
+
 /**
  * Whether this account is set up to take turns in the project (null: on this machine), usage limits
  * and models aside. A picker that sends work asks `canAccountTakeTurn`, which also reads the clock.
@@ -265,8 +272,7 @@ export function canAccountTakeTurn(
   { nowMs, ...options }: { readonly nowMs: number; readonly background?: boolean | undefined },
 ): boolean {
   return (
-    canAccountRun(account, settings, projectId, options) &&
-    !isLoginExpired(account.auth.loginExpiresAt, nowMs)
+    canAccountRun(account, settings, projectId, options) && !isAccountSignedOut(account, nowMs)
   );
 }
 

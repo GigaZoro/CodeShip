@@ -249,6 +249,34 @@ describe("ManualStepChats", () => {
     }),
   );
 
+  it.effect.each([
+    ["a plan near its limit before a metered account", [signedIn], signedIn],
+    ["a metered account when no plan can run", [], signedOut],
+  ] as const)("starts on %s when no default model is configured", ([, plans, expected]) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const metered = provider(signedOut, { auth: { status: "authenticated", type: "apiKey" } });
+      const nearLimit = {
+        usageLimits: {
+          checkedAt: DateTime.formatIso(now),
+          windows: [
+            {
+              id: "seven_day",
+              kind: "weekly" as const,
+              label: "Weekly",
+              usedPercent: 93,
+              resetsAt: DateTime.formatIso(DateTime.add(now, { hours: 144 })),
+            },
+          ],
+        },
+      };
+
+      const { launches } = yield* start([metered, ...plans.map((id) => provider(id, nearLimit))]);
+
+      expect(launches[0]?.modelSelection).toEqual({ instanceId: expected, model: "large" });
+    }),
+  );
+
   it.effect("starts on the account whose week ends first when no default model is configured", () =>
     Effect.gen(function* () {
       const now = yield* DateTime.now;
