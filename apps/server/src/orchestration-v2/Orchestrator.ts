@@ -2047,59 +2047,6 @@ function withFailureQueueHold(run: OrchestrationV2Run, owner: RunId | undefined)
   };
 }
 
-function cancelledQueuedRunEvents(
-  projection: Pick<OrchestrationV2ThreadProjection, "nodes" | "attempts">,
-  threadId: ThreadId,
-  run: OrchestrationV2Run,
-  now: DateTime.Utc,
-): ReadonlyArray<Omit<OrchestrationV2DomainEvent, "id">> {
-  const rootNode =
-    run.rootNodeId === null
-      ? undefined
-      : projection.nodes.find((candidate) => candidate.id === run.rootNodeId);
-  const attempt =
-    run.activeAttemptId === null
-      ? undefined
-      : projection.attempts.find((candidate) => candidate.id === run.activeAttemptId);
-  return [
-    {
-      type: "run.updated" as const,
-      threadId,
-      runId: run.id,
-      ...(run.rootNodeId === null ? {} : { nodeId: run.rootNodeId }),
-      providerInstanceId: run.providerInstanceId,
-      occurredAt: now,
-      payload: { ...run, status: "cancelled" as const, queuePosition: null, completedAt: now },
-    },
-    ...(attempt === undefined || rootNode === undefined
-      ? []
-      : [
-          {
-            type: "run-attempt.updated" as const,
-            threadId,
-            runId: run.id,
-            nodeId: rootNode.id,
-            providerInstanceId: run.providerInstanceId,
-            occurredAt: now,
-            payload: { ...attempt, status: "cancelled" as const, completedAt: now },
-          },
-        ]),
-    ...(rootNode === undefined
-      ? []
-      : [
-          {
-            type: "node.updated" as const,
-            threadId,
-            runId: run.id,
-            nodeId: rootNode.id,
-            providerInstanceId: run.providerInstanceId,
-            occurredAt: now,
-            payload: { ...rootNode, status: "cancelled" as const, completedAt: now },
-          },
-        ]),
-  ];
-}
-
 function nextQueuedRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
 ): OrchestrationV2Run | undefined {
@@ -2449,6 +2396,22 @@ function isSupersededResume(run: OrchestrationV2Run, latest: OrchestrationV2Run 
   return (
     run.manualContinuationOfRunId !== undefined && run.manualContinuationOfRunId !== latest?.id
   );
+}
+
+// A retry and the release of the messages behind it share a command. Its projection still
+// contains the queued resumes the retry just cancelled.
+function remainingQueuedRuns(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+  pending: ReadonlyArray<OrchestrationV2DomainEvent>,
+) {
+  const cancelled = new Set(
+    pending.flatMap((event) =>
+      event.type === "run.updated" && event.payload.status === "cancelled"
+        ? [event.payload.id]
+        : [],
+    ),
+  );
+  return runs.filter((run) => run.status === "queued" && !cancelled.has(run.id));
 }
 
 function queuedRunCancellationEvents(
@@ -4434,9 +4397,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 occurredAt: now,
                 payload: withFailureQueueHold(run, failureOwner),
               })),
-              ...stoppedWakes.flatMap((run) =>
-                cancelledQueuedRunEvents(projection, threadId, run, now),
-              ),
+              ...stoppedWakes.flatMap((run) => queuedRunCancellationEvents(projection, run, now)),
               ...stoppedSessions.map((session) => ({
                 type: "provider-session.detached" as const,
                 threadId,
@@ -5851,6 +5812,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const supersededResumeEvents = Effect.fn("Orchestrator.supersededResumeEvents")(function* (
+    threadId: ThreadId,
+    queued: ReadonlyArray<OrchestrationV2Run>,
+    latest: OrchestrationV2Run | null,
+  ) {
+    const stale = queued.filter((run) => isSupersededResume(run, latest));
+    if (stale.length === 0) return [];
+    const roots = yield* projectionStore
+      .getThreadRecords(threadId, ["nodes", "attempts"], {
+        nodeIds: stale.flatMap((run) => (run.rootNodeId === null ? [] : [run.rootNodeId])),
+      })
+      .pipe(Effect.mapError((cause) => new OrchestratorProjectionError({ threadId, cause })));
+    const now = yield* DateTime.now;
+    return stale.flatMap((run) => queuedRunCancellationEvents(roots, run, now));
+  });
+
   // A hold waits for a person to review what they queued. Nobody reviews messages from agents,
   // the server or scheduled tasks, or holds a restart placed, so a later completed run releases
   // those unless it was stopped. A send the repository cap holds follows only a turn it arrived
@@ -5879,6 +5856,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       worktreeSetupPending(projection)
     )
       return;
+    const cancellations = yield* supersededResumeEvents(threadId, held, latest);
+    if (cancellations.length > 0) yield* writeSystemEvents(cancellations);
     // A restart's resume goes first; what the restart held waits until it has run. A resume whose
     // run a later one superseded will stand down, so it holds nothing.
     const resumeSources = projection.runs.filter(
@@ -5907,12 +5886,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       continues ? projection.runs.filter((run) => run.status === "cancelled") : [],
     );
     const turnEndedAt = latest.status === "completed" ? latest.completedAt : null;
-    const released = held.filter((run) =>
-      run.queueHeldByRepoCap === true
-        ? turnEndedAt !== null && DateTime.isGreaterThan(turnEndedAt, run.requestedAt)
-        : run.queueHeldByRestart === true ||
-          unattended.has(run.userMessageId) ||
-          queuedDuringRestartCut(run, cutRuns),
+    const released = held.filter(
+      (run) =>
+        !isSupersededResume(run, latest) &&
+        (run.queueHeldByRepoCap === true
+          ? turnEndedAt !== null && DateTime.isGreaterThan(turnEndedAt, run.requestedAt)
+          : run.queueHeldByRestart === true ||
+            unattended.has(run.userMessageId) ||
+            queuedDuringRestartCut(run, cutRuns)),
     );
     if (released.length === 0) return;
     yield* writeSystemEvents(
@@ -12557,7 +12538,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       startsOrQueuesRun &&
       continuationSourceRunId === undefined &&
       projection.runs.some((run) => {
-        // A person's new message replaces a held resume. Only actual messages keep their place.
+        // A person's new message replaces a held resume, even one carrying recovery guidance.
         if (
           run.status !== "queued" ||
           (run.queueHeld === true &&
@@ -18888,7 +18869,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     const followRestartedRun = Effect.gen(function* () {
       const now = yield* DateTime.now;
-      for (const heldRun of repoCapHeld) {
+      for (const heldRun of remainingQueuedRuns(repoCapHeld, yield* Ref.get(events))) {
         yield* emit(
           events,
           command,
@@ -19175,6 +19156,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         },
       });
     }
+    for (const queued of remainingQueuedRuns(projection.runs, yield* Ref.get(events))) {
+      if (queued.manualContinuationOfRunId !== undefined) {
+        yield* emitQueuedRunCancellation({ command, events, projection, run: queued, now });
+      }
+    }
     yield* rerunFromStart(
       command,
       {
@@ -19293,8 +19279,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (latestExecutedRun(runs)?.id !== retry.runId) return;
     const draining = yield* isUpdateDraining;
     const emitEvent = emit(events, command);
-    for (const run of runs) {
-      if (run.status === "queued" && run.queueReleasedForFailure?.runId === retry.runId) {
+    for (const run of remainingQueuedRuns(runs, yield* Ref.get(events))) {
+      if (run.queueReleasedForFailure?.runId === retry.runId) {
         const { queueReleasedForFailure: _release, queueReleasedBy: _actor, ...rest } = run;
         yield* emitEvent({
           type: "run.updated",
@@ -19308,7 +19294,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       // The repo-cap queue alone starts a send held by the cap; a failed run's retry is not a slot.
       if (
-        run.status !== "queued" ||
         run.queueHeld !== true ||
         run.queueHeldByRepoCap === true ||
         (retry.automatic && run.queueHeldByFailure !== retry.runId)
@@ -23340,18 +23325,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         }
         let queued = projection.runs.filter((run) => run.status === "queued");
-        const stale = queued.filter((run) => isSupersededResume(run, latest));
-        if (stale.length > 0) {
-          const roots = yield* loadProjectionForCommand(command, ["nodes", "attempts"], {
-            nodeIds: stale.flatMap((run) => (run.rootNodeId === null ? [] : [run.rootNodeId])),
-          });
-          const now = yield* DateTime.now;
-          for (const run of stale) {
-            yield* emitQueuedRunCancellation({ command, events, projection: roots, run, now });
-          }
+        const cancellations = yield* supersededResumeEvents(command.threadId, queued, latest);
+        if (cancellations.length > 0) {
+          for (const event of cancellations) yield* emit(events, command)(event);
           queued = queued.filter((run) => !isSupersededResume(run, latest));
-          if (queued.length === 0 || (selectedRun && isSupersededResume(selectedRun, latest)))
-            break;
+          if (selectedRun && isSupersededResume(selectedRun, latest)) break;
         }
         const ordered = queuedRunsInDeliveryOrder({ runs: queued, messages: projection.messages });
         const nextRun = selectedRun ?? ordered[0];
@@ -23436,6 +23414,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               events,
               effects,
             )));
+        if (revived) queued = remainingQueuedRuns(queued, yield* Ref.get(events));
         // The revived message goes first; the one Send now picked still goes right after it.
         const sendNowOrder =
           revived && selectedRun !== undefined

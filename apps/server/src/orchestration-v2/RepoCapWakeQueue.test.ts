@@ -1345,12 +1345,27 @@ it.effect("without an admission service the queue starts every held send", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+const restartRecovery = (replay: typeof layerReplay, drain: typeof UpdateDrain.layer) =>
+  ProviderRuntimeRecoveryService.layer.pipe(
+    Layer.provide(Layer.mergeAll(replay, IdAllocator.layer, ServerSettings.layerTest(), drain)),
+    Layer.provide(
+      Layer.succeed(ProviderContinuationRequests.ProviderContinuationRequests, {
+        offer: () => Effect.void,
+        take: Effect.never,
+      }),
+    ),
+  );
+
 it.effect.each([
   "current",
   "superseded at admission",
   "superseded before queue release",
   "superseded at dequeue",
+  "superseded at startup",
   "overtaken by Send now",
+  "revived at admission",
+  "revived on queue release",
+  "revived after the last stale resume",
 ] as const)("rechecks a manual resume held for the repo cap when %s", (scenario) =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1370,6 +1385,15 @@ it.effect.each([
         },
       ],
     });
+    let cut: RunId | undefined;
+    if (scenario.startsWith("revived")) {
+      const [next] = yield* agentSend(threadId, "restart", false);
+      assert.isDefined(next);
+      cut = next.id;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      yield* recovery.reconcile("startup");
+      assert.equal((yield* runsOf(threadId)).find((run) => run.id === cut)?.status, "cancelled");
+    }
     yield* orchestrator.dispatch({
       type: "message.dispatch",
       commandId: CommandId.make("command:held-resume"),
@@ -1383,7 +1407,7 @@ it.effect.each([
       manualContinuationOfRunId: original.id,
       holdForRepoCap: true,
     });
-    const held = (yield* runsOf(threadId))[1]!;
+    const held = (yield* runsOf(threadId)).at(-1)!;
     assert.isTrue(held.queueHeldByRepoCap);
     if (scenario.startsWith("superseded")) {
       yield* writeCompletedRun({
@@ -1416,6 +1440,26 @@ it.effect.each([
         ),
       );
       assert.deepEqual(yield* holdsOf(threadId, [message.id]), [["starting", false, false]]);
+    } else if (
+      scenario === "revived on queue release" ||
+      scenario === "revived after the last stale resume"
+    ) {
+      if (scenario === "revived after the last stale resume") {
+        yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
+          id: EventId.make("event:older-resume"),
+          type: "run.updated",
+          threadId,
+          occurredAt: now,
+          payload: { ...held, manualContinuationOfRunId: RunId.make("older-source") },
+        });
+      }
+      yield* orchestrator.dispatch({
+        type: "queue.resume",
+        threadId,
+        commandId: CommandId.make("command:resume-queue"),
+      });
+    } else if (scenario === "superseded at startup") {
+      yield* orchestrator.resumeQueuedRuns;
     } else if (scenario === "superseded at dequeue") {
       // Older servers could commit a release before the newer run finished.
       yield* (yield* ProjectionStore.ProjectionStoreV2).apply({
@@ -1435,10 +1479,13 @@ it.effect.each([
         runId: held.id,
       });
     }
+    if (cut !== undefined) {
+      assert.equal((yield* runsOf(threadId)).find((run) => run.id === cut)?.status, "starting");
+    }
     assert.deepEqual(yield* holdsOf(threadId, [held.id]), [
       [scenario === "current" ? "starting" : "cancelled", false, false],
     ]);
-  }).pipe(Effect.provide(layerTest)),
+  }).pipe(Effect.provide(Layer.merge(layerTest, restartRecovery(layerReplay, UpdateDrain.layer)))),
 );
 
 it.effect("a person's own send starts the held one: app messages are never held back", () =>
@@ -3020,17 +3067,7 @@ it.effect(
       ProviderAdapterRegistry.layerFromAdapters([adapter]),
       { databaseLayer: layerDb, runEffectWorker: false },
     );
-    const layerRecovery = ProviderRuntimeRecoveryService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(layerRep, IdAllocator.layer, ServerSettings.layerTest(), layerDrain),
-      ),
-      Layer.provide(
-        Layer.succeed(ProviderContinuationRequests.ProviderContinuationRequests, {
-          offer: () => Effect.void,
-          take: Effect.never,
-        }),
-      ),
-    );
+    const layerRecovery = restartRecovery(layerRep, layerDrain);
     const layerRestartTest = Layer.mergeAll(
       layerDb,
       ProjectionStore.layer.pipe(Layer.provide(layerDb)),
@@ -3188,17 +3225,7 @@ it.effect(
         },
       },
     );
-    const layerRecovery = ProviderRuntimeRecoveryService.layer.pipe(
-      Layer.provide(
-        Layer.mergeAll(layerRep, IdAllocator.layer, ServerSettings.layerTest(), layerDrain),
-      ),
-      Layer.provide(
-        Layer.succeed(ProviderContinuationRequests.ProviderContinuationRequests, {
-          offer: () => Effect.void,
-          take: Effect.never,
-        }),
-      ),
-    );
+    const layerRecovery = restartRecovery(layerRep, layerDrain);
     const layerCeilingTest = Layer.mergeAll(
       layerDb,
       ProjectionStore.layer.pipe(Layer.provide(layerDb)),
