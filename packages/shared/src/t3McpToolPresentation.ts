@@ -493,6 +493,9 @@ const T3_MCP_TOOLS: Readonly<Record<string, T3McpToolDefinition>> = {
 
 export const T3_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(Object.keys(T3_MCP_TOOLS));
 
+// PowerShell reads ‘ ’ ‚ ‛ as single quotes and “ ” „ as double quotes, and ignores case in variable names.
+export const T3_ACP_POWERSHELL_LAUNCHER = String.raw`(?:\$env:T3_ACP_MCP_CALL|\$\{env:T3_ACP_MCP_CALL\}|'[^'\n\u2018-\u201B]*[\\/]acp-mcp-call\.cmd'|"[^"\n\x60$\u201C-\u201E]*[\\/]acp-mcp-call\.cmd")`;
+
 function normalizeT3McpToolLabel(value: string): string {
   return value.replace(/\s+(?:complete|completed)\s*$/i, "").trim();
 }

@@ -116,6 +116,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { makeThreadFind } from "./ThreadFind.ts";
+import { blockedOnThreadWaitForAdmission, type LiveThreadCall } from "./terminalThreadWait.ts";
 import { LANDING_UNIT_MAX_DEPTH, landsInPlace } from "../peer/LandCommand.ts";
 import { isNonImplementationThread } from "../peer/ThreadIntent.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
@@ -151,6 +152,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as Statement from "effect/sql/Statement";
 
@@ -842,6 +844,12 @@ export interface OlderSettledThreadsListing {
   readonly folderCounts: ReadonlyArray<OrchestrationV2OlderSettledFolderCount>;
 }
 
+interface LiveThreadWait {
+  readonly threadId: ThreadId;
+  readonly runId: RunId;
+  readonly tool: LiveThreadCall["tool"];
+}
+
 export interface ProjectionStoreV2Shape {
   readonly searchThreadStream: (
     input: OrchestrationV2SearchThreadInput,
@@ -1182,6 +1190,8 @@ export interface ProjectionStoreV2Shape {
     ReadonlyArray<ActiveTurnWorkspace>,
     ProjectionStoreV2Error
   >;
+  /** A terminal bridge can hide the tool's arguments from the projected turn. */
+  readonly registerThreadWait: (wait: LiveThreadWait) => Effect.Effect<void, never, Scope.Scope>;
   /** Whether the only work executing in the active turn is waiting for other threads. */
   readonly isBlockedOnThreadWait: (
     threadId: ThreadId,
@@ -13259,6 +13269,52 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
         Effect.mapError((cause) => new ProjectionStoreSetupError({ cause })),
       );
 
+    // A shell may finish before its request. That request cannot vouch for a later command,
+    // even one in the same run with the same tool and arguments.
+    const liveThreadWaits = new Map<string, Set<LiveThreadCall>>();
+    const waitKey = (threadId: ThreadId, runId: RunId) => `${threadId}\0${runId}`;
+    const registerThreadWait = Effect.fn("ProjectionStore.registerThreadWait")(function* ({
+      threadId,
+      runId,
+      tool,
+    }: LiveThreadWait) {
+      const key = waitKey(threadId, runId);
+      const items = new Set<string>();
+      if (tool !== "async") {
+        const rows = yield* sql<{ readonly turn_item_id: string }>`
+          SELECT turn_item_id FROM orchestration_v2_projection_turn_items
+            INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+          WHERE thread_id = ${threadId} AND run_id = ${runId}
+            AND status IN ('running', 'waiting') AND type IN ('command_execution', 'dynamic_tool')
+        `.pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Could not verify the waiting terminal command", {
+              threadId,
+              runId,
+              cause,
+            }).pipe(Effect.as([])),
+          ),
+        );
+        // A late projection is indistinguishable from the next command. Keep the seat.
+        if (rows.length === 0) return;
+        for (const row of rows) items.add(row.turn_item_id);
+      }
+      const call = { tool, items };
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          const calls = liveThreadWaits.get(key) ?? new Set<LiveThreadCall>();
+          calls.add(call);
+          liveThreadWaits.set(key, calls);
+          return calls;
+        }),
+        (calls) =>
+          Effect.sync(() => {
+            calls.delete(call);
+            if (calls.size === 0) liveThreadWaits.delete(key);
+          }),
+      );
+    });
+
     // Admission needs only the running turn's live work. A full shell also reads provider
     // sessions and message history. If the active run is ambiguous, keep the seat.
     const isBlockedOnThreadWait: ProjectionStoreV2Shape["isBlockedOnThreadWait"] = (threadId) =>
@@ -13283,7 +13339,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
           const id = turnItems[0]?.runId;
           return (
             id != null &&
-            deriveBlockedOnThreadWait({ activeRun: { id, status: "running" }, turnItems })
+            blockedOnThreadWaitForAdmission(
+              id,
+              turnItems,
+              liveThreadWaits.get(waitKey(threadId, id)),
+            )
           );
         }),
       );
@@ -14537,6 +14597,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, SqlClient.SqlClient> =
       getThreadWorktreePaths: readOnReader(getThreadWorktreePaths),
       getCheckoutThreads: readOnReader(getCheckoutThreads),
       getActiveTurnWorkspaces: readOnReader(getActiveTurnWorkspaces),
+      registerThreadWait: readOnReader(registerThreadWait),
       isBlockedOnThreadWait: readOnReader(isBlockedOnThreadWait),
       getRepoCapacityWorktrees: readOnReader(getRepoCapacityWorktrees),
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),

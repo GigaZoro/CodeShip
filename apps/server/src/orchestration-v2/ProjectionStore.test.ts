@@ -3569,6 +3569,178 @@ it.effect("SQL shells flag only an active turn blocked solely on T3 thread waits
     yield* updateItem({ ...blockingDelegation, status: "completed", completedAt: at });
     yield* assertBlocked(false);
 
+    // A terminal command can hand control back to the agent before its server request ends.
+    const bridge = {
+      ...command,
+      id: TurnItemId.make("item:thread-wait:bridge"),
+      input: 'node entry.js acp-mcp-call delegate_task - < "$args"',
+    };
+    yield* updateItem(bridge);
+    const blocked = () => store.isBlockedOnThreadWait(threadId);
+    const register = (runId: RunId) =>
+      store.registerThreadWait({ threadId, runId, tool: "delegate_task" });
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* register(initial.runs[0]!.id);
+        assert.isFalse(yield* blocked());
+        yield* register(run.id);
+        assert.isTrue(yield* blocked());
+        const call = "node entry.js acp-mcp-call delegate_task -";
+        const ps = "& $env:T3_ACP_MCP_CALL delegate_task -";
+        const cmd = "C:\\Users\\me\\.t3\\userdata\\acp\\acp-mcp-call.cmd delegate_task -";
+        const misclassified: string[] = [];
+        for (const input of [
+          `args='{"task":"Fix search & replace"}'\n${call} <<< "$args"`,
+          `cd /srv && ${call} <<'T3_ARGS'\n{"task":"Find & fix"}\nT3_ARGS`,
+          'out=$("$T3_ACP_MCP_CALL" delegate_task - <<< "$args")',
+          `printf '%s' "$args" | ${call}; echo done`,
+          `${call}<<< "$args"`,
+          "$args | & $env:T3_ACP_MCP_CALL delegate_task - 2>&1",
+          "$args | & ${env:T3_ACP_MCP_CALL} delegate_task -",
+          'cd /srv && ELECTRON_RUN_AS_NODE=1 "/Applications/CodeShip (Dev).app/Contents/MacOS/CodeShip (Dev)" acp-mcp-call delegate_task - <<\'T3_ARGS\'\n{"task":"x"}\nT3_ARGS',
+          "ELECTRON_RUN_AS_NODE=1 /opt/CodeShip/codeship acp-mcp-call delegate_task - < a.json",
+          "env ELECTRON_RUN_AS_NODE=1 /opt/CodeShip/codeship acp-mcp-call delegate_task - < a.json",
+          '"${T3_ACP_MCP_NODE}" "${T3_ACP_MCP_ENTRYPOINT}" acp-mcp-call delegate_task -',
+          '"${T3_ACP_MCP_CALL}" delegate_task - < a.json',
+          "bash -lc 'node /srv/t3/bin.ts acp-mcp-call delegate_task - < a.json'",
+          "$args | & $env:T3_ACP_MCP_CALL delegate_task - *>&1",
+          `'{"task":"x"}' |\n  ${ps}`,
+          `$args = @'\r\n{"task":"Start-Job; A & B"}\r\n'@\r\n$args |\r\n  ${ps}`,
+          "$args |\r\n  & 'C:\\Program Files\\acp-mcp-call.cmd' delegate_task -",
+          `$args = Get-Content -Raw 'args.json'; $args | ${ps}`,
+          `Get-Content .\\args.json -Raw | ${ps}`,
+          `Get-Content -Raw -Encoding UTF8 a.json | ${ps}`,
+          `$args = Get-Content -Encoding utf8 -Raw a.json\r\n$args |\r\n  ${ps}`,
+          `$args | & "C:\\Users\\O'Brien\\acp-mcp-call.cmd" delegate_task -`,
+          `bash -c 'cat a.json' | ${call}`,
+          `sh <<'EOF'\ncat a.json\nEOF\n${call} < a.json`,
+          `source /dev/stdin <<< 'cd /srv'; ${call} < a.json`,
+          `'{"task":"Run Start-Job & cmd /c start"}' | ${ps}`,
+          `@{ task = 'run npm start'; mode = 'wait' } | ConvertTo-Json -Compress | ${ps}`,
+          `echo npm start; ${call} < args.json`,
+          "'C:\\Program Files\\acp-mcp-call.cmd' delegate_task - < a.json",
+          `type a.json | ${cmd}`,
+          `Get-Content -Raw a.json | ${cmd}`,
+          `set -eu; args=$(cat a.json); ${call} <<< "$args"`,
+          '$args = @\'\n{"task":"Don\'t forget A & B"}\n\'@\n$args | & $env:T3_ACP_MCP_CALL delegate_task -',
+          "@'\r\n{\"task\":\"Don't forget A & B\"}\r\n'@ | & 'C:\\Program Files\\acp-mcp-call.cmd' delegate_task - *>&1",
+        ]) {
+          yield* updateItem({ ...bridge, input });
+          if (!(yield* blocked())) misclassified.push(`refused: ${input}`);
+        }
+        for (const input of [
+          `(npm test > t.log 2>&1 &)\n${call} <<< "$args"`,
+          `npm test& ${call} <<< "$args"`,
+          `${call} <<< "$args"& npm test`,
+          `coproc npm test; ${call} <<< "$args"`,
+          "Start-Job { npm test }; $args | & $env:T3_ACP_MCP_CALL delegate_task -",
+          `bash -c 'npm test > t.log 2>&1 & echo started'\n${call}`,
+          `bash -lc "cd /srv && npm run build & disown"\n${call}`,
+          `sh <<'EOF'\nnpm test &\nEOF\n${call}`,
+          `eval 'npm test &'\n${call}`,
+          `setsid -f npm test; ${call}`,
+          `env setsid --fork npm test; ${call}`,
+          `sudo -b npm test; ${call}`,
+          "sajb { npm test }; $args | & $env:T3_ACP_MCP_CALL delegate_task -",
+          "saps npm test; $args | & $env:T3_ACP_MCP_CALL delegate_task -",
+          ...[
+            "$job = Start-Job { npm test }",
+            "$p = Start-Process npm test -PassThru",
+            "$null = Start-Process npm test",
+            "try { Start-Job { npm test } } catch {}",
+            "Invoke-Command -AsJob -ScriptBlock { npm test }",
+            'powershell -Command "Start-Job { npm test }"',
+            "cmd /c start npm test",
+          ].map((job) => `${job}; '{"task":"x"}' | ${ps}`),
+          `echo 'npm test &' | sh; ${call}`,
+          `printf 'npm test &' | bash -s; ${call}`,
+          `call jobs.cmd && type a.json | ${cmd}`,
+          ...[
+            "Invoke-Item .\\jobs.bat",
+            "ii .\\jobs.bat",
+            "Import-Module .\\jobs.psm1",
+            "ipmo .\\jobs.psm1",
+            "using module .\\jobs.psm1",
+          ].map((loader) => `${loader}; Get-Content -Raw a.json | ${cmd}`),
+          `npm start; ${call} < args.json`,
+          ...[
+            "wscript jobs.vbs",
+            "cscript jobs.vbs",
+            "wsl bash jobs.sh",
+            "busybox sh jobs.sh",
+            "fish jobs.fish",
+            "csh jobs.csh",
+            "tcsh jobs.sh",
+            "mksh jobs.sh",
+            "some-loader jobs",
+            "bash --rcfile jobs.sh -ic 'cat x'",
+            "bash --init-file jobs.sh -ic 'cat x'",
+            "BASH_ENV=jobs.sh bash -c 'cat x'",
+            "env BASH_ENV=jobs.sh bash -c 'cat x'",
+            "export BASH_ENV=jobs.sh; bash -c 'cat x'",
+            "sh < jobs.sh",
+            "bash < jobs.sh",
+            "sudo bash < jobs.sh",
+            "env X=1 bash -s -- arg < jobs.sh",
+            "bash - < jobs.sh",
+            "source /dev/stdin < jobs.sh",
+            "bash jobs.sh",
+            "bash jobs.sh <<< 'echo ok'",
+            "bash <<< 'echo ok' < jobs.sh",
+            "source jobs.sh",
+            ". ./jobs.sh",
+            "bash -lc 'sh < jobs.sh'",
+            "./jobs.sh",
+            "iex 'Start-Job { npm test }'",
+            "Invoke-Expression (Get-Content jobs.ps1 -Raw)",
+            "Invoke-Command -AsJob -FilePath j.ps1",
+            "icm -AsJob -FilePath j.ps1",
+            ".\\jobs.ps1",
+          ].map((script) => `${script}; cat a.json | ${call}`),
+          `cmd /c start npm test; ${call}`,
+          `pwsh -Command "Start-Job { npm test }"; ${call}`,
+          `"$($job = Start-Job { npm test })" | ${ps}`,
+          `$job = Start-Job { npm test }; '{}' | ${call}`,
+          "echo acp-mcp-call delegate_task -",
+          "call jobs.cmd acp-mcp-call delegate_task -",
+          `echo '${call} '`,
+          "node acp-mcp-call t3_thread_wait -",
+        ]) {
+          yield* updateItem({ ...bridge, input });
+          if (yield* blocked()) misclassified.push(`lent: ${input}`);
+        }
+        assert.deepEqual(misclassified, []);
+        yield* updateItem(bridge);
+        yield* updateItem(blockingDelegation);
+        assert.isFalse(
+          yield* blocked(),
+          "one live call cannot cover both a native tool and a command",
+        );
+        yield* updateItem({ ...blockingDelegation, status: "completed", completedAt: at });
+        yield* updateItem({ ...fileChange, status: "running" });
+        assert.isFalse(yield* blocked());
+        yield* updateItem({ ...fileChange, status: "completed", completedAt: at });
+        const other = { ...bridge, id: TurnItemId.make("item:thread-wait:second") };
+        yield* updateItem(other);
+        assert.isFalse(yield* blocked());
+        assert.isTrue(yield* Effect.scoped(register(run.id).pipe(Effect.andThen(blocked))));
+        assert.isFalse(yield* blocked());
+        yield* updateItem({ ...other, status: "completed", completedAt: at });
+        assert.isTrue(yield* blocked());
+        yield* updateItem({ ...bridge, status: "completed", completedAt: at });
+        assert.isFalse(yield* blocked());
+        yield* updateItem({ ...delegation, input: {} });
+        assert.isFalse(yield* blocked(), "a previous call cannot vouch for a later item");
+        assert.isTrue(yield* Effect.scoped(register(run.id).pipe(Effect.andThen(blocked))));
+        yield* updateItem(delegation);
+        assert.isFalse(yield* blocked());
+        yield* updateItem({ ...delegation, status: "completed", completedAt: at });
+        yield* updateItem(command);
+        assert.isFalse(yield* blocked());
+        yield* updateItem({ ...command, status: "completed", completedAt: at });
+      }),
+    );
+
     // Never lend on the strength of one waiting run while another turn is starting.
     yield* updateItem(wait);
     yield* assertBlocked(true);

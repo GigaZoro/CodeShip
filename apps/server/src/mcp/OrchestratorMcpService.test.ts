@@ -5,6 +5,7 @@ import {
   CommandId,
   ContextTransferId,
   EnvironmentId,
+  EventId,
   MessageId,
   NodeId,
   PlanId,
@@ -5151,6 +5152,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           },
         }),
         Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          registerThreadWait: () => Effect.void,
           getUsageLimitedProviderInstances: () =>
             Effect.succeed(
               new Map(
@@ -7224,10 +7226,11 @@ describe("OrchestratorMcpService provider resolution", () => {
       ),
   );
 
-  it.effect.each(["local", "remote"] as const)(
+  it.effect.each(["local", "remote", "terminal", "overlapping terminal"] as const)(
     "a blocking %s delegation cancelled mid-wait wakes its parent like an async task",
     (placement) =>
       Effect.gen(function* () {
+        const terminal = placement === "terminal" || placement === "overlapping terminal";
         const driver = ProviderDriverKind.make("codex");
         const layerRegistry = ProviderAdapterRegistry.layerFromAdapters([
           {
@@ -7263,8 +7266,15 @@ describe("OrchestratorMcpService provider resolution", () => {
           ThreadManagementService.ThreadManagementService,
           Effect.gen(function* () {
             const threads = yield* ThreadManagementService.ThreadManagementService;
+            const store = yield* ProjectionStore.ProjectionStoreV2;
             return {
               ...threads,
+              waitForThread: (input) =>
+                store.isBlockedOnThreadWait(parentThreadId).pipe(
+                  Effect.orDie,
+                  Effect.tap((blocked) => Effect.sync(() => assert.isTrue(blocked))),
+                  Effect.andThen(threads.waitForThread(input)),
+                ),
               streamStoredEventsFrom: (input) =>
                 Stream.unwrap(
                   Deferred.succeed(waiting, undefined).pipe(
@@ -7305,7 +7315,41 @@ describe("OrchestratorMcpService provider resolution", () => {
             });
           }),
         ).pipe(Layer.provide(layerWatchedThreads));
+        const projects = Layer.mock(ProjectService.ProjectService)({
+          getById: () => Effect.succeedNone,
+          getWithRepositoryIdentity: () =>
+            Effect.succeedSome({
+              id: projectId,
+              workspaceRoot: "/workspace/app",
+              repositoryIdentity: {
+                canonicalKey: "github.com/example/app",
+                locator: {
+                  source: "git-remote",
+                  remoteName: "origin",
+                  remoteUrl: "https://github.com/example/app.git",
+                },
+              },
+            } as Project),
+        });
+        const admission = RepoConcurrencyAdmission.layerLive().pipe(
+          Layer.provide(layerWatchedThreads),
+          Layer.provide(projects),
+          Layer.provide(MemoryAdmission.layerTest()),
+          Layer.provide(Layer.succeed(HostProcess.Platform, "linux")),
+          Layer.provide(
+            ConfigProvider.layerAdd(
+              ConfigProvider.fromEnv({
+                env: {
+                  T3CODE_IMPLEMENTATION_ADMISSION: "enforce",
+                  T3CODE_MACHINE_IMPLEMENTATION_SLOTS: terminal ? "1" : "2",
+                },
+              }),
+              { asPrimary: true },
+            ),
+          ),
+        );
         const layerTest = layerOrchestratorService.pipe(
+          Layer.provideMerge(admission),
           Layer.provideMerge(layerWatchedThreads),
           Layer.provide(
             Layer.mergeAll(
@@ -7315,7 +7359,7 @@ describe("OrchestratorMcpService provider resolution", () => {
               providerRegistryLayer([
                 providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" }),
               ]),
-              Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone }),
+              projects,
               Layer.mock(SecretRequests.SecretRequests)({}),
               layerRemoteDelegation,
               Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
@@ -7341,8 +7385,8 @@ describe("OrchestratorMcpService provider resolution", () => {
           });
           yield* orchestrator.dispatch({
             type: "message.dispatch",
-            createdBy: "user",
-            creationSource: "web",
+            createdBy: "agent",
+            creationSource: "mcp",
             commandId: CommandId.make("parent:start"),
             threadId: parentThreadId,
             messageId: MessageId.make("parent:message"),
@@ -7350,19 +7394,122 @@ describe("OrchestratorMcpService provider resolution", () => {
             attachments: [],
             dispatchMode: { type: "start_immediately" },
           });
+          const store = yield* ProjectionStore.ProjectionStoreV2;
+          const run = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+          const now = yield* DateTime.now;
+          const setBridge = (id: string, input: string, item = "bridge", completed = false) =>
+            store.apply({
+              id: EventId.make(id),
+              threadId: parentThreadId,
+              runId: run.id,
+              driver,
+              type: "turn-item.updated",
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`item:${item}`),
+                threadId: parentThreadId,
+                runId: run.id,
+                nodeId: run.rootNodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                type: "command_execution",
+                input,
+                title: "Ran command",
+                status: completed ? "completed" : "running",
+                startedAt: now,
+                updatedAt: now,
+                completedAt: completed ? now : null,
+              },
+            });
+          if (terminal) {
+            yield* store.apply({
+              id: EventId.make("event:parent-running"),
+              threadId: parentThreadId,
+              type: "run.updated",
+              occurredAt: now,
+              payload: { ...run, status: "running", startedAt: now },
+            });
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                if (placement === "overlapping terminal") {
+                  const review = "node acp-mcp-call delegate_task - < review.json > log 2>&1 &";
+                  yield* setBridge("event:review", review, "review");
+                  yield* store.registerThreadWait({
+                    threadId: parentThreadId,
+                    runId: run.id,
+                    tool: "delegate_task",
+                  });
+                  yield* setBridge("event:review-done", review, "review", true);
+                }
+                yield* setBridge(
+                  "event:bridge",
+                  'args=$(cat args.json)\nELECTRON_RUN_AS_NODE=1 "$T3_ACP_MCP_NODE" ${T3_ACP_MCP_ENTRYPOINT:+"$T3_ACP_MCP_ENTRYPOINT"} acp-mcp-call delegate_task - <<< "$args"',
+                );
+                assert.isFalse(
+                  yield* store.isBlockedOnThreadWait(parentThreadId),
+                  "the previous wait cannot cover a new command",
+                );
+                if (placement === "overlapping terminal") {
+                  // Even when two overlapping requests see the same projected item, the
+                  // server knows the fresh request is async and cannot lend to it.
+                  yield* store.registerThreadWait({
+                    threadId: parentThreadId,
+                    runId: run.id,
+                    tool: "delegate_task",
+                  });
+                  assert.isTrue(yield* store.isBlockedOnThreadWait(parentThreadId));
+                }
+                const refused = yield* service
+                  .delegateTask(scope, {
+                    task: "Start another implementation.",
+                    role: "implementation",
+                    mode: "async",
+                  })
+                  .pipe(Effect.flip);
+                assert.equal(refused.gateFailure, "machine_full");
+                assert.include(
+                  refused.message,
+                  "1 of 1 implementation seats. The request needs 1 more",
+                );
+              }),
+            );
+          }
           const call = yield* service
             .delegateTask(scope, {
               task: "Review the change.",
+              ...(terminal ? { role: "implementation" as const } : {}),
               ...(placement === "remote"
                 ? { target: { environmentId: remoteChild.environmentId } }
                 : {}),
               mode: "wait",
               clientRequestId: "delegate-wait-cancelled",
             })
-            .pipe(Effect.forkChild);
-          yield* Deferred.await(waiting);
+            .pipe(Effect.result, Effect.forkChild);
+          const outcome = yield* Effect.raceFirst(
+            Deferred.await(waiting).pipe(Effect.as("waiting" as const)),
+            Fiber.join(call).pipe(
+              Effect.map((result) =>
+                Result.isFailure(result)
+                  ? (result.failure.gateFailure ?? result.failure.code)
+                  : "returned",
+              ),
+            ),
+          );
+          assert.equal(outcome, "waiting");
+          if (terminal) {
+            assert.isTrue(yield* store.isBlockedOnThreadWait(parentThreadId));
+            const slots = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+            const second = yield* slots.check({ projectId, delegatingThreadId: parentThreadId });
+            assert.equal(second.gateFailure, "machine_full");
+            assert.equal(second.activeCount, 1);
+            assert.equal(second.requestedCount, 1);
+          }
           // A steered Claude parent cancels the tools/call, which interrupts this fiber.
           yield* Fiber.interrupt(call);
+          assert.isFalse(yield* store.isBlockedOnThreadWait(parentThreadId));
           const parent = yield* orchestrator.getThreadProjection(parentThreadId);
           const task = parent.subagents.find((subagent) => subagent.origin === "app_owned");
           assert.equal(task?.status, "running");
@@ -7371,6 +7518,14 @@ describe("OrchestratorMcpService provider resolution", () => {
             "always",
             "a cancelled blocking delegation left the task settled_only, so its result never reaches the still-live parent run",
           );
+          if (terminal) {
+            yield* setBridge("event:wait", "$args | & $env:T3_ACP_MCP_CALL t3_thread_wait -");
+            const result = yield* TestClock.withLive(
+              service.waitForThread(scope, { threadId: task!.childThreadId!, timeoutMs: 1 }),
+            );
+            assert.isTrue(result.timedOut);
+            assert.isFalse(yield* store.isBlockedOnThreadWait(parentThreadId));
+          }
         }).pipe(Effect.provide(layerTest));
       }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
@@ -12282,6 +12437,7 @@ describe("OrchestratorMcpService provider resolution", () => {
             },
           }),
           Layer.mock(ProjectionStore.ProjectionStoreV2)({
+            registerThreadWait: () => Effect.void,
             getUsageLimitedProviderInstances: () => Effect.succeed(new Map()),
           }),
         );
@@ -15174,6 +15330,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
                 }),
               }),
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                registerThreadWait: () => Effect.void,
                 getActiveTurnWorkspaces: () => Effect.succeed([]),
                 getOpenCommandTasks: Effect.succeed([]),
                 getRunUserMessages: () =>
@@ -15531,6 +15688,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               input.turnStartedBy === undefined
                 ? Layer.empty
                 : Layer.mock(ProjectionStore.ProjectionStoreV2)({
+                    registerThreadWait: () => Effect.void,
                     getActiveTurnWorkspaces: () => Effect.succeed([]),
                     getOpenCommandTasks: Effect.succeed([]),
                     getRunUserMessages: () =>

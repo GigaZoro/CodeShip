@@ -167,6 +167,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import {
@@ -3913,7 +3914,8 @@ const make = Effect.gen(function* () {
       ...args: Parameters<OrchestratorMcpServiceShape["delegateTask"]>
     ) => Effect.Effect<
       Effect.Effect<AdmittedDelegation, OrchestratorMcpFailure>,
-      OrchestratorMcpFailure
+      OrchestratorMcpFailure,
+      Scope.Scope
     >;
   } = {
     scheduleTask: Effect.fn("OrchestratorMcpService.scheduleTask")(function* (scope, input) {
@@ -5099,6 +5101,13 @@ const make = Effect.gen(function* () {
             "parent_not_active",
             "Delegated tasks require an active run owned by this MCP provider session.",
           );
+        }
+        if (parentRun.status === "running" && Option.isSome(projections)) {
+          yield* projections.value.registerThreadWait({
+            threadId: parent.thread.id,
+            runId: parentRun.id,
+            tool: input.mode === "wait" ? "delegate_task" : "async",
+          });
         }
         const parentRootNodeId = parentRun.rootNodeId;
         if (original !== undefined) {
@@ -7150,8 +7159,19 @@ const make = Effect.gen(function* () {
       } satisfies OrchestratorMcpThreadSendResult;
     }),
     waitForThread: Effect.fn("OrchestratorMcpService.waitForThread")(function* (scope, input) {
-      const { parent, target } = yield* loadScopedThread(scope, input.threadId, []);
-      const result = yield* threadManagement
+      const { parent, target } = yield* loadScopedThread(scope, input.threadId, ["runs"]);
+      const run = parent && ThreadManagementService.latestActiveRun(parent);
+      const register =
+        run?.status === "running" &&
+        run.providerInstanceId === scope.thread?.providerInstanceId &&
+        Option.isSome(projections)
+          ? projections.value.registerThreadWait({
+              threadId: run.threadId,
+              runId: run.id,
+              tool: "t3_thread_wait",
+            })
+          : Effect.void;
+      const wait = threadManagement
         .waitForThread({
           projectId: target.thread.projectId,
           threadId: input.threadId,
@@ -7164,6 +7184,7 @@ const make = Effect.gen(function* () {
           ...(input.untilOutput === true ? { untilOutput: true } : {}),
         })
         .pipe(Effect.mapError(threadManagementFailure));
+      const result = yield* register.pipe(Effect.andThen(wait), Effect.scoped);
       const status = result.run === null ? "idle" : runOutcome(result.run);
       // A task's first run carries no task id; the child's untagged runs continue that task
       // until it has a result.
@@ -7553,7 +7574,7 @@ const make = Effect.gen(function* () {
             ? { ...result, existingForScopeKey: true as const }
             : result;
         }),
-      );
+      ).pipe(Effect.scoped);
     }),
   });
 });

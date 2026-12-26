@@ -15,7 +15,10 @@ import {
   deriveToolActivityPresentation,
   mergeToolActivityData,
 } from "@t3tools/shared/toolActivity";
-import { T3_MCP_TOOL_NAMES } from "@t3tools/shared/t3McpToolPresentation";
+import {
+  T3_ACP_POWERSHELL_LAUNCHER,
+  T3_MCP_TOOL_NAMES,
+} from "@t3tools/shared/t3McpToolPresentation";
 import {
   acpChangedPathsOfToolCall,
   mergeAcpChangedPaths,
@@ -1131,10 +1134,8 @@ const SH_FILE_CALL = new RegExp(
   String.raw`^\s*${SH_CALL}[ \t]*<[ \t]*${SH_WORD}${SH_REDIRECTS}\s*$`,
   "u",
 );
-// PowerShell reads ‘ ’ ‚ ‛ as single quotes and “ ” „ as double quotes, and ignores case in variable names.
-const PS_LAUNCHER = String.raw`(?:\$env:T3_ACP_MCP_CALL|\$\{env:T3_ACP_MCP_CALL\}|'[^'\n\u2018-\u201B]*[\\/]acp-mcp-call\.cmd'|"[^"\n\x60$\u201C-\u201E]*[\\/]acp-mcp-call\.cmd")`;
 // PowerShell merges a stream only into the success stream: `2>&1` and `*>&1` parse, `1>&2` and `>&1` do not.
-const PS_CALL = String.raw`[ \t]*\|[ \t]*&[ \t]*${PS_LAUNCHER}[ \t]+${FALLBACK_TOOL}[ \t]+-(?:[ \t]+[2-6*]>&1)*`;
+const PS_CALL = String.raw`[ \t]*\|[ \t]*&[ \t]*${T3_ACP_POWERSHELL_LAUNCHER}[ \t]+${FALLBACK_TOOL}[ \t]+-(?:[ \t]+[2-6*]>&1)*`;
 const PS_PIPED_CALL = new RegExp(
   String.raw`^\s*'(?<json>(?:[^'\u2018-\u201B]|'')*)'${PS_CALL}\s*$`,
   "iu",

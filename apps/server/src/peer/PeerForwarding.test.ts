@@ -360,6 +360,7 @@ const mcpClient = McpSchema.McpServerClient.of({
  */
 const makeLaptop = Effect.gen(function* () {
   const reviewPolls = yield* Ref.make(0);
+  const threadWaits = yield* Ref.make<string[]>([]);
   const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
   const layerHere = Layer.mergeAll(
     McpHttpServer.layerOrchestratorToolkit,
@@ -386,6 +387,11 @@ const makeLaptop = Effect.gen(function* () {
     Layer.provide(PeerForwarding.layer),
     Layer.provide(
       Layer.mock(ProjectionStore.ProjectionStoreV2)({
+        registerThreadWait: ({ threadId, runId, tool }) =>
+          Effect.acquireRelease(
+            Ref.update(threadWaits, (calls) => [...calls, `${threadId} ${runId} ${tool}`]),
+            () => Ref.update(threadWaits, (calls) => [...calls, "released"]),
+          ),
         hasDrainSender: (threadIds) => Effect.succeed(threadIds.includes(laptopReviewer)),
       }),
     ),
@@ -505,7 +511,13 @@ const makeLaptop = Effect.gen(function* () {
       }),
       Effect.provideService(McpSchema.McpServerClient, mcpClient),
     );
-  return { links: Context.get(linking, PeerLinks.PeerLinks), call, callAsClient, reviewPolls };
+  return {
+    links: Context.get(linking, PeerLinks.PeerLinks),
+    call,
+    callAsClient,
+    reviewPolls,
+    threadWaits,
+  };
 });
 
 const failureOf = (result: McpSchema.CallToolResult) => {
@@ -747,6 +759,10 @@ it.effect("an agent here reaches a thread by the link a tool returned, here or l
 
       const waited = yield* a.call("thread:laptop-full", "t3_thread_wait", { threadId: link });
       expect(waited.structuredContent).toMatchObject({ threadId: boxThread, status: "completed" });
+      expect(yield* Ref.get(a.threadWaits)).toEqual([
+        "thread:laptop-full run:laptop-full t3_thread_wait",
+        "released",
+      ]);
 
       const sent = yield* a.call("thread:laptop-full", "t3_thread_send", {
         threadId: href,

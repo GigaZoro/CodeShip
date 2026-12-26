@@ -1737,6 +1737,10 @@ describe("extractMcpToolCallIdentity", () => {
       `'{"task":"x"}' | & "C:\\Users\\John Doe\\.t3\\acp\\acp-mcp-call.cmd" delegate_task -`,
     ],
     [
+      "a piped string to a double-quoted launcher path with an apostrophe",
+      `'{"task":"x"}' | & "C:\\Users\\O'Brien\\acp-mcp-call.cmd" delegate_task -`,
+    ],
+    [
       "a PowerShell pipe into a call that redirects every stream",
       `'{"task":"x"}' | & $env:T3_ACP_MCP_CALL delegate_task - *>&1`,
     ],

@@ -266,6 +266,7 @@ const make = Effect.gen(function* () {
       readonly ignorableArguments?: ReadonlyArray<string> | undefined;
       readonly demandId?: string | undefined;
       readonly delegateReceipt?: string | undefined;
+      readonly callerWaiting?: boolean;
       readonly deadline?: Duration.Duration | undefined;
     } = {},
   ) {
@@ -297,7 +298,7 @@ const make = Effect.gen(function* () {
             title: caller.title,
             ...((yield* sendDrains(toolName, caller.id)) ? { drains: true as const } : {}),
           };
-    return yield* peers.call({
+    const request = peers.call({
       environmentId,
       tool: toolName,
       arguments: args,
@@ -315,6 +316,21 @@ const make = Effect.gen(function* () {
           ? TOOL_REQUEST_DEADLINES[toolName]
           : undefined),
     });
+    if (
+      extra.callerWaiting &&
+      caller?.activeRunId != null &&
+      (caller.activityRunModelSelection?.instanceId ?? caller.providerInstanceId) ===
+        scope.thread?.providerInstanceId
+    ) {
+      return yield* projections
+        .registerThreadWait({
+          threadId: caller.id,
+          runId: caller.activeRunId,
+          tool: "t3_thread_wait",
+        })
+        .pipe(Effect.andThen(request), Effect.scoped);
+    }
+    return yield* request;
   });
 
   const readThread: PeerForwarding["Service"]["readThread"] = (
@@ -348,7 +364,13 @@ const make = Effect.gen(function* () {
       input,
     );
 
-  const waitForThread: PeerForwarding["Service"]["waitForThread"] = (scope, environmentId, input) =>
+  // An internal follow-up polls a remote child too. Only an agent's own call blocks its turn.
+  const waitForThread = (
+    scope: Scope,
+    environmentId: EnvironmentId,
+    input: OrchestratorMcpThreadWaitInput,
+    callerWaiting = false,
+  ) =>
     forward<OrchestratorMcpThreadWaitResult>(
       scope,
       "t3_thread_wait",
@@ -362,6 +384,7 @@ const make = Effect.gen(function* () {
           Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
         ),
       },
+      { callerWaiting },
     );
 
   const organizeTool = ThreadToolkit.tools.t3_thread_organize;
@@ -419,6 +442,7 @@ const make = Effect.gen(function* () {
           scope,
           environmentId,
           params as OrchestratorMcpThreadWaitInput,
+          true,
         ) as Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure>)
       : Effect.flatMap(
           demandId === undefined ? callerDemand(scope) : Effect.succeed(demandId ?? undefined),

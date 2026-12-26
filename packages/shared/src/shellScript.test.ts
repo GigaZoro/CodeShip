@@ -81,6 +81,55 @@ describe("readShellScript", () => {
     );
   });
 
+  it.each([
+    ["echo 'a & b' && run 2>&1", false],
+    ["cat <<'EOF'\na & b\nEOF", false],
+    ["run& next", true],
+    ["(run 2>&1 &)", true],
+    ["coproc run", true],
+    ["cat <(run)", true],
+    ["bash -c 'run &'", true],
+    ["env setsid -cf run", true],
+    ["setsid -fw run", false],
+    ["setsid --wait --fork run", false],
+    ["sudo -nb run", true],
+    ["sudo -u build run -b", false],
+  ] as const)("identifies concurrent work in %s", (source, background) => {
+    expect(readShellScript(source).background).toBe(background);
+  });
+
+  it("distinguishes a variable program name from a script it could not parse", () => {
+    expect(readShellScript('"$NODE" run')).toMatchObject({
+      incomplete: true,
+      syntaxComplete: true,
+    });
+    expect(readShellScript(`bash -c 'echo "'`)).toMatchObject({
+      incomplete: true,
+      syntaxComplete: false,
+    });
+  });
+
+  it.each([
+    ["bash -c 'cat' < input.txt", "inline"],
+    ["bash --rcfile jobs.sh -ic 'cat x'", "file"],
+    ["bash --init-file jobs.sh -is <<< 'cat x'", "file"],
+    ["BASH_ENV=jobs.sh bash -c 'cat x'", "file"],
+    ["env BASH_ENV=jobs.sh bash -c 'cat x'", "file"],
+    ["bash -c 'echo ok' --rcfile jobs.sh", "inline"],
+    ["sh <<'EOF'\necho ok\nEOF", "inline"],
+    ["source /dev/stdin <<< 'echo ok'", "inline"],
+    ["sudo bash < jobs.sh", "file"],
+    ["bash -s -- arg < jobs.sh", "file"],
+    ["bash jobs.sh <<< 'echo ok'", "file"],
+    ["source /dev/stdin < jobs.sh", "file"],
+    [". ./jobs.sh", "file"],
+    ["cat jobs.sh | sh", "unknown"],
+  ] as const)("identifies the script source in %s", (source, expected) => {
+    expect(
+      readShellScript(source).commands.find((command) => command.scriptSource)?.scriptSource,
+    ).toBe(expected);
+  });
+
   it("still lists what bash runs where PowerShell may run the script too", () => {
     const both = { powerShell: true };
 

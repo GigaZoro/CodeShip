@@ -224,7 +224,8 @@ The machine gate counts occupied implementation seats. Its default limit is the 
 Seats count implementation threads only. Plan, review, research, design and brainstorm threads hold none and live memory is their gate, so a parent waiting on its own reviewer keeps its one seat and the reviewer runs beside it. Starts exempt as `broken_main`, `incident` or a person's request are never refused, because the seat holders may be waiting on that fix; they hold their seats while starting, so ordinary starts cannot take them.
 
 Idle chats with unlanded work, a usage hold or a watched pull request keep their repository slots without occupying machine seats.
-Active turns and chats waiting for a command or delegate still count. A result can resume its parent without asking for a seat.
+Active turns and chats waiting for a command or delegate still count. A parent whose only work is waiting for other threads can lend its seat to one implementation child in the same unit, including when it waits through `acp-mcp-call`. Each additional child needs its own seat. A result can resume its parent without asking for a seat.
+For terminal calls, CodeShip checks the running command against the open request. Keep the bridge in the foreground. In PowerShell, pipe the JSON or a prepared variable directly to the launcher. Run other scripts separately. The parent keeps its seat if the command is missing when the request starts or if CodeShip cannot verify that the other commands only prepare the call.
 The seat stays with that chat through command completion, even after the process has released the checkout.
 A queued message to a chat that already holds a slot competes only with running work. The journal marks these decisions `continues: true`.
 A chat waiting for its own command wakes into the seat and slot it holds, so a message to it starts even when the machine or repository is over its limit.

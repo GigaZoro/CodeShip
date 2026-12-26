@@ -104,11 +104,13 @@ export function waitsOnAnotherThread(item: ThreadWaitTurnItem): boolean {
   );
 }
 
-export function deriveBlockedOnThreadWait(input: {
+export function deriveBlockedOnThreadWait<Item extends ThreadWaitTurnItem>(input: {
   readonly activeRun: Pick<OrchestrationV2Run, "id" | "status"> | null;
-  readonly turnItems: ReadonlyArray<ThreadWaitTurnItem>;
+  readonly turnItems: ReadonlyArray<Item>;
+  readonly isWait?: (item: Item) => boolean;
 }): boolean {
   if (input.activeRun?.status !== "running") return false;
+  const isWait = input.isWait ?? waitsOnAnotherThread;
   let hasWait = false;
   for (const item of input.turnItems) {
     if (
@@ -120,7 +122,7 @@ export function deriveBlockedOnThreadWait(input: {
     ) {
       continue;
     }
-    if (!waitsOnAnotherThread(item)) return false;
+    if (!isWait(item)) return false;
     hasWait = true;
   }
   return hasWait;
