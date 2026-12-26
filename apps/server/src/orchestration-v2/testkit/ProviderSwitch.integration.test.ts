@@ -58,7 +58,6 @@ import * as ServerSettings from "../../serverSettings.ts";
 import * as AccountRouting from "../AccountRouting.ts";
 import { autoQuotaAccountBinding, autoQuotaCapacities } from "../autoQuotaCapacity.ts";
 import { CommandPolicyCapabilityUnsupportedError } from "../CommandPolicy.ts";
-import { runLiftsScope } from "../AccountRouting.ts";
 import { networkRecoveryPlans } from "../NetworkRecoveryPlan.ts";
 import { limitFailoverCommand } from "../LimitRecoveryDecision.ts";
 import {
@@ -6485,7 +6484,7 @@ describe("orchestration v2 provider switching", () => {
             ]),
             recordedLimits: yield* projections.getUsageLimitedProviderInstances(
               now,
-              runLiftsScope(providers),
+              AccountRouting.runLiftsScope(providers),
             ),
             mcpSignInsNeeded: new Map(),
             nowMs,
