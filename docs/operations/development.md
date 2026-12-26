@@ -478,6 +478,7 @@ not download.
 - **Windows bash and `check:changed`.**
   A bash `t3_command_run` finds the system Node before the Vite+ shims, so `vp run check:changed` fails within seconds with `resolved v24…, expected v26…`.
   Start the command with `export PATH="/c/Users/<user>/AppData/Local/vite-plus/bin:$PATH";`.
+  `vp env doctor` prints this machine's shim folder as `Bin dir`.
   Prepending `js_runtime/node/<version>` does not help: `.github/scripts/check-node-runtime.cjs` drops `js_runtime` entries and probes `node` per package through the shims.
 - **Scripted edits on Windows.**
   The repo is LF (`.gitattributes` `eol=lf`) and oxfmt reads the working tree, but Python text mode (`Path.write_text`, `open(f, "w")`) writes CRLF.
