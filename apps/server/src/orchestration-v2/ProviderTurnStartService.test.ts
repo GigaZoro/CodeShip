@@ -10143,8 +10143,7 @@ effectIt.effect(
         nativeTurn: true,
         delegatedChild: true,
         pinnedReviewHead: pinnedHead,
-        reviewCheckoutProblem: () =>
-          Effect.succeed("The review target has uncommitted tracked changes."),
+        reviewCheckoutProblem: () => Effect.succeed("target_dirty"),
         worktreePath: "/tmp/review",
         gitWorkflowMock: {
           currentBranch: () => Effect.succeed("feature/restore"),

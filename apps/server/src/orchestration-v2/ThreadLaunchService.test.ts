@@ -5696,6 +5696,7 @@ it.effect("only the current setup can release an implicit local worktree review"
       assert.equal(pending.status, "preparing");
       assert.equal(pending.reviewSetup?.id, retry);
       assert.isFalse(pending.reviewSetup?.ready);
+      assert.isUndefined(pending.worktreePrepared);
       const release = CommandId.make("retry:review:release");
       assert.isEmpty(yield* outbox.listByCommandId(release));
       yield* Deferred.succeed(completion, { exitCode: 0, durationMs: 1 });
@@ -5703,6 +5704,10 @@ it.effect("only the current setup can release an implicit local worktree review"
         Stream.filter((event) => event.commandId === release),
         Stream.runHead,
       );
+      const released = (yield* threads.getThreadProjection(threadId)).runs[0]!;
+      assert.isTrue(released.worktreePrepared);
+      assert.isTrue(released.reviewSetup?.ready);
+      assert.equal(released.reviewSetup?.id, retry);
       const effects = yield* outbox.listByCommandId(release);
       assert.lengthOf(
         effects.filter(({ request }) => request.type === "provider-turn.start"),
