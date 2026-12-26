@@ -14,6 +14,7 @@ import {
   DELEGATED_REBASE_REVIEW_ROUND,
   DELEGATED_REVIEW_ROUND_LIMIT,
   isOrchestrationV2WorkActive,
+  OrchestrationV2ReviewTargetProblem,
 } from "@t3tools/contracts/orchestrationV2";
 import type { OrchestratorMcpReviewRecord } from "@t3tools/contracts/orchestratorMcp";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Effect's Digest is effectful; these review helpers stay plain functions.
@@ -187,7 +188,29 @@ export function unrecordedReview(task: {
 /** Restart retries a pinned review round allows; one more server interruption spends it. */
 export const FREE_REVIEW_INTERRUPTIONS = 2;
 
+function targetProblemText(reason: OrchestrationV2ReviewTargetProblem, head: string) {
+  switch (reason) {
+    case "target_head_moved":
+      return `The review target HEAD moved from ${head}.`;
+    case "target_dirty":
+      return "The review target has uncommitted tracked changes.";
+    case "target_status_unverified":
+      return "Unable to verify tracked changes in the review target checkout.";
+    case "target_head_unverified":
+      return "Unable to verify HEAD in the review target checkout.";
+  }
+}
+
+export function reviewTargetRefusal(reason: OrchestrationV2ReviewTargetProblem, head: string) {
+  return `${targetProblemText(reason, head)} No verdict can be recorded for this target. Do not retry. Report the reason in your final message.`;
+}
+
+const isTargetProblem = Schema.is(OrchestrationV2ReviewTargetProblem);
+
 export function reviewRetryHint(unrecorded: OrchestrationV2UnrecordedReview, head: string) {
+  if (isTargetProblem(unrecorded.reason)) {
+    return `Review verdict unrecorded. ${targetProblemText(unrecorded.reason, head)} Verify the intended commit and clean checkout before starting a fresh review with delegate_task and a new clientRequestId.`;
+  }
   return `Review verdict unrecorded (${unrecorded.reason}). Start a fresh review with delegate_task on ${head} using a new clientRequestId.`;
 }
 

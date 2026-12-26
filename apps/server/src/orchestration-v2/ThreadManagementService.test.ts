@@ -2529,9 +2529,7 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
           Layer.provide(
             Layer.mock(WorkspaceGuard.WorkspaceGuard)({
               reviewCheckoutProblem: (target) =>
-                Effect.sync(() =>
-                  target.head === checkoutHead ? null : "The review target HEAD moved.",
-                ),
+                Effect.sync(() => (target.head === checkoutHead ? null : "target_head_moved")),
             }),
           ),
           Layer.provide(Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({})),
@@ -2578,9 +2576,16 @@ it.effect("refuses a shared review verdict after its target HEAD moves", () =>
       .pipe(Effect.result);
     expect(result).toMatchObject({
       _tag: "Failure",
-      failure: { problem: "The review target HEAD moved." },
+      failure: { problem: expect.stringContaining(`The review target HEAD moved from ${head}.`) },
     });
-    expect(submitted).toEqual([]);
+    if (result._tag === "Failure") {
+      expect(result.failure.message).toContain("No verdict can be recorded");
+      expect(result.failure.message).toContain("Do not retry");
+      expect(result.failure.message).toContain("Report the reason in your final message");
+    }
+    expect(submitted).toMatchObject([
+      { type: "run.review.refuse", runId, head, reason: "target_head_moved" },
+    ]);
   }),
 );
 

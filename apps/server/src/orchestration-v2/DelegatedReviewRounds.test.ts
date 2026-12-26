@@ -35,9 +35,12 @@ import type { MigrationError } from "effect/sql/Migrator";
 import type { SqlError } from "effect/sql/SqlError";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import * as DelegatedTaskQuestionReactor from "./DelegatedTaskQuestionReactor.ts";
 import * as EventSink from "./EventSink.ts";
+import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import {
@@ -49,6 +52,7 @@ import {
 import { checkOutput, rejectionText } from "./runOutput.ts";
 import { seedLiveParent as seedLiveParentThread } from "./testkit/LiveParentThread.ts";
 import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
 
 // A parent thread counts the review rounds it delegates, so a fourth round nobody re-planned
 // is refused instead of started.
@@ -677,6 +681,24 @@ const reviewerRuns = (threadId: ThreadId) =>
 
 const seedLiveParent = (name: string) => seedLiveParentThread({ name, driver, modelSelection });
 
+const reviewService = (
+  reviewCheckoutProblem: WorkspaceGuard.WorkspaceGuard["Service"]["reviewCheckoutProblem"],
+) =>
+  ThreadManagementService.ThreadManagementService.pipe(
+    Effect.provide(
+      ThreadManagementService.layerWithLegacyImporter.pipe(
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(
+          Layer.mock(LegacyV1ThreadImporter.LegacyV1ThreadImporter)({
+            ensureTranscript: () =>
+              Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+          }),
+        ),
+        Layer.provide(Layer.mock(WorkspaceGuard.WorkspaceGuard)({ reviewCheckoutProblem })),
+      ),
+    ),
+  );
+
 /** A pinned review of `head` that ends with `verdict`. */
 const pinnedRound = (parent: Parent, key: string, head: string, verdict: string) =>
   Effect.gen(function* () {
@@ -1012,6 +1034,61 @@ it.layer(layerFor(SqlitePersistence.layerMemory))("delegated review rounds", (it
         assert.deepInclude((yield* taskFor(parent, key)).review, { head, worktree: path });
       }
       assert.deepEqual(yield* recordsFor(parent, { head: parentHead }), []);
+    }),
+  );
+
+  it.effect.each([
+    { reason: "target_head_moved", verdict: "approved", detail: "HEAD moved" },
+    { reason: "target_dirty", verdict: "blocked", detail: "uncommitted tracked changes" },
+  ] as const)(
+    "preserve a shared review refusal on the parent for $reason",
+    ({ reason, verdict, detail }) =>
+      Effect.gen(function* () {
+        const parent = yield* seedLiveParent(reason);
+        yield* requestLocalReview(parent, reason, { head: HEAD, path: "/work/review-target" });
+        const threadId = (yield* taskFor(parent, reason)).childThreadId!;
+        yield* endReviewerRun(parent, reason, 1, "running");
+        const service = yield* reviewService(() => Effect.succeed(reason));
+        const refusal = yield* service
+          .submitRunOutput({
+            threadId,
+            commandId: CommandId.make(`command:refuse:${reason}`),
+            json: JSON.stringify({ verdict, head: HEAD }),
+          })
+          .pipe(Effect.flip);
+        yield* reviewerSays(parent, reason, "I could not record my verdict.");
+        yield* endReviewerRun(parent, reason, 1, "completed");
+        yield* assertUnrecorded(parent, reason, HEAD, reason);
+        assert.include(refusal.message, detail);
+        assert.include(refusal.message, "No verdict can be recorded");
+        assert.include(refusal.message, "final message");
+        assert.include((yield* taskFor(parent, reason)).result!, "I could not record my verdict.");
+      }),
+  );
+
+  it.effect("keep a verified verdict after a refusal, checkout repair and receipt replay", () =>
+    Effect.gen(function* () {
+      const key = "review-target-restored";
+      const parent = yield* seedLiveParent(key);
+      yield* requestLocalReview(parent, key, { head: HEAD, path: "/work/review-target" });
+      const threadId = (yield* taskFor(parent, key)).childThreadId!;
+      yield* endReviewerRun(parent, key, 1, "running");
+      let dirty = true;
+      const service = yield* reviewService(() => Effect.succeed(dirty ? "target_dirty" : null));
+      const input = {
+        threadId,
+        commandId: CommandId.make("command:review-target-restored"),
+        json: JSON.stringify({ verdict: "approved", head: HEAD }),
+      };
+      yield* service.submitRunOutput(input).pipe(Effect.flip);
+      dirty = false;
+      const accepted = yield* service.submitRunOutput(input);
+      dirty = true;
+      assert.deepEqual(yield* service.submitRunOutput(input), accepted);
+      yield* finishLocalReview(parent, key, {});
+      const [record] = yield* recordsFor(parent, { head: HEAD });
+      assert.equal(record?.verdict, "approved");
+      assert.isUndefined(record?.unrecorded);
     }),
   );
 

@@ -22,6 +22,7 @@ import {
   OrchestrationV2ProviderFailure,
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ReviewSubject,
+  OrchestrationV2ReviewTargetProblem,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   type OrchestrationV2ThreadProjection,
@@ -144,6 +145,7 @@ import {
   withInlineContext,
 } from "./ContextHandoffDelivery.ts";
 import { isProviderCommand, outputInstructions } from "./runOutput.ts";
+import { reviewTargetRefusal } from "./reviewRecord.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -241,7 +243,7 @@ class ReviewCheckoutError extends Schema.TaggedError<ReviewCheckoutError>()("Rev
 
 class ExplicitReviewCheckoutError extends Schema.TaggedError<ExplicitReviewCheckoutError>()(
   "ExplicitReviewCheckoutError",
-  { problem: Schema.String },
+  { problem: Schema.String, reason: Schema.optional(OrchestrationV2ReviewTargetProblem) },
 ) {
   override get message(): string {
     return this.problem;
@@ -400,6 +402,7 @@ function unsettledStoppedProviderTurn(
 }
 
 export const isProviderTurnStartError = Schema.is(ProviderTurnStartError);
+const isExplicitReviewCheckoutError = Schema.is(ExplicitReviewCheckoutError);
 const isRecoveredWorktreeSetupError = Schema.is(RecoveredWorktreeSetupError);
 const isProviderStartStepTimeoutError = Schema.is(ProviderStartStepTimeoutError);
 const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
@@ -2525,7 +2528,12 @@ export const layer: Layer.Layer<
                   path: subject.path,
                   head: required,
                 });
-                if (problem !== null) return yield* new ExplicitReviewCheckoutError({ problem });
+                if (problem !== null) {
+                  return yield* new ExplicitReviewCheckoutError({
+                    reason: problem,
+                    problem: reviewTargetRefusal(problem, required),
+                  });
+                }
                 return;
               }
               const target = yield* gitWorkflow.resolveCommit({
@@ -2549,7 +2557,10 @@ export const layer: Layer.Layer<
         if (verified._tag === "Failure") {
           if (retriesLater(verified.failure)) return yield* verified.failure;
           yield* settleStartFailure({
-            signal: "review-checkout-mismatch",
+            signal:
+              (isExplicitReviewCheckoutError(verified.failure)
+                ? verified.failure.reason
+                : undefined) ?? "review-checkout-mismatch",
             title: "Review checkout is not at the pinned commit",
             error: verified.failure,
             message: verified.failure.message,

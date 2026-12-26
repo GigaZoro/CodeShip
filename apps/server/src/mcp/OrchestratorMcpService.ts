@@ -228,6 +228,7 @@ import {
   approvedLastRound,
   instructionDigest,
   openingTurnOf,
+  reviewTargetRefusal,
   unrecordedReview,
 } from "../orchestration-v2/reviewRecord.ts";
 import { makeKeyedGate } from "../keyedGate.ts";
@@ -5331,7 +5332,9 @@ const make = Effect.gen(function* () {
             if (probed.checkout.head !== reviewTarget.head) {
               return yield* failure(
                 "invalid_request",
-                `reviewTarget.head is ${reviewTarget.head}, but the target checkout is at ${probed.checkout.head}.`,
+                input.isolation === "worktree"
+                  ? `reviewTarget.head is ${reviewTarget.head}, but the target checkout is at ${probed.checkout.head}.`
+                  : `${reviewTargetRefusal("target_head_moved", reviewTarget.head)} The checkout is at ${probed.checkout.head}.`,
               );
             }
             if (probed.identity === undefined) {
@@ -5342,7 +5345,12 @@ const make = Effect.gen(function* () {
             }
             if (input.isolation !== "worktree") {
               const problem = yield* reviewCheckoutProblem(gitDriver, reviewTarget);
-              if (problem !== null) return yield* failure("invalid_request", problem);
+              if (problem !== null) {
+                return yield* failure(
+                  "invalid_request",
+                  reviewTargetRefusal(problem, reviewTarget.head),
+                );
+              }
             }
           }
           if (probed !== undefined) {

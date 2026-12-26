@@ -1683,9 +1683,18 @@ export const OrchestrationV2ReviewOutcome = Schema.Struct({
 });
 export type OrchestrationV2ReviewOutcome = typeof OrchestrationV2ReviewOutcome.Type;
 
+export const OrchestrationV2ReviewTargetProblem = Schema.Literals([
+  "target_head_moved",
+  "target_dirty",
+  "target_status_unverified",
+  "target_head_unverified",
+]);
+export type OrchestrationV2ReviewTargetProblem = typeof OrchestrationV2ReviewTargetProblem.Type;
+
 /** An attempt that could not establish a review verdict, even if the report claimed one. */
 export const OrchestrationV2UnrecordedReview = Schema.Struct({
   reason: Schema.Literals([
+    ...OrchestrationV2ReviewTargetProblem.literals,
     "restart",
     "woken",
     "unverified_turn",
@@ -4967,6 +4976,15 @@ const OrchestrationV2InternalCommand = Schema.Union([
     runId: RunId,
     attemptId: Schema.NullOr(RunAttemptId),
     value: Schema.Json,
+  }),
+  Schema.Struct({
+    type: Schema.Literal("run.review.refuse"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    attemptId: Schema.NullOr(RunAttemptId),
+    reason: OrchestrationV2ReviewTargetProblem,
+    head: GitCommitSha,
   }),
   Schema.Struct({
     type: Schema.Literal("delegated_task.completion-delivery.observe"),

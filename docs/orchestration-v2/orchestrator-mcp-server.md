@@ -148,6 +148,12 @@ report that turn. For shared isolation, the target must have the expected HEAD a
 uncommitted tracked changes at admission, turn start, and verdict submission. For worktree
 isolation, turn start checks the named target and the reviewer's own pinned checkout, in the
 linked environment too. The reviewer reads the committed tree at the requested HEAD.
+
+If the shared checkout changes, the reviewer reports the refusal in its final message.
+Even a `blocked` verdict would require a verified checkout. When no verdict could be recorded,
+the parent receives the checkout problem in `reviewUnrecorded` and the review record's
+`unrecorded` field. Verify the intended commit and clean checkout before starting a fresh review.
+
 A verdict is recorded
 only when the reviewer's first turn is all that happened in its thread: one run with one attempt,
 the task as its only instruction, unedited, and no question answered or approval commented on. So a

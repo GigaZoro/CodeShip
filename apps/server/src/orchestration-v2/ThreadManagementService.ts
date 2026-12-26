@@ -128,6 +128,7 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as WorkspaceGuard from "../workspace/WorkspaceGuardService.ts";
 import { admitForkWorkspace } from "./ThreadForkService.ts";
+import { reviewTargetRefusal } from "./reviewRecord.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
 import { routineSpan } from "@t3tools/shared/observability";
 import { forkParked } from "../serverActivation.ts";
@@ -2578,9 +2579,19 @@ const make = Effect.gen(function* () {
           head: subject.head,
         });
         if (problem !== null) {
+          // A refusal is evidence for the parent, never a receipt for the submitted output.
+          yield* orchestrator.dispatch({
+            type: "run.review.refuse",
+            commandId: CommandId.make(`review-target-refused:${run.id}`),
+            threadId: input.threadId,
+            runId: run.id,
+            attemptId: run.activeAttemptId,
+            reason: problem,
+            head: subject.head,
+          });
           return yield* new ThreadManagementRunOutputRejectedError({
             threadId: input.threadId,
-            problem,
+            problem: reviewTargetRefusal(problem, subject.head),
           });
         }
       }

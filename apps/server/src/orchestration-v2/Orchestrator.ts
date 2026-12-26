@@ -69,6 +69,7 @@ import {
   type OrchestrationV2ProviderThread,
   type OrchestrationV2ProviderTurn,
   type OrchestrationV2RemoteTaskChild,
+  OrchestrationV2ReviewTargetProblem,
   type OrchestrationV2Run,
   type OrchestrationV2RunAttempt,
   orchestrationV2RunAwaitsMemory,
@@ -356,6 +357,7 @@ import {
   placeReviewRound,
   REBASE_REVIEW_REFUSALS,
   reviewRetryHint,
+  reviewTargetRefusal,
   unrecordedReview,
   verdictRequest,
   withReviewEvidence,
@@ -1306,6 +1308,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "subagent.stop":
     case "run.interrupt":
     case "run.output.submit":
+    case "run.review.refuse":
     case "queued-message.promote-to-steer":
     case "queued-run.start":
     case "queue.resume":
@@ -18047,7 +18050,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const dispatchRunOutputSubmit = Effect.fn("Orchestrator.dispatchRunOutputSubmit")(function* (
-    command: Extract<OrchestrationV2InternalCommand, { readonly type: "run.output.submit" }>,
+    command: Extract<
+      OrchestrationV2InternalCommand,
+      { readonly type: "run.output.submit" | "run.review.refuse" }
+    >,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
   ) {
     const projection = yield* projectionStore
@@ -18087,6 +18093,38 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const now = yield* DateTime.now;
+    if (command.type === "run.review.refuse") {
+      if (run.output !== undefined || owes) return;
+      yield* emit(
+        events,
+        command,
+      )({
+        type: "turn-item.updated",
+        threadId: command.threadId,
+        runId: run.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: idAllocator.derive.runSignalTurnItem({ runId: run.id, signal: command.reason }),
+          type: "system_notice",
+          threadId: command.threadId,
+          runId: run.id,
+          nodeId: run.rootNodeId,
+          providerThreadId: run.providerThreadId,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: yield* nextTurnItemOrdinal(projection),
+          status: "completed",
+          title: "Review verdict refused",
+          message: reviewTargetRefusal(command.reason, command.head),
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+        },
+      });
+      return;
+    }
     yield* emit(
       events,
       command,
@@ -22294,6 +22332,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ["messages", "runs", "attempts", "runtimeRequests"],
               { messageRoles: ["user", "system"] },
             );
+      // Only a server signal on this run explains a missing verdict. A valid submission wins
+      // if the checkout was restored before the reviewer finished.
+      const subject = task.review?.subject;
+      const refusal =
+        subject?.path !== undefined &&
+        !subject.pinnedWorktree &&
+        (childRun.output === undefined || childRun.output.afterRunEnded)
+          ? OrchestrationV2ReviewTargetProblem.literals.find((signal) => {
+              const id = idAllocator.derive.runSignalTurnItem({ runId: childRun.id, signal });
+              return childResult.turnItems.some((item) => item.id === id);
+            })
+          : undefined;
       const updatedTask = withReviewOutcome(
         ended,
         openingTurnOf({
@@ -22312,18 +22362,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(executedModel === undefined ? {} : { executedModel }),
           },
         }),
-        options.settledContinuationOf === childRun.id &&
-          childRun.status === "cancelled" &&
-          !cancelled
-          ? { reason: "restart", cause: "server" }
-          : childRun.delegatedCompletion?.disposition === "disposed" ||
-              thread.messages.some(
-                (message) =>
-                  message.text !== task.prompt &&
-                  (message.creationSource === "server" || message.creationSource === "provider"),
-              )
-            ? { reason: "woken", cause: "unknown" }
-            : undefined,
+        refusal !== undefined
+          ? { reason: refusal, cause: "unknown" }
+          : options.settledContinuationOf === childRun.id &&
+              childRun.status === "cancelled" &&
+              !cancelled
+            ? { reason: "restart", cause: "server" }
+            : childRun.delegatedCompletion?.disposition === "disposed" ||
+                thread.messages.some(
+                  (message) =>
+                    message.text !== task.prompt &&
+                    (message.creationSource === "server" || message.creationSource === "provider"),
+                )
+              ? { reason: "woken", cause: "unknown" }
+              : undefined,
       );
       const completionPlan = yield* planDelegatedCompletionDelivery({
         parentProjection,
@@ -23400,6 +23452,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "queued-run.edit":
         yield* dispatchQueuedRunEdit(command, events, effects);
         break;
+      case "run.review.refuse":
       case "run.output.submit":
         yield* dispatchRunOutputSubmit(command, events);
         break;

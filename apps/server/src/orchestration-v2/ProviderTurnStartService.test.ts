@@ -9976,11 +9976,7 @@ effectIt.effect.each([
         reviewCheckoutProblem: ({ path, head: expected }) =>
           resolveCommit({ cwd: path, revision: "HEAD" }).pipe(
             Effect.map(({ commitSha }) =>
-              commitSha !== expected
-                ? "The review target HEAD moved."
-                : dirty
-                  ? "Uncommitted tracked changes."
-                  : null,
+              commitSha !== expected ? "target_head_moved" : dirty ? "target_dirty" : null,
             ),
           ),
         worktreePath: "/tmp/coordinator",
@@ -9994,6 +9990,14 @@ effectIt.effect.each([
 
       expect(resolveCommit).toHaveBeenCalledWith({ cwd: targetPath, revision: "HEAD" });
       expect(harness.startRootRun).toHaveBeenCalledTimes(starts);
+      if (starts === 0) {
+        expect(harness.projection().turnItems.at(-1)).toMatchObject({
+          type: "error",
+          failure: {
+            message: expect.stringMatching(/No verdict can be recorded.*final message/),
+          },
+        });
+      }
     }),
 );
 

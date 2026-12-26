@@ -6563,6 +6563,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           const refused = yield* service.delegateTask(scope, stale).pipe(Effect.flip);
           assert.equal(refused.code, "invalid_request");
           assert.include(refused.message, targetHead);
+          assert.match(refused.message, /HEAD moved.*No verdict can be recorded.*final message/);
           assert.lengthOf(yield* Ref.get(dispatched), 1);
         }).pipe(
           Effect.provide(
@@ -6677,12 +6678,12 @@ describe("OrchestratorMcpService provider resolution", () => {
 
   it.effect("refuses a shared review with tracked changes at admission", () =>
     withReviewCandidate(
-      (service) =>
+      (service, requests) =>
         Effect.gen(function* () {
-          const reply = yield* service.delegateTask(scope, targetInput).pipe(Effect.result);
-          assert.isTrue(Result.isFailure(reply), "dirty checkout should be refused");
-          if (Result.isFailure(reply))
-            assert.include(reply.failure.message, "uncommitted tracked changes");
+          const error = yield* service.delegateTask(scope, targetInput).pipe(Effect.flip);
+          assert.include(error.message, "uncommitted tracked changes");
+          assert.match(error.message, /No verdict can be recorded.*final message/);
+          assert.lengthOf(yield* Ref.get(requests), 0);
         }),
       { dirty: true },
     ),
