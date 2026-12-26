@@ -1044,6 +1044,7 @@ const makeHarness = Effect.fn("makeThreadSettlementHarness")(function* (options:
         );
       }
       if (command === "cherry") return gitResult(0, `+ ${args[2]}\n`);
+      if (command === "remote") return gitResult(0, "origin\n");
       if (command !== "rev-parse" && command !== "merge-base") return gitResult(128);
       if (repo.failing?.includes(command)) return gitResult(128);
       if (command === "merge-base") {
@@ -3181,36 +3182,209 @@ describe("ThreadSettlementServiceV2 worker", () => {
     }),
   );
 
-  it.effect("does not park a chat whose branch in another repository has not landed", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(NOW));
-      const outcome = yield* sweepOnce(idleThread("park-elsewhere"), {
-        gitWrites: [
-          {
-            input: "git -C /repos/other push -u origin HEAD",
-            output: " * [new branch]      HEAD -> fix/other",
-          },
-        ],
-        repository: { unmergedByFolder: { "/repos/other": { "fix/other": "other-tip" } } },
-      });
-      expect(outcome.parks).toBe(0);
-      expect(outcome.settled).toEqual([]);
-      expect(outcome.decisions).toContain("park-held-unlanded-branch");
-    }),
-  );
+  describe("a chat with other branches", () => {
+    const FIRST_TIP = "c".repeat(40);
+    const SECOND_TIP = "d".repeat(40);
+    const pushed = (...branches: ReadonlyArray<string>) => [
+      {
+        input: "git -C /repos/other push origin --all",
+        output: branches.map((branch) => ` * [new branch]      ${branch} -> ${branch}`).join("\n"),
+      },
+    ];
+    /** Sweeps once a minute until a chat settles, and returns how many minutes that took. */
+    const minutesUntilSettled = Effect.fnUntraced(function* (fixture: {
+      readonly snapshotReads: Queue.Queue<number>;
+      readonly commands: Ref.Ref<ReadonlyArray<AutoSettleCommand>>;
+    }) {
+      const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+      const settledBefore = (yield* Ref.get(fixture.commands)).length;
+      let minutes = 0;
+      while ((yield* Ref.get(fixture.commands)).length === settledBefore && minutes < 90) {
+        minutes += 1;
+        yield* Queue.clear(fixture.snapshotReads);
+        yield* TestClock.adjust("1 minute");
+        yield* Queue.take(fixture.snapshotReads);
+        yield* service.drain;
+      }
+      return minutes;
+    });
 
-  it.effect("does not park a chat whose git write history is capped", () =>
-    Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse(NOW));
-      const outcome = yield* sweepOnce(idleThread("park-capped"), {
-        gitWrites: [],
-        gitWritesCapped: true,
-      });
-      expect(outcome.parks).toBe(0);
-      expect(outcome.settled).toEqual([]);
-      expect(outcome.decisions).toContain("park-held-unlanded-branch");
-    }),
-  );
+    it.effect("is parked once a remote holds each of them, which settles no other chat", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const thread = idleThread("park-two-branches");
+        const fixture = yield* parkHarness(thread, {
+          park: () => Effect.succeed(parkedResult),
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            sidebarAutoParkIdleHours: 12,
+            sidebarAutoSettleAfterDays: 3,
+          },
+          gitWrites: pushed("fix/first", "fix/second"),
+          repository: {
+            headByFolder: { [parkWorktree]: PARKED_SHA },
+            unmergedByFolder: {
+              "/repos/other": { "fix/first": FIRST_TIP, "fix/second": SECOND_TIP },
+            },
+            remoteBranches: { "fix/first": FIRST_TIP },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          const decisions = service.recentDecisions.pipe(
+            Effect.map((all) =>
+              all.map(({ threadId, reason, detail }) => ({ threadId, reason, detail })),
+            ),
+          );
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          expect(yield* Ref.get(fixture.commands)).toEqual([]);
+          expect(yield* decisions).toEqual([
+            {
+              threadId: thread.id,
+              reason: "park-held-unlanded-branch",
+              detail: "fix/second in /repos/other",
+            },
+          ]);
+
+          yield* Ref.update(fixture.repository, (repository) => ({
+            ...repository,
+            remoteBranches: { "fix/first": FIRST_TIP, "fix/second": SECOND_TIP },
+          }));
+          expect(yield* minutesUntilSettled(fixture)).toBe(60);
+          expect(yield* Ref.get(fixture.commands)).toMatchObject([
+            { threadId: thread.id, settledReason: "parked" },
+          ]);
+
+          // Finished is a stronger claim than parked: what parking let pass must not count here.
+          const finished = makeThread("settle-same-tips", {
+            latestUserMessageAt: DateTime.makeUnsafe(Date.parse(NOW) - 4 * 24 * 3_600_000),
+          });
+          yield* Ref.set(fixture.snapshots, makeSnapshot([finished]));
+          yield* sweepThread(fixture, finished.id, 1);
+          expect(yield* Ref.get(fixture.commands)).toHaveLength(1);
+          expect(yield* decisions).toContainEqual({
+            threadId: finished.id,
+            reason: "unlanded-branch",
+            detail: "fix/first in /repos/other",
+          });
+
+          yield* Ref.set(fixture.repository, {});
+          yield* minutesUntilSettled(fixture);
+          expect((yield* Ref.get(fixture.commands)).at(-1)).toMatchObject({
+            threadId: finished.id,
+            settledReason: "inactivity",
+          });
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+
+    it.effect("is parked when it pushed its own commit under another branch name", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const outcome = yield* sweepOnce(idleThread("park-renamed-push"), {
+          gitWrites: [
+            {
+              input: "git push origin HEAD:fix/renamed",
+              output: " * [new branch]      HEAD -> fix/renamed",
+            },
+          ],
+          repository: {
+            headByFolder: { [parkWorktree]: PARKED_SHA },
+            unmergedByFolder: { [parkWorktree]: { "fix/renamed": PARKED_SHA } },
+            remoteBranches: { "fix/renamed": PARKED_SHA },
+          },
+        });
+        expect(outcome).toEqual({ parks: 1, settled: ["parked"], decisions: ["parked"] });
+      }),
+    );
+
+    it.effect.each([
+      { name: "a branch on no remote", options: {}, repository: { remoteBranches: {} } },
+      {
+        name: "a remote that cannot be read",
+        options: {},
+        repository: { failing: ["ls-remote"] },
+      },
+      {
+        name: "a repository that cannot be listed",
+        options: {},
+        repository: { failing: ["for-each-ref"] },
+      },
+      {
+        name: "a git history that is capped",
+        options: { gitWritesCapped: true },
+        repository: {},
+      },
+    ] satisfies ReadonlyArray<{
+      readonly name: string;
+      readonly options: Partial<HarnessOptions>;
+      readonly repository: FakeRepository;
+    }>)("stays open for $name", ({ name, options, repository }) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        const outcome = yield* sweepOnce(idleThread(`park-held-${name}`), {
+          gitWrites: pushed("fix/first"),
+          repository: {
+            headByFolder: { [parkWorktree]: PARKED_SHA },
+            unmergedByFolder: { "/repos/other": { "fix/first": FIRST_TIP } },
+            remoteBranches: { "fix/first": FIRST_TIP },
+            ...repository,
+          },
+          ...options,
+        });
+        expect(outcome).toEqual({
+          parks: 0,
+          settled: [],
+          decisions: ["park-held-unlanded-branch"],
+        });
+      }),
+    );
+
+    it.effect("frees the idle chat that launched it on the sweep after it is parked", () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(NOW));
+        // Parking resolves the folder on disk, so this one has to exist as well.
+        const launcherWorktree = import.meta.dirname;
+        const launcher = idleThread("park-chain-launcher", 20, {
+          worktreePath: launcherWorktree,
+          hasActiveLaunchedChat: true,
+        });
+        const last = idleThread("park-chain-last", 13, {
+          launchedFrom: { threadId: launcher.id },
+        });
+        const fixture = yield* parkHarness(last, {
+          snapshot: makeSnapshot([launcher, last]),
+          park: () => Effect.succeed(parkedResult),
+          existingWorktreePaths: [parkWorktree, launcherWorktree],
+          currentThreads: [
+            appThread(launcher.id, null, launcherWorktree),
+            appThread(last.id, null, parkWorktree),
+          ],
+          gitWrites: pushed("sync/upstream"),
+          repository: {
+            headByFolder: { [parkWorktree]: PARKED_SHA, [launcherWorktree]: PARKED_SHA },
+            unmergedByFolder: { "/repos/other": { "sync/upstream": FIRST_TIP } },
+            remoteBranches: { "sync/upstream": FIRST_TIP },
+          },
+        });
+        yield* Effect.gen(function* () {
+          const service = yield* ThreadSettlementService.ThreadSettlementServiceV2;
+          const parked = Ref.get(fixture.commands).pipe(
+            Effect.map((commands) => commands.map((command) => command.threadId)),
+          );
+          yield* startHarness(service, fixture.activation, fixture.snapshotReads);
+          expect(yield* parked).toEqual([last.id]);
+
+          yield* Ref.set(
+            fixture.snapshots,
+            makeSnapshot([{ ...launcher, hasActiveLaunchedChat: false }]),
+          );
+          expect(yield* minutesUntilSettled(fixture)).toBe(1);
+          expect(yield* parked).toEqual([last.id, launcher.id]);
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    );
+  });
 
   it.effect("holds a thread folder that is not a single checkout", () =>
     Effect.gen(function* () {
