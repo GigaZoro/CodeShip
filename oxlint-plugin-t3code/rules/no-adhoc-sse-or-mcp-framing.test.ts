@@ -621,9 +621,9 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
       function isEventStream(contentType: string) {
         return new RegExp("text/event-stream", "i").test(contentType);
       }
-      export function readBody(contentType: string, body: string) {
-        if (isEventStream(contentType)) return body;
-        return JSON.parse(body);
+      export async function readBody(contentType: string, response: Response) {
+        if (isEventStream(contentType)) return await response.text();
+        return await response.json();
       }
     `,
   );
@@ -717,13 +717,19 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
-    "reports constant newline separators combined with startsWith('data:')",
+    "reports string-const newline separator combined with startsWith('data:')",
     `
       const LINE_SEP = "\\n";
-      const REGEX_SEP = /\\r?\\n/;
       export function parseWithStringConst(text: string) {
         return text.split(LINE_SEP).filter((line) => line.startsWith("data:"));
       }
+    `,
+  );
+
+  rule.invalid(
+    "reports regex-const newline separator combined with startsWith('data:')",
+    `
+      const REGEX_SEP = /\\r?\\n/;
       export function parseWithRegexConst(text: string) {
         return text.split(REGEX_SEP).filter((line) => line.startsWith("data:"));
       }
@@ -1063,13 +1069,464 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
   );
 
   rule.invalid(
-    "reports cooked and escaped newline regex strings passed to matchAll",
+    "reports cooked newline regex string passed to matchAll",
     `
       export function parseCookedNewlineString(body: string) {
         return Array.from(body.matchAll("(?:^|\\n)data: ?([^\\n]+)"), (m) => JSON.parse(m[1]!));
       }
+    `,
+  );
+
+  rule.invalid(
+    "reports escaped newline regex string passed to matchAll",
+    `
       export function parseEscapedNewlineString(body: string) {
         return Array.from(body.matchAll("(?:^|\\\\n)data: ?([^\\\\n]+)"), (m) => JSON.parse(m[1]!));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports positive newline character class /(?:^|[\\r\\n])data: ?([^\\r\\n]+)/g",
+    `
+      export function parseCharClassNewline(body: string) {
+        return Array.from(body.matchAll(/(?:^|[\\r\\n])data: ?([^\\r\\n]+)/g), (m) =>
+          JSON.parse(m[1]!),
+        );
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports cooked string with positive newline character class passed to matchAll",
+    `
+      export function parseCookedCharClass(body: string) {
+        return Array.from(body.matchAll("(?:^|[\\r\\n])data: ?([^\\r\\n]+)"), (m) =>
+          JSON.parse(m[1]!),
+        );
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports body.split(/^data: ?/m) using an SSE data regex as the split separator",
+    `
+      export function parseSplitDataRegex(body: string) {
+        return body
+          .split(/^data: ?/m)
+          .slice(1)
+          .map((s) => JSON.parse(s));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports lastIndexOf('data:', 0) === 0 prefix check",
+    `
+      export function parseLastIndexOfPrefixEq(body: string) {
+        return body
+          .split("\\n")
+          .filter((line) => line.lastIndexOf("data:", 0) === 0)
+          .map((line) => JSON.parse(line.slice(5)));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports lastIndexOf('data:', 0) !== 0 negated prefix check",
+    `
+      export function parseLastIndexOfPrefixNeq(body: string) {
+        const out: Array<unknown> = [];
+        for (const line of body.split("\\n")) {
+          if (line.lastIndexOf("data:", 0) !== 0) continue;
+          out.push(JSON.parse(line.slice(5)));
+        }
+        return out;
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports pipeline filtering inline after calling a helper splitter",
+    `
+      function split(raw: string) {
+        return raw.split("\\n");
+      }
+      export function decode(raw: string) {
+        return split(raw)
+          .filter((line) => line.startsWith("data: "))
+          .map((line) => JSON.parse(line.slice(6)));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports helper splitter linked through an inline pipeline callback to a helper parser",
+    `
+      function splitLines(raw: string) {
+        return raw.split("\\n");
+      }
+      function parseLine(line: string) {
+        return line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+      }
+      export function decode(raw: string) {
+        return splitLines(raw).map((line) => parseLine(line));
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports inline URL-named filter linked to a helper payload extractor",
+    `
+      function payload(line: string) {
+        return JSON.parse(line.slice(5));
+      }
+      export function decode(raw: string) {
+        return raw
+          .split("\\n")
+          .filter((url) => url.startsWith("data:"))
+          .map(payload);
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports named FunctionExpression callbacks inside Array pipelines",
+    `
+      export function decodeNamedCb(raw: string) {
+        return raw
+          .split("\\n")
+          .filter(function isDataLine(line) {
+            return line.startsWith("data: ");
+          })
+          .map(function decodeJson(line) {
+            return JSON.parse(line.slice(6));
+          });
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports named FunctionExpression callbacks inside Stream pipelines",
+    `
+      import * as Stream from "effect/Stream";
+      export function parseStreamNamed(chunks: Stream.Stream<string>) {
+        return chunks.pipe(
+          Stream.mapConcat(function splitChunk(chunk) {
+            return chunk.split("\\n");
+          }),
+          Stream.filter(function isSseLine(line) {
+            return line.startsWith("data: ");
+          }),
+        );
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports Stream pipeline combining a named helper splitter with an inline data filter",
+    `
+      import * as Stream from "effect/Stream";
+      function splitChunk(chunk: string) {
+        return chunk.split("\\n");
+      }
+      export function parseStreamHelper(chunks: Stream.Stream<string>) {
+        return chunks.pipe(
+          Stream.mapConcat(splitChunk),
+          Stream.filter((line) => line.startsWith("data: ")),
+        );
+      }
+    `,
+  );
+
+  rule.valid(
+    "keeps named handlers passed to separate route, test, and Effect.fn registrations isolated",
+    `
+      import * as Effect from "effect/Effect";
+      interface Router {
+        get: (path: string, handler: (input: string) => unknown) => Router;
+      }
+      declare function it(name: string, fn: () => unknown): void;
+
+      function commits(text: string) {
+        return text.split("\\n");
+      }
+      function prefix(value: string) {
+        return value.startsWith("data:");
+      }
+
+      export function routes(app: Router) {
+        app.get("/commits", commits);
+        app.get("/images", prefix);
+      }
+      export function boundRoutes(app: Router) {
+        const boundCommits = commits.bind(null);
+        const boundPrefix = prefix.bind(null);
+        app.get("/commits-bound", boundCommits);
+        app.get("/images-bound", boundPrefix);
+      }
+      export function registerTests() {
+        it("commits", () => commits("a\\nb"));
+        it("prefix", () => prefix("data:x"));
+        it("direct-commits", commits as unknown as () => unknown);
+        it("direct-prefix", prefix as unknown as () => unknown);
+        Effect.fn("directA")(commits);
+        Effect.fn("directB")(prefix);
+      }
+      export const opA = Effect.fn("opA")(function* (s: string) {
+        return commits(s);
+      });
+      export const opB = Effect.fn("opB")(function* (s: string) {
+        return prefix(s);
+      });
+    `,
+  );
+
+  rule.invalid(
+    "reports #private bound class field referencing a #private SSE reader method",
+    `
+      export class BoundPrivateFieldReader {
+        #read(line: string) {
+          return line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+        }
+        #bound = this.#read.bind(this);
+        decode(body: string) {
+          return body.split("\\n").map(this.#bound);
+        }
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports direct new Reader().read(line) instance method invocation",
+    `
+      class Reader {
+        read(line: string) {
+          return line.startsWith("data: ") ? JSON.parse(line.slice(6)) : null;
+        }
+      }
+      export function decodeDirectNew(body: string) {
+        return body.split("\\n").map((line) => new Reader().read(line));
+      }
+    `,
+  );
+
+  rule.valid(
+    "allows pass-through proxy guarded by !== 'text/event-stream' or explicit === false",
+    `
+      export async function proxyNeq(type: string, response: Response) {
+        if (type !== "text/event-stream") return await response.json();
+        return response;
+      }
+      export async function proxyExplicitFalse(type: string, response: Response) {
+        if (type.includes("text/event-stream") === false) return await response.json();
+        return response;
+      }
+      export async function proxyNegatedAnd(type: string, forceSse: boolean, response: Response) {
+        if (type !== "text/event-stream" && !forceSse) return await response.json();
+        return response;
+      }
+      export async function proxyNegatedElseExit(type: string, response: Response, log: () => void) {
+        if (type !== "text/event-stream") {
+          log();
+        } else {
+          return response;
+        }
+        return await response.json();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports SSE body read after !== 'text/event-stream' early pass-through",
+    `
+      export async function readAfterNeq(type: string, response: Response) {
+        if (type !== "text/event-stream") return response;
+        return await response.text();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports SSE body read after compound type === 'text/event-stream' && allowPassThrough guard",
+    `
+      export async function readAfterCompoundAnd(
+        type: string,
+        allowPassThrough: boolean,
+        response: Response,
+      ) {
+        if (type === "text/event-stream" && allowPassThrough) return response;
+        return await response.text();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports SSE body read after conditional inner early-return guard that does not dominate",
+    `
+      export async function readAfterNonDominatingGuard(
+        someFlag: boolean,
+        type: string,
+        response: Response,
+      ) {
+        if (someFlag) {
+          if (type === "text/event-stream") return response;
+        }
+        return await response.text();
+      }
+    `,
+  );
+
+  rule.valid(
+    "evaluates nested helper reachability by call site rather than declaration order and propagates predicate helpers",
+    `
+      export async function proxyWithNestedHelper(type: string, response: Response) {
+        function asJson() {
+          return response.json();
+        }
+        if (type === "text/event-stream") return response;
+        return await asJson();
+      }
+      function isEventStream(ct: string) {
+        return /^text\\/event-stream/i.test(ct);
+      }
+      export async function proxyWithPredicateHelper(ct: string, response: Response) {
+        if (isEventStream(ct)) return response;
+        return await response.json();
+      }
+      export async function proxyWithPredicateHelperConst(ct: string, response: Response) {
+        const sse = isEventStream(ct);
+        if (sse) return response;
+        return await response.json();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports hoisted nested helper declared after return when called inside the SSE branch",
+    `
+      export async function readWithHoistedHelper(type: string, response: Response) {
+        if (type === "text/event-stream") return await asText();
+        return await response.json();
+        function asText() {
+          return response.text();
+        }
+      }
+    `,
+  );
+
+  rule.valid(
+    "allows NDJSON destructuring of parsed record, nested helper called only with parsed fields, and named parser callbacks",
+    `
+      function parseLine(line: string) {
+        return JSON.parse(line) as { value: string };
+      }
+      export function loadDestructuredRecord(raw: string, keep: (x: unknown) => void) {
+        for (const line of raw.split("\\n")) {
+          const record = JSON.parse(line) as { value: string };
+          const { value } = record;
+          if (value.startsWith("data:")) keep(record);
+        }
+      }
+      export function loadNestedHelper(raw: string) {
+        function check(value: string) {
+          return value.startsWith("data:");
+        }
+        return raw
+          .split("\\n")
+          .map(parseLine)
+          .filter(({ value }) => check(value));
+      }
+      export function loadProjectedField(raw: string) {
+        return raw
+          .split("\\n")
+          .map(parseLine)
+          .map((record) => record.value)
+          .filter((value) => value.startsWith("data:"));
+      }
+      export function loadNamedParserInLoop(raw: string) {
+        for (const line of raw.split("\\n")) {
+          const { value } = parseLine(line);
+          if (value.startsWith("data:")) continue;
+        }
+      }
+    `,
+  );
+
+  rule.valid(
+    "does not leak Accept-header text/event-stream literals into NDJSON checks and handles destructured/split Accept headers",
+    `
+      export function handleAcceptAndNdjson(req: Request, raw: string) {
+        const wants = req.headers.get("accept")?.includes("text/event-stream");
+        return {
+          wants,
+          values: raw
+            .split("\\n")
+            .map((line) => JSON.parse(line) as { value: string })
+            .filter(({ value }) => value.startsWith("data:")),
+        };
+      }
+      export function handleDestructuredAccept(headers: { accept?: string }, raw: string) {
+        const { accept } = headers;
+        const parsed = JSON.parse(raw);
+        if (accept?.includes("text/event-stream")) return { sse: true, parsed };
+        return { sse: false, parsed };
+      }
+      export function handleSplitAccept(req: Request, raw: string) {
+        const parsed = JSON.parse(raw);
+        const acceptsSse = (req.headers.get("accept") ?? "")
+          .split(",")
+          .some((part) => part.trim() === "text/event-stream");
+        return { acceptsSse, parsed };
+      }
+    `,
+  );
+
+  rule.valid(
+    "allows named-capture data-URI regexes with escaped MIME character classes",
+    `
+      export function extractNamedMime(raw: string) {
+        return raw.split("\\n").map(
+          (line) =>
+            /^data:(?<mime>[\\w.+-]+\\/[\\w.+-]+),(?<payload>.*)$/.exec(line)?.groups?.mime,
+        );
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports ad-hoc SSE body read when file has only a type-only canonical SSE import",
+    `
+      import { type Event } from "effect/encoding/Sse";
+      export function read(type: string, response: Response): Promise<string | Event> {
+        if (type === "text/event-stream") return response.text();
+        return response.json();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports ad-hoc SSE body read when namespace canonical SSE import is used only in a type annotation",
+    `
+      import * as Sse from "effect/encoding/Sse";
+      export function read(type: string, response: Response): Promise<string | Sse.Event> {
+        if (type === "text/event-stream") return response.text();
+        return response.json();
+      }
+    `,
+  );
+
+  rule.invalid(
+    "reports ad-hoc SSE body read in a sibling function unrelated to a canonical Sse.decode() consumer",
+    `
+      import * as Stream from "effect/Stream";
+      import * as Sse from "effect/encoding/Sse";
+      export function ok(stream: Stream.Stream<Uint8Array>) {
+        return stream.pipe(Stream.decodeText(), Stream.pipeThroughChannel(Sse.decode()));
+      }
+      export function bad(type: string, response: Response) {
+        if (type === "text/event-stream") return response.text();
+        return response.json();
       }
     `,
   );
@@ -1314,9 +1771,19 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
     };
 
     const generateNonSseSource = (count: number) => {
-      const lines: Array<string> = ["declare const seed: number;", "const id = (x: number) => x;"];
+      const lines: Array<string> = [
+        "declare const seed: number;",
+        "const id = (x: number) => x;",
+        "export function eq(x: unknown, y: unknown) { return x === y; }",
+        "export function ordinary(a: string, b: string, obj: Record<string, string>, k: string) {",
+        '  if (a === b) return obj[k]?.trim().toLowerCase() ?? "";',
+        '  return a.startsWith("https://") ? a.slice(8) : b.split(",").join(";");',
+        "}",
+      ];
       for (let i = 0; i < count; i += 1) {
         lines.push(`const v${i} = id(${i === 0 ? "seed" : `v${i - 1}`});`);
+        lines.push(`const eq${i} = v${i} === seed;`);
+        lines.push(`void eq${i};`);
       }
       lines.push(`export const tail = v${count - 1};`);
       return lines.join("\n");
@@ -1353,7 +1820,7 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
       assert.isAbove(half, 0, detail);
       // Quadratic scope.references.find grows ~4x when doubling N; indexed lookups grow ~2x.
       assert.isAtMost(full, 2.5 * half, detail);
-      assert.isAtMost(full, 12 * 400, detail);
+      assert.isAtMost(full, 20 * 400, detail);
     });
 
     it("keeps shared utils.ts variableReference lookups linear for other rules (no-wall-clock-duration)", () => {
@@ -1406,7 +1873,88 @@ describe("t3code/no-adhoc-sse-or-mcp-framing", () => {
       assert.isAbove(half, 0, detail);
       // Quadratic candidate matching grows ~4x when doubling N; owner-indexed lookups grow ~2x.
       assert.isAtMost(full, 2.5 * half, detail);
-      assert.isAtMost(full, 12 * 400, detail);
+      assert.isAtMost(full, 20 * 400, detail);
+    });
+
+    it("keeps NDJSON helper provenance checks linear for N checks and N parsed-field calls", () => {
+      const candidateComparisonsLinting = (source: string) => {
+        const cases: Array<() => unknown> = [];
+        RuleTester.describe = (_name, run) => run();
+        RuleTester.it = (_name, run) => cases.push(run);
+        new RuleTester().run("t3code/no-adhoc-sse-or-mcp-framing", sseRule, {
+          valid: [{ code: source, filename: "fixture.ts" }],
+          invalid: [],
+        });
+        const before = countCandidateComparisons();
+        for (const run of cases) run();
+        return countCandidateComparisons() - before;
+      };
+
+      const makeNdjsonHelperFile = (count: number) => {
+        const helperLines = ["function checkAll(value: string) {"];
+        for (let i = 0; i < count; i += 1) {
+          helperLines.push(`  if (value.startsWith("data:")) return ${i};`);
+        }
+        helperLines.push("  return -1;");
+        helperLines.push("}");
+
+        const callerLines = [
+          "export function loadAll(raw: string) {",
+          '  for (const line of raw.split("\\n")) {',
+          "    const rec = JSON.parse(line) as { value: string };",
+        ];
+        for (let i = 0; i < count; i += 1) {
+          callerLines.push("    checkAll(rec.value);");
+        }
+        callerLines.push("  }");
+        callerLines.push("}");
+        return [...helperLines, ...callerLines].join("\n");
+      };
+
+      const half = candidateComparisonsLinting(makeNdjsonHelperFile(200));
+      const full = candidateComparisonsLinting(makeNdjsonHelperFile(400));
+      const detail = `${half} comparisons for 200 checks/calls, ${full} comparisons for 400 checks/calls`;
+      assert.isAbove(half, 0, detail);
+      assert.isAtMost(full, 2.5 * half, detail);
+    });
+
+    it("keeps early-return SSE guard reachability O(N log N) for N guards and N JSON reads", () => {
+      const candidateComparisonsLinting = (source: string) => {
+        const cases: Array<() => unknown> = [];
+        RuleTester.describe = (_name, run) => run();
+        RuleTester.it = (_name, run) => cases.push(run);
+        new RuleTester().run("t3code/no-adhoc-sse-or-mcp-framing", sseRule, {
+          valid: [{ code: source, filename: "fixture.ts" }],
+          invalid: [],
+        });
+        const before = countCandidateComparisons();
+        for (const run of cases) run();
+        return countCandidateComparisons() - before;
+      };
+
+      const makeEarlyReturnProxyFile = (count: number) => {
+        const lines: Array<string> = [
+          "export async function proxyMany(responses: Array<Response>) {",
+        ];
+        for (let i = 0; i < count; i += 1) {
+          lines.push(
+            `  if (responses[${i}]!.headers.get("content-type")?.includes("text/event-stream")) return responses[${i}];`,
+          );
+        }
+        for (let i = 0; i < count; i += 1) {
+          lines.push(`  await responses[${i}]!.json();`);
+        }
+        lines.push("  return null;");
+        lines.push("}");
+        return lines.join("\n");
+      };
+
+      const half = candidateComparisonsLinting(makeEarlyReturnProxyFile(200));
+      const full = candidateComparisonsLinting(makeEarlyReturnProxyFile(400));
+      const detail = `${half} comparisons for 200 guards/reads, ${full} comparisons for 400 guards/reads`;
+      assert.isAbove(half, 0, detail);
+      // O(N log N) binary search grows ~2.2x on 2x input, well below 4x quadratic.
+      assert.isAtMost(full, 2.6 * half, detail);
     });
   });
 

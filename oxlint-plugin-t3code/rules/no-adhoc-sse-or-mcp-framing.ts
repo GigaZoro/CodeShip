@@ -3,6 +3,7 @@ import * as Option from "effect/Option";
 
 import {
   chainRoot,
+  getPropertyName,
   isExpressionWrapper,
   isGlobal,
   resolveConstAliases,
@@ -105,17 +106,22 @@ const STRING_TRANSFORM_METHODS = new Set([
   "join",
 ]);
 
+// Cheap syntax-level gate so ordinary non-SSE files exit Program:exit with 0 scope reference scans.
+const POTENTIAL_SSE_STRING_SYNTAX = /[\r\n]|\\[rn]|data|event-stream|splitLines|createInterface/iu;
+const POTENTIAL_SSE_REGEX_SYNTAX = /\\r|\\n|data|event-stream/iu;
+
 const NEWLINE_REGEX_PATTERN = /\\r|\\n/u;
 const BLANK_LINE_SPLIT_REGEX_PATTERN = /(?:\\r\??\\n|\\n){2}|(?:\\r){2}/u;
-// Match SSE `data:` after a start-of-line anchor or newline token (not inside a negated class).
+// Match SSE `data:` after a start-of-line anchor, newline escape, or positive newline character
+// class (`[\r\n]`), allowing grouped captures before/around `data` while excluding `[^data:]`.
 const SSE_DATA_LINE_REGEX_PATTERN =
-  /(?:(?:^|[|(])\^|\\[rn]\??)(?:\)|\((?:\?:)?)*(?:\\s\*|\[[ \t\\t]*\]\*| )?data:/u;
+  /(?:(?:^|[|(])\^|\\[rn]\??|\[(?:\\r|\\n)+\][+*?]?)(?:\)|\((?:\?(?:[=:!]|<[^>]+>))?)*(?:\\s\*|\[[ \t\\t]*\]\*| )?data\)?:/u;
 const BARE_DATA_SCHEME_REGEX = /^\^data:$/iu;
 // Structural RFC 2397 data-URI hint: allows unnamed, non-capturing, lookaround, and named capture
-// groups after `data:` before a media type, a mediatype negated class stopping at `,`/`;`, or
-// `;base64` / `;charset=`, without matching quantifiers like `\s{0,1}` or event-stream checks.
+// groups after `data:` before a media type, escaped MIME character classes (`[\w.+-]+\/[\w.+-]+,`),
+// a mediatype negated class stopping at `,`/`;`, or `;base64` / `;charset=`.
 const DATA_URI_REGEX_HINT =
-  /data:(?:\((?:\?(?:[=:!]|<[^>]+>))?)*(?:(?:image|video|audio|text|application|font|multipart)(?:\|(?:image|video|audio|text|application|font|multipart))*\)?\\?\/|\[\^[^\]\r\n]*[,;]|[^\s\\]*\\?\/[^\r\n]*[,;])|data:[^\r\n]*;(?:base64\b|charset=)/iu;
+  /data:(?:\((?:\?(?:[=:!]|<[^>]+>))?)*(?:(?:image|video|audio|text|application|font|multipart)(?:\|(?:image|video|audio|text|application|font|multipart))*\)?\\?\/|\[\^[^\]\r\n]*[,;]|(?:[^\s\\]|\\[wdsWD])+\\?\/[^\r\n]*[,;])|data:[^\r\n]*;(?:base64\b|charset=)/iu;
 const URI_RECEIVER_NAME_PATTERN = /(?:url|uri|src|href|image|img|icon|avatar)/iu;
 const URI_SCHEME_PREFIXES = [
   "http:",
@@ -144,12 +150,20 @@ const MAX_CALL_GRAPH_DEPTH = 2;
 
 let candidateComparisons = 0;
 
-/** How many owner-index bucket probes candidate matching performed, bounded by tests to stay O(N). */
+/** How many candidate/site/reachability checks candidate matching performed, bounded by tests. */
 export const countCandidateComparisons = () => candidateComparisons;
 
 interface RegexInfo {
   readonly pattern: string;
   readonly flags: string;
+}
+
+type SseTruth = "true" | "false" | "unknown";
+
+function invertTruth(value: SseTruth): SseTruth {
+  if (value === "true") return "false";
+  if (value === "false") return "true";
+  return "unknown";
 }
 
 function resolveMemberKey(sourceCode: SourceCode, node: ESTree.Node): Option.Option<string> {
@@ -227,36 +241,6 @@ function isNewlineString(value: string): {
   return { isNewline, isBlankLine };
 }
 
-function isNewlineSeparatorArg(
-  sourceCode: SourceCode,
-  node: unknown,
-  allowRegex = true,
-): { readonly isNewline: boolean; readonly isBlankLine: boolean } {
-  const str = resolveStringValue(sourceCode, node);
-  if (Option.isSome(str)) {
-    return isNewlineString(str.value);
-  }
-  if (allowRegex) {
-    const regex = resolveRegexInfo(sourceCode, node);
-    if (Option.isSome(regex) && NEWLINE_REGEX_PATTERN.test(regex.value.pattern)) {
-      return {
-        isNewline: true,
-        isBlankLine: BLANK_LINE_SPLIT_REGEX_PATTERN.test(regex.value.pattern),
-      };
-    }
-  }
-  return { isNewline: false, isBlankLine: false };
-}
-
-function isColonSplitSeparatorArg(sourceCode: SourceCode, node: unknown): boolean {
-  const str = resolveStringValue(sourceCode, node);
-  if (Option.isSome(str)) {
-    return str.value === ":" || str.value === ": ";
-  }
-  const regex = resolveRegexInfo(sourceCode, node);
-  return Option.isSome(regex) && COLON_SPLIT_REGEX_PATTERN.test(regex.value.pattern);
-}
-
 function isSseDataPrefixString(value: string): boolean {
   return value === "data:" || value === "data: ";
 }
@@ -296,28 +280,29 @@ function isHandlerRegistrationCall(sourceCode: SourceCode, call: ESTree.CallExpr
   return Option.isSome(method) && HANDLER_REGISTRATION_METHODS.has(method.value);
 }
 
+function isBoundaryRegistrationCall(sourceCode: SourceCode, call: ESTree.CallExpression): boolean {
+  return (
+    isTestRegistrationCall(call) ||
+    isEffectFnCall(sourceCode, call) ||
+    isHandlerRegistrationCall(sourceCode, call)
+  );
+}
+
 function isHardScopeBoundaryFunction(sourceCode: SourceCode, fnNode: ESTree.Node): boolean {
   const parent = fnNode.parent;
   if (parent?.type !== "CallExpression") return false;
   if (!parent.arguments.includes(fnNode as ESTree.Expression)) return false;
-  return (
-    isTestRegistrationCall(parent) ||
-    isEffectFnCall(sourceCode, parent) ||
-    isHandlerRegistrationCall(sourceCode, parent)
-  );
+  return isBoundaryRegistrationCall(sourceCode, parent);
 }
 
 function isPipelineCallback(sourceCode: SourceCode, fnNode: ESTree.Node): boolean {
-  if (
-    fnNode.type !== "ArrowFunctionExpression" &&
-    !(fnNode.type === "FunctionExpression" && fnNode.id === null)
-  ) {
+  if (fnNode.type !== "ArrowFunctionExpression" && fnNode.type !== "FunctionExpression") {
     return false;
   }
   const parent = fnNode.parent;
   if (parent?.type !== "CallExpression") return false;
   if (!parent.arguments.includes(fnNode as ESTree.Expression)) return false;
-  return !isHardScopeBoundaryFunction(sourceCode, fnNode);
+  return !isBoundaryRegistrationCall(sourceCode, parent);
 }
 
 function executionScopeChain(
@@ -363,15 +348,11 @@ function topLevelStatement(node: ESTree.Node): ESTree.Node | undefined {
 }
 
 function climbCallChain(sourceCode: SourceCode, start: ESTree.Node): ESTree.Node | undefined {
-  let current: ESTree.Node | null | undefined = start;
+  let current: ESTree.Node | null | undefined = start.type === "Identifier" ? start.parent : start;
   let outerCall: ESTree.Node | undefined;
   while (current !== null && current !== undefined) {
     if (current.type === "CallExpression") {
-      if (
-        isTestRegistrationCall(current) ||
-        isEffectFnCall(sourceCode, current) ||
-        isHandlerRegistrationCall(sourceCode, current)
-      ) {
+      if (isBoundaryRegistrationCall(sourceCode, current)) {
         break;
       }
       outerCall = current;
@@ -463,15 +444,6 @@ function unwrapCallableDefinition(
   return undefined;
 }
 
-function isMemberNamed(
-  sourceCode: SourceCode,
-  node: ESTree.Node,
-  name: string,
-): node is ESTree.MemberExpression {
-  if (node.type !== "MemberExpression") return false;
-  return Option.contains(resolvePropertyName(sourceCode, node.property), name);
-}
-
 function isJsonParseCall(sourceCode: SourceCode, node: unknown): boolean {
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped) || unwrapped.value.type !== "CallExpression") return false;
@@ -486,30 +458,22 @@ function isJsonParseCall(sourceCode: SourceCode, node: unknown): boolean {
   );
 }
 
-function callbackReturnsJsonParse(sourceCode: SourceCode, node: unknown): boolean {
-  const unwrapped = unwrapExpression(node);
-  if (Option.isNone(unwrapped)) return false;
-  const fn = unwrapped.value;
-  if (fn.type === "MemberExpression") {
-    const obj = unwrapExpression(fn.object);
-    return (
-      Option.isSome(obj) &&
-      obj.value.type === "Identifier" &&
-      obj.value.name === "JSON" &&
-      Option.contains(resolvePropertyName(sourceCode, fn.property), "parse")
-    );
-  }
+function functionReturnsExpression(
+  fn: ESTree.Node,
+  predicate: (expr: unknown) => boolean,
+): boolean {
   if (fn.type === "ArrowFunctionExpression" && fn.body.type !== "BlockStatement") {
-    return isJsonParseCall(sourceCode, fn.body);
+    return predicate(fn.body);
   }
   if (
-    (fn.type === "ArrowFunctionExpression" || fn.type === "FunctionExpression") &&
+    (fn.type === "ArrowFunctionExpression" ||
+      fn.type === "FunctionExpression" ||
+      fn.type === "FunctionDeclaration") &&
     fn.body !== null &&
     fn.body.type === "BlockStatement"
   ) {
-    return fn.body.body.some(
-      (stmt) => stmt.type === "ReturnStatement" && isJsonParseCall(sourceCode, stmt.argument),
-    );
+    const returns = fn.body.body.filter((stmt) => stmt.type === "ReturnStatement");
+    return returns.length > 0 && returns.every((stmt) => predicate(stmt.argument));
   }
   return false;
 }
@@ -544,59 +508,6 @@ function collectPatternIdentifiers(pattern: ESTree.Node, out: Set<ESTree.Node>):
   }
 }
 
-function isMapToJsonParseCall(sourceCode: SourceCode, node: unknown): boolean {
-  const unwrapped = unwrapExpression(node);
-  if (Option.isNone(unwrapped) || unwrapped.value.type !== "CallExpression") return false;
-  const callee = unwrapExpression(unwrapped.value.callee);
-  if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return false;
-  return (
-    Option.contains(resolvePropertyName(sourceCode, callee.value.property), "map") &&
-    callbackReturnsJsonParse(sourceCode, unwrapped.value.arguments[0])
-  );
-}
-
-function isJsonParsedCollectionExpr(
-  sourceCode: SourceCode,
-  node: unknown,
-  jsonParsedCollections: ReadonlySet<Variable>,
-  depth = 0,
-): boolean {
-  if (depth > 4) return false;
-  const unwrapped = unwrapExpression(node);
-  if (Option.isNone(unwrapped)) return false;
-  const expr = unwrapped.value;
-  if (isMapToJsonParseCall(sourceCode, expr)) return true;
-  if (expr.type === "Identifier") {
-    const variable = resolveVariableReference(sourceCode, expr);
-    if (variable !== undefined && jsonParsedCollections.has(variable)) return true;
-    const resolved = resolveConstAliases(sourceCode, expr);
-    if (Option.isSome(resolved) && resolved.value !== expr) {
-      return isJsonParsedCollectionExpr(
-        sourceCode,
-        resolved.value,
-        jsonParsedCollections,
-        depth + 1,
-      );
-    }
-    return false;
-  }
-  if (expr.type === "CallExpression") {
-    const callee = unwrapExpression(expr.callee);
-    if (Option.isSome(callee) && callee.value.type === "MemberExpression") {
-      const method = resolvePropertyName(sourceCode, callee.value.property);
-      if (Option.contains(method, "filter") || Option.contains(method, "slice")) {
-        return isJsonParsedCollectionExpr(
-          sourceCode,
-          callee.value.object,
-          jsonParsedCollections,
-          depth + 1,
-        );
-      }
-    }
-  }
-  return false;
-}
-
 function identifierNameOf(node: unknown): string | undefined {
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped)) return undefined;
@@ -626,38 +537,79 @@ function isHarmlessFallbackLiteral(node: unknown): boolean {
   return expr.type === "UnaryExpression" && expr.operator === "void";
 }
 
-function isAcceptHeaderExpression(sourceCode: SourceCode, node: unknown, depth = 0): boolean {
+function isFalsyLiteral(node: unknown): boolean {
+  const unwrapped = unwrapExpression(node);
+  if (Option.isNone(unwrapped)) return false;
+  const expr = unwrapped.value;
+  if (
+    expr.type === "Literal" &&
+    (expr.value === false || expr.value === null || expr.value === "" || expr.value === 0)
+  ) {
+    return true;
+  }
+  if (expr.type === "Identifier" && expr.name === "undefined") return true;
+  return expr.type === "UnaryExpression" && expr.operator === "void";
+}
+
+function isAcceptHeaderExpression(
+  sourceCode: SourceCode,
+  node: unknown,
+  acceptHeaderVars: ReadonlySet<Variable>,
+  depth = 0,
+): boolean {
   if (depth > 6) return false;
   const unwrapped = unwrapExpression(node);
   if (Option.isNone(unwrapped)) return false;
   const expr = unwrapped.value;
 
   if (expr.type === "Identifier") {
+    const variable = resolveVariableReference(sourceCode, expr);
+    if (variable !== undefined && acceptHeaderVars.has(variable)) return true;
     const resolved = resolveConstAliases(sourceCode, expr);
     if (Option.isSome(resolved) && resolved.value !== expr) {
-      return isAcceptHeaderExpression(sourceCode, resolved.value, depth + 1);
+      return isAcceptHeaderExpression(sourceCode, resolved.value, acceptHeaderVars, depth + 1);
     }
     return false;
   }
 
   if (expr.type === "LogicalExpression") {
     if (expr.operator === "??" || expr.operator === "||") {
-      const leftAccept = isAcceptHeaderExpression(sourceCode, expr.left, depth + 1);
-      const rightAccept = isAcceptHeaderExpression(sourceCode, expr.right, depth + 1);
+      const leftAccept = isAcceptHeaderExpression(
+        sourceCode,
+        expr.left,
+        acceptHeaderVars,
+        depth + 1,
+      );
+      const rightAccept = isAcceptHeaderExpression(
+        sourceCode,
+        expr.right,
+        acceptHeaderVars,
+        depth + 1,
+      );
       if (leftAccept && rightAccept) return true;
       if (leftAccept) return isHarmlessFallbackLiteral(expr.right);
       if (rightAccept) return isHarmlessFallbackLiteral(expr.left);
       return false;
     }
     if (expr.operator === "&&") {
-      return isAcceptHeaderExpression(sourceCode, expr.right, depth + 1);
+      return isAcceptHeaderExpression(sourceCode, expr.right, acceptHeaderVars, depth + 1);
     }
     return false;
   }
 
   if (expr.type === "ConditionalExpression") {
-    const consequentAccept = isAcceptHeaderExpression(sourceCode, expr.consequent, depth + 1);
-    const alternateAccept = isAcceptHeaderExpression(sourceCode, expr.alternate, depth + 1);
+    const consequentAccept = isAcceptHeaderExpression(
+      sourceCode,
+      expr.consequent,
+      acceptHeaderVars,
+      depth + 1,
+    );
+    const alternateAccept = isAcceptHeaderExpression(
+      sourceCode,
+      expr.alternate,
+      acceptHeaderVars,
+      depth + 1,
+    );
     if (consequentAccept && alternateAccept) return true;
     if (consequentAccept) return isHarmlessFallbackLiteral(expr.alternate);
     if (alternateAccept) return isHarmlessFallbackLiteral(expr.consequent);
@@ -680,7 +632,12 @@ function isAcceptHeaderExpression(sourceCode: SourceCode, node: unknown, depth =
         );
       }
       if (Option.isSome(method) && STRING_TRANSFORM_METHODS.has(method.value)) {
-        return isAcceptHeaderExpression(sourceCode, callee.value.object, depth + 1);
+        return isAcceptHeaderExpression(
+          sourceCode,
+          callee.value.object,
+          acceptHeaderVars,
+          depth + 1,
+        );
       }
     }
   }
@@ -692,6 +649,7 @@ function isDerivedFromJsonParse(
   sourceCode: SourceCode,
   node: unknown,
   jsonParsedVars: ReadonlySet<Variable>,
+  isJsonParserCall?: (call: ESTree.CallExpression) => boolean,
   depth = 0,
 ): boolean {
   if (depth > 6) return false;
@@ -706,45 +664,66 @@ function isDerivedFromJsonParse(
     if (variable !== undefined && jsonParsedVars.has(variable)) return true;
     const resolved = resolveConstAliases(sourceCode, expr);
     if (Option.isSome(resolved) && resolved.value !== expr) {
-      return isDerivedFromJsonParse(sourceCode, resolved.value, jsonParsedVars, depth + 1);
+      return isDerivedFromJsonParse(
+        sourceCode,
+        resolved.value,
+        jsonParsedVars,
+        isJsonParserCall,
+        depth + 1,
+      );
     }
     return false;
   }
 
   if (expr.type === "MemberExpression") {
-    return isDerivedFromJsonParse(sourceCode, expr.object, jsonParsedVars, depth + 1);
+    return isDerivedFromJsonParse(
+      sourceCode,
+      expr.object,
+      jsonParsedVars,
+      isJsonParserCall,
+      depth + 1,
+    );
   }
 
   if (expr.type === "LogicalExpression") {
     if (expr.operator === "??" || expr.operator === "||") {
-      return isDerivedFromJsonParse(sourceCode, expr.left, jsonParsedVars, depth + 1);
+      return isDerivedFromJsonParse(
+        sourceCode,
+        expr.left,
+        jsonParsedVars,
+        isJsonParserCall,
+        depth + 1,
+      );
     }
     if (expr.operator === "&&") {
-      return isDerivedFromJsonParse(sourceCode, expr.right, jsonParsedVars, depth + 1);
+      return isDerivedFromJsonParse(
+        sourceCode,
+        expr.right,
+        jsonParsedVars,
+        isJsonParserCall,
+        depth + 1,
+      );
     }
     return false;
   }
 
   if (expr.type === "CallExpression") {
+    if (isJsonParserCall?.(expr)) return true;
     const callee = unwrapExpression(expr.callee);
     if (Option.isSome(callee) && callee.value.type === "MemberExpression") {
       const method = resolvePropertyName(sourceCode, callee.value.property);
       if (Option.isSome(method) && STRING_TRANSFORM_METHODS.has(method.value)) {
-        return isDerivedFromJsonParse(sourceCode, callee.value.object, jsonParsedVars, depth + 1);
+        return isDerivedFromJsonParse(
+          sourceCode,
+          callee.value.object,
+          jsonParsedVars,
+          isJsonParserCall,
+          depth + 1,
+        );
       }
     }
   }
 
-  return false;
-}
-
-function nodeIsInside(node: ESTree.Node, container: ESTree.Node | null | undefined): boolean {
-  if (container === null || container === undefined) return false;
-  let current: ESTree.Node | null | undefined = node;
-  while (current !== null && current !== undefined) {
-    if (current === container) return true;
-    current = current.parent;
-  }
   return false;
 }
 
@@ -763,105 +742,130 @@ function statementAlwaysExits(stmt: ESTree.Node | null | undefined): boolean {
   return false;
 }
 
+/**
+ * Returns the end offset of the outermost block dominated by `stmt` (i.e. statements after `stmt`
+ * up to this offset cannot execute if `stmt` exits unconditionally). Never crosses conditional
+ * branches, loops, or catch handlers that may not execute.
+ */
+function dominatedBlockEnd(stmt: ESTree.IfStatement): number {
+  let current: ESTree.Node = stmt;
+  let end = stmt.range[1];
+  while (current.parent !== null && current.parent !== undefined) {
+    const parent: ESTree.Node = current.parent;
+    if (parent.type === "BlockStatement") {
+      end = parent.range[1];
+      const grand: ESTree.Node | null | undefined = parent.parent;
+      if (grand?.type === "TryStatement" && grand.block === parent) {
+        current = grand;
+        continue;
+      }
+      break;
+    }
+    break;
+  }
+  return end;
+}
+
 type BranchGuard =
-  | { readonly kind: "if"; readonly stmt: ESTree.IfStatement; readonly negated: boolean }
+  | {
+      readonly kind: "if";
+      readonly stmt: ESTree.IfStatement;
+      readonly whenSse: "true" | "false";
+      readonly dominatesEnd: number;
+    }
   | {
       readonly kind: "cond";
       readonly expr: ESTree.ConditionalExpression;
-      readonly negated: boolean;
+      readonly whenSse: "true" | "false";
     };
 
-function traceConditionToGuard(
-  sourceCode: SourceCode,
-  startNode: ESTree.Node,
-  initialNegated = false,
-  depth = 0,
-): BranchGuard | undefined {
-  if (depth > 2) return undefined;
-  let current: ESTree.Node = startNode;
-  let negated = initialNegated;
-  while (current.parent !== null && current.parent !== undefined) {
-    const parent = current.parent;
-    if (isExpressionWrapper(parent)) {
-      current = parent;
-      continue;
+/** Binary search for the first sorted node with `range[0] >= target`. */
+function lowerBoundRange(nodes: ReadonlyArray<ESTree.Node>, target: number): number {
+  let lo = 0;
+  let hi = nodes.length;
+  while (lo < hi) {
+    candidateComparisons += 1;
+    const mid = (lo + hi) >>> 1;
+    if (nodes[mid]!.range[0] < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
     }
-    if (parent.type === "UnaryExpression" && parent.operator === "!") {
-      negated = !negated;
-      current = parent;
-      continue;
-    }
-    if (parent.type === "LogicalExpression") {
-      if (parent.operator === "&&") {
-        current = parent;
-        continue;
-      }
-      if (parent.operator === "??" || parent.operator === "||") {
-        const right = unwrapExpression(parent.right);
-        const isFalsyFallback =
-          Option.isSome(right) &&
-          ((right.value.type === "Literal" &&
-            (right.value.value === false ||
-              right.value.value === null ||
-              right.value.value === "" ||
-              right.value.value === 0)) ||
-            (right.value.type === "Identifier" && right.value.name === "undefined") ||
-            (right.value.type === "UnaryExpression" && right.value.operator === "void"));
-        if (isFalsyFallback) {
-          current = parent;
-          continue;
-        }
-      }
-      if (parent.operator === "||" && !negated) {
-        current = parent;
-        continue;
-      }
-      return undefined;
-    }
-    if (parent.type === "IfStatement" && parent.test === current) {
-      return { kind: "if", stmt: parent, negated };
-    }
-    if (parent.type === "ConditionalExpression" && parent.test === current) {
-      return { kind: "cond", expr: parent, negated };
-    }
-    if (
-      parent.type === "VariableDeclarator" &&
-      parent.init === current &&
-      parent.id.type === "Identifier" &&
-      parent.parent?.type === "VariableDeclaration" &&
-      parent.parent.kind === "const"
-    ) {
-      const variable = sourceCode.getDeclaredVariables(parent)[0];
-      if (variable === undefined) return undefined;
-      const reads = variable.references.filter((ref) => ref.isRead());
-      if (reads.length === 1 && reads[0] !== undefined) {
-        return traceConditionToGuard(sourceCode, reads[0].identifier, negated, depth + 1);
-      }
-      return undefined;
-    }
-    return undefined;
   }
-  return undefined;
+  return lo;
 }
 
-function isNodeReachableInBranch(guard: BranchGuard, targetNode: ESTree.Node): boolean {
-  if (guard.kind === "cond") {
-    const nonSseBranch = guard.negated ? guard.expr.consequent : guard.expr.alternate;
-    return !nodeIsInside(targetNode, nonSseBranch);
+function hasAnyNodeInRange(
+  sortedNodes: ReadonlyArray<ESTree.Node>,
+  start: number,
+  end: number,
+): boolean {
+  if (sortedNodes.length === 0) return false;
+  const idx = lowerBoundRange(sortedNodes, start);
+  if (idx < sortedNodes.length) {
+    candidateComparisons += 1;
+    return sortedNodes[idx]!.range[0] < end;
   }
-  const { stmt, negated } = guard;
-  if (!negated) {
-    if (nodeIsInside(targetNode, stmt.consequent)) return true;
-    if (stmt.alternate !== null && nodeIsInside(targetNode, stmt.alternate)) return false;
-    if (statementAlwaysExits(stmt.consequent)) {
-      // Any node after an always-exiting `if (isSse) return ...` cannot execute on an SSE response.
-      if (targetNode.range[0] >= stmt.range[1]) return false;
-    }
+  return false;
+}
+
+function hasAnyNodeOutsideRange(
+  sortedNodes: ReadonlyArray<ESTree.Node>,
+  excludeStart: number,
+  excludeEnd: number,
+): boolean {
+  if (sortedNodes.length === 0) return false;
+  candidateComparisons += 1;
+  if (sortedNodes[0]!.range[0] < excludeStart) return true;
+  const idx = lowerBoundRange(sortedNodes, excludeEnd);
+  return idx < sortedNodes.length;
+}
+
+function hasReachableNodeInSorted(
+  guard: BranchGuard | undefined,
+  sortedNodes: ReadonlyArray<ESTree.Node>,
+): boolean {
+  if (sortedNodes.length === 0) return false;
+  if (guard === undefined) {
+    candidateComparisons += 1;
     return true;
   }
-  // Negated: `if (!isSse) { ... }`: `consequent` runs only for non-SSE responses.
-  if (nodeIsInside(targetNode, stmt.consequent)) return false;
-  return true;
+  if (guard.kind === "cond") {
+    const nonSseBranch = guard.whenSse === "true" ? guard.expr.alternate : guard.expr.consequent;
+    return hasAnyNodeOutsideRange(sortedNodes, nonSseBranch.range[0], nonSseBranch.range[1]);
+  }
+  const { stmt, whenSse, dominatesEnd } = guard;
+  if (whenSse === "true") {
+    if (hasAnyNodeInRange(sortedNodes, stmt.consequent.range[0], stmt.consequent.range[1])) {
+      return true;
+    }
+    if (statementAlwaysExits(stmt.consequent)) {
+      // Excluded interval: from stmt.consequent end (covering any alternate + dominated remainder)
+      // up to dominatesEnd. Anything before stmt or after dominatesEnd remains reachable.
+      const excludeStart = stmt.consequent.range[1];
+      const excludeEnd = Math.max(stmt.range[1], dominatesEnd);
+      if (hasAnyNodeOutsideRange(sortedNodes, excludeStart, excludeEnd)) {
+        // Double-check items before stmt weren't inside stmt.consequent (already checked above).
+        return true;
+      }
+      return false;
+    }
+    if (stmt.alternate !== null) {
+      return hasAnyNodeOutsideRange(sortedNodes, stmt.alternate.range[0], stmt.alternate.range[1]);
+    }
+    candidateComparisons += 1;
+    return true;
+  }
+  // whenSse === "false": `stmt.consequent` executes only for non-SSE responses.
+  if (stmt.alternate !== null && statementAlwaysExits(stmt.alternate)) {
+    if (hasAnyNodeInRange(sortedNodes, stmt.alternate.range[0], stmt.alternate.range[1])) {
+      return true;
+    }
+    const excludeStart = stmt.consequent.range[0];
+    const excludeEnd = Math.max(stmt.range[1], dominatesEnd);
+    return hasAnyNodeOutsideRange(sortedNodes, excludeStart, excludeEnd);
+  }
+  return hasAnyNodeOutsideRange(sortedNodes, stmt.consequent.range[0], stmt.consequent.range[1]);
 }
 
 interface SseDataCheckCandidate {
@@ -870,15 +874,34 @@ interface SseDataCheckCandidate {
   readonly ambiguousDataPrefix: boolean;
 }
 
+interface EventStreamTypeCheckCandidate {
+  readonly node: ESTree.Node;
+  readonly negated: boolean;
+}
+
+function markAcceptOnlyLiteral(
+  acceptOnlyLiterals: Set<ESTree.Node>,
+  node: ESTree.Node | undefined,
+): void {
+  const unwrapped = unwrapExpression(node);
+  if (Option.isSome(unwrapped)) {
+    acceptOnlyLiterals.add(unwrapped.value);
+  }
+}
+
 function classifyPrefixEvidence(
   sourceCode: SourceCode,
   node: ESTree.Node,
   receiverNode: ESTree.CallExpression,
   prefix: string,
+  literalArg: ESTree.Node | undefined,
+  acceptHeaderVars: ReadonlySet<Variable>,
+  acceptOnlyLiterals: Set<ESTree.Node>,
   sseDataChecks: Array<SseDataCheckCandidate>,
-  eventStreamTypeChecks: Array<ESTree.Node>,
+  eventStreamTypeChecks: Array<EventStreamTypeCheckCandidate>,
   ssePayloadEvidenceNodes: Array<ESTree.Node>,
   dataUriEvidenceNodes: Array<ESTree.Node>,
+  negated = false,
 ): void {
   const targetExpr = receiverOfCall(receiverNode);
   if (isSseDataPrefixString(prefix)) {
@@ -886,8 +909,10 @@ function classifyPrefixEvidence(
     return;
   }
   if (isEventStreamString(prefix)) {
-    if (!isAcceptHeaderExpression(sourceCode, targetExpr)) {
-      eventStreamTypeChecks.push(node);
+    if (isAcceptHeaderExpression(sourceCode, targetExpr, acceptHeaderVars)) {
+      markAcceptOnlyLiteral(acceptOnlyLiterals, literalArg);
+    } else {
+      eventStreamTypeChecks.push({ node, negated });
     }
     return;
   }
@@ -905,38 +930,79 @@ function extractZeroIndexOfPrefix(
   sourceCode: SourceCode,
   expr: ESTree.Node,
   otherSide: ESTree.Node,
-): Option.Option<{ readonly call: ESTree.CallExpression; readonly prefix: string }> {
-  const otherNum = resolveNumberValue(sourceCode, otherSide);
-  if (Option.isNone(otherNum) || otherNum.value !== 0) return Option.none();
+  constValueVarNames: ReadonlySet<string>,
+): Option.Option<{
+  readonly call: ESTree.CallExpression;
+  readonly prefix: string;
+  readonly literalArg: ESTree.Node;
+}> {
   const unwrapped = unwrapExpression(expr);
   if (Option.isNone(unwrapped) || unwrapped.value.type !== "CallExpression") return Option.none();
   const call = unwrapped.value;
   const callee = unwrapExpression(call.callee);
-  if (Option.isNone(callee) || !isMemberNamed(sourceCode, callee.value, "indexOf")) {
-    return Option.none();
+  if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return Option.none();
+  const method = resolveMemberMethodName(sourceCode, callee.value, constValueVarNames);
+  if (Option.isNone(method)) return Option.none();
+  if (method.value !== "indexOf" && method.value !== "lastIndexOf") return Option.none();
+  if (!exprCouldResolveToNumber(otherSide, constValueVarNames)) return Option.none();
+  const otherNum = resolveNumberValue(sourceCode, otherSide);
+  if (Option.isNone(otherNum) || otherNum.value !== 0) return Option.none();
+  if (method.value === "indexOf") {
+    if (call.arguments[1] !== undefined) {
+      if (!exprCouldResolveToNumber(call.arguments[1], constValueVarNames)) return Option.none();
+      const fromIndex = resolveNumberValue(sourceCode, call.arguments[1]);
+      if (Option.isNone(fromIndex) || fromIndex.value !== 0) return Option.none();
+    }
+  } else {
+    if (
+      call.arguments[1] === undefined ||
+      !exprCouldResolveToNumber(call.arguments[1], constValueVarNames)
+    ) {
+      return Option.none();
+    }
+    const fromIndex = resolveNumberValue(sourceCode, call.arguments[1]);
+    if (Option.isNone(fromIndex) || fromIndex.value !== 0) return Option.none();
   }
   const firstArg = call.arguments[0];
-  if (firstArg === undefined) return Option.none();
+  if (firstArg === undefined || !exprCouldResolveToString(firstArg, constValueVarNames)) {
+    return Option.none();
+  }
   const prefix = resolveStringValue(sourceCode, firstArg);
-  return Option.isSome(prefix) ? Option.some({ call, prefix: prefix.value }) : Option.none();
+  return Option.isSome(prefix)
+    ? Option.some({ call, prefix: prefix.value, literalArg: firstArg })
+    : Option.none();
 }
 
 function extractZeroSlicePrefix(
   sourceCode: SourceCode,
   expr: ESTree.Node,
   otherSide: ESTree.Node,
-): Option.Option<{ readonly call: ESTree.CallExpression; readonly prefix: string }> {
-  const prefix = resolveStringValue(sourceCode, otherSide);
-  if (Option.isNone(prefix)) return Option.none();
+  constValueVarNames: ReadonlySet<string>,
+): Option.Option<{
+  readonly call: ESTree.CallExpression;
+  readonly prefix: string;
+  readonly literalArg: ESTree.Node;
+}> {
   const unwrapped = unwrapExpression(expr);
   if (Option.isNone(unwrapped) || unwrapped.value.type !== "CallExpression") return Option.none();
   const call = unwrapped.value;
   const callee = unwrapExpression(call.callee);
   if (Option.isNone(callee) || callee.value.type !== "MemberExpression") return Option.none();
-  const method = resolvePropertyName(sourceCode, callee.value.property);
+  const method = resolveMemberMethodName(sourceCode, callee.value, constValueVarNames);
   if (
     Option.isNone(method) ||
     (method.value !== "slice" && method.value !== "substring" && method.value !== "substr")
+  ) {
+    return Option.none();
+  }
+  if (!exprCouldResolveToString(otherSide, constValueVarNames)) return Option.none();
+  const prefix = resolveStringValue(sourceCode, otherSide);
+  if (Option.isNone(prefix)) return Option.none();
+  if (
+    call.arguments[0] === undefined ||
+    call.arguments[1] === undefined ||
+    !exprCouldResolveToNumber(call.arguments[0], constValueVarNames) ||
+    !exprCouldResolveToNumber(call.arguments[1], constValueVarNames)
   ) {
     return Option.none();
   }
@@ -948,7 +1014,7 @@ function extractZeroSlicePrefix(
     Option.isSome(end) &&
     end.value === prefix.value.length
   ) {
-    return Option.some({ call, prefix: prefix.value });
+    return Option.some({ call, prefix: prefix.value, literalArg: otherSide });
   }
   return Option.none();
 }
@@ -995,7 +1061,15 @@ function isCallOrReturnRef(sourceCode: SourceCode, node: ESTree.Node): boolean {
   const effective = effectiveCallableExpr(sourceCode, node);
   const parent = effective.parent;
   if (parent === null || parent === undefined) return false;
-  if (parent.type === "CallExpression") return true;
+  if (parent.type === "CallExpression") {
+    if (
+      parent.arguments.includes(effective as ESTree.Expression) &&
+      isBoundaryRegistrationCall(sourceCode, parent)
+    ) {
+      return false;
+    }
+    return true;
+  }
   if (parent.type === "ReturnStatement" && parent.argument === effective) return true;
   if (parent.type === "ArrowFunctionExpression" && parent.body === effective) return true;
   return false;
@@ -1045,9 +1119,158 @@ function hasPotentialCallableProperty(node: ESTree.ObjectExpression): boolean {
     const value = unwrapExpression(prop.value);
     if (
       Option.isSome(value) &&
-      (FUNCTION_TYPES.has(value.value.type) || value.value.type === "CallExpression")
+      (FUNCTION_TYPES.has(value.value.type) ||
+        value.value.type === "CallExpression" ||
+        value.value.type === "Identifier" ||
+        value.value.type === "MemberExpression")
     ) {
       return true;
+    }
+  }
+  return false;
+}
+
+function isInTypePosition(node: ESTree.Node): boolean {
+  let current: ESTree.Node | null | undefined = node.parent;
+  while (current !== null && current !== undefined) {
+    if (
+      current.type === "TSTypeReference" ||
+      current.type === "TSQualifiedName" ||
+      current.type === "TSTypeQuery" ||
+      current.type === "TSImportType" ||
+      current.type === "TSTypeAnnotation" ||
+      current.type === "TSTypeAliasDeclaration" ||
+      current.type === "TSInterfaceDeclaration"
+    ) {
+      return true;
+    }
+    if (
+      current.type === "BlockStatement" ||
+      current.type === "Program" ||
+      FUNCTION_TYPES.has(current.type)
+    ) {
+      return false;
+    }
+    current = current.parent;
+  }
+  return false;
+}
+
+function memberRootIdentifierName(member: ESTree.MemberExpression): string | undefined {
+  let current: ESTree.Node = member.object;
+  for (;;) {
+    const unwrapped = unwrapExpression(current);
+    if (Option.isNone(unwrapped)) return undefined;
+    if (unwrapped.value.type === "Identifier") return unwrapped.value.name;
+    if (unwrapped.value.type === "MemberExpression") {
+      current = unwrapped.value.object;
+      continue;
+    }
+    return undefined;
+  }
+}
+
+function exprCouldResolveToString(
+  node: ESTree.Node,
+  constValueVarNames: ReadonlySet<string>,
+): boolean {
+  const unwrapped = unwrapExpression(node);
+  if (Option.isNone(unwrapped)) return false;
+  const expr = unwrapped.value;
+  if (expr.type === "Literal" && typeof expr.value === "string") return true;
+  if (expr.type === "TemplateLiteral" && expr.expressions.length === 0) return true;
+  if (expr.type === "Identifier") return constValueVarNames.has(expr.name);
+  if (expr.type === "MemberExpression") {
+    const root = memberRootIdentifierName(expr);
+    return root !== undefined && constValueVarNames.has(root);
+  }
+  return false;
+}
+
+function exprCouldResolveToNumber(
+  node: ESTree.Node,
+  constValueVarNames: ReadonlySet<string>,
+): boolean {
+  const unwrapped = unwrapExpression(node);
+  if (Option.isNone(unwrapped)) return false;
+  const expr = unwrapped.value;
+  if (expr.type === "Literal" && typeof expr.value === "number") return true;
+  if (expr.type === "Identifier") return constValueVarNames.has(expr.name);
+  if (expr.type === "MemberExpression") {
+    const prop = getPropertyName(expr.property);
+    if (Option.contains(prop, "length")) {
+      return exprCouldResolveToString(expr.object, constValueVarNames);
+    }
+    const root = memberRootIdentifierName(expr);
+    return root !== undefined && constValueVarNames.has(root);
+  }
+  return false;
+}
+
+function exprCouldResolveToRegex(
+  node: ESTree.Node,
+  constValueVarNames: ReadonlySet<string>,
+): boolean {
+  const unwrapped = unwrapExpression(node);
+  if (Option.isNone(unwrapped)) return false;
+  const expr = unwrapped.value;
+  if (expr.type === "Literal" && "regex" in expr && expr.regex) return true;
+  if (expr.type === "NewExpression" || expr.type === "CallExpression") {
+    const callee = unwrapExpression(expr.callee);
+    return (
+      Option.isSome(callee) && callee.value.type === "Identifier" && callee.value.name === "RegExp"
+    );
+  }
+  if (expr.type === "Identifier") return constValueVarNames.has(expr.name);
+  if (expr.type === "MemberExpression") {
+    const root = memberRootIdentifierName(expr);
+    return root !== undefined && constValueVarNames.has(root);
+  }
+  return false;
+}
+
+function resolveMemberMethodName(
+  sourceCode: SourceCode,
+  member: ESTree.MemberExpression,
+  constValueVarNames: ReadonlySet<string>,
+): Option.Option<string> {
+  if (!member.computed) {
+    return getPropertyName(member.property);
+  }
+  if (!exprCouldResolveToString(member.property, constValueVarNames)) {
+    return Option.none();
+  }
+  return resolvePropertyName(sourceCode, member.property);
+}
+
+function isTrackableConstInitializer(init: ESTree.Node): boolean {
+  if (init.type === "Literal") {
+    return (
+      typeof init.value === "string" ||
+      typeof init.value === "number" ||
+      ("regex" in init && Boolean(init.regex))
+    );
+  }
+  if (init.type === "TemplateLiteral") return init.expressions.length === 0;
+  if (
+    init.type === "Identifier" ||
+    init.type === "MemberExpression" ||
+    init.type === "ObjectExpression"
+  ) {
+    return true;
+  }
+  if (init.type === "NewExpression" || init.type === "CallExpression") {
+    const callee = unwrapExpression(init.callee);
+    if (Option.isNone(callee)) return false;
+    if (callee.value.type === "Identifier" && callee.value.name === "RegExp") return true;
+    if (callee.value.type === "MemberExpression") {
+      const obj = unwrapExpression(callee.value.object);
+      return (
+        Option.isSome(obj) &&
+        obj.value.type === "Identifier" &&
+        obj.value.name === "Object" &&
+        Option.contains(getPropertyName(callee.value.property), "assign")
+      );
     }
   }
   return false;
@@ -1064,7 +1287,12 @@ export default defineRule({
   create(context) {
     const { sourceCode } = context;
 
-    let hasCanonicalSseImport = false;
+    // Syntax-only gates set during traversal without any scope/reference lookups.
+    let fileHasPotentialSseSyntax = false;
+    let fileHasEventStreamSyntax = false;
+    let fileHasComputedBodyPropLiteral = false;
+    const canonicalSseImportDecls: Array<ESTree.ImportDeclaration> = [];
+    const constValueVarNames = new Set<string>();
     const eventStreamLiteralNodes: Array<ESTree.Node> = [];
     const newlineSplitters: Array<{ readonly node: ESTree.Node; readonly blankLine: boolean }> = [];
     const callExpressions: Array<ESTree.CallExpression> = [];
@@ -1074,9 +1302,11 @@ export default defineRule({
     const dataUriEvidenceNodes: Array<ESTree.Node> = [];
     const ssePayloadEvidenceNodes: Array<ESTree.Node> = [];
     const bodyReadOrParseNodes: Array<ESTree.Node> = [];
+    const forOfStatements: Array<ESTree.ForOfStatement> = [];
+    const computedMembers: Array<ESTree.MemberExpression> = [];
 
     // Collected cheaply during AST traversal and indexed in Program:exit only when the file
-    // actually has SSE candidates (fast-path exit keeps large non-SSE files O(1) graph cost).
+    // actually has SSE candidates.
     const functionDecls: Array<ESTree.Node> = [];
     const varDeclarators: Array<ESTree.VariableDeclarator> = [];
     const classDecls: Array<ESTree.Node> = [];
@@ -1120,7 +1350,7 @@ export default defineRule({
         if (node.importKind === "type") return;
         const source = stringLiteralValue(node.source);
         if (Option.isSome(source) && CANONICAL_SSE_MODULES.has(source.value)) {
-          hasCanonicalSseImport = true;
+          canonicalSseImportDecls.push(node);
         }
       },
 
@@ -1131,6 +1361,16 @@ export default defineRule({
       VariableDeclarator(node) {
         if (node.init !== null) {
           varDeclarators.push(node);
+          if (
+            node.id.type === "Identifier" &&
+            node.parent?.type === "VariableDeclaration" &&
+            node.parent.kind === "const"
+          ) {
+            const init = unwrapExpression(node.init);
+            if (Option.isSome(init) && isTrackableConstInitializer(init.value)) {
+              constValueVarNames.add(node.id.name);
+            }
+          }
         }
       },
 
@@ -1163,17 +1403,38 @@ export default defineRule({
       },
 
       Literal(node) {
-        if (
-          typeof node.value === "string" &&
-          node.value.toLowerCase().includes("text/event-stream")
-        ) {
-          eventStreamLiteralNodes.push(node);
+        if (typeof node.value === "string") {
+          if (POTENTIAL_SSE_STRING_SYNTAX.test(node.value)) {
+            fileHasPotentialSseSyntax = true;
+          }
+          if (node.value === "splitLines" || BODY_READ_PROPERTIES.has(node.value)) {
+            fileHasComputedBodyPropLiteral = true;
+          }
+          if (node.value.toLowerCase().includes("text/event-stream")) {
+            fileHasEventStreamSyntax = true;
+            eventStreamLiteralNodes.push(node);
+          }
+        } else if ("regex" in node && node.regex) {
+          if (POTENTIAL_SSE_REGEX_SYNTAX.test(node.regex.pattern)) {
+            fileHasPotentialSseSyntax = true;
+          }
+          if (EVENT_STREAM_REGEX_PATTERN.test(node.regex.pattern)) {
+            fileHasEventStreamSyntax = true;
+          }
         }
       },
 
       TemplateLiteral(node) {
         const raw = node.quasis.map((quasi) => quasi.value.raw).join("");
+        const cooked = node.quasis.map((quasi) => quasi.value.cooked ?? quasi.value.raw).join("");
+        if (POTENTIAL_SSE_STRING_SYNTAX.test(raw) || POTENTIAL_SSE_STRING_SYNTAX.test(cooked)) {
+          fileHasPotentialSseSyntax = true;
+        }
+        if (cooked === "splitLines" || BODY_READ_PROPERTIES.has(cooked)) {
+          fileHasComputedBodyPropLiteral = true;
+        }
         if (raw.toLowerCase().includes("text/event-stream")) {
+          fileHasEventStreamSyntax = true;
           eventStreamLiteralNodes.push(node);
         }
         if (
@@ -1198,6 +1459,7 @@ export default defineRule({
       },
 
       ForOfStatement(node) {
+        forOfStatements.push(node);
         if (node.await) {
           bodyReadOrParseNodes.push(node);
         }
@@ -1208,19 +1470,29 @@ export default defineRule({
         if (
           node.property.type === "PrivateIdentifier" ||
           (Option.isSome(obj) &&
-            (obj.value.type === "ThisExpression" || obj.value.type === "Identifier"))
+            (obj.value.type === "ThisExpression" ||
+              obj.value.type === "Identifier" ||
+              obj.value.type === "NewExpression"))
         ) {
           candidateMembers.push(node);
         }
-        const prop = resolvePropertyName(sourceCode, node.property);
+        if (node.computed) {
+          computedMembers.push(node);
+          return;
+        }
+        const prop = getPropertyName(node.property);
         if (Option.isSome(prop)) {
-          if (
-            prop.value === "splitLines" &&
-            Option.isSome(obj) &&
-            obj.value.type === "Identifier" &&
-            obj.value.name === "Stream"
-          ) {
-            newlineSplitters.push({ node, blankLine: false });
+          if (prop.value === "splitLines") {
+            fileHasPotentialSseSyntax = true;
+            if (
+              Option.isSome(obj) &&
+              obj.value.type === "Identifier" &&
+              obj.value.name === "Stream"
+            ) {
+              newlineSplitters.push({ node, blankLine: false });
+            }
+          } else if (prop.value === "createInterface") {
+            fileHasPotentialSseSyntax = true;
           } else if (BODY_READ_PROPERTIES.has(prop.value)) {
             bodyReadOrParseNodes.push(node);
           }
@@ -1245,6 +1517,14 @@ export default defineRule({
       },
 
       CallExpression(node) {
+        const callee = unwrapExpression(node.callee);
+        if (
+          Option.isSome(callee) &&
+          callee.value.type === "Identifier" &&
+          callee.value.name === "createInterface"
+        ) {
+          fileHasPotentialSseSyntax = true;
+        }
         callExpressions.push(node);
       },
 
@@ -1260,8 +1540,114 @@ export default defineRule({
           reportOnce(template);
         }
 
+        // Syntax-level zero-scan fast exit: ordinary files without any SSE/newline/data syntax
+        // return before touching any scope-aware constant or property resolution.
+        if (!fileHasPotentialSseSyntax) {
+          return;
+        }
+
+        // Resolve computed members deferred from traversal only when a matching property name
+        // literal exists in the file.
+        if (fileHasComputedBodyPropLiteral) {
+          for (const member of computedMembers) {
+            if (!exprCouldResolveToString(member.property, constValueVarNames)) continue;
+            const prop = resolvePropertyName(sourceCode, member.property);
+            if (Option.isNone(prop)) continue;
+            const obj = unwrapExpression(member.object);
+            if (
+              prop.value === "splitLines" &&
+              Option.isSome(obj) &&
+              obj.value.type === "Identifier" &&
+              obj.value.name === "Stream"
+            ) {
+              newlineSplitters.push({ node: member, blankLine: false });
+            } else if (BODY_READ_PROPERTIES.has(prop.value)) {
+              bodyReadOrParseNodes.push(member);
+            }
+          }
+        }
+
+        // Pre-populate Accept header provenance only when the file actually references
+        // `text/event-stream`, so non-event-stream files pay zero scope lookups here.
+        const acceptHeaderVars = new Set<Variable>();
+        if (fileHasEventStreamSyntax) {
+          for (const decl of varDeclarators) {
+            if (decl.id.type === "ObjectPattern") {
+              for (const prop of decl.id.properties) {
+                if (prop.type !== "Property") continue;
+                const keyName = resolvePropertyName(sourceCode, prop.key);
+                if (Option.isSome(keyName) && keyName.value.toLowerCase() === "accept") {
+                  const ids = new Set<ESTree.Node>();
+                  collectPatternIdentifiers(prop.value, ids);
+                  for (const variable of sourceCode.getDeclaredVariables(decl)) {
+                    if (variable.identifiers.some((id) => ids.has(id))) {
+                      acceptHeaderVars.add(variable);
+                    }
+                  }
+                }
+              }
+            } else if (
+              decl.id.type === "Identifier" &&
+              isAcceptHeaderExpression(sourceCode, decl.init, acceptHeaderVars)
+            ) {
+              for (const variable of sourceCode.getDeclaredVariables(decl)) {
+                acceptHeaderVars.add(variable);
+              }
+            }
+          }
+          // Second pass for chained variables like `const a = accept.trim()` and `.split(",").some(p => ...)`.
+          for (const decl of varDeclarators) {
+            if (
+              decl.id.type === "Identifier" &&
+              isAcceptHeaderExpression(sourceCode, decl.init, acceptHeaderVars)
+            ) {
+              for (const variable of sourceCode.getDeclaredVariables(decl)) {
+                acceptHeaderVars.add(variable);
+              }
+            }
+          }
+          for (const call of callExpressions) {
+            const callee = unwrapExpression(call.callee);
+            if (Option.isNone(callee) || callee.value.type !== "MemberExpression") continue;
+            const method = resolveMemberMethodName(sourceCode, callee.value, constValueVarNames);
+            if (Option.isNone(method) || !COLLECTION_ITERATION_METHODS.has(method.value)) continue;
+            const receiver = unwrapExpression(callee.value.object);
+            if (
+              Option.isSome(receiver) &&
+              receiver.value.type === "CallExpression" &&
+              Option.exists(
+                unwrapExpression(receiver.value.callee),
+                (inner) =>
+                  inner.type === "MemberExpression" &&
+                  Option.contains(
+                    resolveMemberMethodName(sourceCode, inner, constValueVarNames),
+                    "split",
+                  ) &&
+                  isAcceptHeaderExpression(sourceCode, inner.object, acceptHeaderVars),
+              )
+            ) {
+              const cb = unwrapExpression(call.arguments[0]);
+              if (
+                Option.isSome(cb) &&
+                (cb.value.type === "ArrowFunctionExpression" ||
+                  cb.value.type === "FunctionExpression") &&
+                cb.value.params[0] !== undefined
+              ) {
+                const ids = new Set<ESTree.Node>();
+                collectPatternIdentifiers(cb.value.params[0], ids);
+                for (const variable of sourceCode.getDeclaredVariables(cb.value)) {
+                  if (variable.identifiers.some((id) => ids.has(id))) {
+                    acceptHeaderVars.add(variable);
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        const acceptOnlyLiterals = new Set<ESTree.Node>();
         const sseDataChecks: Array<SseDataCheckCandidate> = [];
-        const eventStreamTypeChecks: Array<ESTree.Node> = [];
+        const eventStreamTypeChecks: Array<EventStreamTypeCheckCandidate> = [];
         const colonIndexChecks: Array<ESTree.Node> = [];
         const fieldNameChecks: Array<{ readonly node: ESTree.Node; readonly field: string }> = [];
 
@@ -1270,10 +1656,13 @@ export default defineRule({
           targetExpr: unknown,
           regex: RegexInfo,
           method: string,
+          literalArg?: ESTree.Node,
         ) => {
           if (EVENT_STREAM_REGEX_PATTERN.test(regex.pattern)) {
-            if (!isAcceptHeaderExpression(sourceCode, targetExpr)) {
-              eventStreamTypeChecks.push(node);
+            if (isAcceptHeaderExpression(sourceCode, targetExpr, acceptHeaderVars)) {
+              markAcceptOnlyLiteral(acceptOnlyLiterals, literalArg);
+            } else {
+              eventStreamTypeChecks.push({ node, negated: false });
             }
             return;
           }
@@ -1298,7 +1687,8 @@ export default defineRule({
             return;
           }
           if (
-            (method === "exec" ||
+            (method === "split" ||
+              method === "exec" ||
               method === "search" ||
               method === "match" ||
               method === "matchAll") &&
@@ -1311,24 +1701,35 @@ export default defineRule({
         };
 
         for (const node of binaryExpressions) {
-          const left = resolveStringValue(sourceCode, node.left);
-          const right = resolveStringValue(sourceCode, node.right);
+          const isNegatedOp = node.operator === "!==" || node.operator === "!=";
+          const left = exprCouldResolveToString(node.left, constValueVarNames)
+            ? resolveStringValue(sourceCode, node.left)
+            : Option.none();
+          const right = exprCouldResolveToString(node.right, constValueVarNames)
+            ? resolveStringValue(sourceCode, node.right)
+            : Option.none();
           if (Option.isSome(left) && isEventStreamString(left.value)) {
-            if (!isAcceptHeaderExpression(sourceCode, node.right)) {
-              eventStreamTypeChecks.push(node);
+            if (isAcceptHeaderExpression(sourceCode, node.right, acceptHeaderVars)) {
+              markAcceptOnlyLiteral(acceptOnlyLiterals, node.left);
+            } else {
+              eventStreamTypeChecks.push({ node, negated: isNegatedOp });
             }
           } else if (Option.isSome(right) && isEventStreamString(right.value)) {
-            if (!isAcceptHeaderExpression(sourceCode, node.left)) {
-              eventStreamTypeChecks.push(node);
+            if (isAcceptHeaderExpression(sourceCode, node.left, acceptHeaderVars)) {
+              markAcceptOnlyLiteral(acceptOnlyLiterals, node.right);
+            } else {
+              eventStreamTypeChecks.push({ node, negated: isNegatedOp });
             }
           }
           const prefixCheck = Option.orElse(
-            Option.orElse(extractZeroIndexOfPrefix(sourceCode, node.left, node.right), () =>
-              extractZeroIndexOfPrefix(sourceCode, node.right, node.left),
+            Option.orElse(
+              extractZeroIndexOfPrefix(sourceCode, node.left, node.right, constValueVarNames),
+              () => extractZeroIndexOfPrefix(sourceCode, node.right, node.left, constValueVarNames),
             ),
             () =>
-              Option.orElse(extractZeroSlicePrefix(sourceCode, node.left, node.right), () =>
-                extractZeroSlicePrefix(sourceCode, node.right, node.left),
+              Option.orElse(
+                extractZeroSlicePrefix(sourceCode, node.left, node.right, constValueVarNames),
+                () => extractZeroSlicePrefix(sourceCode, node.right, node.left, constValueVarNames),
               ),
           );
           if (Option.isSome(prefixCheck)) {
@@ -1337,10 +1738,14 @@ export default defineRule({
               node,
               prefixCheck.value.call,
               prefixCheck.value.prefix,
+              prefixCheck.value.literalArg,
+              acceptHeaderVars,
+              acceptOnlyLiterals,
               sseDataChecks,
               eventStreamTypeChecks,
               ssePayloadEvidenceNodes,
               dataUriEvidenceNodes,
+              isNegatedOp,
             );
           }
           if (node.operator === "===" || node.operator === "==") {
@@ -1356,6 +1761,8 @@ export default defineRule({
         }
 
         for (const switchCase of switchCases) {
+          if (switchCase.test === null) continue;
+          if (!exprCouldResolveToString(switchCase.test, constValueVarNames)) continue;
           const value = resolveStringValue(sourceCode, switchCase.test);
           if (
             Option.isSome(value) &&
@@ -1378,7 +1785,7 @@ export default defineRule({
           }
 
           if (callee.value.type !== "MemberExpression") continue;
-          const method = resolvePropertyName(sourceCode, callee.value.property);
+          const method = resolveMemberMethodName(sourceCode, callee.value, constValueVarNames);
           if (Option.isNone(method)) continue;
           const firstArg = node.arguments[0];
 
@@ -1399,9 +1806,11 @@ export default defineRule({
           }
 
           if (method.value === "slice" || method.value === "substring") {
-            const start = resolveNumberValue(sourceCode, firstArg);
-            if (Option.isSome(start) && (start.value === 5 || start.value === 6)) {
-              ssePayloadEvidenceNodes.push(node);
+            if (firstArg !== undefined && exprCouldResolveToNumber(firstArg, constValueVarNames)) {
+              const start = resolveNumberValue(sourceCode, firstArg);
+              if (Option.isSome(start) && (start.value === 5 || start.value === 6)) {
+                ssePayloadEvidenceNodes.push(node);
+              }
             }
             continue;
           }
@@ -1412,29 +1821,47 @@ export default defineRule({
           }
 
           if (method.value === "split" && firstArg !== undefined) {
-            const newlineInfo = isNewlineSeparatorArg(sourceCode, firstArg);
-            if (newlineInfo.isNewline) {
-              newlineSplitters.push({ node, blankLine: newlineInfo.isBlankLine });
-              if (newlineInfo.isBlankLine) ssePayloadEvidenceNodes.push(node);
-            } else if (isColonSplitSeparatorArg(sourceCode, firstArg)) {
-              colonIndexChecks.push(node);
+            const str = exprCouldResolveToString(firstArg, constValueVarNames)
+              ? resolveStringValue(sourceCode, firstArg)
+              : Option.none();
+            if (Option.isSome(str)) {
+              const newlineInfo = isNewlineString(str.value);
+              if (newlineInfo.isNewline) {
+                newlineSplitters.push({ node, blankLine: newlineInfo.isBlankLine });
+                if (newlineInfo.isBlankLine) ssePayloadEvidenceNodes.push(node);
+              } else if (str.value === ":" || str.value === ": ") {
+                colonIndexChecks.push(node);
+              }
+            } else if (exprCouldResolveToRegex(firstArg, constValueVarNames)) {
+              const regex = resolveRegexInfo(sourceCode, firstArg);
+              if (Option.isSome(regex)) {
+                classifyRegexUsage(node, callee.value.object, regex.value, "split", firstArg);
+                if (COLON_SPLIT_REGEX_PATTERN.test(regex.value.pattern)) {
+                  colonIndexChecks.push(node);
+                }
+              }
             }
             continue;
           }
 
           if (method.value === "startsWith" && firstArg !== undefined) {
-            const arg = resolveStringValue(sourceCode, firstArg);
-            if (Option.isSome(arg)) {
-              classifyPrefixEvidence(
-                sourceCode,
-                node,
-                node,
-                arg.value,
-                sseDataChecks,
-                eventStreamTypeChecks,
-                ssePayloadEvidenceNodes,
-                dataUriEvidenceNodes,
-              );
+            if (exprCouldResolveToString(firstArg, constValueVarNames)) {
+              const arg = resolveStringValue(sourceCode, firstArg);
+              if (Option.isSome(arg)) {
+                classifyPrefixEvidence(
+                  sourceCode,
+                  node,
+                  node,
+                  arg.value,
+                  firstArg,
+                  acceptHeaderVars,
+                  acceptOnlyLiterals,
+                  sseDataChecks,
+                  eventStreamTypeChecks,
+                  ssePayloadEvidenceNodes,
+                  dataUriEvidenceNodes,
+                );
+              }
             }
             continue;
           }
@@ -1445,38 +1872,44 @@ export default defineRule({
               method.value === "lastIndexOf") &&
             firstArg !== undefined
           ) {
-            const arg = resolveStringValue(sourceCode, firstArg);
-            if (Option.isSome(arg)) {
-              if (isEventStreamString(arg.value)) {
-                if (!isAcceptHeaderExpression(sourceCode, callee.value.object)) {
-                  eventStreamTypeChecks.push(node);
-                }
-                continue;
-              }
-              if (method.value === "indexOf" || method.value === "lastIndexOf") {
-                const newlineInfo = isNewlineString(arg.value);
-                if (newlineInfo.isNewline) {
-                  newlineSplitters.push({ node, blankLine: newlineInfo.isBlankLine });
-                  if (newlineInfo.isBlankLine) ssePayloadEvidenceNodes.push(node);
+            if (exprCouldResolveToString(firstArg, constValueVarNames)) {
+              const arg = resolveStringValue(sourceCode, firstArg);
+              if (Option.isSome(arg)) {
+                if (isEventStreamString(arg.value)) {
+                  if (isAcceptHeaderExpression(sourceCode, callee.value.object, acceptHeaderVars)) {
+                    markAcceptOnlyLiteral(acceptOnlyLiterals, firstArg);
+                  } else {
+                    eventStreamTypeChecks.push({ node, negated: false });
+                  }
                   continue;
                 }
-                if (method.value === "indexOf" && arg.value === ":") {
-                  colonIndexChecks.push(node);
-                  continue;
+                if (method.value === "indexOf" || method.value === "lastIndexOf") {
+                  const newlineInfo = isNewlineString(arg.value);
+                  if (newlineInfo.isNewline) {
+                    newlineSplitters.push({ node, blankLine: newlineInfo.isBlankLine });
+                    if (newlineInfo.isBlankLine) ssePayloadEvidenceNodes.push(node);
+                    continue;
+                  }
+                  if (method.value === "indexOf" && arg.value === ":") {
+                    colonIndexChecks.push(node);
+                    continue;
+                  }
                 }
-              }
-              const lowered = arg.value.toLowerCase();
-              if (lowered.includes("base64") || lowered === ";base64,") {
-                dataUriEvidenceNodes.push(node);
+                const lowered = arg.value.toLowerCase();
+                if (lowered.includes("base64") || lowered === ";base64,") {
+                  dataUriEvidenceNodes.push(node);
+                }
               }
             }
             continue;
           }
 
           if (method.value === "test" || method.value === "exec") {
-            const regex = resolveRegexInfo(sourceCode, callee.value.object);
-            if (Option.isSome(regex)) {
-              classifyRegexUsage(node, firstArg, regex.value, method.value);
+            if (exprCouldResolveToRegex(callee.value.object, constValueVarNames)) {
+              const regex = resolveRegexInfo(sourceCode, callee.value.object);
+              if (Option.isSome(regex)) {
+                classifyRegexUsage(node, firstArg, regex.value, method.value);
+              }
             }
             continue;
           }
@@ -1489,18 +1922,19 @@ export default defineRule({
               method.value === "matchAll") &&
             firstArg !== undefined
           ) {
-            const regex = resolveRegexInfo(sourceCode, firstArg);
+            const regex = exprCouldResolveToRegex(firstArg, constValueVarNames)
+              ? resolveRegexInfo(sourceCode, firstArg)
+              : Option.none();
             if (Option.isSome(regex)) {
-              classifyRegexUsage(node, callee.value.object, regex.value, method.value);
+              classifyRegexUsage(node, callee.value.object, regex.value, method.value, firstArg);
             } else if (
-              method.value === "search" ||
-              method.value === "match" ||
-              method.value === "matchAll"
+              (method.value === "search" ||
+                method.value === "match" ||
+                method.value === "matchAll") &&
+              exprCouldResolveToString(firstArg, constValueVarNames)
             ) {
               const str = resolveStringValue(sourceCode, firstArg);
               if (Option.isSome(str)) {
-                // Always normalize through RegExp first so cooked newlines like `"(?:^|\n)data:..."`
-                // retain both boundary and data-prefix classification in the unified regex path.
                 const normalized = normalizeRegExpPattern(str.value);
                 if (Option.isSome(normalized)) {
                   classifyRegexUsage(
@@ -1508,6 +1942,7 @@ export default defineRule({
                     callee.value.object,
                     { pattern: normalized.value, flags: "" },
                     method.value,
+                    firstArg,
                   );
                 } else {
                   const newlineInfo = isNewlineString(str.value);
@@ -1521,14 +1956,17 @@ export default defineRule({
           }
         }
 
-        // Fast-path exit: skip building callable tables, provenance, and evidence indexes when the
-        // file has no SSE candidates to link. Keeps large non-SSE files at 0 reference scans.
+        // Filter out `"text/event-stream"` literals that belonged solely to exempted Accept checks.
+        const responseEventStreamLiterals = eventStreamLiteralNodes.filter(
+          (literal) => !acceptOnlyLiterals.has(literal),
+        );
+
         const hasDataCandidates =
           sseDataChecks.length > 0 &&
           (newlineSplitters.length > 0 || eventStreamTypeChecks.length > 0);
         const hasEventStreamCandidates = eventStreamTypeChecks.length > 0;
         const hasFieldCandidates =
-          eventStreamLiteralNodes.length > 0 &&
+          responseEventStreamLiterals.length > 0 &&
           newlineSplitters.length > 0 &&
           colonIndexChecks.length > 0 &&
           fieldNameChecks.some((entry) => entry.field === "data");
@@ -1537,7 +1975,7 @@ export default defineRule({
         }
 
         // Build intra-file callable tables (with separated static vs instance class namespaces),
-        // JSON.parse provenance, and reverse call-graph edges.
+        // JSON.parse provenance, canonical runtime import uses, and reverse call-graph edges.
         const varToFunction = new Map<Variable, ESTree.Node>();
         const varToClass = new Map<Variable, ESTree.Node>();
         const varToInstanceClass = new Map<Variable, ESTree.Node>();
@@ -1547,6 +1985,7 @@ export default defineRule({
         const varToObjectMethods = new Map<Variable, Map<string, ESTree.Node>>();
         const jsonParsedVars = new Set<Variable>();
         const jsonParsedCollections = new Set<Variable>();
+        const jsonParserFns = new Set<ESTree.Node>();
 
         const registerClassMethod = (
           table: Map<ESTree.Node, Map<string, ESTree.Node>>,
@@ -1563,14 +2002,25 @@ export default defineRule({
         };
 
         for (const fn of functionDecls) {
-          for (const variable of sourceCode.getDeclaredVariables(fn)) {
-            varToFunction.set(variable, fn);
+          if (fn.type === "FunctionDeclaration" && fn.id !== null) {
+            for (const variable of sourceCode.getDeclaredVariables(fn)) {
+              if (variable.identifiers.includes(fn.id)) {
+                varToFunction.set(variable, fn);
+              }
+            }
+          }
+          if (functionReturnsExpression(fn, (expr) => isJsonParseCall(sourceCode, expr))) {
+            jsonParserFns.add(fn);
           }
         }
 
         for (const cls of classDecls) {
-          for (const variable of sourceCode.getDeclaredVariables(cls)) {
-            varToClass.set(variable, cls);
+          if (cls.type === "ClassDeclaration" && cls.id !== null) {
+            for (const variable of sourceCode.getDeclaredVariables(cls)) {
+              if (variable.identifiers.includes(cls.id)) {
+                varToClass.set(variable, cls);
+              }
+            }
           }
         }
 
@@ -1616,26 +2066,14 @@ export default defineRule({
           const init = unwrapExpression(decl.init);
           if (Option.isNone(init)) continue;
           const expr = init.value;
-
-          if (isJsonParseCall(sourceCode, expr)) {
-            for (const variable of sourceCode.getDeclaredVariables(decl)) {
-              jsonParsedVars.add(variable);
-            }
-            continue;
-          }
-
-          if (isMapToJsonParseCall(sourceCode, expr)) {
-            for (const variable of sourceCode.getDeclaredVariables(decl)) {
-              jsonParsedCollections.add(variable);
-            }
-            continue;
-          }
-
           if (decl.id.type !== "Identifier") continue;
           const fnNode = unwrapCallableDefinition(sourceCode, decl.init);
           if (fnNode !== undefined) {
             for (const variable of sourceCode.getDeclaredVariables(decl)) {
               varToFunction.set(variable, fnNode);
+            }
+            if (functionReturnsExpression(fnNode, (ret) => isJsonParseCall(sourceCode, ret))) {
+              jsonParserFns.add(fnNode);
             }
             continue;
           }
@@ -1698,6 +2136,16 @@ export default defineRule({
             return objExpr === undefined ? undefined : objectMethods.get(objExpr)?.get(name.value);
           }
 
+          if (obj.value.type === "NewExpression") {
+            const callee = unwrapExpression(obj.value.callee);
+            if (Option.isSome(callee) && callee.value.type === "Identifier") {
+              const clsVar = resolveVariableReference(sourceCode, callee.value);
+              const cls = clsVar === undefined ? undefined : varToClass.get(clsVar);
+              return cls === undefined ? undefined : instanceClassMethods.get(cls)?.get(name.value);
+            }
+            return undefined;
+          }
+
           if (obj.value.type === "Identifier") {
             const variable = resolveVariableReference(sourceCode, obj.value);
             if (variable === undefined) return undefined;
@@ -1714,76 +2162,232 @@ export default defineRule({
           return undefined;
         };
 
-        // Resolve `const instance = new LocalClass()` and `const bound = target.bind(...)`.
+        const resolveCallableExpr = (node: unknown, depth = 0): ESTree.Node | undefined => {
+          if (depth > 4) return undefined;
+          const unwrapped = unwrapExpression(node);
+          if (Option.isNone(unwrapped)) return undefined;
+          const expr = unwrapped.value;
+          if (FUNCTION_TYPES.has(expr.type)) return expr;
+          if (expr.type === "Identifier") {
+            const variable = resolveVariableReference(sourceCode, expr);
+            return variable === undefined ? undefined : varToFunction.get(variable);
+          }
+          if (expr.type === "MemberExpression") {
+            return resolveMemberTarget(expr);
+          }
+          if (expr.type === "CallExpression") {
+            const callee = unwrapExpression(expr.callee);
+            if (
+              Option.isSome(callee) &&
+              callee.value.type === "MemberExpression" &&
+              Option.contains(resolvePropertyName(sourceCode, callee.value.property), "bind")
+            ) {
+              return resolveCallableExpr(callee.value.object, depth + 1);
+            }
+          }
+          return undefined;
+        };
+
+        // Resolve `const instance = new LocalClass()`, bound/aliased fields, object properties,
+        // and local callable aliases consistently across all containers.
         for (const decl of varDeclarators) {
           if (decl.id.type !== "Identifier") continue;
           const init = unwrapExpression(decl.init);
-          if (Option.isNone(init)) continue;
-          if (init.value.type === "NewExpression") {
-            const callee = unwrapExpression(init.value.callee);
-            if (Option.isSome(callee) && callee.value.type === "Identifier") {
-              const clsVar = resolveVariableReference(sourceCode, callee.value);
-              const cls = clsVar === undefined ? undefined : varToClass.get(clsVar);
-              if (cls !== undefined) {
-                for (const variable of sourceCode.getDeclaredVariables(decl)) {
-                  varToInstanceClass.set(variable, cls);
-                }
+          if (Option.isNone(init) || init.value.type !== "NewExpression") continue;
+          const callee = unwrapExpression(init.value.callee);
+          if (Option.isNone(callee) || callee.value.type !== "Identifier") continue;
+          const clsVar = resolveVariableReference(sourceCode, callee.value);
+          const cls = clsVar === undefined ? undefined : varToClass.get(clsVar);
+          if (cls !== undefined) {
+            for (const variable of sourceCode.getDeclaredVariables(decl)) {
+              varToInstanceClass.set(variable, cls);
+            }
+          }
+        }
+
+        for (const propDef of propDefs) {
+          const cls = enclosingClasses(propDef)[0];
+          if (cls === undefined) continue;
+          const name = resolveMemberKey(sourceCode, propDef.key);
+          if (Option.isNone(name)) continue;
+          const table = propDef.static ? staticClassMethods : instanceClassMethods;
+          if (table.get(cls)?.has(name.value)) continue;
+          const targetFn = resolveCallableExpr(propDef.value);
+          if (targetFn !== undefined) {
+            registerClassMethod(table, cls, name.value, targetFn);
+          }
+        }
+
+        for (const objExpr of objectExprsWithMethods) {
+          let map = objectMethods.get(objExpr);
+          for (const prop of objExpr.properties) {
+            if (prop.type !== "Property") continue;
+            const name = resolvePropertyName(sourceCode, prop.key);
+            if (Option.isNone(name) || map?.has(name.value)) continue;
+            const targetFn = resolveCallableExpr(prop.value);
+            if (targetFn !== undefined) {
+              if (map === undefined) {
+                map = new Map();
+                objectMethods.set(objExpr, map);
+              }
+              map.set(name.value, targetFn);
+            }
+          }
+        }
+
+        for (const decl of varDeclarators) {
+          if (decl.id.type !== "Identifier") continue;
+          const targetFn = resolveCallableExpr(decl.init);
+          if (targetFn !== undefined) {
+            for (const variable of sourceCode.getDeclaredVariables(decl)) {
+              if (!varToFunction.has(variable)) {
+                varToFunction.set(variable, targetFn);
               }
             }
           }
         }
 
-        for (const decl of varDeclarators) {
-          if (decl.id.type !== "Identifier") continue;
-          const init = unwrapExpression(decl.init);
-          if (Option.isNone(init) || init.value.type !== "CallExpression") continue;
-          const callee = unwrapExpression(init.value.callee);
-          if (
-            Option.isNone(callee) ||
-            callee.value.type !== "MemberExpression" ||
-            !Option.contains(resolvePropertyName(sourceCode, callee.value.property), "bind")
-          ) {
-            continue;
-          }
-          const boundTargetExpr = unwrapExpression(callee.value.object);
-          if (Option.isNone(boundTargetExpr)) continue;
-          let targetFn: ESTree.Node | undefined;
-          if (boundTargetExpr.value.type === "Identifier") {
-            const v = resolveVariableReference(sourceCode, boundTargetExpr.value);
-            targetFn = v === undefined ? undefined : varToFunction.get(v);
-          } else if (boundTargetExpr.value.type === "MemberExpression") {
-            targetFn = resolveMemberTarget(boundTargetExpr.value);
-          }
-          if (targetFn !== undefined) {
-            for (const variable of sourceCode.getDeclaredVariables(decl)) {
-              varToFunction.set(variable, targetFn);
+        // Propagate JSON.parse provenance through direct initializers, destructuring of parsed
+        // records (`const { value } = record`), named parser helpers (`parseLine(line)` and
+        // `.map(parse)`), field projections, and downstream collection callbacks.
+        const isJsonParserCall = (call: ESTree.CallExpression): boolean => {
+          const fn = resolveCallableExpr(call.callee);
+          return fn !== undefined && jsonParserFns.has(fn);
+        };
+
+        const callbackProducesJsonParsed = (node: unknown): boolean => {
+          const unwrapped = unwrapExpression(node);
+          if (Option.isNone(unwrapped)) return false;
+          const expr = unwrapped.value;
+          if (expr.type === "MemberExpression") {
+            const obj = unwrapExpression(expr.object);
+            if (
+              Option.isSome(obj) &&
+              obj.value.type === "Identifier" &&
+              obj.value.name === "JSON" &&
+              Option.contains(resolvePropertyName(sourceCode, expr.property), "parse")
+            ) {
+              return true;
             }
           }
+          if (
+            (expr.type === "ArrowFunctionExpression" || expr.type === "FunctionExpression") &&
+            functionReturnsExpression(expr, (ret) =>
+              isDerivedFromJsonParse(sourceCode, ret, jsonParsedVars, isJsonParserCall),
+            )
+          ) {
+            return true;
+          }
+          const resolvedFn = resolveCallableExpr(expr);
+          return resolvedFn !== undefined && jsonParserFns.has(resolvedFn);
+        };
+
+        const isJsonParsedCollectionExpr = (node: unknown, depth = 0): boolean => {
+          if (depth > 4) return false;
+          const unwrapped = unwrapExpression(node);
+          if (Option.isNone(unwrapped)) return false;
+          const expr = unwrapped.value;
+          if (expr.type === "Identifier") {
+            const variable = resolveVariableReference(sourceCode, expr);
+            if (variable !== undefined && jsonParsedCollections.has(variable)) return true;
+            const resolved = resolveConstAliases(sourceCode, expr);
+            if (Option.isSome(resolved) && resolved.value !== expr) {
+              return isJsonParsedCollectionExpr(resolved.value, depth + 1);
+            }
+            return false;
+          }
+          if (expr.type === "CallExpression") {
+            const callee = unwrapExpression(expr.callee);
+            if (Option.isSome(callee) && callee.value.type === "MemberExpression") {
+              const method = resolvePropertyName(sourceCode, callee.value.property);
+              if (Option.contains(method, "map")) {
+                if (callbackProducesJsonParsed(expr.arguments[0])) return true;
+                // Field projection `.map(rec => rec.value)` preserves parsed provenance.
+                if (isJsonParsedCollectionExpr(callee.value.object, depth + 1)) return true;
+              }
+              if (Option.contains(method, "filter") || Option.contains(method, "slice")) {
+                return isJsonParsedCollectionExpr(callee.value.object, depth + 1);
+              }
+            }
+          }
+          return false;
+        };
+
+        for (let pass = 0; pass < 3; pass += 1) {
+          let changed = false;
+          for (const decl of varDeclarators) {
+            if (isDerivedFromJsonParse(sourceCode, decl.init, jsonParsedVars, isJsonParserCall)) {
+              for (const variable of sourceCode.getDeclaredVariables(decl)) {
+                if (!jsonParsedVars.has(variable)) {
+                  jsonParsedVars.add(variable);
+                  changed = true;
+                }
+              }
+            } else if (isJsonParsedCollectionExpr(decl.init)) {
+              for (const variable of sourceCode.getDeclaredVariables(decl)) {
+                if (!jsonParsedCollections.has(variable)) {
+                  jsonParsedCollections.add(variable);
+                  changed = true;
+                }
+              }
+            }
+          }
+          for (const forOf of forOfStatements) {
+            if (
+              isJsonParsedCollectionExpr(forOf.right) ||
+              isDerivedFromJsonParse(sourceCode, forOf.right, jsonParsedVars, isJsonParserCall)
+            ) {
+              for (const variable of sourceCode.getDeclaredVariables(forOf.left)) {
+                if (!jsonParsedVars.has(variable)) {
+                  jsonParsedVars.add(variable);
+                  changed = true;
+                }
+              }
+            }
+          }
+          for (const call of callExpressions) {
+            const callee = unwrapExpression(call.callee);
+            if (Option.isNone(callee) || callee.value.type !== "MemberExpression") continue;
+            const method = resolvePropertyName(sourceCode, callee.value.property);
+            if (Option.isNone(method) || !COLLECTION_ITERATION_METHODS.has(method.value)) continue;
+            if (!isJsonParsedCollectionExpr(callee.value.object)) continue;
+            const downstreamCb = unwrapExpression(call.arguments[0]);
+            if (
+              Option.isSome(downstreamCb) &&
+              (downstreamCb.value.type === "ArrowFunctionExpression" ||
+                downstreamCb.value.type === "FunctionExpression") &&
+              downstreamCb.value.params[0] !== undefined
+            ) {
+              const paramIds = new Set<ESTree.Node>();
+              collectPatternIdentifiers(downstreamCb.value.params[0], paramIds);
+              for (const variable of sourceCode.getDeclaredVariables(downstreamCb.value)) {
+                if (
+                  !jsonParsedVars.has(variable) &&
+                  variable.identifiers.some((id) => paramIds.has(id))
+                ) {
+                  jsonParsedVars.add(variable);
+                  changed = true;
+                }
+              }
+            }
+          }
+          if (!changed) break;
         }
 
-        // Propagate `JSON.parse` provenance into downstream callbacks (including destructured params).
-        for (const call of callExpressions) {
-          const callee = unwrapExpression(call.callee);
-          if (Option.isNone(callee) || callee.value.type !== "MemberExpression") continue;
-          const method = resolvePropertyName(sourceCode, callee.value.property);
-          if (Option.isNone(method) || !COLLECTION_ITERATION_METHODS.has(method.value)) continue;
-          if (!isJsonParsedCollectionExpr(sourceCode, callee.value.object, jsonParsedCollections)) {
-            continue;
+        // Collect runtime (non-type) uses of canonical SSE module imports so type-only imports
+        // (`import { type Event }` or `Sse.Event` type annotations) never exempt a consumer.
+        const canonicalSseUseNodes: Array<ESTree.Node> = [];
+        for (const decl of canonicalSseImportDecls) {
+          const runtimeLocalIds = new Set<ESTree.Node>();
+          for (const spec of decl.specifiers) {
+            if (spec.type === "ImportSpecifier" && spec.importKind === "type") continue;
+            runtimeLocalIds.add(spec.local);
           }
-          const downstreamCb = unwrapExpression(call.arguments[0]);
-          if (
-            Option.isSome(downstreamCb) &&
-            (downstreamCb.value.type === "ArrowFunctionExpression" ||
-              downstreamCb.value.type === "FunctionExpression")
-          ) {
-            const firstParam = downstreamCb.value.params[0];
-            if (firstParam !== undefined) {
-              const paramIds = new Set<ESTree.Node>();
-              collectPatternIdentifiers(firstParam, paramIds);
-              for (const variable of sourceCode.getDeclaredVariables(downstreamCb.value)) {
-                if (variable.identifiers.some((id) => paramIds.has(id))) {
-                  jsonParsedVars.add(variable);
-                }
+          for (const variable of sourceCode.getDeclaredVariables(decl)) {
+            if (!variable.identifiers.some((id) => runtimeLocalIds.has(id))) continue;
+            for (const ref of variable.references) {
+              if (ref.isRead() && !isInTypePosition(ref.identifier)) {
+                canonicalSseUseNodes.push(ref.identifier);
               }
             }
           }
@@ -1807,15 +2411,48 @@ export default defineRule({
           callers.add(from);
         };
 
-        const recordInvocation = (refNode: ESTree.Node, from: ESTree.Node, target: ESTree.Node) => {
-          addCallerEdge(from, target);
-          const pipeRoot = pipeRootOf(refNode);
-          if (pipeRoot !== undefined) {
-            addCallerEdge(pipeRoot, target);
-          }
+        const evidencePipeRoots = new Set<ESTree.Node>();
+        const recordEvidencePipeRoot = (node: ESTree.Node) => {
+          const root = pipeRootOf(node);
+          if (root !== undefined) evidencePipeRoots.add(root);
+        };
+        for (const entry of newlineSplitters) recordEvidencePipeRoot(entry.node);
+        for (const check of sseDataChecks) recordEvidencePipeRoot(check.node);
+        for (const entry of eventStreamTypeChecks) recordEvidencePipeRoot(entry.node);
+        for (const node of responseEventStreamLiterals) recordEvidencePipeRoot(node);
+        for (const node of ssePayloadEvidenceNodes) recordEvidencePipeRoot(node);
+        for (const node of dataUriEvidenceNodes) recordEvidencePipeRoot(node);
+        for (const node of colonIndexChecks) recordEvidencePipeRoot(node);
+        for (const entry of fieldNameChecks) recordEvidencePipeRoot(entry.node);
+        for (const node of bodyReadOrParseNodes) recordEvidencePipeRoot(node);
+        for (const node of canonicalSseUseNodes) recordEvidencePipeRoot(node);
 
+        const pipeTargets = new Map<ESTree.Node, Set<ESTree.Node>>();
+
+        const recordInvocation = (refNode: ESTree.Node, from: ESTree.Node, target: ESTree.Node) => {
           const effective = effectiveCallableExpr(sourceCode, refNode);
           const parent = effective.parent;
+          if (
+            parent?.type === "CallExpression" &&
+            parent.arguments.includes(effective as ESTree.Expression) &&
+            isBoundaryRegistrationCall(sourceCode, parent)
+          ) {
+            return;
+          }
+
+          addCallerEdge(from, target);
+          const pipeRoot = pipeRootOf(refNode);
+          const isStandaloneDirectCall =
+            parent?.type === "CallExpression" && parent.callee === effective && pipeRoot === parent;
+          if (pipeRoot !== undefined && !isStandaloneDirectCall) {
+            let targets = pipeTargets.get(pipeRoot);
+            if (targets === undefined) {
+              targets = new Set();
+              pipeTargets.set(pipeRoot, targets);
+            }
+            targets.add(target);
+          }
+
           if (parent?.type !== "CallExpression") return;
 
           let allArgsFromJsonParse = false;
@@ -1823,7 +2460,7 @@ export default defineRule({
             allArgsFromJsonParse =
               parent.arguments.length > 0 &&
               parent.arguments.every((arg) =>
-                isDerivedFromJsonParse(sourceCode, arg, jsonParsedVars),
+                isDerivedFromJsonParse(sourceCode, arg, jsonParsedVars, isJsonParserCall),
               );
           } else if (parent.arguments.includes(effective as ESTree.Expression)) {
             const parentCallee = unwrapExpression(parent.callee);
@@ -1834,11 +2471,7 @@ export default defineRule({
                 COLLECTION_ITERATION_METHODS.has(m),
               )
             ) {
-              allArgsFromJsonParse = isJsonParsedCollectionExpr(
-                sourceCode,
-                parentCallee.value.object,
-                jsonParsedCollections,
-              );
+              allArgsFromJsonParse = isJsonParsedCollectionExpr(parentCallee.value.object);
             }
           } else {
             return;
@@ -1879,6 +2512,17 @@ export default defineRule({
           }
         }
 
+        // Only attach pipeline-root caller edges when a pipeline actually connects either
+        // inline evidence with a helper or two distinct helpers, keeping repeated single-helper
+        // calls strictly O(1) per helper in the ancestor table.
+        for (const [pipeRoot, targets] of pipeTargets) {
+          if (targets.size >= 2 || evidencePipeRoots.has(pipeRoot)) {
+            for (const target of targets) {
+              addCallerEdge(pipeRoot, target);
+            }
+          }
+        }
+
         const ancestorsCache = new Map<ESTree.Node, Set<ESTree.Node>>();
         const ancestorsOfOwner = (owner: ESTree.Node): Set<ESTree.Node> => {
           const cached = ancestorsCache.get(owner);
@@ -1903,155 +2547,315 @@ export default defineRule({
           return result;
         };
 
-        const callAncestorsForNode = (node: ESTree.Node): ReadonlyArray<Set<ESTree.Node>> => {
+        // Shared relationship-key extraction used identically by presence and sorted-owner indexes.
+        // Putting `pipeRoot` into the same `groups` set as caller ancestors guarantees symmetric
+        // evidence matching across inline pipeline stages, helpers, and callers.
+        interface RelationshipKeys {
+          readonly own: ESTree.Node | undefined;
+          readonly parent: ESTree.Node | undefined;
+          readonly groups: ReadonlyArray<ESTree.Node>;
+        }
+        const relationshipCache = new WeakMap<ESTree.Node, RelationshipKeys>();
+        const relationshipKeysOf = (node: ESTree.Node): RelationshipKeys => {
+          let cached = relationshipCache.get(node);
+          if (cached !== undefined) return cached;
           const chain = chainOf(node);
-          const sets: Array<Set<ESTree.Node>> = [];
-          const primary = chain[0] ?? topLevelStatement(node);
-          if (primary !== undefined) sets.push(ancestorsOfOwner(primary));
-          if (chain[0] !== undefined && chain[1] !== undefined && isReturnedClosure(chain[0])) {
-            sets.push(ancestorsOfOwner(chain[1]));
+          const own = chain[0] ?? topLevelStatement(node);
+          const parent = parentOwnerOf(node);
+          const groupSet = new Set<ESTree.Node>();
+          if (own !== undefined) {
+            for (const ancestor of ancestorsOfOwner(own)) groupSet.add(ancestor);
           }
-          return sets;
+          if (chain[0] !== undefined && chain[1] !== undefined && isReturnedClosure(chain[0])) {
+            for (const ancestor of ancestorsOfOwner(chain[1])) groupSet.add(ancestor);
+          }
+          const pipe = pipeRootOf(node);
+          if (pipe !== undefined) {
+            groupSet.add(pipe);
+          }
+          cached = { own, parent, groups: [...groupSet] };
+          relationshipCache.set(node, cached);
+          return cached;
         };
 
-        // O(1) owner/ancestor/pipeline/parent evidence index. Keeps candidate matching linear even
-        // when one function has hundreds of URI checks and splitters.
         const createPresenceIndex = (nodes: ReadonlyArray<ESTree.Node>) => {
           const byOwnOwner = new Set<ESTree.Node>();
-          const byAncestor = new Set<ESTree.Node>();
-          const byPipe = new Set<ESTree.Node>();
+          const byGroup = new Set<ESTree.Node>();
           const byParentOfChild = new Set<ESTree.Node>();
 
           for (const node of nodes) {
-            const own = ownKeyOf(node);
-            if (own !== undefined) byOwnOwner.add(own);
-            for (const aSet of callAncestorsForNode(node)) {
-              for (const ancestor of aSet) {
-                byAncestor.add(ancestor);
-              }
-            }
-            const pipe = pipeRootOf(node);
-            if (pipe !== undefined) {
-              byPipe.add(pipe);
-              byAncestor.add(pipe);
-            }
-            const parent = parentOwnerOf(node);
-            if (parent !== undefined) byParentOfChild.add(parent);
+            const keys = relationshipKeysOf(node);
+            if (keys.own !== undefined) byOwnOwner.add(keys.own);
+            if (keys.parent !== undefined) byParentOfChild.add(keys.parent);
+            for (const group of keys.groups) byGroup.add(group);
           }
 
           return {
-            hasLinked(queryNode: ESTree.Node): boolean {
+            hasInSameOwner(queryNode: ESTree.Node): boolean {
               candidateComparisons += 1;
               const own = ownKeyOf(queryNode);
-              if (own !== undefined && byParentOfChild.has(own)) return true;
-              const pipe = pipeRootOf(queryNode);
-              if (pipe !== undefined && byPipe.has(pipe)) return true;
-              const parent = parentOwnerOf(queryNode);
-              if (parent !== undefined && byOwnOwner.has(parent)) return true;
-              for (const aSet of callAncestorsForNode(queryNode)) {
-                for (const ancestor of aSet) {
-                  if (byAncestor.has(ancestor) || byParentOfChild.has(ancestor)) return true;
-                }
+              return own !== undefined && byOwnOwner.has(own);
+            },
+            hasLinked(queryNode: ESTree.Node): boolean {
+              const keys = relationshipKeysOf(queryNode);
+              candidateComparisons += 1;
+              if (keys.own !== undefined && byParentOfChild.has(keys.own)) return true;
+              if (keys.parent !== undefined && byOwnOwner.has(keys.parent)) return true;
+              for (const group of keys.groups) {
+                candidateComparisons += 1;
+                if (byGroup.has(group) || byParentOfChild.has(group)) return true;
               }
               return false;
-            },
-            hasAdjacent(queryNode: ESTree.Node): boolean {
-              candidateComparisons += 1;
-              const own = ownKeyOf(queryNode);
-              if (own !== undefined && (byOwnOwner.has(own) || byParentOfChild.has(own))) {
-                return true;
-              }
-              const parent = parentOwnerOf(queryNode);
-              if (parent !== undefined && byOwnOwner.has(parent)) return true;
-              const pipe = pipeRootOf(queryNode);
-              return pipe !== undefined && byPipe.has(pipe);
             },
           };
         };
 
-        const createItemIndex = (nodes: ReadonlyArray<ESTree.Node>) => {
-          const addToMap = (
-            map: Map<ESTree.Node, Array<ESTree.Node>>,
-            key: ESTree.Node,
-            v: ESTree.Node,
-          ) => {
-            let list = map.get(key);
+        /**
+         * Branch-aware sorted evidence index for O(log N) reachability checks in a function's
+         * direct body, inline callbacks, and called helpers (never scans full buckets linearly).
+         */
+        const createReachabilityIndex = (nodes: ReadonlyArray<ESTree.Node>) => {
+          // Direct execution points inside each owner (including inline pipeline callbacks
+          // projected to their call site in the enclosing owner), sorted by range[0].
+          const directByOwner = new Map<ESTree.Node, Array<ESTree.Node>>();
+          const ownersWithEvidence = new Set<ESTree.Node>();
+          const pushDirect = (owner: ESTree.Node, execPoint: ESTree.Node) => {
+            let list = directByOwner.get(owner);
             if (list === undefined) {
               list = [];
-              map.set(key, list);
+              directByOwner.set(owner, list);
             }
-            list.push(v);
+            list.push(execPoint);
+            ownersWithEvidence.add(owner);
           };
-
-          const byOwnOwner = new Map<ESTree.Node, Array<ESTree.Node>>();
-          const byAncestor = new Map<ESTree.Node, Array<ESTree.Node>>();
-          const byPipe = new Map<ESTree.Node, Array<ESTree.Node>>();
-          const byParentOfChild = new Map<ESTree.Node, Array<ESTree.Node>>();
 
           for (const node of nodes) {
             const own = ownKeyOf(node);
-            if (own !== undefined) addToMap(byOwnOwner, own, node);
-            for (const aSet of callAncestorsForNode(node)) {
-              for (const ancestor of aSet) {
-                addToMap(byAncestor, ancestor, node);
+            if (own !== undefined) {
+              pushDirect(own, node);
+              if (
+                isPipelineCallback(sourceCode, own) &&
+                own.parent !== null &&
+                own.parent !== undefined
+              ) {
+                const parent = parentOwnerOf(node);
+                if (parent !== undefined) pushDirect(parent, own.parent);
               }
             }
-            const pipe = pipeRootOf(node);
-            if (pipe !== undefined) {
-              addToMap(byPipe, pipe, node);
-              addToMap(byAncestor, pipe, node);
-            }
-            const parent = parentOwnerOf(node);
-            if (parent !== undefined) addToMap(byParentOfChild, parent, node);
           }
 
-          return {
-            someLinked(queryNode: ESTree.Node, predicate: (item: ESTree.Node) => boolean): boolean {
-              candidateComparisons += 1;
-              const checked = new Set<ESTree.Node>();
-              const visit = (bucket: ReadonlyArray<ESTree.Node> | undefined): boolean => {
-                if (bucket === undefined) return false;
-                for (const item of bucket) {
-                  if (checked.has(item)) continue;
-                  checked.add(item);
-                  if (predicate(item)) return true;
-                }
-                return false;
-              };
-              const own = ownKeyOf(queryNode);
-              if (own !== undefined && visit(byParentOfChild.get(own))) return true;
-              const pipe = pipeRootOf(queryNode);
-              if (pipe !== undefined && visit(byPipe.get(pipe))) return true;
-              const parent = parentOwnerOf(queryNode);
-              if (parent !== undefined && visit(byOwnOwner.get(parent))) return true;
-              for (const aSet of callAncestorsForNode(queryNode)) {
-                for (const ancestor of aSet) {
-                  if (visit(byAncestor.get(ancestor)) || visit(byParentOfChild.get(ancestor))) {
-                    return true;
-                  }
-                }
+          for (const list of directByOwner.values()) {
+            list.sort((a, b) => a.range[0] - b.range[0]);
+          }
+
+          // For each caller owner, collect sorted call-site nodes invoking any helper (up to
+          // depth 2) that owns evidence.
+          const helperCallSitesByCaller = new Map<ESTree.Node, Array<ESTree.Node>>();
+          const ownersReachingEvidence = new Set<ESTree.Node>(ownersWithEvidence);
+          for (const evidenceOwner of ownersWithEvidence) {
+            for (const ancestor of ancestorsOfOwner(evidenceOwner)) {
+              ownersReachingEvidence.add(ancestor);
+            }
+          }
+          for (const [target, sites] of callSitesByTarget) {
+            if (!ownersReachingEvidence.has(target)) continue;
+            for (const site of sites) {
+              let list = helperCallSitesByCaller.get(site.caller);
+              if (list === undefined) {
+                list = [];
+                helperCallSitesByCaller.set(site.caller, list);
               }
-              return false;
+              list.push(site.callNode);
+            }
+          }
+          for (const list of helperCallSitesByCaller.values()) {
+            list.sort((a, b) => a.range[0] - b.range[0]);
+          }
+
+          // Fallback group presence for pipeline-sibling links when no branch guard exists.
+          const presence = createPresenceIndex(nodes);
+
+          return {
+            hasReachable(
+              owner: ESTree.Node | undefined,
+              guard: BranchGuard | undefined,
+              queryNode: ESTree.Node,
+            ): boolean {
+              if (owner === undefined) {
+                return presence.hasLinked(queryNode);
+              }
+              const direct = directByOwner.get(owner);
+              if (direct !== undefined && hasReachableNodeInSorted(guard, direct)) {
+                return true;
+              }
+              const helperCalls = helperCallSitesByCaller.get(owner);
+              if (helperCalls !== undefined && hasReachableNodeInSorted(guard, helperCalls)) {
+                return true;
+              }
+              return guard === undefined ? presence.hasLinked(queryNode) : false;
             },
           };
         };
 
+        interface GuardedOrigin {
+          readonly owner: ESTree.Node | undefined;
+          readonly guard: BranchGuard | undefined;
+          readonly queryNode: ESTree.Node;
+        }
+
+        const traceGuardsForCondition = (
+          startNode: ESTree.Node,
+          initialTruth: SseTruth,
+          depth = 0,
+        ): Array<GuardedOrigin> => {
+          if (depth > 4)
+            return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+          let current: ESTree.Node = startNode;
+          let truth: SseTruth = initialTruth;
+          while (current.parent !== null && current.parent !== undefined) {
+            const parent = current.parent;
+            if (isExpressionWrapper(parent)) {
+              current = parent;
+              continue;
+            }
+            if (parent.type === "UnaryExpression" && parent.operator === "!") {
+              truth = invertTruth(truth);
+              current = parent;
+              continue;
+            }
+            if (
+              parent.type === "BinaryExpression" &&
+              (parent.operator === "===" ||
+                parent.operator === "==" ||
+                parent.operator === "!==" ||
+                parent.operator === "!=")
+            ) {
+              const other = parent.left === current ? parent.right : parent.left;
+              const unwrappedOther = unwrapExpression(other);
+              if (
+                Option.isSome(unwrappedOther) &&
+                unwrappedOther.value.type === "Literal" &&
+                typeof unwrappedOther.value.value === "boolean"
+              ) {
+                const isEq = parent.operator === "===" || parent.operator === "==";
+                const flips = isEq
+                  ? unwrappedOther.value.value === false
+                  : unwrappedOther.value.value === true;
+                if (flips) truth = invertTruth(truth);
+                current = parent;
+                continue;
+              }
+              return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+            }
+            if (parent.type === "LogicalExpression") {
+              const other = parent.left === current ? parent.right : parent.left;
+              if (parent.operator === "&&") {
+                truth = truth === "false" ? "false" : "unknown";
+                current = parent;
+                continue;
+              }
+              if (parent.operator === "||" || parent.operator === "??") {
+                if (truth === "true") {
+                  truth = "true";
+                } else if (truth === "false" && isFalsyLiteral(other)) {
+                  truth = "false";
+                } else {
+                  truth = "unknown";
+                }
+                current = parent;
+                continue;
+              }
+              return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+            }
+            if (parent.type === "IfStatement" && parent.test === current) {
+              if (truth === "unknown") {
+                return [{ owner: ownKeyOf(parent), guard: undefined, queryNode: parent }];
+              }
+              return [
+                {
+                  owner: ownKeyOf(parent),
+                  guard: {
+                    kind: "if",
+                    stmt: parent,
+                    whenSse: truth,
+                    dominatesEnd: dominatedBlockEnd(parent),
+                  },
+                  queryNode: parent,
+                },
+              ];
+            }
+            if (parent.type === "ConditionalExpression" && parent.test === current) {
+              if (truth === "unknown") {
+                return [{ owner: ownKeyOf(parent), guard: undefined, queryNode: parent }];
+              }
+              return [
+                {
+                  owner: ownKeyOf(parent),
+                  guard: { kind: "cond", expr: parent, whenSse: truth },
+                  queryNode: parent,
+                },
+              ];
+            }
+            if (
+              parent.type === "VariableDeclarator" &&
+              parent.init === current &&
+              parent.id.type === "Identifier" &&
+              parent.parent?.type === "VariableDeclaration" &&
+              parent.parent.kind === "const"
+            ) {
+              const variable = sourceCode.getDeclaredVariables(parent)[0];
+              if (variable !== undefined) {
+                const reads = variable.references.filter((ref) => ref.isRead());
+                if (reads.length === 1 && reads[0] !== undefined) {
+                  return traceGuardsForCondition(reads[0].identifier, truth, depth + 1);
+                }
+              }
+              return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+            }
+            // Propagate simple predicate-return helpers (`function isEventStream(ct) { return ... }`)
+            // into their callers' branch guards.
+            if (
+              (parent.type === "ReturnStatement" && parent.argument === current) ||
+              (parent.type === "ArrowFunctionExpression" && parent.body === current)
+            ) {
+              const predFn = parent.type === "ArrowFunctionExpression" ? parent : ownKeyOf(parent);
+              if (predFn !== undefined) {
+                const sites = callSitesByTarget.get(predFn);
+                if (sites !== undefined && sites.length > 0) {
+                  const origins: Array<GuardedOrigin> = [];
+                  for (const site of sites) {
+                    origins.push(...traceGuardsForCondition(site.callNode, truth, depth + 1));
+                  }
+                  return origins;
+                }
+              }
+              return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+            }
+            return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+          }
+          return [{ owner: ownKeyOf(startNode), guard: undefined, queryNode: startNode }];
+        };
+
         const splitterIndex = createPresenceIndex(newlineSplitters.map((entry) => entry.node));
-        const eventStreamCheckIndex = createPresenceIndex(eventStreamTypeChecks);
-        const eventStreamLiteralIndex = createPresenceIndex(eventStreamLiteralNodes);
+        const eventStreamCheckIndex = createPresenceIndex(
+          eventStreamTypeChecks.map((entry) => entry.node),
+        );
+        const eventStreamLiteralIndex = createPresenceIndex(responseEventStreamLiterals);
         const ssePayloadIndex = createPresenceIndex(ssePayloadEvidenceNodes);
         const dataUriIndex = createPresenceIndex(dataUriEvidenceNodes);
         const colonIndex = createPresenceIndex(colonIndexChecks);
         const nonDataFieldIndex = createPresenceIndex(
           fieldNameChecks.filter((entry) => entry.field !== "data").map((entry) => entry.node),
         );
-        const splitterItemIndex =
+        const canonicalSseUseIndex = createPresenceIndex(canonicalSseUseNodes);
+
+        const splitterReachIndex =
           eventStreamTypeChecks.length > 0
-            ? createItemIndex(newlineSplitters.map((entry) => entry.node))
+            ? createReachabilityIndex(newlineSplitters.map((entry) => entry.node))
             : undefined;
-        const bodyWorkItemIndex =
-          eventStreamTypeChecks.length > 0 && !hasCanonicalSseImport
-            ? createItemIndex([
+        const bodyWorkReachIndex =
+          eventStreamTypeChecks.length > 0
+            ? createReachabilityIndex([
                 ...bodyReadOrParseNodes,
                 ...ssePayloadEvidenceNodes,
                 ...sseDataChecks.map((check) => check.node),
@@ -2059,44 +2863,38 @@ export default defineRule({
               ])
             : undefined;
 
+        // Memoized per-owner invocation provenance so repeated checks inside one NDJSON helper
+        // never re-scan all invocation sites quadratically.
+        const ownerJsonParsedArgsCache = new Map<ESTree.Node, boolean>();
         const isCalledOnlyWithJsonParsedArgs = (checkNode: ESTree.Node): boolean => {
           const owner = chainOf(checkNode)[0];
           if (owner === undefined) return false;
-          if (splitterIndex.hasAdjacent(checkNode)) return false;
-          const sites = callSitesByTarget.get(owner);
-          if (sites === undefined || sites.length === 0) return false;
-          const splitterSites = sites.filter((site) => splitterIndex.hasLinked(site.callNode));
-          return (
-            splitterSites.length > 0 && splitterSites.every((site) => site.allArgsFromJsonParse)
-          );
-        };
-
-        const isBodyNodeReachableFromTypeCheck = (
-          typeCheck: ESTree.Node,
-          guard: BranchGuard | undefined,
-          bodyNode: ESTree.Node,
-        ): boolean => {
-          if (guard === undefined) return true;
-          const guardOwner = ownKeyOf(typeCheck);
-          const bodyOwner = ownKeyOf(bodyNode);
-          if (guardOwner !== undefined && bodyOwner === guardOwner) {
-            return isNodeReachableInBranch(guard, bodyNode);
+          const cached = ownerJsonParsedArgsCache.get(owner);
+          if (cached !== undefined) {
+            candidateComparisons += 1;
+            return cached;
           }
-          if (guardOwner !== undefined && parentOwnerOf(bodyNode) === guardOwner) {
-            return isNodeReachableInBranch(guard, bodyNode);
-          }
-          // When `bodyNode` lives inside a helper called from `guardOwner`, verify at least one
-          // call site inside `guardOwner` is reachable on the event-stream branch.
-          if (guardOwner !== undefined && bodyOwner !== undefined) {
-            const sites = callSitesByTarget.get(bodyOwner);
-            if (sites !== undefined) {
-              const inGuardOwner = sites.filter((site) => site.caller === guardOwner);
-              if (inGuardOwner.length > 0) {
-                return inGuardOwner.some((site) => isNodeReachableInBranch(guard, site.callNode));
+          let result = false;
+          if (!splitterIndex.hasInSameOwner(checkNode)) {
+            const sites = callSitesByTarget.get(owner);
+            if (sites !== undefined && sites.length > 0) {
+              let hasSplitterSite = false;
+              let allJsonParsed = true;
+              for (const site of sites) {
+                candidateComparisons += 1;
+                if (splitterIndex.hasLinked(site.callNode)) {
+                  hasSplitterSite = true;
+                  if (!site.allArgsFromJsonParse) {
+                    allJsonParsed = false;
+                    break;
+                  }
+                }
               }
+              result = hasSplitterSite && allJsonParsed;
             }
           }
-          return true;
+          ownerJsonParsedArgsCache.set(owner, result);
+          return result;
         };
 
         for (const check of sseDataChecks) {
@@ -2113,7 +2911,12 @@ export default defineRule({
             const hasStrongSseEvidence = ssePayloadIndex.hasLinked(check.node);
             if (!hasStrongSseEvidence) {
               if (
-                isDerivedFromJsonParse(sourceCode, check.targetExpr, jsonParsedVars) ||
+                isDerivedFromJsonParse(
+                  sourceCode,
+                  check.targetExpr,
+                  jsonParsedVars,
+                  isJsonParserCall,
+                ) ||
                 isCalledOnlyWithJsonParsedArgs(check.node)
               ) {
                 continue;
@@ -2130,23 +2933,33 @@ export default defineRule({
         }
 
         for (const typeCheck of eventStreamTypeChecks) {
-          const guard = traceConditionToGuard(sourceCode, typeCheck);
-          const hasReachableSplitter =
-            splitterItemIndex !== undefined &&
-            splitterItemIndex.someLinked(typeCheck, (item) =>
-              isBodyNodeReachableFromTypeCheck(typeCheck, guard, item),
-            );
-          const hasReachableBodyWork =
-            bodyWorkItemIndex !== undefined &&
-            bodyWorkItemIndex.someLinked(typeCheck, (item) =>
-              isBodyNodeReachableFromTypeCheck(typeCheck, guard, item),
-            );
-          if (hasReachableSplitter || (!hasCanonicalSseImport && hasReachableBodyWork)) {
-            reportOnce(typeCheck);
+          const initialTruth: SseTruth = typeCheck.negated ? "false" : "true";
+          const origins = traceGuardsForCondition(typeCheck.node, initialTruth);
+          let shouldReport = false;
+          for (const origin of origins) {
+            const hasReachableSplitter =
+              splitterReachIndex !== undefined &&
+              splitterReachIndex.hasReachable(origin.owner, origin.guard, origin.queryNode);
+            if (hasReachableSplitter) {
+              shouldReport = true;
+              break;
+            }
+            const hasCanonicalUse = canonicalSseUseIndex.hasLinked(origin.queryNode);
+            if (
+              !hasCanonicalUse &&
+              bodyWorkReachIndex !== undefined &&
+              bodyWorkReachIndex.hasReachable(origin.owner, origin.guard, origin.queryNode)
+            ) {
+              shouldReport = true;
+              break;
+            }
+          }
+          if (shouldReport) {
+            reportOnce(typeCheck.node);
           }
         }
 
-        if (eventStreamLiteralNodes.length > 0 && newlineSplitters.length > 0) {
+        if (responseEventStreamLiterals.length > 0 && newlineSplitters.length > 0) {
           const dataFieldChecks = fieldNameChecks.filter((entry) => entry.field === "data");
           for (const dataCheck of dataFieldChecks) {
             if (
