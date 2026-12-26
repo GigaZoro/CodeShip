@@ -30,11 +30,11 @@ import {
 const encodeEvent = Schema.encodeSync(Schema.fromJsonString(DesktopBrowserEvent));
 const decodeCommand = Schema.decodeUnknownOption(Schema.fromJsonString(DesktopBrowserCommand));
 const lineEncoder = new TextEncoder();
-const AGENT_INPUT_COMMAND =
-  /"method":"(?:Input\.|Page\.navigate"|Runtime\.(?:evaluate|callFunctionOn)")/;
-/** The same commands as above, by method, for the relay's sends. */
+/** Relayed commands that act on the page. */
 const AGENT_INPUT_METHOD = /^(?:Input\.|Page\.navigate$|Runtime\.(?:evaluate|callFunctionOn)$)/;
 const AGENT_INPUT_WINDOW_MS = 5_000;
+/** Presses, each of which can take the guest's native focus. */
+const POINTER_PRESS = new Set<unknown>(["mousePressed", "touchStart"]);
 /** A viewer's pointer travelling over the stream activates nothing on the page. */
 const POINTER_TRAVEL = new Set<unknown>(["mouseMoved", "mouseWheel"]);
 const ANNOTATING_MESSAGE = msg(
@@ -65,6 +65,36 @@ export interface DesktopBrowserTabDebugger {
   readonly cookiesCleared?: () => Promise<void>;
   /** Whether the person at this window is annotating the page, whose overlay is theirs alone. */
   readonly annotating?: () => boolean;
+}
+
+/** Who opened a guest's tab. */
+export type GuestOpener = "agent" | "person";
+
+/** One relayed command, by who sent it. */
+interface RelayedCommand {
+  readonly fromAgent: boolean;
+  /** Credits its sender with acting in the page now. */
+  readonly acted: () => void;
+}
+
+/** Who opened one guest and who acted in it last. */
+interface GuestActivity {
+  opener: GuestOpener;
+  /**
+   * Input the page has not answered; until it does, a press the page reports can be this one.
+   * Emptied once someone else takes over, whose lead an older command's answer must not end.
+   */
+  readonly relayedInput: Set<RelayedCommand>;
+  /** Whether an agent's press, not a person's, gave the guest the focus it has. */
+  agentFocused: boolean;
+  /** When a relay last acted in the page, for the agent or a viewer. */
+  relayedAt: number;
+  /** When the agent last acted in the page. */
+  agentActedAt: number;
+  /** When a person last pressed something through a viewer. */
+  viewerPressedAt: number;
+  /** When the person at this window last pressed something in the page. */
+  personPressedAt: number;
 }
 
 const keyOf = ({ threadId, tabId }: DesktopBrowserTabKey) => `${threadId}\u0000${tabId}`;
@@ -131,12 +161,9 @@ interface AttachedTab {
   }>;
   downloadDirectory: string | null;
   pendingDownloadGuid: string | null;
-  agentInputAt: number;
   driven: boolean;
   /** Ends this tab's `keepRendering` hold, taken while it is driven. */
   releaseRendering: (() => void) | null;
-  /** When the agent last drove the page with no person's input through a viewer since. */
-  agentLedAt: number;
   focusChange: Promise<void> | null;
   focusUses: number;
   /** Each pending command, by the extra session waiting on it; the main connection's have none. */
@@ -211,8 +238,15 @@ export class DesktopBrowserHost extends Context.Service<
     readonly setShown: (key: DesktopBrowserTabKey, shown: boolean | undefined) => void;
     /** Whether the client draws the guest at full detail while it is captured. */
     readonly setCaptureDrawn: (key: DesktopBrowserTabKey, drawn: boolean | undefined) => void;
+    readonly claimGuest: (source: Electron.WebContents, opener: GuestOpener) => void;
+    /** Undefined for a page that is no browser tab's. */
+    readonly guestOpener: (source: Electron.WebContents) => GuestOpener | undefined;
+    /** The page took a press or key, which the agent's own input causes too. */
+    readonly pageInput: (source: Electron.WebContents) => void;
+    /** The person used the tab's controls or turned to its window, which no agent does. */
+    readonly personActed: (source: Electron.WebContents) => void;
     readonly humanStartedDownload: (source: Electron.WebContents) => boolean;
-    /** Whether what the page does now follows the agent's input, not a viewer's. */
+    /** Whether what the page does now follows the agent, not a person here or at a viewer. */
     readonly agentLedPage: (source: Electron.WebContents) => boolean;
     readonly placeDownload: (source: Electron.WebContents, item: Electron.DownloadItem) => boolean;
     readonly pointers: Stream.Stream<{
@@ -247,6 +281,24 @@ export const make = Effect.gen(function* () {
   }>();
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const tabs = new Map<string, AttachedTab>();
+  // Kept apart from attachment: a guest acts before its debugger attaches and while DevTools
+  // holds it, and a reattached one must not forget who acted.
+  const guests = new WeakMap<Electron.WebContents, GuestActivity>();
+  const activityOf = (source: Electron.WebContents) => {
+    const known = guests.get(source);
+    if (known) return known;
+    const activity: GuestActivity = {
+      opener: "person",
+      relayedInput: new Set(),
+      agentFocused: false,
+      relayedAt: Number.NEGATIVE_INFINITY,
+      agentActedAt: Number.NEGATIVE_INFINITY,
+      viewerPressedAt: Number.NEGATIVE_INFINITY,
+      personPressedAt: Number.NEGATIVE_INFINITY,
+    };
+    guests.set(source, activity);
+    return activity;
+  };
   /** Threads whose agent turn runs, by the server's account. */
   const agentTurns = new Set<string>();
   /** `keepRendering` holds, by webContents id. */
@@ -659,6 +711,7 @@ export const make = Effect.gen(function* () {
   const relayFor = (tab: AttachedTab) => {
     if (tab.relay) return tab.relay;
     const { webContents, debugger: debuggee, cookiesCleared } = tab.debuggee;
+    const activity = activityOf(webContents);
     const routeHidden = routeMouseToFrame(debuggee, tab.frameSessions, watchFrameDetach(tab));
     // Read when the pointer queue reaches the event: a guest the window shows routes its own input.
     const routeMouse: PointerRoute = (params) =>
@@ -667,23 +720,41 @@ export const make = Effect.gen(function* () {
     // person's at this window, so relayed input waits until they finish.
     const annotated = (method: string) =>
       method.startsWith("Input.") && tab.debuggee.annotating?.() === true;
-    const send = async (method: string, params: Record<string, unknown>, sessionId?: string) => {
+    const send = async (
+      method: string,
+      params: Record<string, unknown>,
+      sessionId: string | undefined,
+      relayed: RelayedCommand,
+    ) => {
+      const { fromAgent, acted } = relayed;
       // Asked again at each dispatch: an annotation can start while the input waits its turn.
-      const refuseAnnotated = () => {
+      const beforeDispatch = () => {
         if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
+        if (fromAgent && POINTER_PRESS.has(params["type"]) && !webContents.focusedFrame) {
+          activity.agentFocused = true;
+        }
+        // A busy page handles input long after it was sent. A script may only be watching the
+        // page, so its end says nothing.
+        if (method.startsWith("Input.")) activity.relayedInput.add(relayed);
+        acted();
       };
-      refuseAnnotated();
-      const result = await sendPageCommand(
-        webContents,
-        debuggee,
-        method,
-        params,
-        sessionId,
-        routeMouse,
-        refuseAnnotated,
-      );
-      if (method === "Network.clearBrowserCookies") await cookiesCleared?.();
-      return result;
+      beforeDispatch();
+      try {
+        const result = await sendPageCommand(
+          webContents,
+          debuggee,
+          method,
+          params,
+          sessionId,
+          routeMouse,
+          beforeDispatch,
+        );
+        if (method === "Network.clearBrowserCookies") await cookiesCleared?.();
+        return result;
+      } finally {
+        // Settled already when the page left without answering or someone took over.
+        if (activity.relayedInput.delete(relayed)) acted();
+      }
     };
     const detachedOwners = new Set<string>();
     /** Viewers and recordings stream; the agent's own sessions never do. */
@@ -718,14 +789,20 @@ export const make = Effect.gen(function* () {
           }
           if (annotated(method)) return Promise.reject(new Error(t(ANNOTATING_MESSAGE)));
           // A person's input through a viewer, or Playwright's own housekeeping, is not the agent's.
-          if (AGENT_INPUT_METHOD.test(method)) {
-            if (owner === undefined || !streamingOwners.has(owner)) {
-              tab.agentUsed = true;
-              tab.agentLedAt = performance.now();
-            } else if (method.startsWith("Input.") && !POINTER_TRAVEL.has(params["type"])) {
-              tab.agentLedAt = Number.NEGATIVE_INFINITY;
-            }
-          }
+          const acts = AGENT_INPUT_METHOD.test(method);
+          const fromAgent = owner === undefined || !streamingOwners.has(owner);
+          const viewerPress =
+            !fromAgent && method.startsWith("Input.") && !POINTER_TRAVEL.has(params["type"]);
+          const acted = () => {
+            if (!acts) return;
+            const now = performance.now();
+            activity.relayedAt = now;
+            if (fromAgent) activity.agentActedAt = now;
+            else if (viewerPress) activity.viewerPressedAt = now;
+          };
+          if (acts && fromAgent) tab.agentUsed = true;
+          if (viewerPress) activity.relayedInput.clear();
+          acted();
           // Waits for focus emulation; insertText and other non-CDP input would not queue behind it.
           const forward = (current?: () => boolean) => {
             const change = tab.focusChange;
@@ -733,7 +810,7 @@ export const make = Effect.gen(function* () {
             const sendUnlessStale = () =>
               stale()
                 ? Promise.reject(new Error("The page this screenshot was for has moved on."))
-                : send(method, params, sessionId);
+                : send(method, params, sessionId, { fromAgent, acted });
             const run = () =>
               current === undefined || stale()
                 ? sendUnlessStale()
@@ -863,10 +940,8 @@ export const make = Effect.gen(function* () {
       waitingScreenshots: [],
       downloadDirectory: null,
       pendingDownloadGuid: null,
-      agentInputAt: Number.NEGATIVE_INFINITY,
       driven: false,
       releaseRendering: null,
-      agentLedAt: Number.NEGATIVE_INFINITY,
       focusChange: null,
       focusUses: 0,
       focusPending: new Map(),
@@ -894,11 +969,16 @@ export const make = Effect.gen(function* () {
         // Before the next screenshot starts, so its own holds survive.
         tab.capturing.clear();
         dropFocusHolds(tab);
+        // The old page may never answer input that led here, and what the new one does follows it.
+        const { relayedInput } = activityOf(debuggee.webContents);
+        for (const { acted } of relayedInput) acted();
+        relayedInput.clear();
         if (tab.screenshotTurn !== null) nextScreenshot(tab);
       },
       stopWaiting: null,
     };
     tabs.set(id, tab);
+    activityOf(debuggee.webContents);
     debuggee.debugger.on("message", tab.onMessage);
     debuggee.webContents.on("did-navigate", tab.onNewDocument);
     const announce = () => {
@@ -1033,18 +1113,54 @@ export const make = Effect.gen(function* () {
         dropRelay(tab);
         return;
       }
-      if (AGENT_INPUT_COMMAND.test(command.value.message)) tab.agentInputAt = performance.now();
       relayFor(tab).receive(command.value.message);
     });
 
+  const claimGuest = (source: Electron.WebContents, opener: GuestOpener) => {
+    activityOf(source).opener = opener;
+  };
+
+  const personPressed = (activity: GuestActivity) => {
+    activity.personPressedAt = performance.now();
+    activity.agentFocused = false;
+    activity.relayedInput.clear();
+  };
+
+  const relayedLately = ({ relayedAt }: GuestActivity) =>
+    performance.now() - relayedAt <= AGENT_INPUT_WINDOW_MS;
+
+  const pageInput = (source: Electron.WebContents) => {
+    const activity = guests.get(source);
+    if (activity === undefined || activity.relayedInput.size > 0) return;
+    if (!relayedLately(activity)) personPressed(activity);
+  };
+
+  const personActed = (source: Electron.WebContents) => {
+    personPressed(activityOf(source));
+  };
+
   const humanStartedDownload = (source: Electron.WebContents) => {
-    const tab = [...tabs.values()].find((candidate) => candidate.debuggee.webContents === source);
-    return tab !== undefined && performance.now() - tab.agentInputAt > AGENT_INPUT_WINDOW_MS;
+    const activity = guests.get(source);
+    if (activity === undefined) return false;
+    if (activity.personPressedAt > activity.relayedAt) return true;
+    // A script the agent left running in its tab can start a download minutes after its last command.
+    return (
+      activity.opener === "person" && activity.relayedInput.size === 0 && !relayedLately(activity)
+    );
   };
 
   const agentLedPage = (source: Electron.WebContents) => {
-    const tab = [...tabs.values()].find((candidate) => candidate.debuggee.webContents === source);
-    return tab !== undefined && performance.now() - tab.agentLedAt <= AGENT_INPUT_WINDOW_MS;
+    const activity = guests.get(source);
+    if (activity === undefined) return false;
+    const { opener, agentActedAt, viewerPressedAt, personPressedAt } = activity;
+    const personAt = Math.max(viewerPressedAt, personPressedAt);
+    // As with downloads, a script left running in the agent's tab acts for the agent.
+    if (opener === "agent") return agentActedAt >= personAt;
+    if (agentActedAt <= personAt) return false;
+    if ([...activity.relayedInput].some(({ fromAgent }) => fromAgent)) return true;
+    // A person working in their own page leads it, whatever the agent did there moments ago.
+    const personsFocus = source.focusedFrame && !activity.agentFocused;
+    return !personsFocus && performance.now() - agentActedAt <= AGENT_INPUT_WINDOW_MS;
   };
 
   /** Counts backends that subscribed, so one that leaves after its successor came keeps out of its way. */
@@ -1113,6 +1229,10 @@ export const make = Effect.gen(function* () {
     setShown,
     setCaptureDrawn,
     placeDownload,
+    claimGuest,
+    guestOpener: (source) => guests.get(source)?.opener,
+    pageInput,
+    personActed,
     humanStartedDownload,
     keepRendering,
     agentLedPage,

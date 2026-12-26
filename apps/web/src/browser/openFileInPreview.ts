@@ -64,6 +64,7 @@ export async function openUrlInPreview<E>(input: {
   readonly profileId?: PreviewOpenInput["profileId"];
   readonly openerTabId?: PreviewOpenInput["openerTabId"];
   readonly background?: boolean;
+  readonly agentOpened?: boolean | undefined;
 }): Promise<AtomCommandResult<void, E | BrowserSettingsReadError>> {
   // Read before any await: a side chat pane that unmounts meanwhile drops its host mapping.
   const threadRef = rightPanelHostRef(input.threadRef);
@@ -91,6 +92,7 @@ export async function openUrlInPreview<E>(input: {
         ? {}
         : { runtime, zoomFactor: defaults.zoomFactor, colorScheme: defaults.appearance }),
       ...(input.openerTabId === undefined ? {} : { openerTabId: input.openerTabId }),
+      ...(input.agentOpened ? { agentOpened: true } : {}),
     },
   });
   return mapAtomCommandResult(result, (snapshot) => {

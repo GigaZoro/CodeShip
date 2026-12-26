@@ -67,7 +67,7 @@ describe("desktopTabLifetime", () => {
 
     const first = acquireDesktopTab(tabA);
     const second = acquireDesktopTab(tabB);
-    await Promise.all([first.ready, second.ready]);
+    await Promise.all([first.ready(), second.ready()]);
 
     expect(createTab).toHaveBeenCalledWith(tabA, DEFAULT_TAB_STATE);
     expect(createTab).toHaveBeenCalledWith(tabB, DEFAULT_TAB_STATE);
@@ -89,7 +89,7 @@ describe("desktopTabLifetime", () => {
     createTab.mockResolvedValueOnce(undefined);
 
     const lease = acquireDesktopTab("tab_recording_cleanup");
-    await lease.ready;
+    await lease.ready();
     lease.release();
     await vi.advanceTimersByTimeAsync(0);
 
@@ -113,7 +113,7 @@ describe("desktopTabLifetime", () => {
     );
 
     const initial = acquireDesktopTab("tab_close_reacquire");
-    await initial.ready;
+    await initial.ready();
     initial.release();
     await vi.advanceTimersByTimeAsync(0);
 
@@ -123,7 +123,21 @@ describe("desktopTabLifetime", () => {
     expect(createTab).toHaveBeenCalledTimes(1);
 
     resolveClose?.();
-    await reacquired.ready;
+    await reacquired.ready();
     expect(createTab).toHaveBeenCalledTimes(2);
+  });
+
+  it("asks for a tab again after the desktop could not create it", async () => {
+    vi.useFakeTimers();
+    createTab.mockRejectedValueOnce(new Error("The desktop is busy.")).mockResolvedValue(undefined);
+
+    const lease = acquireDesktopTab("tab_retry");
+    await expect(lease.ready()).rejects.toThrow("The desktop is busy.");
+    await lease.ready();
+    await lease.ready();
+    expect(createTab).toHaveBeenCalledTimes(2);
+
+    lease.release();
+    await vi.advanceTimersByTimeAsync(0);
   });
 });

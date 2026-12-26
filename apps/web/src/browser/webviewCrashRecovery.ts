@@ -17,15 +17,26 @@ export const INITIAL_WEBVIEW_CRASH_RECOVERY_STATE: WebviewCrashRecoveryState = {
   windowStartedAt: null,
 };
 
+/**
+ * A page that keeps crashing stays down after a few attempts. With `onceExhausted` "wait", for a
+ * failure the page did not cause, the next attempt comes when a new window starts instead.
+ */
 export function planWebviewCrashRecovery(
   state: WebviewCrashRecoveryState,
   now: number,
+  onceExhausted: "stop" | "wait" = "stop",
 ): WebviewCrashRecoveryPlan | null {
   const startsNewWindow =
     state.windowStartedAt === null ||
     now - state.windowStartedAt >= WEBVIEW_CRASH_RECOVERY_WINDOW_MS;
   const attempts = startsNewWindow ? 0 : state.attempts;
-  if (attempts >= WEBVIEW_CRASH_RECOVERY_MAX_ATTEMPTS) return null;
+  if (attempts >= WEBVIEW_CRASH_RECOVERY_MAX_ATTEMPTS) {
+    if (onceExhausted === "stop" || state.windowStartedAt === null) return null;
+    return {
+      delayMs: state.windowStartedAt + WEBVIEW_CRASH_RECOVERY_WINDOW_MS - now,
+      state: INITIAL_WEBVIEW_CRASH_RECOVERY_STATE,
+    };
+  }
 
   const nextAttempts = attempts + 1;
   return {

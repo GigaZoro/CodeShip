@@ -6,7 +6,8 @@ import { stopBrowserRecording } from "./browserRecording";
 interface DesktopTabLease {
   references: number;
   closeTimer: number | null;
-  ready: Promise<void>;
+  /** Null once creating the tab failed, so the next wait for it tries again. */
+  created: Promise<void> | null;
 }
 
 const leases = new Map<string, DesktopTabLease>();
@@ -37,34 +38,44 @@ export function withDesktopTab(tabId: string, operation: () => Promise<void>): v
 }
 
 export interface AcquiredDesktopTab {
-  readonly ready: Promise<void>;
+  /** Resolves once the desktop has the tab, which it asks for again after a failure. */
+  readonly ready: () => Promise<void>;
   readonly release: () => void;
 }
 
 export function acquireDesktopTab(
   tabId: string,
   serverTab?: { readonly threadId: string; readonly tabId: string },
+  agentOpened = false,
 ): AcquiredDesktopTab {
-  const current =
-    leases.get(tabId) ??
-    ({
-      references: 0,
-      closeTimer: null,
-      // Include defaults at creation to avoid painting a frame at 100%/system.
-      ready: enqueueDesktopTabOperation(tabId, async () =>
-        previewBridge?.createTab(tabId, {
-          ...browserDefaultTabState(await resolveBrowserDefaults()),
-          ...(serverTab === undefined ? {} : { serverTab }),
-        }),
-      ),
-    } satisfies DesktopTabLease);
+  const current: DesktopTabLease = leases.get(tabId) ?? {
+    references: 0,
+    closeTimer: null,
+    created: null,
+  };
+  const create = () => {
+    // Include defaults at creation to avoid painting a frame at 100%/system.
+    const created = enqueueDesktopTabOperation(tabId, async () =>
+      previewBridge?.createTab(tabId, {
+        ...browserDefaultTabState(await resolveBrowserDefaults()),
+        ...(serverTab === undefined ? {} : { serverTab }),
+        ...(agentOpened ? { agentOpened } : {}),
+      }),
+    );
+    void created.catch(() => {
+      if (current.created === created) current.created = null;
+    });
+    return created;
+  };
+  const ready = () => (current.created ??= create());
+  void ready();
   if (current.closeTimer !== null) window.clearTimeout(current.closeTimer);
   current.references += 1;
   current.closeTimer = null;
   leases.set(tabId, current);
 
   return {
-    ready: current.ready,
+    ready,
     release: () => {
       const lease = leases.get(tabId);
       if (!lease) return;
