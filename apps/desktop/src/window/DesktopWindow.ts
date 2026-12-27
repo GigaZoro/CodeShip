@@ -705,6 +705,9 @@ export const make = Effect.gen(function* () {
       contents.on("context-menu", (event, params) => {
         event.preventDefault();
         if (contents.isDestroyed() || ownerWindow.isDestroyed()) return;
+        // An agent, or someone on another device, right-clicks here too: that must neither open a
+        // menu on this screen nor take its focus.
+        if (isBrowserContents && !browserHost.personLedPage(contents)) return;
         // Right-clicking a guest may leave native editing roles targeting the host renderer.
         contents.focus();
 

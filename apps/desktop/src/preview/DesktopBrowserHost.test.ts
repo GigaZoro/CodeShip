@@ -2046,9 +2046,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
 
       yield* command(host, 1, "DOM.getDocument");
-      expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(true);
+      expect(host.personLedPage(debuggee.tab.webContents)).toBe(true);
       yield* command(host, 2, "Input.dispatchMouseEvent");
-      expect(host.humanStartedDownload(debuggee.tab.webContents)).toBe(false);
+      expect(host.personLedPage(debuggee.tab.webContents)).toBe(false);
     }),
   );
 
@@ -2063,7 +2063,7 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const later = (ms: number) => now.mockReturnValue(performance.now() + ms);
 
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
 
       // The page echoes the agent's own click as input.
       yield* command(host, 1, "Input.dispatchMouseEvent");
@@ -2072,19 +2072,19 @@ describe("DesktopBrowserHost", () => {
       yield* settle;
       later(100);
       host.pageInput(source);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
 
       // A script the agent left running saves its file minutes later.
       later(10 * 60_000);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
 
       host.pageInput(source);
       later(60_000);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
 
       yield* agentActs(host);
       later(10 * 60_000);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
     }).pipe(Effect.scoped),
   );
 
@@ -2111,25 +2111,25 @@ describe("DesktopBrowserHost", () => {
       expect(debuggee.sent).toEqual([1, 2]);
       later(100);
       host.pageInput(source);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
       expect(host.agentLedPage(source)).toBe(true);
 
       // A busy page echoes it long after it was sent, and acts on it before it answers.
       later(60_000);
       host.pageInput(source);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
       expect(host.agentLedPage(source)).toBe(true);
       debuggee.release();
       yield* settle;
       later(100);
       host.pageInput(source);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
       expect(host.agentLedPage(source)).toBe(true);
 
       // Answered and long past, a press is the person's.
       later(60_000);
       host.pageInput(source);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
       expect(host.agentLedPage(source)).toBe(false);
     }).pipe(Effect.scoped),
   );
@@ -2149,16 +2149,16 @@ describe("DesktopBrowserHost", () => {
       yield* settle;
       later(60_000);
       expect(host.agentLedPage(source)).toBe(true);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
 
       // The press left the page, which never answers it; the page it opened follows from it.
       debuggee.navigate();
       later(1_000);
       expect(host.agentLedPage(source)).toBe(true);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
       later(60_000);
       expect(host.agentLedPage(source)).toBe(false);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
     }).pipe(Effect.scoped),
   );
 
@@ -2429,7 +2429,7 @@ describe("DesktopBrowserHost", () => {
       expect(asks()).toBe("server");
       yield* later(1);
       expect(host.agentLedPage(source)).toBe(false);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
       expect(asks()).toBe("person");
     }).pipe(Effect.scoped),
   );
@@ -2470,7 +2470,7 @@ describe("DesktopBrowserHost", () => {
       host.detach(key);
       yield* later(6_000);
       host.windowInput(source);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
       expect(debuggee.fileRequests).toHaveLength(told);
     }).pipe(Effect.scoped),
   );
@@ -2498,7 +2498,7 @@ describe("DesktopBrowserHost", () => {
       now.mockReturnValue(1_060_000);
       host.pageInput(source);
       expect(host.agentLedPage(source)).toBe(true);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
     }).pipe(Effect.scoped),
   );
 
@@ -2517,7 +2517,7 @@ describe("DesktopBrowserHost", () => {
       // The press that never left the queue makes nobody the page's leader.
       yield* later(60_000);
       expect(host.agentLedPage(source)).toBe(false);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
       yield* command(host, 3, "Input.dispatchMouseEvent");
       yield* settle;
       expect(debuggee.sent).toEqual([1, 3]);
@@ -2554,7 +2554,7 @@ describe("DesktopBrowserHost", () => {
       debuggee.release();
       yield* settle;
       expect(debuggee.sent).not.toContain(4);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
 
       // The server is still there, and its other sessions' input goes on.
       yield* command(host, 6, "Input.dispatchMouseEvent");
@@ -2626,7 +2626,7 @@ describe("DesktopBrowserHost", () => {
       // The press they took over from holds their page for the agent no longer.
       yield* later(5_001);
       expect(host.agentLedPage(source)).toBe(false);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
 
       // The page tells of the press only as it answers it, once the agent leads again.
       yield* agentStep(host, true);
@@ -2683,14 +2683,14 @@ describe("DesktopBrowserHost", () => {
       debuggee.release();
       yield* settle;
       expect(host.agentLedPage(source)).toBe(false);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
 
       yield* command(host, 2, "Input.dispatchMouseEvent");
       yield* settle;
       yield* takeOver;
       debuggee.navigate();
       expect(host.agentLedPage(source)).toBe(false);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
 
       // A press that reaches the page only after that is the agent acting again.
       debuggee.release();
@@ -2723,14 +2723,14 @@ describe("DesktopBrowserHost", () => {
       yield* later(1_000);
       yield* agentStep(host, true);
       expect(host.agentLedPage(source)).toBe(true);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
       expect(asked()).toEqual(["cancelled"]);
 
       // They come back to it while the script runs.
       yield* later(1_000);
       host.windowInput(source);
       expect(host.agentLedPage(source)).toBe(false);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
       expect(asked()).toEqual(["shown"]);
     }).pipe(Effect.scoped),
   );
@@ -2747,7 +2747,7 @@ describe("DesktopBrowserHost", () => {
 
       host.personActed(source);
       expect(host.agentLedPage(source)).toBe(false);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
     }).pipe(Effect.scoped),
   );
 
@@ -2772,12 +2772,12 @@ describe("DesktopBrowserHost", () => {
           now.mockReturnValue(performance.now() + 1_000);
           yield* command(host, 1, method);
           expect(host.agentLedPage(source), method).toBe(false);
-          expect(host.humanStartedDownload(source), method).toBe(true);
+          expect(host.personLedPage(source), method).toBe(true);
         }
         // The step they interrupted ends only now.
         yield* agentStep(host, false);
         expect(host.agentLedPage(source)).toBe(false);
-        expect(host.humanStartedDownload(source)).toBe(true);
+        expect(host.personLedPage(source)).toBe(true);
       }).pipe(Effect.scoped),
   );
 
@@ -2789,7 +2789,7 @@ describe("DesktopBrowserHost", () => {
       const debuggee = makeDebuggee();
       const source = debuggee.tab.webContents;
       const later = (ms: number) => now.mockReturnValue(performance.now() + ms);
-      const agents = () => [host.agentLedPage(source), !host.humanStartedDownload(source)];
+      const agents = () => [host.agentLedPage(source), !host.personLedPage(source)];
       host.claimGuest(source, "person");
       host.attach(key, debuggee.tab);
 
@@ -2839,7 +2839,7 @@ describe("DesktopBrowserHost", () => {
         yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
         expect(host.agentLedPage(source)).toBe(false);
         // The viewer is no person at this window, who could choose where to save it.
-        expect(host.humanStartedDownload(source)).toBe(false);
+        expect(host.personLedPage(source)).toBe(false);
         debuggee.release();
         yield* settle;
         yield* agentStep(host, false);
@@ -3126,7 +3126,7 @@ describe("DesktopBrowserHost", () => {
   it.effect("credits what the page does next to whoever answered its dialog", () =>
     Effect.gen(function* () {
       const { host, source, later, open, answer } = yield* dialogsPage("person");
-      const agents = () => [host.agentLedPage(source), !host.humanStartedDownload(source)];
+      const agents = () => [host.agentLedPage(source), !host.personLedPage(source)];
       yield* agentStep(host, true);
       const agent = yield* open;
       yield* agentStep(host, false);
@@ -3279,7 +3279,7 @@ describe("DesktopBrowserHost", () => {
         const debuggee = makeDebuggee();
         const source = debuggee.tab.webContents;
         const later = (ms: number) => now.mockReturnValue(performance.now() + ms);
-        const agents = () => [host.agentLedPage(source), !host.humanStartedDownload(source)];
+        const agents = () => [host.agentLedPage(source), !host.personLedPage(source)];
         host.claimGuest(source, "person");
         host.attach(key, debuggee.tab);
         const SLOW = "https://example.com/slow";
@@ -3358,7 +3358,7 @@ describe("DesktopBrowserHost", () => {
       const host = yield* makeDrawnHost;
       const debuggee = makeDebuggee();
       const source = debuggee.tab.webContents;
-      const agents = () => [host.agentLedPage(source), !host.humanStartedDownload(source)];
+      const agents = () => [host.agentLedPage(source), !host.personLedPage(source)];
       host.claimGuest(source, "person");
       host.attach(key, debuggee.tab);
       yield* agentStep(host, true);
@@ -3388,14 +3388,14 @@ describe("DesktopBrowserHost", () => {
 
       // DevTools takes the debugger, and the person presses in the page meanwhile.
       host.detach(key);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
       host.pageInput(source);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
 
       host.attach(key, debuggee.tab);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
       yield* agentActs(host);
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
     }).pipe(Effect.scoped),
   );
 
