@@ -2525,6 +2525,44 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("sends the page nothing for a viewer that left while its input waited", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, later } = yield* uploadPage("person");
+      const viewer = yield* connectViewer(host);
+      yield* settle;
+      debuggee.release();
+      yield* settle;
+      yield* viewer(3, "Input.dispatchMouseEvent", "mousePressed");
+      yield* viewer(4, "Input.dispatchMouseEvent", "mousePressed");
+      yield* settle;
+      expect(debuggee.sent.at(-1)).toBe(3);
+      yield* host.handleCommandLine(
+        encodeJson({
+          type: "cdp",
+          ...key,
+          message: encodeJson({
+            id: 5,
+            method: "Target.detachFromTarget",
+            params: { sessionId: "t3-preview-page-1" },
+          }),
+        }),
+      );
+
+      yield* later(1_000);
+      host.personActed(source);
+      yield* later(1_000);
+      debuggee.release();
+      yield* settle;
+      expect(debuggee.sent).not.toContain(4);
+      expect(host.humanStartedDownload(source)).toBe(true);
+
+      // The server is still there, and its other sessions' input goes on.
+      yield* command(host, 6, "Input.dispatchMouseEvent");
+      yield* settle;
+      expect(debuggee.sent.at(-1)).toBe(6);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect.each(["new page", "late answer"] as const)(
     "leaves the agent the page it uses since a viewer's press, which ends in a %s",
     (ending) =>
