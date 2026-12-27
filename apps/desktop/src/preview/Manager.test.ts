@@ -405,7 +405,7 @@ const makeEmittingGuest = (id: number) => {
   for (const own of ["on", "off", "listeners", "removeAllListeners"] as const) delete mock[own];
   let url = "";
   let loading = false;
-  const showBox = vi.fn<(info: unknown, answer: unknown) => void>();
+  const showBox = vi.fn<(info: unknown, answer: (accept: boolean, text: string) => void) => void>();
   const loadURL = vi.fn(async (_url: string) => {
     loading = true;
   });
@@ -1064,6 +1064,55 @@ describe("PreviewManager", () => {
     ),
   );
 
+  effectIt.effect.each(["goBack", "goForward", "back button", "forward button"] as const)(
+    "%s leaves a page's script alone when it leads nowhere",
+    (operation) =>
+      withManager((manager) =>
+        Effect.gen(function* () {
+          const preview = makeFaviconWebContents();
+          const sendCommand = vi.fn(async (_method: string) => undefined);
+          const navigated = vi.fn();
+          const asked = yield* Queue.unbounded<void>();
+          const nowhere = () => {
+            Queue.offerUnsafe(asked, undefined);
+            return false;
+          };
+          Object.assign(preview.webContents, {
+            navigationHistory: {
+              canGoBack: nowhere,
+              canGoForward: nowhere,
+              goBack: navigated,
+              goForward: navigated,
+            },
+            debugger: {
+              isAttached: () => false,
+              attach: vi.fn(),
+              sendCommand,
+              on: vi.fn(),
+              off: vi.fn(),
+            },
+          });
+          fromId.mockReturnValue(preview.webContents);
+          yield* manager.createTab("tab_first_page");
+          yield* manager.registerWebview("tab_first_page", 42);
+          yield* Queue.clear(asked);
+          sendCommand.mockClear();
+
+          if (operation === "back button") pressThumb(preview, "back");
+          else if (operation === "forward button") pressThumb(preview, "forward");
+          else yield* manager[operation]("tab_first_page");
+          yield* Queue.take(asked);
+          // A press is handled in a fiber of its own, which would probe the page before it leaves.
+          yield* Effect.yieldNow;
+
+          expect(sendCommand.mock.calls.map(([method]) => method)).not.toContain(
+            "Runtime.evaluate",
+          );
+          expect(navigated).not.toHaveBeenCalled();
+        }),
+      ),
+  );
+
   effectIt.effect.each(["refresh key", "back button", "forward button", "menu reload"] as const)(
     "hands an agent's page to the person who leaves it with the %s",
     (way) =>
@@ -1118,6 +1167,7 @@ describe("PreviewManager", () => {
         host.pageDialogOpened(contents, {
           show: () => void answers.push("shown"),
           dismiss: () => void answers.push("cancelled"),
+          withdraw: () => {},
         });
         expect(answers).toEqual([]);
         yield* press;
@@ -2462,10 +2512,10 @@ describe("PreviewManager", () => {
       const question = persons.ask();
       expect(question.asked()).toBe(true);
       expect(question.answer).not.toHaveBeenCalled();
-      expect(persons.guest.showBox).toHaveBeenCalledWith(
-        { messageText: "Leave?" },
-        question.answer,
-      );
+      const [info, answerInBox] = persons.guest.showBox.mock.calls[0]!;
+      expect(info).toEqual({ messageText: "Leave?" });
+      answerInBox(true, "");
+      expect(question.answer.mock.calls).toEqual([[true, ""]]);
 
       const agents = yield* openGuest(43, true);
       const unattended = agents.ask();

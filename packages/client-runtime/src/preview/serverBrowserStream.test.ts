@@ -63,16 +63,12 @@ describe("preview stream control", () => {
     dialog: null,
   };
 
-  it("does not grant control from malformed dialog metadata", () => {
+  it.each([
+    { type: "prompt", message: 42, defaultValue: "" },
+    { id: 7, type: "prompt", message: "Name?", defaultValue: "" },
+  ])("does not grant control from malformed dialog metadata", (dialog) => {
     const { client, socket, onControl } = connect();
-    socket.message(
-      JSON.stringify({
-        type: "control",
-        ...agent,
-        controller: "you",
-        dialog: { type: "prompt", message: 42, defaultValue: "" },
-      }),
-    );
+    socket.message(JSON.stringify({ type: "control", ...agent, controller: "you", dialog }));
     expect(onControl).not.toHaveBeenCalled();
     expect(client.send({ type: "reload" })).toBe(false);
     client.stop();
@@ -93,13 +89,17 @@ describe("preview stream control", () => {
 
   it("revokes input immediately on release and exposes pending dialog state", () => {
     const { client, socket, onControl } = connect();
-    const owned = {
+    // A server from before dialogs had ids sends none.
+    const unnamed = {
       ...agent,
       controller: "you" as const,
       dialog: { type: "prompt", message: "Name?", defaultValue: "initial" },
     };
-    socket.control(owned);
-    expect(onControl).toHaveBeenLastCalledWith(owned);
+    const owned = { ...unnamed, dialog: { id: "d1", ...unnamed.dialog } };
+    for (const control of [unnamed, owned]) {
+      socket.control(control);
+      expect(onControl).toHaveBeenLastCalledWith(control);
+    }
     expect(client.send({ type: "dialog", accept: true, promptText: "answer" })).toBe(true);
     expect(client.send({ type: "releaseControl" })).toBe(true);
     socket.control({ ...agent, generation: 2 });
