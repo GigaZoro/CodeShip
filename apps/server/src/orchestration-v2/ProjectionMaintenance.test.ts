@@ -646,6 +646,112 @@ const holdWarning = (
   counts: { prompt: number; fork: number; family: number },
 ) => ["Skipped cleanup due to unreadable history references", { operation, ...counts }];
 
+it.effect.each([
+  { damage: "missing lineage", lineage: undefined },
+  { damage: "missing root", lineage: {} },
+  { damage: "null root", lineage: { rootThreadId: null } },
+  { damage: "numeric root", lineage: { rootThreadId: 42 } },
+  { damage: "object root", lineage: { rootThreadId: {} } },
+  { damage: "empty root", lineage: { rootThreadId: "" } },
+  { damage: "padded root", lineage: { rootThreadId: "\tthread:family-root " } },
+  { damage: "absent root row", lineage: { rootThreadId: "thread:missing" } },
+  { damage: "deep missing lineage", lineage: undefined, deep: true },
+  { damage: "deep empty root", lineage: { rootThreadId: "" }, deep: true },
+  { damage: "deep absent root row", lineage: { rootThreadId: "thread:missing" }, deep: true },
+])("both cold passes protect history when an active sibling has $damage", (scenario) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const idleBefore = DateTime.add(now, { days: 1 });
+    const root = { ...makeThread(ThreadId.make("thread:family-root"), now), archivedAt: now };
+    const child = makeThread(ThreadId.make("thread:family-child"), now);
+    const item = makePlainReadToolItem(root.id, "turn-item:protected", now, {
+      text: "private output",
+    });
+    const event = {
+      type: "turn-item.updated",
+      threadId: root.id,
+      occurredAt: now,
+      payload: item,
+    } as const;
+    yield* sink.write({
+      events: [
+        threadCreated(root, now),
+        { ...event, id: EventId.make("event:protected-old") },
+        { ...event, id: EventId.make("event:protected-new") },
+        {
+          ...threadCreated(
+            {
+              ...child,
+              lineage: {
+                rootThreadId: root.id,
+                parentThreadId: root.id,
+                relationshipToParent: "fork",
+              },
+            },
+            now,
+          ),
+          id: EventId.make("event:protected-child"),
+        },
+      ],
+    });
+    const [row] = yield* sql<{ readonly payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${child.id}
+    `;
+    const original = row!.payload_json;
+    let extra: unknown = null;
+    if ("deep" in scenario && scenario.deep) {
+      for (let i = 0; i < 1_005; i++) extra = [extra];
+    }
+    // The child is too recent to be a candidate. Only the root's dependency check can catch it.
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = ${JSON.stringify({ ...JSON.parse(original), lineage: scenario.lineage, extra })},
+          updated_at = ${DateTime.formatIso(idleBefore)}
+      WHERE thread_id = ${child.id}
+    `;
+    const readHistory = () => sql`
+      SELECT payload_json FROM orchestration_events WHERE stream_id = ${root.id}
+      UNION ALL
+      SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ${root.id}
+    `;
+    const before = yield* readHistory();
+    const { warnings, capture } = captureMaintenanceWarnings();
+    const retained = yield* maintenance
+      .pruneColdThreadToolOutput({ idleBefore })
+      .pipe(Effect.provide(capture));
+    const compacted = yield* maintenance
+      .compactColdThreadHistory({ idleBefore })
+      .pipe(Effect.provide(capture));
+    assert.deepEqual([retained.itemCount, compacted.deletedEventCount], [0, 0]);
+    assert.deepEqual(yield* readHistory(), before);
+    assert.deepEqual(
+      yield* sql`
+      SELECT thread_id FROM orchestration_v2_thread_output_retention
+      UNION ALL SELECT thread_id FROM orchestration_v2_thread_history_compaction
+    `,
+      [],
+    );
+    assert.deepEqual(warnings, [
+      holdWarning("prune cold thread tool output", { prompt: 0, fork: 0, family: 1 }),
+      holdWarning("compact cold thread history", { prompt: 0, fork: 0, family: 1 }),
+    ]);
+
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = ${original}, archived_at = ${DateTime.formatIso(now)}, updated_at = ${DateTime.formatIso(now)}
+      WHERE thread_id = ${child.id}
+    `;
+    assert.equal((yield* maintenance.pruneColdThreadToolOutput({ idleBefore })).itemCount, 1);
+    assert.equal(
+      (yield* maintenance.compactColdThreadHistory({ idleBefore })).deletedEventCount,
+      1,
+    );
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a damaged sibling recovered from creation blocks cleanup with a family warning", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;

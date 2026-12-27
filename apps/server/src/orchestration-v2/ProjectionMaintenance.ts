@@ -1607,9 +1607,26 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     const isSourceId = (id: unknown): id is string =>
       typeof id === "string" && id.length > 0 && id.trim() === id;
 
-    // Decodes threads whose payload_json exceeds SQLite's 1,000-level JSON limit or is malformed,
-    // so fork ancestry and family membership never silently disappear under NOT json_valid.
-    const readUnparsedThreadDependencyState = Effect.fnUntraced(function* () {
+    const readLineage = (record: Record<string, unknown> | null) => {
+      const lineage = record?.lineage;
+      return typeof lineage === "object" && lineage !== null && !Array.isArray(lineage)
+        ? (lineage as Record<string, unknown>)
+        : null;
+    };
+
+    // The indexed family lookup misses rows without a usable root. Inspect those in the same
+    // paged scan as deep JSON, even when the member itself isn't a cleanup candidate. An
+    // exact match against the thread primary key lets ordinary roots stay in the SQL path.
+    const needsFamilyInspection = sql`CASE WHEN json_valid(payload_json) THEN
+      json_type(payload_json, '$.lineage.rootThreadId') IS NOT 'text'
+      OR json_extract(payload_json, '$.lineage.rootThreadId') NOT IN (
+        SELECT thread_id FROM orchestration_v2_projection_threads
+      )
+      ELSE 1 END`;
+
+    const readUnparsedThreadDependencyState = Effect.fnUntraced(function* (
+      scope: "forks" | "family" = "forks",
+    ) {
       const unparsedThreadIds = new Set<string>();
       const unreadableThreadIds = new Set<string>();
       const unreadableForkThreadIds = new Set<string>();
@@ -1632,7 +1649,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           SELECT thread_id, updated_at, archived_at, deleted_at, payload_json
           FROM orchestration_v2_projection_threads
           WHERE thread_id > ${threadCursor}
-            AND NOT json_valid(payload_json)
+            AND ${scope === "family" ? needsFamilyInspection : sql`NOT json_valid(payload_json)`}
           ORDER BY thread_id ASC
           LIMIT ${PAGE_SIZE}
         `;
@@ -1684,17 +1701,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           }
 
           // Extract family membership and warm-activity fields (fail closed if lineage is missing).
-          const lineage = record.lineage;
-          if (
-            typeof lineage !== "object" ||
-            lineage === null ||
-            Array.isArray(lineage) ||
-            typeof (lineage as Record<string, unknown>).rootThreadId !== "string"
-          ) {
+          const lineageRecord = readLineage(record);
+          const rootThreadId = lineageRecord?.rootThreadId;
+          if (lineageRecord === null || !isSourceId(rootThreadId)) {
             hasUnknownFamilyThread = true;
           } else {
-            const lineageRecord = lineage as Record<string, unknown>;
-            const rootThreadId = lineageRecord.rootThreadId as string;
             let list = membersByRoot.get(rootThreadId);
             if (list === undefined) {
               list = [];
@@ -1717,6 +1728,23 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const last = rows.at(-1);
         if (last === undefined || rows.length < PAGE_SIZE) break;
         threadCursor = last.thread_id;
+      }
+
+      // Deep rows and recovered creation events bypass the SQL root check. A dangling
+      // reference cannot prove the member belongs to a different family.
+      if (scope === "family" && !hasUnknownFamilyThread) {
+        const roots = Array.from(membersByRoot.keys());
+        for (let start = 0; start < roots.length; start += PAGE_SIZE) {
+          const batch = roots.slice(start, start + PAGE_SIZE);
+          const [found] = yield* sql<{ readonly count: number }>`
+            SELECT COUNT(*) AS count FROM orchestration_v2_projection_threads
+            WHERE thread_id IN ${sql.in(batch)}
+          `;
+          if (found?.count !== batch.length) {
+            hasUnknownFamilyThread = true;
+            break;
+          }
+        }
       }
 
       return {
@@ -2278,13 +2306,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             const { threadRow, tombstoneJson } = yield* resolveTombstoneInTx();
             if (threadRow !== undefined && threadRow.is_json_valid === 0) {
               const parsed = parseJsonObjectSafe(threadRow.payload_json);
-              const lineage =
-                parsed !== null &&
-                typeof parsed.lineage === "object" &&
-                parsed.lineage !== null &&
-                !Array.isArray(parsed.lineage)
-                  ? (parsed.lineage as Record<string, unknown>)
-                  : null;
+              const lineage = readLineage(parsed);
               if (
                 parsed !== null &&
                 lineage !== null &&
@@ -2723,12 +2745,12 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       rootThreadId: string,
       idleBefore: string,
     ) {
-      const [row] = yield* sql<{ readonly cold: number }>`
-        SELECT (
+      const [row] = yield* sql<{ readonly root_exists: number; readonly cold: number }>`
+        SELECT
           EXISTS (
             SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ${rootThreadId}
-          )
-          AND NOT EXISTS (
+          ) AS root_exists,
+          NOT EXISTS (
             SELECT 1
             FROM orchestration_v2_projection_threads AS member
             -- Migration 89's root_thread_idx key: the same expression, or SQLite scans every chat.
@@ -2751,11 +2773,15 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   )
                 ) ELSE 1 END
               )
-          )
-        ) AS cold
+          ) AS cold
       `;
-      if (row?.cold !== 1) return false;
-      const dep = yield* readUnparsedThreadDependencyState();
+      if (row?.root_exists !== 1) {
+        const holds = yield* DependencyHolds;
+        holds.family++;
+        return false;
+      }
+      if (row.cold !== 1) return false;
+      const dep = yield* readUnparsedThreadDependencyState("family");
       const unparsedMembers = dep.membersByRoot.get(rootThreadId);
       // A creation event proves family membership but cannot establish current activity.
       if (
@@ -2779,7 +2805,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       sqlRootThreadId: string | null,
       unparsedJson: number,
     ) {
-      if (sqlRootThreadId !== null) return sqlRootThreadId;
+      if (isSourceId(sqlRootThreadId)) return sqlRootThreadId;
       const holds = yield* DependencyHolds;
       if (unparsedJson !== 1) {
         holds.family++;
@@ -2791,12 +2817,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         WHERE thread_id = ${threadId}
       `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
       if (row === undefined) return null;
-      const lineage = parseJsonObjectSafe(row.payload_json)?.lineage;
-      const root =
-        typeof lineage === "object" && lineage !== null && !Array.isArray(lineage)
-          ? (lineage as { readonly rootThreadId?: unknown }).rootThreadId
-          : undefined;
-      if (typeof root === "string") return root;
+      const root = readLineage(parseJsonObjectSafe(row.payload_json))?.rootThreadId;
+      if (isSourceId(root)) return root;
       holds.family++;
       return null;
     });
