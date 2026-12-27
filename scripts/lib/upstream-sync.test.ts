@@ -19,9 +19,12 @@ import {
   begin,
   changedScenarioFiles,
   checkCommand,
+  discoverPackageConfiguredTests,
   keepingLease,
   land,
   lockfileCheck,
+  parseCheckTestCoverage,
+  planSuites,
   recordCheck,
   release,
   RUN_LIMIT_MS,
@@ -29,6 +32,7 @@ import {
   status,
   toScenarioRunnerPath,
   writeReleaseNote,
+  type CheckedTestCoverage,
 } from "./upstream-sync.ts";
 
 const START = new Date("2026-11-16T07:00:00Z");
@@ -184,10 +188,10 @@ function recordReceipt(worktree: string, covers: ReturnType<typeof checkCommand>
 }
 
 /** Step 7a passes for the checkout as it is. */
-function passCheck(worktree: string) {
+function passCheck(worktree: string, coverage?: CheckedTestCoverage) {
   const { covers } = checkCommand(worktree, {});
   recordReceipt(worktree, covers);
-  recordCheck(worktree, covers);
+  recordCheck(worktree, coverage === undefined ? covers : { ...covers, coverage });
 }
 
 /** Step 8's answer to `verify`: the sync branch fast-forwards to the merge `land` made. */
@@ -1206,7 +1210,275 @@ it("runs the scenarios the upstream merge added or changed before it lands", () 
     "`vp run scenarios --target web <files>` without `--pass-with-no-tests`",
   );
   expect(verify).toContain("`node scripts/upstream-sync.ts check` (7a) scans every");
+  expect(verify).toContain("`node scripts/upstream-sync.ts suites <package dir>");
+  expect(verify).toContain("run 7d before 7a until AB#18564 lands");
   expect(land).toContain("7a to 7d pass");
+});
+
+describe("upstream sync suites (AB#18874)", () => {
+  it("parses passed and host-skipped tests across fresh, cached, multi-project, and root-delegated output while rejecting spoofed fixture lines", () => {
+    const worktree = "/work/CodeShip-sync";
+    const output = [
+      "> vp lint  pass  1.2s",
+      // Unrelated step output before `> vp test` must be ignored.
+      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/spoofed-in-lint.test.ts' -- --passWithNoTests",
+      ` RUN  v5.1.1 ${worktree}/apps/server`,
+      " ✓ src/spoofed-in-lint.test.ts (1 test) 2ms",
+      "",
+      "> vp test (6 files)  pass  42.0s",
+      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/a.test.ts' './src/host-only.test.ts' -- --passWithNoTests",
+      "~\\apps\\web$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/unit.test.tsx' './src/modal.browser.test.tsx' -- --passWithNoTests --project unit --project browser",
+      "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './native/kde-snap-shot/src/activate.test.ts' -- --passWithNoTests",
+      "~/scripts$ VITE_CACHE_PATH= node '../scripts/lib/run-cached-test-group.ts' --allow-excluded './lib/demo.test.ts' -- --passWithNoTests",
+      "",
+      "◉ cache hit, replaying",
+      ` RUN  v5.1.1 ${worktree}/apps/server`,
+      " \u001b[32m✓\u001b[39m src/a.test.ts (4 tests) 18ms",
+      // All-skipped file (symbol ↓ or all tests skipped).
+      " ↓ src/host-only.test.ts (2 tests | 2 skipped)",
+      // Indented test case line must not be parsed as a file.
+      "   ✓ src/unrequested.test.ts (1 test) 1ms",
+      // Failed count must never count as passed.
+      " ✓ src/broken.test.ts (2 tests | 1 failed) 1ms",
+      " Test Files  1 passed | 1 skipped (2)",
+      "",
+      ` RUN  v5.1.1 ${worktree}/apps/web`,
+      " ✓ |unit| src/unit.test.tsx (3 tests) 11ms",
+      " \u001b[32m✓\u001b[39m  \u001b[46m browser (chromium) \u001b[49m  src/modal.browser.test.tsx (2 tests) 412ms",
+      " Test Files  2 passed (2)",
+      "",
+      ` RUN  v5.1.1 ${worktree}`,
+      " ✓ |@t3tools/desktop (unit)| ../../native/kde-snap-shot/src/activate.test.ts (2 tests) 5ms",
+      " Test Files  1 passed (1)",
+      "",
+      // Nested fixture inside scripts printing a path from another package or an external temp dir must be ignored.
+      ` RUN  v5.1.1 ${worktree}/scripts`,
+      " ✓ lib/demo.test.ts (1 test) 4ms",
+      " ✓ ../apps/server/src/unrun.test.ts (1 test) 1ms",
+      " Test Files  1 passed (1)",
+      ` RUN  v5.1.1 /tmp/nested-fixture/apps/server`,
+      " ✓ src/a.test.ts (1 test) 1ms",
+      " ✓ src/unrun.test.ts (1 test) 1ms",
+      " Test Files  2 passed (2)",
+      "",
+      "Checks passed with the previous run's summary.",
+      ` RUN  v5.1.1 ${worktree}/apps/server`,
+      " ✓ src/after-summary.test.ts (1 test) 1ms",
+    ].join("\n");
+
+    expect(parseCheckTestCoverage(worktree, output)).toEqual({
+      passed: [
+        "apps/server/src/a.test.ts",
+        "apps/web/src/modal.browser.test.tsx",
+        "apps/web/src/unit.test.tsx",
+        "native/kde-snap-shot/src/activate.test.ts",
+        "scripts/lib/demo.test.ts",
+      ],
+      skipped: ["apps/server/src/host-only.test.ts"],
+    });
+  });
+
+  it("skips fully covered packages while separating host-skipped and config-excluded files, and runs uncovered packages with server timeout and lease priority", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/server/package.json": JSON.stringify({
+          name: "t3",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/server/src/a.test.ts": "export {};\n",
+        "apps/server/src/host-only.test.ts": "export {};\n",
+        "apps/server/integration/excluded.test.ts": "export {};\n",
+        "apps/web/package.json": JSON.stringify({
+          name: "@t3tools/web",
+          scripts: { test: "vp test run --passWithNoTests --project unit --project browser" },
+        }),
+        "apps/web/src/ui.test.tsx": "export {};\n",
+        "apps/web/src/missing.test.tsx": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, {
+      passed: ["apps/server/src/a.test.ts", "apps/web/src/ui.test.tsx"],
+      skipped: ["apps/server/src/host-only.test.ts"],
+    });
+
+    const configuredByDir: Record<string, ReadonlyArray<string>> = {
+      "apps/server": ["apps/server/src/a.test.ts", "apps/server/src/host-only.test.ts"],
+      "apps/web": ["apps/web/src/ui.test.tsx", "apps/web/src/missing.test.tsx"],
+    };
+    const discover = (_worktree: string, dir: string) => configuredByDir[dir] ?? [];
+
+    const plan = await planSuites(
+      repo.sync,
+      ["apps/server", "apps/web/"],
+      {},
+      {
+        discoverConfiguredTests: discover,
+      },
+    );
+    expect(plan).toMatchObject({
+      recordValid: true,
+      toRun: ["apps/web"],
+      args: ["run", "check:changed", "--suites", "apps/web"],
+      packages: [
+        {
+          directory: "apps/server",
+          covered: true,
+          passedCount: 1,
+          skipped: ["apps/server/src/host-only.test.ts"],
+          excluded: ["apps/server/integration/excluded.test.ts"],
+          uncovered: [],
+        },
+        {
+          directory: "apps/web",
+          covered: false,
+          passedCount: 1,
+          skipped: [],
+          excluded: [],
+          uncovered: ["apps/web/src/missing.test.tsx"],
+        },
+      ],
+    });
+    expect(plan.env.CHECK_CHANGED_TIMEOUT).toBe("3600");
+
+    // When apps/server is uncovered, default timeout rises to 7200s (120 min) for the serial suite.
+    const serverUncovered = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: () => [
+          "apps/server/src/a.test.ts",
+          "apps/server/src/host-only.test.ts",
+          "apps/server/src/extra.test.ts",
+        ],
+      },
+    );
+    expect(serverUncovered.toRun).toEqual(["apps/server"]);
+    expect(serverUncovered.env.CHECK_CHANGED_TIMEOUT).toBe("7200");
+  });
+
+  it("invalidates recorded step 7a coverage when HEAD or the sync base moves", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/server/package.json": JSON.stringify({
+          name: "t3",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/server/src/a.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
+    const discover = () => ["apps/server/src/a.test.ts"];
+
+    // 1. Advancing HEAD invalidates the recorded 7a commit.
+    commitFiles(repo.sync, { "apps/server/src/extra.ts": "export const x = 1;\n" }, "extra fix");
+    const movedHead = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: discover,
+      },
+    );
+    expect(movedHead.recordValid).toBe(false);
+    expect(movedHead.invalidReason).toMatch(/HEAD .* moved past recorded step 7a commit/);
+    expect(movedHead.toRun).toEqual(["apps/server"]);
+    expect(movedHead.packages[0]?.covered).toBe(false);
+
+    // 2. Re-checking at the new HEAD restores coverage, then moving base via `land -> verify` invalidates it.
+    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
+    expect(
+      (await planSuites(repo.sync, ["apps/server"], {}, { discoverConfiguredTests: discover }))
+        .toRun,
+    ).toEqual([]);
+
+    repo.advanceMain({ "other.txt": "main moved\n" });
+    const verify = await land(repo.sync, later(60));
+    fastForward(repo.sync, verify);
+    const movedBase = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: discover,
+      },
+    );
+    expect(movedBase.recordValid).toBe(false);
+    expect(movedBase.invalidReason).toMatch(/not current base/);
+    expect(movedBase.toRun).toEqual(["apps/server"]);
+  });
+
+  it("skips spawning vp via the CLI when all requested packages are covered", () => {
+    const repo = fixture({
+      seed: {
+        "apps/pkg/package.json": JSON.stringify({
+          name: "@t3tools/pkg",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/pkg/vite.config.ts": 'export default { test: { include: ["src/**/*.test.ts"] } };\n',
+        "apps/pkg/src/ok.test.ts": "export {};\n",
+        "apps/pkg/integration/excluded.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, { passed: ["apps/pkg/src/ok.test.ts"], skipped: [] });
+
+    const cli = NodePath.resolve(import.meta.dirname, "../upstream-sync.ts");
+    const result = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+    });
+    expect(result.status, result.stdout + result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      recordValid: true,
+      toRun: [],
+      ran: [],
+      packages: [
+        {
+          directory: "apps/pkg",
+          covered: true,
+          passedCount: 1,
+          skipped: [],
+          excluded: ["apps/pkg/integration/excluded.test.ts"],
+          uncovered: [],
+        },
+      ],
+    });
+  });
+
+  it("discovers real Vitest package configs including root-config packages and server excludes", async () => {
+    const repoRoot = NodePath.resolve(import.meta.dirname, "../..");
+    const serverConfigured = await discoverPackageConfiguredTests(repoRoot, "apps/server");
+    expect(serverConfigured).toContain("apps/server/src/mcp/WorktreeMcpService.test.ts");
+    expect(serverConfigured).not.toContain(
+      "apps/server/integration/upgradeChaos.integration.test.ts",
+    );
+
+    const borrowedConfig = await discoverPackageConfiguredTests(
+      repoRoot,
+      "packages/source-control-tanstack-source",
+    );
+    expect(borrowedConfig.length).toBeGreaterThan(0);
+    expect(
+      borrowedConfig.every((file) => file.startsWith("packages/source-control-tanstack-source/")),
+    ).toBe(true);
+  });
+
+  it("rejects invalid package directories and unsupported test scripts", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/no-test/package.json": JSON.stringify({ name: "no-test", scripts: {} }),
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    await expect(planSuites(repo.sync, [])).rejects.toThrow(/at least one package directory/);
+    await expect(planSuites(repo.sync, ["../escape"])).rejects.toThrow(/Invalid package directory/);
+    await expect(planSuites(repo.sync, ["apps/no-test"])).rejects.toThrow(
+      /no supported vp test run script/,
+    );
+  });
 });
 
 it("normalizes git scenario paths so e2e selects every added, modified, or renamed scenario", async () => {

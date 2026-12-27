@@ -11,9 +11,11 @@ import {
   begin,
   changedScenarioFiles,
   checkCommand,
+  createCheckCoverageCollector,
   keepingLease,
   land,
   lockfileCheck,
+  planSuites,
   recordCheck,
   release,
   scenarioDriftCheck,
@@ -36,6 +38,43 @@ if (command === "lockfile") {
   );
   console.log(JSON.stringify(account));
   process.exitCode = account.reverted.length > 0 || account.mismatched.length > 0 ? 1 : 0;
+} else if (command === "suites") {
+  if (args.length === 0 || args.some((arg) => arg.startsWith("-"))) {
+    console.error("Usage: node scripts/upstream-sync.ts suites <package dir>...");
+    process.exit(2);
+  }
+  const plan = await planSuites(process.cwd(), args, process.env);
+  const summary = {
+    commit: plan.commit,
+    base: plan.base,
+    recordValid: plan.recordValid,
+    ...(plan.invalidReason === undefined ? {} : { invalidReason: plan.invalidReason }),
+    packages: plan.packages,
+    toRun: plan.toRun,
+  };
+  if (plan.toRun.length === 0) {
+    console.log(JSON.stringify({ ...summary, ran: [] }));
+    process.exit(0);
+  }
+  console.error(
+    `upstream-sync suites: running ${plan.toRun.join(", ")} (timeout ${plan.env.CHECK_CHANGED_TIMEOUT}s)` +
+      (plan.invalidReason ? `: ${plan.invalidReason}` : ""),
+  );
+  const exitStatus = await keepingLease(
+    process.cwd(),
+    () =>
+      new Promise<number | null>((resolve, reject) => {
+        const child = NodeChildProcess.spawn("vp", plan.args, {
+          stdio: "inherit",
+          env: plan.env,
+        });
+        child.once("error", reject);
+        child.once("close", resolve);
+      }),
+    (text) => console.error(text),
+  );
+  console.log(JSON.stringify({ ...summary, ran: plan.toRun, exitCode: exitStatus ?? 1 }));
+  process.exit(exitStatus ?? 1);
 } else {
   // No other command takes an argument: one it would not read, such as a mistyped flag, must not start a merge or a push.
   if (
@@ -43,7 +82,7 @@ if (command === "lockfile") {
     args.length > 0
   ) {
     console.error(
-      "Usage: node scripts/upstream-sync.ts begin | notes | status | land | lockfile [<merge commit>] [--allow <rollback JSON>]... | check | scenarios | release",
+      "Usage: node scripts/upstream-sync.ts begin | notes | status | land | lockfile [<merge commit>] [--allow <rollback JSON>]... | check | suites <package dir>... | scenarios | release",
     );
     process.exit(2);
   }
@@ -55,18 +94,27 @@ if (command === "lockfile") {
       console.error(drift.output);
       process.exit(1);
     }
+    const coverage = createCheckCoverageCollector(process.cwd());
     // Not spawnSync, which would hold back the lease's heartbeat until the check ends.
     const exitStatus = await keepingLease(
       process.cwd(),
       () =>
         new Promise<number | null>((resolve, reject) => {
-          const child = NodeChildProcess.spawn("vp", checkArgs, { stdio: "inherit", env });
+          const child = NodeChildProcess.spawn("vp", checkArgs, {
+            stdio: ["inherit", "pipe", "inherit"],
+            env,
+          });
+          child.stdout.setEncoding("utf8");
+          child.stdout.on("data", (chunk: string) => {
+            process.stdout.write(chunk);
+            coverage.push(chunk);
+          });
           child.once("error", reject);
           child.once("close", resolve);
         }),
       (text) => console.error(text),
     );
-    if (exitStatus === 0) recordCheck(process.cwd(), covers);
+    if (exitStatus === 0) recordCheck(process.cwd(), { ...covers, coverage: coverage.finish() });
     process.exit(exitStatus ?? 1);
   }
   const result =

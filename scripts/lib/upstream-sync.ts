@@ -19,6 +19,25 @@ import {
   runGit,
   type UpstreamScenarioDrift,
 } from "./scenario-labels.ts";
+import {
+  DEFAULT_SUITE_TIMEOUT_SECONDS,
+  SERVER_SUITE_TIMEOUT_SECONDS,
+  createCheckCoverageCollector,
+  discoverPackageConfiguredTests,
+  evaluatePackageSuiteCoverage,
+  normalizePackageDirectory,
+  parseCheckTestCoverage,
+  type CheckedTestCoverage,
+  type PackageSuiteCoverage,
+} from "./upstream-sync-suites.ts";
+
+export {
+  createCheckCoverageCollector,
+  discoverPackageConfiguredTests,
+  parseCheckTestCoverage,
+  type CheckedTestCoverage,
+  type PackageSuiteCoverage,
+};
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -44,10 +63,22 @@ interface MergeAttempt {
   readonly merge?: string;
 }
 
-/** What a pass of step 7a covered: the commit, and the base its check:changed ran against. */
+/** What a pass of step 7a covered: the commit, its base, and the test files it ran. */
 interface CheckedCommit {
   readonly commit: string;
   readonly base: string;
+  readonly coverage?: CheckedTestCoverage;
+}
+
+export interface SuitePlan {
+  readonly commit: string;
+  readonly base: string;
+  readonly recordValid: boolean;
+  readonly invalidReason?: string;
+  readonly packages: ReadonlyArray<PackageSuiteCoverage>;
+  readonly toRun: ReadonlyArray<string>;
+  readonly args: ReadonlyArray<string>;
+  readonly env: NodeJS.ProcessEnv;
 }
 
 interface SyncState {
@@ -666,6 +697,76 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
     );
   }
   writeState(worktree, { ...readState(worktree), checked: covers });
+}
+
+/**
+ * Compares the test files recorded by step 7a (`check`) against each requested package's tracked
+ * and configured test files. Skips packages covered in full at the same commit and base, separates
+ * host-skipped and config-excluded files, and builds the `check:changed --suites` invocation for
+ * any package with uncovered tests (or when the 7a record is missing or stale).
+ */
+export async function planSuites(
+  worktree: string,
+  directories: ReadonlyArray<string>,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: {
+    readonly discoverConfiguredTests?: (
+      worktree: string,
+      directory: string,
+    ) => Promise<ReadonlyArray<string>> | ReadonlyArray<string>;
+  },
+): Promise<SuitePlan> {
+  if (directories.length === 0) {
+    throw new Error("suites requires at least one package directory.");
+  }
+  const uniqueDirs = [...new Set(directories.map(normalizePackageDirectory))];
+  const state = readState(worktree);
+  const commit = cleanHead(worktree);
+
+  let invalidReason: string | undefined;
+  if (state.checked === undefined) {
+    invalidReason = "No recorded step 7a check pass.";
+  } else if (state.checked.base !== state.base) {
+    invalidReason = `Recorded step 7a pass covered base ${state.checked.base.slice(0, 12)}, not current base ${state.base.slice(0, 12)}.`;
+  } else if (state.checked.commit !== commit) {
+    invalidReason = `HEAD ${commit.slice(0, 12)} moved past recorded step 7a commit ${state.checked.commit.slice(0, 12)}.`;
+  } else if (state.checked.coverage === undefined) {
+    invalidReason = "Recorded step 7a pass has no per-file test coverage.";
+  }
+
+  const recordValid = invalidReason === undefined;
+  const packages = await evaluatePackageSuiteCoverage({
+    worktree,
+    directories: uniqueDirs,
+    coverage: state.checked?.coverage,
+    recordValid,
+    ...(options?.discoverConfiguredTests
+      ? { discoverConfiguredTests: options.discoverConfiguredTests }
+      : {}),
+  });
+  const toRun = packages.filter((entry) => !entry.covered).map((entry) => entry.directory);
+  const defaultTimeout = toRun.includes("apps/server")
+    ? SERVER_SUITE_TIMEOUT_SECONDS
+    : DEFAULT_SUITE_TIMEOUT_SECONDS;
+  return {
+    commit,
+    base: state.base,
+    recordValid,
+    ...(invalidReason === undefined ? {} : { invalidReason }),
+    packages,
+    toRun,
+    args:
+      toRun.length > 0
+        ? ["run", "check:changed", ...toRun.flatMap((directory) => ["--suites", directory])]
+        : [],
+    env: {
+      ...env,
+      CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? defaultTimeout,
+      ...(state.leased !== undefined
+        ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
+        : {}),
+    },
+  };
 }
 
 /** A commit's lockfile, or empty text when that commit has none. */
