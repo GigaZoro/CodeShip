@@ -478,6 +478,8 @@ const awaitDesktopAttach = (tabId: string, timeout: Duration.Input) => {
 const releasedDesktopTabs: Array<string> = [];
 const desktopLoadFailures = new Map<string, PreviewAutomationLoadError>();
 const desktopTurns = new NodeEvents.EventEmitter();
+/** Who the server said acts on a desktop tab's page, among the acts a test records itself. */
+const desktopActs: Array<string> = [];
 const desktopConnections: Array<{
   endpoint: string;
   context: ReturnType<typeof makeContext>;
@@ -550,6 +552,9 @@ const fakeDesktopChannel = Layer.succeed(DesktopChannel.DesktopBrowserChannel, {
     ),
   pointer: () => Effect.void,
   turn: (threadId, active) => Effect.sync(() => desktopTurns.emit("turn", threadId, active)),
+  agentStep: (_key, active) =>
+    Effect.sync(() => void desktopActs.push(active ? "agent starts" : "agent ends")),
+  viewerActed: () => Effect.sync(() => void desktopActs.push("viewer acts")),
 });
 const dependenciesWith = (desktopChannel: Layer.Layer<DesktopChannel.DesktopBrowserChannel>) =>
   Layer.mergeAll(
@@ -672,6 +677,7 @@ beforeEach(() => {
   desktopReleased = Promise.withResolvers<void>();
   releasedDesktopTabs.length = 0;
   desktopConnections.length = 0;
+  desktopActs.length = 0;
 });
 
 it.effect("tells the desktop once per thread when its agent turns start and end", () =>
@@ -694,6 +700,121 @@ it.effect("tells the desktop once per thread when its agent turns start and end"
     expect(yield* Queue.take(turns)).toEqual([threadId, false]);
     expect(yield* Queue.size(turns)).toBe(0);
   }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("tells the desktop which of its uses of a page are an agent's step", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, tabId: headless } = yield* ready;
+      desktopRendersNext = true;
+      const opened = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+      });
+      const tabId = PreviewTabId.make(opened.tabId!);
+      const { page } = desktopConnections.at(-1)!.context;
+      const goto = page.goto.getMockImplementation()!;
+      page.goto.mockImplementation(async (url, options) => {
+        desktopActs.push("goto");
+        return goto(url, options);
+      });
+      const acts = (operation: "open" | "navigate" | "status" | "snapshot", input: object) =>
+        Effect.gen(function* () {
+          desktopActs.length = 0;
+          yield* broker.invoke({ scope, tabId, operation, input });
+          return [...desktopActs];
+        });
+
+      // The server's own load of a new tab, and what only reads, are nobody's act.
+      expect(desktopActs).toEqual([]);
+      expect(yield* acts("status", {})).toEqual([]);
+      expect(yield* acts("snapshot", {})).toEqual([]);
+
+      const step = ["agent starts", "goto", "agent ends"];
+      expect(yield* acts("navigate", { url: "http://localhost:5173/a" })).toEqual(step);
+      expect(yield* acts("open", { url: "http://localhost:5173/b", show: false })).toEqual(step);
+
+      // The answer to a dialog ends before the step that opened it.
+      const blocked = Promise.withResolvers<void>();
+      const evaluating = Promise.withResolvers<void>();
+      const cdp = desktopConnections.at(-1)!.context.sessions[0]!;
+      const send = cdp.send.getMockImplementation()!;
+      cdp.send.mockImplementation(async (method, input) => {
+        if ((input as { expression?: string } | undefined)?.expression !== "remove()") {
+          return send(method, input);
+        }
+        evaluating.resolve();
+        await blocked.promise;
+        return { result: { value: true } };
+      });
+      desktopActs.length = 0;
+      const evaluation = yield* broker
+        .invoke({ scope, tabId, operation: "evaluate", input: { expression: "remove()" } })
+        .pipe(Effect.forkScoped);
+      yield* Effect.promise(() => evaluating.promise);
+      page.emit("dialog", {
+        type: () => "confirm",
+        message: () => "Delete row?",
+        defaultValue: () => "",
+        accept: async () => void desktopActs.push("accept"),
+        dismiss: async () => {},
+      });
+      yield* broker.invoke({ scope, tabId, operation: "dialog", input: { accept: true } });
+      expect(desktopActs).toEqual(["agent starts", "agent starts", "accept"]);
+      blocked.resolve();
+      yield* Fiber.join(evaluation);
+      expect(desktopActs).toEqual(["agent starts", "agent starts", "accept", "agent ends"]);
+
+      // No desktop draws this tab.
+      desktopActs.length = 0;
+      yield* broker.invoke({
+        scope,
+        tabId: headless,
+        operation: "navigate",
+        input: { url: "http://localhost:5173/c" },
+      });
+      expect(desktopActs).toEqual([]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { message: { type: "navigate", url: "http://localhost:5173/next" }, act: "goto" },
+  { message: { type: "history", delta: -1 }, act: "goBack" },
+  { message: { type: "history", delta: 1 }, act: "goForward" },
+  { message: { type: "reload" }, act: "reload" },
+  { message: { type: "reload", ignoreCache: true }, act: "Page.reload" },
+  { message: null, act: "Page.reload" },
+])("tells the desktop that a person at a viewer leaves the page: $message", ({ message, act }) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const manager = yield* Manager.PreviewManager;
+      const { tabId, viewer, context } = yield* openDesktopViewer;
+      const left = Promise.withResolvers<void>();
+      const leaves = (how: string) => {
+        desktopActs.push(how);
+        left.resolve();
+      };
+      for (const method of ["goto", "goBack", "goForward", "reload"] as const) {
+        context.page[method].mockImplementation(async () => leaves(method));
+      }
+      for (const cdp of context.sessions) {
+        const send = cdp.send.getMockImplementation()!;
+        cdp.send.mockImplementation((method, input) => {
+          if (method === "Page.reload") leaves(method);
+          return send(method, input);
+        });
+      }
+      desktopActs.length = 0;
+
+      if (message) yield* viewer.input(message);
+      else yield* manager.adjust({ threadId: scope.thread.threadId, tabId, hardReload: true });
+      yield* Effect.promise(() => left.promise);
+
+      expect(desktopActs).toEqual(["viewer acts", act]);
+    }),
+  ).pipe(Effect.provide(layer)),
 );
 
 it.effect("preview_open reports its navigation timeout instead of the request budget", () =>

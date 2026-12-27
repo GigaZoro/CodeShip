@@ -1567,13 +1567,25 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       browserHost.pageInput(wc);
       runFork(handleHumanInput(rawSignal));
     };
+    const leaveByPress = (
+      operation: string,
+      press: { readonly key: string } | { readonly button: string },
+      use: (guest: Electron.WebContents) => void,
+    ): void => {
+      const left = browserHost.pressRelayed(wc, press)
+        ? attempt({ operation, tabId, webContentsId: wc.id }, () => use(wc))
+        : leaveGuest(operation, wc, use, tabId);
+      runFork(left.pipe(Effect.ignore));
+    };
     // Chromium navigates the outermost WebContents (the host app) on thumb buttons, even from guest iframes.
     const beforeMouse = (event: Electron.Event, mouse: Electron.MouseInputEvent): void => {
-      // The page itself reports nothing while a dialog holds it.
-      if (mouse.type === "mouseDown") browserHost.pressedBehindDialog(wc);
       // Electron reports thumb buttons as "back" and "forward", which its typings omit.
       const button: string | undefined = mouse.button;
-      if (button !== "back" && button !== "forward") return;
+      if (button !== "back" && button !== "forward") {
+        // The page itself reports nothing while a dialog holds it.
+        if (mouse.type === "mouseDown") browserHost.pressedBehindDialog(wc);
+        return;
+      }
       if (mouse.type !== "mouseDown" && mouse.type !== "mouseUp") return;
       event.preventDefault();
       // The page never sees the press, so the guest replays it; these coordinates are DIPs, not CSS px.
@@ -1587,15 +1599,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         button === "back" ? 3 : 4,
       );
       if (phase !== "up") return;
-      runFork(
-        attempt({ operation: "mouseNavigate", tabId, webContentsId: wc.id }, () => {
-          if (button === "back") {
-            if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
-          } else if (wc.navigationHistory.canGoForward()) {
-            wc.navigationHistory.goForward();
-          }
-        }).pipe(Effect.ignore),
-      );
+      leaveByPress("mouseNavigate", { button }, button === "back" ? goBackIn : goForwardIn);
     };
     // Every guest of a focused window reports focus; GuestInput handles guests without a focused frame.
     const holdsKeyboardFocus = (contents: Electron.WebContents) =>
@@ -1688,11 +1692,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       }
       if (isPreviewRefreshShortcut(input, hostPlatform)) {
         event.preventDefault();
-        runFork(
-          attempt({ operation: "shortcut.refresh", tabId, webContentsId: wc.id }, () =>
-            wc.reload(),
-          ).pipe(Effect.ignore),
-        );
+        leaveByPress("shortcut.refresh", { key: input.key }, (guest) => guest.reload());
         // Only for the renderer's usage count: the page reloads here, and no renderer handler
         // takes this action.
         if (host && !host.isDestroyed() && !input.isAutoRepeat) {
@@ -1774,7 +1774,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
                 tabId,
                 url: details.url,
                 background: details.disposition === "background-tab" || agentOpened,
-                ...(agentOpened ? { agentOpened } : {}),
+                agentOpened,
               }),
             );
             return { action: "deny" };
@@ -2334,24 +2334,40 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     yield* attempt({ operation, tabId, webContentsId: wc.id }, () => use(wc));
   });
 
+  /** Every way a person leaves a guest's page: it is theirs from then on. */
+  const leaveGuest = Effect.fn("PreviewManager.leaveGuest")(function* (
+    operation: string,
+    wc: Electron.WebContents,
+    use: (wc: Electron.WebContents) => void,
+    tabId?: string,
+  ) {
+    browserHost.personActed(wc);
+    yield* leaveBusyPage(wc);
+    yield* attempt(
+      { operation, ...(tabId === undefined ? {} : { tabId }), webContentsId: wc.id },
+      () => use(wc),
+    );
+  });
   const leavePage = Effect.fn("PreviewManager.leavePage")(function* (
     operation: string,
     tabId: string,
     use: (wc: Electron.WebContents) => void,
   ) {
-    const wc = yield* requireWebContents(tabId);
-    browserHost.personActed(wc);
-    yield* leaveBusyPage(wc);
-    yield* attempt({ operation, tabId, webContentsId: wc.id }, () => use(wc));
+    yield* leaveGuest(operation, yield* requireWebContents(tabId), use, tabId);
   });
+  const goBackIn = ({ navigationHistory }: Electron.WebContents) => {
+    if (navigationHistory.canGoBack()) navigationHistory.goBack();
+  };
+  const goForwardIn = ({ navigationHistory }: Electron.WebContents) => {
+    if (navigationHistory.canGoForward()) navigationHistory.goForward();
+  };
 
-  const goBack = (tabId: string) =>
-    leavePage("goBack", tabId, (wc) => {
-      if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
-    });
-  const goForward = (tabId: string) =>
-    leavePage("goForward", tabId, (wc) => {
-      if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
+  const goBack = (tabId: string) => leavePage("goBack", tabId, goBackIn);
+  const goForward = (tabId: string) => leavePage("goForward", tabId, goForwardIn);
+  /** The guest's own menu has it, and a tab's popup has no tab id. */
+  const reloadGuest = (wc: Electron.WebContents) =>
+    leaveGuest("contextMenu.reload", wc, (guest) => {
+      if (!guest.isDestroyed()) guest.reload();
     });
   const refresh = (tabId: string) => leavePage("refresh", tabId, (wc) => wc.reload());
   const stopLoading = (tabId: string) => withWebContents("stopLoading", tabId, (wc) => wc.stop());
@@ -3886,6 +3902,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     findInPage,
     goBack,
     goForward,
+    reloadGuest,
     hardReload,
     navigate,
     openPictureInPicture,
@@ -4101,6 +4118,9 @@ export class PreviewManager extends Context.Service<
     readonly navigate: (tabId: string, url: string) => Effect.Effect<void, PreviewManagerError>;
     readonly goBack: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly goForward: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
+    readonly reloadGuest: (
+      webContents: Electron.WebContents,
+    ) => Effect.Effect<void, PreviewManagerError>;
     readonly refresh: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly stopLoading: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
     readonly zoomIn: (tabId: string) => Effect.Effect<void, PreviewManagerError>;
@@ -4289,6 +4309,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     navigate: operations.navigate,
     goBack: operations.goBack,
     goForward: operations.goForward,
+    reloadGuest: operations.reloadGuest,
     refresh: operations.refresh,
     stopLoading: operations.stopLoading,
     zoomIn: operations.zoomIn,

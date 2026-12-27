@@ -161,7 +161,7 @@ export function ElectronBrowserHost() {
             profileId={snapshot.profileId}
             zoomFactor={zoomFactor}
             serverDriven={snapshot.runtime === "server"}
-            agentOpened={snapshot.automationOwner !== undefined || snapshot.agentOpened === true}
+            agentOpened={snapshot.agentOpened ?? snapshot.automationOwner !== undefined}
             {...(snapshot.runtime === "server"
               ? {
                   serverRendering: {
