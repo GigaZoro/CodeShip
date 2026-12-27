@@ -83,7 +83,7 @@ import {
   CANCEL_PICK_CHANNEL,
   ELEMENT_PICKED_CHANNEL,
   HUMAN_INPUT_CHANNEL,
-  PAGE_UNHANDLED_SHORTCUT_CHANNEL,
+  PAGE_SHORTCUT_CHANNEL,
   RECORDING_CURSOR_CHANNEL,
   RECORDING_INPUT_CHANNEL,
   RECORDING_CONTROLLER_CHANNEL,
@@ -459,7 +459,10 @@ const PAGE_FIRST_FORWARDED_COMMANDS: ReadonlySet<PreviewForwardedShortcut["comma
   "preview.resetZoom",
 ]);
 
-const decodePageShortcutKeys = Schema.decodeUnknownOption(
+/** How long a page has to report a page-first press; one it never reports must not count as a later one. */
+const PAGE_REPORT_WINDOW_MS = 5_000;
+
+const decodePageShortcut = Schema.decodeUnknownOption(
   Schema.Struct({
     key: Schema.String,
     code: Schema.String,
@@ -467,6 +470,7 @@ const decodePageShortcutKeys = Schema.decodeUnknownOption(
     ctrlKey: Schema.Boolean,
     shiftKey: Schema.Boolean,
     altKey: Schema.Boolean,
+    handled: Schema.Boolean,
   }),
 );
 
@@ -1312,7 +1316,18 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       if (Option.isSome(next)) yield* emitIfCurrent(tabId, next.value);
     });
     const sync = () => runFork(syncState(true));
-    const syncNavigation = () => runFork(syncState(false, true));
+    /** Page-first shortcuts, oldest first, until the page reports what it did with each. */
+    let pagePresses: ReadonlyArray<{
+      readonly command: PreviewForwardedShortcut["command"];
+      readonly byPerson: boolean;
+      readonly at: number;
+    }> = [];
+    const unreportedPresses = () =>
+      pagePresses.filter(({ at }) => performance.now() - at <= PAGE_REPORT_WINDOW_MS);
+    const syncNavigation = () => {
+      pagePresses = [];
+      runFork(syncState(false, true));
+    };
     const syncInPageNavigation = () => runFork(syncState(false));
     const restoreRecordingCursor = () =>
       runFork(
@@ -1656,33 +1671,28 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         syncMenuShortcuts(window.webContents, input);
       });
     };
-    /** Page-first shortcuts whose last press was the person's; the page reports one only later. */
-    const personShortcuts = new Set<PreviewForwardedShortcut["command"]>();
     const findForwardedShortcut = (keys: Parameters<typeof matchesKeybindingShortcut>[0]) =>
-      !(
-        hostPlatform !== "darwin" &&
-        keys.ctrlKey &&
-        keys.altKey &&
-        /^(?:[^a-zA-Z0-9]|Dead)$/u.test(keys.key)
-      ) &&
-      forwardedShortcuts.find(({ shortcut }) =>
-        matchesKeybindingShortcut(
-          keys,
-          shortcut,
-          hostPlatform === "darwin" ? "MacIntel" : hostPlatform,
-        ),
-      );
+      hostPlatform !== "darwin" &&
+      keys.ctrlKey &&
+      keys.altKey &&
+      /^(?:[^a-zA-Z0-9]|Dead)$/u.test(keys.key)
+        ? undefined
+        : forwardedShortcuts.find(({ shortcut }) =>
+            matchesKeybindingShortcut(
+              keys,
+              shortcut,
+              hostPlatform === "darwin" ? "MacIntel" : hostPlatform,
+            ),
+          );
     const beforeInput = (event: Electron.Event, input: Electron.Input): void => {
       syncMenuShortcuts(wc, input);
       const host = wc.hostWebContents;
-      // An agent's or a viewer's key is meant for the page, never for the app around it.
       const relayed = browserHost.pressRelayed(wc, input);
       const forwarded =
         input.type === "keyDown" &&
         !input.isComposing &&
         host &&
         !host.isDestroyed() &&
-        holdsKeyboardFocus(wc) &&
         findForwardedShortcut({
           key: input.key,
           code: input.code,
@@ -1691,13 +1701,17 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           shiftKey: input.shift,
           altKey: input.alt,
         });
-      if (forwarded && relayed) {
-        personShortcuts.delete(forwarded.command);
-      } else if (forwarded && host) {
-        // The page keeps these keys. Only the main-frame preload can report one it
-        // left unhandled, so a focused iframe (e.g. Google Docs' input) keeps its own find or zoom.
-        if (PAGE_FIRST_FORWARDED_COMMANDS.has(forwarded.command)) {
-          personShortcuts.add(forwarded.command);
+      // An agent's or a viewer's key is meant for the page, never for the app around it.
+      const byPerson = !relayed && holdsKeyboardFocus(wc);
+      const pageFirst = forwarded && PAGE_FIRST_FORWARDED_COMMANDS.has(forwarded.command);
+      // The page keeps these keys. Only the main-frame preload can report what became of one,
+      // so a focused iframe (e.g. Google Docs' input) keeps its own find or zoom.
+      if (pageFirst && !input.isAutoRepeat && !wc.focusedFrame?.parent) {
+        const press = { command: forwarded.command, byPerson, at: performance.now() };
+        pagePresses = [...unreportedPresses(), press];
+      }
+      if (forwarded && byPerson) {
+        if (pageFirst) {
           browserHost.windowInput(wc);
           return;
         }
@@ -1727,14 +1741,20 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       }
       if (input.type === "keyDown" && !MODIFIER_KEYS.has(input.key)) browserHost.windowInput(wc);
     };
-    const pageUnhandledShortcut = (_event: unknown, rawKeys?: unknown): void => {
+    const pageShortcut = (_event: unknown, rawReport?: unknown): void => {
+      const report = decodePageShortcut(rawReport);
+      if (Option.isNone(report)) return;
+      const command = findForwardedShortcut(report.value)?.command;
+      const presses = unreportedPresses();
+      const index = presses.findIndex((candidate) => candidate.command === command);
+      const press = presses[index];
+      if (!press) return;
+      // The page reports presses in their order, so it reports none of the older ones any more.
+      pagePresses = presses.slice(index + 1);
+      if (report.value.handled || !press.byPerson) return;
       const host = wc.hostWebContents;
       if (!host || host.isDestroyed() || !holdsKeyboardFocus(wc)) return;
-      const keys = decodePageShortcutKeys(rawKeys);
-      if (Option.isNone(keys)) return;
-      const forwarded = findForwardedShortcut(keys.value);
-      if (!forwarded || !personShortcuts.has(forwarded.command)) return;
-      host.send(MENU_ACTION_CHANNEL, forwarded.command, "shortcut");
+      host.send(MENU_ACTION_CHANNEL, press.command, "shortcut");
     };
     yield* Scope.addFinalizer(
       scope,
@@ -1756,7 +1776,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         wc.off("before-mouse-event", beforeMouse);
         wc.ipc.off(HUMAN_INPUT_CHANNEL, humanInput);
         wc.ipc.off(RECORDING_INPUT_CHANNEL, recordingInput);
-        wc.ipc.off(PAGE_UNHANDLED_SHORTCUT_CHANNEL, pageUnhandledShortcut);
+        wc.ipc.off(PAGE_SHORTCUT_CHANNEL, pageShortcut);
         detachPasskeys();
       }).pipe(Effect.ignore),
     );
@@ -1776,7 +1796,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         wc.on("found-in-page", foundInPage as never);
         wc.ipc.on(HUMAN_INPUT_CHANNEL, humanInput);
         wc.ipc.on(RECORDING_INPUT_CHANNEL, recordingInput);
-        wc.ipc.on(PAGE_UNHANDLED_SHORTCUT_CHANNEL, pageUnhandledShortcut);
+        wc.ipc.on(PAGE_SHORTCUT_CHANNEL, pageShortcut);
         detachPasskeys = passkeys.attachGuest(wc);
         wc.setWindowOpenHandler((details) => {
           const action = previewWindowOpenAction(details);
