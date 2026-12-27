@@ -202,10 +202,10 @@ export const removeAntigravitySessionFiles = Effect.fn("removeAntigravitySession
 const SESSION_LOG_IDLE = Duration.hours(1);
 
 /**
- * The runtime ends by a signal, so SQLite never closes its session databases: each keeps a
- * write-ahead log of up to 32 MB beside a database a tenth of that size, gigabytes in all.
- * Opening and closing one moves the log into the database and removes it. SQLite's own locks keep
- * this safe beside a process that still has the database open.
+ * The runtime ends by a signal, so SQLite never closes its session databases and each keeps a log
+ * of up to 32 MB. Opening and closing one removes its log, and SQLite's own locks keep that safe
+ * beside a process that still has it open. The file date stays: the usage reader counts undated
+ * usage on that day.
  */
 export const closeAntigravitySessionDatabases = Effect.fn("closeAntigravitySessionDatabases")(
   function* (profileDirectory: string) {
@@ -237,6 +237,7 @@ export const closeAntigravitySessionDatabases = Effect.fn("closeAntigravitySessi
       existing.searchParams.set("mode", "rw");
       yield* SqlClient.SqlClient.use((sql) => sql`PRAGMA wal_checkpoint(TRUNCATE)`).pipe(
         Effect.provide(NodeSqliteClient.layer({ filename: existing.href, writerWorker: true })),
+        Effect.andThen(fs.utimes(database.path, database.info.atime, database.info.mtime)),
         Effect.map(() => {
           closed++;
           freedBytes += log.info.size;
