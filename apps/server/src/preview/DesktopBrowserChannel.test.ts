@@ -126,6 +126,38 @@ describe("DesktopBrowserChannel", () => {
     }),
   );
 
+  it.effect("knows whether the person at the desktop answers a tab's dialog", () =>
+    Effect.gen(function* () {
+      const { channel, startWait, send, closePipe } = yield* connect();
+      const key = tab("tab-1");
+      let sentinels = 0;
+      /** What the channel says once it has taken this event in. */
+      const after = (event: DesktopBrowserEvent) =>
+        Effect.gen(function* () {
+          yield* send(event);
+          const sentinel = `sentinel-${++sentinels}`;
+          const seen = yield* startWait(sentinel);
+          yield* send({ type: "attached", ...tab(sentinel) });
+          yield* Fiber.join(seen);
+          return channel.personAnswersDialog(key);
+        });
+      const persons = { type: "personDialog", ...key, active: true } as const;
+
+      expect(yield* after({ type: "attached", ...key })).toBe(false);
+      expect(yield* after({ ...persons, ...tab("tab-2") })).toBe(false);
+      expect(yield* after(persons)).toBe(true);
+      expect(yield* after({ ...persons, active: false })).toBe(false);
+      expect(yield* after(persons)).toBe(true);
+      expect(yield* after({ type: "detached", ...key })).toBe(false);
+
+      expect(yield* after(persons)).toBe(true);
+      const pending = yield* startWait("pending");
+      yield* closePipe;
+      expect(yield* Fiber.join(pending)).toBe("declined");
+      expect(channel.personAnswersDialog(key)).toBe(false);
+    }),
+  );
+
   it.effect("a closed event pipe declines waits and detaches its tabs", () =>
     Effect.gen(function* () {
       const { channel, startWait, send, closePipe, takeWrites, written } = yield* connect();

@@ -847,6 +847,29 @@ const make = Effect.gen(function* () {
         }
       : null;
 
+  const humanControls = () =>
+    new BrowserControlInterrupted({
+      message: "A human controls this tab.",
+      reason: "humanControl",
+    });
+
+  /**
+   * The person at the desktop is reading the open dialog in the app's own box, so the agent must
+   * not answer it. A person who controls a viewer still may: that box can be far from them.
+   */
+  const personAnswers = (tab: ServerTab) =>
+    tab.dialog !== null && tab.desktop !== null && desktopChannel.personAnswersDialog(tab);
+
+  /** An open dialog holds the page, so nothing an agent does there gets through until its answer. */
+  const refuseBehindDialog = (tab: ServerTab) => {
+    if (personAnswers(tab)) throw humanControls();
+    if (tab.dialog)
+      throw new BrowserControlInterrupted({
+        message: "A browser dialog is pending. Read preview_status and use preview_dialog first.",
+        reason: "dialogPending",
+      });
+  };
+
   const updateFileChooserInterception = (tab: ServerTab) => {
     // Only agents and streamed controllers can answer intercepted uploads; native desktop views use the OS picker.
     const intercept = !tab.desktop || tab.agentOperating || tab.control.controller !== null;
@@ -1378,7 +1401,10 @@ const make = Effect.gen(function* () {
       cdp.on("Page.loadEventFired", remeasure);
       // Closing a dialog resizes nothing, and the host can close it without us.
       cdp.on("Page.javascriptDialogClosed", () => {
-        tab.dialog = null;
+        if (tab.dialog !== null) {
+          tab.dialog = null;
+          broadcastControl(tab);
+        }
         return remeasure();
       });
       await cdp.send("Page.enable");
@@ -2206,7 +2232,7 @@ const make = Effect.gen(function* () {
         ownedByCaller: tab.control.agentId === agentSessionId,
         generation: tab.control.generation,
       },
-      dialog: dialogStatus(tab),
+      dialog: personAnswers(tab) ? null : dialogStatus(tab),
       fileChooser: tab.fileChooser
         ? { multiple: tab.fileChooser.chooser.isMultiple(), accept: tab.fileChooser.accept }
         : null,
@@ -2751,21 +2777,11 @@ const make = Effect.gen(function* () {
               { reclaimIdleSlot: true },
             ),
           ));
-        if (existing?.dialog)
-          throw new BrowserControlInterrupted({
-            message:
-              "A browser dialog is pending. Read preview_status and use preview_dialog first.",
-            reason: "dialogPending",
-          });
+        if (existing) refuseBehindDialog(existing);
         return tab.control.agent(
           request.agentSessionId,
           async () => {
-            if (tab.dialog)
-              throw new BrowserControlInterrupted({
-                message:
-                  "A browser dialog is pending. Read preview_status and use preview_dialog first.",
-                reason: "dialogPending",
-              });
+            refuseBehindDialog(tab);
             if (existing) {
               if (url) await asAgentStep(tab, () => navigate(tab, url, "load", navigationTimeout));
             } else {
@@ -2878,23 +2894,21 @@ const make = Effect.gen(function* () {
     // Closing must unblock an action waiting on a dialog, without queueing behind it.
     if (request.operation === "close") {
       if (tab.control.agentId === null) throw notAnAgentTab();
-      if (tab.control.controller !== null)
-        throw new BrowserControlInterrupted({
-          message: "A human controls this tab.",
-          reason: "humanControl",
-        });
+      if (tab.control.controller !== null) throw humanControls();
       await runPromise(manager.close({ threadId: tab.threadId, tabId: tab.tabId }));
       dropTab(tab, false);
       return {};
     }
     // Resolve dialogs outside the queue, with ownership checked, to unblock waiting clicks.
     if (request.operation === "dialog") {
-      if (tab.control.controller !== null)
-        throw new BrowserControlInterrupted({
-          message: "A human controls this tab.",
-          reason: "humanControl",
-        });
-      await asAgentStep(tab, () => resolveDialog(tab, input as PreviewAutomationDialogInput));
+      if (tab.control.controller !== null || personAnswers(tab)) throw humanControls();
+      try {
+        await asAgentStep(tab, () => resolveDialog(tab, input as PreviewAutomationDialogInput));
+      } catch (cause) {
+        // The person took the dialog over while this answer was on its way.
+        if (personAnswers(tab)) throw humanControls();
+        throw cause;
+      }
       return statusWithTitle(tab, request.agentSessionId);
     }
     const agentSessionId = request.agentSessionId!;
@@ -2905,23 +2919,14 @@ const make = Effect.gen(function* () {
       !tab.control.agentCanActNow(agentSessionId)
     ) {
       return tab.control.observe(async () => {
-        if (tab.dialog)
-          throw new BrowserControlInterrupted({
-            message: "A browser dialog is pending. Read preview_status.",
-            reason: "dialogPending",
-          });
+        refuseBehindDialog(tab);
         return executeTabOperation(tab, request, deadlineMs);
       });
     }
     return tab.control.agent(
       agentSessionId,
       async () => {
-        if (tab.dialog)
-          throw new BrowserControlInterrupted({
-            message:
-              "A browser dialog is pending. Read preview_status and use preview_dialog first.",
-            reason: "dialogPending",
-          });
+        refuseBehindDialog(tab);
         const generation = tab.control.generation;
         tab.agentOperating = !READ_OPERATIONS.has(request.operation);
         updateFileChooserInterception(tab);
@@ -3704,6 +3709,7 @@ const make = Effect.gen(function* () {
               tab.control.controller === viewer.id &&
               typeof message.accept === "boolean"
             ) {
+              await viewerActed(tab);
               await resolveDialog(tab, {
                 accept: message.accept,
                 ...(typeof message.promptText === "string"

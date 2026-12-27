@@ -2366,6 +2366,74 @@ describe("PreviewManager", () => {
     ),
   );
 
+  effectIt.effect.each([
+    {
+      what: "a click",
+      event: "before-mouse-event",
+      input: { type: "mouseDown", button: "left" },
+      credited: true,
+    },
+    {
+      what: "a click's end",
+      event: "before-mouse-event",
+      input: { type: "mouseUp", button: "left" },
+      credited: false,
+    },
+    {
+      what: "a key",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "Enter" },
+      credited: true,
+    },
+    {
+      what: "a key's end",
+      event: "before-input-event",
+      input: { type: "keyUp", key: "Enter" },
+      credited: false,
+    },
+    {
+      what: "a shortcut the page may take first",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "f", meta: true, control: false, shift: false, alt: false },
+      credited: true,
+    },
+    {
+      what: "a shortcut that never reaches the page",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "l", meta: true, control: false, shift: false, alt: false },
+      credited: false,
+    },
+  ])(
+    "asks the person when $what of theirs in a frame opens a dialog: $credited",
+    ({ event, input, credited }) =>
+      Effect.gen(function* () {
+        const manager = yield* PreviewManager.PreviewManager;
+        const guest = makeEmittingGuest(42);
+        Object.assign(guest.events, {
+          hostWebContents: { isDestroyed: () => false, send: vi.fn(), focus: vi.fn() },
+          isFocused: () => true,
+          focusedFrame: {},
+        });
+        fromId.mockReturnValue(guest.wc);
+        const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+        yield* manager.setForwardedShortcuts([
+          { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
+          { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
+        ]);
+        yield* manager.createTab("tab_1", { agentOpened: true, serverTab });
+        yield* manager.prepareWebview(guest.wc);
+        yield* manager.registerWebview("tab_1", 42);
+
+        // The preload, which runs in the page's main frame only, says nothing of it.
+        guest.events.emit(event, { preventDefault: vi.fn() }, input);
+        const answer = vi.fn<(accept: boolean, text: string) => void>();
+        guest.events.emit("-run-dialog", { messageText: "Delete?" }, answer);
+
+        expect(guest.showBox.mock.calls.length > 0).toBe(credited);
+        expect(answer.mock.calls).toEqual(credited ? [] : [[false, ""]]);
+      }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
   effectIt.effect("asks the person nothing for an agent's page until they turn to it", () =>
     Effect.gen(function* () {
       const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
