@@ -996,7 +996,10 @@ Auto, as can `t3 thread start --auto`. There is nothing to configure.
 Auto checks which accounts can run the request in this project and runs the strongest
 model each provider offers at extra-high effort: Gemini Neon on Antigravity, Claude Opus
 on Claude and GPT Astra on Codex. Other providers can participate with an eligible model
-from their own catalog. Naming a model or effort keeps that requirement.
+from their own catalog. Naming a model or effort keeps that requirement. When two providers offer
+different versions of the same model, such as Claude Opus 5.5 and 5.6, Auto runs the newer one. It
+uses the older one only while the newer one is out of usage, nearly out, or has just failed, and
+the older one is not in the same trouble.
 
 Auto reads the usage left and reset times of each account. If you have several accounts with
 one provider, it spends the one whose weekly allowance resets soonest first, so usage does

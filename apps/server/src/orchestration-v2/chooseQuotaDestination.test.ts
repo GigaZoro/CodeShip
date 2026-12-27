@@ -799,6 +799,7 @@ const selectAccount = (
       refreshUsageIfStale: () => Effect.succeed([account]),
       autoWorkspaceModels: ({ provider }) => Effect.succeed(provider.models),
       fundingForWorkspace: verify,
+      observedWorkspaceFunding: () => Effect.succeed("unknown"),
       streamChanges: Stream.empty,
     }),
   );
@@ -917,6 +918,105 @@ it.effect("respects explicit native effort and uses the funded catalog model tha
         TestClock.setTime(Date.parse(time(2))).pipe(Effect.as("included" as const)),
       ),
     ).toBeNull();
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("proves the funding of the newest version of a model first (AB#20557)", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = (
+      driver: "claudeAgent" | "codex",
+      status: "authenticated" | "unknown",
+      slugs: ReadonlyArray<string>,
+      defaultSlug: string,
+    ): ServerProvider => ({
+      ...provider(driver),
+      auth: {
+        status,
+        funding: status === "unknown" ? "unknown" : "included",
+        fundingScope: "workspace",
+      },
+      models: slugs.map((slug) => ({
+        slug,
+        name: slug,
+        isCustom: false,
+        isDefault: slug === defaultSlug,
+        capabilities: {
+          optionDescriptors: [
+            {
+              id: "effort",
+              label: "Effort",
+              type: "select",
+              options: [{ id: "xhigh", label: "Extra high" }],
+            },
+          ],
+        },
+      })),
+    });
+    const sonnets = ["claude-sonnet-5-5", "claude-sonnet-5-6"];
+    const run = Effect.fn(function* (
+      from: ServerProvider,
+      capabilityTier: "standard" | "fast",
+      ...metered: ReadonlyArray<string>
+    ) {
+      const checked: string[] = [];
+      const choice = yield* selectAccount(
+        from,
+        [],
+        undefined,
+        ({ model }) => {
+          checked.push(model);
+          return Effect.succeed(metered.includes(model) ? "metered" : "included");
+        },
+        { capabilityTier },
+      );
+      return {
+        model: choice.kind === "selected" ? choice.decision.selection.model : choice.kind,
+        checked,
+      };
+    });
+    const known = account(
+      "claudeAgent",
+      "authenticated",
+      ["claude-opus-5-6", ...sonnets],
+      "claude-sonnet-5-5",
+    );
+
+    // Every model shares one allowance, so a proof for the default would stand for both versions.
+    expect(yield* run(known, "standard")).toEqual({
+      model: "claude-sonnet-5-6",
+      checked: ["claude-opus-5-6", "claude-sonnet-5-6"],
+    });
+    expect(yield* run(known, "standard", "claude-sonnet-5-6")).toEqual({
+      model: "claude-sonnet-5-5",
+      checked: ["claude-opus-5-6", "claude-sonnet-5-6", "claude-sonnet-5-5"],
+    });
+    // Every other model of a login Auto cannot confirm could be paid, so only its default is asked.
+    const unconfirmed = account("claudeAgent", "unknown", sonnets, "claude-sonnet-5-5");
+    expect(yield* run(unconfirmed, "standard")).toEqual({
+      model: "claude-sonnet-5-5",
+      checked: ["claude-sonnet-5-5"],
+    });
+    // The account's default is Sol. While one version of it can run, Luna does not take its place.
+    const twoFamilies = account(
+      "codex",
+      "authenticated",
+      ["gpt-6.1-sol", "gpt-6-luna", "gpt-6.2-sol"],
+      "gpt-6.1-sol",
+    );
+    expect(yield* run(twoFamilies, "fast")).toEqual({
+      model: "gpt-6.2-sol",
+      checked: ["gpt-6.2-sol"],
+    });
+    expect(yield* run(twoFamilies, "fast", "gpt-6.2-sol")).toEqual({
+      model: "gpt-6.1-sol",
+      checked: ["gpt-6.2-sol", "gpt-6.1-sol"],
+    });
+    expect(yield* run(twoFamilies, "fast", "gpt-6.2-sol", "gpt-6.1-sol")).toEqual({
+      model: "gpt-6-luna",
+      checked: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"],
+    });
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 
@@ -2305,6 +2405,95 @@ it.effect("compares included Claude room with both Gemini logins on a cold start
         },
       });
     }
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("runs an older Opus only when no account can take the newer one (AB#20557)", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(now);
+    yield* runMigrations();
+    const account = (id: string, slug: string, used: number, resetHours: number) => {
+      const claude = slug === "claude-opus-5-6";
+      const base = provider(id);
+      return {
+        ...base,
+        driver: ProviderDriverKind.make(claude ? "claudeAgent" : "antigravity"),
+        models: [
+          {
+            slug,
+            name: slug,
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: claude ? "effort" : "thought_level",
+                  label: "Effort",
+                  type: "select",
+                  options: [{ id: "xhigh", label: "Extra high" }],
+                },
+              ],
+            },
+          },
+        ],
+        usageLimits: {
+          checkedAt: time(0),
+          accountKey: id,
+          windows: [
+            {
+              id: "seven_day",
+              label: "Weekly",
+              kind: "weekly",
+              scope:
+                slug === "gemini-4-neon" ? "gemini-default" : claude ? "account" : "third-party",
+              windowDurationMins: 10_080,
+              usedPercent: used,
+              resetsAt: time(resetHours * 60),
+            },
+          ],
+        },
+      } satisfies ServerProvider;
+    };
+    const choose = (accounts: ServerProvider[], routingConstraints: AutoRoutingConstraints = {}) =>
+      chooseQuotaDestination(
+        {
+          ...context,
+          providers: accounts,
+          executableInstanceIds: new Set(accounts.map((p) => p.instanceId)),
+          selections: accounts.map((p) => ({ instanceId: p.instanceId, model: p.models[0]!.slug })),
+          settings: {
+            ...DEFAULT_SERVER_SETTINGS,
+            providerInstances: Object.fromEntries(
+              accounts.map((p) => [p.instanceId, { driver: p.driver, enabled: true }]),
+            ),
+          },
+        },
+        "interactive",
+        { routingConstraints },
+      ).pipe(
+        Effect.map((result) =>
+          result.kind === "selected" ? result.decision.selection.model : result.kind,
+        ),
+      );
+    // This allowance ends within a day, which otherwise puts it ahead of every other provider.
+    const older = account("older", "claude-opus-5-5", 10, 6);
+    const newer = account("newer", "claude-opus-5-6", 50, 100);
+    const spent = account("newer", "claude-opus-5-6", 100, 100);
+    expect(yield* choose([older, newer])).toBe("claude-opus-5-6");
+    expect(yield* choose([older, spent])).toBe("claude-opus-5-5");
+    // Another family is not a newer version, so its reset still decides.
+    expect(yield* choose([account("neon", "gemini-4-neon", 10, 6), newer])).toBe("gemini-4-neon");
+    // One account can offer two versions for a lower tier, and list the older one as its default.
+    const sonnets = ["claude-sonnet-5-5", "claude-sonnet-5-6"].map((slug, index) => ({
+      ...newer.models[0]!,
+      slug,
+      name: slug,
+      isDefault: index === 0,
+    }));
+    expect(
+      yield* choose([{ ...newer, models: [...newer.models, ...sonnets] }], {
+        capabilityTier: "standard",
+      }),
+    ).toBe("claude-sonnet-5-6");
   }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );
 

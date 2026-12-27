@@ -29,6 +29,7 @@ import {
   isModelSelectionProviderEnabled,
   parsePersistedServerObservabilitySettings,
   quotaAwareAutoModelTier,
+  quotaAwareAutoModelVersion,
   quotaAwareAutoProfiles,
   quotaAwareAutoTierDistance,
   resolveInheritedDefaultModelSelection,
@@ -1298,6 +1299,53 @@ describe("quotaAwareAutoTierDistance", () => {
     near.sort((a, b) => a.distance - b.distance);
     expect(near.map(({ model }) => model)).toEqual(expected);
     expect(new Set(near.map(({ distance }) => distance)).size).toBe(near.length);
+  });
+
+  it.each([
+    ["claude-opus-5-6", "claude-opus", "5.6"],
+    ["claude-opus-5.5", "claude-opus", "5.5"],
+    ["claude-4.6-opus", "claude-opus", "4.6"],
+    ["Claude Opus 5.5", "claude-opus", "5.5"],
+    ["claude-opus-5-0", "claude-opus", "5"],
+    ["claude-opus-5-10", "claude-opus", "5.10"],
+    ["openai.gpt-6.3-astra", "gpt-astra", "6.3"],
+    ["gemini-4-neon", "gemini-neon", "4"],
+    // How a model runs and when it was released make no other model.
+    ["claude-opus-4-6-thinking", "claude-opus", "4.6"],
+    ["Claude Opus 4.6 (Thinking)", "claude-opus", "4.6"],
+    ["anthropic/claude-opus-5.5-fast", "claude-opus", "5.5"],
+    ["anthropic/claude-sonnet-4-5-20250929", "claude-sonnet", "4.5"],
+    ["claude-opus-4-20250514", "claude-opus", "4"],
+    ["claude-3-5-haiku-20241022", "claude-haiku", "3.5"],
+    // Any other word does.
+    ["gemini-3.8-flash", "gemini-flash", "3.8"],
+    ["gemini-3.8-flash-lite", "gemini-flash-lite", "3.8"],
+    ["gpt-5.3-codex-spark", "gpt-codex-spark", "5.3"],
+    ["claude-sonnet-5-5-opus", "claude-sonnet-opus", "5.5"],
+  ])("reads the model family and version of %s", (slug, family, version) => {
+    expect(quotaAwareAutoModelVersion({ slug })).toEqual({ family, version });
+  });
+
+  it("gives no version to a model Auto cannot place or a name it cannot read", () => {
+    for (const model of [
+      { slug: "opus" },
+      { slug: "custom-model-5-6" },
+      { slug: "claude-octopus-5-6" },
+      { slug: "claude-opus-5-6", isCustom: true },
+      { slug: "gemini-4-hydrogen-orchestrator" },
+      // A release date is no version.
+      { slug: "claude-opus-2026-12-01" },
+      { slug: "claude-opus-5-6-v1:0" },
+    ])
+      expect(quotaAwareAutoModelVersion(model)).toBeNull();
+  });
+
+  // Time that grows with the square of the length runs past the project's test limit here.
+  it("reads a very long name in linear time", () => {
+    for (const part of ["-", "-1", "-a", "a", "1"])
+      expect(
+        quotaAwareAutoModelVersion({ slug: `claude-opus-5${part.repeat(600_000)}!` }),
+      ).toBeNull();
   });
 
   it("gives Antigravity's single-agent models a tier and its orchestrator models none", () => {

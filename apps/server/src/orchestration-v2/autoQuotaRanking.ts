@@ -1,4 +1,5 @@
 import { compareQuotaRoom, quotaTier } from "@t3tools/shared/usageLimits";
+import { supersedes, type VersionStanding } from "./autoModelVersions.ts";
 
 /** Anonymous inputs shared by live selection and bounded offline replays. */
 export interface PoolBudget {
@@ -11,7 +12,7 @@ export interface PoolBudget {
   readonly chargeDelayMs: number | null;
 }
 
-export interface QuotaRow {
+export interface QuotaRow extends VersionStanding {
   readonly paid: boolean;
   readonly signIn: boolean;
   readonly sameDriver: boolean;
@@ -284,6 +285,11 @@ export function rankQuota(input: QuotaRanking) {
   );
   const uncertain = routes.some((r) => r.accepted === null);
   routes = minimum(routes, (r) => r.tierDistance);
+  /** Ready, then running dry, then just failed. */
+  const risk = (r: QuotaRow) => (r.lastJobFailed ? 2 : Number(r.draining));
+  const current = routes;
+  const outdated = (r: QuotaRow) => current.some((other) => supersedes(other, r, risk));
+  routes = routes.filter((r) => !outdated(r));
   const eligible = routes;
   const expiry = new Map<QuotaRow, number | null>();
   const leastProspective = Math.min(...routes.map((r) => r.prospective ?? Infinity));
@@ -291,7 +297,7 @@ export function rankQuota(input: QuotaRanking) {
   // An unknown cost is not a higher one: an unread week never has a cost, and only a turn
   // can read it. A broken login uses no allowance, so a reset would send it every job.
   const givesWay = (r: QuotaRow) =>
-    r.draining || r.lastJobFailed || (r.prospective !== null && r.prospective > leastProspective);
+    risk(r) > 0 || (r.prospective !== null && r.prospective > leastProspective);
   // A provider spends first the account whose unused week is lost first. Another of its accounts
   // can do the same work later, even if a session of that one refills sooner.
   const weekEnd = (r: QuotaRow) =>
@@ -361,7 +367,8 @@ export function rankQuota(input: QuotaRanking) {
     (r.usedUp || r.paid) &&
     !eligible.includes(r) &&
     r.signIn === signIn &&
-    r.tierDistance === tierDistance
+    r.tierDistance === tierDistance &&
+    !outdated(r)
       ? [{ ...r, room: 0, budgets: r.budgets?.map((b) => ({ ...b, remaining: 0 })) ?? null }]
       : [],
   );

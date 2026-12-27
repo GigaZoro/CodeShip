@@ -326,13 +326,45 @@ export const isMetaOrchestratorModel = (
       typeof identity === "string" && ORCHESTRATOR_NAME.test(identity.split("/").at(-1)!),
   );
 
+function autoModelName({ nativeModelFamily, slug }: AutoProfileModel): string {
+  const name = (nativeModelFamily ?? slug).split("/").at(-1)!;
+  return (antigravityModelFamily(name) ?? name).replace(/^openai\./i, "");
+}
+
 export function quotaAwareAutoModelTier(model: AutoProfileModel): AutoCapabilityTier | null {
   if (model.isCustom || isMetaOrchestratorModel(model)) return null;
-  const slug = (model.nativeModelFamily ?? model.slug).split("/").at(-1)!;
-  const family = (antigravityModelFamily(slug) ?? slug).replace(/^openai\./i, "");
-  if (CLAUDE_OPUS_FAMILY.test(family)) return "frontier";
-  return QUOTA_AUTO_TIERS.find(([, pattern]) => pattern.test(family))?.[0] ?? null;
+  const name = autoModelName(model);
+  if (CLAUDE_OPUS_FAMILY.test(name)) return "frontier";
+  return QUOTA_AUTO_TIERS.find(([, pattern]) => pattern.test(name))?.[0] ?? null;
 }
+
+/** What Auto needs to tell an older model from a newer one that replaces it. */
+export interface AutoModelVersion {
+  readonly family: string;
+  readonly version: string;
+}
+
+// Words around one version, then how it runs and its release date: neither makes another model.
+const VERSIONED_NAME =
+  /^([a-z]+(?:-[a-z]+)*)-(\d{1,3}(?:[.-]\d{1,3}){0,3})((?:-[a-z]+)*?)(?:-\(?(?:fast|thinking)\)?)?(?:-\d{8})?$/;
+
+/**
+ * Two names are versions of one model only when nothing but the version differs. Null for a model
+ * without a tier and for a name written any other way: Auto cannot tell what replaces it.
+ */
+export function quotaAwareAutoModelVersion(model: AutoProfileModel): AutoModelVersion | null {
+  if (quotaAwareAutoModelTier(model) === null) return null;
+  const match = VERSIONED_NAME.exec(autoModelName(model));
+  if (match === null) return null;
+  const [, before, version, after] = match;
+  return {
+    family: `${before}${after}`,
+    version: version!.replaceAll("-", ".").replace(/(?:\.0)+$/, ""),
+  };
+}
+
+export const compareModelVersions = (left: string, right: string) =>
+  left.localeCompare(right, "en", { numeric: true });
 
 /**
  * How far `model` is from the tier Auto was asked for: 0 at that tier or when none was asked for,
@@ -448,7 +480,7 @@ function nativeAutoProfile(
   });
   const [preferred] = eligible.sort(
     (left, right) =>
-      right.version.localeCompare(left.version, "en", { numeric: true }) ||
+      compareModelVersions(right.version, left.version) ||
       Number(right.xhigh) - Number(left.xhigh) ||
       Number(right.model.isDefault === true) - Number(left.model.isDefault === true),
   );

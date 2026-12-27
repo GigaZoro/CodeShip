@@ -42,6 +42,7 @@ import {
 import { mergedProviderInstanceEnvironmentName } from "@t3tools/provider-core/server/instanceEnvironment";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import { newestVersionFirst } from "./autoModelVersions.ts";
 import { usageHistoryForRoutingMs } from "./AutoQuotaHistory.ts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import {
@@ -59,6 +60,7 @@ import {
   orderProviderInstancesForFailover,
   quotaAwareAutoProfiles,
   quotaAwareAutoModelTier,
+  quotaAwareAutoModelVersion,
   quotaAwareAutoTierDistance,
   resolveFallbackProviderDriver,
   resolveQuotaAwareAutoProfiles,
@@ -3979,8 +3981,15 @@ export const layer = Layer.effect(
                 );
                 for (const profiles of groups) {
                   const covered = new Map<string | null, string[][]>();
-                  for (const [index, profile] of profiles.entries()) {
-                    const slug = profile.model;
+                  // One proof covers a pool, so the newest version of a model asks for it first.
+                  const newestFirst = newestVersionFirst(
+                    profiles.map(({ model: slug }, index) => ({
+                      index,
+                      slug,
+                      version: quotaAwareAutoModelVersion(bySlug.get(slug)!),
+                    })),
+                  );
+                  for (const { index, slug } of newestFirst) {
                     const tier = input.includeTierAlternatives
                       ? quotaAwareAutoModelTier(bySlug.get(slug)!)
                       : null;

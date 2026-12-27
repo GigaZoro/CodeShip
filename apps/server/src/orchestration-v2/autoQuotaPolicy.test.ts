@@ -256,9 +256,12 @@ describe("Auto quota routing", () => {
       [b, a],
     ]) {
       expect(chooseAutoQuotaRoute(routes, time)?.winner).toBe(b);
-      expect(chooseAutoQuotaRoute(routes, time, undefined, (r) => (r === a ? 0 : 1))?.winner).toBe(
-        a,
-      );
+      expect(
+        chooseAutoQuotaRoute(routes, time, undefined, (r) => ({
+          tierDistance: r === a ? 0 : 1,
+          version: null,
+        }))?.winner,
+      ).toBe(a);
     }
   });
 
@@ -306,6 +309,38 @@ describe("Auto quota routing", () => {
       expect(pick([primary, alias, peer])).toBe(expected);
       expect(pick([peer, alias, primary])).toBe(expected);
     }
+  });
+
+  it("keeps an older model version only while it is more reliable than every newer one (AB#20557)", () => {
+    const older = candidate("a", [{ jobs: 90, resetMinutes: 30 }]);
+    const newer = candidate("b", [{ jobs: 50 }]);
+    const pick = (next: AutoQuotaCandidate, old = older, family = "opus") =>
+      chooseAutoQuotaRoute([old, next], time, undefined, (c) => ({
+        tierDistance: 0,
+        version: c === old ? { family: "opus", version: "5.9" } : { family, version: "5.10" },
+      }))?.winner;
+    const costly = { ...newer, facts: { ...newer.facts, prospectiveContributionsLost: 1 } };
+    const failed = (c: AutoQuotaCandidate) => ({
+      ...c,
+      facts: { ...c.facts, lastJobFailed: true },
+    });
+    const draining = (c: AutoQuotaCandidate) => ({
+      ...c,
+      route: { ...c.route, softDraining: true },
+    });
+    const newerDraining = draining(newer);
+    const newerFailed = failed(newer);
+
+    expect(pick(newer)).toBe(newer);
+    expect(pick(costly)).toBe(costly);
+    expect(pick(newerFailed)).toBe(older);
+    expect(pick(newerDraining)).toBe(older);
+    // An older version in the same trouble, or a worse one, has nothing to offer.
+    expect(pick(newerDraining, draining(older))).toBe(newerDraining);
+    expect(pick(newerFailed, failed(older))).toBe(newerFailed);
+    expect(pick(newerDraining, failed(older))).toBe(newerDraining);
+    // Another family is no newer version of this one, so the reset still decides.
+    expect(pick(newer, older, "astra")).toBe(older);
   });
 
   it("keeps healthy, unread and draining candidates in separate ranks even if a prospective seat is unknown", () => {
@@ -705,9 +740,10 @@ describe("Auto quota routing", () => {
     // Tier preference drops the unknown account after it already prevented comparison.
     const third = candidate("c", [{ jobs: 4 }], { accepted: 1 });
     expect(
-      chooseAutoQuotaRoute([knownLoss, unknown, third], time, undefined, (r) =>
-        Number(r === unknown),
-      ),
+      chooseAutoQuotaRoute([knownLoss, unknown, third], time, undefined, (r) => ({
+        tierDistance: Number(r === unknown),
+        version: null,
+      })),
     ).toMatchObject({
       comparisonFailure: "accepted_workflow",
       reason: "provider_rotation",
