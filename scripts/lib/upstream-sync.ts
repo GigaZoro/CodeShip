@@ -20,6 +20,26 @@ import {
   runGit,
   type UpstreamScenarioDrift,
 } from "./scenario-labels.ts";
+import {
+  DEFAULT_SUITE_TIMEOUT_SECONDS,
+  SERVER_SUITE_TIMEOUT_SECONDS,
+  classifyPackageSuiteCoverage,
+  createCheckCoverageCollector,
+  discoverPackageConfiguredTests,
+  discoverPackageSuites,
+  normalizePackageDirectory,
+  parseCheckTestCoverage,
+  type CheckedTestCoverage,
+  type PackageSuiteCoverage,
+} from "./upstream-sync-suites.ts";
+
+export {
+  createCheckCoverageCollector,
+  discoverPackageConfiguredTests,
+  parseCheckTestCoverage,
+  type CheckedTestCoverage,
+  type PackageSuiteCoverage,
+};
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -45,10 +65,22 @@ interface MergeAttempt {
   readonly merge?: string;
 }
 
-/** What a pass of step 7a covered: the commit, and the base its check:changed ran against. */
+/** What a pass of step 7a covered: the commit, its base, and the test files it ran. */
 interface CheckedCommit {
   readonly commit: string;
   readonly base: string;
+  readonly coverage?: CheckedTestCoverage;
+}
+
+export interface SuitePlan {
+  readonly commit: string;
+  readonly base: string;
+  readonly recordValid: boolean;
+  readonly invalidReason?: string;
+  readonly packages: ReadonlyArray<PackageSuiteCoverage>;
+  readonly toRun: ReadonlyArray<string>;
+  readonly args: ReadonlyArray<string>;
+  readonly env: NodeJS.ProcessEnv;
 }
 
 interface SyncState {
@@ -577,6 +609,22 @@ export function status(worktree: string, now: Date): SyncStatus {
   };
 }
 
+function checkStepEnv(
+  state: SyncState,
+  env: NodeJS.ProcessEnv,
+  defaultTimeoutSeconds: string,
+): NodeJS.ProcessEnv {
+  // A pass of one Windows job's part must not count for the whole sync.
+  const inherited = Object.entries(env).filter(([name]) => !/^T3_WINDOWS_CHECK_/iu.test(name));
+  return {
+    ...Object.fromEntries(inherited),
+    CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? defaultTimeoutSeconds,
+    ...(state.leased !== undefined
+      ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
+      : {}),
+  };
+}
+
 /**
  * The check:changed command for step 7a, and what its pass covers. The base comes from the run's
  * state file, so no chat types a narrower range that skips files only the upstream merge changed.
@@ -597,17 +645,9 @@ export function checkCommand(worktree: string, env: NodeJS.ProcessEnv) {
     );
   }
   const covers: CheckedCommit = { commit, base: state.base };
-  // A pass of one Windows job's part must not count for the whole sync.
-  const inherited = Object.entries(env).filter(([name]) => !/^T3_WINDOWS_CHECK_/iu.test(name));
   return {
     args: ["run", "check:changed", state.base],
-    env: {
-      ...Object.fromEntries(inherited),
-      CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? CHECK_TIMEOUT_SECONDS,
-      ...(state.leased !== undefined
-        ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
-        : {}),
-    },
+    env: checkStepEnv(state, env, CHECK_TIMEOUT_SECONDS),
     covers,
   };
 }
@@ -670,6 +710,92 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
     );
   }
   writeState(worktree, { ...readState(worktree), checked: covers });
+}
+
+function checkedCoverageInvalidReason(state: SyncState, commit: string): string | undefined {
+  if (state.checked === undefined) {
+    return "No recorded step 7a check pass.";
+  }
+  if (state.checked.base !== state.base) {
+    return `Recorded step 7a pass covered base ${state.checked.base.slice(0, 12)}, not current base ${state.base.slice(0, 12)}.`;
+  }
+  if (state.checked.commit !== commit) {
+    return `HEAD ${commit.slice(0, 12)} moved past recorded step 7a commit ${state.checked.commit.slice(0, 12)}.`;
+  }
+  if (state.checked.coverage === undefined) {
+    return "Recorded step 7a pass has no per-file test coverage.";
+  }
+  return undefined;
+}
+
+/**
+ * Compares the test files recorded by step 7a (`check`) against each requested package's tracked
+ * and configured test files. Skips packages covered in full at the same commit and base, separates
+ * host-skipped and config-excluded files, and builds the `check:changed --suites` invocation for
+ * any package with uncovered tests (or when the 7a record is missing or stale).
+ */
+export async function planSuites(
+  worktree: string,
+  directories: ReadonlyArray<string>,
+  env: NodeJS.ProcessEnv = process.env,
+  options?: {
+    readonly discoverConfiguredTests?: (
+      worktree: string,
+      directory: string,
+    ) => Promise<ReadonlyArray<string>> | ReadonlyArray<string>;
+  },
+): Promise<SuitePlan> {
+  if (directories.length === 0) {
+    throw new Error("suites requires at least one package directory.");
+  }
+  const uniqueDirs = [
+    ...new Set(directories.map((dir) => normalizePackageDirectory(dir, worktree))),
+  ];
+  const stateBefore = readState(worktree);
+  const commitBefore = cleanHead(worktree);
+
+  const discovered = await discoverPackageSuites({
+    worktree,
+    directories: uniqueDirs,
+    ...(options?.discoverConfiguredTests
+      ? { discoverConfiguredTests: options.discoverConfiguredTests }
+      : {}),
+  });
+
+  // Revalidate clean HEAD, sync base, and recorded step 7a coverage after async Vitest discovery
+  // and classify all coverage fields against this single final validated snapshot.
+  const stateAfter = readState(worktree);
+  const commitAfter = cleanHead(worktree);
+  let invalidReason = checkedCoverageInvalidReason(stateAfter, commitAfter);
+  if (
+    invalidReason === undefined &&
+    (commitAfter !== commitBefore || stateAfter.base !== stateBefore.base)
+  ) {
+    invalidReason = `Checkout or sync base changed during suite discovery (${commitBefore.slice(0, 12)} -> ${commitAfter.slice(0, 12)}).`;
+  }
+  const recordValid = invalidReason === undefined;
+  const packages = classifyPackageSuiteCoverage(discovered, {
+    coverage: stateAfter.checked?.coverage,
+    recordValid,
+  });
+
+  const toRun = packages.filter((entry) => !entry.covered).map((entry) => entry.directory);
+  const defaultTimeout = toRun.includes("apps/server")
+    ? SERVER_SUITE_TIMEOUT_SECONDS
+    : DEFAULT_SUITE_TIMEOUT_SECONDS;
+  return {
+    commit: commitAfter,
+    base: stateAfter.base,
+    recordValid,
+    ...(invalidReason === undefined ? {} : { invalidReason }),
+    packages,
+    toRun,
+    args:
+      toRun.length > 0
+        ? ["run", "check:changed", ...toRun.flatMap((directory) => ["--suites", directory])]
+        : [],
+    env: checkStepEnv(stateAfter, env, defaultTimeout),
+  };
 }
 
 /** A commit's lockfile, or empty text when that commit has none. */
