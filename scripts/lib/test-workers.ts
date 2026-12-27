@@ -17,6 +17,11 @@ export function resolveTestMaxWorkers(
   return env.CI ? cores : Math.min(LOCAL_TEST_WORKERS, cores);
 }
 
+// Windows starts processes several times slower; a check-changed.test.ts fixture that runs
+// whole checks took up to 85 s there on an idle machine with every group uncached.
+// oxlint-disable-next-line t3code/no-global-process-runtime -- Vite configs load this before any Effect runtime exists.
+export const TEST_TIMEOUT_MS = process.platform === "win32" ? 180_000 : 60_000;
+
 const { settings } = readMachineCheckPolicy();
 export const TEST_MAX_WORKERS = Math.min(
   resolveTestMaxWorkers(),
