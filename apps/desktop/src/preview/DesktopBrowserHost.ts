@@ -10,6 +10,7 @@ import {
   type PreviewAutomationLoadError,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
+import type * as Duration from "effect/Duration";
 import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -35,6 +36,9 @@ const lineEncoder = new TextEncoder();
 /** Relayed commands that use the page, if only to read it. */
 const PAGE_USE_METHOD = /^(?:Input\.|Page\.navigate$|Runtime\.(?:evaluate|callFunctionOn)$)/;
 const AGENT_INPUT_WINDOW_MS = 5_000;
+const FILE_REQUESTS_METHOD = "Page.setInterceptFileChooserDialog";
+/** Chromium drops the reply of a frame that leaves, and one that hangs must not hold up the page. */
+const FRAME_ANSWER_WAIT = "1 second";
 const KEY_PRESS = new Set<unknown>(["keyDown", "rawKeyDown"]);
 /** Presses, each of which can take the guest's native focus. */
 const POINTER_PRESS = new Set<unknown>(["mousePressed", "touchStart"]);
@@ -99,6 +103,7 @@ interface RelayedCommand {
 
 /** Who opened one guest and who acted in it last. */
 interface GuestActivity {
+  readonly source: Electron.WebContents;
   opener: GuestOpener;
   /** The server tab it shows, which it stays while devtools hold its debugger. */
   tabKey: DesktopBrowserTabKey | null;
@@ -135,6 +140,7 @@ const trackFrameSession = (
   tab: {
     readonly frameSessions: Map<string, string>;
     readonly frameDetachListeners: Map<string, Set<() => void>>;
+    readonly fileRequestSessions: Set<string | undefined>;
   },
   method: string,
   params: unknown,
@@ -153,6 +159,7 @@ const trackFrameSession = (
       if (frameSession === sessionId) tab.frameSessions.delete(frameId);
     }
     if (sessionId === undefined) return;
+    tab.fileRequestSessions.delete(sessionId);
     const listeners = tab.frameDetachListeners.get(sessionId);
     tab.frameDetachListeners.delete(sessionId);
     for (const listener of listeners ?? []) listener();
@@ -193,6 +200,14 @@ interface AttachedTab {
   }>;
   downloadDirectory: string | null;
   pendingDownloadGuid: string | null;
+  /** Where the server listens for the page's file requests: its frames' sessions, undefined for its own. */
+  readonly fileRequestSessions: Set<string | undefined>;
+  /** Whether those requests go to the server rather than open a picker in this window. */
+  fileRequestsTaken: boolean;
+  /** Set while that changes in the page, which input sent meanwhile could overtake. */
+  fileRequestChange: Promise<void> | null;
+  /** Whether a timer runs that gives the requests of a person's tab back to them. */
+  fileRequestsExpire: boolean;
   /** Names the page's open dialog to the server; null while the debugger reports none. */
   dialogId: string | null;
   driven: boolean;
@@ -280,8 +295,10 @@ export class DesktopBrowserHost extends Context.Service<
     ) => void;
     /** Undefined for a page that is no browser tab's. */
     readonly guestOpener: (source: Electron.WebContents) => GuestOpener | undefined;
-    /** The page took a press or key, which the agent's own input causes too. */
+    /** The page took a press or key, perhaps long after the agent's own input caused it. */
     readonly pageInput: (source: Electron.WebContents) => void;
+    /** The window took a press or key for the page, as it was made or as the relay sent it. */
+    readonly windowInput: (source: Electron.WebContents) => void;
     /** The person used the tab's controls or turned to its window, which no agent does. */
     readonly personActed: (source: Electron.WebContents) => void;
     /** Whether the page's window got this key or mouse button from the relay, not from the person. */
@@ -292,8 +309,6 @@ export class DesktopBrowserHost extends Context.Service<
     readonly pageDialogAnswered: (source: Electron.WebContents, byPerson: boolean) => void;
     /** The page dropped the dialog it had open, if any. */
     readonly pageDialogClosed: (source: Electron.WebContents) => void;
-    /** A press reached a page whose dialog waits for the agent; a person's takes the dialog over. */
-    readonly pressedBehindDialog: (source: Electron.WebContents) => void;
     /** A download began. One the agent's navigation led to is the agent's, however late it came. */
     readonly downloadBegan: (source: Electron.WebContents, item: Electron.DownloadItem) => void;
     readonly humanStartedDownload: (source: Electron.WebContents) => boolean;
@@ -346,6 +361,7 @@ export const make = Effect.gen(function* () {
     const known = guests.get(source);
     if (known) return known;
     const activity: GuestActivity = {
+      source,
       opener: "person",
       tabKey: null,
       relayedInput: new Set(),
@@ -375,16 +391,37 @@ export const make = Effect.gen(function* () {
   const agentActs = (activity: GuestActivity) =>
     activity.agentActedAt > Math.max(activity.viewerPressedAt, activity.personPressedAt) &&
     (activity.agentStep || agentInputWaits(activity) || lately(activity.agentActedAt));
+  /** Whether what the page asks for now follows from the person at this window. */
+  const personCaused = (activity: GuestActivity) => {
+    const { relayedAt, agentActedAt, viewerPressedAt } = activity;
+    const actedElsewhereAt = Math.max(relayedAt, agentActedAt, viewerPressedAt);
+    if (activity.personPressedAt > actedElsewhereAt) return true;
+    // A script the agent left running in its tab can start a download minutes after its last command.
+    return (
+      activity.opener === "person" &&
+      activity.relayedInput.size === 0 &&
+      !activity.agentStep &&
+      !lately(actedElsewhereAt)
+    );
+  };
+  /** Every act is told here, since who acted last also decides where the page's file requests go. */
+  const actedNow = (
+    activity: GuestActivity,
+    by: "relayedAt" | "agentActedAt" | "viewerPressedAt" | "personPressedAt",
+  ) => {
+    activity[by] = performance.now();
+    syncFileRequests(activity);
+  };
   // What the page does next follows these ends. An act somebody took over gives the agent nothing.
   const endAgentStep = (activity: GuestActivity) => {
     if (!activity.agentStep) return;
     activity.agentStep = false;
-    activity.agentActedAt = performance.now();
+    actedNow(activity, "agentActedAt");
   };
   const endAgentNavigation = (activity: GuestActivity) => {
     if (activity.agentNavigation === null) return;
     activity.agentNavigation = null;
-    activity.agentActedAt = performance.now();
+    actedNow(activity, "agentActedAt");
   };
   const takeOver = (activity: GuestActivity) => {
     activity.relayedInput.clear();
@@ -436,6 +473,72 @@ export const make = Effect.gen(function* () {
 
   const tabOf = (source: Electron.WebContents) =>
     [...tabs.values()].find((tab) => tab.debuggee.webContents === source);
+  const elapsed = (duration: Duration.Input) =>
+    new Promise<void>((resolve) => {
+      runFork(Effect.sleep(duration).pipe(Effect.andThen(Effect.sync(resolve))));
+    });
+  /** Tells one session where the page's file requests go; settles once it heard. */
+  const tellFileRequests = (tab: AttachedTab, sessionId: string | undefined) => {
+    const told = tab.debuggee.debugger
+      .sendCommand(
+        FILE_REQUESTS_METHOD,
+        { enabled: tab.fileRequestsTaken && tab.fileRequestSessions.has(sessionId) },
+        sessionId,
+      )
+      .then(
+        () => undefined,
+        (cause: unknown) => {
+          // A frame can leave at any time, and asks for nothing then.
+          if (sessionId !== undefined) return;
+          runFork(Effect.logWarning("A preview page's file requests did not change.", { cause }));
+        },
+      );
+    return sessionId === undefined ? told : Promise.race([told, elapsed(FRAME_ANSWER_WAIT)]);
+  };
+  /**
+   * A page opens a file picker up to seconds after the press that led to it, and only Chromium
+   * knows when. So this window shows one only while the person at it leads the page. Otherwise the
+   * server takes the request, for the agent or a viewer to answer.
+   */
+  const syncFileRequests = (activity: GuestActivity) => {
+    const tab = tabOf(activity.source);
+    if (!tab || tab.fileRequestSessions.size === 0) return;
+    const taken = !personCaused(activity);
+    // Nobody acts when a person's own tab counts as theirs again.
+    if (taken && activity.opener === "person" && !tab.fileRequestsExpire) {
+      tab.fileRequestsExpire = true;
+      void elapsed(AGENT_INPUT_WINDOW_MS).then(() => {
+        tab.fileRequestsExpire = false;
+        syncFileRequests(activity);
+      });
+    }
+    if (taken === tab.fileRequestsTaken) return;
+    tab.fileRequestsTaken = taken;
+    const change = Promise.all(
+      [...tab.fileRequestSessions].map((sessionId) => tellFileRequests(tab, sessionId)),
+    ).then(() => {
+      if (tab.fileRequestChange === change) tab.fileRequestChange = null;
+    });
+    tab.fileRequestChange = change;
+  };
+  /** The server listens for one session's file requests, or stops. */
+  const listenForFileRequests = (
+    tab: AttachedTab,
+    sessionId: string | undefined,
+    enabled: boolean,
+  ) => {
+    if (enabled) tab.fileRequestSessions.add(sessionId);
+    else tab.fileRequestSessions.delete(sessionId);
+    syncFileRequests(activityOf(tab.debuggee.webContents));
+    return tellFileRequests(tab, sessionId).then(() => ({}));
+  };
+  /** Nobody here follows who leads the page any more, so its pickers open in this window again. */
+  const releaseFileRequests = (tab: AttachedTab) => {
+    if (tab.fileRequestSessions.size === 0) return;
+    tab.fileRequestSessions.clear();
+    resetDebuggee(tab, FILE_REQUESTS_METHOD, { enabled: false });
+  };
+
   /** From here on only a person answers it: in this window's box, or at a viewer. */
   const askPerson = (source: Electron.WebContents, page: PageDialog) => {
     setDialog(source, { page, personAsked: true });
@@ -755,8 +858,8 @@ export const make = Effect.gen(function* () {
   /**
    * Chrome undoes what a client set when it disconnects, but the relay shares the manager's
    * debugger session, so a relay that ends undoes by hand what would stall the page or the
-   * person without a client: children paused on start, intercepted requests and file pickers,
-   * and its screencast.
+   * person without a client: children paused on start, intercepted requests and its screencast.
+   * The page's file requests stay with whoever leads it.
    */
   const resetDebuggee = (tab: AttachedTab, method: string, params: Record<string, unknown>) => {
     tab.debuggee.debugger.sendCommand(method, params).catch((cause: unknown) => {
@@ -773,7 +876,6 @@ export const make = Effect.gen(function* () {
     });
     // Requests paused for interception continue once it ends.
     resetDebuggee(tab, "Fetch.disable", {});
-    resetDebuggee(tab, "Page.setInterceptFileChooserDialog", { enabled: false });
     // A server that denied downloads would otherwise keep the person's downloads blocked.
     resetDebuggee(tab, "Page.setDownloadBehavior", { behavior: "default" });
     if (tab.screencasts.size > 0) resetDebuggee(tab, "Page.stopScreencast", {});
@@ -855,11 +957,11 @@ export const make = Effect.gen(function* () {
     const activity = activityOf(tab.debuggee.webContents);
     if (viewer === true) {
       takeOver(activity);
-      activity.viewerPressedAt = performance.now();
+      actedNow(activity, "viewerPressedAt");
     } else if (activity.dialog?.personAsked) {
       return Promise.reject(new Error("A person answers this dialog."));
     } else {
-      activity.agentActedAt = performance.now();
+      actedNow(activity, "agentActedAt");
     }
     return tab.debuggee.debugger.sendCommand("Page.handleJavaScriptDialog", answer, sessionId);
   };
@@ -883,18 +985,23 @@ export const make = Effect.gen(function* () {
       relayed: RelayedCommand,
     ) => {
       const { fromAgent, acted } = relayed;
-      // Asked again at each dispatch: an annotation can start while the input waits its turn.
-      const beforeDispatch = () => {
-        if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
-        if (fromAgent && POINTER_PRESS.has(params["type"]) && !webContents.focusedFrame) {
-          activity.agentFocused = true;
+      // Asked again at each dispatch: all of it can change while the input waits its turn.
+      const beforeDispatch = async () => {
+        for (;;) {
+          if (tab.relay !== relay) throw new Error("The preview connection that sent this closed.");
+          if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
+          if (fromAgent && POINTER_PRESS.has(params["type"]) && !webContents.focusedFrame) {
+            activity.agentFocused = true;
+          }
+          // A busy page handles input long after it was sent.
+          activity.relayedInput.add(relayed);
+          acted();
+          if (tab.fileRequestChange === null) return;
+          await tab.fileRequestChange;
         }
-        // A busy page handles input long after it was sent.
-        if (method.startsWith("Input.")) activity.relayedInput.add(relayed);
-        acted();
       };
-      beforeDispatch();
       try {
+        if (method.startsWith("Input.")) await beforeDispatch();
         const result = await sendPageCommand(
           webContents,
           debuggee,
@@ -944,16 +1051,18 @@ export const make = Effect.gen(function* () {
           }
           if (annotated(method)) return Promise.reject(new Error(t(ANNOTATING_MESSAGE)));
           if (method === "Page.handleJavaScriptDialog") return answerDialog(tab, params, sessionId);
+          if (method === FILE_REQUESTS_METHOD) {
+            return listenForFileRequests(tab, sessionId, params["enabled"] === true);
+          }
           // Scripts and navigations are the server's own too: `agentStep` tells which are the agent's.
           const acts = method.startsWith("Input.");
           const fromAgent = owner === undefined || !streamingOwners.has(owner);
           const viewerPress = !fromAgent && acts && !POINTER_TRAVEL.has(params["type"]);
           const acted = () => {
             if (!acts) return;
-            const now = performance.now();
-            activity.relayedAt = now;
-            if (fromAgent) activity.agentActedAt = now;
-            else if (viewerPress) activity.viewerPressedAt = now;
+            actedNow(activity, "relayedAt");
+            if (fromAgent) actedNow(activity, "agentActedAt");
+            else if (viewerPress) actedNow(activity, "viewerPressedAt");
           };
           if (fromAgent && PAGE_USE_METHOD.test(method)) tab.agentUsed = true;
           if (viewerPress) takeOver(activity);
@@ -1043,6 +1152,7 @@ export const make = Effect.gen(function* () {
       () => {
         if (tab.relay !== relay || tabs.get(keyOf(tab.key)) !== tab) return;
         releaseDebuggee(tab);
+        releaseFileRequests(tab);
         setDriven(tab, false);
         detach(tab.key);
       },
@@ -1096,6 +1206,10 @@ export const make = Effect.gen(function* () {
       waitingScreenshots: [],
       downloadDirectory: null,
       pendingDownloadGuid: null,
+      fileRequestSessions: new Set(),
+      fileRequestsTaken: false,
+      fileRequestChange: null,
+      fileRequestsExpire: false,
       dialogId: null,
       driven: false,
       releaseRendering: null,
@@ -1282,14 +1396,14 @@ export const make = Effect.gen(function* () {
         const activity = activityOf(tab.debuggee.webContents);
         if (command.value.active) {
           activity.agentStep = true;
-          activity.agentActedAt = performance.now();
+          actedNow(activity, "agentActedAt");
         } else endAgentStep(activity);
         return;
       }
       if (command.value.type === "viewerActed") {
         const activity = activityOf(tab.debuggee.webContents);
         takeOver(activity);
-        activity.viewerPressedAt = performance.now();
+        actedNow(activity, "viewerPressedAt");
         return;
       }
       relayFor(tab).receive(command.value.message);
@@ -1305,18 +1419,27 @@ export const make = Effect.gen(function* () {
     activity.tabKey = tabKey;
     // Its first page can have asked already.
     reportPersonAnswers(source);
+    syncFileRequests(activity);
   };
 
   const personPressed = (activity: GuestActivity) => {
-    activity.personPressedAt = performance.now();
     activity.agentFocused = false;
     takeOver(activity);
+    actedNow(activity, "personPressedAt");
   };
 
   const pageInput = (source: Electron.WebContents) => {
     const activity = guests.get(source);
     if (activity === undefined || activity.relayedInput.size > 0) return;
     if (!lately(activity.relayedAt)) personPressed(activity);
+  };
+
+  const windowInput = (source: Electron.WebContents) => {
+    const activity = guests.get(source);
+    // The relay's own press comes here as it is sent, however long the page takes to answer it.
+    if (activity === undefined || lately(activity.relayedAt)) return;
+    personPressed(activity);
+    if (activity.dialog && !activity.dialog.personAsked) askPerson(source, activity.dialog.page);
   };
 
   const personActed = (source: Electron.WebContents) => {
@@ -1354,17 +1477,7 @@ export const make = Effect.gen(function* () {
 
   const humanStartedDownload = (source: Electron.WebContents) => {
     const activity = guests.get(source);
-    if (activity === undefined) return false;
-    const { relayedAt, agentActedAt, viewerPressedAt } = activity;
-    const actedElsewhereAt = Math.max(relayedAt, agentActedAt, viewerPressedAt);
-    if (activity.personPressedAt > actedElsewhereAt) return true;
-    // A script the agent left running in its tab can start a download minutes after its last command.
-    return (
-      activity.opener === "person" &&
-      activity.relayedInput.size === 0 &&
-      !activity.agentStep &&
-      !lately(actedElsewhereAt)
-    );
+    return activity !== undefined && personCaused(activity);
   };
 
   const agentLedPage = (source: Electron.WebContents) => {
@@ -1408,15 +1521,6 @@ export const make = Effect.gen(function* () {
     // A renderer that dies takes its dialog along, and the debugger never says that it closed.
     tab.dialogId = null;
     tab.relay?.event("Page.javascriptDialogClosed", { result: false, userInput: "" }, "");
-  };
-
-  const pressedBehindDialog = (source: Electron.WebContents) => {
-    const activity = guests.get(source);
-    if (!activity?.dialog || activity.dialog.personAsked) return;
-    // The press can be the agent's own, sent just before the dialog opened.
-    if (lately(activity.relayedAt)) return;
-    personPressed(activity);
-    askPerson(source, activity.dialog.page);
   };
 
   /** Counts backends that subscribed, so one that leaves after its successor came keeps out of its way. */
@@ -1491,11 +1595,11 @@ export const make = Effect.gen(function* () {
     claimGuest,
     guestOpener: (source) => guests.get(source)?.opener,
     pageInput,
+    windowInput,
     personActed,
     pageDialogOpened,
     pageDialogAnswered,
     pageDialogClosed,
-    pressedBehindDialog,
     pressRelayed,
     downloadBegan,
     humanStartedDownload,

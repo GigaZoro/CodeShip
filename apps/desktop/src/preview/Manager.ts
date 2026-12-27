@@ -544,6 +544,9 @@ export const isPreviewEditingShortcut = (
   );
 };
 
+/** Each begins a shortcut of the app's as often as one of the page's, so alone it uses no page. */
+const MODIFIER_KEYS = new Set(["Alt", "AltGraph", "Control", "Meta", "Shift"]);
+
 const isPreviewInputSignal = (value: unknown): value is PreviewInputSignal => {
   if (typeof value !== "object" || value === null || !("kind" in value)) return false;
   if (value.kind === "pointer") {
@@ -1565,7 +1568,11 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       );
     };
     const humanInput = (_event: unknown, rawSignal?: unknown): void => {
-      browserHost.pageInput(wc);
+      const modifier =
+        isPreviewInputSignal(rawSignal) &&
+        rawSignal.kind === "key" &&
+        MODIFIER_KEYS.has(rawSignal.key);
+      if (!modifier) browserHost.pageInput(wc);
       runFork(handleHumanInput(rawSignal));
     };
     const leaveByPress = (
@@ -1578,18 +1585,14 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         : leaveGuest(operation, wc, use, tabId);
       runFork(left.pipe(Effect.ignore));
     };
-    // The preload reports a press of the page's own document only, not one in a frame of it,
-    // and none at all while a dialog holds the page.
-    const pagePressed = () => {
-      browserHost.pageInput(wc);
-      browserHost.pressedBehindDialog(wc);
-    };
+    // Tells of a press in a frame of the page too, and of one while a dialog holds it, which the
+    // preload does not. So does `beforeInput` of keys.
     // Chromium navigates the outermost WebContents (the host app) on thumb buttons, even from guest iframes.
     const beforeMouse = (event: Electron.Event, mouse: Electron.MouseInputEvent): void => {
       // Electron reports thumb buttons as "back" and "forward", which its typings omit.
       const button: string | undefined = mouse.button;
       if (button !== "back" && button !== "forward") {
-        if (mouse.type === "mouseDown") pagePressed();
+        if (mouse.type === "mouseDown") browserHost.windowInput(wc);
         return;
       }
       if (mouse.type !== "mouseDown" && mouse.type !== "mouseUp") return;
@@ -1606,7 +1609,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       );
       if (phase !== "up") return;
       if (canGo(wc, button)) leaveByPress("mouseNavigate", { button }, goIn(button));
-      else pagePressed();
+      else browserHost.windowInput(wc);
     };
     // Every guest of a focused window reports focus; GuestInput handles guests without a focused frame.
     const holdsKeyboardFocus = (contents: Electron.WebContents) =>
@@ -1683,7 +1686,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         // The page keeps these keys. Only the main-frame preload can report one it
         // left unhandled, so a focused iframe (e.g. Google Docs' input) keeps its own find or zoom.
         if (PAGE_FIRST_FORWARDED_COMMANDS.has(forwarded.command)) {
-          browserHost.pageInput(wc);
+          browserHost.windowInput(wc);
           return;
         }
         event.preventDefault();
@@ -1710,8 +1713,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         }
         return;
       }
-      // As with presses, the preload reports no key that a frame of the page takes.
-      if (input.type === "keyDown") browserHost.pageInput(wc);
+      if (input.type === "keyDown" && !MODIFIER_KEYS.has(input.key)) browserHost.windowInput(wc);
     };
     const pageUnhandledShortcut = (_event: unknown, rawKeys?: unknown): void => {
       const host = wc.hostWebContents;

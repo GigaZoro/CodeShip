@@ -101,7 +101,6 @@ const pageDialog = () => {
 const RELAY_RESETS: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
   ["Target.setAutoAttach", { autoAttach: false, waitForDebuggerOnStart: false, flatten: true }],
   ["Fetch.disable", {}],
-  ["Page.setInterceptFileChooserDialog", { enabled: false }],
   ["Page.setDownloadBehavior", { behavior: "default" }],
 ];
 const SCREENCAST_RESET = ["Page.stopScreencast", {}] as const;
@@ -121,11 +120,15 @@ const makeDebuggee = (
     readonly answer?: (method: string, sessionId: string | undefined) => unknown;
     /** Methods a relay sends with a reset's params, held like any other command instead. */
     readonly hold?: ReadonlyArray<string>;
+    /** Whether this session, undefined for the page, is slow to hear where its file requests go. */
+    readonly holdFileRequests?: (sessionId: string | undefined) => boolean;
   } = {},
 ) => {
   const emitter = new NodeEvents.EventEmitter();
   const pending: Array<() => void> = [];
   const focusChanges: Array<() => void> = [];
+  const fileRequests: Array<readonly [string | undefined, boolean]> = [];
+  const fileRequestChanges: Array<() => void> = [];
   const sent: Array<unknown> = [];
   const methods: Array<string> = [];
   const sessionIds: Array<string | undefined> = [];
@@ -166,6 +169,12 @@ const makeDebuggee = (
         if (method === "Emulation.setFocusEmulationEnabled") {
           focusEmulation.push(params?.enabled === true);
           if (options.deferFocus) focusChanges.push(() => resolve({}));
+          else resolve({});
+          return;
+        }
+        if (method === "Page.setInterceptFileChooserDialog") {
+          fileRequests.push([sessionId, params?.enabled === true]);
+          if (options.holdFileRequests?.(sessionId)) fileRequestChanges.push(() => resolve({}));
           else resolve({});
           return;
         }
@@ -261,6 +270,9 @@ const makeDebuggee = (
     release: () => pending.splice(0).forEach((resolve) => resolve()),
     releaseFirst: () => pending.shift()?.(),
     settleFocus: () => focusChanges.splice(0).forEach((resolve) => resolve()),
+    /** Whether each session was told to send its file requests to the server, in order. */
+    fileRequests,
+    settleFileRequests: () => fileRequestChanges.splice(0).forEach((resolve) => resolve()),
   };
 };
 
@@ -2135,6 +2147,218 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
+  /** An open page whose server listens for its file requests, as Playwright does. */
+  const uploadPage = (
+    opener: DesktopBrowserHost.GuestOpener,
+    options: Parameters<typeof makeDebuggee>[0] = {},
+  ) =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const host = yield* makeDrawnHost;
+      const debuggee = makeDebuggee(options);
+      host.claimGuest(debuggee.tab.webContents, opener);
+      host.attach(key, debuggee.tab);
+      const listen = (sessionId: string, enabled = true) =>
+        host
+          .handleCommandLine(
+            encodeJson({
+              type: "cdp",
+              ...key,
+              message: encodeJson({
+                id: 1_000,
+                method: "Page.setInterceptFileChooserDialog",
+                params: { enabled },
+                sessionId,
+              }),
+            }),
+          )
+          .pipe(Effect.andThen(settle));
+      yield* listen("t3-preview-page");
+      const openFrame = (sessionId: string) => {
+        debuggee.emit("Target.attachedToTarget", {
+          sessionId,
+          targetInfo: { targetId: `${sessionId}-target`, type: "iframe" },
+        });
+        return listen(sessionId);
+      };
+      return {
+        host,
+        debuggee,
+        source: debuggee.tab.webContents,
+        listen,
+        openFrame,
+        /** Who gets the page's file requests: a session of its server, or the person at this window. */
+        asks: (sessionId?: string) =>
+          debuggee.fileRequests.findLast(([session]) => session === sessionId)?.[1]
+            ? "server"
+            : "person",
+        /** Lets time pass for the page and for the host's own timers. */
+        later: (ms: number) => {
+          now.mockReturnValue(performance.now() + ms);
+          return Effect.andThen(TestClock.adjust(ms), settle);
+        },
+      };
+    });
+
+  it.effect("sends what an agent's page asks for to its server until a person acts there", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, asks, later } = yield* uploadPage("agent");
+      expect(asks()).toBe("server");
+
+      // The page asks long after the click that led to it returned.
+      yield* command(host, 1, "Input.dispatchMouseEvent");
+      yield* settle;
+      debuggee.release();
+      yield* later(4_000);
+      host.pageInput(source);
+      expect(asks()).toBe("server");
+      yield* later(60_000);
+      expect(asks()).toBe("server");
+
+      // Their own press is on its way to the page, so nothing may wait here.
+      host.windowInput(source);
+      expect(asks()).toBe("person");
+      yield* later(60_000);
+      expect(asks()).toBe("person");
+
+      yield* agentActs(host);
+      expect(asks()).toBe("server");
+      yield* later(1);
+      host.personActed(source);
+      expect(asks()).toBe("person");
+      yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+      expect(asks()).toBe("server");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("returns the file requests of a person's page to them soon after others acted", () =>
+    Effect.gen(function* () {
+      const { host, asks, later } = yield* uploadPage("person");
+      expect(asks()).toBe("person");
+
+      yield* agentStep(host, true);
+      expect(asks()).toBe("server");
+      yield* later(60_000);
+      expect(asks()).toBe("server");
+      yield* agentStep(host, false);
+      yield* later(3_000);
+      expect(asks()).toBe("server");
+      yield* later(8_000);
+      expect(asks()).toBe("person");
+
+      yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+      expect(asks()).toBe("server");
+      yield* later(11_000);
+      expect(asks()).toBe("person");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("holds relayed input until the page heard where its file requests go", () =>
+    Effect.gen(function* () {
+      let slow = false;
+      const { host, debuggee, source, asks, later } = yield* uploadPage("person", {
+        holdFileRequests: () => slow,
+      });
+      slow = true;
+      yield* command(host, 1, "Input.dispatchMouseEvent");
+      yield* settle;
+      expect(asks()).toBe("server");
+      expect(debuggee.sent).toEqual([]);
+      debuggee.settleFileRequests();
+      yield* settle;
+      expect(debuggee.sent).toEqual([1]);
+
+      // The next press waits its turn while the person takes the page over.
+      yield* command(host, 2, "Input.dispatchMouseEvent");
+      yield* later(6_000);
+      host.windowInput(source);
+      expect(asks()).toBe("person");
+      debuggee.release();
+      yield* settle;
+      expect(asks()).toBe("server");
+      expect(debuggee.sent).toEqual([1]);
+
+      // They act again before the page heard of the last change.
+      yield* later(6_000);
+      host.windowInput(source);
+      expect(asks()).toBe("person");
+      debuggee.settleFileRequests();
+      yield* settle;
+      expect(asks()).toBe("server");
+      expect(debuggee.sent).toEqual([1]);
+      debuggee.settleFileRequests();
+      yield* settle;
+      expect(debuggee.sent).toEqual([1, 2]);
+      debuggee.release();
+      yield* settle;
+
+      // Input of a server that left meanwhile has nobody to answer to.
+      yield* later(11_000);
+      expect(asks()).toBe("person");
+      debuggee.settleFileRequests();
+      yield* settle;
+      yield* command(host, 3, "Input.dispatchMouseEvent");
+      yield* settle;
+      expect(asks()).toBe("server");
+      expect(debuggee.sent).toEqual([1, 2]);
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      debuggee.settleFileRequests();
+      yield* settle;
+      expect(debuggee.sent).toEqual([1, 2]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("switches the file requests of a page's cross-site frames with its own", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, listen, openFrame, asks, later } = yield* uploadPage(
+        "person",
+        { holdFileRequests: (sessionId) => sessionId === "HUNG" },
+      );
+      // Playwright asks for each new frame's too, and does not know that the person leads.
+      yield* openFrame("FRAME");
+      expect(asks("FRAME")).toBe("person");
+      yield* agentStep(host, true);
+      expect(asks("FRAME")).toBe("server");
+      yield* openFrame("LATER");
+      expect(asks("LATER")).toBe("server");
+      yield* later(1);
+      host.personActed(source);
+      expect([asks(), asks("FRAME"), asks("LATER")]).toEqual(["person", "person", "person"]);
+
+      // One that left is told nothing, and one that never answers holds nothing up for long.
+      debuggee.emit("Target.detachedFromTarget", { sessionId: "FRAME" });
+      yield* openFrame("HUNG");
+      const told = debuggee.fileRequests.length;
+      yield* command(host, 1, "Input.dispatchTouchEvent");
+      yield* settle;
+      expect(debuggee.fileRequests.slice(told).map(([session]) => session)).toEqual([
+        undefined,
+        "LATER",
+        "HUNG",
+      ]);
+      expect(debuggee.sent).toEqual([]);
+      yield* later(1_000);
+      expect(debuggee.sent).toEqual([1]);
+
+      // A server that no longer listens leaves them to this window.
+      yield* listen("LATER", false);
+      expect(asks("LATER")).toBe("person");
+      expect(asks()).toBe("server");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps an agent's page from asking in this window after its server left", () =>
+    Effect.gen(function* () {
+      const { host, source, asks, later } = yield* uploadPage("agent");
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* later(1_000);
+      expect(asks()).toBe("server");
+      host.windowInput(source);
+      expect(asks()).toBe("person");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("credits the agent with a press that waited while the page changed", () =>
     Effect.gen(function* () {
       const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
@@ -2479,10 +2703,10 @@ describe("DesktopBrowserHost", () => {
 
       // The person presses in the page the dialog holds, but the agent's own press shows nothing.
       const pressed = yield* open;
-      host.pressedBehindDialog(source);
+      host.windowInput(source);
       expect(pressed).toEqual([]);
       now.mockReturnValue(performance.now() + 60_000);
-      host.pressedBehindDialog(source);
+      host.windowInput(source);
       expect(pressed).toEqual(["shown"]);
       debuggee.emit("Page.javascriptDialogClosed", { result: true });
 
@@ -2579,7 +2803,7 @@ describe("DesktopBrowserHost", () => {
       const { host, debuggee, source, persons, later, open, answer } = yield* dialogsPage("agent");
       const { answers, id } = yield* open;
       expect(persons).toEqual([]);
-      host.pressedBehindDialog(source);
+      host.windowInput(source);
       yield* settle;
       expect(answers).toEqual(["shown"]);
       expect(persons).toEqual([true]);
@@ -2587,7 +2811,7 @@ describe("DesktopBrowserHost", () => {
       // Neither a viewer who came and went nor a press in the held page leaves it to the agent.
       later(1_000);
       yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
-      host.pressedBehindDialog(source);
+      host.windowInput(source);
       host.personActed(source);
       for (const agent of [{ dialogId: id, viewer: false }, {}]) {
         expect(yield* answer(agent)).toBe("A person answers this dialog.");
@@ -2666,7 +2890,7 @@ describe("DesktopBrowserHost", () => {
       host.pageDialogClosed(source);
       host.attach(key, debuggee.tab);
       yield* listenToPage(host);
-      host.pressedBehindDialog(source);
+      host.windowInput(source);
       expect(answers).toEqual(["shown"]);
     }).pipe(Effect.scoped),
   );
@@ -3114,6 +3338,21 @@ describe("DesktopBrowserHost", () => {
           }),
         }),
       );
+      host.claimGuest(tabs[0]!.tab.webContents, "agent");
+      yield* host.handleCommandLine(
+        encodeJson({
+          type: "cdp",
+          ...key,
+          message: encodeJson({
+            id: 4,
+            method: "Page.setInterceptFileChooserDialog",
+            params: { enabled: true },
+            sessionId: "t3-preview-page",
+          }),
+        }),
+      );
+      expect(yield* Queue.take(events)).toMatchObject({ type: "cdp", ...key });
+      expect(tabs[0]!.fileRequests.at(-1)).toEqual([undefined, true]);
       yield* command(host, 3, "Page.startScreencast");
       tabs[0]!.emit("Runtime.consoleAPICalled", {
         args: Array(2048).fill("x".repeat(40 * 1024)),
@@ -3125,6 +3364,8 @@ describe("DesktopBrowserHost", () => {
       expect({ type, threadId, tabId }).toEqual({ type: "detached", ...key });
       expect(tabs[0]!.resets).toEqual([...RELAY_RESETS, SCREENCAST_RESET]);
       expect(tabs[1]!.resets).toEqual([]);
+      // Nobody here follows who leads the page from now on.
+      expect(tabs[0]!.fileRequests.at(-1)).toEqual([undefined, false]);
       tabs[0]!.settleFocus();
       yield* settle;
       expect(send).not.toHaveBeenCalledWith("Target.setAutoAttach", {
