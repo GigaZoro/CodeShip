@@ -130,6 +130,7 @@ import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import { toSafeThreadAttachmentSegment } from "../attachmentStore.ts";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import { LATER_RUN_ACTIVE_MESSAGE } from "./CheckpointRollbackService.ts";
@@ -138,6 +139,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import * as NetworkRecoveryWorker from "./NetworkRecoveryWorker.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
+import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "./testkit/ProjectionReplay.ts";
@@ -23393,107 +23395,160 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           }),
       );
 
+      const byPerson = { createdBy: "user", creationSource: "web" } as const;
+      /** An idle Auto chat whose first turn ran on the first account with these options. */
+      const startIdleAutoChat = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        options: NonNullable<ModelSelection["options"]>,
+      ) {
+        codexHasRoom = true;
+        codexAlternateHasRoom = true;
+        claudeHasRoom = false;
+        recordedLimits.clear();
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const settings = yield* ServerSettings.ServerSettingsService;
+        const projectId = ProjectId.make(`${threadId}:project`);
+        const shown: ModelSelection = { ...modelSelection, options };
+        const auto = { ...shown, quotaAwareAuto: true };
+        const now = yield* DateTime.now;
+        const runs = orchestrator
+          .getThreadProjection(threadId)
+          .pipe(Effect.map((projection) => projection.runs));
+        const complete = (run: OrchestrationV2Run) =>
+          eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${run.id}:done`),
+                type: "run.updated",
+                threadId,
+                runId: run.id,
+                providerInstanceId: run.providerInstanceId,
+                occurredAt: now,
+                payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+        yield* settings.updateSettings({
+          failoverLimitedThreads: true,
+          autoResumeLimitedThreads: true,
+          providerInstanceFailoverOrder: [
+            modelSelection.instanceId,
+            alternateInstanceId,
+            claudeInstanceId,
+          ],
+          providerInstances: {
+            [modelSelection.instanceId]: { driver, enabled: true },
+            [alternateInstanceId]: { driver, enabled: true },
+            [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+          },
+        });
+        yield* seedProject({
+          projectId,
+          title: "Checkout",
+          workspaceRoot: `${process.cwd()}/src`,
+          defaultModelSelection: null,
+          createdAt: "2026-01-01T00:00:00.000Z",
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          ...byPerson,
+          projectId,
+          title: "Auto route owner",
+          modelSelection: auto,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* Effect.addFinalizer(() =>
+          orchestrator
+            .dispatch({
+              type: "thread.delete",
+              commandId: CommandId.make(`${threadId}:delete`),
+              threadId,
+            })
+            .pipe(Effect.orDie),
+        );
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:first`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:first`),
+          text: "First turn",
+          attachments: [],
+          ...byPerson,
+          modelSelection: shown,
+          requestedModelSelection: auto,
+          autoRoute: { ...autoDecision, selection: shown },
+          dispatchMode: { type: "start_immediately" },
+        });
+        const firstRun = (yield* runs)[0]!;
+        yield* complete(firstRun);
+        return { auto, runs, complete, firstRun };
+      });
+      /** What an agent that leaves plan mode by itself reports when its turn ends. */
+      const reportLeftPlanMode = Effect.fnUntraced(
+        function* (threadId: ThreadId, instanceId: ProviderInstanceId) {
+          const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+          return yield* ingestor.ingestNormalized({
+            providerSessionId: ProviderSessionId.make(`${threadId}:session`),
+            providerInstanceId: instanceId,
+            threadId,
+            event: {
+              type: "thread_model_selection.updated",
+              driver,
+              threadId,
+              instanceId,
+              changes: [{ id: "mode", from: "plan", to: "default" }],
+            },
+          });
+        },
+        Effect.provide(
+          ProviderEventIngestor.layer.pipe(
+            Layer.provide([
+              IdAllocator.layer,
+              Layer.mock(GitVcsDriver.GitVcsDriver)({}),
+              layerTestProviderInstanceRegistry,
+            ]),
+          ),
+        ),
+      );
+      /** A message started, on this selection, by the rule the provider start refuses by. */
+      const assertStartedOn = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        messageId: MessageId,
+        expected: ModelSelection,
+      ) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { thread, runs } = yield* orchestrator.getThreadProjection(threadId);
+        const run = runs.find((candidate) => candidate.userMessageId === messageId)!;
+        assert.equal(run.status, "starting");
+        assert.deepEqual(run.modelSelection, expected);
+        assert.deepEqual(
+          matchingAutoRoute(thread.autoRouteOwnerRunId, run, runs)?.selection,
+          expected,
+        );
+        return run;
+      });
+
       it.effect.each([
         { sent: "while it runs", running: true },
+        { sent: "while it runs and the first account stays full", running: true, staysFull: true },
         { sent: "after it ends" },
-        { sent: "while it runs, before its agent changed mode", running: true, changesMode: true },
-        { sent: "after it ends and its agent changed mode", changesMode: true },
+        { sent: "after it ends and the first account stays full", staysFull: true },
         { sent: "after its account ran out", runsOut: true },
       ])(
-        "starts an Auto message a silent /compact switched accounts before, sent $sent (AB#20440)",
-        ({ sent, running = false, changesMode = false, runsOut = false }) =>
+        "starts the Auto messages after a silent /compact that switched accounts, sent $sent (AB#20440)",
+        ({ sent, running = false, staysFull = false, runsOut = false }) =>
           Effect.gen(function* () {
-            codexHasRoom = true;
-            codexAlternateHasRoom = true;
-            claudeHasRoom = false;
-            recordedLimits.clear();
             const orchestrator = yield* Orchestrator.OrchestratorV2;
-            const eventSink = yield* EventSink.EventSinkV2;
-            const settings = yield* ServerSettings.ServerSettingsService;
             const threadId = ThreadId.make(`silent-compact-owner:${sent.replaceAll(" ", "-")}`);
-            const projectId = ProjectId.make(`${threadId}:project`);
-            const shown = {
-              ...modelSelection,
-              options: [{ id: "reasoningEffort", value: "xhigh" }],
-            };
-            const auto = { ...shown, quotaAwareAuto: true };
-            const byPerson = { createdBy: "user", creationSource: "web" } as const;
-            const now = yield* DateTime.now;
-            const runs = orchestrator
-              .getThreadProjection(threadId)
-              .pipe(Effect.map((projection) => projection.runs));
-            const complete = (run: OrchestrationV2Run) =>
-              eventSink.write({
-                events: [
-                  {
-                    id: EventId.make(`${run.id}:done`),
-                    type: "run.updated",
-                    threadId,
-                    runId: run.id,
-                    providerInstanceId: run.providerInstanceId,
-                    occurredAt: now,
-                    payload: { ...run, status: "completed", startedAt: now, completedAt: now },
-                  },
-                ],
-              });
-            yield* settings.updateSettings({
-              failoverLimitedThreads: true,
-              autoResumeLimitedThreads: true,
-              providerInstanceFailoverOrder: [
-                modelSelection.instanceId,
-                alternateInstanceId,
-                claudeInstanceId,
-              ],
-              providerInstances: {
-                [modelSelection.instanceId]: { driver, enabled: true },
-                [alternateInstanceId]: { driver, enabled: true },
-                [claudeInstanceId]: { driver: claudeDriver, enabled: true },
-              },
-            });
-            yield* seedProject({
-              projectId,
-              title: "Checkout",
-              workspaceRoot: `${process.cwd()}/src`,
-              defaultModelSelection: null,
-              createdAt: "2026-01-01T00:00:00.000Z",
-            });
-            yield* orchestrator.dispatch({
-              type: "thread.create",
-              commandId: CommandId.make(`${threadId}:create`),
-              threadId,
-              ...byPerson,
-              projectId,
-              title: "Silent compact Auto owner",
-              modelSelection: auto,
-              runtimeMode: "full-access",
-              interactionMode: "default",
-              branch: null,
-              worktreePath: process.cwd(),
-            });
-            yield* Effect.addFinalizer(() =>
-              orchestrator
-                .dispatch({
-                  type: "thread.delete",
-                  commandId: CommandId.make(`${threadId}:delete`),
-                  threadId,
-                })
-                .pipe(Effect.orDie),
-            );
-            yield* orchestrator.dispatch({
-              type: "message.dispatch",
-              commandId: CommandId.make(`${threadId}:first`),
-              threadId,
-              messageId: MessageId.make(`${threadId}:first`),
-              text: "First turn",
-              attachments: [],
-              ...byPerson,
-              modelSelection: shown,
-              requestedModelSelection: auto,
-              autoRoute: { ...autoDecision, selection: shown },
-              dispatchMode: { type: "start_immediately" },
-            });
-            const firstRun = (yield* runs)[0]!;
-            yield* complete(firstRun);
+            const { auto, runs, complete, firstRun } = yield* startIdleAutoChat(threadId, [
+              { id: "reasoningEffort", value: "xhigh" },
+            ]);
 
             // The first account has no room when the composer compacts the idle chat.
             codexHasRoom = false;
@@ -23513,69 +23568,64 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             assert.equal(thread.autoRouteOwnerRunId, compaction.id);
             assert.equal((yield* orchestrator.getThreadShell(threadId))?.latestRunId, firstRun.id);
 
-            const expected: ModelSelection = runsOut
-              ? claudeSelection
-              : {
-                  ...modelSelection,
-                  instanceId: alternateInstanceId,
-                  ...(changesMode && !running && { options: [{ id: "mode", value: "default" }] }),
-                };
-            const changeMode = eventSink.write({
-              events: [
-                {
-                  id: EventId.make(`${threadId}:mode-changed`),
-                  type: "thread.model-selection-updated",
-                  threadId,
-                  occurredAt: now,
-                  payload: {
-                    ...thread,
-                    modelSelection: {
-                      ...expected,
-                      options: [{ id: "mode", value: "default" }],
-                      quotaAwareAuto: true,
-                    },
-                  },
-                },
-              ],
-            });
-            if (changesMode && !running) yield* changeMode;
-            codexHasRoom = !runsOut;
+            codexHasRoom = !runsOut && !staysFull;
             codexAlternateHasRoom = !runsOut;
             claudeHasRoom = runsOut;
-            const messageId = MessageId.make(`${threadId}:next`);
-            yield* sendToChat(threadId, {
-              messageId,
-              text: "Continue",
-              modelSelection: auto,
-              dispatchMode: { type: running ? "queue_after_active" : "start_immediately" },
-              ...byPerson,
-            });
-            if (running) {
-              // An agent's own mode change is saved when its turn ends, after the message queued.
-              if (changesMode) yield* changeMode;
-              yield* complete(compaction);
-              yield* orchestrator.resumeQueuedRuns;
-            }
-            if (running && changesMode) {
-              const held = (yield* runs).find((run) => run.userMessageId === messageId)!;
-              assert.equal(held.status, "queued");
-              assert.isTrue(held.queueNeedsAutoRoute);
-              yield* dispatchRouted({
-                type: "queue.resume",
-                commandId: CommandId.make(`${threadId}:resume`),
-                threadId,
-              });
-            }
-            const after = yield* orchestrator.getThreadProjection(threadId);
-            const next = after.runs.find((run) => run.userMessageId === messageId)!;
-            assert.equal(next.status, "starting");
-            assert.deepEqual(next.modelSelection, expected);
-            // The rule the provider start refuses a turn by.
-            assert.deepEqual(
-              matchingAutoRoute(after.thread.autoRouteOwnerRunId, next, after.runs)?.selection,
-              expected,
+            const expected: ModelSelection = runsOut
+              ? claudeSelection
+              : { ...modelSelection, instanceId: alternateInstanceId };
+            const messageIds = ["next", "last"].map((name) =>
+              MessageId.make(`${threadId}:${name}`),
             );
+            const send = (messageId: MessageId) =>
+              sendToChat(threadId, {
+                commandId: CommandId.make(`${messageId}:sent`),
+                messageId,
+                text: "Continue",
+                modelSelection: auto,
+                dispatchMode: { type: running ? "queue_after_active" : "start_immediately" },
+                ...byPerson,
+              });
+            if (running) {
+              yield* Effect.forEach(messageIds, send, { discard: true });
+              yield* complete(compaction);
+            }
+            for (const messageId of messageIds) {
+              if (running) yield* orchestrator.resumeQueuedRuns;
+              else yield* send(messageId);
+              const run = yield* assertStartedOn(threadId, messageId, expected);
+              // Auto saves no mode for a chat like this, so an agent's own change adds nothing.
+              assert.deepEqual(yield* reportLeftPlanMode(threadId, run.providerInstanceId), []);
+              yield* complete(run);
+            }
           }),
+      );
+
+      it.effect("gives an Auto message a new route after its agent left the saved mode", () =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make("auto-agent-left-mode");
+          const { auto, firstRun } = yield* startIdleAutoChat(threadId, [
+            { id: "mode", value: "plan" },
+          ]);
+          const reported = yield* reportLeftPlanMode(threadId, firstRun.providerInstanceId);
+          assert.deepEqual(
+            reported.map((stored) => stored.event.type),
+            ["thread.model-selection-updated"],
+          );
+          const messageId = MessageId.make(`${threadId}:next`);
+          yield* sendToChat(threadId, {
+            messageId,
+            modelSelection: auto,
+            dispatchMode: { type: "start_immediately" },
+            ...byPerson,
+          });
+          // The stubbed router's pick: a new decision, for the mode the agent chose.
+          yield* assertStartedOn(threadId, messageId, {
+            ...modelSelection,
+            instanceId: alternateInstanceId,
+            options: [{ id: "mode", value: "default" }],
+          });
+        }),
       );
 
       it.effect(
