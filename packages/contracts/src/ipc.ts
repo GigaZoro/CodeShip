@@ -666,7 +666,7 @@ export interface DesktopPreviewOpenLinkEvent {
   url: string;
   background: boolean;
   /** The agent led the page to the link, not the person. */
-  agentOpened?: boolean;
+  agentOpened: boolean;
 }
 
 export interface DesktopPreviewFindResultEvent {

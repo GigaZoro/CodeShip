@@ -165,6 +165,8 @@ export function HostedBrowserWebview(props: {
     if (!clientSettingsHydrated || !webview || !config || !bridge) return;
     let disposed = false;
     let recoveryTimeout: ReturnType<typeof setTimeout> | null = null;
+    // Whether the waiting recovery has no other reason than a registration that failed.
+    let recoversRegistration = false;
     let registeredWebContentsId: number | null = null;
     const register = () => {
       const lease = tabLeaseRef.current;
@@ -184,17 +186,23 @@ export function HostedBrowserWebview(props: {
           if (!Number.isInteger(webContentsId) || webContentsId <= 0) return;
           await bridge.registerWebview(runtimeTabId, webContentsId);
           registeredWebContentsId = webContentsId;
+          if (recoversRegistration) cancelRecovery();
           withDesktopTab(runtimeTabId, () => bridge.setShown(runtimeTabId, reportedShown()));
         } catch (error) {
           if (disposed) return;
           console.error("Failed to register the browser tab's webview", error);
           // The desktop loads a guest's first page once it is registered. This guest stays blank
           // and fires no other dom-ready to try again on, so a new one takes its place.
-          if (registeredWebContentsId === null) recoverGuest("wait");
+          if (registeredWebContentsId === null) recoverUnregisteredGuest();
         }
       })();
     };
-    const recoverGuest = (onceExhausted: "stop" | "wait" = "stop") => {
+    const cancelRecovery = () => {
+      if (recoveryTimeout !== null) clearTimeout(recoveryTimeout);
+      recoveryTimeout = null;
+      recoversRegistration = false;
+    };
+    const recoverGuest = (onceExhausted: "stop" | "wait") => {
       if (disposed || recoveryTimeout !== null) return;
       const recovery = planWebviewCrashRecovery(
         crashRecoveryRef.current,
@@ -204,11 +212,19 @@ export function HostedBrowserWebview(props: {
       if (!recovery) return;
       crashRecoveryRef.current = recovery.state;
       recoveryTimeout = setTimeout(() => {
-        recoveryTimeout = null;
+        cancelRecovery();
         if (!disposed) remountCrashedWebview();
       }, recovery.delayMs);
     };
-    const recoverCrashedGuest = () => recoverGuest();
+    const recoverUnregisteredGuest = () => {
+      if (recoveryTimeout === null) recoversRegistration = true;
+      recoverGuest("wait");
+    };
+    const recoverCrashedGuest = () => {
+      // A registration cannot bring back a page that crashed.
+      recoversRegistration = false;
+      recoverGuest("stop");
+    };
     // Guest clicks never reach this document, so replay a pointerdown to dismiss host popups.
     // The guest preload reports each press, since the guest does not always take focus.
     const dismissHostPopups = () => {
@@ -227,7 +243,7 @@ export function HostedBrowserWebview(props: {
       if (changedTabId !== runtimeTabId || registeredWebContentsId === null) return;
       if (state.webContentsId !== null) return;
       registeredWebContentsId = null;
-      recoverGuest();
+      recoverCrashedGuest();
     });
     webview.addEventListener("did-attach", register);
     webview.addEventListener("dom-ready", register);
@@ -237,7 +253,7 @@ export function HostedBrowserWebview(props: {
     register();
     return () => {
       disposed = true;
-      if (recoveryTimeout !== null) clearTimeout(recoveryTimeout);
+      cancelRecovery();
       unsubscribeState();
       webview.removeEventListener("did-attach", register);
       webview.removeEventListener("dom-ready", register);

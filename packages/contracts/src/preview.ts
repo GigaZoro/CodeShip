@@ -76,7 +76,10 @@ export const PreviewSessionSnapshot = Schema.Struct({
   /** The server runs this tab in headless Chromium, so the desktop streams it like other clients. */
   headless: Schema.optional(Schema.Boolean),
   automationOwner: Schema.optional(Schema.String),
-  /** An agent led to the tab, which it may not own: the page with the link can be the person's. */
+  /**
+   * Whether an agent or a person followed the link that opened the tab. Either can do so in the
+   * other's page, so its owner tells only for a tab no link opened.
+   */
   agentOpened: Schema.optional(Schema.Boolean),
   reveal: Schema.optional(Schema.Boolean),
   revealRequest: Schema.optional(Schema.Struct({ id: Schema.String, force: Schema.Boolean })),

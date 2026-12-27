@@ -715,7 +715,8 @@ export const make = Effect.gen(function* () {
             {
               label: t("Reload"),
               click: () => {
-                if (!contents.isDestroyed()) contents.reload();
+                if (contents.isDestroyed()) return;
+                void runPromise(previewManager.reloadGuest(contents).pipe(Effect.ignore));
               },
             },
             { type: "separator" },

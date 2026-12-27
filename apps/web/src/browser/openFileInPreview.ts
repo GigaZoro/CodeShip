@@ -92,7 +92,7 @@ export async function openUrlInPreview<E>(input: {
         ? {}
         : { runtime, zoomFactor: defaults.zoomFactor, colorScheme: defaults.appearance }),
       ...(input.openerTabId === undefined ? {} : { openerTabId: input.openerTabId }),
-      ...(input.agentOpened ? { agentOpened: true } : {}),
+      ...(input.agentOpened === undefined ? {} : { agentOpened: input.agentOpened }),
     },
   });
   return mapAtomCommandResult(result, (snapshot) => {
