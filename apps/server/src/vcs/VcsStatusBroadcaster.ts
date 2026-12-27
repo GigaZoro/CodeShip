@@ -37,7 +37,7 @@ import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import type * as GitVcsDriver from "./GitVcsDriver.ts";
+import * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
 
 const VCS_STATUS_REFRESH_FAILURE_BASE_DELAY = Duration.seconds(30);
@@ -1031,27 +1031,40 @@ export const make = Effect.gen(function* () {
   });
 
   // A request made during a refresh needs a read that starts after it, so overlapping requests
-  // share one follow-up. Keyed by raw cwd because auto-pull policy depends on it.
-  // Missing means idle; null means running with no follow-up queued.
+  // with the same hook policy share one follow-up while incompatible policies stay isolated.
+  // Keyed by raw cwd because auto-pull policy depends on it; missing means idle.
   type SharedRefresh = Deferred.Deferred<VcsRefreshStatusResult, GitManagerServiceError>;
-  const queuedRefreshesRef = yield* Ref.make(new Map<string, SharedRefresh | null>());
+  interface QueuedRefresh {
+    readonly policyKey: string;
+    readonly policy: GitVcsDriver.RepositoryHooksPolicy;
+    readonly deferred: SharedRefresh;
+  }
+  const repositoryHooksPolicyKey = (policy: GitVcsDriver.RepositoryHooksPolicy): string =>
+    policy._tag === "approved-push" ? JSON.stringify([policy._tag, policy.digest]) : policy._tag;
+  const queuedRefreshesRef = yield* Ref.make(new Map<string, ReadonlyArray<QueuedRefresh>>());
 
   const runQueuedRefreshes = Effect.fn("VcsStatusBroadcaster.runQueuedRefreshes")(function* (
     rawCwd: string,
-    first: SharedRefresh,
+    first: QueuedRefresh,
   ) {
-    let next: SharedRefresh | null = first;
-    while (next !== null) {
-      yield* Deferred.into(refreshStatus(rawCwd), next);
+    let next: QueuedRefresh | undefined = first;
+    while (next !== undefined) {
+      yield* Deferred.into(
+        refreshStatus(rawCwd).pipe(
+          Effect.provideService(GitVcsDriver.RepositoryHooks, next.policy),
+        ),
+        next.deferred,
+      );
       next = yield* Ref.modify(queuedRefreshesRef, (queued) => {
-        const followUp = queued.get(rawCwd) ?? null;
+        const pending = queued.get(rawCwd) ?? [];
         const nextQueued = new Map(queued);
-        if (followUp === null) {
+        if (pending.length === 0) {
           nextQueued.delete(rawCwd);
-        } else {
-          nextQueued.set(rawCwd, null);
+          return [undefined, nextQueued] as const;
         }
-        return [followUp, nextQueued] as const;
+        const [head, ...rest] = pending;
+        nextQueued.set(rawCwd, rest);
+        return [head, nextQueued] as const;
       });
     }
   });
@@ -1060,21 +1073,28 @@ export const make = Effect.gen(function* () {
     "VcsStatusBroadcaster.shareQueuedRefreshStatus",
   )(function* (rawCwd, options) {
     if (options?.localOnly) return yield* refreshStatus(rawCwd, options);
+    const policy = yield* GitVcsDriver.RepositoryHooks;
+    const policyKey = repositoryHooksPolicyKey(policy);
     const requested = yield* Deferred.make<VcsRefreshStatusResult, GitManagerServiceError>();
+    const entry: QueuedRefresh = { policyKey, policy, deferred: requested };
     // Registering and forking together keeps an interrupt from leaving an entry with no worker.
     const shared = yield* Effect.uninterruptible(
       Effect.gen(function* () {
         const followUp = yield* Ref.modify(
           queuedRefreshesRef,
-          (queued): readonly [SharedRefresh | undefined, Map<string, SharedRefresh | null>] => {
-            if (!queued.has(rawCwd)) return [undefined, new Map(queued).set(rawCwd, null)];
-            const followUp = queued.get(rawCwd) ?? requested;
-            return [followUp, new Map(queued).set(rawCwd, followUp)];
+          (
+            queued,
+          ): readonly [SharedRefresh | undefined, Map<string, ReadonlyArray<QueuedRefresh>>] => {
+            const pending = queued.get(rawCwd);
+            if (pending === undefined) return [undefined, new Map(queued).set(rawCwd, [])];
+            const existing = pending.find((item) => item.policyKey === policyKey);
+            if (existing !== undefined) return [existing.deferred, queued];
+            return [requested, new Map(queued).set(rawCwd, [...pending, entry])];
           },
         );
         if (followUp !== undefined) return followUp;
         // The broadcaster scope owns the work, so one caller's interrupt does not cancel it for the rest.
-        yield* runQueuedRefreshes(rawCwd, requested).pipe(Effect.forkIn(broadcasterScope));
+        yield* runQueuedRefreshes(rawCwd, entry).pipe(Effect.forkIn(broadcasterScope));
         return requested;
       }),
     );
