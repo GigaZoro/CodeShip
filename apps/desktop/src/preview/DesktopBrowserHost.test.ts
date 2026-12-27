@@ -2638,6 +2638,40 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect.each(["an agent", "someone on another device"] as const)(
+    "takes a page's late word of a press for one that %s sent it, whatever the person did since",
+    (sender) =>
+      Effect.gen(function* () {
+        const { host, debuggee, source, later } = yield* uploadPage("person");
+        expect(host.mayBeRelayed(source)).toBe(false);
+        if (sender === "an agent") {
+          yield* command(host, 3, "Input.dispatchMouseEvent");
+        } else {
+          const viewer = yield* connectViewer(host);
+          yield* settle;
+          debuggee.release();
+          yield* settle;
+          yield* viewer(3, "Input.dispatchMouseEvent", "mousePressed");
+        }
+        yield* settle;
+        expect(debuggee.sent.at(-1)).toBe(3);
+
+        // Reloading takes the page over, yet the busy page still holds the press.
+        yield* later(60_000);
+        host.personActed(source);
+        expect(host.personLedPage(source)).toBe(true);
+        expect(host.mayBeRelayed(source)).toBe(true);
+
+        // Chromium tells of what the press did just after the page answers it.
+        debuggee.release();
+        yield* settle;
+        yield* later(5_000);
+        expect(host.mayBeRelayed(source)).toBe(true);
+        yield* later(1);
+        expect(host.mayBeRelayed(source)).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("types past the app's own field when the page loses focus while the text waits", () =>
     Effect.gen(function* () {
       let slow = false;

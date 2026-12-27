@@ -832,6 +832,7 @@ describe("PreviewManager", () => {
                 claimGuest: () => {},
                 guestOpener: () => undefined,
                 pageInput: () => {},
+                mayBeRelayed: () => false,
                 windowInput: () => {},
                 personActed: () => {},
                 keyRelayed: () => false,

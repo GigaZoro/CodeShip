@@ -327,6 +327,8 @@ export class DesktopBrowserHost extends Context.Service<
     readonly guestOpener: (source: Electron.WebContents) => GuestOpener | undefined;
     /** The page took a press or key, perhaps long after the agent's own input caused it. */
     readonly pageInput: (source: Electron.WebContents) => void;
+    /** Whether a press the page tells of now may be one that a relay sent it, however long ago. */
+    readonly mayBeRelayed: (source: Electron.WebContents) => boolean;
     /** The window took a press or key for the page, as it was made or as the relay sent it. */
     readonly windowInput: (source: Electron.WebContents) => void;
     /** The person used the tab's controls or turned to its window, which no agent does. */
@@ -1537,10 +1539,17 @@ export const make = Effect.gen(function* () {
     actedNow(activity, "personPressedAt");
   };
 
+  // Whoever acted since says nothing of the press: a busy page can hold it that long.
+  const mayBeRelayed = (source: Electron.WebContents) => {
+    const activity = guests.get(source);
+    if (activity === undefined) return false;
+    const { relayedInput, relayedAt, answeredAt } = activity;
+    return relayedInput.size > 0 || lately(Math.max(relayedAt, answeredAt));
+  };
+
   const pageInput = (source: Electron.WebContents) => {
     const activity = guests.get(source);
-    if (activity === undefined || activity.relayedInput.size > 0) return;
-    if (!lately(Math.max(activity.relayedAt, activity.answeredAt))) personPressed(activity);
+    if (activity !== undefined && !mayBeRelayed(source)) personPressed(activity);
   };
 
   const windowInput = (source: Electron.WebContents) => {
@@ -1713,6 +1722,7 @@ export const make = Effect.gen(function* () {
     claimGuest,
     guestOpener: (source) => guests.get(source)?.opener,
     pageInput,
+    mayBeRelayed,
     windowInput,
     personActed,
     pageDialogOpened,

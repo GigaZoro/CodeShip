@@ -1009,68 +1009,102 @@ describe("DesktopWindow", () => {
     }),
   );
 
-  it.effect.each([
-    ["an agent", "agentStep"],
-    ["someone on another device", "viewerActed"],
-  ] as const)("opens no menu here when %s right-clicks in a browser page", ([, type]) =>
-    Effect.gen(function* () {
-      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
-      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-      const main = makeFakeBrowserWindow();
-      const guest = makeFakeBrowserWindow();
-      const popup = makeFakeBrowserWindow();
-      const createCount = yield* Ref.make(0);
-      const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
-      const menus: Array<ElectronMenu.ElectronMenuTemplateInput> = [];
-      const browserHost = yield* DesktopBrowserHost.make;
-      const page = guest.window.webContents;
-      const key = { threadId: "thread-1", tabId: "tab-1" };
-      browserHost.claimGuest(page, "person", key);
-      browserHost.claimGuest(popup.window.webContents, "agent");
-      browserHost.attach(key, {
-        webContents: page,
-        debugger: {
-          on: vi.fn(),
-          off: vi.fn(),
-          sendCommand: () => Promise.resolve({}),
-        } as never,
-      });
+  it.effect.each(["an agent", "someone on another device"] as const)(
+    "opens no menu here when %s right-clicks in a browser page, however late the page takes it",
+    (sender) =>
+      Effect.gen(function* () {
+        const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+        const main = makeFakeBrowserWindow();
+        const guest = makeFakeBrowserWindow();
+        const popup = makeFakeBrowserWindow();
+        const createCount = yield* Ref.make(0);
+        const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
+        const menus: Array<ElectronMenu.ElectronMenuTemplateInput> = [];
+        const browserHost = yield* DesktopBrowserHost.make;
+        const page = guest.window.webContents;
+        const key = { threadId: "thread-1", tabId: "tab-1" };
+        const pressed = Promise.withResolvers<void>();
+        const answer = Promise.withResolvers<unknown>();
+        browserHost.claimGuest(page, "person", key);
+        browserHost.claimGuest(popup.window.webContents, "agent");
+        browserHost.attach(key, {
+          webContents: page,
+          debugger: {
+            on: vi.fn(),
+            off: vi.fn(),
+            sendCommand: (method: string) => {
+              if (method !== "Input.dispatchMouseEvent") {
+                return Promise.resolve({ targetInfo: { targetId: "GUEST" } });
+              }
+              pressed.resolve();
+              return answer.promise;
+            },
+          } as never,
+        });
+        const send = (message: Record<string, unknown>) =>
+          browserHost.handleCommandLine(
+            encodeJson({ type: "cdp", ...key, message: encodeJson(message) }),
+          );
+        const opened = () => ({
+          menus: menus.length,
+          focused: [guest, popup].map(
+            ({ window }) => vi.mocked(window.webContents.focus).mock.calls.length,
+          ),
+        });
 
-      yield* Effect.gen(function* () {
-        const desktopWindow = yield* DesktopWindow.DesktopWindow;
-        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
-        main.webContentsListeners.get("did-attach-webview")?.({}, page);
-        guest.webContentsListeners.get("did-create-window")?.(popup.window);
+        yield* Effect.gen(function* () {
+          const desktopWindow = yield* DesktopWindow.DesktopWindow;
+          yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+          main.webContentsListeners.get("did-attach-webview")?.({}, page);
+          guest.webContentsListeners.get("did-create-window")?.(popup.window);
 
-        yield* browserHost.handleCommandLine(
-          encodeJson({ type, ...key, ...(type === "agentStep" ? { active: true } : {}) }),
+          let sessionId = "t3-preview-page";
+          if (sender !== "an agent") {
+            sessionId = "t3-preview-page-1";
+            yield* send({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
+            yield* send({ id: 2, method: "Page.startScreencast", sessionId });
+          }
+          yield* send({
+            id: 3,
+            method: "Input.dispatchMouseEvent",
+            params: { type: "mousePressed", x: 1, y: 1, button: "right", clickCount: 1 },
+            sessionId,
+          });
+          yield* Effect.promise(() => pressed.promise);
+          assert.equal(rightClick(guest).preventDefault.mock.calls.length, 1);
+          assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
+
+          // The page is still busy with that press when the person reloads it.
+          now.mockReturnValue(1_060_000);
+          browserHost.personActed(page);
+          rightClick(guest);
+          answer.resolve({});
+          // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
+          yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+          rightClick(guest);
+          assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
+
+          // No relay reaches a pop-up, so a right-click there is the person's.
+          rightClick(popup);
+          assert.deepEqual(opened(), { menus: 1, focused: [0, 1] });
+
+          now.mockReturnValue(1_065_001);
+          browserHost.windowInput(page);
+          rightClick(guest);
+          assert.deepEqual(opened(), { menus: 2, focused: [1, 1] });
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              window: main.window,
+              createCount,
+              mainWindow,
+              browserHost,
+              onPopupTemplate: (menu) => Effect.sync(() => void menus.push(menu)),
+            }),
+          ),
         );
-        for (const quiet of [guest, popup]) {
-          const event = rightClick(quiet);
-          assert.equal(event.preventDefault.mock.calls.length, 1);
-          assert.equal(vi.mocked(quiet.window.webContents.focus).mock.calls.length, 0);
-        }
-        assert.deepEqual(menus, []);
-
-        now.mockReturnValue(1_010_000);
-        for (const [index, turnedTo] of [guest, popup].entries()) {
-          browserHost.personActed(turnedTo.window.webContents);
-          rightClick(turnedTo);
-          assert.equal(vi.mocked(turnedTo.window.webContents.focus).mock.calls.length, 1);
-          assert.equal(menus.length, index + 1);
-        }
-      }).pipe(
-        Effect.provide(
-          layerTest({
-            window: main.window,
-            createCount,
-            mainWindow,
-            browserHost,
-            onPopupTemplate: (menu) => Effect.sync(() => void menus.push(menu)),
-          }),
-        ),
-      );
-    }).pipe(Effect.scoped),
+      }).pipe(Effect.scoped),
   );
 
   it.effect("recreates main for Settings when only an unregistered popup survives", () =>
