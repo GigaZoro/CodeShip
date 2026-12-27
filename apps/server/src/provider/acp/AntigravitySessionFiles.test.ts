@@ -7,6 +7,7 @@ import { expect, it } from "@effect/vitest";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
 import * as TestClock from "effect/testing/TestClock";
@@ -297,6 +298,7 @@ it.layer(NodeServices.layer)("closeAntigravitySessionDatabases", (it) => {
       }),
     );
     yield* fs.remove(`${base}.live`);
+    yield* fs.utimes(`${base}.db`, writtenAt, writtenAt);
     yield* fs.utimes(`${base}.db-wal`, writtenAt, writtenAt);
   });
   const readSteps = (databasePath: string) =>
@@ -327,6 +329,8 @@ it.layer(NodeServices.layer)("closeAntigravitySessionDatabases", (it) => {
 
       expect(yield* fs.exists(`${ended}.db-wal`)).toBe(false);
       expect(yield* readSteps(`${ended}.db`)).toEqual([{ text: "kept" }]);
+      // Usage without a date of its own counts on the day the file was last written.
+      expect((yield* fs.stat(`${ended}.db`)).mtime).toEqual(Option.some(new Date(0)));
       expect(yield* fs.exists(`${recent}.db-wal`)).toBe(true);
       expect(yield* fs.readFileString(`${broken}.db`)).toBe("not a database");
     }),
