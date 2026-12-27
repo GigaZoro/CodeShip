@@ -154,6 +154,7 @@ import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import { reviewTargetRefusal } from "./reviewRecord.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { NetworkProbe } from "./NetworkProbe.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { loadAbortToolNodes } from "./RunAbort.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
@@ -901,6 +902,7 @@ export const layer: Layer.Layer<
     const runtimePolicy = yield* RuntimePolicy.RuntimePolicyV2;
     const mcpSessions = yield* Effect.serviceOption(McpProviderSessions);
     const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
+    const networkProbe = yield* NetworkProbe;
     const instances = yield* Effect.serviceOption(ProviderInstanceRegistry);
     const manualProof = Effect.fn("ProviderTurnStartService.manualProof")(function* (
       run: OrchestrationV2Run,
@@ -5385,6 +5387,8 @@ export const layer: Layer.Layer<
                               registry: providerRegistry.value,
                             }),
                           ),
+                          // The adapter runs this check, so its own context would supply the default probe.
+                          Effect.provideService(NetworkProbe, networkProbe),
                         )
                     ).pipe(
                       Effect.mapError((cause) =>
