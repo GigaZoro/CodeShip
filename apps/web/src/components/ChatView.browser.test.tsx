@@ -48,6 +48,7 @@ import { usePromptStashStore } from "~/promptStashStore";
 import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { useEnvironmentSpeechInput } from "~/speech/useEnvironmentSpeechInput";
 import { environmentThreadDetails } from "~/state/threads";
 import { startThreadOutboxDelivery } from "~/threadOutboxDelivery";
 import { THREAD_OUTBOX_STORAGE_KEY, useThreadOutboxStore } from "~/threadOutboxStore";
@@ -145,6 +146,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
 
 // Null runs the real compression; a test sets it to hold an image in preparation.
 const compression = vi.hoisted(() => ({ gate: null as Promise<void> | null }));
+vi.mock("~/speech/useEnvironmentSpeechInput", { spy: true });
 vi.mock(import("~/lib/imageCompression"), async (original) => {
   const actual = await original();
   return {
@@ -1279,6 +1281,44 @@ it("a message written offline after /clear starts the fresh session, also after 
   await expect
     .element(page.getByText("Your next message starts a fresh session"))
     .not.toBeInTheDocument();
+});
+
+it("a dictation that ends in another chat waits offline and leaves that chat's text sendable", async () => {
+  await page.viewport(1400, 900);
+  const thread = threadWithHistory("offline-dictation", 1);
+  const other = threadWithHistory("offline-other", 1);
+  const actual = await vi.importActual<typeof import("~/speech/useEnvironmentSpeechInput")>(
+    "~/speech/useEnvironmentSpeechInput",
+  );
+  const spoken = Promise.withResolvers<(text: string) => void>();
+  using _dictation = vi.mocked(useEnvironmentSpeechInput).mockImplementation((input) => ({
+    ...actual.useEnvironmentSpeechInput(input),
+    ...(input.ownerKey.includes(thread.id) && {
+      blocksSubmission: true,
+      submitAfterDictation: spoken.resolve,
+    }),
+  }));
+  using _environment = installFakeEnvironment([thread, other]);
+  await using app = await openSendTest(thread.id);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const queue = page.getByRole("button", { name: "Queue until Render scenarios reconnects" });
+
+  using _outage = await loseConnection();
+  await userEvent.click(queue);
+  const finishDictation = await spoken.promise;
+  await act(() =>
+    app.router.navigate({
+      to: "/$environmentId/$threadId",
+      params: { environmentId: ENVIRONMENT_ID, threadId: other.id },
+    }),
+  );
+  const editor = page.getByRole("textbox", { name: `Message ${other.title}`, exact: true });
+  await replaceDraft(editor, "Typed words");
+  await act(() => finishDictation("Spoken words"));
+  expect(waitingOffline(thread.id)).toEqual(["Spoken words"]);
+
+  await userEvent.click(queue);
+  expect(waitingOffline(other.id)).toEqual(["Typed words"]);
 });
 
 it("draws the sync line below an approval that has no row of its own", async () => {

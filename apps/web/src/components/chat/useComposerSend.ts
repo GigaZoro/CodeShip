@@ -589,9 +589,12 @@ export function useComposerSend(input: ComposerSendInput) {
         return;
       }
       if (freshArm !== undefined) disarmFreshSession(routeThreadKey, freshArm);
-      promptRef.current = "";
       setComposerDraftPrompt(composerDraftTarget, "");
-      composerRef.current?.resetCursorState();
+      // A dictation can end after the user opened another thread, whose text stays.
+      if (isCurrentRouteThread()) {
+        promptRef.current = "";
+        composerRef.current?.resetCursorState();
+      }
       return;
     }
     // A command that needs no machine goes on to its own branch below.
