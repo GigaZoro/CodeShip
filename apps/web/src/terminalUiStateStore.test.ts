@@ -2,12 +2,12 @@ import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environ
 import { ThreadId } from "@t3tools/contracts";
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
+import { useRightPanelStore } from "./rightPanelStore";
 import {
   migratePersistedTerminalUiStateStoreState,
   selectThreadTerminalUiState,
   useTerminalUiStateStore,
 } from "./terminalUiStateStore";
-import { DEFAULT_THREAD_TERMINAL_ID } from "./types";
 
 const THREAD_ID = ThreadId.make("thread-1");
 const THREAD_REF = scopeThreadRef("environment-a" as never, THREAD_ID);
@@ -21,6 +21,7 @@ const layout = () =>
 describe("terminalUiStateStore actions", () => {
   beforeEach(() => {
     useTerminalUiStateStore.persist.clearStorage();
+    useRightPanelStore.setState({ byThreadKey: {} });
     useTerminalUiStateStore.setState({
       terminalUiStateByThreadKey: {},
       serverObservationsByThreadKey: {},
@@ -52,6 +53,19 @@ describe("terminalUiStateStore actions", () => {
         terminalIds: ["terminal-2", "terminal-3", "terminal-4", "terminal-5"],
       },
     ]);
+  });
+
+  it("opens an empty drawer without taking a terminal the right panel shows", () => {
+    const store = useTerminalUiStateStore.getState();
+    useRightPanelStore.getState().openTerminal(THREAD_REF, "term-1");
+    store.setTerminalOpen(THREAD_REF, true);
+
+    expect(layout()).toMatchObject({ terminalOpen: true, terminalIds: [] });
+
+    store.setTerminalOpen(THREAD_REF, false);
+    expect(
+      useTerminalUiStateStore.getState().terminalUiStateByThreadKey[scopedThreadKey(THREAD_REF)],
+    ).toBeUndefined();
   });
 
   it("keeps state isolated per environment when raw thread ids collide", () => {
@@ -146,14 +160,14 @@ describe("terminalUiStateStore actions", () => {
   });
 
   it.each([
-    ["terminal-3", "terminal-3", DEFAULT_THREAD_TERMINAL_ID],
-    [DEFAULT_THREAD_TERMINAL_ID, DEFAULT_THREAD_TERMINAL_ID, "terminal-3"],
-    ["terminal-3", DEFAULT_THREAD_TERMINAL_ID, "terminal-3"],
+    ["terminal-3", "terminal-3", "term-1"],
+    ["term-1", "term-1", "terminal-3"],
+    ["terminal-3", "term-1", "terminal-3"],
   ])("keeps the split's tab when %s is active and %s closes", (activeId, closedId, nextId) => {
     const store = useTerminalUiStateStore.getState();
-    store.setTerminalOpen(THREAD_REF, true);
+    store.newTerminal(THREAD_REF, "term-1");
     store.newTerminal(THREAD_REF, "terminal-2");
-    store.setActiveTerminal(THREAD_REF, DEFAULT_THREAD_TERMINAL_ID);
+    store.setActiveTerminal(THREAD_REF, "term-1");
     store.splitTerminal(THREAD_REF, "terminal-3");
     store.setActiveTerminal(THREAD_REF, activeId);
     store.closeTerminal(THREAD_REF, closedId);
@@ -163,7 +177,7 @@ describe("terminalUiStateStore actions", () => {
       THREAD_REF,
     );
     expect(terminalUiState.activeTerminalId).toBe(nextId);
-    expect(terminalUiState.activeTerminalGroupId).toBe(`group-${DEFAULT_THREAD_TERMINAL_ID}`);
+    expect(terminalUiState.activeTerminalGroupId).toBe("group-term-1");
   });
 
   it("does not import a closed panel terminal from stale metadata", () => {
@@ -191,7 +205,7 @@ describe("terminalUiStateStore actions", () => {
 
   it("drops terminals the server stops reporting but keeps ones it has not reported yet", () => {
     const store = useTerminalUiStateStore.getState();
-    store.setTerminalOpen(THREAD_REF, true);
+    store.newTerminal(THREAD_REF, "term-1");
     store.newTerminal(THREAD_REF, "term-2");
     store.newTerminal(THREAD_REF, "term-3");
     const terminalIds = () =>
@@ -200,37 +214,37 @@ describe("terminalUiStateStore actions", () => {
         THREAD_REF,
       ).terminalIds;
 
-    store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID, "term-2"]);
-    expect(terminalIds()).toEqual([DEFAULT_THREAD_TERMINAL_ID, "term-2", "term-3"]);
+    store.reconcileTerminalIds(THREAD_REF, ["term-1", "term-2"]);
+    expect(terminalIds()).toEqual(["term-1", "term-2", "term-3"]);
 
-    store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID]);
-    expect(terminalIds()).toEqual([DEFAULT_THREAD_TERMINAL_ID, "term-3"]);
+    store.reconcileTerminalIds(THREAD_REF, ["term-1"]);
+    expect(terminalIds()).toEqual(["term-1", "term-3"]);
   });
 
   it("preserves a vertical split while the terminals reattach to a restarted server", () => {
     const store = useTerminalUiStateStore.getState();
     const firstSnapshot = "manager-1";
     const restartSnapshot = "manager-2";
-    store.setTerminalOpen(THREAD_REF, true);
+    store.newTerminal(THREAD_REF, "term-1");
     store.splitTerminalVertical(THREAD_REF, "split");
     const beforeRestart = layout();
 
-    store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID, "split"], firstSnapshot);
+    store.reconcileTerminalIds(THREAD_REF, ["term-1", "split"], firstSnapshot);
     store.reconcileTerminalIds(THREAD_REF, [], restartSnapshot);
     expect(layout()).toEqual(beforeRestart);
 
-    store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID], restartSnapshot);
-    store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID, "split"], restartSnapshot);
+    store.reconcileTerminalIds(THREAD_REF, ["term-1"], restartSnapshot);
+    store.reconcileTerminalIds(THREAD_REF, ["term-1", "split"], restartSnapshot);
     expect(layout()).toEqual(beforeRestart);
 
-    store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID], restartSnapshot);
-    expect(layout().terminalIds).toEqual([DEFAULT_THREAD_TERMINAL_ID]);
+    store.reconcileTerminalIds(THREAD_REF, ["term-1"], restartSnapshot);
+    expect(layout().terminalIds).toEqual(["term-1"]);
   });
 
   it("drops a background terminal that closed before the drawer reloaded", async () => {
     const store = useTerminalUiStateStore.getState();
-    store.setTerminalOpen(THREAD_REF, true);
-    store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID, "old"], "manager-1");
+    store.newTerminal(THREAD_REF, "term-1");
+    store.reconcileTerminalIds(THREAD_REF, ["term-1", "old"], "manager-1");
     const { name, storage } = useTerminalUiStateStore.persist.getOptions();
     if (!name || !storage) throw new Error("Terminal layout storage is unavailable");
     const saved = await storage.getItem(name);
@@ -239,9 +253,9 @@ describe("terminalUiStateStore actions", () => {
     await storage.setItem(name, saved);
     await useTerminalUiStateStore.persist.rehydrate();
 
-    store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID, "new"], "manager-1");
+    store.reconcileTerminalIds(THREAD_REF, ["term-1", "new"], "manager-1");
 
-    expect(layout().terminalIds).toEqual([DEFAULT_THREAD_TERMINAL_ID, "new"]);
+    expect(layout().terminalIds).toEqual(["term-1", "new"]);
   });
 
   it.each([
@@ -249,18 +263,18 @@ describe("terminalUiStateStore actions", () => {
     ["sees the closing terminal once more before it unmounts", true],
   ])("keeps a reopened terminal when the drawer %s", (_case, staleReconcile) => {
     const store = useTerminalUiStateStore.getState();
-    store.setTerminalOpen(THREAD_REF, true);
-    store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID], "manager-1");
-    store.closeTerminal(THREAD_REF, DEFAULT_THREAD_TERMINAL_ID);
+    store.newTerminal(THREAD_REF, "term-1");
+    store.reconcileTerminalIds(THREAD_REF, ["term-1"], "manager-1");
+    store.closeTerminal(THREAD_REF, "term-1");
     if (staleReconcile) {
-      store.reconcileTerminalIds(THREAD_REF, [DEFAULT_THREAD_TERMINAL_ID], "manager-1");
+      store.reconcileTerminalIds(THREAD_REF, ["term-1"], "manager-1");
     }
     // The drawer is gone now, so nothing reconciles the server dropping the terminal.
-    store.ensureTerminal(THREAD_REF, DEFAULT_THREAD_TERMINAL_ID, { open: true });
+    store.ensureTerminal(THREAD_REF, "term-1", { open: true });
     store.reconcileTerminalIds(THREAD_REF, [], "manager-1");
 
     expect(layout().terminalOpen).toBe(true);
-    expect(layout().terminalIds).toEqual([DEFAULT_THREAD_TERMINAL_ID]);
+    expect(layout().terminalIds).toEqual(["term-1"]);
   });
 
   it("keeps the surviving pane active when another client closes its split sibling", () => {
