@@ -30,8 +30,8 @@ import {
 const encodeEvent = Schema.encodeSync(Schema.fromJsonString(DesktopBrowserEvent));
 const decodeCommand = Schema.decodeUnknownOption(Schema.fromJsonString(DesktopBrowserCommand));
 const lineEncoder = new TextEncoder();
-/** Relayed commands that act on the page. */
-const AGENT_INPUT_METHOD = /^(?:Input\.|Page\.navigate$|Runtime\.(?:evaluate|callFunctionOn)$)/;
+/** Relayed commands that use the page, if only to read it. */
+const PAGE_USE_METHOD = /^(?:Input\.|Page\.navigate$|Runtime\.(?:evaluate|callFunctionOn)$)/;
 const AGENT_INPUT_WINDOW_MS = 5_000;
 /** Presses, each of which can take the guest's native focus. */
 const POINTER_PRESS = new Set<unknown>(["mousePressed", "touchStart"]);
@@ -81,6 +81,7 @@ export interface PageDialog {
 /** One relayed command, by who sent it. */
 interface RelayedCommand {
   readonly fromAgent: boolean;
+  readonly params: Record<string, unknown>;
   /** Credits its sender with acting in the page now. */
   readonly acted: () => void;
 }
@@ -93,15 +94,17 @@ interface GuestActivity {
    * Emptied once someone else takes over, whose lead an older command's answer must not end.
    */
   readonly relayedInput: Set<RelayedCommand>;
+  /** Whether a step of the agent's runs that nobody took the page over from. */
+  agentStep: boolean;
   /** Whether an agent's press, not a person's, gave the guest the focus it has. */
   agentFocused: boolean;
   /** The page's open dialog, while it waits for the agent's answer. */
   dialog: PageDialog | null;
-  /** When a relay last acted in the page, for the agent or a viewer. */
+  /** When a relay last gave the page input, for the agent or a viewer. */
   relayedAt: number;
   /** When the agent last acted in the page. */
   agentActedAt: number;
-  /** When a person last pressed something through a viewer. */
+  /** When a person last acted in the page through a viewer. */
   viewerPressedAt: number;
   /** When the person at this window last pressed something in the page. */
   personPressedAt: number;
@@ -257,6 +260,11 @@ export class DesktopBrowserHost extends Context.Service<
     readonly pageInput: (source: Electron.WebContents) => void;
     /** The person used the tab's controls or turned to its window, which no agent does. */
     readonly personActed: (source: Electron.WebContents) => void;
+    /** Whether the page's window got this key or mouse button from the relay, not from the person. */
+    readonly pressRelayed: (
+      source: Electron.WebContents,
+      press: { readonly key: string } | { readonly button: string },
+    ) => boolean;
     /** Shows a page's dialog to the person, leaves it for the agent, or answers it. */
     readonly pageDialogOpened: (source: Electron.WebContents, dialog: PageDialog) => void;
     readonly pageDialogClosed: (source: Electron.WebContents) => void;
@@ -307,6 +315,7 @@ export const make = Effect.gen(function* () {
     const activity: GuestActivity = {
       opener: "person",
       relayedInput: new Set(),
+      agentStep: false,
       agentFocused: false,
       dialog: null,
       relayedAt: Number.NEGATIVE_INFINITY,
@@ -323,6 +332,10 @@ export const make = Effect.gen(function* () {
     const dialog = activity?.dialog;
     if (activity) activity.dialog = null;
     return dialog;
+  };
+  const takeOver = (activity: GuestActivity) => {
+    activity.relayedInput.clear();
+    activity.agentStep = false;
   };
   /** Threads whose agent turn runs, by the server's account. */
   const agentTurns = new Set<string>();
@@ -689,6 +702,8 @@ export const make = Effect.gen(function* () {
     tab.downloadDirectory = null;
     tab.pendingDownloadGuid = null;
     tab.agentUsed = false;
+    // Whoever would say that the step ended is gone.
+    activityOf(tab.debuggee.webContents).agentStep = false;
     // Nobody is left to answer it, and the page would wait forever.
     tab.dialogReported = false;
     takeDialog(tab.debuggee.webContents)?.dismiss();
@@ -761,8 +776,7 @@ export const make = Effect.gen(function* () {
         if (fromAgent && POINTER_PRESS.has(params["type"]) && !webContents.focusedFrame) {
           activity.agentFocused = true;
         }
-        // A busy page handles input long after it was sent. A script may only be watching the
-        // page, so its end says nothing.
+        // A busy page handles input long after it was sent.
         if (method.startsWith("Input.")) activity.relayedInput.add(relayed);
         acted();
       };
@@ -816,11 +830,10 @@ export const make = Effect.gen(function* () {
             }
           }
           if (annotated(method)) return Promise.reject(new Error(t(ANNOTATING_MESSAGE)));
-          // A person's input through a viewer, or Playwright's own housekeeping, is not the agent's.
-          const acts = AGENT_INPUT_METHOD.test(method);
+          // Scripts and navigations are the server's own too: `agentStep` tells which are the agent's.
+          const acts = method.startsWith("Input.");
           const fromAgent = owner === undefined || !streamingOwners.has(owner);
-          const viewerPress =
-            !fromAgent && method.startsWith("Input.") && !POINTER_TRAVEL.has(params["type"]);
+          const viewerPress = !fromAgent && acts && !POINTER_TRAVEL.has(params["type"]);
           const acted = () => {
             if (!acts) return;
             const now = performance.now();
@@ -828,8 +841,8 @@ export const make = Effect.gen(function* () {
             if (fromAgent) activity.agentActedAt = now;
             else if (viewerPress) activity.viewerPressedAt = now;
           };
-          if (acts && fromAgent) tab.agentUsed = true;
-          if (viewerPress) activity.relayedInput.clear();
+          if (fromAgent && PAGE_USE_METHOD.test(method)) tab.agentUsed = true;
+          if (viewerPress) takeOver(activity);
           acted();
           // Waits for focus emulation; insertText and other non-CDP input would not queue behind it.
           const forward = (current?: () => boolean) => {
@@ -838,7 +851,7 @@ export const make = Effect.gen(function* () {
             const sendUnlessStale = () =>
               stale()
                 ? Promise.reject(new Error("The page this screenshot was for has moved on."))
-                : send(method, params, sessionId, { fromAgent, acted });
+                : send(method, params, sessionId, { fromAgent, params, acted });
             const run = () =>
               current === undefined || stale()
                 ? sendUnlessStale()
@@ -1148,6 +1161,19 @@ export const make = Effect.gen(function* () {
         dropRelay(tab);
         return;
       }
+      if (command.value.type === "agentStep") {
+        const activity = activityOf(tab.debuggee.webContents);
+        // The end of a step someone took over from gives the agent nothing.
+        if (command.value.active || activity.agentStep) activity.agentActedAt = performance.now();
+        activity.agentStep = command.value.active;
+        return;
+      }
+      if (command.value.type === "viewerActed") {
+        const activity = activityOf(tab.debuggee.webContents);
+        takeOver(activity);
+        activity.viewerPressedAt = performance.now();
+        return;
+      }
       relayFor(tab).receive(command.value.message);
     });
 
@@ -1158,16 +1184,15 @@ export const make = Effect.gen(function* () {
   const personPressed = (activity: GuestActivity) => {
     activity.personPressedAt = performance.now();
     activity.agentFocused = false;
-    activity.relayedInput.clear();
+    takeOver(activity);
   };
 
-  const relayedLately = ({ relayedAt }: GuestActivity) =>
-    performance.now() - relayedAt <= AGENT_INPUT_WINDOW_MS;
+  const lately = (at: number) => performance.now() - at <= AGENT_INPUT_WINDOW_MS;
 
   const pageInput = (source: Electron.WebContents) => {
     const activity = guests.get(source);
     if (activity === undefined || activity.relayedInput.size > 0) return;
-    if (!relayedLately(activity)) personPressed(activity);
+    if (!lately(activity.relayedAt)) personPressed(activity);
   };
 
   const personActed = (source: Electron.WebContents) => {
@@ -1176,20 +1201,36 @@ export const make = Effect.gen(function* () {
     takeDialog(source)?.dismiss();
   };
 
+  // The window hears of a press while the relay still waits for its answer.
+  const pressRelayed = (
+    source: Electron.WebContents,
+    press: { readonly key: string } | { readonly button: string },
+  ) =>
+    [...(guests.get(source)?.relayedInput ?? [])].some(({ params }) =>
+      "key" in press
+        ? String(params["key"]).toLowerCase() === press.key.toLowerCase()
+        : params["button"] === press.button,
+    );
+
   const humanStartedDownload = (source: Electron.WebContents) => {
     const activity = guests.get(source);
     if (activity === undefined) return false;
-    if (activity.personPressedAt > activity.relayedAt) return true;
+    const { relayedAt, agentActedAt, viewerPressedAt } = activity;
+    const actedElsewhereAt = Math.max(relayedAt, agentActedAt, viewerPressedAt);
+    if (activity.personPressedAt > actedElsewhereAt) return true;
     // A script the agent left running in its tab can start a download minutes after its last command.
     return (
-      activity.opener === "person" && activity.relayedInput.size === 0 && !relayedLately(activity)
+      activity.opener === "person" &&
+      activity.relayedInput.size === 0 &&
+      !activity.agentStep &&
+      !lately(actedElsewhereAt)
     );
   };
 
   const agentLedPage = (source: Electron.WebContents) => {
     const activity = guests.get(source);
     if (activity === undefined) return false;
-    const { opener, agentActedAt, viewerPressedAt, personPressedAt } = activity;
+    const { opener, agentStep, agentActedAt, viewerPressedAt, personPressedAt } = activity;
     const personAt = Math.max(viewerPressedAt, personPressedAt);
     // As with downloads, a script left running in the agent's tab acts for the agent.
     if (opener === "agent") return agentActedAt >= personAt;
@@ -1197,7 +1238,7 @@ export const make = Effect.gen(function* () {
     if ([...activity.relayedInput].some(({ fromAgent }) => fromAgent)) return true;
     // A person working in their own page leads it, whatever the agent did there moments ago.
     const personsFocus = source.focusedFrame && !activity.agentFocused;
-    return !personsFocus && performance.now() - agentActedAt <= AGENT_INPUT_WINDOW_MS;
+    return !personsFocus && (agentStep || lately(agentActedAt));
   };
 
   const pageDialogOpened = (source: Electron.WebContents, dialog: PageDialog) => {
@@ -1218,7 +1259,7 @@ export const make = Effect.gen(function* () {
   const pressedBehindDialog = (source: Electron.WebContents) => {
     const activity = guests.get(source);
     // The press can be the agent's own, sent just before the dialog opened.
-    if (!activity?.dialog || relayedLately(activity)) return;
+    if (!activity?.dialog || lately(activity.relayedAt)) return;
     personPressed(activity);
     takeDialog(source)?.show();
   };
@@ -1296,6 +1337,7 @@ export const make = Effect.gen(function* () {
     pageDialogOpened,
     pageDialogClosed: (source) => void takeDialog(source),
     pressedBehindDialog,
+    pressRelayed,
     humanStartedDownload,
     keepRendering,
     agentLedPage,

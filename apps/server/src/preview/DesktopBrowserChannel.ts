@@ -72,6 +72,10 @@ export class DesktopBrowserChannel extends Context.Service<
     ) => Effect.Effect<void>;
     /** Never fails. A failed write means a broken channel; the next backend starts with no turns. */
     readonly turn: (threadId: string, active: boolean) => Effect.Effect<void>;
+    /** An agent's step on the page starts or ends; every other use of the page is the server's own. */
+    readonly agentStep: (key: DesktopTabKey, active: boolean) => Effect.Effect<void>;
+    /** A person at a streamed viewer leaves the page or changes it without an input event. */
+    readonly viewerActed: (key: DesktopTabKey) => Effect.Effect<void>;
   }
 >()("t3/preview/DesktopBrowserChannel") {}
 
@@ -100,6 +104,12 @@ const noDesktop = DesktopBrowserChannel.of({
     return Effect.void;
   }),
   pointer: Effect.fn("DesktopBrowserChannel.pointer")(function () {
+    return Effect.void;
+  }),
+  agentStep: Effect.fn("DesktopBrowserChannel.agentStep")(function () {
+    return Effect.void;
+  }),
+  viewerActed: Effect.fn("DesktopBrowserChannel.viewerActed")(function () {
     return Effect.void;
   }),
   isShown: () => false,
@@ -330,6 +340,12 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     }),
     pointer: Effect.fn("DesktopBrowserChannel.pointer")(function (key, pointer) {
       return command({ type: "pointer", ...key, ...pointer });
+    }),
+    agentStep: Effect.fn("DesktopBrowserChannel.agentStep")(function (key, active) {
+      return command({ type: "agentStep", ...key, active });
+    }),
+    viewerActed: Effect.fn("DesktopBrowserChannel.viewerActed")(function (key) {
+      return command({ type: "viewerActed", ...key });
     }),
   });
 });

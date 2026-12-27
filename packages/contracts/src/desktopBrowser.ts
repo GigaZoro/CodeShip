@@ -55,5 +55,12 @@ export const DesktopBrowserCommand = Schema.Union([
   }),
   /** Whether the server waits for this tab to attach, so the desktop keeps its window rendering. */
   Schema.Struct({ type: Schema.Literal("awaiting"), ...TabKey, active: Schema.Boolean }),
+  /**
+   * Whether an agent's step that can change the page runs. The relayed commands do not say: the
+   * server reads the page's title and size with the same ones, whoever uses the page.
+   */
+  Schema.Struct({ type: Schema.Literal("agentStep"), ...TabKey, active: Schema.Boolean }),
+  /** A person at a viewer acts on the page, other than by input: the server does it for them. */
+  Schema.Struct({ type: Schema.Literal("viewerActed"), ...TabKey }),
 ]);
 export type DesktopBrowserCommand = typeof DesktopBrowserCommand.Type;

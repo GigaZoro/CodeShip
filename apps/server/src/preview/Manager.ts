@@ -218,7 +218,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
             ...(input.colorScheme === undefined ? {} : { colorScheme: input.colorScheme }),
             ...(input.zoomFactor === undefined ? {} : { zoomFactor: input.zoomFactor }),
             ...(runtime === "server" && automationOwner !== undefined ? { automationOwner } : {}),
-            ...(input.agentOpened ? { agentOpened: true } : {}),
+            ...(input.agentOpened === undefined ? {} : { agentOpened: input.agentOpened }),
             ...(input.reveal === undefined ? {} : { reveal: input.reveal }),
             updatedAt,
           };

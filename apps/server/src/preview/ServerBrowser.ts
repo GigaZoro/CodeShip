@@ -460,6 +460,8 @@ interface ServerTab {
   readonly actionTimeline: Array<PreviewAutomationActionEvent>;
   readonly control: SessionControl;
   agentOperating: boolean;
+  /** The agent's steps that run now, for the desktop. */
+  agentSteps: number;
   fileChooserIntercepted: boolean;
   readonly onFileChooser: (chooser: FileChooser) => void;
 
@@ -566,6 +568,14 @@ const READ_OPERATIONS: ReadonlySet<PreviewAutomationRequest["operation"]> = new 
   "status",
   "snapshot",
   "waitFor",
+]);
+
+/** What a viewer does to the page other than by input, so nothing the desktop relays shows it. */
+const VIEWER_PAGE_ACTIONS: ReadonlySet<unknown> = new Set([
+  "navigate",
+  "history",
+  "reload",
+  "selectMenu",
 ]);
 
 const AGENT_TAB_LIMIT = 8;
@@ -1296,6 +1306,7 @@ const make = Effect.gen(function* () {
       actionTimeline: [],
       control,
       agentOperating: false,
+      agentSteps: 0,
       fileChooserIntercepted: false,
       onFileChooser: (chooser) => {
         pendingFileChooserOffer = pendingFileChooserOffer
@@ -2237,6 +2248,27 @@ const make = Effect.gen(function* () {
     return `${target.protocol ?? "http"}://localhost:${target.port}${path.startsWith("/") || path === "" ? path : `/${path}`}`;
   };
 
+  const desktopKey = ({ threadId, tabId }: ServerTab) => ({ threadId, tabId });
+
+  /** Tells the desktop, which keeps a page quiet while the agent leads it, that the agent does. */
+  const asAgentStep = async <A>(tab: ServerTab, run: () => Promise<A>) => {
+    if (!tab.desktop) return run();
+    tab.agentSteps += 1;
+    try {
+      await runPromise(desktopChannel.agentStep(desktopKey(tab), true));
+      return await run();
+    } finally {
+      tab.agentSteps -= 1;
+      // The answer to a dialog ends before the step that opened it.
+      if (tab.agentSteps === 0) await runPromise(desktopChannel.agentStep(desktopKey(tab), false));
+    }
+  };
+
+  /** Before the server does on the page what a person at a viewer asked for. */
+  const viewerActed = async (tab: ServerTab) => {
+    if (tab.desktop) await runPromise(desktopChannel.viewerActed(desktopKey(tab)));
+  };
+
   /** A pending dialog also leaves the probe unanswered, but its script is waiting, not stuck. */
   const leaveBusyPage = (tab: ServerTab, cdp: CDPSession, budgetMs?: number) =>
     tab.dialog ? Promise.resolve() : ServerBrowserPage.stopUnresponsiveScript(cdp, budgetMs);
@@ -2735,7 +2767,7 @@ const make = Effect.gen(function* () {
                 reason: "dialogPending",
               });
             if (existing) {
-              if (url) await navigate(tab, url, "load", navigationTimeout);
+              if (url) await asAgentStep(tab, () => navigate(tab, url, "load", navigationTimeout));
             } else {
               // A failed open returns no tabId; a leftover hidden tab would block later reuse.
               await Promise.resolve(tab.initialNavigation)
@@ -2862,7 +2894,7 @@ const make = Effect.gen(function* () {
           message: "A human controls this tab.",
           reason: "humanControl",
         });
-      await resolveDialog(tab, input as PreviewAutomationDialogInput);
+      await asAgentStep(tab, () => resolveDialog(tab, input as PreviewAutomationDialogInput));
       return statusWithTitle(tab, request.agentSessionId);
     }
     const agentSessionId = request.agentSessionId!;
@@ -2893,8 +2925,9 @@ const make = Effect.gen(function* () {
         const generation = tab.control.generation;
         tab.agentOperating = !READ_OPERATIONS.has(request.operation);
         updateFileChooserInterception(tab);
+        const step = () => executeTabOperation(tab, request, deadlineMs);
         try {
-          return await executeTabOperation(tab, request, deadlineMs);
+          return await (tab.agentOperating ? asAgentStep(tab, step) : step());
         } finally {
           tab.agentOperating = false;
           updateFileChooserInterception(tab);
@@ -3167,6 +3200,7 @@ const make = Effect.gen(function* () {
             if (request?.clear === "cache") await tab.cdp.send("Network.clearBrowserCache");
             if (request?.hardReload) {
               tab.pendingInitialRequestUrl = null;
+              await viewerActed(tab);
               await leaveBusyPage(tab, tab.cdp);
               await tab.cdp.send("Page.reload", { ignoreCache: true });
             }
@@ -3254,6 +3288,7 @@ const make = Effect.gen(function* () {
     const message = asRecord(raw);
     if (!message) return;
     const modifiers = modifiersOf(message);
+    if (VIEWER_PAGE_ACTIONS.has(message.type)) await viewerActed(tab);
     switch (message.type) {
       case "mouse": {
         const action = message.action;
