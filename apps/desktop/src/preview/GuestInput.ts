@@ -100,7 +100,7 @@ const evaluate = async (debuggee: Electron.Debugger, expression: string) => {
 
 /**
  * Shared by the presses in flight in one window: their guests, and in `saved` where the person
- * last put the keyboard, which is where each press leaves it.
+ * last put the keyboard, null for nowhere, which is where each press leaves it.
  */
 const HOST_FOCUS = "globalThis.__t3PreviewFocus";
 /** For the app's page: the guest that an element shows, or null. An unattached webview throws. */
@@ -110,6 +110,15 @@ const GUEST_OF = `((element) => {
   } catch {
     return null;
   }
+})`;
+/**
+ * For the app's page: whether the press on this guest took the keyboard. It falls to the page's
+ * body when the guest's tab goes, which no event tells of.
+ */
+const PRESS_TOOK_KEYBOARD = `((guest) => {
+  const active = document.activeElement;
+  if (active !== document.body) return ${GUEST_OF}(active) === guest;
+  return ![...document.querySelectorAll("webview")].some((tab) => ${GUEST_OF}(tab) === guest);
 })`;
 
 /**
@@ -146,13 +155,21 @@ const sendPointerPress = async (
   };
   webContents.on("before-mouse-event", mouseHeard);
   try {
-    // Focus in a webview with a press in flight came from that press, so keep the earlier save.
     await host.executeJavaScript(`(() => {
-      const state = (${HOST_FOCUS} ??= { saved: null, presses: [] });
-      const active = document.activeElement;
-      if (!state.presses.includes(${GUEST_OF}(active))) {
-        state.saved = active === document.body ? null : active;
+      let state = ${HOST_FOCUS};
+      if (!state) {
+        const save = () => {
+          if (state.presses.some(${PRESS_TOOK_KEYBOARD})) return;
+          const active = document.activeElement;
+          state.saved = active === document.body ? null : active;
+        };
+        // The keyboard moves only after the page heard of the mouse press.
+        const personMoves = () => setTimeout(save);
+        state = ${HOST_FOCUS} = { saved: null, presses: [], save, personMoves };
+        document.addEventListener("mousedown", personMoves, true);
+        document.addEventListener("focusin", personMoves, true);
       }
+      state.save();
       state.presses.push(${id});
     })()`);
     return await deliver(() => {
@@ -167,14 +184,18 @@ const sendPointerPress = async (
         const state = ${HOST_FOCUS};
         const index = state ? state.presses.indexOf(${id}) : -1;
         if (index < 0) return;
+        const { saved, personMoves } = state;
         state.presses.splice(index, 1);
-        if (state.presses.length === 0) delete ${HOST_FOCUS};
-        const { saved } = state;
+        if (state.presses.length === 0) {
+          delete ${HOST_FOCUS};
+          document.removeEventListener("mousedown", personMoves, true);
+          document.removeEventListener("focusin", personMoves, true);
+        }
         const current = document.activeElement;
-        if (${GUEST_OF}(current) !== ${id} || current === saved || !saved?.isConnected) return;
+        if (!${PRESS_TOOK_KEYBOARD}(${id}) || current === saved || saved?.isConnected === false) return;
         // One webview takes the keyboard from another only once the app's page has it.
         current.blur();
-        saved.focus({ preventScroll: true });
+        saved?.focus({ preventScroll: true });
       })()`);
       await personTold;
     }
