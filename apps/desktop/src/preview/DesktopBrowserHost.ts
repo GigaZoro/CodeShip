@@ -40,8 +40,6 @@ const FILE_REQUESTS_METHOD = "Page.setInterceptFileChooserDialog";
 /** Chromium drops the reply of a frame that leaves, and one that hangs must not hold up the page. */
 const FRAME_ANSWER_WAIT = "1 second";
 const KEY_PRESS = new Set<unknown>(["keyDown", "rawKeyDown"]);
-/** Presses, each of which can take the guest's native focus. */
-const POINTER_PRESS = new Set<unknown>(["mousePressed", "touchStart"]);
 /** A viewer's pointer travelling over the stream activates nothing on the page. */
 const POINTER_TRAVEL = new Set<unknown>(["mouseMoved", "mouseWheel"]);
 const ANNOTATING_MESSAGE = msg(
@@ -120,8 +118,6 @@ interface GuestActivity {
    * does not say when it brings neither, so waiting for it makes nothing else the agent's.
    */
   agentNavigation: string | null;
-  /** Whether an agent's press, not a person's, gave the guest the focus it has. */
-  agentFocused: boolean;
   /** The page's open dialog, which waits for the agent until the person at this window is asked. */
   dialog: { readonly page: PageDialog; readonly personAsked: boolean } | null;
   /** When a relay last gave the page input, for the agent or a viewer. */
@@ -389,7 +385,6 @@ export const make = Effect.gen(function* () {
       relayedInput: new Set(),
       agentStep: false,
       agentNavigation: null,
-      agentFocused: false,
       dialog: null,
       relayedAt: Number.NEGATIVE_INFINITY,
       agentActedAt: Number.NEGATIVE_INFINITY,
@@ -397,12 +392,19 @@ export const make = Effect.gen(function* () {
       personPressedAt: Number.NEGATIVE_INFINITY,
     };
     guests.set(source, activity);
-    // Heard on the page itself: DevTools can take the debugger while a navigation runs.
+    // Heard on the page itself: DevTools can take the debugger while a navigation runs, and an
+    // oversized event can end the server's connection.
     source.on("did-start-navigation", ({ url, isMainFrame, isSameDocument }) => {
       if (isMainFrame && !isSameDocument)
         activity.agentNavigation = agentActs(activity) ? url : null;
     });
-    source.on("did-navigate", () => endAgentNavigation(activity, true));
+    source.on("did-navigate", () => {
+      endAgentNavigation(activity, true);
+      // The old page may never answer input that led here, and what the new one does follows it.
+      const unanswered = [...activity.relayedInput];
+      activity.relayedInput.clear();
+      for (const { acted } of unanswered) acted();
+    });
     source.on("destroyed", () => setDialog(source, null));
     return activity;
   };
@@ -905,6 +907,8 @@ export const make = Effect.gen(function* () {
       waitForDebuggerOnStart: false,
       flatten: true,
     });
+    const { sessions } = tab.fileRequests;
+    for (const sessionId of sessions) if (sessionId !== undefined) sessions.delete(sessionId);
     // Requests paused for interception continue once it ends.
     resetDebuggee(tab, "Fetch.disable", {});
     // A server that denied downloads would otherwise keep the person's downloads blocked.
@@ -1015,15 +1019,12 @@ export const make = Effect.gen(function* () {
       sessionId: string | undefined,
       relayed: RelayedCommand,
     ) => {
-      const { fromAgent, acted } = relayed;
+      const { acted } = relayed;
       // Asked again at each dispatch: all of it can change while the input waits its turn.
       const beforeDispatch = async () => {
         for (;;) {
           if (tab.relay !== relay) throw new Error("The preview connection that sent this closed.");
           if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
-          if (fromAgent && POINTER_PRESS.has(params["type"]) && !webContents.focusedFrame) {
-            activity.agentFocused = true;
-          }
           // A busy page handles input long after it was sent.
           activity.relayedInput.add(relayed);
           acted();
@@ -1288,10 +1289,6 @@ export const make = Effect.gen(function* () {
         // Before the next screenshot starts, so its own holds survive.
         tab.capturing.clear();
         dropFocusHolds(tab);
-        // The old page may never answer input that led here, and what the new one does follows it.
-        const { relayedInput } = activityOf(debuggee.webContents);
-        for (const { acted } of relayedInput) acted();
-        relayedInput.clear();
         if (tab.screenshotTurn !== null) nextScreenshot(tab);
       },
       stopWaiting: null,
@@ -1463,7 +1460,6 @@ export const make = Effect.gen(function* () {
   };
 
   const personPressed = (activity: GuestActivity) => {
-    activity.agentFocused = false;
     takeOver(activity);
     actedNow(activity, "personPressedAt");
   };
@@ -1526,9 +1522,7 @@ export const make = Effect.gen(function* () {
     const { opener, agentActedAt, viewerPressedAt, personPressedAt } = activity;
     // As with downloads, a script left running in the agent's tab acts for the agent.
     if (opener === "agent") return agentActedAt >= Math.max(viewerPressedAt, personPressedAt);
-    // A person working in their own page leads it, whatever the agent did there moments ago.
-    const personsFocus = source.focusedFrame && !activity.agentFocused;
-    return agentActs(activity) && (!personsFocus || agentInputWaits(activity));
+    return agentActs(activity);
   };
 
   const pageDialogOpened = (source: Electron.WebContents, page: PageDialog) => {

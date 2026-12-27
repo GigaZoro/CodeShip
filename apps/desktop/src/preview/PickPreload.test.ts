@@ -1,8 +1,23 @@
 import type { PreviewAnnotationPayload } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
-import { ELEMENT_PICKED_CHANNEL, START_PICK_CHANNEL } from "./GuestProtocol.ts";
+import {
+  ELEMENT_PICKED_CHANNEL,
+  PAGE_SHORTCUT_CHANNEL,
+  START_PICK_CHANNEL,
+} from "./GuestProtocol.ts";
 import "./PickPreload.ts";
+
+/** The preload's own key listeners, called directly: jsdom dispatches no trusted key. */
+const keyListeners = vi.hoisted(() => {
+  const listeners: Array<(event: KeyboardEvent) => void> = [];
+  const add = window.addEventListener.bind(window);
+  window.addEventListener = ((type: string, listener: never, options?: boolean) => {
+    if (type === "keydown") listeners.push(listener);
+    add(type, listener, options);
+  }) as typeof window.addEventListener;
+  return listeners;
+});
 
 const ipcListeners = vi.hoisted(() => new Map<string, Array<(...args: unknown[]) => void>>());
 const ipcSend = vi.hoisted(() => ({ calls: [] as unknown[][] }));
@@ -73,6 +88,46 @@ const pickAndAttach = async (element: Element) => {
     ipcSend.calls.find(([channel]) => channel === ELEMENT_PICKED_CHANNEL) ?? [];
   return (annotation as PreviewAnnotationPayload | undefined)?.elements[0]?.element;
 };
+
+it("reports what the page did with each shortcut, in the order they were pressed", async () => {
+  ipcSend.calls.length = 0;
+  const press = (key: string, event: Partial<KeyboardEvent> = {}) => {
+    const pressed = {
+      isTrusted: true,
+      key,
+      code: `Key${key.toUpperCase()}`,
+      ctrlKey: true,
+      metaKey: false,
+      shiftKey: false,
+      altKey: false,
+      repeat: false,
+      isComposing: false,
+      defaultPrevented: false,
+      ...event,
+    };
+    for (const listener of keyListeners) listener(pressed as KeyboardEvent);
+    return pressed;
+  };
+  // The page's own listeners run after the preload's.
+  press("f").defaultPrevented = true;
+  press("f", { repeat: true });
+  press("g", { ctrlKey: false });
+  press("f");
+  const keys = {
+    key: "f",
+    code: "KeyF",
+    ctrlKey: true,
+    metaKey: false,
+    shiftKey: false,
+    altKey: false,
+  };
+  await vi.waitFor(() =>
+    expect(ipcSend.calls.filter(([channel]) => channel === PAGE_SHORTCUT_CHANNEL)).toEqual([
+      [PAGE_SHORTCUT_CHANNEL, { ...keys, handled: true }],
+      [PAGE_SHORTCUT_CHANNEL, { ...keys, handled: false }],
+    ]),
+  );
+});
 
 it("switches tools from the keyboard after a toolbar button is clicked", () => {
   const shadowRoot = startAnnotation();

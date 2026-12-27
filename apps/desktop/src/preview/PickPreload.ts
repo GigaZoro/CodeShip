@@ -41,7 +41,7 @@ import {
   ELEMENT_PICKED_CHANNEL,
   HUMAN_INPUT_CHANNEL,
   POINTER_DOWN_HOST_CHANNEL,
-  PAGE_UNHANDLED_SHORTCUT_CHANNEL,
+  PAGE_SHORTCUT_CHANNEL,
   RECORDING_CURSOR_CHANNEL,
   RECORDING_POINTER_CHANNEL,
   RECORDING_KEY_CHANNEL,
@@ -221,24 +221,24 @@ window.addEventListener("pointerdown", reportHumanPointerInput, true);
 window.addEventListener("keydown", reportHumanKeyInput, true);
 
 // Capture runs before a page can stop the event; the task delay lets every page
-// listener call preventDefault before the host is told the key went unhandled.
-const reportUnhandledShortcut = (event: KeyboardEvent): void => {
+// listener call preventDefault before the host is told whether the page took the key.
+const reportShortcut = (event: KeyboardEvent): void => {
   if (!event.isTrusted || event.repeat || event.isComposing) return;
   if (!event.metaKey && !event.ctrlKey && !event.altKey && !/^F\d{1,2}$/u.test(event.key)) return;
   setTimeout(() => {
-    if (event.defaultPrevented) return;
-    ipcRenderer.send(PAGE_UNHANDLED_SHORTCUT_CHANNEL, {
+    ipcRenderer.send(PAGE_SHORTCUT_CHANNEL, {
       key: event.key,
       code: event.code,
       metaKey: event.metaKey,
       ctrlKey: event.ctrlKey,
       shiftKey: event.shiftKey,
       altKey: event.altKey,
+      handled: event.defaultPrevented,
     });
   }, 0);
 };
 
-window.addEventListener("keydown", reportUnhandledShortcut, true);
+window.addEventListener("keydown", reportShortcut, true);
 
 // Registered before page scripts so their capture listeners never see keys typed into the
 // overlay; the closed shadow root retargets those to the host, hiding that they edit text.
