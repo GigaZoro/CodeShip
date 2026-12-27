@@ -3,7 +3,12 @@ import * as NodeVM from "node:vm";
 
 import { describe, expect, it, vi } from "vite-plus/test";
 
-import { routeMouseToFrame, sendPageCommand, toKeyboardInputEvents } from "./GuestInput.ts";
+import {
+  type InputDelivery,
+  routeMouseToFrame,
+  sendPageCommand,
+  toKeyboardInputEvents,
+} from "./GuestInput.ts";
 
 const makeGuest = ({
   focused,
@@ -44,6 +49,119 @@ const makeUnfocusedGuest = (id: number, host: object) =>
     focusedFrame: null,
     hostWebContents: host,
   }) as unknown as Electron.WebContents;
+
+interface AppElement {
+  readonly tagName: string;
+  readonly isConnected: true;
+  readonly getWebContentsId: () => number;
+  readonly focus: () => void;
+  readonly blur: () => void;
+}
+
+/** The app's page with a field and one browser tab for each id, and what has the keyboard there. */
+const makeAppPage = (...ids: ReadonlyArray<number>) => {
+  const makeElement = (tagName: string, id = 0): AppElement => {
+    const element: AppElement = {
+      tagName,
+      isConnected: true,
+      getWebContentsId: () => id,
+      focus: () => {
+        // As in Chromium: focus() moves the keyboard from one webview to another only by way
+        // of the app's own page.
+        if (tagName !== "WEBVIEW" || document.activeElement.tagName !== "WEBVIEW") {
+          keyboard = element;
+        }
+        document.activeElement = element;
+      },
+      blur: () => take(body),
+    };
+    return element;
+  };
+  const take = (element: AppElement) => {
+    document.activeElement = element;
+    keyboard = element;
+  };
+  const body = makeElement("BODY");
+  const field = makeElement("INPUT");
+  const tabs = new Map(ids.map((id) => [id, makeElement("WEBVIEW", id)]));
+  const document = {
+    body,
+    activeElement: body,
+    querySelectorAll: () => [...tabs.values()],
+  };
+  let keyboard = body;
+  const context = NodeVM.createContext({ document });
+  return {
+    field,
+    tab: (id: number) => tabs.get(id)!,
+    /** Moves the keyboard as a press does, whatever had it. */
+    take,
+    expectKeyboardIn: (element: AppElement) => {
+      expect(document.activeElement).toBe(element);
+      expect(keyboard).toBe(element);
+    },
+    /** Every press left the page as it found it. */
+    expectNoTrace: () => expect(Object.keys(context)).toEqual(["document"]),
+    host: {
+      isDestroyed: () => false,
+      executeJavaScript: async (script: string) => NodeVM.runInContext(script, context),
+    },
+  };
+};
+
+/** A relayed press on one of the page's tabs, which the tab answers only when told to. */
+const startPress = (
+  page: ReturnType<typeof makeAppPage>,
+  id: number,
+  {
+    method = "Input.dispatchMouseEvent",
+    type = "mousePressed",
+    button = "left",
+    deliver,
+  }: {
+    readonly method?: string;
+    readonly type?: string;
+    readonly button?: string;
+    readonly deliver?: InputDelivery;
+  } = {},
+) => {
+  const guest = makeUnfocusedGuest(id, page.host);
+  const sent = Promise.withResolvers<void>();
+  const answered = Promise.withResolvers<unknown>();
+  const heard = () => guest.emit("before-mouse-event", {}, { type: "mouseDown" });
+  const debuggee = {
+    sendCommand: () => {
+      // The window hears of a relayed mouse press once, and of a touch never.
+      if (type === "mousePressed") heard();
+      page.take(page.tab(id));
+      sent.resolve();
+      return answered.promise;
+    },
+  };
+  const result = sendPageCommand(
+    guest,
+    debuggee as unknown as Electron.Debugger,
+    method,
+    { type, button },
+    undefined,
+    undefined,
+    deliver,
+  );
+  return {
+    guest,
+    result,
+    sent: sent.promise,
+    /** The person clicks the same tab. */
+    personClicks: () => {
+      heard();
+      page.take(page.tab(id));
+    },
+    answer: () => {
+      answered.resolve({});
+      return result;
+    },
+  };
+};
 
 describe("preview guest input", () => {
   it("types into an unfocused guest's own page, not the app's focused field", async () => {
@@ -156,61 +274,90 @@ describe("preview guest input", () => {
     },
   );
 
-  it.each([{ userClicksStuckTab: false }, { userClicksStuckTab: true }])(
-    "keeps the right focus when a sibling press finishes beside a stuck one, user clicks: $userClicksStuckTab",
-    async ({ userClicksStuckTab }) => {
-      const document = { activeElement: {} as object };
-      const composer = {
-        isConnected: true,
-        focus: () => {
-          document.activeElement = composer;
-        },
-      };
-      document.activeElement = composer;
-      const context = NodeVM.createContext({ document });
-      const host = {
-        isDestroyed: () => false,
-        executeJavaScript: async (script: string) => NodeVM.runInContext(script, context),
-      };
-      const previews = new Map(
-        [7, 8].map((id) => [
-          id,
-          { tagName: "WEBVIEW", getWebContentsId: () => id, blur: () => {} },
-        ]),
-      );
-      const stuckPressFocused = Promise.withResolvers<void>();
-      const stuckPressEnds = Promise.withResolvers<void>();
-      const press = (id: number) => {
-        const debuggee = {
-          sendCommand: async () => {
-            document.activeElement = previews.get(id)!;
-            if (id === 7) {
-              stuckPressFocused.resolve();
-              await stuckPressEnds.promise;
-            } else if (userClicksStuckTab) {
-              document.activeElement = previews.get(7)!;
-            }
-            return {};
-          },
-        };
-        return sendPageCommand(
-          makeUnfocusedGuest(id, host),
-          debuggee as unknown as Electron.Debugger,
-          "Input.dispatchMouseEvent",
-          { type: "mousePressed", x: 10, y: 10, button: "left" },
-        );
-      };
-      // A press held open, as by a page's confirm() on mousedown, must not block or win focus.
-      const stuck = press(7);
-      await stuckPressFocused.promise;
-      await press(8);
-      const expected = userClicksStuckTab ? previews.get(7) : composer;
-      expect(document.activeElement).toBe(expected);
-      stuckPressEnds.resolve();
-      await stuck;
-      expect(Object.keys(context)).toEqual(["document"]);
+  it.each(
+    (["types on", "clicks the first tab"] as const).flatMap((person) =>
+      (["first", "second"] as const).flatMap((answersFirst) =>
+        (["left", "right"] as const).map((button) => ({ person, answersFirst, button })),
+      ),
+    ),
+  )(
+    "leaves the keyboard with a person who $person while the $button button presses two tabs and the $answersFirst answers first",
+    async ({ person, answersFirst, button }) => {
+      const page = makeAppPage(7, 8);
+      page.take(page.field);
+      const first = startPress(page, 7, { button });
+      await first.sent;
+      if (person === "clicks the first tab") first.personClicks();
+      const second = startPress(page, 8, { button });
+      await second.sent;
+
+      const presses = answersFirst === "first" ? [first, second] : [second, first];
+      for (const press of presses) await press.answer();
+      page.expectKeyboardIn(person === "types on" ? page.field : page.tab(7));
+      page.expectNoTrace();
     },
   );
+
+  it("gives the keyboard back to a tab the person clicked while the next press waited", async () => {
+    const page = makeAppPage(7, 8);
+    page.take(page.field);
+    const first = startPress(page, 7);
+    await first.sent;
+    const waits = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const second = startPress(page, 8, {
+      deliver: async (dispatch) => {
+        waits.resolve();
+        await ready.promise;
+        return dispatch();
+      },
+    });
+    await waits.promise;
+    first.personClicks();
+    ready.resolve();
+    await second.sent;
+
+    await second.answer();
+    page.expectKeyboardIn(page.tab(7));
+    await first.answer();
+    page.expectKeyboardIn(page.tab(7));
+    page.expectNoTrace();
+  });
+
+  it("gives the keyboard back to the person's tab when that one was pressed first", async () => {
+    const page = makeAppPage(7, 8);
+    // The person works in another window, so no guest reports a focused frame.
+    page.take(page.tab(7));
+    const first = startPress(page, 7);
+    await first.sent;
+    const second = startPress(page, 8);
+    await second.sent;
+
+    await second.answer();
+    page.expectKeyboardIn(page.tab(7));
+    await first.answer();
+    page.expectKeyboardIn(page.tab(7));
+    page.expectNoTrace();
+  });
+
+  it("leaves the keyboard in the tab a person clicked while a press waited that is then dropped", async () => {
+    const page = makeAppPage(7);
+    page.take(page.field);
+    const waits = Promise.withResolvers<void>();
+    const dropped = Promise.withResolvers<never>();
+    const press = startPress(page, 7, {
+      deliver: () => {
+        waits.resolve();
+        return dropped.promise;
+      },
+    });
+    await waits.promise;
+    press.personClicks();
+    dropped.reject(new Error("Dropped"));
+    await expect(press.result).rejects.toThrow("Dropped");
+    page.expectKeyboardIn(page.tab(7));
+    page.expectNoTrace();
+  });
 
   it.each([
     { method: "Input.dispatchMouseEvent", type: "mousePressed", person: "types on", ends: "mine" },
@@ -235,66 +382,16 @@ describe("preview guest input", () => {
   ] as const)(
     "leaves the keyboard with the person in another tab who $person during $type",
     async ({ method, type, person, ends }) => {
-      interface Element {
-        readonly tagName: string;
-        readonly isConnected: true;
-        readonly getWebContentsId: () => number;
-        readonly focus: () => void;
-        readonly blur: () => void;
-      }
-      const makeElement = (tagName: string, id = 0): Element => {
-        const element: Element = {
-          tagName,
-          isConnected: true,
-          getWebContentsId: () => id,
-          focus: () => {
-            // As in Chromium: focus() moves the keyboard from one webview to another only by way
-            // of the app's own page.
-            if (tagName !== "WEBVIEW" || document.activeElement.tagName !== "WEBVIEW") {
-              keyboard = element;
-            }
-            document.activeElement = element;
-          },
-          blur: () => {
-            document.activeElement = document.body;
-            keyboard = document.body;
-          },
-        };
-        return element;
-      };
-      const take = (element: Element) => {
-        document.activeElement = element;
-        keyboard = element;
-      };
-      const body = makeElement("BODY");
-      const elements = {
-        mine: makeElement("WEBVIEW", 6),
-        pressed: makeElement("WEBVIEW", 7),
-        field: makeElement("INPUT"),
-      };
-      const document = { body, activeElement: elements.mine };
-      let keyboard = elements.mine;
-      const context = NodeVM.createContext({ document });
-      const guest = makeUnfocusedGuest(7, {
-        isDestroyed: () => false,
-        executeJavaScript: async (script: string) => NodeVM.runInContext(script, context),
-      });
-      const click = () => guest.emit("before-mouse-event", {}, { type: "mouseDown" });
-      const debuggee = {
-        sendCommand: async () => {
-          // The window hears of a relayed mouse press once, and of a touch never.
-          if (type === "mousePressed") click();
-          take(elements.pressed);
-          if (person === "clicks the pressed tab") click();
-          if (person === "goes to the app") take(elements.field);
-          return {};
-        },
-      };
-      await sendPageCommand(guest, debuggee as unknown as Electron.Debugger, method, { type });
-      expect(document.activeElement).toBe(elements[ends]);
-      expect(keyboard).toBe(elements[ends]);
-      expect(guest.listenerCount("before-mouse-event")).toBe(0);
-      expect(Object.keys(context)).toEqual(["document"]);
+      const page = makeAppPage(6, 7);
+      page.take(page.tab(6));
+      const press = startPress(page, 7, { method, type });
+      await press.sent;
+      if (person === "clicks the pressed tab") press.personClicks();
+      if (person === "goes to the app") page.take(page.field);
+      await press.answer();
+      page.expectKeyboardIn({ mine: page.tab(6), pressed: page.tab(7), field: page.field }[ends]);
+      expect(press.guest.listenerCount("before-mouse-event")).toBe(0);
+      page.expectNoTrace();
     },
   );
 
