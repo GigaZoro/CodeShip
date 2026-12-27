@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { crashIncidentTitle } from "./CrashDiagnostics.logic";
+import { formatDateTimeTimestamp } from "../../timestampFormat";
+import { crashIncidentDetail, crashIncidentTitle } from "./CrashDiagnostics.logic";
 
 describe("crashIncidentTitle", () => {
   it("formats each server_start reason cleanly", () => {
@@ -57,5 +58,34 @@ describe("crashIncidentTitle", () => {
         subject: "stray-proc",
       }),
     ).toBe("Unexpected processes in the server's service: stray-proc");
+  });
+});
+
+describe("crashIncidentDetail", () => {
+  it("names the security software and when it stopped the server, not when that started again", () => {
+    const at = "2026-12-26T17:26:19.275Z";
+    expect(
+      crashIncidentDetail(
+        {
+          at: "2026-12-26T19:40:00Z",
+          type: "server_start",
+          reason: "crash",
+          securityKill: { agent: "sentineld_helper", at },
+          anonBytes: 1_048_576,
+        },
+        "24-hour",
+      ),
+    ).toBe(
+      `Stopped by sentineld_helper at ${formatDateTimeTimestamp(at, "24-hour")} · Processes held 1.00 MB`,
+    );
+  });
+
+  it("says how a crash ended", () => {
+    expect(
+      crashIncidentDetail(
+        { at: "2026-12-09T00:00:00Z", type: "server_start", reason: "crash", exitCode: 1 },
+        "locale",
+      ),
+    ).toBe("Exited with code 1");
   });
 });

@@ -60,7 +60,7 @@ describe("readSecurityKill", () => {
       assert.deepEqual(kill, { agent: "sentineld_helper", at: "2026-12-26T17:26:19.275Z" });
       assert.lengthOf(inputs, 1);
       // The shell's own `log` is a builtin that finds nothing.
-      assert.strictEqual(inputs[0]!.command, "/usr/bin/log");
+      assert.deepInclude(inputs[0], { command: "/usr/bin/log", detached: false });
       const seconds = Date.parse(LAST_SAMPLE) / 1000;
       assert.includeMembers([...inputs[0]!.args], [`@${seconds - 60}`, `@${seconds + 300}`]);
     }),
@@ -71,6 +71,7 @@ describe("readSecurityKill", () => {
     ["the agent killed another app", [line({ pid: 555 })]],
     ["a person force-quit the app", [line({ sender: "Activity Monitor[901]" })]],
     ["launchd ended it", [line({ sender: "launchd[1] during teardown" })]],
+    ["the sender is no plain process name", [line({ sender: "Sophos/Users/me/tool[901]" })]],
     ["the line has no readable time", [line({ timestamp: "yesterday" })]],
     ["the output is not JSON", ["log: Could not open log store"]],
   ] as const)("names nobody when %s", ([, lines]) =>

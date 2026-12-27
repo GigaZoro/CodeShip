@@ -530,6 +530,7 @@ describe("CrashRecorder", () => {
       Effect.gen(function* () {
         const host = yield* makeHost;
         yield* crashedApp(host);
+        yield* TestClock.adjust("3 seconds");
         const read = yield* Deferred.make<typeof KILL>();
         const recorder = yield* start(host, {
           roots: undefined,
@@ -543,8 +544,55 @@ describe("CrashRecorder", () => {
         yield* Deferred.succeed(read, KILL);
 
         assert.deepEqual(yield* Fiber.join(asking), KILL);
-        // What was still seen alive after the kill did not end with it.
-        assert.isUndefined(yield* recorder.securityKillSince("1970-01-01T00:00:03.000Z"));
+        // The server can write for a moment after its app was killed.
+        assert.deepEqual(yield* recorder.securityKillSince("1970-01-01T00:00:02.500Z"), KILL);
+        // What the next server saw alive did not end with the one before it.
+        assert.isUndefined(yield* recorder.securityKillSince("1970-01-01T00:00:03.500Z"));
+      }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
+    );
+
+    it.effect("lists later starts by time, past what was recorded while the log was read", () =>
+      Effect.gen(function* () {
+        const host = yield* makeHost;
+        yield* crashedApp(host);
+        const pids = Array.from({ length: 12 }, (_, index) => 101 + index);
+        for (const pid of pids) {
+          yield* TestClock.adjust("1 minute");
+          const read = yield* Deferred.make<typeof KILL>();
+          const recorder = yield* start(host, {
+            roots: undefined,
+            pid,
+            readSecurityKill: () => Deferred.await(read),
+          });
+          if (pid === pids.at(-1)) {
+            yield* TestClock.adjust("1 second");
+            const clients = Array.from({ length: 5 });
+            for (const _ of clients) yield* recorder.connectionOpened;
+            for (const _ of clients)
+              yield* recorder.connectionClosed({ endedBy: "socket-close", closeCode: 1006 });
+            yield* TestClock.adjust(CrashRecorder.DISCONNECT_WINDOW);
+          }
+          yield* Deferred.succeed(read, KILL);
+          yield* recorder.summary(1);
+          yield* recorder.sample;
+        }
+        yield* TestClock.adjust("1 minute");
+        const later = yield* start(host, {
+          roots: undefined,
+          pid: 200,
+          readSecurityKill: () => Effect.undefined,
+        });
+
+        const { incidents } = yield* later.summary(20);
+        assert.deepEqual(
+          incidents.map(({ type, securityKill }) => [type, securityKill !== undefined]),
+          [
+            ["server_start", false],
+            ["ws_disconnect", false],
+            ...pids.map(() => ["server_start", true]),
+            ["server_start", false],
+          ],
+        );
       }).pipe(Effect.provideService(HostProcess.Platform, "darwin")),
     );
 

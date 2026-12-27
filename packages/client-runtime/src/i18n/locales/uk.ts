@@ -16397,7 +16397,7 @@ const catalog: MessageCatalog = {
   "Stopped asking for a secret": "Зупинено запит секрету",
   "Stopped asking the user": "Зупинено надсилання запитання користувачеві",
   "Stopped asking to link an environment": "Зупинено запит на прив’язування середовища",
-  "Stopped by {name}": "Зупинено процесом {name}",
+  "Stopped by {name} at {time}": "Зупинено процесом {name}: {time}",
   "Stopped by hand": "Зупинено вручну",
   "Stopped by usage limits": "Зупинено лімітами використання",
   "Stopped canceling a delegated task": "Зупинено скасування делегованого завдання",

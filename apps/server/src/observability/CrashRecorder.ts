@@ -127,8 +127,9 @@ export class CrashRecorder extends Context.Reference<{
   /** Waits until the start says whether a security agent ended the previous run. */
   readonly summary: (limit: number) => Effect.Effect<ServerCrashSummary>;
   /**
-   * The first time a security agent force-stopped the server at or after `at`, which must be an
-   * ISO time. Waits as `summary` does, so never call it under a lock.
+   * The security kill that the first such start after `at`, an ISO time, came back from. The start
+   * counts, not the kill: the server can write for a moment after its app was killed. Waits as
+   * `summary` does, so never call it under a lock.
    */
   readonly securityKillSince: (at: string) => Effect.Effect<ServerSecurityKill | undefined>;
 }>("t3/observability/CrashRecorder", {
@@ -311,17 +312,19 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
   const evidence = (at = nowSync()) => readEvidence(roots, cgroups.server, iso(at));
   const summaryRing: ServerCrashIncident[] = [];
   yield* guardAsync(async () => {
-    const stored = await store.recent("incidents", MAX_SUMMARY_INCIDENTS);
+    // A start can be stored twice, the second time behind what was recorded since.
+    const limit = MAX_SUMMARY_INCIDENTS * 2;
+    const stored = await store.recent("incidents", limit);
     const seed =
-      stored.length > 0
-        ? stored
-        : await store.recent("events", MAX_SUMMARY_INCIDENTS, isSummaryRecord, 5_000);
+      stored.length > 0 ? stored : await store.recent("events", limit, isSummaryRecord, 5_000);
     for (const record of seed) {
       const projected = toSummaryIncident(record as StoredRecord);
       // Newest first: a start recorded again with its security kill replaces the first record.
       if (projected !== undefined && !summaryRing.some((other) => isSameStart(other, projected)))
         summaryRing.push(projected);
     }
+    summaryRing.sort((one, other) => Date.parse(other.at) - Date.parse(one.at));
+    summaryRing.length = Math.min(summaryRing.length, MAX_SUMMARY_INCIDENTS);
   });
   const incident = (
     type: StoredRecord["type"],
@@ -791,8 +794,7 @@ const make = Effect.fn("CrashRecorder.make")(function* (options: CrashRecorderOp
         Effect.map(() => {
           const sinceMs = Date.parse(at);
           return summaryRing.findLast(
-            ({ securityKill }) =>
-              securityKill !== undefined && Date.parse(securityKill.at) >= sinceMs,
+            (start) => start.securityKill !== undefined && Date.parse(start.at) > sinceMs,
           )?.securityKill;
         }),
       ),

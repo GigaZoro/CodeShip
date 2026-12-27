@@ -14,7 +14,8 @@ const AFTER_LAST_SAMPLE_MS = 5 * 60_000;
 
 /** Every job launchd saw end by a signal another process sent; launchd also kills jobs itself. */
 const KILLED_JOBS = 'processID == 1 AND eventMessage BEGINSWITH "exited due to SIGKILL | sent by "';
-const SENDER = /^exited due to SIGKILL \| sent by (.+?)\[\d+\]/;
+/** Only a plain process name: this text is stored and shown, and a log line can hold paths. */
+const SENDER = /^exited due to SIGKILL \| sent by ([^[\]/\\\p{Cc}]+)\[\d+\]/u;
 /** "gui/501/application.com.t3tools.t3code.929753965.929754023 [43443]" */
 const JOB_PID = /\[(\d+)\]$/;
 /**
@@ -70,6 +71,8 @@ export const readSecurityKill = Effect.fn("readSecurityKill")(function* (
         KILLED_JOBS,
       ],
       timeout: LOG_TIMEOUT,
+      // It fails for an account that may not read the log, and a failed group is signalled late.
+      detached: false,
     })
     .pipe(
       Effect.catch((cause) =>
