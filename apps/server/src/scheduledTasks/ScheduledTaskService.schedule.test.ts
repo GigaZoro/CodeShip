@@ -3703,6 +3703,27 @@ it.effect.each([
     intent: "review",
     reviewOutcome: "skipped",
     reviewSkip: "disk_full",
+    freeBytes: 1234,
+  },
+  {
+    name: "new worktrees on a volume below their floor",
+    seats: 4,
+    shortage: null,
+    intent: "review",
+    reviewOutcome: "skipped",
+    reviewSkip: "disk_full",
+    freeBytes: 9 * 1024 ** 3,
+    workspaceStrategy: { type: "worktree", baseRef: "main" },
+  },
+  {
+    name: "the project's own checkout on a volume below the worktree floor",
+    seats: 4,
+    shortage: null,
+    intent: "review",
+    reviewOutcome: "succeeded",
+    reviewSkip: null,
+    freeBytes: 9 * 1024 ** 3,
+    workspaceStrategy: { type: "root" },
   },
   {
     name: "plan mode on a full machine",
@@ -3714,7 +3735,18 @@ it.effect.each([
   },
 ])(
   "admits scheduled review work according to its purpose with $name",
-  ({ seats, shortage, reviewOutcome, reviewSkip, mode, interactionMode, intent, slowCheck }) =>
+  ({
+    seats,
+    shortage,
+    reviewOutcome,
+    reviewSkip,
+    mode,
+    interactionMode,
+    intent,
+    slowCheck,
+    freeBytes = 3 * 1024 ** 3,
+    workspaceStrategy = { type: "root" },
+  }) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(Date.parse("2026-11-10T12:00:00.000Z"));
       const projectId = ProjectId.make("project-run-history");
@@ -3736,9 +3768,11 @@ it.effect.each([
             ),
             Layer.succeed(HostProcess.Platform, "linux"),
             Layer.succeed(HostResources.WorkspaceStatFs, async () => ({
-              blocks: 4 * 1024 ** 3,
+              blocks: 1024 ** 4,
               bsize: 1,
-              bavail: reviewSkip === "disk_full" ? 1234 : 3 * 1024 ** 3,
+              bavail: freeBytes,
+              volumeId: "disk",
+              floorBytes: 10 * 1024 ** 3,
             })),
             admissionMemory,
             Layer.mock(ProjectService.ProjectService)({
@@ -3813,6 +3847,7 @@ it.effect.each([
         const { task: reviewer } = yield* service.upsert(
           yield* historyTask("PolyBot PR Reviewer", {
             schedule,
+            workspaceStrategy,
             ...(mode === "shadow" && !slowCheck
               ? {}
               : { runCondition: { command: "node review.mjs needs-run" } }),
@@ -3825,7 +3860,7 @@ it.effect.each([
           mode === "shadow" && !slowCheck
             ? null
             : (yield* service.upsert(
-                yield* historyTask("New implementation", { schedule }),
+                yield* historyTask("New implementation", { schedule, workspaceStrategy }),
                 ScheduledTaskService.CHANGED_IN_APP,
               )).task;
 

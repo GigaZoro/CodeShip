@@ -10533,6 +10533,131 @@ describe("OrchestratorMcpService provider resolution", () => {
       }),
     );
 
+    it.effect("stores the workspace a caller names and keeps it when an update leaves it out", () =>
+      Effect.gen(function* () {
+        const stored = yield* Ref.make<ScheduledTask>(existing);
+        const saved = yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(
+            service(
+              masterRepository,
+              saved,
+              [],
+              {},
+              {
+                list: () => Ref.get(stored).pipe(Effect.map((task) => ({ tasks: [task] }))),
+                upsert: ({ workspaceStrategy }) =>
+                  Ref.update(saved, (all) => [...all, workspaceStrategy]).pipe(
+                    Effect.andThen(
+                      Ref.updateAndGet(stored, (task) => ({ ...task, workspaceStrategy })),
+                    ),
+                    Effect.map((task) => ({ task })),
+                  ),
+              },
+            ),
+          ),
+        );
+        const created = yield* mcp.scheduleTask(client, {
+          projectId,
+          prompt: "Review pull requests",
+          schedule,
+          workspace: "root",
+        });
+        const scheduledTaskId = created.scheduledTaskId;
+        const renamed = yield* mcp.updateScheduledTask(client, { scheduledTaskId, title: "R" });
+        const { tasks } = yield* mcp.listScheduledTasks(client, { projectId });
+        const isolated = yield* mcp.updateScheduledTask(client, {
+          scheduledTaskId,
+          workspace: "worktree",
+        });
+        const back = yield* mcp.updateScheduledTask(client, { scheduledTaskId, workspace: "root" });
+        assert.deepEqual(
+          [created, renamed, tasks[0], isolated, back].map((task) => task?.workspace),
+          ["root", "root", "root", "worktree", "root"],
+        );
+        assert.deepEqual(yield* Ref.get(saved), [
+          { type: "root" },
+          { type: "root" },
+          { type: "worktree", baseRef: "origin/master", startFromOrigin: true },
+          { type: "root" },
+        ]);
+      }),
+    );
+
+    it.effect("keeps a task's own base branch when an update names the worktree it has", () =>
+      Effect.gen(function* () {
+        const saved = yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]);
+        const workspaceStrategy = { type: "worktree", baseRef: "release" } as const;
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(service(masterRepository, saved, [{ ...existing, workspaceStrategy }])),
+        );
+        yield* mcp.updateScheduledTask(client, {
+          scheduledTaskId: existing.id,
+          workspace: "worktree",
+        });
+        assert.deepEqual(yield* Ref.get(saved), [workspaceStrategy]);
+      }),
+    );
+
+    it.effect("refuses a workspace for a task bound to a thread, and takes it on unbinding", () =>
+      Effect.gen(function* () {
+        const saved = yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]);
+        const boundId = ThreadId.make("thread:scheduled-base");
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(
+            service(masterRepository, saved, [
+              { ...existing, threadId: boundId, threadMode: "continue" },
+            ]),
+          ),
+        );
+        const { tasks } = yield* mcp.listScheduledTasks(client, { projectId });
+        assert.isUndefined(tasks[0]?.workspace);
+        for (const workspace of ["root", "worktree"] as const) {
+          const refused = yield* mcp
+            .updateScheduledTask(client, { scheduledTaskId: existing.id, workspace })
+            .pipe(Effect.flip);
+          assert.equal(refused.code, "invalid_request");
+          assert.include(refused.message, "bindToCurrentThread: false");
+        }
+        assert.deepEqual(yield* Ref.get(saved), []);
+        yield* mcp.updateScheduledTask(client, {
+          scheduledTaskId: existing.id,
+          bindToCurrentThread: false,
+          workspace: "root",
+        });
+        assert.deepEqual(yield* Ref.get(saved), [{ type: "root" }]);
+      }),
+    );
+
+    it.effect("refuses a workspace for a new task that would post in the calling thread", () =>
+      Effect.gen(function* () {
+        const callerId = ThreadId.make("thread:scheduled-workspace");
+        const caller = idleThreadProjection({ ...liveThreadShell(callerId), projectId });
+        const saved = yield* Ref.make<ReadonlyArray<ScheduledTask["workspaceStrategy"]>>([]);
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService.pipe(
+          Effect.provide(
+            service(masterRepository, saved, [], {
+              getThreadRecords: () => Effect.succeed(caller),
+            }),
+          ),
+        );
+        const fromChat: McpInvocationScope = {
+          ...client,
+          thread: {
+            threadId: callerId,
+            providerSessionId: "provider:scheduled-workspace",
+            providerInstanceId: caller.thread.providerInstanceId,
+          },
+          client: undefined,
+        };
+        const task = { projectId, prompt: "Check the build", schedule, workspace: "root" } as const;
+        const refused = yield* mcp.scheduleTask(fromChat, task).pipe(Effect.flip);
+        assert.include(refused.message, "bindToCurrentThread: false");
+        yield* mcp.scheduleTask(fromChat, { ...task, bindToCurrentThread: false });
+        assert.deepEqual(yield* Ref.get(saved), [{ type: "root" }]);
+      }),
+    );
+
     it.effect.each([
       {
         name: "no remote, only master",
