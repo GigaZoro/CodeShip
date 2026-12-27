@@ -1294,6 +1294,32 @@ describe("upstream sync suites (AB#18874)", () => {
     });
   });
 
+  it("preserves cross-worktree coverage when package and root launches are batched before their RUN blocks", () => {
+    const worktree = "/work/CodeShip-sync-current";
+    const otherWorktree = "/work/CodeShip-sync-previous";
+    // Root is launched last while server RUN arrives first: specific package dirs must match
+    // before the root fallback so root never consumes a package's replayed RUN block.
+    const batchedOutput = [
+      "> vp test (3 files)  pass  4.0s",
+      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/a.test.ts' './src/host-only.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
+      "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './native/kde-snap-shot/src/activate.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
+      "",
+      ` RUN  v5.1.1 ${otherWorktree}/apps/server`,
+      " ✓ src/a.test.ts (2 tests) 8ms",
+      " ↓ src/host-only.test.ts (1 test | 1 skipped)",
+      " Test Files  1 passed | 1 skipped (2)",
+      "",
+      ` RUN  v5.1.1 ${otherWorktree}`,
+      " ✓ |@t3tools/desktop (unit)| ../../native/kde-snap-shot/src/activate.test.ts (2 tests) 5ms",
+      " Test Files  1 passed (1)",
+    ].join("\n");
+
+    expect(parseCheckTestCoverage(worktree, batchedOutput)).toEqual({
+      passed: ["apps/server/src/a.test.ts", "native/kde-snap-shot/src/activate.test.ts"],
+      skipped: ["apps/server/src/host-only.test.ts"],
+    });
+  });
+
   it("canonicalizes package directory aliases before deduplication and server timeout selection", async () => {
     const repo = fixture({
       seed: {
@@ -1569,10 +1595,14 @@ describe("upstream sync suites (AB#18874)", () => {
     passCheck(repo.sync, { passed: ["apps/pkg/src/ok.test.ts"], skipped: [] });
 
     const cli = NodePath.resolve(import.meta.dirname, "../upstream-sync.ts");
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env, VITE_CACHE_PATH: vpCacheDir };
+    delete baseEnv.CHECK_CHANGED_TIMEOUT;
+    delete baseEnv.CHECK_CHANGED_SLOT_PRIORITY;
+
     const passed = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
       cwd: repo.sync,
       encoding: "utf8",
-      env: { ...process.env, VITE_CACHE_PATH: vpCacheDir, STUB_EXIT_CODE: "0" },
+      env: { ...baseEnv, STUB_EXIT_CODE: "0" },
     });
     expect(passed.status, passed.stdout + passed.stderr).toBe(0);
     const passedLines = passed.stdout.trim().split(/\r?\n/);
@@ -1587,10 +1617,21 @@ describe("upstream sync suites (AB#18874)", () => {
       timeout: "3600",
     });
 
+    const overridden = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: { ...baseEnv, CHECK_CHANGED_TIMEOUT: "900", STUB_EXIT_CODE: "0" },
+    });
+    expect(overridden.status, overridden.stdout + overridden.stderr).toBe(0);
+    expect(JSON.parse(NodeFS.readFileSync(captureFile, "utf8"))).toEqual({
+      argv: ["--suites", "apps/pkg"],
+      timeout: "900",
+    });
+
     const failed = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
       cwd: repo.sync,
       encoding: "utf8",
-      env: { ...process.env, VITE_CACHE_PATH: vpCacheDir, STUB_EXIT_CODE: "7" },
+      env: { ...baseEnv, STUB_EXIT_CODE: "7" },
     });
     expect(failed.status, failed.stdout + failed.stderr).toBe(7);
     const failedLines = failed.stdout.trim().split(/\r?\n/);

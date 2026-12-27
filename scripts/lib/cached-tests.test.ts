@@ -1201,6 +1201,7 @@ describe("cachedTestTasks", () => {
         "server-test-durations.ts",
         "sharded-tests.ts",
         "command-line.ts",
+        "vitest-discovery-env.ts",
       ]) {
         await NodeFSP.copyFile(NodePath.join(import.meta.dirname, file), NodePath.join(lib, file));
       }

@@ -244,18 +244,8 @@ export function createCheckCoverageCollector(worktree: string) {
     readonly dir: string;
     readonly allowedFiles: ReadonlySet<string>;
   } | null {
-    if (
-      lastLaunch !== null &&
-      lastLaunch.replayed &&
-      (pendingReplayedCountByDir.get(lastLaunch.dir) ?? 0) > 0 &&
-      replayedRunMatchesDir(runDir, lastLaunch.dir)
-    ) {
-      pendingReplayedCountByDir.set(
-        lastLaunch.dir,
-        (pendingReplayedCountByDir.get(lastLaunch.dir) ?? 1) - 1,
-      );
-      return { dir: lastLaunch.dir, allowedFiles: replayedFilesByDir.get(lastLaunch.dir)! };
-    }
+    // Sort longest package dir first so specific packages match before the root (`""`) fallback
+    // even when launches are batched ahead of their RUN blocks with root launched last.
     const candidates = [...pendingReplayedCountByDir.entries()]
       .filter(([, count]) => count > 0)
       .map(([dir]) => dir)
@@ -336,12 +326,7 @@ export function createCheckCoverageCollector(worktree: string) {
       if (inWorktree !== null) {
         const allowedFiles = requestedByDir.get(inWorktree);
         if (allowedFiles !== undefined) {
-          if (
-            lastLaunch !== null &&
-            lastLaunch.replayed &&
-            lastLaunch.dir === inWorktree &&
-            (pendingReplayedCountByDir.get(inWorktree) ?? 0) > 0
-          ) {
+          if ((pendingReplayedCountByDir.get(inWorktree) ?? 0) > 0) {
             pendingReplayedCountByDir.set(
               inWorktree,
               (pendingReplayedCountByDir.get(inWorktree) ?? 1) - 1,

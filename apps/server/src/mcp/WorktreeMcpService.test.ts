@@ -709,18 +709,23 @@ describe("t3_worktree_handoff", () => {
     });
   });
 
+  const createHookPolicyRecorder = () => {
+    const observed: Array<{
+      readonly op: string;
+      readonly policy: GitVcsDriver.RepositoryHooksPolicy;
+    }> = [];
+    const recordPolicy = (op: string) =>
+      Effect.gen(function* () {
+        const policy = yield* GitVcsDriver.RepositoryHooks;
+        observed.push({ op, policy });
+      });
+    return { observed, recordPolicy };
+  };
+
   it.effect(
     "disables repository hooks on fetch, create, and rollback when the thread is below Full access",
     () => {
-      const observed: Array<{
-        readonly op: string;
-        readonly policy: GitVcsDriver.RepositoryHooksPolicy;
-      }> = [];
-      const recordPolicy = (op: string) =>
-        Effect.gen(function* () {
-          const policy = yield* GitVcsDriver.RepositoryHooks;
-          observed.push({ op, policy });
-        });
+      const { observed, recordPolicy } = createHookPolicyRecorder();
       const harness = makeHarness({
         thread: { runtimeMode: "approval-required" },
         dispatchFails: true,
@@ -760,15 +765,7 @@ describe("t3_worktree_handoff", () => {
   it.effect(
     "allows repository hooks on fetch, create, and post-handoff status refresh when the thread has Full access",
     () => {
-      const observed: Array<{
-        readonly op: string;
-        readonly policy: GitVcsDriver.RepositoryHooksPolicy;
-      }> = [];
-      const recordPolicy = (op: string) =>
-        Effect.gen(function* () {
-          const policy = yield* GitVcsDriver.RepositoryHooks;
-          observed.push({ op, policy });
-        });
+      const { observed, recordPolicy } = createHookPolicyRecorder();
       return Effect.gen(function* () {
         const refreshed = yield* Deferred.make<GitVcsDriver.RepositoryHooksPolicy>();
         const harness = makeHarness({
@@ -832,15 +829,7 @@ describe("t3_worktree_handoff", () => {
   it.effect(
     "disables repository hooks across task-folder plan, create, and rollback below Full access",
     () => {
-      const observed: Array<{
-        readonly op: string;
-        readonly policy: GitVcsDriver.RepositoryHooksPolicy;
-      }> = [];
-      const recordPolicy = (op: string) =>
-        Effect.gen(function* () {
-          const policy = yield* GitVcsDriver.RepositoryHooks;
-          observed.push({ op, policy });
-        });
+      const { observed, recordPolicy } = createHookPolicyRecorder();
       const fakePlan = { projectIsRepository: false } as unknown as TaskFolders.TaskFolderPlan;
       const harness = makeHarness({
         thread: { runtimeMode: "approval-required" },
