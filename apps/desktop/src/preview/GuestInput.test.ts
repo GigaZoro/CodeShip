@@ -1,3 +1,4 @@
+import * as NodeEvents from "node:events";
 import * as NodeVM from "node:vm";
 
 import { describe, expect, it, vi } from "vite-plus/test";
@@ -35,6 +36,14 @@ const makeGuest = ({
       ),
   };
 };
+
+/** A guest of the app's page `host` that does not have the keyboard. */
+const makeUnfocusedGuest = (id: number, host: object) =>
+  Object.assign(new NodeEvents.EventEmitter(), {
+    id,
+    focusedFrame: null,
+    hostWebContents: host,
+  }) as unknown as Electron.WebContents;
 
 describe("preview guest input", () => {
   it("types into an unfocused guest's own page, not the app's focused field", async () => {
@@ -115,7 +124,7 @@ describe("preview guest input", () => {
           document.activeElement = composer;
         },
       };
-      const preview = { tagName: "WEBVIEW", getWebContentsId: () => 7 };
+      const preview = { tagName: "WEBVIEW", getWebContentsId: () => 7, blur: () => {} };
       const otherField = { tagName: "INPUT" };
       document.activeElement = composer;
       const context = NodeVM.createContext({ document });
@@ -123,7 +132,6 @@ describe("preview guest input", () => {
         isDestroyed: () => false,
         executeJavaScript: async (script: string) => NodeVM.runInContext(script, context),
       };
-      const guest = { id: 7, focusedFrame: null, hostWebContents: host };
       const debuggee = {
         sendCommand: async () => {
           document.activeElement = outcome === "other-field" ? otherField : preview;
@@ -133,7 +141,7 @@ describe("preview guest input", () => {
         },
       };
       const result = sendPageCommand(
-        guest as unknown as Electron.WebContents,
+        makeUnfocusedGuest(7, host),
         debuggee as unknown as Electron.Debugger,
         method,
         { type, x: 10, y: 10, button: "left" },
@@ -165,7 +173,10 @@ describe("preview guest input", () => {
         executeJavaScript: async (script: string) => NodeVM.runInContext(script, context),
       };
       const previews = new Map(
-        [7, 8].map((id) => [id, { tagName: "WEBVIEW", getWebContentsId: () => id }]),
+        [7, 8].map((id) => [
+          id,
+          { tagName: "WEBVIEW", getWebContentsId: () => id, blur: () => {} },
+        ]),
       );
       const stuckPressFocused = Promise.withResolvers<void>();
       const stuckPressEnds = Promise.withResolvers<void>();
@@ -183,7 +194,7 @@ describe("preview guest input", () => {
           },
         };
         return sendPageCommand(
-          { id, focusedFrame: null, hostWebContents: host } as unknown as Electron.WebContents,
+          makeUnfocusedGuest(id, host),
           debuggee as unknown as Electron.Debugger,
           "Input.dispatchMouseEvent",
           { type: "mousePressed", x: 10, y: 10, button: "left" },
@@ -197,6 +208,92 @@ describe("preview guest input", () => {
       expect(document.activeElement).toBe(expected);
       stuckPressEnds.resolve();
       await stuck;
+      expect(Object.keys(context)).toEqual(["document"]);
+    },
+  );
+
+  it.each([
+    { method: "Input.dispatchMouseEvent", type: "mousePressed", person: "types on", ends: "mine" },
+    {
+      method: "Input.dispatchMouseEvent",
+      type: "mousePressed",
+      person: "clicks the pressed tab",
+      ends: "pressed",
+    },
+    {
+      method: "Input.dispatchTouchEvent",
+      type: "touchStart",
+      person: "clicks the pressed tab",
+      ends: "pressed",
+    },
+    {
+      method: "Input.dispatchMouseEvent",
+      type: "mousePressed",
+      person: "goes to the app",
+      ends: "field",
+    },
+  ] as const)(
+    "leaves the keyboard with the person in another tab who $person during $type",
+    async ({ method, type, person, ends }) => {
+      interface Element {
+        readonly tagName: string;
+        readonly isConnected: true;
+        readonly getWebContentsId: () => number;
+        readonly focus: () => void;
+        readonly blur: () => void;
+      }
+      const makeElement = (tagName: string, id = 0): Element => {
+        const element: Element = {
+          tagName,
+          isConnected: true,
+          getWebContentsId: () => id,
+          focus: () => {
+            // As in Chromium: focus() moves the keyboard from one webview to another only by way
+            // of the app's own page.
+            if (tagName !== "WEBVIEW" || document.activeElement.tagName !== "WEBVIEW") {
+              keyboard = element;
+            }
+            document.activeElement = element;
+          },
+          blur: () => {
+            document.activeElement = document.body;
+            keyboard = document.body;
+          },
+        };
+        return element;
+      };
+      const take = (element: Element) => {
+        document.activeElement = element;
+        keyboard = element;
+      };
+      const body = makeElement("BODY");
+      const elements = {
+        mine: makeElement("WEBVIEW", 6),
+        pressed: makeElement("WEBVIEW", 7),
+        field: makeElement("INPUT"),
+      };
+      const document = { body, activeElement: elements.mine };
+      let keyboard = elements.mine;
+      const context = NodeVM.createContext({ document });
+      const guest = makeUnfocusedGuest(7, {
+        isDestroyed: () => false,
+        executeJavaScript: async (script: string) => NodeVM.runInContext(script, context),
+      });
+      const click = () => guest.emit("before-mouse-event", {}, { type: "mouseDown" });
+      const debuggee = {
+        sendCommand: async () => {
+          // The window hears of a relayed mouse press once, and of a touch never.
+          if (type === "mousePressed") click();
+          take(elements.pressed);
+          if (person === "clicks the pressed tab") click();
+          if (person === "goes to the app") take(elements.field);
+          return {};
+        },
+      };
+      await sendPageCommand(guest, debuggee as unknown as Electron.Debugger, method, { type });
+      expect(document.activeElement).toBe(elements[ends]);
+      expect(keyboard).toBe(elements[ends]);
+      expect(guest.listenerCount("before-mouse-event")).toBe(0);
       expect(Object.keys(context)).toEqual(["document"]);
     },
   );
@@ -226,17 +323,13 @@ describe("preview guest input", () => {
       const captureStarted = Promise.withResolvers<void>();
       const finishCapture = Promise.withResolvers<void>();
       const events: Array<unknown> = [];
-      const guest = {
-        id: 7,
-        focusedFrame: null,
-        hostWebContents: {
-          isDestroyed: () => false,
-          executeJavaScript: async () => {
-            captureStarted.resolve();
-            await finishCapture.promise;
-          },
+      const guest = makeUnfocusedGuest(7, {
+        isDestroyed: () => false,
+        executeJavaScript: async () => {
+          captureStarted.resolve();
+          await finishCapture.promise;
         },
-      };
+      });
       const debuggee = {
         sendCommand: async (_method: string, params: Record<string, unknown>) => {
           events.push(params["type"]);
@@ -245,12 +338,7 @@ describe("preview guest input", () => {
         },
       };
       const send = (type: string) =>
-        sendPageCommand(
-          guest as unknown as Electron.WebContents,
-          debuggee as unknown as Electron.Debugger,
-          method,
-          { type },
-        );
+        sendPageCommand(guest, debuggee as unknown as Electron.Debugger, method, { type });
       const pressed = send(press);
       await captureStarted.promise;
       const released = send(release);

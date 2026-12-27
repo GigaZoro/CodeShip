@@ -101,9 +101,13 @@ const evaluate = async (debuggee: Electron.Debugger, expression: string) => {
 /** Host focus shared by the presses in flight in one window, so a later press keeps the field an earlier one saved. */
 const HOST_FOCUS = "globalThis.__t3PreviewFocus";
 
-/** A CDP pointer press focuses the guest's native view even with focus emulation enabled. */
+/**
+ * A CDP pointer press focuses the guest's native view even with focus emulation enabled, so the
+ * keyboard goes back to what had it: a field of the app's, or the guest of another tab.
+ */
 const sendPointerPress = async (
   webContents: Electron.WebContents,
+  type: "mousePressed" | "touchStart",
   dispatch: () => Promise<unknown>,
 ) => {
   const host = webContents.hostWebContents;
@@ -112,18 +116,25 @@ const sendPointerPress = async (
   await host.executeJavaScript(`(() => {
     const state = (${HOST_FOCUS} ??= { saved: null, presses: [] });
     const active = document.activeElement;
-    let pressed = false;
+    let guest = null;
     try {
-      pressed = active?.tagName === "WEBVIEW" && state.presses.includes(active.getWebContentsId());
+      if (active?.tagName === "WEBVIEW") guest = active.getWebContentsId();
     } catch {}
-    if (!pressed) {
-      state.saved = active && active !== document.body && active.tagName !== "WEBVIEW" ? active : null;
+    if (guest === null || !state.presses.includes(guest)) {
+      state.saved = active && active !== document.body && guest !== ${webContents.id} ? active : null;
     }
     state.presses.push(${webContents.id});
   })()`);
+  // The window hears of a relayed mouse press once and of a touch never: any other is the person's.
+  let personPresses = type === "mousePressed" ? -1 : 0;
+  const mouseHeard = (_event: unknown, { type: heard }: Electron.MouseInputEvent) => {
+    if (heard === "mouseDown") personPresses += 1;
+  };
+  webContents.on("before-mouse-event", mouseHeard);
   try {
     return await dispatch();
   } finally {
+    webContents.off("before-mouse-event", mouseHeard);
     if (!host.isDestroyed()) {
       // Membership check: a host reload starts a new state without this press.
       await host.executeJavaScript(`(() => {
@@ -132,10 +143,15 @@ const sendPointerPress = async (
         if (index < 0) return;
         state.presses.splice(index, 1);
         if (state.presses.length === 0) delete ${HOST_FOCUS};
+        if (${personPresses > 0}) return;
         const current = document.activeElement;
         try {
           if (state.saved?.isConnected && current?.tagName === "WEBVIEW" &&
-              current.getWebContentsId() === ${webContents.id}) state.saved.focus({ preventScroll: true });
+              current.getWebContentsId() === ${webContents.id}) {
+            // One webview takes the keyboard from another only once the app's page has it.
+            current.blur();
+            state.saved.focus({ preventScroll: true });
+          }
         } catch {}
       })()`);
     }
@@ -282,8 +298,9 @@ const sendPointerCommand = async (
             ? sendToFrame(debuggee, method, routed)
             : debuggee.sendCommand(method, params, sessionId),
         );
-      return params["type"] === "mousePressed" || params["type"] === "touchStart"
-        ? sendPointerPress(webContents, dispatch)
+      const { type } = params;
+      return type === "mousePressed" || type === "touchStart"
+        ? sendPointerPress(webContents, type, dispatch)
         : dispatch();
     });
   pointerCommands.set(webContents, current);
