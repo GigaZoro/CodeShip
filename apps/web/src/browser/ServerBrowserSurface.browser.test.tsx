@@ -221,6 +221,39 @@ describe("ServerBrowserSurface history", () => {
   });
 });
 
+describe("ServerBrowserSurface dialogs", () => {
+  it("answers the dialog on screen, and starts a new one with its own text", async () => {
+    setup();
+    const { screen } = await renderSurface("you");
+    await using _screen = screen;
+    const handlers = mocks.createClient.mock.calls.at(-1)![1];
+    // The page asks the same thing each time, so only the id tells its dialogs apart.
+    const ask = (id: string) =>
+      act(() =>
+        handlers.onControl?.({
+          canOperate: true,
+          controller: "you",
+          generation: 1,
+          dialog: { id, type: "prompt", message: "Name?", defaultValue: "Guest" },
+        }),
+      );
+    const answers = () => mocks.sent.filter((input) => input.type === "dialog");
+
+    await ask("first");
+    await screen.getByLabelText("Dialog response").fill("Alice");
+    await ask("first");
+    await screen.getByRole("button", { name: "Accept" }).click();
+    expect(answers()).toEqual([
+      { type: "dialog", accept: true, dialogId: "first", promptText: "Alice" },
+    ]);
+
+    await ask("second");
+    await expect.element(screen.getByLabelText("Dialog response")).toHaveValue("Guest");
+    await screen.getByRole("button", { name: "Dismiss" }).click();
+    expect(answers().at(-1)).toEqual({ type: "dialog", accept: false, dialogId: "second" });
+  });
+});
+
 describe("ServerBrowserSurface frames", () => {
   it("reports a connected stream that never delivers a frame until one arrives", async () => {
     setup();

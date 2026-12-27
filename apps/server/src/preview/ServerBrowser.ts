@@ -4,7 +4,11 @@
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { INCOGNITO_BROWSER_PROFILE_ID } from "@t3tools/contracts/browserProfile";
 import { PROVIDER_SEND_TURN_MAX_FILE_BYTES } from "@t3tools/contracts/chatAttachment";
-import { DESKTOP_BROWSER_ATTACH_WAIT_MS } from "@t3tools/contracts/desktopBrowser";
+import {
+  DESKTOP_BROWSER_ATTACH_WAIT_MS,
+  type DesktopDialogAnswer,
+  type DesktopDialogOpening,
+} from "@t3tools/contracts/desktopBrowser";
 import {
   PreviewClearProfileError,
   type PreviewEvent,
@@ -72,7 +76,6 @@ import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type {
   BrowserContext,
   CDPSession,
-  Dialog,
   Download,
   FileChooser,
   Frame,
@@ -307,6 +310,8 @@ export type ServerBrowserViewerOutput =
       readonly controller: "agent" | "you" | "another-viewer" | "unclaimed";
       readonly generation: number;
       readonly dialog: {
+        /** A viewer sends it back, so an answer that arrives late reaches no later dialog. */
+        readonly id: string;
         readonly type: string;
         readonly message: string;
         readonly defaultValue: string;
@@ -441,6 +446,15 @@ interface Recording {
   readonly drained: () => Promise<void>;
 }
 
+/** A dialog that a page has open and that holds its script until somebody answers. */
+interface PageDialog {
+  readonly id: string;
+  readonly type: string;
+  readonly message: string;
+  readonly defaultValue: string;
+  readonly answer: (input: PreviewAutomationDialogInput, byViewer: boolean) => Promise<unknown>;
+}
+
 interface ServerTab {
   readonly threadId: ThreadId;
   readonly tabId: string;
@@ -460,8 +474,6 @@ interface ServerTab {
   readonly actionTimeline: Array<PreviewAutomationActionEvent>;
   readonly control: SessionControl;
   agentOperating: boolean;
-  /** The agent's steps that run now, for the desktop. */
-  agentSteps: number;
   fileChooserIntercepted: boolean;
   readonly onFileChooser: (chooser: FileChooser) => void;
 
@@ -478,7 +490,7 @@ interface ServerTab {
     readonly accept: string;
     readonly offeredTo: string | null;
   } | null;
-  dialog: Dialog | null;
+  dialog: PageDialog | null;
   setting: PreviewViewportSetting;
   /** False while the page has not taken `setting`, so the next setting event applies it again. */
   settingApplied: boolean;
@@ -838,14 +850,11 @@ const make = Effect.gen(function* () {
     await reopening.catch(constVoid);
   };
 
-  const dialogStatus = (tab: ServerTab) =>
-    tab.dialog
-      ? {
-          type: tab.dialog.type(),
-          message: tab.dialog.message().slice(0, 4000),
-          defaultValue: tab.dialog.defaultValue().slice(0, 4000),
-        }
-      : null;
+  const dialogStatus = ({ type, message, defaultValue }: PageDialog) => ({
+    type,
+    message: message.slice(0, 4000),
+    defaultValue: defaultValue.slice(0, 4000),
+  });
 
   const humanControls = () =>
     new BrowserControlInterrupted({
@@ -855,10 +864,13 @@ const make = Effect.gen(function* () {
 
   /**
    * The person at the desktop is reading the open dialog in the app's own box, so the agent must
-   * not answer it. A person who controls a viewer still may: that box can be far from them.
+   * neither answer it nor close the tab. A person who controls a viewer still may answer: that box
+   * can be far from them. The desktop itself refuses an answer that crosses its question.
    */
   const personAnswers = (tab: ServerTab) =>
-    tab.dialog !== null && tab.desktop !== null && desktopChannel.personAnswersDialog(tab);
+    tab.dialog !== null &&
+    tab.desktop !== null &&
+    desktopChannel.personAnswersDialog(tab, tab.dialog.id);
 
   /** An open dialog holds the page, so nothing an agent does there gets through until its answer. */
   const refuseBehindDialog = (tab: ServerTab) => {
@@ -894,15 +906,31 @@ const make = Effect.gen(function* () {
                 ? "agent"
                 : "unclaimed",
         generation: tab.control.generation,
-        dialog: dialogStatus(tab),
+        dialog: tab.dialog && { id: tab.dialog.id, ...dialogStatus(tab.dialog) },
       });
   };
 
-  const resolveDialog = async (tab: ServerTab, input: PreviewAutomationDialogInput) => {
+  const dialogOpened = (tab: ServerTab, dialog: PageDialog) => {
+    // Closing is already decided, so an unsaved-changes guard must not keep the page open.
+    if (tab.closing && dialog.type === "beforeunload") {
+      void dialog.answer({ accept: true }, false).catch(constVoid);
+      return;
+    }
+    tab.dialog = dialog;
+    broadcastControl(tab);
+  };
+
+  /** Without an id, as from an agent or an older viewer, it answers the dialog open right now. */
+  const resolveDialog = async (
+    tab: ServerTab,
+    input: PreviewAutomationDialogInput,
+    byViewer: boolean,
+    dialogId?: string,
+  ) => {
     const dialog = tab.dialog;
-    if (!dialog) throw new Error("No dialog is pending.");
-    if (input.accept) await dialog.accept(input.promptText);
-    else await dialog.dismiss();
+    if (!dialog || (dialogId !== undefined && dialogId !== dialog.id))
+      throw new Error("No dialog is pending.");
+    await dialog.answer(input, byViewer);
     if (tab.dialog === dialog) tab.dialog = null;
     ServerBrowserPage.invalidateRefs(tab.page);
     broadcastControl(tab);
@@ -1329,7 +1357,6 @@ const make = Effect.gen(function* () {
       actionTimeline: [],
       control,
       agentOperating: false,
-      agentSteps: 0,
       fileChooserIntercepted: false,
       onFileChooser: (chooser) => {
         pendingFileChooserOffer = pendingFileChooserOffer
@@ -1399,6 +1426,26 @@ const make = Effect.gen(function* () {
       });
       // A read a navigation broke has a fresh page to measure.
       cdp.on("Page.loadEventFired", remeasure);
+      // The desktop names each dialog and decides who may answer it. Playwright's own handle takes
+      // one answer only, so one the desktop refused would leave nothing to answer with.
+      cdp.on("Page.javascriptDialogOpening", (opening) => {
+        const { dialogId } = opening as typeof opening & DesktopDialogOpening;
+        dialogOpened(tab, {
+          id: dialogId,
+          type: opening.type,
+          message: opening.message,
+          defaultValue: opening.defaultPrompt ?? "",
+          answer: ({ accept, promptText }, viewer) => {
+            const answer: DesktopDialogAnswer = {
+              dialogId,
+              viewer,
+              accept,
+              ...(promptText === undefined ? {} : { promptText }),
+            };
+            return cdp.send("Page.handleJavaScriptDialog", answer);
+          },
+        });
+      });
       // Closing a dialog resizes nothing, and the host can close it without us.
       cdp.on("Page.javascriptDialogClosed", () => {
         if (tab.dialog !== null) {
@@ -1537,14 +1584,16 @@ const make = Effect.gen(function* () {
         timestamp: new Date().toISOString(),
       });
     });
+    // Playwright dismisses a dialog that nothing listens for, also one the desktop reports above.
     page.on("dialog", (dialog) => {
-      // Closing is already decided, so an unsaved-changes guard must not keep the page open.
-      if (tab.closing && dialog.type() === "beforeunload") {
-        void dialog.accept().catch(constVoid);
-        return;
-      }
-      tab.dialog = dialog;
-      broadcastControl(tab);
+      if (desktop) return;
+      dialogOpened(tab, {
+        id: NodeCrypto.randomUUID(),
+        type: dialog.type(),
+        message: dialog.message(),
+        defaultValue: dialog.defaultValue(),
+        answer: ({ accept, promptText }) => (accept ? dialog.accept(promptText) : dialog.dismiss()),
+      });
     });
     page.on("download", (download) => void saveDownload(tab, download));
     updateFileChooserInterception(tab);
@@ -1793,15 +1842,16 @@ const make = Effect.gen(function* () {
   ) => {
     const tab = tabs.get(tabKey(input.threadId, input.tabId));
     const open = tab?.fileChooser;
-    if (
-      !tab ||
-      !open ||
-      open.id !== input.chooserId ||
-      open.offeredTo === null ||
-      open.offeredTo !== tab.control.controller
-    )
-      return false;
+    if (!tab || !open || open.id !== input.chooserId) return false;
+    const mayAnswer = () =>
+      tab.fileChooser === open &&
+      open.offeredTo !== null &&
+      open.offeredTo === tab.control.controller;
+    if (!mayAnswer()) return false;
     if (input.files.length > 0) {
+      // The page hears of the files at once, and what it does with them is the viewer's.
+      await viewerActed(tab);
+      if (!mayAnswer()) return false;
       await open.chooser.setFiles(
         open.chooser.isMultiple() ? [...input.files] : input.files.slice(0, 1),
       );
@@ -2232,7 +2282,7 @@ const make = Effect.gen(function* () {
         ownedByCaller: tab.control.agentId === agentSessionId,
         generation: tab.control.generation,
       },
-      dialog: personAnswers(tab) ? null : dialogStatus(tab),
+      dialog: tab.dialog && !personAnswers(tab) ? dialogStatus(tab.dialog) : null,
       fileChooser: tab.fileChooser
         ? { multiple: tab.fileChooser.chooser.isMultiple(), accept: tab.fileChooser.accept }
         : null,
@@ -2276,17 +2326,17 @@ const make = Effect.gen(function* () {
 
   const desktopKey = ({ threadId, tabId }: ServerTab) => ({ threadId, tabId });
 
-  /** Tells the desktop, which keeps a page quiet while the agent leads it, that the agent does. */
+  /**
+   * Tells the desktop, which keeps a page quiet while the agent leads it, that the agent does.
+   * `tab.control` runs one step at a time.
+   */
   const asAgentStep = async <A>(tab: ServerTab, run: () => Promise<A>) => {
     if (!tab.desktop) return run();
-    tab.agentSteps += 1;
     try {
       await runPromise(desktopChannel.agentStep(desktopKey(tab), true));
       return await run();
     } finally {
-      tab.agentSteps -= 1;
-      // The answer to a dialog ends before the step that opened it.
-      if (tab.agentSteps === 0) await runPromise(desktopChannel.agentStep(desktopKey(tab), false));
+      await runPromise(desktopChannel.agentStep(desktopKey(tab), false));
     }
   };
 
@@ -2894,18 +2944,18 @@ const make = Effect.gen(function* () {
     // Closing must unblock an action waiting on a dialog, without queueing behind it.
     if (request.operation === "close") {
       if (tab.control.agentId === null) throw notAnAgentTab();
-      if (tab.control.controller !== null) throw humanControls();
+      if (tab.control.controller !== null || personAnswers(tab)) throw humanControls();
       await runPromise(manager.close({ threadId: tab.threadId, tabId: tab.tabId }));
       dropTab(tab, false);
       return {};
     }
     // Resolve dialogs outside the queue, with ownership checked, to unblock waiting clicks.
     if (request.operation === "dialog") {
-      if (tab.control.controller !== null || personAnswers(tab)) throw humanControls();
+      if (tab.control.controller !== null) throw humanControls();
       try {
-        await asAgentStep(tab, () => resolveDialog(tab, input as PreviewAutomationDialogInput));
+        await resolveDialog(tab, input as PreviewAutomationDialogInput, false);
       } catch (cause) {
-        // The person took the dialog over while this answer was on its way.
+        // The desktop refused it for that person, perhaps while it was on its way.
         if (personAnswers(tab)) throw humanControls();
         throw cause;
       }
@@ -3437,15 +3487,20 @@ const make = Effect.gen(function* () {
           tab.control.trackUntilHandoff(tab.page.goto(url, VIEWER_NAVIGATION_OPTIONS));
         }
         return;
-      case "history":
+      case "history": {
+        const back = num(message.delta) < 0;
+        const { currentIndex, entries } = await session.send("Page.getNavigationHistory");
+        // Leaving a busy page stops its script, which a page that stays must keep.
+        if (entries[currentIndex + (back ? -1 : 1)] === undefined) return;
         tab.pendingInitialRequestUrl = null;
         await leaveBusyPage(tab, session);
         tab.control.trackUntilHandoff(
-          num(message.delta) < 0
+          back
             ? tab.page.goBack(VIEWER_NAVIGATION_OPTIONS)
             : tab.page.goForward(VIEWER_NAVIGATION_OPTIONS),
         );
         return;
+      }
       case "stopLoading": {
         const generation = tab.navigationGeneration;
         tab.stoppedGeneration = generation;
@@ -3709,13 +3764,17 @@ const make = Effect.gen(function* () {
               tab.control.controller === viewer.id &&
               typeof message.accept === "boolean"
             ) {
-              await viewerActed(tab);
-              await resolveDialog(tab, {
-                accept: message.accept,
-                ...(typeof message.promptText === "string"
-                  ? { promptText: message.promptText }
-                  : {}),
-              });
+              await resolveDialog(
+                tab,
+                {
+                  accept: message.accept,
+                  ...(typeof message.promptText === "string"
+                    ? { promptText: message.promptText }
+                    : {}),
+                },
+                true,
+                typeof message.dialogId === "string" ? message.dialogId : undefined,
+              );
             } else {
               const dispatch = async (input: Record<string, unknown>) => {
                 await dispatchViewerInput(tab, session, viewer, input);

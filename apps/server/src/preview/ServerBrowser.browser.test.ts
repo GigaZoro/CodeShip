@@ -8,6 +8,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { it } from "@effect/vitest";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { DesktopDialogAnswer } from "@t3tools/contracts/desktopBrowser";
 import { PreviewTabId } from "@t3tools/contracts/preview";
 import {
   PREVIEW_HEADLESS_NOTE,
@@ -98,6 +99,11 @@ function makeFrame() {
   return frame;
 }
 
+/** The one page a tab opened with, which has nowhere to go back or forward to. */
+const FIRST_PAGE = { currentIndex: 0, entries: [{}] };
+const BETWEEN_PAGES = { currentIndex: 1, entries: [{}, {}, {}] };
+let pageHistory = FIRST_PAGE;
+
 const PNG_HEADER = (() => {
   const header = Buffer.alloc(24);
   header.write("IHDR", 12);
@@ -118,7 +124,7 @@ function makeSession(
       Promise.all(events.listeners(name).map((listener) => listener(...args))),
     detach: vi.fn(async () => {}),
     send: vi.fn(async (method: string, input?: unknown): Promise<Record<string, unknown>> => {
-      if (method === "Page.getNavigationHistory") return { currentIndex: 0, entries: [{}] };
+      if (method === "Page.getNavigationHistory") return pageHistory;
       if (method === "Page.getLayoutMetrics") return { cssVisualViewport: { pageX: 0, pageY: 0 } };
       if (method === "Page.captureScreenshot") {
         if ((input as { format: string }).format === "jpeg" && heldStill) await heldStill();
@@ -480,8 +486,10 @@ const desktopLoadFailures = new Map<string, PreviewAutomationLoadError>();
 const desktopTurns = new NodeEvents.EventEmitter();
 /** Who the server said acts on a desktop tab's page, among the acts a test records itself. */
 const desktopActs: Array<string> = [];
-/** Desktop tabs whose open dialog the person at the desktop answers. */
-const personDialogTabs = new Set<string>();
+/** Runs once a desktop heard that a viewer acts, before the server does what they asked for. */
+let onViewerActed: Effect.Effect<void> = Effect.void;
+/** The dialog of each desktop tab that the person at the desktop was asked about. */
+const personDialogs = new Map<string, string>();
 const desktopConnections: Array<{
   endpoint: string;
   context: ReturnType<typeof makeContext>;
@@ -556,8 +564,12 @@ const fakeDesktopChannel = Layer.succeed(DesktopChannel.DesktopBrowserChannel, {
   turn: (threadId, active) => Effect.sync(() => desktopTurns.emit("turn", threadId, active)),
   agentStep: (_key, active) =>
     Effect.sync(() => void desktopActs.push(active ? "agent starts" : "agent ends")),
-  viewerActed: () => Effect.sync(() => void desktopActs.push("viewer acts")),
-  personAnswersDialog: (key) => personDialogTabs.has(key.tabId),
+  viewerActed: () =>
+    Effect.suspend(() => {
+      desktopActs.push("viewer acts");
+      return onViewerActed;
+    }),
+  personAnswersDialog: (key, dialogId) => personDialogs.get(key.tabId) === dialogId,
 });
 const dependenciesWith = (desktopChannel: Layer.Layer<DesktopChannel.DesktopBrowserChannel>) =>
   Layer.mergeAll(
@@ -626,6 +638,51 @@ const stallViewer = (viewer: ServerBrowser.ServerBrowserViewer) => {
 };
 const viewportSizes = (items: ReadonlyArray<ServerBrowser.ServerBrowserViewerOutput>) =>
   items.flatMap((item) => (item._tag === "viewport" ? [`${item.width}x${item.height}`] : []));
+/** The dialogs of a desktop tab's page, which the desktop names and lets nobody else answer. */
+const desktopDialogs = (tabId: string, { page, sessions }: ReturnType<typeof makeContext>) => {
+  const cdp = sessions[0]!;
+  let count = 0;
+  let current: string | null = null;
+  const dialogs = {
+    /** The answers that reached the page. */
+    answers: [] as Array<DesktopDialogAnswer>,
+    /** Runs as the next answer reaches the desktop, before it decides. */
+    onAnswer: null as (() => void) | null,
+    open: () => {
+      current = `dialog-${++count}`;
+      const opening = { type: "confirm", message: "Delete row?" };
+      cdp.emit("Page.javascriptDialogOpening", { ...opening, dialogId: current });
+      // Playwright hears of it too, and dismisses one that nothing listens for.
+      const heard = page.emit("dialog", {
+        type: () => opening.type,
+        message: () => opening.message,
+        defaultValue: () => "",
+        accept: () => Promise.reject(new Error("Only the desktop answers this dialog.")),
+        dismiss: () => Promise.reject(new Error("Only the desktop answers this dialog.")),
+      });
+      expect(heard).toBe(true);
+      return current;
+    },
+    close: () => {
+      current = null;
+      return cdp.emitAsync("Page.javascriptDialogClosed");
+    },
+    askPerson: () => void personDialogs.set(tabId, current!),
+  };
+  const send = cdp.send.getMockImplementation()!;
+  cdp.send.mockImplementation(async (method, input) => {
+    if (method !== "Page.handleJavaScriptDialog") return send(method, input);
+    dialogs.onAnswer?.();
+    const answer = input as DesktopDialogAnswer;
+    if (answer.dialogId !== current) throw new Error("This dialog is no longer open.");
+    if (!answer.viewer && personDialogs.get(tabId) === current)
+      throw new Error("A person answers this dialog.");
+    dialogs.answers.push(answer);
+    void dialogs.close();
+    return {};
+  });
+  return dialogs;
+};
 const openDesktopViewer = Effect.gen(function* () {
   const browser = yield* ServerBrowser.ServerBrowser;
   const manager = yield* Manager.PreviewManager;
@@ -663,7 +720,9 @@ beforeEach(() => {
   focusedFrame = null;
   desktopTabs.clear();
   shownDesktopTabs.clear();
-  personDialogTabs.clear();
+  personDialogs.clear();
+  onViewerActed = Effect.void;
+  pageHistory = FIRST_PAGE;
   desktopLoadFailures.clear();
   desktopRendersNext = false;
   desktopAttachesLate = false;
@@ -739,10 +798,12 @@ it.effect("tells the desktop which of its uses of a page are an agent's step", (
       expect(yield* acts("navigate", { url: "http://localhost:5173/a" })).toEqual(step);
       expect(yield* acts("open", { url: "http://localhost:5173/b", show: false })).toEqual(step);
 
-      // The answer to a dialog ends before the step that opened it.
+      // An answer to a dialog of the running step is no step of its own.
       const blocked = Promise.withResolvers<void>();
       const evaluating = Promise.withResolvers<void>();
-      const cdp = desktopConnections.at(-1)!.context.sessions[0]!;
+      const { context } = desktopConnections.at(-1)!;
+      const dialogs = desktopDialogs(tabId, context);
+      const cdp = context.sessions[0]!;
       const send = cdp.send.getMockImplementation()!;
       cdp.send.mockImplementation(async (method, input) => {
         if ((input as { expression?: string } | undefined)?.expression !== "remove()") {
@@ -757,18 +818,13 @@ it.effect("tells the desktop which of its uses of a page are an agent's step", (
         .invoke({ scope, tabId, operation: "evaluate", input: { expression: "remove()" } })
         .pipe(Effect.forkScoped);
       yield* Effect.promise(() => evaluating.promise);
-      page.emit("dialog", {
-        type: () => "confirm",
-        message: () => "Delete row?",
-        defaultValue: () => "",
-        accept: async () => void desktopActs.push("accept"),
-        dismiss: async () => {},
-      });
+      const dialogId = dialogs.open();
       yield* broker.invoke({ scope, tabId, operation: "dialog", input: { accept: true } });
-      expect(desktopActs).toEqual(["agent starts", "agent starts", "accept"]);
+      expect(dialogs.answers).toEqual([{ dialogId, accept: true, viewer: false }]);
+      expect(desktopActs).toEqual(["agent starts"]);
       blocked.resolve();
       yield* Fiber.join(evaluation);
-      expect(desktopActs).toEqual(["agent starts", "agent starts", "accept", "agent ends"]);
+      expect(desktopActs).toEqual(["agent starts", "agent ends"]);
 
       // No desktop draws this tab.
       desktopActs.length = 0;
@@ -793,6 +849,7 @@ it.effect.each([
 ])("tells the desktop that a person at a viewer leaves the page: $message", ({ message, act }) =>
   Effect.scoped(
     Effect.gen(function* () {
+      pageHistory = BETWEEN_PAGES;
       const manager = yield* Manager.PreviewManager;
       const { tabId, viewer, context } = yield* openDesktopViewer;
       const left = Promise.withResolvers<void>();
@@ -1007,6 +1064,32 @@ it.effect("a desktop status answers with the last viewport while the renderer ca
   ).pipe(Effect.ensuring(Effect.sync(() => vi.useRealTimers())), Effect.provide(layer)),
 );
 
+it.effect("a viewer's Back and Forward leave a page's script alone when they lead nowhere", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { browser, tabId } = yield* ready;
+      const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+      yield* viewer.input({ type: "takeControl" });
+      const { page, sessions } = contexts[0]!;
+      for (const cdp of sessions) cdp.send.mockClear();
+      const pages = [
+        { currentIndex: 0, entries: [{}], delta: -1 },
+        { currentIndex: 0, entries: [{}], delta: 1 },
+        { currentIndex: 0, entries: [{}, {}], delta: -1 },
+        { currentIndex: 1, entries: [{}, {}], delta: 1 },
+      ];
+      for (const { delta, ...history } of pages) {
+        pageHistory = history;
+        yield* viewer.input({ type: "history", delta });
+      }
+      const sent = sessions.flatMap((cdp) => cdp.send.mock.calls.map(([method]) => method));
+      expect(sent.filter((method) => method.startsWith("Runtime."))).toEqual([]);
+      expect(page.goBack).not.toHaveBeenCalled();
+      expect(page.goForward).not.toHaveBeenCalled();
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 it.effect.each([
   { name: "an agent navigate", message: null },
   { name: "a viewer navigate", message: { type: "navigate", url: "http://localhost:5173/next" } },
@@ -1017,6 +1100,7 @@ it.effect.each([
 ])("$name stops a page script that never yields before it navigates", ({ message }) =>
   Effect.scoped(
     Effect.gen(function* () {
+      pageHistory = BETWEEN_PAGES;
       const { browser, broker, tabId } = yield* ready;
       const viewer = message ? yield* browser.attachViewer(viewerInput(tabId, true)) : null;
       if (viewer) yield* viewer.input({ type: "takeControl" });
@@ -1912,6 +1996,7 @@ it.effect.each([
     Effect.gen(function* () {
       const { method, message, abortEvent } = testCase;
       const blank = "blank" in testCase;
+      pageHistory = BETWEEN_PAGES;
       const { browser, broker, tabId } = yield* ready;
       const manager = yield* Manager.PreviewManager;
       const events = yield* manager.subscribeEvents;
@@ -2662,7 +2747,7 @@ it.effect("reports a pending dialog without evaluating the page and resolves it 
 it.effect("leaves a dialog to the person who reads it at the desktop, not to the agent", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { broker } = yield* ready;
+      const { broker, browser } = yield* ready;
       desktopRendersNext = true;
       const opened = yield* broker.invoke<PreviewAutomationStatus>({
         scope,
@@ -2670,53 +2755,60 @@ it.effect("leaves a dialog to the person who reads it at the desktop, not to the
         input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
       });
       const tabId = PreviewTabId.make(opened.tabId!);
-      const { page, sessions } = desktopConnections.at(-1)!.context;
-      const accept = vi.fn(async () => {});
-      page.emit("dialog", {
-        type: () => "confirm",
-        message: () => "Delete row?",
-        defaultValue: () => "",
-        accept,
-        dismiss: async () => {},
-      });
+      const dialogs = desktopDialogs(tabId, desktopConnections.at(-1)!.context);
+      const dialogId = dialogs.open();
       const status = broker.invoke<PreviewAutomationStatus>({
         scope,
         tabId,
         operation: "status",
         input: {},
       });
-      const refusal = (
-        operation: "navigate" | "open" | "dialog",
-        input: object,
-        by: typeof scope = scope,
-      ) =>
-        broker.invoke<void>({ scope: by, tabId, operation, input }).pipe(
+      const refusal = (operation: "navigate" | "open" | "dialog" | "close", input: object) =>
+        broker.invoke<void>({ scope, tabId, operation, input }).pipe(
           Effect.flip,
           Effect.map((error) => (error as { reason?: string }).reason),
         );
       const elsewhere = { url: "http://localhost:5173/other" };
 
-      expect((yield* status).dialog).toMatchObject({ message: "Delete row?" });
+      expect((yield* status).dialog).toEqual({
+        type: "confirm",
+        message: "Delete row?",
+        defaultValue: "",
+      });
       expect(yield* refusal("navigate", elsewhere)).toBe("dialogPending");
 
       // The person takes it over just as the agent's answer reaches the desktop.
-      accept.mockImplementationOnce(async () => {
-        personDialogTabs.add(tabId);
-        throw new Error("The person at this window answers this dialog.");
+      dialogs.onAnswer = dialogs.askPerson;
+      expect(yield* refusal("dialog", { accept: true })).toBe("humanControl");
+      dialogs.onAnswer = null;
+
+      const refuseAgent = Effect.gen(function* () {
+        expect((yield* status).dialog).toBeNull();
+        expect(yield* refusal("dialog", { accept: true })).toBe("humanControl");
+        expect(yield* refusal("navigate", elsewhere)).toBe("humanControl");
+        expect(yield* refusal("open", elsewhere)).toBe("humanControl");
+        // Closing the tab would take the question away from under them.
+        expect(yield* refusal("close", {})).toBe("humanControl");
+        expect(dialogs.answers).toEqual([]);
       });
-      expect(yield* refusal("dialog", { accept: true })).toBe("humanControl");
-      expect(accept).toHaveBeenCalledTimes(1);
+      yield* refuseAgent;
+      // A viewer who only looked in leaves it to that person still.
+      const visitor = yield* browser.attachViewer(viewerInput(tabId, true));
+      yield* visitor.input({ type: "takeControl" });
+      yield* visitor.input({ type: "releaseControl" });
+      yield* refuseAgent;
 
-      expect((yield* status).dialog).toBeNull();
-      desktopActs.length = 0;
-      expect(yield* refusal("dialog", { accept: true })).toBe("humanControl");
-      expect(yield* refusal("navigate", elsewhere)).toBe("humanControl");
-      expect(yield* refusal("open", elsewhere)).toBe("humanControl");
-      expect(accept).toHaveBeenCalledTimes(1);
-      expect(desktopActs).toEqual([]);
+      // The agent's refused answers used nothing up: a viewer can answer it too.
+      yield* visitor.input({ type: "takeControl" });
+      yield* visitor.input({ type: "dialog", accept: true, dialogId });
+      yield* visitor.input({ type: "releaseControl" });
+      expect(dialogs.answers).toEqual([{ dialogId, accept: true, viewer: true }]);
 
-      // They answer it there. The desktop says so again only when the next dialog opens.
-      yield* Effect.promise(() => sessions[0]!.emitAsync("Page.javascriptDialogClosed"));
+      // The page's next one is the agent's again.
+      const next = dialogs.open();
+      expect((yield* status).dialog).toMatchObject({ message: "Delete row?" });
+      yield* broker.invoke({ scope, tabId, operation: "dialog", input: { accept: false } });
+      expect(dialogs.answers.at(-1)).toEqual({ dialogId: next, accept: false, viewer: false });
       yield* broker.invoke({ scope, tabId, operation: "navigate", input: elsewhere });
     }),
   ).pipe(Effect.provide(layer)),
@@ -2725,38 +2817,84 @@ it.effect("leaves a dialog to the person who reads it at the desktop, not to the
 it.effect("shows a viewer a desktop page's dialog until it is answered, there or here", () =>
   Effect.scoped(
     Effect.gen(function* () {
-      const { tabId, viewer, context, cdp } = yield* openDesktopViewer;
-      const dialogs = Effect.map(Queue.takeAll(viewer.output), (output) =>
-        output.flatMap((item) => (item._tag === "control" ? [item.dialog?.message ?? null] : [])),
+      const { tabId, viewer, context } = yield* openDesktopViewer;
+      const dialogs = desktopDialogs(tabId, context);
+      const shown = Effect.map(Queue.takeAll(viewer.output), (output) =>
+        output.flatMap((item) => (item._tag === "control" ? [item.dialog?.id ?? null] : [])),
       );
-      const accepted = Promise.withResolvers<void>();
-      const open = () =>
-        context.page.emit("dialog", {
-          type: () => "confirm",
-          message: () => "Delete row?",
-          defaultValue: () => "",
-          accept: async () => {
-            desktopActs.push("accept");
-            accepted.resolve();
-          },
-          dismiss: async () => {},
-        });
-      personDialogTabs.add(tabId);
-      yield* dialogs;
+      yield* shown;
 
-      open();
-      expect(yield* dialogs).toEqual(["Delete row?"]);
-      yield* Effect.promise(() => cdp.emitAsync("Page.javascriptDialogClosed"));
-      expect(yield* dialogs).toEqual([null]);
+      const there = dialogs.open();
+      dialogs.askPerson();
+      expect(yield* shown).toEqual([there]);
+      yield* Effect.promise(() => dialogs.close());
+      expect(yield* shown).toEqual([null]);
 
       // The box at the desktop can be far from the person who controls this viewer.
-      open();
-      desktopActs.length = 0;
-      yield* viewer.input({ type: "dialog", accept: true });
-      yield* Effect.promise(() => accepted.promise);
-      expect(desktopActs).toEqual(["viewer acts", "accept"]);
+      const here = dialogs.open();
+      dialogs.askPerson();
+      expect(yield* shown).toEqual([here]);
+      yield* viewer.input({ type: "dialog", accept: true, promptText: "yes", dialogId: here });
+      expect(dialogs.answers).toEqual([
+        { dialogId: here, accept: true, promptText: "yes", viewer: true },
+      ]);
+      expect((yield* shown).at(-1)).toBeNull();
     }),
   ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each(["desktop", "headless"] as const)(
+  "a viewer's late answer reaches no later dialog of a %s page",
+  (kind) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const accepted: Array<number> = [];
+        let count = 0;
+        const openPage = Effect.gen(function* () {
+          if (kind === "desktop") {
+            const { tabId, viewer, context } = yield* openDesktopViewer;
+            const dialogs = desktopDialogs(tabId, context);
+            dialogs.onAnswer = () => void accepted.push(count);
+            return { viewer, open: () => void (++count, dialogs.open()) };
+          }
+          const { browser, tabId } = yield* ready;
+          const viewer = yield* browser.attachViewer(viewerInput(tabId, true));
+          const open = () => {
+            const own = ++count;
+            contexts[0]!.page.emit("dialog", {
+              type: () => "confirm",
+              message: () => "Delete row?",
+              defaultValue: () => "",
+              accept: async () => void accepted.push(own),
+              dismiss: async () => {},
+            });
+          };
+          return { viewer, open };
+        });
+        const { viewer, open } = yield* openPage;
+        yield* viewer.input({ type: "takeControl" });
+        const dialogId = Effect.map(
+          Queue.takeAll(viewer.output),
+          (output) => output.findLast((item) => item._tag === "control")?.dialog?.id,
+        );
+
+        // Two clicks on Accept, and the page asks the same again in between.
+        open();
+        const first = yield* dialogId;
+        expect(first).toEqual(expect.any(String));
+        yield* viewer.input({ type: "dialog", accept: true, dialogId: first });
+        open();
+        yield* viewer.input({ type: "dialog", accept: true, dialogId: first });
+        expect(accepted).toEqual([1]);
+        const second = yield* dialogId;
+        expect(second).toEqual(expect.any(String));
+        expect(second).not.toBe(first);
+
+        // A viewer from before dialogs had ids still answers the one that is open.
+        yield* viewer.input({ type: "dialog", accept: true });
+        expect(accepted).toEqual([1, 2]);
+      }),
+    ).pipe(Effect.provide(layer)),
 );
 
 it.effect("closing an isolated tab closes its context only after the page closes", () =>
@@ -3684,6 +3822,41 @@ it.effect("a page's file picker goes to the controller and takes its uploaded fi
   ).pipe(Effect.provide(layer)),
 );
 
+it.effect("tells the desktop that a viewer picks files before the page gets them", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const browser = yield* ServerBrowser.ServerBrowser;
+      const { tabId, viewer, context } = yield* openDesktopViewer;
+      yield* viewer.input({ type: "takeControl" });
+      context.page.setChooserFiles.mockImplementation(async () => void desktopActs.push("files"));
+      const pick = (files: ReadonlyArray<string>) =>
+        Effect.gen(function* () {
+          context.page.openFileChooser();
+          let offered = yield* Queue.take(viewer.output);
+          while (offered._tag !== "fileChooser") offered = yield* Queue.take(viewer.output);
+          desktopActs.length = 0;
+          return yield* browser.answerFileChooser({
+            threadId: scope.thread.threadId,
+            tabId,
+            chooserId: offered.id,
+            files: files.map((name) => ({ name, mimeType: "text/csv", buffer: Buffer.from("") })),
+          });
+        });
+
+      expect(yield* pick(["a.csv"])).toBe(true);
+      expect(desktopActs).toEqual(["viewer acts", "files"]);
+      // The page hears of no cancelled picker.
+      expect(yield* pick([])).toBe(true);
+      expect(desktopActs).toEqual([]);
+
+      // The viewer gave the page back meanwhile, and the picker with it.
+      onViewerActed = viewer.input({ type: "releaseControl" });
+      expect(yield* pick(["b.csv"])).toBe(false);
+      expect(desktopActs).toEqual(["viewer acts"]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
 /** A controlling viewer on a real Chromium page; `click` presses and releases at a point. */
 const realSelectPage = (html: string) =>
   Effect.gen(function* () {
@@ -4273,7 +4446,7 @@ it.effect(
           };
         };
         deferReads();
-        const { viewer, cdp, context } = yield* openDesktopViewer;
+        const { viewer, cdp } = yield* openDesktopViewer;
         const answer = (width: number, height: number) => ({
           result: { value: { width, height } },
         });
@@ -4288,11 +4461,7 @@ it.effect(
         // While a dialog is open nothing reads. The host closing it clears it, and since
         // closing resizes nothing, the close itself remeasures.
         deferReads();
-        context.page.emit("dialog", {
-          type: () => "alert",
-          message: () => "",
-          defaultValue: () => "",
-        });
+        cdp.emit("Page.javascriptDialogOpening", { type: "alert", message: "", dialogId: "1" });
         yield* Effect.promise(resized);
         expect(yield* Queue.size(reads)).toBe(0);
         desktopSizeAnswer = null;

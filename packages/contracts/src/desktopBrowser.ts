@@ -25,15 +25,30 @@ export const DesktopBrowserEvent = Schema.Union([
   }),
   /** Its `<webview>` started or stopped being on screen in a desktop window. */
   Schema.Struct({ type: Schema.Literal("shown"), ...TabKey, shown: Schema.Boolean }),
-  /**
-   * Whether the person at the window, not the agent, answers the page's open dialog. Told anew
-   * for each dialog, and stale once that one closes.
-   */
-  Schema.Struct({ type: Schema.Literal("personDialog"), ...TabKey, active: Schema.Boolean }),
+  /** The window asks a person about this dialog of the page's, so the agent may not answer it. */
+  Schema.Struct({
+    type: Schema.Literal("personDialog"),
+    ...TabKey,
+    dialogId: TrimmedNonEmptyString,
+  }),
   /** No window can show the awaited tab, so the server runs it headless. */
   Schema.Struct({ type: Schema.Literal("declined"), ...TabKey }),
 ]);
 export type DesktopBrowserEvent = typeof DesktopBrowserEvent.Type;
+
+/** What the desktop adds to the `Page.javascriptDialogOpening` it relays. */
+export interface DesktopDialogOpening {
+  /** Names this one dialog, so that an answer meant for it can reach no later one. */
+  readonly dialogId: string;
+}
+
+/** The server's `Page.handleJavaScriptDialog`, which the desktop alone lets through or refuses. */
+export interface DesktopDialogAnswer extends DesktopDialogOpening {
+  readonly accept: boolean;
+  readonly promptText?: string;
+  /** Whether a person at a viewer answers, rather than the agent. */
+  readonly viewer: boolean;
+}
 
 /**
  * How long the server waits for a desktop tab to attach. The desktop keeps its window rendering

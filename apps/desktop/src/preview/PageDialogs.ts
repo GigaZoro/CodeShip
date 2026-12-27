@@ -12,25 +12,53 @@ const CANCEL_DIALOGS = "-cancel-dialogs";
  */
 export const interceptPageDialogs = (
   contents: Electron.WebContents,
-  { opened, closed }: { opened: (dialog: PageDialog) => void; closed: () => void },
+  {
+    opened,
+    answered,
+    closed,
+  }: {
+    opened: (dialog: PageDialog) => void;
+    /** The person answers one in the box; the page goes on right after. */
+    answered: () => void;
+    /** The page dropped its dialog, or left without one. */
+    closed: () => void;
+  },
 ): boolean => {
   const events: NodeJS.EventEmitter = contents;
   const [showBox, ...others] = events.listeners(RUN_DIALOG);
   if (showBox === undefined || others.length > 0) return false;
-  let open: object | null = null;
+  let open: { boxed: boolean } | null = null;
   events.removeAllListeners(RUN_DIALOG);
   events.on(RUN_DIALOG, (info: unknown, answer: (accept: boolean, text: string) => void) => {
-    const dialog = {};
+    const dialog = { boxed: false };
     open = dialog;
     // Chromium drops the answer callback with the page; calling it later can crash the app.
-    const settle = (how: () => void) => {
-      if (open !== dialog || contents.isDestroyed()) return;
-      open = null;
-      how();
-    };
+    const waits = () => open === dialog && !contents.isDestroyed();
     opened({
-      show: () => settle(() => showBox.call(contents, info, answer)),
-      dismiss: () => settle(() => answer(false, "")),
+      show: () => {
+        if (!waits() || dialog.boxed) return;
+        dialog.boxed = true;
+        let opening = true;
+        showBox.call(contents, info, (accept: boolean, text: string) => {
+          if (!waits()) return;
+          open = null;
+          // Electron itself answers one it opens no box for, prompt() among them, right away.
+          if (!opening) answered();
+          answer(accept, text);
+        });
+        opening = false;
+      },
+      dismiss: () => {
+        if (!waits() || dialog.boxed) return;
+        open = null;
+        answer(false, "");
+      },
+      withdraw: () => {
+        if (open !== dialog) return;
+        open = null;
+        // Electron closes its box on this, but does not hear of an answer given elsewhere.
+        if (dialog.boxed) events.emit(CANCEL_DIALOGS);
+      },
     });
   });
   events.on(CANCEL_DIALOGS, () => {

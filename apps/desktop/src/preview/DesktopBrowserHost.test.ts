@@ -1,6 +1,10 @@
 // @effect-diagnostics nodeBuiltinImport:off - Stands in for an Electron debugger and joins download paths as the host does.
 import { describe, expect, it, vi } from "@effect/vitest";
-import { DESKTOP_BROWSER_ATTACH_WAIT_MS, DesktopBrowserEvent } from "@t3tools/contracts";
+import {
+  DESKTOP_BROWSER_ATTACH_WAIT_MS,
+  DesktopBrowserEvent,
+  type DesktopDialogAnswer,
+} from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
@@ -29,6 +33,7 @@ const decodeCdpMessage = Schema.decodeUnknownSync(
       id: Schema.optional(Schema.Number),
       method: Schema.optional(Schema.String),
       sessionId: Schema.optional(Schema.String),
+      params: Schema.optional(Schema.Struct({ dialogId: Schema.optional(Schema.String) })),
     }),
   ),
 );
@@ -79,12 +84,15 @@ const agentStep = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], activ
 /** An agent's step that sends the page no input, such as a script. */
 const agentActs = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
   Effect.andThen(agentStep(host, true), agentStep(host, false));
-/** A dialog that records how it was answered. */
+/** A dialog that records what became of it. */
 const pageDialog = () => {
-  const answers: Array<"shown" | "cancelled"> = [];
+  const answers: Array<"shown" | "cancelled" | "withdrawn"> = [];
   const dialog: DesktopBrowserHost.PageDialog = {
     show: () => void answers.push("shown"),
     dismiss: () => void answers.push("cancelled"),
+    withdraw: () => {
+      if (answers.at(-1) === "shown") answers.push("withdrawn");
+    },
   };
   return { answers, dialog };
 };
@@ -127,6 +135,8 @@ const makeDebuggee = (
   const focusEmulation: Array<boolean> = [];
   const screencastCommands: Array<{ method: string; params: unknown }> = [];
   const backgroundThrottling: Array<boolean> = [];
+  const dialogAnswers: Array<unknown> = [];
+  const emit = (method: string, params: unknown) => emitter.emit("message", {}, method, params, "");
   const debuggee = Object.assign(emitter, {
     sendCommand: (
       method: string,
@@ -144,6 +154,13 @@ const makeDebuggee = (
         }
         if (method === "Page.getFrameTree") {
           resolve({ frameTree: { frame: { id: "GUEST" } } });
+          return;
+        }
+        if (method === "Page.handleJavaScriptDialog") {
+          dialogAnswers.push(params);
+          // Chromium closes the dialog, and says so, before this call returns.
+          emit("Page.javascriptDialogClosed", { result: true });
+          resolve({});
           return;
         }
         if (method === "Emulation.setFocusEmulationEnabled") {
@@ -203,7 +220,16 @@ const makeDebuggee = (
       webContents: webContents as unknown as Electron.WebContents,
       debugger: debuggee as unknown as Electron.Debugger,
     },
-    emit: (method: string, params: unknown) => emitter.emit("message", {}, method, params, ""),
+    emit,
+    /** Each answer to a dialog that Chromium received. */
+    dialogAnswers,
+    startNavigation: (details: { isMainFrame?: boolean; isSameDocument?: boolean } = {}) =>
+      webContents.emit("did-start-navigation", {
+        isMainFrame: true,
+        isSameDocument: false,
+        ...details,
+      }),
+    stopLoading: () => webContents.emit("did-stop-loading"),
     navigate: () => webContents.emit("did-navigate"),
     domReady: () => webContents.emit("dom-ready"),
     destroy: () => {
@@ -2327,12 +2353,18 @@ describe("DesktopBrowserHost", () => {
       const debuggee = makeDebuggee();
       const source = debuggee.tab.webContents;
       host.attach(key, debuggee.tab);
-      const relayed = () => [
-        host.pressRelayed(source, { key: "r" }),
-        host.pressRelayed(source, { key: "F5" }),
-        host.pressRelayed(source, { button: "back" }),
-        host.pressRelayed(source, { button: "forward" }),
-      ];
+      const held = { alt: false, control: false, meta: false, shift: false };
+      const presses = {
+        r: { ...held, key: "r" },
+        "Ctrl+R": { ...held, key: "r", control: true },
+        F5: { ...held, key: "F5" },
+        back: { button: "back" },
+        forward: { button: "forward" },
+      };
+      const relayed = () =>
+        Object.entries(presses).flatMap(([name, press]) =>
+          host.pressRelayed(source, press) ? [name] : [],
+        );
       const send = (id: number, method: string, params: Record<string, unknown>) =>
         Effect.andThen(
           host.handleCommandLine(
@@ -2349,16 +2381,28 @@ describe("DesktopBrowserHost", () => {
           ),
           settle,
         );
-      expect(relayed()).toEqual([false, false, false, false]);
+      expect(relayed()).toEqual([]);
 
-      yield* send(1, "Input.dispatchKeyEvent", { type: "rawKeyDown", key: "R" });
-      expect(relayed()).toEqual([true, false, false, false]);
-      debuggee.release();
-      yield* settle;
-      expect(relayed()).toEqual([false, false, false, false]);
-
-      yield* send(2, "Input.dispatchMouseEvent", { type: "mouseReleased", button: "back" });
-      expect(relayed()).toEqual([false, false, true, false]);
+      // A press of the same key with other modifiers is another one: the person can reload the
+      // page while it still types the agent's letter.
+      for (const [type, params, expected] of [
+        ["rawKeyDown", { key: "R" }, ["r"]],
+        ["keyDown", { key: "r", modifiers: 0 }, ["r"]],
+        ["rawKeyDown", { key: "r", modifiers: 2 }, ["Ctrl+R"]],
+        ["keyUp", { key: "F5" }, []],
+        ["rawKeyDown", { key: "F5" }, ["F5"]],
+        ["mousePressed", { button: "back" }, []],
+        ["mouseReleased", { button: "back" }, ["back"]],
+      ] as const) {
+        const method = type.startsWith("mouse")
+          ? "Input.dispatchMouseEvent"
+          : "Input.dispatchKeyEvent";
+        yield* send(1, method, { type, ...params });
+        expect(relayed(), `${type} ${encodeJson(params)}`).toEqual(expected);
+        debuggee.release();
+        yield* settle;
+        expect(relayed()).toEqual([]);
+      }
     }).pipe(Effect.scoped),
   );
 
@@ -2447,108 +2491,269 @@ describe("DesktopBrowserHost", () => {
       const released = yield* open;
       yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
       expect(released).toEqual(["cancelled"]);
-
-      // The next client never heard of the dialog that opened before it came.
-      yield* listenToPage(host);
-      const late = pageDialog();
-      host.pageDialogOpened(source, late.dialog);
-      expect(late.answers).toEqual(["cancelled"]);
       debuggee.emit("Page.javascriptDialogClosed", { result: false });
 
+      yield* listenToPage(host);
       const detached = yield* open;
       host.detach(key);
       expect(detached).toEqual(["cancelled"]);
     }).pipe(Effect.scoped),
   );
 
-  it.effect("lets either the agent or the person at the window answer a dialog, not both", () =>
+  /** An agent's page whose server hears its dialogs, and what the server is told of them. */
+  const dialogsPage = (opener: DesktopBrowserHost.GuestOpener) =>
     Effect.gen(function* () {
       const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
       yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
       const host = yield* makeDrawnHost;
       const debuggee = makeDebuggee();
       const source = debuggee.tab.webContents;
-      host.claimGuest(source, "agent");
+      host.claimGuest(source, opener);
       host.attach(key, debuggee.tab);
-      const replies = yield* Queue.unbounded<string>();
-      /** Whom the server was told answers each dialog, as whether it is the person here. */
-      const persons: Array<boolean> = [];
+      /** Ids of the dialogs the server heard open, and of those it was told a person answers. */
+      const reported: Array<string | undefined> = [];
+      const persons: Array<string> = [];
+      let closed = 0;
+      const errors = yield* Queue.unbounded<string | undefined>();
       yield* host.events.pipe(
         Stream.map((line) => decodeEvent(new TextDecoder().decode(line))),
         Stream.runForEach((event) => {
-          if (event.type === "personDialog") persons.push(event.active);
-          return event.type === "cdp" ? Queue.offer(replies, event.message) : Effect.void;
+          if (event.type === "personDialog") persons.push(event.dialogId);
+          if (event.type !== "cdp") return Effect.void;
+          const { id, method, params } = decodeCdpMessage(event.message);
+          if (method === "Page.javascriptDialogOpening") reported.push(params?.dialogId);
+          if (method === "Page.javascriptDialogClosed") closed += 1;
+          return id === ANSWER_ID
+            ? Queue.offer(errors, decodeCdpError(event.message).error?.message)
+            : Effect.void;
         }),
         Effect.forkScoped,
       );
       yield* Effect.yieldNow;
       yield* listenToPage(host);
-      const answer = (id: number) =>
-        Effect.andThen(command(host, id, "Page.handleJavaScriptDialog"), settle);
-      const refused = Effect.gen(function* () {
-        yield* settle;
-        const last = (yield* Queue.takeAll(replies)).at(-1)!;
-        return decodeCdpError(last).error !== undefined;
-      });
-      const open = () => {
-        now.mockReturnValue(performance.now() + 60_000);
-        debuggee.emit("Page.javascriptDialogOpening", { type: "confirm" });
-        const asked = pageDialog();
-        host.pageDialogOpened(source, asked.dialog);
-        return asked.answers;
+      const later = (ms: number) => now.mockReturnValue(performance.now() + ms);
+      return {
+        host,
+        debuggee,
+        source,
+        persons,
+        later,
+        closed: () => closed,
+        /** Opens a dialog long after anything else happened. */
+        open: Effect.gen(function* () {
+          later(60_000);
+          debuggee.emit("Page.javascriptDialogOpening", { type: "confirm" });
+          const { answers, dialog } = pageDialog();
+          host.pageDialogOpened(source, dialog);
+          yield* settle;
+          return { answers, id: reported.at(-1)! };
+        }),
+        /** Answers as the server does; returns why it was refused, if it was. */
+        answer: (params: Partial<DesktopDialogAnswer>) =>
+          Effect.andThen(
+            host.handleCommandLine(
+              encodeJson({
+                type: "cdp",
+                ...key,
+                message: encodeJson({
+                  id: ANSWER_ID,
+                  method: "Page.handleJavaScriptDialog",
+                  params: { accept: true, ...params },
+                  sessionId: "t3-preview-page",
+                }),
+              }),
+            ),
+            Queue.take(errors),
+          ),
       };
-      const press = () => host.pressedBehindDialog(source);
-      const close = () => {
-        debuggee.emit("Page.javascriptDialogClosed", { result: true });
-        host.pageDialogClosed(source);
-      };
+    });
+  const ANSWER_ID = 99;
 
-      // The agent answers first: a press meanwhile asks nobody, unless the answer fails.
-      const agents = open();
-      yield* answer(1);
-      press();
-      expect(agents).toEqual([]);
-      debuggee.refuse(1);
-      expect(yield* refused).toBe(true);
-      press();
-      expect(agents).toEqual(["shown"]);
+  it.effect("keeps the agent from a dialog a person was asked about until it closes", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, persons, later, open, answer } = yield* dialogsPage("agent");
+      const { answers, id } = yield* open;
+      expect(persons).toEqual([]);
+      host.pressedBehindDialog(source);
+      yield* settle;
+      expect(answers).toEqual(["shown"]);
+      expect(persons).toEqual([id]);
 
-      // The person reads it now, so the agent's answer must not reach the page.
-      yield* answer(2);
-      expect(yield* refused).toBe(true);
-      expect(debuggee.sent).toEqual([1]);
-      // A person who controls a viewer can be far from this window.
-      now.mockReturnValue(performance.now() + 1);
+      // Neither a viewer who came and went nor a press in the held page leaves it to the agent.
+      later(1_000);
       yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
-      yield* answer(3);
-      expect(debuggee.sent).toEqual([1, 3]);
-      debuggee.release();
-      close();
-      expect(persons).toEqual([true, false]);
+      host.pressedBehindDialog(source);
+      host.personActed(source);
+      for (const agent of [{ dialogId: id, viewer: false }, {}]) {
+        expect(yield* answer(agent)).toBe("A person answers this dialog.");
+      }
+      expect(debuggee.dialogAnswers).toEqual([]);
+      expect(answers).toEqual(["shown"]);
 
-      // The page is that viewer's now: this window asks too, but holds nobody else off.
-      expect(open()).toEqual(["shown"]);
-      expect(persons).toEqual([true, false]);
-      close();
+      // A viewer still can, however often the agent was refused, and the box here goes away.
+      expect(yield* answer({ dialogId: id, viewer: true, promptText: "Alice" })).toBeUndefined();
+      expect(debuggee.dialogAnswers).toEqual([{ accept: true, promptText: "Alice" }]);
+      expect(answers).toEqual(["shown", "withdrawn"]);
+      expect(host.agentLedPage(source)).toBe(false);
 
-      // The person's own page asks them, and the agent's next one is the agent's again.
-      now.mockReturnValue(performance.now() + 60_000);
-      host.pageInput(source);
-      expect(open()).toEqual(["shown"]);
-      yield* settle;
-      expect(persons).toEqual([true, false, true]);
-      close();
-      yield* answer(4);
-      expect(yield* refused).toBe(true);
-      now.mockReturnValue(performance.now() + 60_000);
+      // The next one of the same page is the agent's again once the agent acts there.
+      later(1_000);
       yield* agentActs(host);
-      const next = open();
+      const next = yield* open;
+      expect(yield* answer({ dialogId: next.id, viewer: false })).toBeUndefined();
+      expect(next.answers).toEqual([]);
+      expect(persons).toEqual([id]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("takes an answer for the dialog it was meant for only", () =>
+    Effect.gen(function* () {
+      const { debuggee, open, answer } = yield* dialogsPage("agent");
+      const first = yield* open;
+      expect(yield* answer({ dialogId: first.id, viewer: false })).toBeUndefined();
+      const second = yield* open;
+      expect(second.id).not.toBe(first.id);
+      for (const late of [{ viewer: true }, { viewer: false }]) {
+        const refused = yield* answer({ dialogId: first.id, ...late });
+        expect(refused).toBe("This dialog is no longer open.");
+      }
+      expect(debuggee.dialogAnswers).toHaveLength(1);
+
+      // Playwright dismisses one that nothing listens for, and names none.
+      expect(yield* answer({ accept: false })).toBeUndefined();
+      expect(debuggee.dialogAnswers.at(-1)).toEqual({ accept: false });
+      expect(yield* answer({})).toBe("This dialog is no longer open.");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("credits what the page does next to whoever answered its dialog", () =>
+    Effect.gen(function* () {
+      const { host, source, later, open, answer } = yield* dialogsPage("person");
+      const agents = () => [host.agentLedPage(source), !host.humanStartedDownload(source)];
+      yield* agentStep(host, true);
+      const agent = yield* open;
+      yield* agentStep(host, false);
+      later(60_000);
+      expect(agents()).toEqual([false, false]);
+      expect(yield* answer({ dialogId: agent.id, viewer: false })).toBeUndefined();
+      expect(agents()).toEqual([true, true]);
+
+      later(1_000);
+      yield* agentStep(host, true);
+      const viewer = yield* open;
+      expect(yield* answer({ dialogId: viewer.id, viewer: true })).toBeUndefined();
+      expect(host.agentLedPage(source)).toBe(false);
+      yield* agentStep(host, false);
+      expect(host.agentLedPage(source)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("leaves the box a person reads open when the agent or its server goes", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, open } = yield* dialogsPage("person");
+      const { answers } = yield* open;
+      expect(answers).toEqual(["shown"]);
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      host.detach(key);
+      expect(answers).toEqual(["shown"]);
+
+      // DevTools held the debugger meanwhile, so only the page itself says that it closed.
+      host.pageDialogClosed(source);
+      host.attach(key, debuggee.tab);
+      yield* listenToPage(host);
+      host.pressedBehindDialog(source);
+      expect(answers).toEqual(["shown"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("tells the server that a dialog went with its page, which the debugger does not", () =>
+    Effect.gen(function* () {
+      const { host, source, closed, open, answer } = yield* dialogsPage("agent");
+      const { id } = yield* open;
+      host.pageDialogClosed(source);
       yield* settle;
-      expect(persons).toEqual([true, false, true, false]);
-      yield* answer(5);
-      expect(next).toEqual([]);
-      expect(debuggee.sent).toEqual([1, 3, 5]);
-      debuggee.release();
+      expect(closed()).toBe(1);
+      expect(yield* answer({ dialogId: id, viewer: false })).toBe("This dialog is no longer open.");
+      host.pageDialogClosed(source);
+      yield* settle;
+      expect(closed()).toBe(1);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("credits the agent with a navigation it started until that ends", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const host = yield* makeDrawnHost;
+      const debuggee = makeDebuggee();
+      const source = debuggee.tab.webContents;
+      const later = (ms: number) => now.mockReturnValue(performance.now() + ms);
+      const agents = () => [host.agentLedPage(source), !host.humanStartedDownload(source)];
+      host.claimGuest(source, "person");
+      host.attach(key, debuggee.tab);
+
+      // A slow server answers with a file long after the step that asked for it returned.
+      for (const end of [debuggee.stopLoading, debuggee.navigate]) {
+        yield* agentStep(host, true);
+        debuggee.startNavigation();
+        yield* agentStep(host, false);
+        later(60_000);
+        expect(agents()).toEqual([true, true]);
+        // DevTools can take the debugger while it waits.
+        host.detach(key);
+        expect(agents()).toEqual([true, true]);
+        host.attach(key, debuggee.tab);
+        end();
+        later(1_000);
+        expect(agents()).toEqual([true, true]);
+        later(60_000);
+        expect(agents()).toEqual([false, false]);
+      }
+
+      // Neither a frame nor a change within the document keeps the page waiting.
+      yield* agentStep(host, true);
+      debuggee.startNavigation({ isMainFrame: false });
+      debuggee.startNavigation({ isSameDocument: true });
+      yield* agentStep(host, false);
+      later(60_000);
+      expect(agents()).toEqual([false, false]);
+
+      // One the person starts, or takes over, is theirs.
+      debuggee.startNavigation();
+      expect(agents()).toEqual([false, false]);
+      debuggee.stopLoading();
+      expect(agents()).toEqual([false, false]);
+      yield* agentStep(host, true);
+      debuggee.startNavigation();
+      yield* agentStep(host, false);
+      later(1_000);
+      host.personActed(source);
+      expect(agents()).toEqual([false, false]);
+      debuggee.stopLoading();
+      expect(agents()).toEqual([false, false]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("ends the agent's step when the page's debugger goes", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const host = yield* makeDrawnHost;
+      const debuggee = makeDebuggee();
+      const source = debuggee.tab.webContents;
+      const agents = () => [host.agentLedPage(source), !host.humanStartedDownload(source)];
+      host.claimGuest(source, "person");
+      host.attach(key, debuggee.tab);
+      yield* agentStep(host, true);
+      host.detach(key);
+      // Its end finds no tab to tell.
+      yield* agentStep(host, false);
+      now.mockReturnValue(1_001_000);
+      expect(agents()).toEqual([true, true]);
+      now.mockReturnValue(1_060_000);
+      expect(agents()).toEqual([false, false]);
+      host.attach(key, debuggee.tab);
+      expect(agents()).toEqual([false, false]);
     }).pipe(Effect.scoped),
   );
 

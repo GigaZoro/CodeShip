@@ -1205,6 +1205,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const holdPageDialogs = (contents: Electron.WebContents) => {
     const held = interceptPageDialogs(contents, {
       opened: (dialog) => browserHost.pageDialogOpened(contents, dialog),
+      answered: () => browserHost.personActed(contents),
       closed: () => browserHost.pageDialogClosed(contents),
     });
     if (held) return;
@@ -1569,7 +1570,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     };
     const leaveByPress = (
       operation: string,
-      press: { readonly key: string } | { readonly button: string },
+      press: DesktopBrowserHost.GuestPress,
       use: (guest: Electron.WebContents) => void,
     ): void => {
       const left = browserHost.pressRelayed(wc, press)
@@ -1577,16 +1578,18 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         : leaveGuest(operation, wc, use, tabId);
       runFork(left.pipe(Effect.ignore));
     };
+    // The preload reports a press of the page's own document only, not one in a frame of it,
+    // and none at all while a dialog holds the page.
+    const pagePressed = () => {
+      browserHost.pageInput(wc);
+      browserHost.pressedBehindDialog(wc);
+    };
     // Chromium navigates the outermost WebContents (the host app) on thumb buttons, even from guest iframes.
     const beforeMouse = (event: Electron.Event, mouse: Electron.MouseInputEvent): void => {
       // Electron reports thumb buttons as "back" and "forward", which its typings omit.
       const button: string | undefined = mouse.button;
       if (button !== "back" && button !== "forward") {
-        if (mouse.type !== "mouseDown") return;
-        // The preload reports a press of the page's own document only, not one in a frame of it,
-        // and none at all while a dialog holds the page.
-        browserHost.pageInput(wc);
-        browserHost.pressedBehindDialog(wc);
+        if (mouse.type === "mouseDown") pagePressed();
         return;
       }
       if (mouse.type !== "mouseDown" && mouse.type !== "mouseUp") return;
@@ -1602,7 +1605,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         button === "back" ? 3 : 4,
       );
       if (phase !== "up") return;
-      leaveByPress("mouseNavigate", { button }, button === "back" ? goBackIn : goForwardIn);
+      if (canGo(wc, button)) leaveByPress("mouseNavigate", { button }, goIn(button));
+      else pagePressed();
     };
     // Every guest of a focused window reports focus; GuestInput handles guests without a focused frame.
     const holdsKeyboardFocus = (contents: Electron.WebContents) =>
@@ -1698,7 +1702,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       }
       if (isPreviewRefreshShortcut(input, hostPlatform)) {
         event.preventDefault();
-        leaveByPress("shortcut.refresh", { key: input.key }, (guest) => guest.reload());
+        leaveByPress("shortcut.refresh", input, (guest) => guest.reload());
         // Only for the renderer's usage count: the page reloads here, and no renderer handler
         // takes this action.
         if (host && !host.isDestroyed() && !input.isAutoRepeat) {
@@ -2363,15 +2367,26 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   ) {
     yield* leaveGuest(operation, yield* requireWebContents(tabId), use, tabId);
   });
-  const goBackIn = ({ navigationHistory }: Electron.WebContents) => {
-    if (navigationHistory.canGoBack()) navigationHistory.goBack();
+  /** Asked before a page is left: one with nowhere to go stays, and its script must go on. */
+  const canGo = ({ navigationHistory }: Electron.WebContents, direction: "back" | "forward") =>
+    direction === "back" ? navigationHistory.canGoBack() : navigationHistory.canGoForward();
+  const goIn = (direction: "back" | "forward") => (wc: Electron.WebContents) => {
+    // The history can have changed while a busy page was stopped.
+    if (!canGo(wc, direction)) return;
+    if (direction === "back") wc.navigationHistory.goBack();
+    else wc.navigationHistory.goForward();
   };
-  const goForwardIn = ({ navigationHistory }: Electron.WebContents) => {
-    if (navigationHistory.canGoForward()) navigationHistory.goForward();
-  };
+  const goInHistory = Effect.fn("PreviewManager.goInHistory")(function* (
+    operation: string,
+    tabId: string,
+    direction: "back" | "forward",
+  ) {
+    const wc = yield* requireWebContents(tabId);
+    if (canGo(wc, direction)) yield* leaveGuest(operation, wc, goIn(direction), tabId);
+  });
 
-  const goBack = (tabId: string) => leavePage("goBack", tabId, goBackIn);
-  const goForward = (tabId: string) => leavePage("goForward", tabId, goForwardIn);
+  const goBack = (tabId: string) => goInHistory("goBack", tabId, "back");
+  const goForward = (tabId: string) => goInHistory("goForward", tabId, "forward");
   /** The guest's own menu has it, and a tab's popup has no tab id. */
   const reloadGuest = (wc: Electron.WebContents) =>
     leaveGuest("contextMenu.reload", wc, (guest) => {

@@ -13,6 +13,12 @@ describe("browser prompt response", () => {
     expect(previewPromptText(prompt, { ...prompt, message: "Next name?" }, "Alice")).toBe("Guest");
   });
 
+  it("resets for the next prompt, even one that asks the same", () => {
+    const [first, next] = ["1", "2"].map((id) => ({ id, ...prompt }));
+    expect(previewPromptText(first!, { ...first! }, "Alice")).toBe("Alice");
+    expect(previewPromptText(first!, next!, "Alice")).toBe("Guest");
+  });
+
   it("clears a closed dialog and initializes an identical reopened prompt", () => {
     const cleared = previewPromptText(prompt, null, "Alice");
     expect(cleared).toBe("");
