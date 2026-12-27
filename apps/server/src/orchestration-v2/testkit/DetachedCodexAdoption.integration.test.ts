@@ -27,8 +27,8 @@ import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../../config.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as PortScanner from "../../preview/PortScanner.ts";
-import * as ProcessRunner from "../../processRunner.ts";
 import * as SessionHostService from "../../sessionHost/SessionHostService.ts";
+import { layerLiftedProcessRunner } from "../../testUtils/liftedProcessDeadlines.ts";
 import * as CodexAdapterV2 from "../Adapters/CodexAdapterV2.ts";
 import * as Orchestrator from "../Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../ProviderAdapterRegistry.ts";
@@ -163,7 +163,7 @@ const setUpAdoption = (transcriptLines: ReadonlyArray<string>) => {
   // Both servers find the broker through the same state directory and secret store.
   const sessionHostLayer = SessionHostService.layer.pipe(
     Layer.provide(ServerSecretStore.layer),
-    Layer.provide(ProcessRunner.layer),
+    Layer.provide(layerLiftedProcessRunner),
     Layer.provide(Layer.merge(ServerConfig.layerTest(tempDir, tempDir), databaseLayer)),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
