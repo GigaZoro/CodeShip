@@ -276,31 +276,35 @@ export const make = Effect.gen(function* () {
     pending_id: number | null;
     pending_since: string | null;
   };
-  const balanceRows = (instanceId?: ProviderInstanceId) =>
-    sql<SnapshotRow>`
+  const balanceSelect = sql`
         SELECT b.*, (SELECT COUNT(*) FROM api_credit_check_usage c
           WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end AND c.tokens_json IS NOT NULL) AS with_tokens,
           (SELECT c.check_id FROM api_credit_check_usage c
            WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end AND c.tokens_json IS NULL LIMIT 1) AS pending_id,
           CASE WHEN b.unpriced_checks > 0 THEN (SELECT MIN(c.started_at) FROM api_credit_check_usage c
            WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end) END AS pending_since
-        FROM api_credit_balances b WHERE ${
-          instanceId === undefined
-            ? sql`b.grant_stopped_at IS NOT NULL OR b.charge_stopped_at IS NOT NULL
+        FROM api_credit_balances b`;
+  const balanceRows = (instanceId?: ProviderInstanceId) =>
+    sql<SnapshotRow>`${balanceSelect} WHERE ${
+      instanceId === undefined
+        ? sql`b.grant_stopped_at IS NOT NULL OR b.charge_stopped_at IS NOT NULL
                 OR b.balance_state = 'exhausted' OR b.unpriced_checks > 0`
-            : sql`b.instance_id = ${instanceId}`
-        }
+        : sql`b.instance_id = ${instanceId}`
+    }
         ORDER BY b.instance_id`.pipe(Effect.orDie);
-  const describeBalance = (row: SnapshotRow, now: string) => {
+  const unpricedChecks = (row: SnapshotRow) => {
     const instanceId = ProviderInstanceId.make(row.instance_id);
-    const unpriced =
+    const count =
       row.unpriced_checks -
       (row.pending_id !== null && active.get(instanceId)?.id === row.pending_id ? 1 : 0);
-    const stopped = row.grant_stopped_at !== null;
     // Keep the first evidence of unresolved usage separate from the provider's
     // refusal time. A later meter read or successful call must not move it.
-    const unpricedSince =
-      unpriced > 0 ? (row.grant_stopped_at ?? row.pending_since ?? row.checked_at) : null;
+    const since = count > 0 ? (row.grant_stopped_at ?? row.pending_since ?? row.checked_at) : null;
+    return { count, since };
+  };
+  const describeBalance = (row: SnapshotRow, now: string) => {
+    const { count: unpriced, since: unpricedSince } = unpricedChecks(row);
+    const stopped = row.grant_stopped_at !== null;
     const historyUsd = stopped ? row.grant_stop_history_usd : 0;
     const total = combinedSpend(row.check_spend_usd, historyUsd);
     const meterFault = stopped && (total === null || total < grantCapUsd(row.grant_usd));
@@ -398,9 +402,9 @@ export const make = Effect.gen(function* () {
     }
     yield* usage.publishCreditStops(creditStopReport(balances, history));
   }, reportLock.withPermit);
-  const readBalance = Effect.fn("ApiCreditBalance.readBalance")(function* (
+  const readCurrentRow = Effect.fn("ApiCreditBalance.readCurrentRow")(function* (
     instanceId: ProviderInstanceId,
-  ): Effect.fn.Return<ReturnType<typeof describeBalance> | undefined> {
+  ): Effect.fn.Return<SnapshotRow | undefined> {
     const [row] = yield* balanceRows(instanceId);
     if (row === undefined) return undefined;
     const now = DateTime.formatIso(yield* DateTime.now);
@@ -417,22 +421,20 @@ export const make = Effect.gen(function* () {
         AND cycle_end <= ${cycle.cycleStart}`.pipe(Effect.orDie);
       yield* publishStops();
       yield* PubSub.publish(changes, undefined);
-      return yield* readBalance(instanceId);
+      return yield* readCurrentRow(instanceId);
     }
-    return describeBalance(row, now);
+    return row;
   });
-  const snapshot = (instanceId: ProviderInstanceId) =>
-    Effect.map(readBalance(instanceId), (reading) => reading?.balance);
+  const snapshot = Effect.fnUntraced(function* (instanceId: ProviderInstanceId) {
+    const row = yield* readCurrentRow(instanceId);
+    if (!row) return undefined;
+    return describeBalance(row, DateTime.formatIso(yield* DateTime.now)).balance;
+  });
   const configure = Effect.fn("ApiCreditBalance.configure")(function* (
     instanceId: ProviderInstanceId,
     config: ApiCreditConfiguration,
   ) {
-    const previous = yield* readBalance(instanceId);
-    let rows =
-      yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE instance_id = ${instanceId}`.pipe(
-        Effect.orDie,
-      );
-    let row = rows[0];
+    let row = yield* readCurrentRow(instanceId);
     if (config.linkedPlanInstanceId === instanceId) {
       const [legacy] = yield* sql<{ instance_id: string }>`
         SELECT instance_id FROM api_credit_balances
@@ -440,12 +442,12 @@ export const make = Effect.gen(function* () {
         Effect.orDie,
       );
       if (legacy) {
-        // Merging identities must preserve the oldest charge lock, the latest grant stop
-        // and every unresolved attempt. Do this in one transaction, including the receipts.
+        // Preserve the oldest charge lock and the first unresolved check. If all
+        // checks are priced, keep the latest grant stop. Move receipts atomically.
         yield* sql
           .withTransaction(
             Effect.gen(function* () {
-              const related = yield* sql<BalanceRow>`SELECT * FROM api_credit_balances
+              const related = yield* sql<SnapshotRow>`${balanceSelect}
             WHERE linked_plan_instance_id = ${instanceId} OR instance_id = ${instanceId}
             ORDER BY (instance_id = ${instanceId}) DESC, checked_at DESC, instance_id`;
               const target = related[0];
@@ -472,16 +474,17 @@ export const make = Effect.gen(function* () {
                   | "charge_lifted_at"
                 >
               >`
-            SELECT COALESCE(MAX(grant_stopped_at), MIN(CASE WHEN unpriced_checks > 0
-              AND NOT EXISTS (SELECT 1 FROM api_credit_check_usage c
-                WHERE c.instance_id = b.instance_id AND c.cycle_end = b.cycle_end)
-              THEN checked_at END)) AS grant_stopped_at,
+            SELECT MAX(grant_stopped_at) AS grant_stopped_at,
               MIN(charge_stopped_at) AS charge_stopped_at,
               SUM(check_spend_usd) AS check_spend_usd, SUM(unpriced_checks) AS unpriced_checks,
               SUM(probe_count_in_cycle) AS probe_count_in_cycle, SUM(probe_spend_usd) AS probe_spend_usd,
               MAX(charge_lifted_at) AS charge_lifted_at, MIN(metering_started_at) AS metering_started_at
             FROM api_credit_balances b WHERE linked_plan_instance_id = ${instanceId} OR instance_id = ${instanceId}`;
               if (!totals) return yield* Effect.die("Missing companion billing totals");
+              const firstUnresolved = related
+                .map((entry) => unpricedChecks(entry).since)
+                .filter((since) => since !== null)
+                .sort()[0];
               // Count only receipts from the same balances and cycles as the totals above.
               for (const entry of related) {
                 reviews.delete(ProviderInstanceId.make(entry.instance_id));
@@ -495,7 +498,7 @@ export const make = Effect.gen(function* () {
             WHERE linked_plan_instance_id = ${instanceId} AND instance_id <> ${target.instance_id}`;
               yield* sql`UPDATE api_credit_balances SET instance_id = ${instanceId},
             billing_confirmed_at = NULL, billing_confirmed_until = NULL, billing_binding = NULL,
-            charge_stopped_at = ${totals.charge_stopped_at}, grant_stopped_at = ${totals.grant_stopped_at},
+            charge_stopped_at = ${totals.charge_stopped_at}, grant_stopped_at = ${firstUnresolved ?? totals.grant_stopped_at},
             grant_stop_history_usd = ${carried},
             unpriced_checks = ${totals.unpriced_checks}, check_spend_usd = ${totals.check_spend_usd},
             probe_count_in_cycle = ${totals.probe_count_in_cycle}, probe_spend_usd = ${totals.probe_spend_usd},
@@ -508,11 +511,7 @@ export const make = Effect.gen(function* () {
             }),
           )
           .pipe(Effect.orDie);
-        rows =
-          yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE instance_id = ${instanceId}`.pipe(
-            Effect.orDie,
-          );
-        row = rows[0];
+        [row] = yield* balanceRows(instanceId);
         yield* publishStops();
       }
     }
@@ -544,7 +543,6 @@ export const make = Effect.gen(function* () {
       // still needs confirmation and a fresh meter read before admission.
       const lifted =
         sameHistory &&
-        config.cycleEnd === row.cycle_anchor &&
         row.grant_stopped_at !== null &&
         row.unpriced_checks === 0 &&
         total !== null &&
@@ -554,7 +552,7 @@ export const make = Effect.gen(function* () {
       const grantStoppedAt =
         advanced || lifted
           ? null
-          : (row.grant_stopped_at ?? (uncertain ? (previous?.unpricedSince ?? now) : null));
+          : (row.grant_stopped_at ?? (uncertain ? (unpricedChecks(row).since ?? now) : null));
       const updated =
         yield* sql`UPDATE api_credit_balances SET linked_plan_instance_id = ${config.linkedPlanInstanceId},
         grant_usd = ${config.grantUsd}, cycle_anchor = ${config.cycleEnd}, cycle_start = ${cycle.cycleStart}, cycle_end = ${cycle.cycleEnd},
@@ -594,11 +592,11 @@ export const make = Effect.gen(function* () {
     state: "available" | "exhausted",
     reason: string | null,
   ) {
-    const previous = yield* readBalance(instanceId);
+    const previous = yield* readCurrentRow(instanceId);
     if (!previous) return;
     const now = DateTime.formatIso(yield* DateTime.now);
     yield* sql`UPDATE api_credit_balances SET balance_state = ${state}, checked_at = ${now},
-      grant_stopped_at = COALESCE(grant_stopped_at, ${previous.unpricedSince}),
+      grant_stopped_at = COALESCE(grant_stopped_at, ${unpricedChecks(previous).since}),
       exhausted_at = ${state === "exhausted" ? now : null}, reason = ${reason} WHERE instance_id = ${instanceId}`.pipe(
       Effect.orDie,
     );
@@ -721,19 +719,19 @@ export const make = Effect.gen(function* () {
     const ids = yield* sql<{
       instance_id: string;
     }>`SELECT instance_id FROM api_credit_balances ORDER BY instance_id`.pipe(Effect.orDie);
-    const balances = new Map<ProviderInstanceId, ReturnType<typeof describeBalance>>();
+    const balances = new Map<ProviderInstanceId, SnapshotRow>();
     for (const { instance_id } of ids) {
       const instanceId = ProviderInstanceId.make(instance_id);
-      const reading = yield* readBalance(instanceId);
-      if (reading !== undefined) balances.set(instanceId, reading);
+      const row = yield* readCurrentRow(instanceId);
+      if (row !== undefined) balances.set(instanceId, row);
     }
     const history = yield* launches.read.pipe(
       Effect.flatMap((journal) =>
         usage.readAccountSpend(
-          [...balances].map(([instanceId, { balance }]) => ({
+          [...balances].map(([instanceId, row]) => ({
             instanceId,
-            linkedPlanInstanceId: balance.linkedPlanInstanceId,
-            since: balance.cycleStart,
+            linkedPlanInstanceId: ProviderInstanceId.make(row.linked_plan_instance_id),
+            since: row.cycle_start,
           })),
           journal,
         ),
@@ -747,8 +745,12 @@ export const make = Effect.gen(function* () {
     const result = new Map<ProviderInstanceId, ServerProviderApiCredit>();
     let changed = false;
     lastHistory.clear();
-    for (const [instanceId, { balance, checkUsd, unpricedSince, stoppedHistory }] of balances) {
-      if (balance.stopKind === "charge_reported") yield* disable(instanceId);
+    for (const [instanceId, row] of balances) {
+      if (row.charge_stopped_at !== null) yield* disable(instanceId);
+      // The meter lock protects the rows, but a request can lose its live
+      // reservation during the scan. Resolve that mask only at the write.
+      const now = DateTime.formatIso(yield* DateTime.now);
+      const { balance, checkUsd, unpricedSince, stoppedHistory } = describeBalance(row, now);
       const spent = history.get(instanceId);
       if (spent)
         lastHistory.set(instanceId, {
@@ -769,7 +771,6 @@ export const make = Effect.gen(function* () {
       const pricedHistory =
         stop && spent && !spent.unpricedUsage && spendUsd !== null ? spent.spendUsd : null;
       if (stop !== (balance.grantStopped === true) || stoppedHistory !== pricedHistory) {
-        const now = DateTime.formatIso(yield* DateTime.now);
         yield* sql`UPDATE api_credit_balances SET
           grant_stopped_at = ${stop ? sql`COALESCE(grant_stopped_at, ${unpricedSince ?? now})` : null},
           grant_stop_history_usd = ${pricedHistory}
@@ -788,8 +789,6 @@ export const make = Effect.gen(function* () {
       });
     }
     if (changed) yield* PubSub.publish(changes, undefined);
-    // A request may have ended while we read history. Its receipt is no longer
-    // masked, even if it was in the balances used for this scan.
     yield* publishStops();
     return result as ReadonlyMap<ProviderInstanceId, ServerProviderApiCredit>;
   });

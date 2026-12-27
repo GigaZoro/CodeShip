@@ -420,36 +420,38 @@ it.effect("keeps a meter fault distinct from a spent grant and rejects invalid d
   }),
 );
 
-it.effect("keeps the grant stop through successful calls until the cap or cycle allows more", () =>
-  Effect.gen(function* () {
-    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
-    const metered = yield* Ref.make<AccountSpend | "unreadable">({
-      spendUsd: 9.5,
-      unpricedUsage: false,
-    });
-    yield* withMeteredSpend(
-      metered,
-      Effect.gen(function* () {
-        const balance = yield* ApiCreditBalance.ApiCreditBalance;
-        yield* balance.configure(grantInstance, grantConfig);
-        assert.isTrue((yield* balance.meter).get(grantInstance)?.grantStopped);
-        yield* balance.recordSuccess(grantInstance);
-        assert.equal((yield* balance.snapshot(grantInstance))?.balanceState, "exhausted");
-        yield* balance.configure(grantInstance, { ...grantConfig, grantUsd: 20 });
-        const raised = yield* balance.snapshot(grantInstance);
-        assert.isUndefined(raised?.stopKind);
-        assert.isFalse(raised?.unpricedUsage);
-        assert.isTrue(raised?.unattested);
-        yield* balance.assertAvailable(grantInstance);
-        assert.equal((yield* balance.snapshot(grantInstance))?.grantStopped, undefined);
-        yield* Ref.set(metered, { spendUsd: 19, unpricedUsage: false });
-        yield* balance.assertAvailable(grantInstance).pipe(Effect.flip);
-        yield* Ref.set(metered, { spendUsd: 0, unpricedUsage: false });
-        yield* TestClock.setTime(Date.parse("2026-12-01T00:00:00.000Z"));
-        assert.equal((yield* balance.snapshot(grantInstance))?.balanceState, "available");
-      }),
-    );
-  }),
+it.effect.each([grantConfig.cycleEnd, "2026-11-01T00:00:00.000Z"])(
+  "keeps the grant stop through successful calls until the cap or cycle allows more (anchor %s)",
+  (anchor) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+      const metered = yield* Ref.make<AccountSpend | "unreadable">({
+        spendUsd: 9.5,
+        unpricedUsage: false,
+      });
+      yield* withMeteredSpend(
+        metered,
+        Effect.gen(function* () {
+          const balance = yield* ApiCreditBalance.ApiCreditBalance;
+          yield* balance.configure(grantInstance, { ...grantConfig, cycleEnd: anchor });
+          assert.isTrue((yield* balance.meter).get(grantInstance)?.grantStopped);
+          yield* balance.recordSuccess(grantInstance);
+          assert.equal((yield* balance.snapshot(grantInstance))?.balanceState, "exhausted");
+          yield* balance.configure(grantInstance, { ...grantConfig, grantUsd: 20 });
+          const raised = yield* balance.snapshot(grantInstance);
+          assert.isUndefined(raised?.stopKind);
+          assert.isFalse(raised?.unpricedUsage);
+          assert.isTrue(raised?.unattested);
+          yield* balance.assertAvailable(grantInstance);
+          assert.equal((yield* balance.snapshot(grantInstance))?.grantStopped, undefined);
+          yield* Ref.set(metered, { spendUsd: 19, unpricedUsage: false });
+          yield* balance.assertAvailable(grantInstance).pipe(Effect.flip);
+          yield* Ref.set(metered, { spendUsd: 0, unpricedUsage: false });
+          yield* TestClock.setTime(Date.parse("2026-12-01T00:00:00.000Z"));
+          assert.equal((yield* balance.snapshot(grantInstance))?.balanceState, "available");
+        }),
+      );
+    }),
 );
 
 it.effect.each([
@@ -612,56 +614,66 @@ it.effect("rechecks an interrupted receipt when it is abandoned during the spend
   }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("never overwrites an abandoned receipt report with an earlier history read", () =>
-  Effect.gen(function* () {
-    const now = "2026-11-19T12:00:00.000Z";
-    yield* TestClock.setTime(Date.parse(now));
-    const started = yield* Deferred.make<void>();
-    const reading = yield* Deferred.make<void>();
-    const resume = yield* Deferred.make<void>();
-    const reports: CreditStopReport[] = [];
-    const meter = yield* ApiCreditBalance.make.pipe(
-      Effect.provideService(ApiCreditBalance.ApiCreditSpend, {
-        priceTokens: () => Effect.succeed([]),
-        readAccountSpend: () =>
-          Effect.gen(function* () {
-            if (yield* Deferred.isDone(started)) {
-              yield* Deferred.succeed(reading, undefined);
-              yield* Deferred.await(resume);
-            }
-            return new Map([[grantInstance, { spendUsd: 1, unpricedUsage: false }]]);
-          }),
-        publishCreditStops: (report) =>
-          Effect.sync(() => {
-            reports.push(report);
-          }),
-      }),
-    );
-    yield* meter.configure(grantInstance, grantConfig);
-    yield* confirmTestBilling(meter, grantInstance, "fixture", grantConfig.cycleEnd);
-    const producer = yield* Effect.gen(function* () {
-      yield* meter.beginCheck(grantInstance, "text_generation", "fixture");
-      yield* Deferred.succeed(started, undefined);
-      return yield* Effect.never;
-    }).pipe(Effect.scoped, Effect.forkScoped);
-    yield* Deferred.await(started);
-    const scan = yield* meter.meter.pipe(Effect.forkScoped);
-    yield* Deferred.await(reading);
-    yield* Fiber.interrupt(producer);
-    const abandoned = reports.at(-1)?.accounts;
-    yield* Deferred.succeed(resume, undefined);
-    yield* Fiber.join(scan);
-    assert.equal(abandoned?.[0]?.stopKind, "missing_usage");
-    assert.equal(abandoned?.[0]?.exhaustedAt, now);
-    assert.deepEqual(reports.at(-1)?.accounts, abandoned);
-    yield* TestClock.adjust("1 hour");
-    yield* meter.meter;
-    assert.equal((yield* meter.snapshot(grantInstance))?.exhaustedAt, now);
-    assert.equal(reports.at(-1)?.accounts[0]?.exhaustedAt, now);
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), SqlitePersistence.layerMemory)),
-  ),
+it.effect.each([{ spendUsd: 1 }, { spendUsd: 9 }, { spendUsd: null }])(
+  "never overwrites an abandoned receipt report with an earlier history read (spend $spendUsd)",
+  ({ spendUsd }) =>
+    Effect.gen(function* () {
+      const now = "2026-11-19T12:00:00.000Z";
+      yield* TestClock.setTime(Date.parse(now));
+      const started = yield* Deferred.make<void>();
+      const reading = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const reports: CreditStopReport[] = [];
+      const meter = yield* ApiCreditBalance.make.pipe(
+        Effect.provideService(ApiCreditBalance.ApiCreditSpend, {
+          priceTokens: () => Effect.succeed([]),
+          readAccountSpend: () =>
+            Effect.gen(function* () {
+              if (yield* Deferred.isDone(started)) {
+                yield* Deferred.succeed(reading, undefined);
+                yield* Deferred.await(resume);
+                return new Map([[grantInstance, { spendUsd, unpricedUsage: false }]]);
+              }
+              return new Map([[grantInstance, { spendUsd: 1, unpricedUsage: false }]]);
+            }),
+          publishCreditStops: (report) =>
+            Effect.sync(() => {
+              reports.push(report);
+            }),
+        }),
+      );
+      yield* meter.configure(grantInstance, grantConfig);
+      yield* confirmTestBilling(meter, grantInstance, "fixture", grantConfig.cycleEnd);
+      const producer = yield* Effect.gen(function* () {
+        yield* meter.beginCheck(grantInstance, "text_generation", "fixture");
+        yield* Deferred.succeed(started, undefined);
+        return yield* Effect.never;
+      }).pipe(Effect.scoped, Effect.forkScoped);
+      yield* Deferred.await(started);
+      const scan = yield* meter.meter.pipe(Effect.forkScoped);
+      yield* Deferred.await(reading);
+      yield* Fiber.interrupt(producer);
+      const abandoned = reports.at(-1)?.accounts;
+      yield* TestClock.adjust("1 minute");
+      yield* Deferred.succeed(resume, undefined);
+      const scanned = (yield* Fiber.join(scan)).get(grantInstance);
+      assert.equal(abandoned?.[0]?.stopKind, "missing_usage");
+      assert.equal(abandoned?.[0]?.exhaustedAt, now);
+      assert.deepEqual(
+        reports.at(-1)?.accounts,
+        abandoned?.map((row) => ({ ...row, spendUsd })),
+      );
+      assert.equal(scanned?.exhaustedAt, now);
+      assert.equal(scanned?.stopKind, "missing_usage");
+      assert.isTrue(scanned?.unpricedUsage);
+      yield* TestClock.adjust("1 hour");
+      yield* meter.meter;
+      assert.equal((yield* meter.snapshot(grantInstance))?.exhaustedAt, now);
+      assert.equal(reports.at(-1)?.accounts[0]?.exhaustedAt, now);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), SqlitePersistence.layerMemory)),
+    ),
 );
 
 it.effect(
@@ -942,6 +954,7 @@ it.effect(
         // Anthropic's refusal lifts; the unpriced check keeps CodeShip's own stop in its place.
         const succeeded = yield* balance.snapshot(instanceId);
         assert.include(succeeded!.reason!, "Spending is unknown");
+        assert.equal(succeeded?.exhaustedAt, first?.checkedAt);
         assert.equal(succeeded?.grantStopped, true);
         assert.equal(succeeded?.spendUsd, 1.75);
         yield* balance.recordFailure(instanceId, "claudeAgent", "Credit balance is too low");
@@ -956,6 +969,64 @@ it.effect(
         assert.equal(renewed?.meteringStartedAt, first?.meteringStartedAt);
       }).pipe(Effect.scoped);
     }).pipe(Effect.provide(Layer.mergeAll(layerNoSpend(), SqlitePersistence.layerMemory))),
+);
+
+it.effect.each(["cycle edit", "later legacy stop", "later corrected stop"] as const)(
+  "keeps the first unresolved receipt when merging with a %s",
+  (source) =>
+    Effect.gen(function* () {
+      const started = "2026-11-19T12:00:00.000Z";
+      yield* TestClock.setTime(Date.parse(started));
+      const reports: CreditStopReport[] = [];
+      const make = ApiCreditBalance.make.pipe(
+        Effect.provideService(ApiCreditBalance.ApiCreditSpend, {
+          priceTokens: () => Effect.succeed([]),
+          readAccountSpend: (accounts) =>
+            Effect.succeed(
+              new Map(
+                accounts.map(({ instanceId }) => [
+                  instanceId,
+                  { spendUsd: 0, unpricedUsage: false },
+                ]),
+              ),
+            ),
+          publishCreditStops: (report) =>
+            Effect.sync(() => {
+              reports.push(report);
+            }),
+        }),
+      );
+      const balance = yield* make;
+      yield* balance.configure(grantInstance, grantConfig);
+      yield* legacyCheckSpend(grantInstance, 0.25);
+      yield* confirmTestBilling(balance, grantInstance, "fixture", grantConfig.cycleEnd);
+      yield* Effect.scoped(balance.beginCheck(grantInstance, "text_generation", "fixture"));
+      assert.equal((yield* balance.snapshot(grantInstance))?.exhaustedAt, started);
+      yield* TestClock.adjust("5 minutes");
+      const corrected = { ...grantConfig, cycleEnd: "2026-12-02T00:00:00.000Z" };
+      if (source !== "cycle edit") {
+        const newer = ProviderInstanceId.make("newer");
+        yield* balance.configure(newer, grantConfig);
+        if (source === "later legacy stop") yield* legacyCheckSpend(newer, null);
+        else {
+          yield* legacyCheckSpend(newer, 0.5);
+          yield* balance.configure(newer, corrected);
+        }
+      }
+      const plan = grantConfig.linkedPlanInstanceId;
+      yield* balance.configure(plan, source === "later legacy stop" ? grantConfig : corrected);
+      assert.equal((yield* balance.snapshot(plan))?.exhaustedAt, started);
+      assert.equal(reports.at(-1)?.accounts[0]?.exhaustedAt, started);
+      yield* TestClock.adjust("1 hour");
+      const restarted = yield* make;
+      const held = (yield* restarted.meter).get(plan);
+      assert.equal(held?.stopKind, "missing_usage");
+      assert.equal(held?.exhaustedAt, started);
+      assert.equal(reports.at(-1)?.accounts[0]?.exhaustedAt, started);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), SqlitePersistence.layerMemory)),
+    ),
 );
 
 it.effect("keeps every companion's spend and lock when a newer account looks available", () =>
