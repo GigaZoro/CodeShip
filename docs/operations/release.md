@@ -83,7 +83,7 @@ Retries of the same version count once, and a successful release ends the streak
 To repair a release by hand, run **Release (fork) macOS** from the published tag and enter its
 version. For a release that is no longer the latest it asks every image once.
 
-Main also prepares the macOS Codex metadata package in a separate workflow. A release tag can reuse the verified archive from main when its native build recipe matches. The archive's cache key names the target and recipe, not the runner image, so a build that falls back to the other hosted image reuses it instead of waiting for a second macOS runner. A cold cache can build the tag’s own recipe. Windows and Linux publication run independently of the Mac runner.
+Main also prepares the macOS Codex metadata package in a separate workflow. A release tag can reuse the verified archive from main when its native build recipe matches. The archive's cache key names the target and recipe, not the runner image, so a build that falls back to the other hosted image reuses it instead of waiting for a second macOS runner. A cold cache can build the tag’s own recipe. Windows and Linux publication run independently of the Mac runner. When GitHub has no Mac for this workflow, `release-fork-retry.yml` restarts it like a release, so that a missing runner does not leave main's checks red. A test requires every workflow that runs on a push to main and asks for a hosted Mac to be on that watch list.
 
 - **One-time setup.** Forks start with Actions disabled; enable them in the fork's Actions tab.
   Most other workflows ask for upstream's Blacksmith runners, which a fork does not have, so their
