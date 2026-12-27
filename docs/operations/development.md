@@ -273,6 +273,19 @@ A pass of `check:changed` covers only the tree it checked, and main moves faster
 `node .github/scripts/landing-turn.cjs land` takes its turn by claiming the lease at `refs/heads/landing-lease/main` on origin.
 One atomic push then moves main and deletes the lease (and any candidate ref), and origin refuses it unless the lease is still the commit this lander holds.
 
+### Approval for the candidate
+
+Record the independent review with the landing machine's `~/.agents/tools/review-receipt.mjs record` before landing.
+Use the reviewed commit and its full diff base. For a work item, include `AB#<id>` in the commit and pass the same ID with `--item`.
+One review of the entire stack under one of its items covers the stack. For work without an item, omit `--item` for a commit-scoped receipt.
+The managed repository requires approval even when the candidate omits the item or removes the machine manifest.
+
+The lander checks the final candidate after validation and the pre-push hook checks Git's proposed update again.
+Both use the shared receipt verifier on the publishing host, including when a cached check passed or a custom finalizer ran.
+If main advanced, the verifier must prove the rebase identical before approval can carry over. The rebased tree still needs its own checks.
+On `review-failed`, check the receipt on that host. If the change differs, have the new candidate reviewed.
+For offload, the host needs the reviewed Git objects and receipt. Use `land --local` when only the submitting machine has them.
+
 ### Checks before the wait
 
 Before the wait it rebases onto main and runs the checks, so a conflict or a failing check shows at once and holds no turn,
@@ -292,7 +305,7 @@ Thus an edit to the lander's worktree meanwhile cannot reach the checks, and a t
 A landing notes each `check:changed` it passes by tree and base in `t3-landing/passed/` in the clone's common Git folder,
 and for a day no landing of that clone checks the same pair again, before the wait, in speculation or under the turn:
 a rerun after a Windows rejection, a lost turn or a refused push goes straight on, and its record names the skipped stages (`reusedChecks`).
-Only a landing's own passes count, since they read a private checkout; a `vp run check:changed` in a worktree is not reused, so a ship with no review skips one just before `land`.
+Only a landing's own passes count because they read a private checkout. A `vp run check:changed` in a worktree is not reused.
 When a holder must run `finalize`, an under-turn re-check, or await an in-flight speculative pre-check,
 it atomically publishes its candidate commit to `refs/heads/landing-lease/candidate` (and records `candidate` on the lease commit) and removes it on push, release, or lapsed-lease takeover;
 the first waiter in the queue speculatively rebases and pre-checks a private checkout against that candidate without touching its worktree or claiming under-turn priority,
@@ -369,6 +382,7 @@ from its first step until it ends, other runs start no new step, while steps the
 
 Every `land` run, failed ones included, appends one JSON line to `t3-landing/landings.jsonl` in the clone's common Git folder (`git rev-parse --git-common-dir`):
 what it landed, the stage it ended in, its final status, the check mode (`checkMode`), the time of each phase and what failed.
+At publication, compare the candidate (`head`) with `reviewedCommit`, the original review subject or the closest receipt on refusal. A missing subject is recorded as `null`.
 [landing-record.cjs](../../.github/scripts/landing-record.cjs) and [landing-turn.cjs](../../.github/scripts/landing-turn.cjs) write the fields.
 A record never names a host or an absolute path; the fleet metrics export uses aggregate counts and timings only.
 Every record that did not land names the step it failed at in `failedStep`, one of the fixed set in `FAILED_STEPS`.

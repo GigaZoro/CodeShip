@@ -9,6 +9,7 @@ const { isIP } = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
 const { StringDecoder } = require("node:string_decoder");
+const { pathToFileURL } = require("node:url");
 const zlib = require("node:zlib");
 const {
   CHECKOUTS_FOLDER,
@@ -1091,6 +1092,108 @@ function endsWithTurn(running, lost, graceMs) {
   return promise;
 }
 
+// The published base decides whether this is a managed checkout. Dropping the item from the
+// message (or deleting the manifest in the candidate) cannot turn off review in CodeShip.
+function reviewItems(cwd, base, head) {
+  if (!OBJECT_ID.test(base ?? "") || !OBJECT_ID.test(head ?? "")) {
+    throw new Error("Cannot verify approval without the main and candidate commit ids.");
+  }
+  const messages = git(cwd, ["log", "--format=%B", "--no-notes", `${base}..${head}`, "--"]).stdout;
+  const items = new Set(messages.toUpperCase().match(/\bAB#\d+\b/g));
+  if (
+    !items.size &&
+    git(cwd, ["ls-tree", "--full-tree", "--name-only", base, "--", "machine-config.json"]).stdout
+  ) {
+    items.add(null);
+  }
+  return items;
+}
+
+// The verifier can also compare two edits on the same base. Only a move forward on main
+// can carry approval here, and a previous carry is not itself an independent review.
+function reviewApplies(cwd, base, head, coverage, verifier) {
+  const { receipt, proof } = coverage;
+  const origin = receipt.carried_from ?? receipt;
+  if (origin.reviewed_commit === head) return true;
+  if (
+    origin.base === base ||
+    !git(cwd, ["merge-base", "--is-ancestor", origin.base, base], { allowFailure: true }).ok
+  )
+    return false;
+  const replay = receipt.carried_from
+    ? verifier.proveIdenticalRebase(cwd, {
+        oldBase: origin.base,
+        oldHead: origin.reviewed_commit,
+        newBase: base,
+        newHead: head,
+      })
+    : proof;
+  return replay?.identical === true;
+}
+
+function recordCarry(cwd, base, head, receipt, verifier) {
+  const { item, reviewer, tier, round, reviewed_commit } = receipt;
+  if (reviewed_commit === head) return;
+  verifier.appendApprovalReceipt(
+    {
+      item,
+      reviewer,
+      tier,
+      round,
+      base,
+      reviewed_commit: head,
+      verdict: "approved",
+      carried_from: receipt.carried_from ?? {
+        reviewed_commit,
+        base: receipt.base,
+        reviewer,
+        round,
+      },
+    },
+    { worktree: cwd },
+  );
+}
+
+async function reviewForPush(cwd, base, head) {
+  const items = reviewItems(cwd, base, head);
+  if (!items.size) return null;
+  const file = path.join(os.homedir(), ".agents", "tools", "review-receipt.mjs");
+  const verifier = await import(pathToFileURL(file).href);
+  let reviewedCommit = null;
+  // A stack gets one approval of the entire range. A Task's intermediate head never suffices.
+  for (const item of items) {
+    const coverage = verifier.findCoveringApproval(cwd, { base, head, item });
+    const { receipt } = coverage;
+    const subject = receipt ?? coverage.nearest?.receipt ?? coverage.landed?.receipt;
+    reviewedCommit ??= subject?.carried_from?.reviewed_commit ?? subject?.reviewed_commit ?? null;
+    if (!coverage.covered || receipt?.verdict !== "approved" || (item && receipt.item !== item))
+      continue;
+    if (!reviewApplies(cwd, base, head, coverage, verifier)) continue;
+    return {
+      reviewedCommit: receipt.carried_from?.reviewed_commit ?? receipt.reviewed_commit,
+      landed: () => recordCarry(cwd, base, head, receipt, verifier),
+    };
+  }
+  return { reviewedCommit, reason: "no covering approval" };
+}
+
+class ReviewRefused extends Error {
+  constructor(base, commit, reviewedCommit, reason) {
+    super(
+      `No independent approval for ${base}..${commit} (reviewed ${reviewedCommit ?? "none"}): ${reason}. Record a covering approval with review-receipt.mjs on the landing host.`,
+    );
+    this.result = { status: "review-failed", commit, base, reviewedCommit };
+  }
+}
+
+async function requireReview(cwd, base, head) {
+  const review = await reviewForPush(cwd, base, head).catch((error) => {
+    throw new ReviewRefused(base, head, null, error.message);
+  });
+  if (review?.reason) throw new ReviewRefused(base, head, review.reviewedCommit, review.reason);
+  return review;
+}
+
 /**
  * Holds main's landing turn while `run(turn, signal, pushMain, publishCandidate, progress)` runs, renewing up to the
  * turn's end. `signal` aborts on turn loss; `pushMain` moves main with the lease; `publishCandidate` publishes the
@@ -1298,7 +1401,7 @@ async function runWithTurn(
     // holder whose lease another lander took, however late the holder would learn of it. No renewal may move the lease
     // under the push, so the push starts on a fresh lease and is stopped before that lease runs out. A call's limit counts
     // the machine's sleep, so a push that ran out of it with less time awake runs again, on a renewed lease.
-    const pushMain = async (branch, commit) => {
+    const pushUnderLease = async (branch, commit) => {
       progress("push");
       cancel();
       let sent = false;
@@ -1378,6 +1481,20 @@ async function runWithTurn(
       if (failure) throw failure;
       lose("another lander took the lease before the push.");
       return false;
+    };
+    const pushMain = async (branch, commit, base = remoteRef(options, `refs/heads/${branch}`)) => {
+      progress("verify");
+      const review = await requireReview(options.cwd, base, commit);
+      if (review) options.onReview?.(review.reviewedCommit);
+      const pushed = await pushUnderLease(branch, commit);
+      if (pushed && review) {
+        try {
+          review.landed();
+        } catch (error) {
+          warnLanding(`record the approval carried to ${commit}`, error);
+        }
+      }
+      return pushed;
     };
     // A take confirmed late, after a lost answer, has already spent part of its lease.
     if (Date.parse(data.expires_at) - now() < LEASE_TTL_MS - LEASE_RENEW_MS) renewHeld();
@@ -5015,6 +5132,7 @@ async function runLanding(
     let result;
     let releaseConfirmed;
     let abandoned = false;
+    let reviewedCommit;
     try {
       ({ result, releaseConfirmed } = await runWithTurn(
         {
@@ -5028,6 +5146,10 @@ async function runLanding(
           onWaitState,
           checkAbort: () => endedStarter() ?? checkHeadDrift() ?? conflictFound ?? syncFound,
           ...rest,
+          onReview: (subject) => {
+            reviewedCommit = subject;
+            record.note({ reviewedCommit });
+          },
         },
         async (turn, signal, pushMain, publishCandidate, progress) => {
           waited();
@@ -5341,8 +5463,22 @@ async function runLanding(
               const heldAtPush = await checkSyncLeaseAsync(base, { signal });
               if (signal.aborted) return lostTurn();
               if (heldAtPush) return heldAtPush;
-              if (!(await record.time("push", () => pushMain(branch, tip)))) return lostTurn();
-              return { status: "landed", commit: tip };
+              const moved = movedFrom(tip);
+              if (moved) return moved;
+              try {
+                if (!(await record.time("push", () => pushMain(branch, tip, base))))
+                  return lostTurn();
+              } catch (error) {
+                if (!(error instanceof ReviewRefused)) throw error;
+                report(error.message);
+                record.note({ reviewedCommit: error.result.reviewedCommit });
+                return error.result;
+              }
+              return {
+                status: "landed",
+                commit: tip,
+                ...(reviewedCommit ? { reviewedCommit } : {}),
+              };
             } finally {
               progress("ending");
               await stopSyncWatchTurn();
@@ -6531,6 +6667,7 @@ function buildRemoteCleanupCommand(runName) {
 
 const REMOTE_TERMINAL_STATUSES = new Set([
   "landed",
+  "review-failed",
   "check-failed",
   "conflict",
   "finalize-failed",
@@ -6562,9 +6699,13 @@ function isValidRemoteLandingResult(parsed) {
   if (parsed.releaseConfirmed !== undefined && typeof parsed.releaseConfirmed !== "boolean") {
     return false;
   }
-  if (parsed.status === "landed" && !OBJECT_ID.test(parsed.commit ?? "")) {
+  if (
+    (parsed.status === "landed" || parsed.status === "review-failed") &&
+    !OBJECT_ID.test(parsed.commit ?? "")
+  ) {
     return false;
   }
+  if (parsed.reviewedCommit != null && !OBJECT_ID.test(parsed.reviewedCommit)) return false;
   return true;
 }
 
@@ -7331,7 +7472,9 @@ async function landRemote({
       });
       if (earlier) {
         record.note({ remote: true, stage: earlier.alreadyOnMain ? "already-on-main" : "remote" });
-        if (earlier.status === "landed") record.note({ head: earlier.commit });
+        if (earlier.status === "landed" || earlier.status === "review-failed") {
+          record.note({ head: earlier.commit, reviewedCommit: earlier.reviewedCommit });
+        }
         status = earlier.status;
         return earlier;
       }
@@ -7579,6 +7722,9 @@ async function landRemote({
         if (parsed) {
           const finalResult = { ...parsed, remote: selected.host };
           status = finalResult.status;
+          if (status === "review-failed" || status === "landed") {
+            record.note({ head: finalResult.commit, reviewedCommit: finalResult.reviewedCommit });
+          }
           // The landing host's record names the failing step; this one carries it too, through the result line.
           if (status === "check-failed") {
             record.note({
@@ -7594,7 +7740,6 @@ async function landRemote({
             });
           }
           if (finalResult.status === "landed") {
-            record.note({ head: finalResult.commit });
             record.note({ releaseConfirmed: finalResult.releaseConfirmed ?? true });
             if (finalResult.releaseConfirmed !== false) {
               await syncLocalAfterRemoteLand({
@@ -7971,6 +8116,9 @@ async function main(
         return { localSha, remoteRef, remoteSha };
       });
     verifyPush({ cwd, remote: rest[0], updates });
+    for (const { localSha, remoteRef, remoteSha } of updates) {
+      if (remoteRef === "refs/heads/main") await requireReview(cwd, remoteSha, localSha);
+    }
     return 0;
   }
   if (command === "push") {

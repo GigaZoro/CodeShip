@@ -581,6 +581,28 @@ test(
       );
       assert.equal(probeOther.code, 0);
       assert.equal(JSON.parse(probeOther.stdout.trim()).ok, false);
+
+      // The publishing host has no receipt service. Even without installed hooks it must
+      // refuse an item, and the caller must keep the refusal and the actual candidate.
+      const next = "docs/release-notes.d/2026-12-01-another.md";
+      fs.writeFileSync(path.join(local, next), "## 2026-12-01 — Another\n\n- Another change.\n");
+      git(local, "add", next);
+      git(local, "commit", "-qm", "Another change AB#11447");
+      const candidate = git(local, "rev-parse", "HEAD");
+      const refused = await main(["land", "--remote", "sim-linux"], {
+        cwd: local,
+        execSsh: ({ remoteCommand, onStdout }) =>
+          runShellStreaming(remoteCommand, remoteEnv, { onStdout }),
+      });
+      assert.equal(refused, 1);
+      assert.equal(JSON.parse(logs.at(-1)).status, "review-failed");
+      const last = recordsOf(local).at(-1);
+      assert.equal(last.head, candidate);
+      assert.equal(last.reviewedCommit, null);
+      assert.equal(last.status, "review-failed");
+      assert.equal(git(origin, "rev-parse", "main"), output.commit);
+      assert.equal(git(origin, "for-each-ref", STAGING_REF_PREFIX), "");
+      assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
