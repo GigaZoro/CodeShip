@@ -159,12 +159,13 @@ export function CopySkillToMachineButton(props: CopySkillToMachineButtonProps) {
         : description,
       ...(exists
         ? {
-            // One question per place a skill would go, so an older one cannot undo a newer answer.
+            // Copies can finish in any order, so each source keeps the question that names it.
             id: JSON.stringify([
               "skill-exists",
+              props.sourceEnvironmentId,
               props.targetEnvironmentId,
               props.targetInstanceId,
-              exported.value.name,
+              props.skillName,
             ]),
             timeout: 0,
             actionProps: { children: t("Replace"), onClick: () => copy(true) },

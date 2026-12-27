@@ -10,9 +10,10 @@ import { ToastProvider } from "../ui/toast";
 import { CopySkillToMachineButton } from "./CopySkillToMachineButton";
 
 const CLAUDE = ProviderInstanceId.make("claudeAgent");
-const CODEX = ProviderInstanceId.make("codex");
-const { installed, machines } = vi.hoisted(() => ({
-  installed: [] as Array<{ readonly instanceId: string; readonly from: string }>,
+const { exports, installed, machines } = vi.hoisted(() => ({
+  /** What a machine waits for before it hands out its skill. */
+  exports: new Map<string, Promise<void>>(),
+  installed: [] as Array<string>,
   machines: ["Mac", "PC", "Server"],
 }));
 
@@ -29,13 +30,12 @@ vi.mock("../../hooks/useEnvironmentProviderEntries", () => ({
     machines.map((environmentId) => ({
       environmentId,
       entries: [
-        ["claudeAgent", "Claude"],
-        ["codex", "Codex"],
-      ].map(([instanceId, displayName]) => ({
-        instanceId,
-        displayName,
-        snapshot: { supportsSkillInstall: true },
-      })),
+        {
+          instanceId: "claudeAgent",
+          displayName: "Claude",
+          snapshot: { supportsSkillInstall: true },
+        },
+      ],
     })),
 }));
 vi.mock("../../state/server", async () => {
@@ -60,11 +60,13 @@ vi.mock("../../state/use-atom-command", () => ({
         readonly overwrite: boolean;
       };
     }) => {
-      if (command === "export")
+      if (command === "export") {
+        await exports.get(call.environmentId);
         return AsyncResult.success({ name: "review", files: [call.environmentId] });
+      }
       const { instanceId, files, overwrite } = call.input;
       if (overwrite) {
-        installed.push({ instanceId, from: files[0]! });
+        installed.push(files[0]!);
         return AsyncResult.success({ name: "review", fileCount: 1 });
       }
       return AsyncResult.failure(
@@ -75,42 +77,43 @@ vi.mock("../../state/use-atom-command", () => ({
     },
 }));
 
-it("asks once per place a skill would go, and says which version replaces which (AB#20442)", async () => {
-  const button = (source: string, instanceId: ProviderInstanceId) => (
-    <section aria-label={`${source} ${instanceId}`}>
-      <CopySkillToMachineButton
-        sourceEnvironmentId={EnvironmentId.make(source)}
-        sourceInstanceId={instanceId}
-        sourceMachineLabel={source}
-        skillPath={`/${source}/review/SKILL.md`}
-        skillName="review"
-        targetEnvironmentId={EnvironmentId.make("Server")}
-        targetInstanceId={instanceId}
-        targetMachineLabel="Server"
-      />
-    </section>
-  );
+it("asks about each version by name, whichever copy finishes first (AB#21212)", async () => {
+  const mac = Promise.withResolvers<void>();
+  exports.set("Mac", mac.promise);
   await using _screen = await render(
     <ToastProvider>
-      {button("Mac", CLAUDE)}
-      {button("PC", CLAUDE)}
-      {button("PC", CODEX)}
+      {["Mac", "PC"].map((source) => (
+        <section key={source} aria-label={source}>
+          <CopySkillToMachineButton
+            sourceEnvironmentId={EnvironmentId.make(source)}
+            sourceInstanceId={CLAUDE}
+            sourceMachineLabel={source}
+            skillPath={`/${source}/review/SKILL.md`}
+            skillName="review"
+            targetEnvironmentId={EnvironmentId.make("Server")}
+            targetInstanceId={CLAUDE}
+            targetMachineLabel="Server"
+          />
+        </section>
+      ))}
     </ToastProvider>,
   );
-  const copyFrom = (region: string) =>
-    page.getByRole("region", { name: region }).getByRole("button").click();
-  const question = (agent: string, source: string) =>
-    page.getByText(`Replace the copy ${agent} has there with the version from ${source}?`);
+  const copyFrom = (source: string) =>
+    page.getByRole("region", { name: source }).getByRole("button").click();
+  const question = (source: string) =>
+    page.getByRole("dialog").filter({
+      hasText: `Replace the copy Claude has there with the version from ${source}?`,
+    });
 
-  await copyFrom("Mac claudeAgent");
-  await expect.element(question("Claude", "Mac")).toBeVisible();
-  await copyFrom("PC claudeAgent");
-  await expect.element(question("Claude", "PC")).toBeVisible();
-  await expect.element(question("Claude", "Mac")).not.toBeInTheDocument();
+  await copyFrom("Mac");
+  await copyFrom("PC");
+  await expect.element(question("PC")).toBeVisible();
+  mac.resolve();
+  await expect.element(question("Mac")).toBeVisible();
 
-  await page.getByRole("button", { name: "Replace" }).click();
-  await expect.poll(() => installed).toEqual([{ instanceId: CLAUDE, from: "PC" }]);
-
-  await copyFrom("PC codex");
-  await expect.element(question("Codex", "PC")).toBeVisible();
+  // The newest notice covers the older one until the pointer spreads the stack.
+  await question("Mac").hover();
+  await question("PC").getByRole("button", { name: "Replace" }).click();
+  await expect.poll(() => installed).toEqual(["PC"]);
+  await expect.element(question("Mac")).toBeVisible();
 });

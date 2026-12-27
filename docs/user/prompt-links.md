@@ -32,7 +32,7 @@ Opening a link on `app.t3.codes` asks whether to use the desktop/mobile app, the
 - **`repo`**: Opens in your most recent project for that repo (or offers **Clone** / **Use without project**).
 - **`provider` / `model`**: Applied if configured; otherwise falls back to your default with a notice.
 - **`pr`**: Opens the thread linked to that PR, or prepares a new worktree draft on the PR branch after you confirm checkout.
-- **Thread prompt link** (`https://app.t3.codes/<environment>/<thread>?prompt=…`): Prefills that thread's composer. If you already have a draft there, the prompt goes below it; the phone app asks whether to replace the draft instead.
+- **Thread prompt link** (`https://app.t3.codes/<environment>/<thread>?prompt=…`): Prefills that thread's composer (asks before overwriting an existing draft).
 
 T3.CodeShip strips invisible characters (such as zero-width and hidden tag characters) and warns you if a prompt contained them.
 
