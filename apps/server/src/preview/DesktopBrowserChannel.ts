@@ -65,6 +65,11 @@ export class DesktopBrowserChannel extends Context.Service<
     readonly awaitShown: (key: DesktopTabKey, timeout: Duration.Input) => Effect.Effect<boolean>;
     /** A load failure the desktop saw, possibly before the server connected to the tab. */
     readonly loadFailure: (key: DesktopTabKey) => PreviewAutomationLoadError | undefined;
+    /**
+     * Whether the page's last dialog is for the person at the desktop to answer, in the app's own
+     * box. It says nothing once that dialog closed.
+     */
+    readonly personAnswersDialog: (key: DesktopTabKey) => boolean;
     readonly endpoint: (key: DesktopTabKey) => Effect.Effect<string, never, Scope.Scope>;
     readonly pointer: (
       key: DesktopTabKey,
@@ -117,6 +122,7 @@ const noDesktop = DesktopBrowserChannel.of({
     return Effect.succeed(false);
   }),
   loadFailure: () => undefined,
+  personAnswersDialog: () => false,
 });
 
 const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function* (
@@ -132,6 +138,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
   const shownTabs = new Map<string, boolean>();
   const shownReports = yield* PubSub.unbounded<string>();
   const loadFailures = new Map<string, PreviewAutomationLoadError>();
+  const personDialogs = new Set<string>();
   const inbound = new Map<string, Queue.Queue<string>>();
   const writeLock = yield* Semaphore.make(1);
   const closed = yield* Deferred.make<void>();
@@ -146,21 +153,22 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
       ),
     );
 
-  const detach = (id: string, key: DesktopTabKey) => {
+  const detach = Effect.fnUntraced(function* (id: string, key: DesktopTabKey) {
     attachedTabs.delete(id);
     shownTabs.delete(id);
     loadFailures.delete(id);
+    personDialogs.delete(id);
     const queue = inbound.get(id);
-    return (queue ? Queue.shutdown(queue) : Effect.void).pipe(
-      Effect.andThen(PubSub.publish(changes, { key, change: "detached" as const })),
-    );
-  };
+    if (queue) yield* Queue.shutdown(queue);
+    yield* PubSub.publish(changes, { key, change: "detached" as const });
+  });
 
   // With the pipe gone no tab can attach or keep relaying, so the server runs them headless.
   const close = Effect.gen(function* () {
     for (const [id, key] of attachedTabs) yield* detach(id, key);
     shownTabs.clear();
     loadFailures.clear();
+    personDialogs.clear();
     yield* Deferred.succeed(closed, undefined);
     yield* Effect.logWarning("desktop browser channel closed; agent tabs now run headless");
   });
@@ -193,6 +201,10 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
         case "shown":
           shownTabs.set(id, event.shown);
           return event.shown ? PubSub.publish(shownReports, id) : Effect.void;
+        case "personDialog":
+          if (event.active) personDialogs.add(id);
+          else personDialogs.delete(id);
+          return Effect.void;
         case "declined":
           return PubSub.publish(changes, { key, change: event.type });
       }
@@ -334,6 +346,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
       );
     }),
     loadFailure: (key) => loadFailures.get(keyOf(key)),
+    personAnswersDialog: (key) => personDialogs.has(keyOf(key)),
     endpoint,
     turn: Effect.fn("DesktopBrowserChannel.turn")(function (threadId, active) {
       return command({ type: "turn", threadId, active });

@@ -1582,8 +1582,11 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       // Electron reports thumb buttons as "back" and "forward", which its typings omit.
       const button: string | undefined = mouse.button;
       if (button !== "back" && button !== "forward") {
-        // The page itself reports nothing while a dialog holds it.
-        if (mouse.type === "mouseDown") browserHost.pressedBehindDialog(wc);
+        if (mouse.type !== "mouseDown") return;
+        // The preload reports a press of the page's own document only, not one in a frame of it,
+        // and none at all while a dialog holds the page.
+        browserHost.pageInput(wc);
+        browserHost.pressedBehindDialog(wc);
         return;
       }
       if (mouse.type !== "mouseDown" && mouse.type !== "mouseUp") return;
@@ -1675,7 +1678,10 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       if (forwarded && host) {
         // The page keeps these keys. Only the main-frame preload can report one it
         // left unhandled, so a focused iframe (e.g. Google Docs' input) keeps its own find or zoom.
-        if (PAGE_FIRST_FORWARDED_COMMANDS.has(forwarded.command)) return;
+        if (PAGE_FIRST_FORWARDED_COMMANDS.has(forwarded.command)) {
+          browserHost.pageInput(wc);
+          return;
+        }
         event.preventDefault();
         if (!input.isAutoRepeat) {
           if (
@@ -1700,6 +1706,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         }
         return;
       }
+      // As with presses, the preload reports no key that a frame of the page takes.
+      if (input.type === "keyDown") browserHost.pageInput(wc);
     };
     const pageUnhandledShortcut = (_event: unknown, rawKeys?: unknown): void => {
       const host = wc.hostWebContents;
