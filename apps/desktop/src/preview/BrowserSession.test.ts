@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as NodeEvents from "node:events";
 import { beforeEach, vi } from "vite-plus/test";
 
@@ -603,8 +604,12 @@ describe("BrowserSession", () => {
     }).pipe(Effect.provide(layerDarwin)),
   );
 
-  it.effect("asks nothing for a page an agent leads until the person uses it", () =>
-    Effect.gen(function* () {
+  it.effect("asks nothing for a page an agent leads until the person uses it", () => {
+    const unasked: Array<unknown> = [];
+    const logger = Logger.make(({ message }) => {
+      if (String(message).includes("answered with no")) unasked.push(message);
+    });
+    return Effect.gen(function* () {
       const browserSessions = yield* BrowserSession.BrowserSession;
       const host = yield* DesktopBrowserHost.DesktopBrowserHost;
       const partition = yield* browserSessions.getPartition("scope-a");
@@ -643,17 +648,20 @@ describe("BrowserSession", () => {
       assert.isFalse(yield* request("openExternal", deepLink));
       assert.isFalse(yield* certificateError(browserSession, { url, guest }).trusted);
       assert.strictEqual(showMessageBox.mock.calls.length, 0);
+      assert.strictEqual(unasked.length, 3);
 
       // The person allowed this site's camera in a tab of theirs, which macOS can still ask about.
       assert.isTrue(yield* request("media", camera, null));
       showMessageBox.mockClear();
       assert.isTrue(yield* request("media", camera));
+      assert.strictEqual(unasked.length, 3, "a granted request was not answered with no");
       for (const status of ["not-determined", "denied"]) {
         getMediaAccessStatus.mockReturnValue(status);
         assert.isFalse(yield* request("media", camera), status);
       }
       assert.strictEqual(askForMediaAccess.mock.calls.length, 0);
       assert.strictEqual(showMessageBox.mock.calls.length, 0);
+      assert.strictEqual(unasked.length, 5);
 
       // No answer was kept for them, so a page they turn to asks.
       host.personActed(page);
@@ -665,8 +673,14 @@ describe("BrowserSession", () => {
       showMessageBox.mockImplementation(trustCertificateButton);
       assert.isTrue(yield* certificateError(browserSession, { url, guest }).trusted);
       assert.strictEqual(showMessageBox.mock.calls.length, 3);
-    }).pipe(Effect.provide(layerDarwin)),
-  );
+      assert.strictEqual(unasked.length, 5);
+    }).pipe(
+      // The session logs with what it was built with, so the logger has to be there by then.
+      Effect.provide(
+        layerDarwin.pipe(Layer.provideMerge(Logger.layer([logger], { mergeWithExisting: false }))),
+      ),
+    );
+  });
 
   it.effect("names both devices when macOS blocks both", () =>
     Effect.gen(function* () {
