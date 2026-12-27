@@ -1031,8 +1031,18 @@ describe("DesktopWindow", () => {
         const pressed = Promise.withResolvers<void>();
         const answer = Promise.withResolvers<unknown>();
         const pageDone = Promise.withResolvers<unknown>();
-        const busy = { frameToken: "BUSY", executeJavaScript: () => pageDone.promise };
-        const idle = { frameToken: "IDLE", executeJavaScript: () => Promise.resolve(0) };
+        const busy = {
+          frameToken: "BUSY",
+          processId: 1,
+          executeJavaScript: () => pageDone.promise,
+        };
+        const idle = {
+          frameToken: "IDLE",
+          processId: 2,
+          executeJavaScript: () => Promise.resolve(0),
+        };
+        // The busy frame's own handler of the press adds it.
+        const added = { frameToken: "ADDED", processId: 1 };
         Object.assign(page, { mainFrame: { framesInSubtree: [busy, idle] } });
         browserHost.claimGuest(page, "person", key);
         browserHost.claimGuest(popup.window.webContents, "agent");
@@ -1090,6 +1100,7 @@ describe("DesktopWindow", () => {
           now.mockReturnValue(1_060_000);
           browserHost.personActed(page);
           rightClick(guest, { frame: busy });
+          rightClick(guest, { frame: added });
           assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
           // A frame that is done with the press opens the person's menu, whatever hangs beside it.
           const inIdleFrame = ending === "loses its answer" ? 1 : 0;
