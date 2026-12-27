@@ -271,16 +271,23 @@ export const make = Effect.gen(function* () {
       readonly done: Deferred.Deferred<void>;
     }
   >();
-  type SnapshotRow = BalanceRow & { with_tokens: number; pending_id: number | null };
+  type SnapshotRow = BalanceRow & {
+    with_tokens: number;
+    pending_id: number | null;
+    pending_since: string | null;
+  };
   const balanceRows = (instanceId?: ProviderInstanceId) =>
     sql<SnapshotRow>`
         SELECT b.*, (SELECT COUNT(*) FROM api_credit_check_usage c
           WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end AND c.tokens_json IS NOT NULL) AS with_tokens,
           (SELECT c.check_id FROM api_credit_check_usage c
-           WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end AND c.tokens_json IS NULL LIMIT 1) AS pending_id
+           WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end AND c.tokens_json IS NULL LIMIT 1) AS pending_id,
+          CASE WHEN b.unpriced_checks > 0 THEN (SELECT MIN(c.started_at) FROM api_credit_check_usage c
+           WHERE c.instance_id=b.instance_id AND c.cycle_end=b.cycle_end) END AS pending_since
         FROM api_credit_balances b WHERE ${
           instanceId === undefined
-            ? sql`b.grant_stopped_at IS NOT NULL OR b.charge_stopped_at IS NOT NULL OR b.balance_state = 'exhausted'`
+            ? sql`b.grant_stopped_at IS NOT NULL OR b.charge_stopped_at IS NOT NULL
+                OR b.balance_state = 'exhausted' OR b.unpriced_checks > 0`
             : sql`b.instance_id = ${instanceId}`
         }
         ORDER BY b.instance_id`.pipe(Effect.orDie);
@@ -307,7 +314,7 @@ export const make = Effect.gen(function* () {
       ? [row.charge_stopped_at, API_CREDIT_CHARGE_REASON]
       : grantStopOnly
         ? [row.grant_stopped_at, grantStopReason({ unpricedUsage })]
-        : [row.exhausted_at, row.reason];
+        : [row.exhausted_at ?? (unpriced > 0 ? row.pending_since : null), row.reason];
     const balance: ServerProviderApiCredit = {
       linkedPlanInstanceId: ProviderInstanceId.make(row.linked_plan_instance_id),
       grantUsd: row.grant_usd,
@@ -357,6 +364,9 @@ export const make = Effect.gen(function* () {
     ProviderInstanceId,
     { cycleStart: string; cycleEnd: string; plan: ProviderInstanceId; spent: AccountSpend }
   >();
+  // An interrupted producer must release its receipt even while a spend scan holds
+  // meterLock. Serialize only the fresh stop read and enqueue, never the history scan.
+  const reportLock = yield* Semaphore.make(1);
   const publishStops = Effect.fn("ApiCreditBalance.publishStops")(function* () {
     if (!usage.publishCreditStops) return;
     const now = DateTime.formatIso(yield* DateTime.now);
@@ -380,7 +390,7 @@ export const make = Effect.gen(function* () {
       }
     }
     yield* usage.publishCreditStops(creditStopReport(balances, history));
-  });
+  }, reportLock.withPermit);
   const readBalance = Effect.fn("ApiCreditBalance.readBalance")(function* (
     instanceId: ProviderInstanceId,
   ): Effect.fn.Return<ReturnType<typeof describeBalance> | undefined> {
@@ -750,8 +760,9 @@ export const make = Effect.gen(function* () {
       });
     }
     if (changed) yield* PubSub.publish(changes, undefined);
-    if (usage.publishCreditStops)
-      yield* usage.publishCreditStops(creditStopReport(result, history));
+    // A request may have ended while we read history. Its receipt is no longer
+    // masked, even if it was in the balances used for this scan.
+    yield* publishStops();
     return result as ReadonlyMap<ProviderInstanceId, ServerProviderApiCredit>;
   });
   const meter = meterLock.withPermit(meterUnlocked());
@@ -899,9 +910,11 @@ export const make = Effect.gen(function* () {
           };
           active.set(instanceId, slot);
           const release = Effect.gen(function* () {
-            if (active.get(instanceId)?.id === slot.id) active.delete(instanceId);
-            if (yield* Deferred.succeed(slot.done, undefined))
-              yield* PubSub.publish(changes, undefined);
+            const owned = active.get(instanceId)?.id === slot.id;
+            if (owned) active.delete(instanceId);
+            if (!(yield* Deferred.succeed(slot.done, undefined))) return;
+            if (owned) yield* publishStops();
+            yield* PubSub.publish(changes, undefined);
           });
           return { slot, reservation, release };
         }),

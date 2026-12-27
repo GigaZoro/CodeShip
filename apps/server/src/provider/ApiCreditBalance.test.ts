@@ -205,6 +205,11 @@ it.effect("publishes provider stops, billing lifts and rollover without another 
         yield* meter.recordFailure(grantInstance, "claudeAgent", "Credit balance is too low");
         assert.deepEqual(last(), ["provider_refused"]);
         assert.equal(reports.at(-1)?.accounts[0]?.spendUsd, 1);
+        // A timed-out credit check leaves an open receipt on the refused account.
+        yield* Effect.scoped(meter.beginCheck(grantInstance, "credit_check", "fixture"));
+        assert.equal((yield* meter.snapshot(grantInstance))?.stopKind, "missing_usage");
+        assert.deepEqual(last(), ["missing_usage"]);
+        assert.isTrue(reports.at(-1)?.accounts[0]?.unpricedUsage);
         yield* TestClock.setTime(Date.parse(grantConfig.cycleEnd));
         yield* meter.snapshot(grantInstance);
         assert.deepEqual(last(), []);
@@ -466,6 +471,54 @@ it.effect("rechecks an interrupted receipt when it is abandoned during the spend
     assert.equal((yield* Fiber.join(admission))._tag, "Failure");
     assert.equal((yield* balance.snapshot(grantInstance))?.stopKind, "missing_usage");
   }).pipe(Effect.scoped, Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect("never overwrites an abandoned receipt report with an earlier history read", () =>
+  Effect.gen(function* () {
+    const now = "2026-11-19T12:00:00.000Z";
+    yield* TestClock.setTime(Date.parse(now));
+    const started = yield* Deferred.make<void>();
+    const reading = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const reports: CreditStopReport[] = [];
+    const meter = yield* ApiCreditBalance.make.pipe(
+      Effect.provideService(ApiCreditBalance.ApiCreditSpend, {
+        priceTokens: () => Effect.succeed([]),
+        readAccountSpend: () =>
+          Effect.gen(function* () {
+            if (yield* Deferred.isDone(started)) {
+              yield* Deferred.succeed(reading, undefined);
+              yield* Deferred.await(resume);
+            }
+            return new Map([[grantInstance, { spendUsd: 1, unpricedUsage: false }]]);
+          }),
+        publishCreditStops: (report) =>
+          Effect.sync(() => {
+            reports.push(report);
+          }),
+      }),
+    );
+    yield* meter.configure(grantInstance, grantConfig);
+    yield* confirmTestBilling(meter, grantInstance, "fixture", grantConfig.cycleEnd);
+    const producer = yield* Effect.gen(function* () {
+      yield* meter.beginCheck(grantInstance, "text_generation", "fixture");
+      yield* Deferred.succeed(started, undefined);
+      return yield* Effect.never;
+    }).pipe(Effect.scoped, Effect.forkScoped);
+    yield* Deferred.await(started);
+    const scan = yield* meter.meter.pipe(Effect.forkScoped);
+    yield* Deferred.await(reading);
+    yield* Fiber.interrupt(producer);
+    const abandoned = reports.at(-1)?.accounts;
+    yield* Deferred.succeed(resume, undefined);
+    yield* Fiber.join(scan);
+    assert.equal(abandoned?.[0]?.stopKind, "missing_usage");
+    assert.equal(abandoned?.[0]?.exhaustedAt, now);
+    assert.deepEqual(reports.at(-1)?.accounts, abandoned);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), SqlitePersistence.layerMemory)),
+  ),
 );
 
 it.effect(
