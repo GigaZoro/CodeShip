@@ -303,6 +303,7 @@ export const make = Effect.gen(function* () {
     const unpricedUsage = unpriced > 0 || meterFault;
     const grantStopOnly = stopped && row.balance_state === "available";
     const charged = row.charge_stopped_at !== null;
+    const exhausted = charged || stopped || unpriced > 0 || row.balance_state === "exhausted";
     const confirmed =
       !charged &&
       row.billing_binding !== null &&
@@ -320,9 +321,11 @@ export const make = Effect.gen(function* () {
       grantUsd: row.grant_usd,
       cycleStart: row.cycle_start,
       cycleEnd: row.cycle_end,
-      balanceState: stopped || charged || unpriced > 0 ? "exhausted" : row.balance_state,
+      balanceState: exhausted ? "exhausted" : "available",
       checkedAt: row.checked_at,
-      ...(exhaustedAt ? { exhaustedAt } : {}),
+      // Older balances and corrected cycles can have an unresolved count without
+      // a receipt. Use the persisted observation, never the time of this read.
+      ...(exhausted ? { exhaustedAt: exhaustedAt ?? row.checked_at } : {}),
       ...(reason ? { reason } : {}),
       spendUsd: total,
       estimatedRemainingUsd: null,
@@ -524,10 +527,13 @@ export const make = Effect.gen(function* () {
       const advanced = Date.parse(cycle.cycleStart) >= Date.parse(previousEnd);
       const uncertain =
         !advanced && cycle.cycleStart !== row.cycle_start && row.check_spend_usd > 0;
+      // Settled checks have no receipt left to date the new stop.
+      const firstUncertain = uncertain && row.unpriced_checks === 0;
       const updated =
         yield* sql`UPDATE api_credit_balances SET linked_plan_instance_id = ${config.linkedPlanInstanceId},
         grant_usd = ${config.grantUsd}, cycle_anchor = ${config.cycleEnd}, cycle_start = ${cycle.cycleStart}, cycle_end = ${cycle.cycleEnd},
         balance_state = ${advanced ? "available" : row.balance_state},
+        checked_at = ${firstUncertain ? now : row.checked_at},
         exhausted_at = ${advanced ? null : row.exhausted_at}, reason = ${advanced ? null : row.reason},
         grant_stopped_at = CASE WHEN ${advanced ? 1 : 0} = 1 THEN NULL ELSE grant_stopped_at END,
         grant_stop_history_usd = ${

@@ -259,6 +259,78 @@ it.effect("rebuilds the stop report on restart without reading history or adding
   ),
 );
 
+it.effect.each(["cycle correction", "legacy balance"] as const)(
+  "reports a stop without a receipt through restart and merge after a %s",
+  (source) =>
+    Effect.gen(function* () {
+      const observed = "2026-11-19T12:00:00.000Z";
+      const corrected = "2026-11-19T12:05:00.000Z";
+      const reports: CreditStopReport[] = [];
+      let scans = 0;
+      const make = ApiCreditBalance.make.pipe(
+        Effect.provideService(ApiCreditBalance.ApiCreditSpend, {
+          priceTokens: () => Effect.succeed([0.25]),
+          readAccountSpend: () =>
+            Effect.sync(() => {
+              scans++;
+              return new Map([[grantInstance, { spendUsd: 0, unpricedUsage: false }]]);
+            }),
+          publishCreditStops: (report) =>
+            Effect.sync(() => {
+              reports.push(report);
+            }),
+        }),
+      );
+      yield* TestClock.setTime(Date.parse(observed));
+      const meter = yield* make;
+      yield* meter.configure(grantInstance, grantConfig);
+      const config =
+        source === "cycle correction"
+          ? { ...grantConfig, cycleEnd: "2026-12-02T00:00:00.000Z" }
+          : grantConfig;
+      if (source === "cycle correction") {
+        yield* confirmTestBilling(meter, grantInstance, "fixture", grantConfig.cycleEnd);
+        const finish = yield* meter.beginCheck(grantInstance, "text_generation", "fixture");
+        yield* finish(checkTokens);
+        assert.equal((yield* meter.snapshot(grantInstance))?.spendUsd, 0.25);
+        yield* TestClock.setTime(Date.parse(corrected));
+        yield* meter.configure(grantInstance, config);
+      } else {
+        yield* legacyCheckSpend(grantInstance, null);
+      }
+      const previousScans = scans;
+      const checkReport = (instanceId: ProviderInstanceId) => {
+        const accounts = reports.at(-1)!.accounts;
+        assert.lengthOf(accounts, 1);
+        assert.include(accounts[0]!, {
+          instanceId,
+          stopKind: "missing_usage",
+          unpricedUsage: true,
+          exhaustedAt: source === "cycle correction" ? corrected : observed,
+        });
+      };
+      if (source === "cycle correction") checkReport(grantInstance);
+      yield* TestClock.adjust("1 minute");
+      reports.length = 0;
+      const restarted = yield* make;
+      checkReport(grantInstance);
+      const plan = config.linkedPlanInstanceId;
+      yield* restarted.configure(plan, config);
+      checkReport(plan);
+      const held = yield* restarted.snapshot(plan);
+      assert.equal(held?.balanceState, "exhausted");
+      assert.equal(held?.stopKind, "missing_usage");
+      assert.equal(held?.exhaustedAt, reports.at(-1)?.accounts[0]?.exhaustedAt);
+      assert.equal(scans, previousScans);
+      yield* TestClock.setTime(Date.parse(config.cycleEnd));
+      assert.equal((yield* restarted.snapshot(plan))?.balanceState, "available");
+      assert.deepEqual(reports.at(-1)?.accounts, []);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), SqlitePersistence.layerMemory)),
+    ),
+);
+
 it.effect("keeps a meter fault distinct from a spent grant and rejects invalid debits", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
