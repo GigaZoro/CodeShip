@@ -408,6 +408,13 @@ const GITHUB_ALERT_PRESENTATIONS: Record<
   },
 };
 
+/** Raw HTML in a message can name any kind, so `constructor` must not find an inherited member. */
+function githubAlertPresentation(kind: string) {
+  return Object.hasOwn(GITHUB_ALERT_PRESENTATIONS, kind)
+    ? GITHUB_ALERT_PRESENTATIONS[kind]
+    : undefined;
+}
+
 function normalizeMarkdownLinkHrefKey(href: string): string {
   const normalizedHref = normalizeMarkdownLinkDestination(href);
   const rewrittenHref = rewriteMarkdownFileUriHref(normalizedHref) ?? normalizedHref;
@@ -1302,7 +1309,7 @@ const CHAT_MARKDOWN_COMPONENTS = {
   },
   blockquote: function MarkdownBlockquote({ node: _node, children, ...props }) {
     const alertKind = String((props as Record<string, unknown>)["data-alert"] ?? "");
-    const alert = GITHUB_ALERT_PRESENTATIONS[alertKind];
+    const alert = githubAlertPresentation(alertKind);
     if (!alert) {
       return <blockquote {...props}>{children}</blockquote>;
     }
@@ -2103,7 +2110,7 @@ function markdownIslandOptions(state: ChatMarkdownComponentState): MarkdownIslan
         case "span":
           return !inline && wordsMathDisplay(node) !== undefined;
         case "blockquote":
-          return GITHUB_ALERT_PRESENTATIONS[String(node.properties.dataAlert ?? "")] !== undefined;
+          return githubAlertPresentation(String(node.properties.dataAlert ?? "")) !== undefined;
         case "div":
           return artifactTemplateFromHastProperties(node.properties) !== null;
         case "input":
@@ -2269,14 +2276,19 @@ function ChatMarkdown({
       <ChatMarkdownRendererContext value={componentState}>
         <StreamingParsesContext value={streamingParses}>
           {blocks.map((source, index) => (
-            <MarkdownSource
+            <RenderErrorBoundary
               // oxlint-disable-next-line react/no-array-index-key -- streamed blocks only change at the end
               key={index}
-              text={source}
-              markdown={markdown}
-              // Every block before the last is finished, so its parse can be reused.
-              cache={!props.isStreaming || index < blocks.length - 1}
-            />
+              resetKeys={[source, markdown]}
+              fallback={<span className="whitespace-pre-wrap">{source}</span>}
+            >
+              <MarkdownSource
+                text={source}
+                markdown={markdown}
+                // Every block before the last is finished, so its parse can be reused.
+                cache={!props.isStreaming || index < blocks.length - 1}
+              />
+            </RenderErrorBoundary>
           ))}
         </StreamingParsesContext>
       </ChatMarkdownRendererContext>

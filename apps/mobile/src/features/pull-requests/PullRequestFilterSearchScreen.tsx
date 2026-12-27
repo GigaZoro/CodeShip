@@ -91,6 +91,10 @@ export function PullRequestFilterSearchScreen({
     ...pullRequestLabelColors(hosted.values.flatMap((options) => options.labels)),
     ...labelColors,
   };
+  const colorOf = (label: string) => {
+    const name = label.toLowerCase();
+    return Object.hasOwn(colors, name) ? (colors[name] ?? null) : null;
+  };
   const isSelected = (value: string) =>
     selected.some((held) => held.toLowerCase() === value.toLowerCase());
   const choose = (value: string) => {
@@ -150,9 +154,7 @@ export function PullRequestFilterSearchScreen({
               isFirst={index === 0}
               isLast={index === rows.length - 1}
               leading={
-                kind === "labels" ? (
-                  <PullRequestLabelDot color={colors[item.toLowerCase()] ?? null} />
-                ) : undefined
+                kind === "labels" ? <PullRequestLabelDot color={colorOf(item)} /> : undefined
               }
               onPress={() => choose(item)}
             />

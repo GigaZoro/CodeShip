@@ -374,8 +374,9 @@ describe("pullRequestLabelColors", () => {
         { name: "BUG", color: "#000000" },
         { name: "docs", color: "not-a-color" },
         { name: "size:S", color: "#69C35F" },
+        { name: "constructor", color: "#0E8A16" },
       ]),
-    ).toEqual({ bug: "#d73a4a", "size:s": "#69C35F" });
+    ).toEqual({ bug: "#d73a4a", "size:s": "#69C35F", constructor: "#0E8A16" });
   });
 });
 

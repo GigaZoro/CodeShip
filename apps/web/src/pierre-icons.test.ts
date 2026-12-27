@@ -54,6 +54,16 @@ describe("Pierre file icons", () => {
     }
   });
 
+  it.each(["constructor", "__proto__"])(
+    "gives a %s code block the default file icon",
+    (languageId) => {
+      const fileName = syntheticFileNameForLanguageId(languageId);
+      assert.equal(fileName, `file.${languageId}`);
+      assert.equal(resolvePierreIconForEntry(fileName, "file")?.token, "default");
+      assert.isFalse(hasSpecificPierreIconForFileName(fileName));
+    },
+  );
+
   it("ships every custom icon referenced by the extended resolver", () => {
     const customIconNames = new Set(
       [

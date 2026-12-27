@@ -22,6 +22,13 @@ describe("resolveMarkdownLinkPresentation", () => {
     });
   });
 
+  it.each(["src/constructor", "src/Widget.constructor", "src/__proto__"])(
+    "gives %s the default file icon",
+    (path) => {
+      expect(resolveMarkdownLinkPresentation(path)).toMatchObject({ path, icon: "default" });
+    },
+  );
+
   it("separates encoded filename characters from a video playback fragment", () => {
     expect(resolveMarkdownLinkPresentation("/tmp/clip%23one.mp4#t=2")).toMatchObject({
       path: "/tmp/clip#one.mp4",

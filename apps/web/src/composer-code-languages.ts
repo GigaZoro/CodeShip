@@ -86,8 +86,9 @@ export function withInfoStringLanguage(info: string, language: string): string {
 }
 
 export function codeLanguageEntry(language: string): (typeof CODE_BLOCK_LANGUAGES)[number] | null {
-  const id = LANGUAGE_ALIASES[language.toLowerCase()] ?? language;
-  return CODE_BLOCK_LANGUAGES.find((entry) => entry.id === id.toLowerCase()) ?? null;
+  const name = language.toLowerCase();
+  const id = Object.hasOwn(LANGUAGE_ALIASES, name) ? LANGUAGE_ALIASES[name] : name;
+  return CODE_BLOCK_LANGUAGES.find((entry) => entry.id === id) ?? null;
 }
 
 export function codeLanguageLabel(language: string, resolve: typeof t = t): string {

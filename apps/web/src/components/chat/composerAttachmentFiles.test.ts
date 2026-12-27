@@ -37,6 +37,10 @@ describe("composer attachment files", () => {
     ).toBe("unsupported-image");
   });
 
+  it("keeps a file whose extension is named like an object member on the file path", () => {
+    expect(classifyComposerAttachmentFile({ name: "Widget.constructor", type: "" })).toBe("file");
+  });
+
   it("keeps DNG originals on the file path without changing their bytes", async () => {
     const bytes = new Uint8Array([0x49, 0x49, 0x2a, 0x00, 0x08, 0, 0, 0, 0xfe, 0xff, 0x00, 0x80]);
     const files = [

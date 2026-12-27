@@ -10,6 +10,7 @@ import {
 } from "./markdownText";
 import {
   codexDirectiveSources,
+  markdownMathRanges,
   markdownReferenceDefinitions,
   markdownTree,
   wordsHast,
@@ -412,6 +413,28 @@ describe("wordsHast", () => {
     expect(wordsHtml('<a href="https://x.dev/?q=1&copy=2&amp;b">x</a>')).toContain(
       'href="https://x.dev/?q=1&#x26;copy=2&#x26;b"',
     );
+  });
+
+  const mixin = "function Timestamped<TBase extends Constructor>(Base: TBase) {";
+  // Only a text with a formula is read for math, so each of these starts with one.
+  const formula = { start: 0, end: 3 };
+
+  it.each([
+    [mixin, '<p>function Timestamped<tbase extends="">(Base: TBase) {</tbase></p>'],
+    ["<div constructor>", "<div>\n</div>"],
+    ['<div __proto__ title="kept">', '<div title="kept">\n</div>'],
+  ])("reads markup with an attribute named like an object member: %s", (line, html) => {
+    expect(toHtml(markdownTree(line)).trim()).toBe(html);
+    expect(markdownMathRanges(`$x$\n\n${line}`)).toEqual([formula]);
+  });
+
+  it("reads every streamed prefix of inline code that extends Constructor", () => {
+    const sentence = `$x$ is typed by \`${mixin}\` in this file.`;
+    for (let end = 3; end <= sentence.length; end += 1) {
+      const prefix = sentence.slice(0, end);
+      expect(markdownTree(prefix).children).not.toHaveLength(0);
+      expect(markdownMathRanges(prefix)).toEqual([formula]);
+    }
   });
 
   it("treats only Words' own directives as directives", () => {

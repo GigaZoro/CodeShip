@@ -1,6 +1,10 @@
 import { expect, it } from "vite-plus/test";
 
-import { codeLanguageEntry, languageOfInfoString } from "./composer-code-languages";
+import {
+  codeLanguageEntry,
+  codeLanguageLabel,
+  languageOfInfoString,
+} from "./composer-code-languages";
 
 it("recognizes plain-text fence info strings without treating metadata as the language", () => {
   const entries = ["Text", "TEXT", "plaintext", "txt"].map((language) =>
@@ -8,6 +12,11 @@ it("recognizes plain-text fence info strings without treating metadata as the la
   );
 
   expect(entries).toEqual(Array.from({ length: 4 }, () => ({ id: "", label: "Plain text" })));
+});
+
+it.each(["constructor", "__proto__"])("keeps a %s fence as an unknown language", (language) => {
+  expect(codeLanguageEntry(language)).toBeNull();
+  expect(codeLanguageLabel(language)).toBe(language);
 });
 
 it("resolves hardware description language fences to their picker entries", () => {

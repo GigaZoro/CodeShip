@@ -1,7 +1,7 @@
 import { MISSING_FILE_ACCESS_MESSAGE } from "@t3tools/client-runtime/state/assets";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
-import { type ReactElement } from "react";
+import { createRef, type ReactElement } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { commands, page, userEvent } from "vite-plus/test/browser";
 
@@ -24,6 +24,7 @@ const { workspaceSearch, filesystemMetadata } = vi.hoisted(() => ({
   filesystemMetadata: vi.fn(),
 }));
 const parsedSources = vi.hoisted(() => [] as string[]);
+const unreadableSource = vi.hoisted(() => "Unreadable  source\nwith a second line");
 const fileLinkScans = vi.hoisted(() => [] as string[]);
 vi.mock(import("@t3tools/shared/markdownLinks"), async (original) => {
   const actual = await original();
@@ -51,6 +52,7 @@ vi.mock(import("../markdown/wordsHast"), async (original) => {
     ...actual,
     wordsHast: (source, options) => {
       parsedSources.push(source);
+      if (source === unreadableSource) throw new Error("This source cannot be read");
       return actual.wordsHast(source, options);
     },
   };
@@ -195,6 +197,8 @@ import {
   chatMarkdownClipboardPayload,
   serializeRenderedMarkdownFragment,
 } from "../markdown-clipboard";
+import { markdownPlainText } from "./chat/timelineMinimapItems";
+import { ComposerPromptEditorTiptap } from "./ComposerPromptEditorTiptap";
 import { AudioPreview } from "./files/AudioPreview";
 
 it("keeps compact audio playback loaded across signed URL renewals", async () => {
@@ -445,6 +449,80 @@ it("highlights a code block's own source when an earlier block of the same lengt
   }
   await using screen = await renderText(`\`\`\`ts\n${second}\n\`\`\``);
   await vi.waitFor(() => expect(highlightedText(screen.container)).toBe(second));
+});
+
+it("keeps the words of a source it cannot render and everything beside it", async () => {
+  setup();
+  const chat = (first: string) => (
+    <>
+      <ChatMarkdown cwd="/tmp/project" text={first} />
+      <ChatMarkdown cwd="/tmp/project" text="Another **message**" />
+      <textarea aria-label="Message box" />
+    </>
+  );
+  await using screen = await render(chat(unreadableSource));
+  await expect.element(screen.getByText("Another message")).toBeVisible();
+  expect(screen.container.querySelector<HTMLElement>(".chat-markdown")!.innerText).toBe(
+    unreadableSource,
+  );
+  await userEvent.fill(screen.getByLabelText("Message box"), "Still typing");
+  await expect.element(screen.getByLabelText("Message box")).toHaveValue("Still typing");
+
+  await screen.rerender(chat("Readable **again**"));
+  expect(screen.container.querySelector("strong")?.textContent).toBe("again");
+});
+
+it("reads the names of Object.prototype members as ordinary text", async () => {
+  setup();
+  const names = Object.getOwnPropertyNames(Object.prototype);
+  const alerts = ["Note", "Tip", "Important", "Warning", "Caution"];
+  const text = names
+    .map(
+      (name) =>
+        `<blockquote data-alert="${name}" ${name}>Quote ${name}</blockquote>\n\n\`\`\`${name}\nCode ${name}\n\`\`\``,
+    )
+    .join("\n\n");
+  await using screen = await render(
+    <>
+      <section aria-label="Reply">
+        <ChatMarkdown
+          cwd="/tmp/project"
+          text={[text, ...alerts.map((kind) => `> [!${kind.toUpperCase()}]\n> Read this.`)].join(
+            "\n\n",
+          )}
+        />
+      </section>
+      <section aria-label="Message box">
+        <ComposerPromptEditorTiptap
+          editorRef={createRef()}
+          // Only a text with a formula is read for math.
+          value={`$x$\n\n${text}`}
+          cursor={0}
+          richTextEnabled
+          contextRecords={new Map()}
+          skills={[]}
+          disabled={false}
+          placeholder=""
+          onChange={() => {}}
+          onPaste={() => {}}
+        />
+      </section>
+    </>,
+  );
+  const reply = screen.getByRole("region", { name: "Reply" });
+  const messageBox = screen.getByRole("region", { name: "Message box" });
+  const minimap = markdownPlainText(text);
+  for (const name of names) {
+    await expect.element(reply.getByText(`Quote ${name}`, { exact: true })).toBeVisible();
+    await expect.element(reply.getByText(`Code ${name}`, { exact: true })).toBeVisible();
+    await expect.element(messageBox.getByText(`Code ${name}`, { exact: true })).toBeVisible();
+    expect(minimap).toContain(`Quote ${name}`);
+  }
+  expect(reply.element().querySelectorAll("blockquote")).toHaveLength(names.length);
+  const notes = [...reply.element().querySelectorAll('[role="note"]')];
+  expect(notes.map((note) => note.querySelector("svg")?.parentElement?.textContent)).toEqual(
+    alerts,
+  );
 });
 
 describe("ChatMarkdown favicon privacy", () => {

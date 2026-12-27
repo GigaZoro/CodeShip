@@ -394,7 +394,7 @@ export function pullRequestLabelColors(
   for (const label of labels) {
     const key = label.name.toLowerCase();
     const color = pullRequestLabelColor(label.color);
-    if (color && !(key in colors)) colors[key] = color;
+    if (color && !Object.hasOwn(colors, key)) colors[key] = color;
   }
   return colors;
 }
