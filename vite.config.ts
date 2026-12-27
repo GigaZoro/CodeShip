@@ -3,7 +3,7 @@ import { defineConfig } from "vite-plus";
 import * as NodeURL from "node:url";
 import { remoteCacheUrl } from "./infra/task-cache/src/remoteCache.ts";
 import { cachedTestTasks, repositoryCheckTasks } from "./scripts/lib/cached-tests.ts";
-import { TEST_MAX_WORKERS } from "./scripts/lib/test-workers.ts";
+import { TEST_MAX_WORKERS, TEST_TIMEOUT_MS } from "./scripts/lib/test-workers.ts";
 
 const TEST_EXCLUDE = [
   "**/.repos/**",
@@ -123,9 +123,6 @@ const RESTRICTED_CLAUDE_SETTINGS_RESOLVER = {
     "Read Claude's settings through apps/server/src/provider/Drivers/ClaudeSettingsCascade.ts: by itself, resolveSettings reads this process's account and organization cache.",
 };
 
-// oxlint-disable-next-line t3code/no-global-process-runtime -- Vite+ loads this config without an Effect runtime or the workspace packages.
-const hostPlatform = process.platform;
-
 // Vite+ supports remote configuration before its published types include it.
 const cacheUrl = remoteCacheUrl(import.meta.dirname);
 const taskCacheConfig = {
@@ -153,9 +150,7 @@ export default defineConfig({
     env: { VP_REMOTE_CACHE: "off", VP_REMOTE_CACHE_URL: "" },
     exclude: TEST_EXCLUDE,
     hookTimeout: 60_000,
-    // Windows starts processes several times slower; a check-changed.test.ts fixture that runs
-    // whole checks took up to 85 s there on an idle machine with every group uncached.
-    testTimeout: hostPlatform === "win32" ? 180_000 : 60_000,
+    testTimeout: TEST_TIMEOUT_MS,
     allowOnly: !process.env.CI,
     // Flaky tests are fixed, not retried.
     retry: 0,
