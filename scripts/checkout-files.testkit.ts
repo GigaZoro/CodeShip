@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import { GIT_CALL_LIMITS, GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
+import { isFileAt } from "./lib/cached-tests.ts";
 
 /** The files of the checkout at `root` that `keep` takes, with their text: new ones too, ignored ones not. */
 export function checkoutFiles(
@@ -19,7 +20,8 @@ export function checkoutFiles(
     .filter(keep)
     .flatMap((file) => {
       const full = NodePath.join(root, file);
-      // Git still lists a deleted file until the deletion is staged, and one a sparse checkout leaves out.
-      return NodeFS.existsSync(full) ? [{ file, text: NodeFS.readFileSync(full, "utf8") }] : [];
+      // Git still lists a file deleted, or replaced by a directory, until that is staged, and one a
+      // sparse checkout leaves out.
+      return isFileAt(full) ? [{ file, text: NodeFS.readFileSync(full, "utf8") }] : [];
     });
 }

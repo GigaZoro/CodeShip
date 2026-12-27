@@ -1421,12 +1421,13 @@ export const isTestSupport = (file: string) => {
 };
 // Tests that enumerate inputs at runtime can declare relative path patterns.
 const TEST_INPUT = /^\s*\/\/\s*@test-input\s+(\.{1,2}\/\S+)\s*$/gm;
-// A glob passes over names that start with a dot, which the Git listings those tests read hold.
-const withoutLeadingDots = (path: string) => path.replace(/(^|\/)\.(?=[^./])/g, "$1");
+// A glob passes over names that start with a dot, which the Git listings those tests read hold. With
+// one more character before every name, in the path and the glob alike, none does.
+const prefixNames = (path: string) => path.replace(/(^|\/)(?!\*\*(?:\/|$))/g, "$1_");
 const declaresInput = (test: string, text: string, changed: ReadonlyArray<string>) =>
   [...text.matchAll(TEST_INPUT)].some(([, pattern]) => {
-    const glob = withoutLeadingDots(NodePath.posix.join(NodePath.posix.dirname(test), pattern!));
-    return changed.some((file) => NodePath.posix.matchesGlob(withoutLeadingDots(file), glob));
+    const glob = prefixNames(NodePath.posix.join(NodePath.posix.dirname(test), pattern!));
+    return changed.some((file) => NodePath.posix.matchesGlob(prefixNames(file), glob));
   });
 // Preceding token for module specifiers (`from`, `import`, `import(`, `require(`, `vi.mock(`);
 // omits `require.resolve(` so path-reading helpers stay classified as source readers.
