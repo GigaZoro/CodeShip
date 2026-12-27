@@ -4327,7 +4327,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     downloadSessions.add(session);
     session.on("will-download", (event, item, source) => {
       browserHost.downloadBegan(source, item);
-      const human = browserHost.humanStartedDownload(source);
+      const human = browserHost.personLedPage(source);
       if (!browserHost.placeDownload(source, item)) {
         // Electron then asks the person where to save it, which only a download of theirs may do.
         const agents =

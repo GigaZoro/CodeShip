@@ -842,7 +842,7 @@ describe("PreviewManager", () => {
                 pageDialogAnswered: () => {},
                 pageDialogClosed: () => {},
                 downloadBegan: () => {},
-                humanStartedDownload: () => true,
+                personLedPage: () => true,
                 agentLedPage: () => false,
                 placeDownload: () => true,
                 keepRendering: () => () => {},
@@ -3636,14 +3636,14 @@ describe("PreviewManager", () => {
 
       const persons = yield* openTab(42, false);
       const agents = yield* openTab(43, true);
-      expect(host.humanStartedDownload(persons.contents)).toBe(true);
-      expect(host.humanStartedDownload(agents.contents)).toBe(false);
+      expect(host.personLedPage(persons.contents)).toBe(true);
+      expect(host.personLedPage(agents.contents)).toBe(false);
 
       // Such as of a shortcut of the app's.
       agents.press({ kind: "key", key: "Control", code: "ControlLeft" });
-      expect(host.humanStartedDownload(agents.contents)).toBe(false);
+      expect(host.personLedPage(agents.contents)).toBe(false);
       agents.press({ kind: "pointer", x: 1, y: 1, button: 0 });
-      expect(host.humanStartedDownload(agents.contents)).toBe(true);
+      expect(host.personLedPage(agents.contents)).toBe(true);
     }).pipe(Effect.provide(managerLayer())),
   );
 
@@ -3834,7 +3834,7 @@ describe("PreviewManager", () => {
       expect(show).toBe(false);
       expect(popup.webContents.setAudioMuted.mock.calls).toEqual([[true]]);
       expect(popup.showInactive).not.toHaveBeenCalled();
-      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(host.personLedPage(source)).toBe(false);
 
       // It waits for the person to come back to the app, then for them to turn to it.
       main.emit("focus");
@@ -3842,7 +3842,7 @@ describe("PreviewManager", () => {
       expect(popup.webContents.setAudioMuted).toHaveBeenCalledTimes(1);
       popup.emit("focus");
       expect(popup.webContents.setAudioMuted).toHaveBeenLastCalledWith(false);
-      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(host.personLedPage(source)).toBe(true);
 
       const closed = [agents.openPopup().popup, agents.openPopup().popup];
       expect(main.listenerCount("focus")).toBe(1);
