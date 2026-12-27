@@ -4,6 +4,7 @@ type Dialog = PreviewStreamControl["dialog"];
 
 export function previewPromptText(previous: Dialog, next: Dialog, draft: string) {
   if (
+    next?.id !== previous?.id ||
     next?.type !== previous?.type ||
     next?.message !== previous?.message ||
     next?.defaultValue !== previous?.defaultValue

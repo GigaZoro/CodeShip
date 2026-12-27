@@ -18,30 +18,77 @@ const interceptedPage = () => {
   const page = makePage();
   const opened: PageDialog[] = [];
   const closed = vi.fn();
+  /** What the page and the host heard, in order. */
+  const heard: unknown[] = [];
+  const answered = () => void heard.push("answered");
   expect(
-    interceptPageDialogs(page.contents, { opened: (dialog) => opened.push(dialog), closed }),
+    interceptPageDialogs(page.contents, {
+      opened: (dialog) => opened.push(dialog),
+      answered,
+      closed,
+    }),
   ).toBe(true);
   const ask = () => {
     const info = { messageText: "Leave?" };
-    const answer = vi.fn();
+    const answer = vi.fn((...given: unknown[]) => void heard.push(given));
     page.events.emit("-run-dialog", info, answer);
     return { info, answer, dialog: opened.at(-1)! };
   };
-  return { ...page, ask, closed };
+  /** A click in the box Electron opened last. */
+  const click = (accept: boolean) =>
+    (page.showBox.mock.lastCall![1] as (accept: boolean, text: string) => void)(accept, "");
+  return { ...page, ask, closed, heard, click };
 };
 
 describe("interceptPageDialogs", () => {
   it("opens no box until it is asked to, then Electron's own once", () => {
-    const { contents, showBox, ask } = interceptedPage();
+    const { contents, showBox, heard, ask, click } = interceptedPage();
     const { info, answer, dialog } = ask();
     expect(showBox).not.toHaveBeenCalled();
 
     dialog.show();
     dialog.show();
     dialog.dismiss();
-    expect(showBox.mock.calls).toEqual([[info, answer]]);
+    expect(showBox.mock.calls).toEqual([[info, expect.any(Function)]]);
     expect(showBox.mock.contexts).toEqual([contents]);
     expect(answer).not.toHaveBeenCalled();
+
+    // The page goes on from the answer, so whose it is must be known before.
+    click(true);
+    click(false);
+    expect(heard).toEqual(["answered", [true, ""]]);
+  });
+
+  it("credits nobody with an answer Electron gives without a box", () => {
+    const { showBox, heard, ask } = interceptedPage();
+    showBox.mockImplementation((_info, answer: (accept: boolean, text: string) => void) =>
+      answer(false, ""),
+    );
+    ask().dialog.show();
+    expect(heard).toEqual([[false, ""]]);
+  });
+
+  it("closes the box of a dialog that was answered elsewhere, and no other", () => {
+    const { events, closed, heard, ask, click } = interceptedPage();
+    const boxClosed = vi.fn();
+    events.on("-cancel-dialogs", boxClosed);
+    const held = ask();
+    held.dialog.withdraw();
+    expect(boxClosed).not.toHaveBeenCalled();
+
+    const shown = ask();
+    shown.dialog.show();
+    held.dialog.withdraw();
+    expect(boxClosed).not.toHaveBeenCalled();
+    shown.dialog.withdraw();
+    shown.dialog.withdraw();
+    expect(boxClosed).toHaveBeenCalledTimes(1);
+    expect(closed).toHaveBeenCalledTimes(1);
+
+    // A click that was already on its way answers nothing, not even the page's next dialog.
+    ask();
+    click(true);
+    expect(heard).toEqual([]);
   });
 
   it("answers a dismissed dialog with Cancel, once", () => {
@@ -71,7 +118,7 @@ describe("interceptPageDialogs", () => {
   });
 
   it("changes nothing when Electron asks dialogs in another way", () => {
-    const handlers = { opened: vi.fn(), closed: vi.fn() };
+    const handlers = { opened: vi.fn(), answered: vi.fn(), closed: vi.fn() };
     const none = new NodeEvents.EventEmitter();
     expect(interceptPageDialogs(none as unknown as Electron.WebContents, handlers)).toBe(false);
     expect(none.eventNames()).toEqual([]);

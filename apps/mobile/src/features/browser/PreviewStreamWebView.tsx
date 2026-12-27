@@ -523,7 +523,9 @@ function PreviewStreamDocumentView({
                 <Button
                   label={t("Dismiss")}
                   tone="text"
-                  onPress={() => command({ type: "dialog", accept: false })}
+                  onPress={() =>
+                    command({ type: "dialog", accept: false, dialogId: control.dialog?.id })
+                  }
                 />
                 <Button
                   label={t("Accept")}
@@ -532,6 +534,7 @@ function PreviewStreamDocumentView({
                     command({
                       type: "dialog",
                       accept: true,
+                      dialogId: control.dialog?.id,
                       ...(control.dialog?.type === "prompt" ? { promptText } : {}),
                     })
                   }

@@ -57,6 +57,7 @@ const makeGuest = (origin = "https://accounts.example.com") => {
     mainFrame,
     hostWebContents: {},
     isFocused: () => state.focused,
+    on: vi.fn(),
     ipc: {
       handle: (channel: string, handler: Handler) => handlers.set(channel, handler),
       removeHandler: (channel: string) => handlers.delete(channel),

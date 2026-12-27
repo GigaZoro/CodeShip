@@ -433,6 +433,7 @@ export function ServerBrowserSurface(props: {
           setControl(next);
           controlChanged(next);
           if (
+            next.dialog?.id !== previous?.dialog?.id ||
             next.dialog?.message !== previous?.dialog?.message ||
             next.dialog?.defaultValue !== previous?.dialog?.defaultValue
           )
@@ -949,7 +950,9 @@ export function ServerBrowserSurface(props: {
                   <Button
                     variant="outline"
                     size="sm"
-                    onClick={() => send({ type: "dialog", accept: false })}
+                    onClick={() =>
+                      send({ type: "dialog", accept: false, dialogId: control.dialog?.id })
+                    }
                   >
                     {t("Dismiss")}
                   </Button>
@@ -959,6 +962,7 @@ export function ServerBrowserSurface(props: {
                       send({
                         type: "dialog",
                         accept: true,
+                        dialogId: control.dialog?.id,
                         ...(control.dialog?.type === "prompt" ? { promptText } : {}),
                       })
                     }

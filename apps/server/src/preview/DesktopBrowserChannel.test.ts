@@ -139,14 +139,13 @@ describe("DesktopBrowserChannel", () => {
           const seen = yield* startWait(sentinel);
           yield* send({ type: "attached", ...tab(sentinel) });
           yield* Fiber.join(seen);
-          return channel.personAnswersDialog(key);
+          return channel.personAnswersDialog(key, "2");
         });
-      const persons = { type: "personDialog", ...key, active: true } as const;
+      const persons = { type: "personDialog", ...key, dialogId: "2" } as const;
 
       expect(yield* after({ type: "attached", ...key })).toBe(false);
       expect(yield* after({ ...persons, ...tab("tab-2") })).toBe(false);
-      expect(yield* after(persons)).toBe(true);
-      expect(yield* after({ ...persons, active: false })).toBe(false);
+      expect(yield* after({ ...persons, dialogId: "1" })).toBe(false);
       expect(yield* after(persons)).toBe(true);
       expect(yield* after({ type: "detached", ...key })).toBe(false);
 
@@ -154,7 +153,7 @@ describe("DesktopBrowserChannel", () => {
       const pending = yield* startWait("pending");
       yield* closePipe;
       expect(yield* Fiber.join(pending)).toBe("declined");
-      expect(channel.personAnswersDialog(key)).toBe(false);
+      expect(channel.personAnswersDialog(key, "2")).toBe(false);
     }),
   );
 
