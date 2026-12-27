@@ -564,6 +564,7 @@ export function useComposerSend(input: ComposerSendInput) {
       : null;
     if (offlineSubmit === "queue") {
       if (!sendCtx || promptAtSend.trim().length === 0) return;
+      const freshArm = freshSessionAvailable ? readFreshSessionArm(routeThreadKey) : undefined;
       const queued = useThreadOutboxStore.getState().enqueue({
         environmentId,
         threadId: activeThread.id,
@@ -573,6 +574,7 @@ export function useComposerSend(input: ComposerSendInput) {
         modelSelection: sendCtx.selectedModelSelection,
         runtimeMode,
         interactionMode: activeThread.interactionMode,
+        ...(freshArm === undefined ? {} : { freshContext: true }),
         createdAt: new Date().toISOString(),
       });
       if (!queued) {
@@ -586,6 +588,7 @@ export function useComposerSend(input: ComposerSendInput) {
         });
         return;
       }
+      if (freshArm !== undefined) disarmFreshSession(routeThreadKey, freshArm);
       promptRef.current = "";
       setComposerDraftPrompt(composerDraftTarget, "");
       composerRef.current?.resetCursorState();

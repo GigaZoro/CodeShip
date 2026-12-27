@@ -1250,6 +1250,37 @@ it("only a plain message waits for an offline machine; commands stay in the comp
   );
 });
 
+it("a message written offline after /clear starts the fresh session, also after Edit", async () => {
+  await page.viewport(1400, 900);
+  const thread = threadWithHistory("offline-fresh", 1);
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  await using _app = await openSendTest(thread.id);
+  using _delivery = { [Symbol.dispose]: startThreadOutboxDelivery(appAtomRegistry) };
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByRole("textbox", { name: `Message ${thread.title}`, exact: true });
+  const queue = page.getByRole("button", { name: "Queue until Render scenarios reconnects" });
+
+  {
+    using _outage = await loseConnection();
+    await replaceDraft(editor, "/clear");
+    await userEvent.keyboard("{Enter}");
+    await expect.element(editor).not.toHaveTextContent("/clear");
+    await replaceDraft(editor, "Start over");
+    await userEvent.click(queue);
+    await userEvent.click(page.getByRole("button", { name: "Edit", exact: true }));
+    await expect.element(editor).toHaveTextContent("Start over");
+    await userEvent.click(queue);
+    expect(waitingOffline(thread.id)).toEqual(["Start over"]);
+  }
+  await vi.waitFor(() => expect(waitingOffline(thread.id)).toEqual([]), { timeout: 10_000 });
+  expect(dispatchedCommands()).toContainEqual(
+    expect.objectContaining({ type: "message.dispatch", text: "Start over", freshContext: true }),
+  );
+  await expect
+    .element(page.getByText("Your next message starts a fresh session"))
+    .not.toBeInTheDocument();
+});
+
 it("draws the sync line below an approval that has no row of its own", async () => {
   using _style = applyStylesheet();
   const working = threadWorking("sync-approval");

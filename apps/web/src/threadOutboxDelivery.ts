@@ -71,6 +71,7 @@ export function startThreadOutboxDelivery(registry: AtomRegistry.AtomRegistry): 
           interactionMode: message.interactionMode,
           // Written while the machine was away: it waits behind a run instead of steering it.
           dispatchMode: running ? "queue" : "auto",
+          ...(message.freshContext ? { freshContext: true } : {}),
         },
       },
       { label: "thread-outbox:send", reportFailure: false },

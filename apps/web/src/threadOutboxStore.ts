@@ -22,6 +22,8 @@ const QueuedThreadMessage = Schema.Struct({
   modelSelection: ModelSelection,
   runtimeMode: RuntimeMode,
   interactionMode: ProviderInteractionMode,
+  /** Written after `/clear`: it starts the thread's fresh session. */
+  freshContext: Schema.optional(Schema.Boolean),
   createdAt: Schema.String,
   /** Why the machine refused it; such a message waits for the user, not for a reconnect. */
   failure: Schema.NullOr(Schema.String),

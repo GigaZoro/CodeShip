@@ -1090,7 +1090,7 @@ export async function answerAssetUrls(): Promise<void> {
   }
 }
 
-/** Drops the connection to the machine; it can reconnect once this is disposed. */
+/** Drops the connection to the machine, which is back once this is disposed. */
 export async function loseConnection(): Promise<Disposable> {
   // Imported late: this module stands in for a part of that one while it loads.
   const { ConnectionTransientError } = await import("@t3tools/client-runtime/connection");
@@ -1107,6 +1107,9 @@ export async function loseConnection(): Promise<Disposable> {
       connectionLost = Deferred.makeUnsafe();
       machineBack = null;
       Effect.runSync(Deferred.succeed(back, undefined));
+      // Returning to the page reconnects at once. Without it every outage in a test file waits
+      // twice as long as the one before, and the next test starts without a connection.
+      document.dispatchEvent(new Event("visibilitychange"));
     },
   };
 }

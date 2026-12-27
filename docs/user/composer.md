@@ -128,7 +128,8 @@ need the machine connected.
 So do changes to a message already queued on that machine, and the commands `/side`,
 `/btw` and Codex `/feedback`. Sending one of these while it is offline sends nothing:
 your text stays in the composer, an edit stays open, and a notice says why. `/clear` and
-`/usage-limits` work right away.
+`/usage-limits` work right away, and a message you queue after `/clear` starts the fresh
+session.
 
 ## Custom models
 

@@ -1,10 +1,11 @@
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
 import { ClockIcon } from "lucide-react";
 
 import { useComposerDraftStore } from "../../composerDraftStore";
 import { type QueuedThreadMessage, useThreadOutboxStore } from "../../threadOutboxStore";
 import { Button } from "../ui/button";
+import { armFreshSession } from "./freshSessionArms";
 import type { ThreadNotice } from "./threadNoticeSlot.logic";
 import { t, tn } from "~/i18n";
 
@@ -28,9 +29,15 @@ export function useQueuedMessagesBanner(input: {
   const getComposerDraft = useComposerDraftStore((store) => store.getComposerDraft);
   if (environmentId === null || threadId === null || messages.length === 0) return null;
   const threadRef = scopeThreadRef(environmentId, threadId);
+  /** False when another tab sent the message or took it back since this list was drawn. */
+  const takeBack = (message: QueuedThreadMessage) => {
+    if (!removeMessage(message.messageId)) return false;
+    // `/clear` holds for the next message that is sent, and this one was not.
+    if (message.freshContext) armFreshSession(scopedThreadKey(threadRef));
+    return true;
+  };
   const edit = (message: QueuedThreadMessage) => {
-    // Another tab may have sent it or taken it back since this list was drawn.
-    if (!removeMessage(message.messageId)) return;
+    if (!takeBack(message)) return;
     const current = getComposerDraft(threadRef)?.prompt.trim() ?? "";
     setPrompt(threadRef, current.length === 0 ? message.text : `${current}\n\n${message.text}`);
   };
@@ -66,7 +73,7 @@ export function useQueuedMessagesBanner(input: {
             <Button size="xs" variant="ghost" onClick={() => edit(message)}>
               {t("Edit")}
             </Button>
-            <Button size="xs" variant="ghost" onClick={() => removeMessage(message.messageId)}>
+            <Button size="xs" variant="ghost" onClick={() => takeBack(message)}>
               {t("Cancel")}
             </Button>
           </li>
