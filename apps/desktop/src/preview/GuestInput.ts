@@ -263,15 +263,15 @@ const sendPointerCommand = async (
   params: Record<string, unknown>,
   sessionId: string | undefined,
   route: PointerRoute | undefined,
-  beforeDispatch: (() => void) | undefined,
+  beforeDispatch: (() => Promise<void>) | undefined,
 ) => {
   const previous = pointerCommands.get(webContents) ?? Promise.resolve();
   const current = previous
     .catch(() => {})
     .then(async () => {
       const routed = route && sessionId === undefined ? await route(params) : null;
-      const dispatch = () => {
-        beforeDispatch?.();
+      const dispatch = async () => {
+        await beforeDispatch?.();
         return routed
           ? sendToFrame(debuggee, method, routed)
           : debuggee.sendCommand(method, params, sessionId);
@@ -290,7 +290,7 @@ const sendPointerCommand = async (
 
 /**
  * Sends one command to the guest's page, keeping reloads and input inside it. Input that waits
- * before it reaches the guest calls `beforeDispatch` once the wait ends, which throws to drop it.
+ * before it reaches the guest calls `beforeDispatch` once the wait ends, which rejects to drop it.
  */
 export const sendPageCommand = async (
   webContents: Electron.WebContents,
@@ -299,7 +299,7 @@ export const sendPageCommand = async (
   params: Record<string, unknown>,
   sessionId?: string,
   routeMouse?: PointerRoute,
-  beforeDispatch?: () => void,
+  beforeDispatch?: () => Promise<void>,
 ): Promise<unknown> => {
   if (method === "Input.dispatchMouseEvent") {
     return sendPointerCommand(
@@ -340,7 +340,7 @@ export const sendPageCommand = async (
   if ((await evaluate(debuggee, `${FOCUSED_DOCUMENT} !== null`)) !== true) {
     throw new Error(CROSS_SITE_FOCUS_MESSAGE);
   }
-  beforeDispatch?.();
+  await beforeDispatch?.();
   switch (method) {
     case "Input.insertText":
       await webContents.insertText(typeof params["text"] === "string" ? params["text"] : "");
