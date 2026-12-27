@@ -4,6 +4,7 @@ import {
   MessageId,
   NodeId,
   ProjectId,
+  ProviderThreadId,
   RunId,
   RuntimeRequestId,
   ThreadId,
@@ -36,7 +37,9 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import { pinOrderKeyBetween } from "@t3tools/shared/pinOrderKey";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -89,6 +92,8 @@ import * as SecretRequests from "../../secrets/SecretRequests.ts";
 import * as GitWorkflowService from "../../git/GitWorkflowService.ts";
 import * as CommandRunner from "../../commandRunner/CommandRunner.ts";
 import * as CheckpointStore from "../../checkpointing/CheckpointStore.ts";
+import * as CheckpointService from "../../orchestration-v2/CheckpointService.ts";
+import * as WorkspaceFolders from "../../workspace/WorkspaceFolders.ts";
 import * as RemoteDelegation from "../../peer/RemoteDelegation.ts";
 import * as RepoConcurrencyAdmission from "../../peer/RepoConcurrencyAdmission.ts";
 import * as ScheduledTaskService from "../../scheduledTasks/ScheduledTaskService.ts";
@@ -2092,14 +2097,16 @@ it.effect(
         Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       );
 
+      const targetThreadId = ThreadId.make("thread:settle:truth-row");
       const runSettleRow = (options: {
         readonly folder: string;
         readonly tags?: ReadonlyArray<string>;
         readonly receipts?: ReadonlyArray<{ readonly command: string; readonly exitCode: number }>;
+        readonly context?: ProjectionStore.ProjectionCheckpointContext;
+        readonly sideChat?: boolean;
       }) =>
         Effect.gen(function* () {
           let organized = 0;
-          const targetThreadId = ThreadId.make("thread:settle:truth-row");
           const callerScope: McpInvocationContext.McpInvocationScope = {
             ...scope,
             thread: { ...scope.thread!, threadId: targetThreadId },
@@ -2108,6 +2115,7 @@ it.effect(
           const shell: OrchestrationV2ThreadShell = {
             ...baseShell,
             worktreePath: options.folder,
+            lineage: { ...baseShell.lineage, sideChat: options.sideChat },
             ...(options.tags === undefined ? {} : { tags: options.tags }),
           };
           const projection = McpToolAccessTestkit.idleThreadProjection(shell);
@@ -2120,7 +2128,9 @@ it.effect(
             Layer.provide(
               Layer.mock(ProjectionStore.ProjectionStoreV2)({
                 getCheckpointContext: () =>
-                  Effect.succeed({ checkpointScopes: [], checkpoints: [] } as never),
+                  Effect.succeed(
+                    options.context ?? { runs: [], checkpointScopes: [], checkpoints: [] },
+                  ),
               }),
             ),
             Layer.provide(
@@ -2183,8 +2193,68 @@ it.effect(
         organized: 1,
       });
 
+      const checkpoints = Context.get(
+        yield* Layer.build(
+          CheckpointService.layer.pipe(
+            Layer.provide(IdAllocator.layer),
+            Layer.provide(Layer.mock(WorkspaceFolders.WorkspaceFolders)({})),
+            Layer.provide(layerRealCheckpoint),
+          ),
+        ),
+        CheckpointService.CheckpointServiceV2,
+      );
+      const runId = RunId.make("run:mcp-test");
+      const root = yield* checkpoints.prepareRootRunScope({
+        threadId: targetThreadId,
+        runId,
+        rootNodeId: NodeId.make("node:settle:root"),
+        providerThreadId: ProviderThreadId.make("provider-thread:settle"),
+        cwd: checkoutRepo,
+        createdAt: yield* DateTime.now,
+      });
+      const firstTurn = {
+        folder: checkoutRepo,
+        context: {
+          runs: [{ id: runId, ordinal: 1, status: "running" }],
+          checkpointScopes: [root],
+          checkpoints: [],
+        },
+      } as const;
+      const refused = { allowed: false, organized: 0 };
+      expect(yield* runSettleRow(firstTurn)).toMatchObject(refused);
+      yield* checkpoints.captureBaseline({ scope: root, ordinalWithinScope: 0 });
+      const ref = yield* CheckpointService.checkpointRefForScopeOrdinal({
+        scopeId: root.id,
+        ordinalWithinScope: 0,
+      }).pipe(Effect.provide(NodeCrypto.layer));
+      expect(runRealGit(["rev-parse", `${ref}^{tree}`], checkoutRepo)).toBe(
+        runRealGit(["rev-parse", "HEAD^{tree}"], checkoutRepo),
+      );
+      expect(yield* runSettleRow(firstTurn)).toMatchObject({ allowed: true, organized: 1 });
+      expect(yield* runSettleRow({ ...firstTurn, sideChat: true })).toMatchObject(refused);
+      expect(
+        yield* runSettleRow({
+          ...firstTurn,
+          context: { ...firstTurn.context, checkpointScopes: [{ ...root, cwd: seedRepo }] },
+        }),
+      ).toMatchObject(refused);
+      const missing = yield* checkpoints.materializeBaselineCheckpoint({
+        scope: root,
+        ordinalWithinScope: 0,
+        nodeId: root.nodeId,
+        capturedAt: root.createdAt,
+        forceMissing: true,
+      });
+      expect(
+        yield* runSettleRow({
+          ...firstTurn,
+          context: { ...firstTurn.context, checkpoints: [missing] },
+        }),
+      ).toMatchObject(refused);
+
       // 4. Dirty git checkout with uncommitted edit -> refused even with passing receipt.
       yield* fs.writeFileString(path.join(checkoutRepo, "index.ts"), "export const v = 2;\n");
+      expect(yield* runSettleRow(firstTurn)).toMatchObject(refused);
       const dirtyWithReceipt = yield* runSettleRow({
         folder: checkoutRepo,
         receipts: passingTestReceipt,
@@ -2215,6 +2285,9 @@ it.effect(
       // 6. Fast-forward push to origin/main + passing receipt -> settles.
       runRealGit(["push", "origin", "HEAD:main"], checkoutRepo);
       expect(runRealGit(["rev-parse", "refs/heads/main"], originBare)).toBe(featureTip);
+      const changedSinceStart = yield* runSettleRow(firstTurn);
+      expect(changedSinceStart).toMatchObject(refused);
+      expect(changedSinceStart.text).toContain("no check or test ran through t3_command_run");
       expect(yield* runSettleRow(featureRow)).toMatchObject({ allowed: true, organized: 1 });
 
       // 7. Non-git scratch folder with passing receipt -> settles; without receipt -> refused until AB#14477.

@@ -18,6 +18,7 @@ import {
   passiveIntentOf,
   passiveIntentOfTag,
 } from "@t3tools/contracts/repoCap";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
@@ -40,6 +41,7 @@ import type * as ThreadManagement from "../../../orchestration-v2/ThreadManageme
 import * as ThreadMessageIntake from "../../../orchestration-v2/ThreadMessageIntake.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import { withRepoSlotOrUserRequest } from "../../../peer/RepoCapUserRequest.ts";
+import { checkpointRefForScopeOrdinal } from "../../../orchestration-v2/CheckpointService.ts";
 import * as ProjectionStore from "../../../orchestration-v2/ProjectionStore.ts";
 import * as RepoConcurrencyAdmission from "../../../peer/RepoConcurrencyAdmission.ts";
 import { intentOfThread, isNonImplementationThread } from "../../../peer/ThreadIntent.ts";
@@ -277,10 +279,13 @@ const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A,
  * first turn: such a chat changed nothing, so there is no work for a check to verify. Anything the
  * server cannot confirm counts as changed.
  */
-const worktreeUnchangedSinceStart = Effect.fn("mcp.worktreeUnchangedSinceStart")(function* (
-  threadId: ThreadId,
-  worktreePath: string,
-) {
+const worktreeUnchangedSinceStart = Effect.fn("mcp.worktreeUnchangedSinceStart")(function* ({
+  id: threadId,
+  worktreePath,
+  lineage,
+}: OrchestrationV2AppThread) {
+  // Side chats share the parent's worktree and skip baseline capture.
+  if (lineage.sideChat === true) return false;
   const projections = Option.getOrUndefined(
     yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
   );
@@ -294,17 +299,26 @@ const worktreeUnchangedSinceStart = Effect.fn("mcp.worktreeUnchangedSinceStart")
     const root = checkpointScopes.find(
       (scope) => scope.kind === "root_run" && scope.cwd === worktreePath,
     );
+    if (root === undefined) return false;
     const start = checkpoints.find(
-      (checkpoint) =>
-        checkpoint.scopeId === root?.id &&
-        checkpoint.ordinalWithinScope === 0 &&
-        checkpoint.runId === null &&
-        checkpoint.status === "ready",
+      (checkpoint) => checkpoint.scopeId === root.id && checkpoint.ordinalWithinScope === 0,
     );
-    if (start === undefined) return false;
+    let checkpointRef;
+    if (start !== undefined) {
+      if (start.runId !== null || start.status !== "ready") return false;
+      checkpointRef = start.ref;
+    } else {
+      // Git holds the baseline before the first prompt. Its projection arrives after the turn.
+      const digest = yield* Effect.serviceOption(Digest.Digest);
+      if (Option.isNone(digest)) return false;
+      checkpointRef = yield* checkpointRefForScopeOrdinal({
+        scopeId: root.id,
+        ordinalWithinScope: 0,
+      }).pipe(Effect.provideService(Digest.Digest, digest.value));
+    }
     return yield* checkpointStore.cleanWorktreeMatchesCheckpoint({
-      cwd: worktreePath,
-      checkpointRef: start.ref,
+      cwd: root.cwd,
+      checkpointRef,
     });
   }).pipe(
     Effect.catch((cause) =>
@@ -346,7 +360,7 @@ const refuseUnverifiedSettle = Effect.fn("mcp.refuseUnverifiedSettle")(function*
   const codeOutcome =
     thread.worktreePath !== null &&
     !isNonImplementationThread(thread) &&
-    !(yield* worktreeUnchangedSinceStart(thread.id, thread.worktreePath));
+    !(yield* worktreeUnchangedSinceStart(thread));
   const reasons = settleRefusals({ codeOutcome, unmergedWork, receipts });
   if (reasons.length > 0)
     return yield* new OrchestratorMcpFailure({
