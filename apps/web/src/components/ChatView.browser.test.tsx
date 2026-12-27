@@ -522,17 +522,17 @@ it("the stash works on the open answer and leaves the unsent message alone", asy
   await insertText("src/index.ts");
   await expect.element(editor).toHaveTextContent("src/index.ts");
 
-  await act(() => openCommandPalette({ query: ">Stash prompt" }));
-  await userEvent.click(page.getByRole("option", { name: /^Stash prompt/ }));
-  await expect.element(page.getByText("Answer the question before you stash")).toBeVisible();
-  expect(usePromptStashStore.getState().entries).toHaveLength(1);
-  expect(unsent()).toEqual(before);
-
   await userEvent.click(page.getByRole("button", { name: /^Stashed prompts/ }));
   await userEvent.click(page.getByRole("button", { name: /^Restore stashed prompt/ }));
+  await vi.waitFor(() => expect(usePromptStashStore.getState().entries).toEqual([]));
+  expect(unsent()).toEqual(before);
   await vi.waitFor(() =>
     expect(editor.element().textContent).toMatch(/src\/index\.ts\s*and its test/),
   );
+
+  await act(() => openCommandPalette({ query: ">Stash prompt" }));
+  await userEvent.click(page.getByRole("option", { name: /^Stash prompt/ }));
+  await expect.element(page.getByText("Answer the question before you stash")).toBeVisible();
   expect(usePromptStashStore.getState().entries).toEqual([]);
   expect(unsent()).toEqual(before);
 });
