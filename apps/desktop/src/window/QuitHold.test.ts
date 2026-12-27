@@ -66,6 +66,42 @@ describe("makeQuitShortcutHandler", () => {
     vi.useRealTimers();
   });
 
+  it("does not count unrelated presses as a double press after a clock correction", async () => {
+    const harness = makeHarness({ mode: "double-click" });
+    vi.setSystemTime(120_000);
+    await harness.send(makeInput({}));
+    await harness.send(makeInput({ type: "keyUp" }));
+    vi.advanceTimersByTime(QUIT_DOUBLE_PRESS_MS + 100);
+    vi.setSystemTime(60_000);
+    await harness.send(makeInput({}));
+    expect(harness.quit).not.toHaveBeenCalled();
+
+    await harness.send(makeInput({ type: "keyUp" }));
+    vi.advanceTimersByTime(100);
+    await harness.send(makeInput({}));
+    expect(harness.quit).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not quit on a deferred double-click resolution after a backward clock correction", async () => {
+    const resolvers: Array<(mode: QuitConfirmationMode) => void> = [];
+    const harness = makeHarness({
+      getMode: () => new Promise((resolve) => resolvers.push(resolve)),
+    });
+    vi.setSystemTime(120_000);
+    await harness.send(makeInput({}));
+    await harness.send(makeInput({ type: "keyUp" }));
+    vi.advanceTimersByTime(QUIT_DOUBLE_PRESS_MS + 100);
+    vi.setSystemTime(60_000);
+    await harness.send(makeInput({}));
+    await harness.send(makeInput({ type: "keyUp" }));
+
+    resolvers[1]?.("double-click");
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(harness.quit).not.toHaveBeenCalled();
+  });
+
   it("honors direct mode when the key is released before its mode read settles", async () => {
     let resolveMode: ((mode: QuitConfirmationMode) => void) | undefined;
     const harness = makeHarness({
