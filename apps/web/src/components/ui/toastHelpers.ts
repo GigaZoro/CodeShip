@@ -4,6 +4,7 @@ import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import type { ThreadToastData } from "./toast";
 
 export type StackedThreadToastOptions = {
+  id?: string;
   type: "error" | "warning" | "success" | "info" | "loading";
   title: ReactNode;
   description?: ReactNode;
@@ -17,7 +18,8 @@ export type StackedThreadToastOptions = {
 export function stackedThreadToast(
   options: StackedThreadToastOptions,
 ): ToastManagerAddOptions<ThreadToastData> {
-  const { type, title, description, timeout, priority, actionProps, actionVariant, data } = options;
+  const { id, type, title, description, timeout, priority, actionProps, actionVariant, data } =
+    options;
 
   const mergedData: ThreadToastData = {
     ...(data !== undefined ? data : {}),
@@ -33,6 +35,9 @@ export function stackedThreadToast(
     data: mergedData,
   };
 
+  if (id !== undefined) {
+    payload.id = id;
+  }
   if (description !== undefined) {
     payload.description = description;
   }

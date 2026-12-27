@@ -182,6 +182,10 @@ describe("sendFailureDescription", () => {
       { reason: "Launch refused", closedThreadTitle: "Fix the build" },
       "Fix the build: Launch refused",
     ],
+    [
+      { reason: "Launch refused", closedThreadTitle: "Fix the build ".repeat(20) },
+      "Fix the build Fix the build Fix the build Fix the...: Launch refused",
+    ],
     [{ reason: null, guidance }, guidance],
     [{ reason: null, closedThreadTitle: "Fix the build" }, "Fix the build"],
   ])("describes %o", (input, expected) => {

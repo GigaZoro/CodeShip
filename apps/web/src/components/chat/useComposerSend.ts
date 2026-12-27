@@ -1805,7 +1805,7 @@ export function useComposerSend(input: ComposerSendInput) {
             stackedThreadToast({
               type: "error",
               title: failureTitle,
-              data: { source: "user-action" },
+              data: { source: "user-action", noticeThreadKey: routeThreadKey },
               description: sendFailureDescription({ reason: failureReason, closedThreadTitle }),
               actionProps: openDraft,
             }),
@@ -1823,6 +1823,7 @@ export function useComposerSend(input: ComposerSendInput) {
                   ? t(msg("Background task failed"))
                   : t(msg("Could not start thread")),
               description: failureReason,
+              data: { noticeThreadKey: routeThreadKey },
               actionProps: openDraft,
             }),
           );

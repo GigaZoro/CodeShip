@@ -125,6 +125,7 @@ export async function startFanoutThread(input: {
         description: error instanceof Error ? error.message : t("Failed to send message."),
         ...(retainedThreadId
           ? {
+              id: `uncertain-start:${retainedThreadId}`,
               timeout: 0,
               data: {
                 secondaryActionProps: {

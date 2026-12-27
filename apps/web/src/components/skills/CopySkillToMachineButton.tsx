@@ -157,6 +157,14 @@ export function CopySkillToMachineButton(props: CopySkillToMachineButtonProps) {
       description: exists ? t("Replace it with this version?") : description,
       ...(exists
         ? {
+            id: [
+              "skill-exists",
+              props.sourceEnvironmentId,
+              props.sourceInstanceId,
+              props.skillPath,
+              props.targetEnvironmentId,
+              props.targetInstanceId,
+            ].join(":"),
             timeout: 0,
             actionProps: { children: t("Replace"), onClick: () => copy(true) },
           }

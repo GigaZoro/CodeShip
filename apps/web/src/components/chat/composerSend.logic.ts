@@ -1,5 +1,6 @@
 import { t, msg } from "~/i18n";
 import type { EnvironmentId, ThreadContextRecord } from "@t3tools/contracts";
+import { truncate } from "@t3tools/shared/String";
 
 import { collectInlineContextIds } from "../../lib/composerContextReferences";
 import type { ComposerThreadDraftState } from "../../composerDraftStore";
@@ -130,5 +131,7 @@ export function sendFailureDescription(input: {
   const reason = input.reason?.trim();
   const sentence = reason && input.guidance && !/[.!?…]$/.test(reason) ? `${reason}.` : reason;
   const detail = [sentence, input.guidance].filter(Boolean).join(" ");
-  return [input.closedThreadTitle, detail].filter(Boolean).join(": ");
+  // A long error shows only its first lines, so the title must leave room for the reason.
+  const title = truncate(input.closedThreadTitle ?? "");
+  return [title, detail].filter(Boolean).join(": ");
 }

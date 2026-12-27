@@ -798,6 +798,9 @@ function holdMessageDispatch(...threads: ReturnType<typeof threadWithHistory>[])
   });
 }
 
+const sentMessages = () =>
+  dispatchedCommands().filter((command) => command.type === "message.dispatch");
+
 async function openSendTest(threadId: ThreadId) {
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
@@ -974,6 +977,63 @@ it("shows the failure reason in the Message not sent toast when a new draft is k
   await expect.element(page.getByRole("button", { name: "Copy message" })).toBeVisible();
   await page.getByRole("button", { name: "Open draft" }).click();
   await expect.element(editor).toHaveTextContent("Follow-up draft");
+});
+
+it("offers each restored draft when sends fail in two closed chats (AB#20442)", async () => {
+  const threads = [threadWithHistory("away-first", 1), threadWithHistory("away-second", 1)];
+  using _environment = holdMessageDispatch(...threads);
+  await using app = await openSendTest(threads[0]!.id);
+  for (const [index, thread] of threads.entries()) {
+    await act(() =>
+      app.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: { environmentId: ENVIRONMENT_ID, threadId: thread.id },
+      }),
+    );
+    await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+    await userEvent.click(page.getByTestId("composer-editor"));
+    await userEvent.keyboard(`Message ${index}{Enter}`);
+    await vi.waitFor(() => expect(sentMessages()).toHaveLength(index + 1));
+  }
+  await act(() => app.router.navigate({ to: "/settings/general" }));
+  await rejectPendingCommand("First failure");
+  await rejectPendingCommand("Second failure");
+
+  const openDrafts = page
+    .getByRole("region", { name: "Notifications" })
+    .getByRole("button", { name: "Open draft" });
+  await vi.waitFor(() => expect(openDrafts.elements()).toHaveLength(2));
+});
+
+it("keeps every failed message copyable when sends fail one after another (AB#20442)", async () => {
+  const thread = threadWithHistory("two-failed-sends", 1);
+  using _environment = holdMessageDispatch(thread);
+  using writeText = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  await using _app = await openSendTest(thread.id);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  await userEvent.click(page.getByTestId("composer-editor"));
+  const failSend = async (nextDraft: string) => {
+    const sent = sentMessages().length;
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(sentMessages()).toHaveLength(sent + 1));
+    await userEvent.keyboard(nextDraft);
+    await rejectPendingCommand("Dispatch failed");
+  };
+
+  await userEvent.keyboard("First message");
+  await failSend("Second message");
+  const copyButtons = page
+    .getByRole("region", { name: "Notifications" })
+    .getByRole("button", { name: "Copy message" });
+  await vi.waitFor(() => expect(copyButtons.elements()).toHaveLength(1));
+  await failSend("Third message");
+  await vi.waitFor(() => expect(copyButtons.elements()).toHaveLength(2));
+
+  for (const button of copyButtons.elements()) await userEvent.click(button);
+  expect(writeText.mock.calls.map(([text]) => text).toSorted()).toEqual([
+    "First message",
+    "Second message",
+  ]);
 });
 
 it("does not restore a delivered message if the dispatch reply fails after the server echo", async () => {

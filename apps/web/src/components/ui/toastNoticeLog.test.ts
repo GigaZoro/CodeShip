@@ -108,6 +108,24 @@ describe("withNoticeLog", () => {
     }).toEqual({ second: first, records: [2], lastCall: ["add", first, 2] });
   });
 
+  it("keeps each notice that waits for its action, so a repeat cannot take the only way back to the first (AB#20442)", () => {
+    const { log, manager } = setup();
+    const add = (options: Parameters<typeof manager.add>[0]) =>
+      manager.add({ type: "error", title: "Message not sent", ...options });
+    const copy = { timeout: 0, actionProps: { children: "Copy message" } };
+    const first = add(copy);
+    const second = add(copy);
+    const secondaryOnly = add({
+      timeout: 0,
+      data: { secondaryActionProps: { children: "Allow retry" } },
+    });
+    const timed = add({ actionProps: { children: "Open draft" } });
+    const timedAgain = add({ actionProps: { children: "Open draft" } });
+    expect(new Set([first, second, secondaryOnly, timed]).size).toBe(4);
+    expect(timedAgain).toBe(timed);
+    expect(log.getSnapshot().map((record) => record.count)).toEqual([2, 1, 1, 1]);
+  });
+
   it("does not count a caller updating its own notice by id as a repeat", () => {
     const { log, manager } = setup();
     manager.add({ id: "clone", title: "Cloning", data: { source: "project-clone" } });
