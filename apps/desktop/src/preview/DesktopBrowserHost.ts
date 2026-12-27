@@ -102,11 +102,14 @@ interface RelayedInput {
   /** Whether its answer may still come, which tells that the page is done with it. */
   awaited: boolean;
   /**
-   * The frames that have not told that they are done with it, by the token of the document each
-   * showed when asked. Undefined until then, while any frame may be busy with it.
+   * The frames that have not told that they are done with it, with the document each showed when
+   * asked. Undefined until then, while any frame may be busy with it.
    */
-  heldBy?: Map<Electron.WebFrameMain, string>;
+  heldBy?: Map<Electron.WebFrameMain, FrameDocument>;
 }
+
+/** What one frame shows, and the process that runs it. */
+type FrameDocument = Pick<Electron.WebFrameMain, "frameToken" | "processId">;
 
 /** Who opened one guest and who acted in it last. */
 interface GuestActivity {
@@ -449,18 +452,20 @@ export const make = Effect.gen(function* () {
     return activity;
   };
   /** The document a frame shows; null once the frame crashed or was removed, when Electron throws. */
-  const documentOf = (frame: Electron.WebFrameMain) => {
+  const documentOf = (frame: Electron.WebFrameMain): FrameDocument | null => {
     try {
-      return frame.frameToken;
+      return { frameToken: frame.frameToken, processId: frame.processId };
     } catch {
       return null;
     }
   };
-  /** Whether every document that may have been busy with this input is gone, or done with it. */
+  /** The documents that may still be busy with input: neither done with it, nor gone. */
+  const busyWith = (heldBy: NonNullable<RelayedInput["heldBy"]>) =>
+    [...heldBy]
+      .filter(([frame, { frameToken }]) => documentOf(frame)?.frameToken === frameToken)
+      .map(([, shown]) => shown);
   const letGo = ({ awaited, heldBy }: RelayedInput) =>
-    !awaited &&
-    heldBy !== undefined &&
-    [...heldBy].every(([frame, token]) => documentOf(frame) !== token);
+    !awaited && heldBy !== undefined && busyWith(heldBy).length === 0;
   /** The input the page may still be busy with. */
   const inputHeld = ({ relayedInput }: GuestActivity) => {
     // Nothing tells of a frame that crashed or left with it.
@@ -532,12 +537,12 @@ export const make = Effect.gen(function* () {
   /** Has each frame tell when it is done with the input: only then does it run a script. */
   const askFrames = (activity: GuestActivity, input: RelayedInput) => {
     const { source } = activity;
-    const heldBy = new Map<Electron.WebFrameMain, string>();
+    const heldBy = new Map<Electron.WebFrameMain, FrameDocument>();
     input.heldBy = heldBy;
     if (!source.isDestroyed() && documentOf(source.mainFrame) !== null) {
       for (const frame of source.mainFrame.framesInSubtree) {
-        const token = documentOf(frame);
-        if (token !== null) heldBy.set(frame, token);
+        const shown = documentOf(frame);
+        if (shown !== null) heldBy.set(frame, shown);
       }
     }
     const settle = () => {
@@ -1615,10 +1620,14 @@ export const make = Effect.gen(function* () {
     const activity = guests.get(source);
     if (activity === undefined) return false;
     if (lately(Math.max(activity.relayedAt, activity.answeredAt))) return true;
-    const token = frame === null ? null : documentOf(frame);
+    const shown = frame === null ? null : documentOf(frame);
+    // One thread runs all frames of a process: one that the input's handler just added there can
+    // take the rest of it, and none there can take the person's while another is busy.
     return inputHeld(activity).some(
       ({ heldBy }) =>
-        heldBy === undefined || token === null || [...heldBy.values()].includes(token),
+        heldBy === undefined ||
+        shown === null ||
+        busyWith(heldBy).some(({ processId }) => processId === shown.processId),
     );
   };
 
