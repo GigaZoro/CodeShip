@@ -832,12 +832,12 @@ describe("PreviewManager", () => {
                 claimGuest: () => {},
                 guestOpener: () => undefined,
                 pageInput: () => {},
+                windowInput: () => {},
                 personActed: () => {},
                 pressRelayed: () => false,
                 pageDialogOpened: () => {},
                 pageDialogAnswered: () => {},
                 pageDialogClosed: () => {},
-                pressedBehindDialog: () => {},
                 downloadBegan: () => {},
                 humanStartedDownload: () => true,
                 agentLedPage: () => false,
@@ -2447,6 +2447,12 @@ describe("PreviewManager", () => {
       credited: false,
     },
     {
+      what: "a modifier key alone",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "Control" },
+      credited: false,
+    },
+    {
       what: "a shortcut the page may take first",
       event: "before-input-event",
       input: { type: "keyDown", key: "f", meta: true, control: false, shift: false, alt: false },
@@ -2487,6 +2493,96 @@ describe("PreviewManager", () => {
         expect(guest.showBox.mock.calls.length > 0).toBe(credited);
         expect(answer.mock.calls).toEqual(credited ? [] : [[false, ""]]);
       }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect.each([
+    {
+      what: "a click",
+      event: "before-mouse-event",
+      input: { type: "mouseDown", button: "left" },
+      takes: true,
+    },
+    {
+      what: "Enter",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "Enter" },
+      takes: true,
+    },
+    {
+      what: "a shortcut the page may take first",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "f", meta: true, control: false, shift: false, alt: false },
+      takes: true,
+    },
+    {
+      what: "a shortcut that never reaches the page",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "l", meta: true, control: false, shift: false, alt: false },
+      takes: false,
+    },
+    {
+      what: "a modifier key alone",
+      event: "before-input-event",
+      input: { type: "keyDown", key: "Shift" },
+      takes: false,
+    },
+  ])("hands the agent's open dialog to the person with $what: $takes", ({ event, input, takes }) =>
+    Effect.gen(function* () {
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      const persons: Array<boolean> = [];
+      const refusals: Array<unknown> = [];
+      yield* host.events.pipe(
+        Stream.map((line) => JSON.parse(new TextDecoder().decode(line)) as DesktopBrowserEvent),
+        Stream.runForEach((heard) =>
+          Effect.sync(() => {
+            if (heard.type === "personAnswers") persons.push(heard.active);
+            if (heard.type !== "cdp") return;
+            const reply = JSON.parse(heard.message) as { id?: number; error?: { message: string } };
+            if (reply.id === 9) refusals.push(reply.error?.message);
+          }),
+        ),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+      const guest = makeEmittingGuest(42);
+      Object.assign(guest.events, {
+        hostWebContents: { isDestroyed: () => false, send: vi.fn(), focus: vi.fn() },
+        isFocused: () => true,
+        focusedFrame: {},
+      });
+      fromId.mockReturnValue(guest.wc);
+      const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+      yield* manager.setForwardedShortcuts([
+        { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
+        { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
+      ]);
+      yield* manager.createTab("tab_1", { agentOpened: true, serverTab });
+      yield* manager.prepareWebview(guest.wc);
+      yield* manager.registerWebview("tab_1", 42);
+      yield* hearDialogs(host, serverTab);
+      guest.debugger.emit("message", {}, "Page.javascriptDialogOpening", {}, "");
+      guest.events.emit("-run-dialog", { messageText: "Delete?" }, vi.fn());
+      expect(guest.showBox).not.toHaveBeenCalled();
+
+      guest.events.emit(event, { preventDefault: vi.fn() }, input);
+      expect(guest.showBox.mock.calls.length > 0).toBe(takes);
+      yield* host.handleCommandLine(
+        JSON.stringify({
+          type: "cdp",
+          ...serverTab,
+          message: JSON.stringify({
+            id: 9,
+            method: "Page.handleJavaScriptDialog",
+            params: { accept: true },
+            sessionId: "t3-preview-page",
+          }),
+        }),
+      );
+      yield* settle;
+      expect(persons).toEqual(takes ? [true] : []);
+      expect(refusals).toEqual([takes ? "A person answers this dialog." : undefined]);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
   effectIt.effect("asks the person nothing for an agent's page until they turn to it", () =>
@@ -3249,11 +3345,8 @@ describe("PreviewManager", () => {
             agentOpened,
           });
           yield* manager.registerWebview(`tab_${id}`, id);
-          const press = () =>
-            ipcOn.mock.calls.find(([channel]) => channel === "preview:human-input")![1](
-              {},
-              { kind: "pointer", x: 1, y: 1, button: 0 },
-            );
+          const press = (input: object) =>
+            ipcOn.mock.calls.find(([channel]) => channel === "preview:human-input")![1]({}, input);
           return { contents, press };
         });
 
@@ -3262,7 +3355,10 @@ describe("PreviewManager", () => {
       expect(host.humanStartedDownload(persons.contents)).toBe(true);
       expect(host.humanStartedDownload(agents.contents)).toBe(false);
 
-      agents.press();
+      // Such as of a shortcut of the app's.
+      agents.press({ kind: "key", key: "Control", code: "ControlLeft" });
+      expect(host.humanStartedDownload(agents.contents)).toBe(false);
+      agents.press({ kind: "pointer", x: 1, y: 1, button: 0 });
       expect(host.humanStartedDownload(agents.contents)).toBe(true);
     }).pipe(Effect.provide(managerLayer())),
   );

@@ -473,9 +473,6 @@ interface ServerTab {
   readonly networkEntries: Array<PreviewAutomationNetworkEntry>;
   readonly actionTimeline: Array<PreviewAutomationActionEvent>;
   readonly control: SessionControl;
-  agentOperating: boolean;
-  fileChooserIntercepted: boolean;
-  readonly onFileChooser: (chooser: FileChooser) => void;
 
   readonly isolatedContext: boolean;
 
@@ -882,17 +879,7 @@ const make = Effect.gen(function* () {
       });
   };
 
-  const updateFileChooserInterception = (tab: ServerTab) => {
-    // Only agents and streamed controllers can answer intercepted uploads; native desktop views use the OS picker.
-    const intercept = !tab.desktop || tab.agentOperating || tab.control.controller !== null;
-    if (intercept === tab.fileChooserIntercepted) return;
-    tab.fileChooserIntercepted = intercept;
-    if (intercept) tab.page.on("filechooser", tab.onFileChooser);
-    else tab.page.off("filechooser", tab.onFileChooser);
-  };
-
   const broadcastControl = (tab: ServerTab) => {
-    updateFileChooserInterception(tab);
     for (const viewer of tab.viewers)
       viewer.push({
         _tag: "control",
@@ -1339,7 +1326,6 @@ const make = Effect.gen(function* () {
       ServerBrowserPage.invalidateRefs(page),
     );
     held.push(() => control.close());
-    let pendingFileChooserOffer = Promise.resolve();
     const tab: ServerTab = {
       threadId: ThreadId.make(snapshot.threadId),
       tabId: snapshot.tabId,
@@ -1356,13 +1342,6 @@ const make = Effect.gen(function* () {
       networkEntries: [],
       actionTimeline: [],
       control,
-      agentOperating: false,
-      fileChooserIntercepted: false,
-      onFileChooser: (chooser) => {
-        pendingFileChooserOffer = pendingFileChooserOffer
-          .then(() => offerFileChooser(tab, chooser))
-          .catch(constVoid);
-      },
       isolatedContext,
       desktop: desktop === null ? null : { close: desktop.close },
       profileId: snapshot.profileId,
@@ -1596,7 +1575,14 @@ const make = Effect.gen(function* () {
       });
     });
     page.on("download", (download) => void saveDownload(tab, download));
-    updateFileChooserInterception(tab);
+    let pendingFileChooserOffer = Promise.resolve();
+    // A desktop tab's request comes here only while an agent or a viewer leads the page; the
+    // desktop app, which hears the person at its window, opens the system's own picker otherwise.
+    page.on("filechooser", (chooser) => {
+      pendingFileChooserOffer = pendingFileChooserOffer
+        .then(() => offerFileChooser(tab, chooser))
+        .catch(constVoid);
+    });
     // Popups become tabs and keep `window.opener`, so sign-in popups can report back.
     page.on("popup", (popup) => void adoptPopup(tab, popup));
     return tab;
@@ -2980,14 +2966,10 @@ const make = Effect.gen(function* () {
       async () => {
         refuseBehindDialog(tab);
         const generation = tab.control.generation;
-        tab.agentOperating = !READ_OPERATIONS.has(request.operation);
-        updateFileChooserInterception(tab);
         const step = () => executeTabOperation(tab, request, deadlineMs);
         try {
-          return await (tab.agentOperating ? asAgentStep(tab, step) : step());
+          return await (READ_OPERATIONS.has(request.operation) ? step() : asAgentStep(tab, step));
         } finally {
-          tab.agentOperating = false;
-          updateFileChooserInterception(tab);
           if (generation !== tab.control.generation) ServerBrowserPage.invalidateRefs(tab.page);
         }
       },
