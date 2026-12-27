@@ -89,7 +89,7 @@ export interface PageDialog {
 /** A key press by what it types and the modifiers it is held with. */
 export type Shortcut = Pick<Electron.Input, "key" | (typeof MODIFIER_BITS)[number][1]>;
 
-/** Input a relay sent to the page, from that moment until the page answers it or is replaced. */
+/** Input a relay sent to the page, from that moment until the page is done with it or replaced. */
 interface RelayedInput {
   /** The act it is; null when it is none, as a viewer's pointer that only travels. */
   readonly by: "agentActedAt" | "viewerPressedAt" | null;
@@ -99,6 +99,11 @@ interface RelayedInput {
   heard: boolean;
   /** Ends the wait for an answer that a replaced page never gives. */
   readonly pageLeft: () => void;
+  /**
+   * Once its answer was lost, the frames that may still be busy with it, by the token of the
+   * document each showed then. Undefined while its answer is awaited.
+   */
+  heldBy?: Map<Electron.WebFrameMain, string>;
 }
 
 /** Who opened one guest and who acted in it last. */
@@ -107,7 +112,7 @@ interface GuestActivity {
   opener: GuestOpener;
   /** The server tab it shows, which it stays while devtools hold its debugger. */
   tabKey: DesktopBrowserTabKey | null;
-  /** Input the page has not answered; until it does, a press the page reports can be this one. */
+  /** Input the page may still be busy with; until it is not, a press it reports can be this one. */
   readonly relayedInput: Set<RelayedInput>;
   /** Whether a relay hands the page input right now, which the window hears of as it happens. */
   sendingInput: boolean;
@@ -435,6 +440,23 @@ export const make = Effect.gen(function* () {
     source.on("destroyed", () => setDialog(source, null));
     return activity;
   };
+  /** The document a frame shows; null once the frame crashed or was removed, when Electron throws. */
+  const documentOf = (frame: Electron.WebFrameMain) => {
+    try {
+      return frame.frameToken;
+    } catch {
+      return null;
+    }
+  };
+  /** Whether every document that may have been busy with this input is gone, or done with it. */
+  const letGo = ({ heldBy }: RelayedInput) =>
+    heldBy !== undefined && [...heldBy].every(([frame, token]) => documentOf(frame) !== token);
+  /** The input the page may still be busy with. */
+  const inputHeld = ({ relayedInput }: GuestActivity) => {
+    // Nothing tells of a frame that crashed or left with it.
+    for (const input of relayedInput) if (letGo(input)) relayedInput.delete(input);
+    return [...relayedInput];
+  };
   const lately = (at: number) => performance.now() - at <= AGENT_INPUT_WINDOW_MS;
   const actedElsewhereAt = ({ relayedAt, agentActedAt, viewerPressedAt }: GuestActivity) =>
     Math.max(relayedAt, agentActedAt, viewerPressedAt);
@@ -444,9 +466,7 @@ export const make = Effect.gen(function* () {
       (actor) => actor === by || activity[actor] <= sentAt,
     );
   const agentInputWaits = (activity: GuestActivity) =>
-    [...activity.relayedInput].some(
-      (input) => input.by === "agentActedAt" && leadsStill(activity, input),
-    );
+    inputHeld(activity).some((input) => input.by === "agentActedAt" && leadsStill(activity, input));
   /** Whether the agent used the page last, and what it did still runs or only just ended. */
   const agentActs = (activity: GuestActivity) =>
     activity.agentActedAt > Math.max(activity.viewerPressedAt, activity.personPressedAt) &&
@@ -457,7 +477,7 @@ export const make = Effect.gen(function* () {
     // A script the agent left running in its tab can start a download minutes after its last command.
     return (
       activity.opener === "person" &&
-      ![...activity.relayedInput].some(({ sentAt }) => sentAt >= activity.personPressedAt) &&
+      !inputHeld(activity).some(({ sentAt }) => sentAt >= activity.personPressedAt) &&
       !activity.agentStep &&
       !lately(actedElsewhereAt(activity))
     );
@@ -498,6 +518,33 @@ export const make = Effect.gen(function* () {
     if (activity.personPressedAt > input.sentAt) return;
     actedNow(activity, "relayedAt");
     if (input.by !== null && leadsStill(activity, input)) actedNow(activity, input.by);
+  };
+  /**
+   * An answer is lost with the session it was awaited on, such as a departed server's, while the
+   * page goes on with the input. A frame runs a script only once it is done with it.
+   */
+  const answerLost = (activity: GuestActivity, input: RelayedInput) => {
+    const { source } = activity;
+    const heldBy = new Map<Electron.WebFrameMain, string>();
+    input.heldBy = heldBy;
+    if (!source.isDestroyed() && documentOf(source.mainFrame) !== null) {
+      for (const frame of source.mainFrame.framesInSubtree) {
+        const token = documentOf(frame);
+        if (token !== null) heldBy.set(frame, token);
+      }
+    }
+    const settle = () => {
+      if (letGo(input)) inputAnswered(activity, input);
+    };
+    settle();
+    for (const frame of heldBy.keys()) {
+      const done = () => {
+        heldBy.delete(frame);
+        settle();
+      };
+      // Refused by a frame that is gone, or that may run no script and so was never busy.
+      frame.executeJavaScript("0").then(done, done);
+    }
   };
   const takeOver = (activity: GuestActivity) => {
     activity.agentStep = false;
@@ -1106,9 +1153,12 @@ export const make = Effect.gen(function* () {
           }
         };
         try {
-          return await Promise.race([handOver(), left]);
-        } finally {
+          const answer = await Promise.race([handOver(), left]);
           inputAnswered(activity, input);
+          return answer;
+        } catch (cause) {
+          answerLost(activity, input);
+          throw cause;
         }
       };
       // The page's focus decides how typed input goes there, so it is read after this wait.
@@ -1543,8 +1593,9 @@ export const make = Effect.gen(function* () {
   const mayBeRelayed = (source: Electron.WebContents) => {
     const activity = guests.get(source);
     if (activity === undefined) return false;
-    const { relayedInput, relayedAt, answeredAt } = activity;
-    return relayedInput.size > 0 || lately(Math.max(relayedAt, answeredAt));
+    return (
+      inputHeld(activity).length > 0 || lately(Math.max(activity.relayedAt, activity.answeredAt))
+    );
   };
 
   const pageInput = (source: Electron.WebContents) => {
@@ -1573,7 +1624,8 @@ export const make = Effect.gen(function* () {
   // Over a cross-site frame, the window hears of a button only after it was sent, but before the
   // page answers it.
   const takeRelayedButton = (source: Electron.WebContents, button: string) => {
-    const input = [...(guests.get(source)?.relayedInput ?? [])].find(
+    const activity = guests.get(source);
+    const input = (activity ? inputHeld(activity) : []).find(
       ({ params, heard }) =>
         !heard && params["type"] === "mouseReleased" && params["button"] === button,
     );

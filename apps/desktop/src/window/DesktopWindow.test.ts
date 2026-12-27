@@ -1009,9 +1009,13 @@ describe("DesktopWindow", () => {
     }),
   );
 
-  it.effect.each(["an agent", "someone on another device"] as const)(
-    "opens no menu here when %s right-clicks in a browser page, however late the page takes it",
-    (sender) =>
+  it.effect.each([
+    ["an agent", "answers"],
+    ["someone on another device", "answers"],
+    ["an agent", "loses its answer"],
+  ] as const)(
+    "opens no menu here when %s right-clicks in a browser page that %s late",
+    ([sender, ending]) =>
       Effect.gen(function* () {
         const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
         yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
@@ -1026,6 +1030,12 @@ describe("DesktopWindow", () => {
         const key = { threadId: "thread-1", tabId: "tab-1" };
         const pressed = Promise.withResolvers<void>();
         const answer = Promise.withResolvers<unknown>();
+        const pageDone = Promise.withResolvers<unknown>();
+        Object.assign(page, {
+          mainFrame: {
+            framesInSubtree: [{ frameToken: "PAGE", executeJavaScript: () => pageDone.promise }],
+          },
+        });
         browserHost.claimGuest(page, "person", key);
         browserHost.claimGuest(popup.window.webContents, "agent");
         browserHost.attach(key, {
@@ -1076,10 +1086,15 @@ describe("DesktopWindow", () => {
           assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
 
           // The page is still busy with that press when the person reloads it.
+          if (ending === "loses its answer") answer.reject(new Error("target closed"));
+          // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
+          yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
           now.mockReturnValue(1_060_000);
           browserHost.personActed(page);
           rightClick(guest);
+          assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
           answer.resolve({});
+          pageDone.resolve(0);
           // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
           yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
           rightClick(guest);
