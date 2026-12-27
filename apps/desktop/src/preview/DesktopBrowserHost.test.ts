@@ -56,14 +56,22 @@ const command = (
     }),
   );
 };
-/** Subscribes the server's client to the page, whose events it hears from then on. */
+/** Tells the server's client which page it has. */
+const attachToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
+  host
+    .handleCommandLine(
+      encodeJson({
+        type: "cdp",
+        ...key,
+        message: encodeJson({ id: 0, method: "Target.setAutoAttach", params: {} }),
+      }),
+    )
+    .pipe(Effect.andThen(settle));
+/** As Playwright does: the server's client then hears the page's dialogs. */
 const listenToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
-  host.handleCommandLine(
-    encodeJson({
-      type: "cdp",
-      ...key,
-      message: encodeJson({ id: 0, method: "Target.setAutoAttach", params: {} }),
-    }),
+  attachToPage(host).pipe(
+    Effect.andThen(command(host, 0, "Page.getFrameTree")),
+    Effect.andThen(settle),
   );
 /** The server's word that an agent's step starts or ends. */
 const agentStep = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], active: boolean) =>
@@ -132,6 +140,10 @@ const makeDebuggee = (
         }
         if (method === "Target.getTargetInfo") {
           resolve({ targetInfo: { targetId: "GUEST" } });
+          return;
+        }
+        if (method === "Page.getFrameTree") {
+          resolve({ frameTree: { frame: { id: "GUEST" } } });
           return;
         }
         if (method === "Emulation.setFocusEmulationEnabled") {
@@ -2369,13 +2381,15 @@ describe("DesktopBrowserHost", () => {
       host.pageDialogOpened(agents.tab.webContents, unattended.dialog);
       expect(unattended.answers).toEqual(["cancelled"]);
 
-      // Connected, but nobody told the agent of the dialog.
-      yield* command(host, 1, "DOM.getDocument");
-      agents.emit("Page.javascriptDialogOpening", { type: "alert" });
-      const unheard = pageDialog();
-      host.pageDialogOpened(agents.tab.webContents, unheard.dialog);
-      expect(unheard.answers).toEqual(["cancelled"]);
-      agents.emit("Page.javascriptDialogClosed", { result: false });
+      // Connected, but not yet far enough to hear of the dialog.
+      for (const connects of [command(host, 1, "DOM.getDocument"), attachToPage(host)]) {
+        yield* connects;
+        agents.emit("Page.javascriptDialogOpening", { type: "alert" });
+        const unheard = pageDialog();
+        host.pageDialogOpened(agents.tab.webContents, unheard.dialog);
+        expect(unheard.answers).toEqual(["cancelled"]);
+        agents.emit("Page.javascriptDialogClosed", { result: false });
+      }
       yield* listenToPage(host);
       const unreported = pageDialog();
       host.pageDialogOpened(agents.tab.webContents, unreported.dialog);
@@ -2444,6 +2458,97 @@ describe("DesktopBrowserHost", () => {
       const detached = yield* open;
       host.detach(key);
       expect(detached).toEqual(["cancelled"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("lets either the agent or the person at the window answer a dialog, not both", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const host = yield* makeDrawnHost;
+      const debuggee = makeDebuggee();
+      const source = debuggee.tab.webContents;
+      host.claimGuest(source, "agent");
+      host.attach(key, debuggee.tab);
+      const replies = yield* Queue.unbounded<string>();
+      /** Whom the server was told answers each dialog, as whether it is the person here. */
+      const persons: Array<boolean> = [];
+      yield* host.events.pipe(
+        Stream.map((line) => decodeEvent(new TextDecoder().decode(line))),
+        Stream.runForEach((event) => {
+          if (event.type === "personDialog") persons.push(event.active);
+          return event.type === "cdp" ? Queue.offer(replies, event.message) : Effect.void;
+        }),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+      yield* listenToPage(host);
+      const answer = (id: number) =>
+        Effect.andThen(command(host, id, "Page.handleJavaScriptDialog"), settle);
+      const refused = Effect.gen(function* () {
+        yield* settle;
+        const last = (yield* Queue.takeAll(replies)).at(-1)!;
+        return decodeCdpError(last).error !== undefined;
+      });
+      const open = () => {
+        now.mockReturnValue(performance.now() + 60_000);
+        debuggee.emit("Page.javascriptDialogOpening", { type: "confirm" });
+        const asked = pageDialog();
+        host.pageDialogOpened(source, asked.dialog);
+        return asked.answers;
+      };
+      const press = () => host.pressedBehindDialog(source);
+      const close = () => {
+        debuggee.emit("Page.javascriptDialogClosed", { result: true });
+        host.pageDialogClosed(source);
+      };
+
+      // The agent answers first: a press meanwhile asks nobody, unless the answer fails.
+      const agents = open();
+      yield* answer(1);
+      press();
+      expect(agents).toEqual([]);
+      debuggee.refuse(1);
+      expect(yield* refused).toBe(true);
+      press();
+      expect(agents).toEqual(["shown"]);
+
+      // The person reads it now, so the agent's answer must not reach the page.
+      yield* answer(2);
+      expect(yield* refused).toBe(true);
+      expect(debuggee.sent).toEqual([1]);
+      // A person who controls a viewer can be far from this window.
+      now.mockReturnValue(performance.now() + 1);
+      yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+      yield* answer(3);
+      expect(debuggee.sent).toEqual([1, 3]);
+      debuggee.release();
+      close();
+      expect(persons).toEqual([true, false]);
+
+      // The page is that viewer's now: this window asks too, but holds nobody else off.
+      expect(open()).toEqual(["shown"]);
+      expect(persons).toEqual([true, false]);
+      close();
+
+      // The person's own page asks them, and the agent's next one is the agent's again.
+      now.mockReturnValue(performance.now() + 60_000);
+      host.pageInput(source);
+      expect(open()).toEqual(["shown"]);
+      yield* settle;
+      expect(persons).toEqual([true, false, true]);
+      close();
+      yield* answer(4);
+      expect(yield* refused).toBe(true);
+      now.mockReturnValue(performance.now() + 60_000);
+      yield* agentActs(host);
+      const next = open();
+      yield* settle;
+      expect(persons).toEqual([true, false, true, false]);
+      yield* answer(5);
+      expect(next).toEqual([]);
+      expect(debuggee.sent).toEqual([1, 3, 5]);
+      debuggee.release();
     }).pipe(Effect.scoped),
   );
 

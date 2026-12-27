@@ -78,6 +78,13 @@ export interface PageDialog {
   readonly dismiss: () => void;
 }
 
+/** A dialog that waits for the agent's answer. */
+interface HeldDialog {
+  readonly page: PageDialog;
+  /** That answer is on its way, so nobody else may be asked. */
+  answering: boolean;
+}
+
 /** One relayed command, by who sent it. */
 interface RelayedCommand {
   readonly fromAgent: boolean;
@@ -99,7 +106,12 @@ interface GuestActivity {
   /** Whether an agent's press, not a person's, gave the guest the focus it has. */
   agentFocused: boolean;
   /** The page's open dialog, while it waits for the agent's answer. */
-  dialog: PageDialog | null;
+  dialog: HeldDialog | null;
+  /**
+   * Whether the page's last dialog went to the person at this window, whose answer the agent may
+   * not give. It holds until the next dialog opens: the server can still see a closed one.
+   */
+  personAnswers: boolean;
   /** When a relay last gave the page input, for the agent or a viewer. */
   relayedAt: number;
   /** When the agent last acted in the page. */
@@ -318,6 +330,7 @@ export const make = Effect.gen(function* () {
       agentStep: false,
       agentFocused: false,
       dialog: null,
+      personAnswers: false,
       relayedAt: Number.NEGATIVE_INFINITY,
       agentActedAt: Number.NEGATIVE_INFINITY,
       viewerPressedAt: Number.NEGATIVE_INFINITY,
@@ -329,9 +342,9 @@ export const make = Effect.gen(function* () {
   /** Ends the wait for the agent's answer; the caller settles the dialog another way. */
   const takeDialog = (source: Electron.WebContents) => {
     const activity = guests.get(source);
-    const dialog = activity?.dialog;
+    const held = activity?.dialog;
     if (activity) activity.dialog = null;
-    return dialog;
+    return held?.page;
   };
   const takeOver = (activity: GuestActivity) => {
     activity.relayedInput.clear();
@@ -356,6 +369,23 @@ export const make = Effect.gen(function* () {
   let awaitedHold: { readonly window: Electron.WebContents; readonly release: () => void } | null =
     null;
   const emit = (event: DesktopBrowserEventType) => runFork(PubSub.publish(outbox, event));
+
+  const tabOf = (source: Electron.WebContents) =>
+    [...tabs.values()].find((tab) => tab.debuggee.webContents === source);
+  const setPersonAnswers = (source: Electron.WebContents, active: boolean) => {
+    const activity = activityOf(source);
+    if (activity.personAnswers === active) return;
+    activity.personAnswers = active;
+    const tab = tabOf(source);
+    if (tab) emit({ type: "personDialog", ...tab.key, active });
+  };
+  const askPerson = (source: Electron.WebContents, dialog: PageDialog) => {
+    const { personPressedAt, viewerPressedAt } = activityOf(source);
+    // Whoever last used the page at a viewer may be far from this window. They answer it there,
+    // and the server keeps the agent from it while they have control.
+    setPersonAnswers(source, personPressedAt >= viewerPressedAt);
+    dialog.show();
+  };
 
   const nextScreenshot = (tab: AttachedTab) => {
     tab.screenshotTurn = null;
@@ -858,6 +888,17 @@ export const make = Effect.gen(function* () {
                 : paintUntilAnswered(tab, sendUnlessStale);
             return change === null ? run() : change.then(run);
           };
+          if (method === "Page.handleJavaScriptDialog") {
+            if (activity.personAnswers) {
+              return Promise.reject(new Error("The person at this window answers this dialog."));
+            }
+            const held = activity.dialog;
+            if (held) held.answering = true;
+            return holdFocus(tab, owner, forward).catch((cause: unknown) => {
+              if (held) held.answering = false;
+              throw cause;
+            });
+          }
           return method === "Page.captureScreenshot"
             ? takeScreenshot(
                 tab,
@@ -1003,7 +1044,8 @@ export const make = Effect.gen(function* () {
           const guid = (params as { guid?: unknown } | undefined)?.guid;
           tab.pendingDownloadGuid = typeof guid === "string" ? guid : null;
         } else if (method === "Page.javascriptDialogOpening") {
-          tab.dialogReported = tab.relay?.attached() ?? false;
+          tab.dialogReported = tab.relay?.hearsDialogs() ?? false;
+          setPersonAnswers(debuggee.webContents, false);
         } else if (method === "Page.javascriptDialogClosed") {
           tab.dialogReported = false;
           takeDialog(debuggee.webContents);
@@ -1172,6 +1214,8 @@ export const make = Effect.gen(function* () {
         const activity = activityOf(tab.debuggee.webContents);
         takeOver(activity);
         activity.viewerPressedAt = performance.now();
+        // The dialog's answer comes from a viewer this way too.
+        setPersonAnswers(tab.debuggee.webContents, false);
         return;
       }
       relayFor(tab).receive(command.value.message);
@@ -1242,10 +1286,9 @@ export const make = Effect.gen(function* () {
   };
 
   const pageDialogOpened = (source: Electron.WebContents, dialog: PageDialog) => {
-    if (!agentLedPage(source)) return dialog.show();
-    const tab = [...tabs.values()].find((candidate) => candidate.debuggee.webContents === source);
-    if (tab?.dialogReported) {
-      activityOf(source).dialog = dialog;
+    if (!agentLedPage(source)) return askPerson(source, dialog);
+    if (tabOf(source)?.dialogReported) {
+      activityOf(source).dialog = { page: dialog, answering: false };
       return;
     }
     runFork(
@@ -1258,10 +1301,12 @@ export const make = Effect.gen(function* () {
 
   const pressedBehindDialog = (source: Electron.WebContents) => {
     const activity = guests.get(source);
+    if (!activity?.dialog || activity.dialog.answering) return;
     // The press can be the agent's own, sent just before the dialog opened.
-    if (!activity?.dialog || lately(activity.relayedAt)) return;
+    if (lately(activity.relayedAt)) return;
     personPressed(activity);
-    takeDialog(source)?.show();
+    const dialog = takeDialog(source);
+    if (dialog) askPerson(source, dialog);
   };
 
   /** Counts backends that subscribed, so one that leaves after its successor came keeps out of its way. */

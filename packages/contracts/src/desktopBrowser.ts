@@ -25,6 +25,11 @@ export const DesktopBrowserEvent = Schema.Union([
   }),
   /** Its `<webview>` started or stopped being on screen in a desktop window. */
   Schema.Struct({ type: Schema.Literal("shown"), ...TabKey, shown: Schema.Boolean }),
+  /**
+   * Whether the person at the window, not the agent, answers the page's open dialog. Told anew
+   * for each dialog, and stale once that one closes.
+   */
+  Schema.Struct({ type: Schema.Literal("personDialog"), ...TabKey, active: Schema.Boolean }),
   /** No window can show the awaited tab, so the server runs it headless. */
   Schema.Struct({ type: Schema.Literal("declined"), ...TabKey }),
 ]);

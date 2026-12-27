@@ -52,6 +52,82 @@ describe("CDP relay", () => {
     });
   });
 
+  // Playwright subscribes to a page's dialogs only after it read the page's frames.
+  it("hears dialogs once its client knows the page and its frames", async () => {
+    const targetId = Promise.withResolvers<string>();
+    const frames = [Promise.reject(new Error("Not ready")), Promise.resolve({ frameTree: {} })];
+    frames[0]!.catch(() => {});
+    const send = vi.fn((method: string) =>
+      method === "Page.getFrameTree" ? frames.shift()! : Promise.resolve({}),
+    );
+    const relay = makeRelay({ ...makeTarget(send), targetId: () => targetId.promise }, () => {});
+    const frameTree = (id: number, sessionId: string) =>
+      relay.receive(JSON.stringify({ id, method: "Page.getFrameTree", sessionId }));
+
+    relay.receive(JSON.stringify({ id: 1, method: "Target.setAutoAttach", params: {} }));
+    expect(relay.hearsDialogs()).toBe(false);
+    targetId.resolve("GUEST-TARGET");
+    await settle();
+    expect(relay.hearsDialogs()).toBe(false);
+
+    frameTree(2, "t3-preview-page");
+    await settle();
+    expect(relay.hearsDialogs()).toBe(false);
+    frameTree(3, "t3-preview-page");
+    expect(relay.hearsDialogs()).toBe(false);
+    await settle();
+    expect(relay.hearsDialogs()).toBe(true);
+  });
+
+  it("counts only its main client's look at the frames as hearing dialogs", async () => {
+    const written: Array<Record<string, unknown>> = [];
+    const send = vi.fn(async () => ({ frameTree: {} }));
+    const relay = makeRelay(makeTarget(send), (raw) => written.push(JSON.parse(raw)));
+    relay.receive(JSON.stringify({ id: 1, method: "Target.setAutoAttach", params: {} }));
+    relay.receive(
+      JSON.stringify({
+        id: 2,
+        method: "Target.attachToTarget",
+        params: { targetId: "GUEST-TARGET" },
+      }),
+    );
+    await settle();
+    const { sessionId } = written.find((message) => message["id"] === 2)!["result"] as {
+      sessionId: string;
+    };
+    for (const session of [sessionId, "iframe-session"]) {
+      relay.receive(JSON.stringify({ id: 3, method: "Page.getFrameTree", sessionId: session }));
+    }
+    await settle();
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(relay.hearsDialogs()).toBe(false);
+  });
+
+  it("announces the page to a client that asks again after a failed try", async () => {
+    const targetId = vi
+      .fn<() => Promise<string>>()
+      .mockRejectedValueOnce(new Error("Target closed"))
+      .mockResolvedValue("GUEST-TARGET");
+    const written: Array<Record<string, unknown>> = [];
+    const relay = makeRelay({ ...makeTarget(vi.fn()), targetId }, (raw) =>
+      written.push(JSON.parse(raw)),
+    );
+    const attach = async (id: number) => {
+      relay.receive(JSON.stringify({ id, method: "Target.setAutoAttach", params: {} }));
+      await settle();
+      relay.event("Page.loadEventFired", {}, "");
+    };
+
+    await attach(1);
+    expect(written).toEqual([{ id: 1, error: { code: -32000, message: "Target closed" } }]);
+    await attach(2);
+    expect(written.slice(1).map(({ id, method }) => id ?? method)).toEqual([
+      2,
+      "Target.attachedToTarget",
+      "Page.loadEventFired",
+    ]);
+  });
+
   it("forwards page commands to the tab and lets a slow one finish last", async () => {
     const pending: Array<() => void> = [];
     const send = vi.fn(

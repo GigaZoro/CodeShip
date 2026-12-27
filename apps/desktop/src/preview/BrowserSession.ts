@@ -362,20 +362,24 @@ export const make = Effect.gen(function* BrowserSessionMake() {
   const platform = yield* HostProcess.Platform;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   /**
-   * Whether a page may put a question before the person. One an agent leads may not: they are
-   * at something else, and can use the tab themselves to be asked.
+   * An agent's page may not put a question before the person: they are at something else, and
+   * can use the tab themselves to be asked.
    */
-  const mayAskPerson = (
-    page: WebContents | null,
-    question: "permission" | "certificate",
-  ): boolean => {
-    if (page === null || page.isDestroyed() || !browserHost.agentLedPage(page)) return true;
+  const agentLeads = (page: WebContents | null): page is WebContents =>
+    page !== null && !page.isDestroyed() && browserHost.agentLedPage(page);
+  const logUnasked = (page: WebContents, question: "permission" | "certificate") =>
     runFork(
       Effect.logInfo("A question from an agent's page was answered with no.", {
         webContentsId: page.id,
         question,
       }),
     );
+  const mayAskPerson = (
+    page: WebContents | null,
+    question: "permission" | "certificate",
+  ): boolean => {
+    if (!agentLeads(page)) return true;
+    logUnasked(page, question);
     return false;
   };
   // One prompt at a time, so a page cannot stack dialogs by looping a deep link.
@@ -800,15 +804,16 @@ export const make = Effect.gen(function* BrowserSessionMake() {
                 callback(false);
                 return;
               }
-              const mayAsk = mayAskPerson(requester, "permission");
-              void ensureSystemMediaAccess(platform, devices, mayAsk).then(
+              const unasked = agentLeads(requester) ? requester : null;
+              void ensureSystemMediaAccess(platform, devices, unasked === null).then(
                 (blocked) => {
                   const systemGranted = blocked.length === 0;
                   if (isStale()) {
                     callback(false);
                     return;
                   }
-                  if (!systemGranted && mayAsk && !mediaRecoveryOpen) {
+                  if (!systemGranted && unasked !== null) logUnasked(unasked, "permission");
+                  else if (!systemGranted && !mediaRecoveryOpen) {
                     mediaRecoveryOpen = true;
                     runFork(
                       electronDialog
