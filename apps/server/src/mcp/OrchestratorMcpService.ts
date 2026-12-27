@@ -532,6 +532,8 @@ const PROMPT_AND_PROMPT_FILE =
   "Pass `prompt` or `promptFile`, not both: a task with a prompt file runs what the file says.";
 const CATCH_UP_NEEDS_FIXED_TIME =
   "catchUpMissedRun applies only to a fixed_time schedule: other schedules never catch up.";
+const WORKSPACE_NEEDS_NEW_THREADS =
+  "workspace chooses where a new thread works, and a task bound to a thread runs in that thread's checkout. Omit workspace, or pass bindToCurrentThread: false.";
 
 /**
  * What a save sends as `shared`. A field the caller leaves out keeps the stored
@@ -626,6 +628,7 @@ function scheduledTaskSummary(
     boundThreadId: task.threadId,
     intent: scheduledTaskIntent(task),
     freshSession: scheduledTaskThreadMode(task) === "fresh_session",
+    ...(task.threadId === null ? { workspace: task.workspaceStrategy.type } : {}),
     schedule: task.schedule,
     nextRunAt: task.nextRunAt,
     lastRunStatus: task.lastRunStatus,
@@ -3563,8 +3566,14 @@ const make = Effect.gen(function* () {
 
   const scheduledTaskWorkspaceStrategy = Effect.fn(
     "OrchestratorMcpService.scheduledTaskWorkspaceStrategy",
-  )(function* (boundToThread: boolean, projectId: ProjectId) {
-    if (boundToThread) return { type: "root" as const };
+  )(function* (
+    boundToThread: boolean,
+    projectId: ProjectId,
+    workspace: OrchestratorMcpScheduleTaskInput["workspace"],
+  ) {
+    if (boundToThread && workspace !== undefined)
+      return yield* failure("invalid_request", WORKSPACE_NEEDS_NEW_THREADS);
+    if (boundToThread || workspace === "root") return { type: "root" as const };
     const { workspaceRoot } = yield* requireProject(projectId);
     return yield* defaultWorktreeStrategy(gitDriver, workspaceRoot);
   });
@@ -4047,7 +4056,11 @@ const make = Effect.gen(function* () {
           : bindToCurrentThread
             ? "continue"
             : "new_thread",
-        workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
+        workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(
+          bindToCurrentThread,
+          projectId,
+          input.workspace,
+        ),
         modelSelection,
         ...(fallbackModelSelections === undefined ? {} : { fallbackModelSelections }),
         followsDefaultModel: input.followsDefaultModel ?? input.modelSelection === undefined,
@@ -4334,11 +4347,19 @@ const make = Effect.gen(function* () {
         const fallbackModelSelections = yield* requireScheduledTaskFallbacks(
           input.fallbackModelSelections,
         );
-        // Update workspace strategy on rebinding so unbound root tasks cannot run in the shared checkout.
-        const workspaceStrategy =
-          (threadId === null) === (existing.threadId === null)
-            ? existing.workspaceStrategy
-            : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
+        // A bound task is stored as root, so unbinding it must choose again or its runs would work
+        // in the shared checkout unasked. Naming the stored workspace keeps its base branch.
+        const keepsWorkspace =
+          (threadId === null) === (existing.threadId === null) &&
+          (input.workspace === undefined ||
+            (threadId === null && input.workspace === existing.workspaceStrategy.type));
+        const workspaceStrategy = keepsWorkspace
+          ? existing.workspaceStrategy
+          : yield* scheduledTaskWorkspaceStrategy(
+              threadId !== null,
+              existing.projectId,
+              input.workspace,
+            );
         const upsertInput: ScheduledTaskUpsertInput = {
           id: existing.id,
           requireExisting: true,

@@ -1597,6 +1597,11 @@ const OrchestratorMcpDelegateProviders = ScheduledTaskDelegateProviders.annotate
     'Drivers it hands work to with delegate_task, e.g. ["codex"]. A scheduled run is skipped while all accounts of one are out of usage.',
 });
 
+const OrchestratorMcpScheduledTaskWorkspace = Schema.Literals(["root", "worktree"]).annotate({
+  description:
+    "New-thread runs: root works in the project's own checkout, so only for runs that change no files there. New tasks default to worktree; omit to keep.",
+});
+
 const OrchestratorMcpMaxLiveRuns = ScheduledTaskMaxLiveRuns.annotate({
   description:
     "New-thread repeating task: its runs that may work at once, delegated tasks included; a scheduled run is skipped at the limit. Default 1; omit to keep.",
@@ -1626,6 +1631,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
         "Runs share one thread but each starts a fresh session. Unbound: the first run makes the thread.",
     }),
   ),
+  workspace: Schema.optional(OrchestratorMcpScheduledTaskWorkspace),
   shared: Schema.optional(
     Schema.Boolean.annotate({
       description:
@@ -1706,6 +1712,10 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   boundThreadId: Schema.NullOr(ThreadId),
   // Absent from linked machines that predate fresh-session tasks.
   freshSession: Schema.optional(Schema.Boolean),
+  workspace: Schema.optional(Schema.Literals(["root", "worktree", "existing_worktree"])).annotate({
+    description:
+      "Where new-thread runs work. Absent for a task bound to a thread, and from older machines.",
+  }),
   schedule: ScheduledTaskSchedule,
   nextRunAt: Schema.NullOr(IsoDateTime),
   lastRunStatus: ScheduledTaskRunStatus,
@@ -2013,6 +2023,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   delegateProviders: Schema.optional(ScheduledTaskDelegateProviders),
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
   freshSession: Schema.optional(Schema.Boolean),
+  workspace: OrchestratorMcpScheduleTaskInput.fields.workspace,
   intent: OrchestratorMcpScheduleTaskInput.fields.intent,
   capExemption: OrchestratorMcpScheduleTaskInput.fields.capExemption,
   routingConstraints: OrchestratorMcpScheduleTaskInput.fields.routingConstraints,
