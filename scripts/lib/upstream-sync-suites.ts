@@ -10,6 +10,7 @@ import {
   isReferenceRepoPath,
   relativeTestPath,
   testPathResolver,
+  unlessAbsent,
 } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
 import { runGit } from "./scenario-labels.ts";
@@ -123,11 +124,7 @@ function resolveInsideWorktree(directory: string, candidate: string): string | n
 
 function canonicalPath(target: string): string {
   const resolved = NodePath.resolve(target);
-  try {
-    return NodeFS.realpathSync.native(resolved);
-  } catch {
-    return resolved;
-  }
+  return unlessAbsent(() => NodeFS.realpathSync.native(resolved)) ?? resolved;
 }
 
 function worktreeRoots(worktree: string): ReadonlyArray<string> {
@@ -264,67 +261,62 @@ export function createCheckCoverageCollector(worktree: string) {
 
   function processLine(rawLine: string): void {
     const line = stripAnsi(rawLine).replace(/\r$/, "");
-    if (SUMMARY_BOUNDARY.test(line)) {
-      inTestStep = false;
-      currentBlock = null;
-      lastLaunch = null;
-      foreignRunDepth = 0;
-      return;
-    }
-    const stepMatch = STEP_HEADER.exec(line);
-    if (stepMatch) {
-      if (!sawStepHeader) {
-        // Drop anything parsed before the first `> vp ` step header (e.g. non-test preflight logs).
-        sawStepHeader = true;
-        requestedByDir.clear();
-        replayedFilesByDir.clear();
-        remainingReplayedByDir.clear();
-        passed.clear();
-        skipped.clear();
+    // While inside an active Vitest RUN block (or nested fixture RUN), outer step/launch/summary
+    // markers cannot occur in real check:changed output; any such line is fixture output and must
+    // be ignored so nested runs cannot reset block state or inject coverage.
+    const nestedRun = currentBlock !== null || foreignRunDepth > 0;
+    if (!nestedRun) {
+      if (SUMMARY_BOUNDARY.test(line)) {
+        inTestStep = false;
+        lastLaunch = null;
+        return;
       }
-      inTestStep = TEST_STEP_PASS.test(line);
-      currentBlock = null;
-      lastLaunch = null;
-      foreignRunDepth = 0;
-      return;
-    }
-    if (sawStepHeader && !inTestStep) return;
-
-    const launchMatch = GROUP_LAUNCH.exec(line);
-    if (launchMatch) {
-      const dir = normalizePosixDir(launchMatch[1] ?? "");
-      const taskFiles = new Set<string>();
-      const dirFiles = requestedByDir.get(dir) ?? new Set<string>();
-      for (const token of parseShellTokens(launchMatch[2] ?? "")) {
-        const resolved = resolveInsideWorktree(dir, token);
-        if (resolved !== null) {
-          taskFiles.add(resolved);
-          dirFiles.add(resolved);
+      const stepMatch = STEP_HEADER.exec(line);
+      if (stepMatch) {
+        if (!sawStepHeader) {
+          // Drop anything parsed before the first `> vp ` step header (e.g. non-test preflight logs).
+          sawStepHeader = true;
+          requestedByDir.clear();
+          replayedFilesByDir.clear();
+          remainingReplayedByDir.clear();
+          passed.clear();
+          skipped.clear();
         }
+        inTestStep = TEST_STEP_PASS.test(line);
+        lastLaunch = null;
+        return;
       }
-      requestedByDir.set(dir, dirFiles);
-      const replayed = CACHE_HIT_REPLAY.test(line);
-      if (replayed) recordReplayedLaunch(dir, taskFiles);
-      lastLaunch = { dir, files: taskFiles, replayed };
-      currentBlock = null;
-      foreignRunDepth = 0;
-      return;
-    }
+      if (sawStepHeader && !inTestStep) return;
 
-    if (
-      currentBlock === null &&
-      lastLaunch !== null &&
-      !lastLaunch.replayed &&
-      CACHE_HIT_REPLAY.test(line)
-    ) {
-      lastLaunch.replayed = true;
-      recordReplayedLaunch(lastLaunch.dir, lastLaunch.files);
-      return;
+      const launchMatch = GROUP_LAUNCH.exec(line);
+      if (launchMatch) {
+        const dir = normalizePosixDir(launchMatch[1] ?? "");
+        const taskFiles = new Set<string>();
+        const dirFiles = requestedByDir.get(dir) ?? new Set<string>();
+        for (const token of parseShellTokens(launchMatch[2] ?? "")) {
+          const resolved = resolveInsideWorktree(dir, token);
+          if (resolved !== null) {
+            taskFiles.add(resolved);
+            dirFiles.add(resolved);
+          }
+        }
+        requestedByDir.set(dir, dirFiles);
+        const replayed = CACHE_HIT_REPLAY.test(line);
+        if (replayed) recordReplayedLaunch(dir, taskFiles);
+        lastLaunch = { dir, files: taskFiles, replayed };
+        return;
+      }
+
+      if (lastLaunch !== null && !lastLaunch.replayed && CACHE_HIT_REPLAY.test(line)) {
+        lastLaunch.replayed = true;
+        recordReplayedLaunch(lastLaunch.dir, lastLaunch.files);
+        return;
+      }
     }
 
     const runMatch = VITEST_RUN_HEADER.exec(line);
     if (runMatch) {
-      if (currentBlock !== null || foreignRunDepth > 0) {
+      if (nestedRun) {
         foreignRunDepth += 1;
         return;
       }

@@ -606,6 +606,20 @@ export function status(worktree: string, now: Date): SyncStatus {
   };
 }
 
+function checkStepEnv(
+  state: SyncState,
+  env: NodeJS.ProcessEnv,
+  defaultTimeoutSeconds: string,
+): NodeJS.ProcessEnv {
+  return {
+    ...env,
+    CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? defaultTimeoutSeconds,
+    ...(state.leased !== undefined
+      ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
+      : {}),
+  };
+}
+
 /**
  * The check:changed command for step 7a, and what its pass covers. The base comes from the run's
  * state file, so no chat types a narrower range that skips files only the upstream merge changed.
@@ -628,13 +642,7 @@ export function checkCommand(worktree: string, env: NodeJS.ProcessEnv) {
   const covers: CheckedCommit = { commit, base: state.base };
   return {
     args: ["run", "check:changed", state.base],
-    env: {
-      ...env,
-      CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? CHECK_TIMEOUT_SECONDS,
-      ...(state.leased !== undefined
-        ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
-        : {}),
-    },
+    env: checkStepEnv(state, env, CHECK_TIMEOUT_SECONDS),
     covers,
   };
 }
@@ -699,6 +707,22 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
   writeState(worktree, { ...readState(worktree), checked: covers });
 }
 
+function checkedCoverageInvalidReason(state: SyncState, commit: string): string | undefined {
+  if (state.checked === undefined) {
+    return "No recorded step 7a check pass.";
+  }
+  if (state.checked.base !== state.base) {
+    return `Recorded step 7a pass covered base ${state.checked.base.slice(0, 12)}, not current base ${state.base.slice(0, 12)}.`;
+  }
+  if (state.checked.commit !== commit) {
+    return `HEAD ${commit.slice(0, 12)} moved past recorded step 7a commit ${state.checked.commit.slice(0, 12)}.`;
+  }
+  if (state.checked.coverage === undefined) {
+    return "Recorded step 7a pass has no per-file test coverage.";
+  }
+  return undefined;
+}
+
 /**
  * Compares the test files recorded by step 7a (`check`) against each requested package's tracked
  * and configured test files. Skips packages covered in full at the same commit and base, separates
@@ -722,37 +746,43 @@ export async function planSuites(
   const uniqueDirs = [
     ...new Set(directories.map((dir) => normalizePackageDirectory(dir, worktree))),
   ];
-  const state = readState(worktree);
-  const commit = cleanHead(worktree);
+  const stateBefore = readState(worktree);
+  const commitBefore = cleanHead(worktree);
+  const initialInvalidReason = checkedCoverageInvalidReason(stateBefore, commitBefore);
 
-  let invalidReason: string | undefined;
-  if (state.checked === undefined) {
-    invalidReason = "No recorded step 7a check pass.";
-  } else if (state.checked.base !== state.base) {
-    invalidReason = `Recorded step 7a pass covered base ${state.checked.base.slice(0, 12)}, not current base ${state.base.slice(0, 12)}.`;
-  } else if (state.checked.commit !== commit) {
-    invalidReason = `HEAD ${commit.slice(0, 12)} moved past recorded step 7a commit ${state.checked.commit.slice(0, 12)}.`;
-  } else if (state.checked.coverage === undefined) {
-    invalidReason = "Recorded step 7a pass has no per-file test coverage.";
-  }
-
-  const recordValid = invalidReason === undefined;
-  const packages = await evaluatePackageSuiteCoverage({
+  let packages = await evaluatePackageSuiteCoverage({
     worktree,
     directories: uniqueDirs,
-    coverage: state.checked?.coverage,
-    recordValid,
+    coverage: stateBefore.checked?.coverage,
+    recordValid: initialInvalidReason === undefined,
     ...(options?.discoverConfiguredTests
       ? { discoverConfiguredTests: options.discoverConfiguredTests }
       : {}),
   });
+
+  // Revalidate clean HEAD and sync base after async Vitest discovery so a commit or base update
+  // made mid-discovery can never reuse stale step 7a coverage to skip a suite.
+  const stateAfter = readState(worktree);
+  const commitAfter = cleanHead(worktree);
+  let invalidReason = checkedCoverageInvalidReason(stateAfter, commitAfter);
+  if (
+    invalidReason === undefined &&
+    (commitAfter !== commitBefore || stateAfter.base !== stateBefore.base)
+  ) {
+    invalidReason = `Checkout or sync base changed during suite discovery (${commitBefore.slice(0, 12)} -> ${commitAfter.slice(0, 12)}).`;
+  }
+  const recordValid = invalidReason === undefined;
+  if (!recordValid) {
+    packages = packages.map((entry) => ({ ...entry, covered: false }));
+  }
+
   const toRun = packages.filter((entry) => !entry.covered).map((entry) => entry.directory);
   const defaultTimeout = toRun.includes("apps/server")
     ? SERVER_SUITE_TIMEOUT_SECONDS
     : DEFAULT_SUITE_TIMEOUT_SECONDS;
   return {
-    commit,
-    base: state.base,
+    commit: commitAfter,
+    base: stateAfter.base,
     recordValid,
     ...(invalidReason === undefined ? {} : { invalidReason }),
     packages,
@@ -761,13 +791,7 @@ export async function planSuites(
       toRun.length > 0
         ? ["run", "check:changed", ...toRun.flatMap((directory) => ["--suites", directory])]
         : [],
-    env: {
-      ...env,
-      CHECK_CHANGED_TIMEOUT: env.CHECK_CHANGED_TIMEOUT ?? defaultTimeout,
-      ...(state.leased !== undefined
-        ? { CHECK_CHANGED_SLOT_PRIORITY: env.CHECK_CHANGED_SLOT_PRIORITY ?? "1" }
-        : {}),
-    },
+    env: checkStepEnv(stateAfter, env, defaultTimeout),
   };
 }
 

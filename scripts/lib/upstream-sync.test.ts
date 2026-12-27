@@ -1382,14 +1382,20 @@ describe("upstream sync suites (AB#18874)", () => {
       ),
     ).toEqual(expected);
 
-    // Nested fixture RUN inside an open scripts block must not steal a pending server replay.
+    // Nested fixture inside an open scripts block emitting step headers, a cached server
+    // GROUP_LAUNCH, a fixture RUN, passing output, and a summary must neither grant coverage
+    // to the nested launch nor break coverage for the enclosing scripts test.
     const nestedInterference = [
       ...launches,
       "~/scripts$ VITE_CACHE_PATH= node '../scripts/lib/run-cached-test-group.ts' --allow-excluded './lib/demo.test.ts' -- --passWithNoTests",
       ` RUN  v5.1.1 ${worktree}/scripts`,
+      "> vp lint  pass  0.2s",
+      "> vp test (1 files)  pass  1.0s",
+      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/cached.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
       ` RUN  v5.1.1 /tmp/fixture/apps/server`,
       " ✓ src/cached.test.ts (1 test) 1ms",
       " Test Files  1 passed (1)",
+      "check:changed summary",
       " ✓ lib/demo.test.ts (1 test) 2ms",
       " Test Files  1 passed (1)",
       "",
@@ -1404,6 +1410,18 @@ describe("upstream sync suites (AB#18874)", () => {
       ],
       skipped: [],
     });
+  });
+
+  it("propagates unexpected filesystem errors during worktree canonicalization", () => {
+    const eacces = Object.assign(new Error("permission denied"), { code: "EACCES" });
+    const spy = vi.spyOn(NodeFS.realpathSync, "native").mockImplementation(() => {
+      throw eacces;
+    });
+    try {
+      expect(() => parseCheckTestCoverage("/restricted/worktree", "")).toThrow("permission denied");
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it("canonicalizes package directory aliases before deduplication and server timeout selection", async () => {
@@ -1607,6 +1625,30 @@ describe("upstream sync suites (AB#18874)", () => {
     expect(movedBase.recordValid).toBe(false);
     expect(movedBase.invalidReason).toMatch(/not current base/);
     expect(movedBase.toRun).toEqual(["apps/server"]);
+
+    // 3. Advancing HEAD during asynchronous package discovery also invalidates the 7a pass.
+    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
+    const movedDuringDiscovery = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: async () => {
+          commitFiles(
+            repo.sync,
+            { "apps/server/src/mid-discovery.ts": "export const y = 2;\n" },
+            "mid discovery",
+          );
+          return ["apps/server/src/a.test.ts"];
+        },
+      },
+    );
+    expect(movedDuringDiscovery.recordValid).toBe(false);
+    expect(movedDuringDiscovery.invalidReason).toMatch(
+      /HEAD .* moved past recorded step 7a commit/,
+    );
+    expect(movedDuringDiscovery.toRun).toEqual(["apps/server"]);
+    expect(movedDuringDiscovery.packages[0]?.covered).toBe(false);
   });
 
   it("skips spawning vp via the CLI when all requested packages are covered", () => {
@@ -1726,6 +1768,75 @@ describe("upstream sync suites (AB#18874)", () => {
       ran: ["apps/pkg"],
       exitCode: 7,
     });
+  });
+
+  it("flushes large (>100 KiB) piped CLI JSON summaries without truncation on both covered and uncovered paths", () => {
+    const markerDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-suites-large-"));
+    onTestFinished(() => NodeFS.rmSync(markerDir, { recursive: true, force: true }));
+    const vpCacheDir = NodePath.join(markerDir, "vp-cache");
+    const excludedFiles: Record<string, string> = {};
+    for (let index = 0; index < 2000; index += 1) {
+      excludedFiles[
+        `apps/pkg/integration/long-excluded-suite-name-${String(index).padStart(4, "0")}.test.ts`
+      ] = "export {};\n";
+    }
+    const repo = fixture({
+      seed: {
+        ".gitignore": "node_modules/\n",
+        "package.json": JSON.stringify({
+          name: "suites-large-fixture",
+          private: true,
+          scripts: { "check:changed": 'node -e ""' },
+        }),
+        "apps/pkg/package.json": JSON.stringify({
+          name: "@t3tools/pkg",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/pkg/vite.config.ts": 'export default { test: { include: ["src/**/*.test.ts"] } };\n',
+        "apps/pkg/src/ok.test.ts": "export {};\n",
+        ...excludedFiles,
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    const cli = NodePath.resolve(import.meta.dirname, "../upstream-sync.ts");
+    const baseEnv: NodeJS.ProcessEnv = { ...process.env, VITE_CACHE_PATH: vpCacheDir };
+    delete baseEnv.CHECK_CHANGED_TIMEOUT;
+    delete baseEnv.CHECK_CHANGED_SLOT_PRIORITY;
+
+    // 1. Covered-only path (>100 KiB JSON stdout piped directly).
+    passCheck(repo.sync, { passed: ["apps/pkg/src/ok.test.ts"], skipped: [] });
+    const coveredRun = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: baseEnv,
+    });
+    expect(coveredRun.status, coveredRun.stderr).toBe(0);
+    expect(Buffer.byteLength(coveredRun.stdout, "utf8")).toBeGreaterThan(100_000);
+    const coveredJson = JSON.parse(coveredRun.stdout.trim()) as {
+      readonly ran: ReadonlyArray<string>;
+      readonly packages: ReadonlyArray<{ readonly excluded: ReadonlyArray<string> }>;
+    };
+    expect(coveredJson.ran).toEqual([]);
+    expect(coveredJson.packages[0]?.excluded).toHaveLength(2000);
+
+    // 2. Uncovered path (>100 KiB JSON stdout after child suite finishes).
+    passCheck(repo.sync, { passed: [], skipped: [] });
+    const uncoveredRun = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: baseEnv,
+    });
+    expect(uncoveredRun.status, uncoveredRun.stderr).toBe(0);
+    const uncoveredLine = uncoveredRun.stdout.trim().split(/\r?\n/).at(-1)!;
+    expect(Buffer.byteLength(uncoveredLine, "utf8")).toBeGreaterThan(100_000);
+    const uncoveredJson = JSON.parse(uncoveredLine) as {
+      readonly ran: ReadonlyArray<string>;
+      readonly exitCode: number;
+      readonly packages: ReadonlyArray<{ readonly excluded: ReadonlyArray<string> }>;
+    };
+    expect(uncoveredJson.ran).toEqual(["apps/pkg"]);
+    expect(uncoveredJson.exitCode).toBe(0);
+    expect(uncoveredJson.packages[0]?.excluded).toHaveLength(2000);
   });
 
   it("discovers real Vitest package configs including root-config packages and server excludes", async () => {
