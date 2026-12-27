@@ -22,6 +22,7 @@ import {
   type McpAppReference,
 } from "@t3tools/shared/mcpApp";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
+import { stringifyJsonSafe } from "./TurnItemPayloadColumns.ts";
 import {
   commandIndicatesFailure,
   compactDynamicToolOutput,
@@ -81,7 +82,10 @@ function summarizeDynamicValue(value: unknown): unknown {
     if (typeof value === "string" && value.length > MAX_DYNAMIC_VALUE_BYTES) {
       serialized = value;
     } else {
-      const json = JSON.stringify(value) ?? String(value);
+      const json =
+        typeof value === "object" && value !== null
+          ? stringifyJsonSafe(value)
+          : (JSON.stringify(value) ?? String(value));
       if (Buffer.byteLength(json, "utf8") <= MAX_DYNAMIC_VALUE_BYTES) {
         return value;
       }
@@ -242,7 +246,10 @@ function boundDynamicValue(value: unknown): unknown {
   if (typeof value === "string") return truncateDetail(value, MAX_ON_DEMAND_BYTES);
   let json: string;
   try {
-    json = JSON.stringify(value) ?? String(value);
+    json =
+      typeof value === "object" && value !== null
+        ? stringifyJsonSafe(value)
+        : (JSON.stringify(value) ?? String(value));
   } catch {
     return "Unserializable tool value";
   }

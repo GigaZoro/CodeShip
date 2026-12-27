@@ -1,6 +1,7 @@
 import { failureRetention } from "../failures/ledger.ts";
 import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
+  OrchestrationV2AppThreadJson,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2TurnItem,
   OrchestrationV2TurnItemJson,
@@ -26,6 +27,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import {
   hydrateTurnItemPayloadObject,
+  stringifyJsonSafe,
   stripTurnItemPayloadColumns,
   type TurnItemPayloadColumnRow,
 } from "./TurnItemPayloadColumns.ts";
@@ -186,32 +188,52 @@ function takeNextBoundedBatch<T extends { readonly payloadBytes: number }>(
   return { batch, remaining: candidates.slice(index) };
 }
 
-// Slices only the next prospective batch (1..IMAGE_STRIP_BATCH_SIZE) from window estimates so
-// dense batches re-measure only their next slice in linear O(N) time instead of rescanning all remaining rows.
-function takeProspectivePrefix<K>(
-  candidates: ReadonlyArray<CandidateEstimate<K>>,
-  maxCount: number,
-  maxBytes: number,
-): {
-  readonly prospective: Array<CandidateEstimate<K>>;
-  readonly tail: Array<CandidateEstimate<K>>;
-} {
-  const prospective: Array<CandidateEstimate<K>> = [];
-  let currentBytes = 0;
-  let index = 0;
-  for (; index < candidates.length; index += 1) {
-    const candidate = candidates[index]!;
-    const estimated = candidate.estimatedBytes ?? 0;
-    if (
-      prospective.length > 0 &&
-      (prospective.length >= maxCount || currentBytes + estimated > maxBytes)
-    ) {
-      break;
-    }
-    prospective.push(candidate);
-    currentBytes += estimated;
+// Indexed cursor over a scan window's candidates: advances in O(1) without copying unconsumed
+// suffixes and keeps snapshot-deferred overflow rows ahead of the unconsumed tail.
+class CandidateCursor<K> {
+  private readonly items: ReadonlyArray<CandidateEstimate<K>>;
+  private offset = 0;
+  private readonly deferred: Array<CandidateEstimate<K>> = [];
+
+  constructor(items: ReadonlyArray<CandidateEstimate<K>>) {
+    this.items = items;
   }
-  return { prospective, tail: candidates.slice(index) };
+
+  get hasMore(): boolean {
+    return this.deferred.length > 0 || this.offset < this.items.length;
+  }
+
+  takeProspective(maxCount: number, maxBytes: number): Array<CandidateEstimate<K>> {
+    const prospective: Array<CandidateEstimate<K>> = [];
+    let currentBytes = 0;
+    while (this.hasMore) {
+      const next =
+        this.deferred.length > 0
+          ? this.deferred[this.deferred.length - 1]!
+          : this.items[this.offset]!;
+      const estimated = next.estimatedBytes ?? 0;
+      if (
+        prospective.length > 0 &&
+        (prospective.length >= maxCount || currentBytes + estimated > maxBytes)
+      ) {
+        break;
+      }
+      if (this.deferred.length > 0) {
+        this.deferred.pop();
+      } else {
+        this.offset += 1;
+      }
+      prospective.push(next);
+      currentBytes += estimated;
+    }
+    return prospective;
+  }
+
+  pushDeferred(entries: ReadonlyArray<CandidateEstimate<K>>): void {
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+      this.deferred.push(entries[index]!);
+    }
+  }
 }
 // Nothing visible changes and a resume from before the pass gets a snapshot, so a day is enough.
 const COLD_HISTORY_IDLE_DAYS = 1;
@@ -342,21 +364,66 @@ type MetadataRow = {
 const TurnItemPayload = Schema.fromJsonString(OrchestrationV2TurnItemJson);
 const decodeTurnItemPayload = Schema.decodeUnknownEffect(TurnItemPayload);
 const decodeTurnItemUnknown = Schema.decodeUnknownEffect(OrchestrationV2TurnItemJson);
-const encodeTurnItemPayload = Schema.encodeEffect(TurnItemPayload);
+const encodeTurnItemUnknown = Schema.encodeEffect(OrchestrationV2TurnItemJson);
+const decodeThreadJsonOption = Schema.decodeUnknownOption(OrchestrationV2AppThreadJson);
+const encodeThreadJsonObject = Schema.encodeSync(OrchestrationV2AppThreadJson);
 
-// Untraced: runs once per candidate event. Undefined when unreadable, json: null when unchanged.
+function parseJsonObjectSafe(payloadJson: string): Record<string, unknown> | null {
+  try {
+    const parsed = JSON.parse(payloadJson) as unknown;
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+    return parsed as Record<string, unknown>;
+  } catch {
+    return null;
+  }
+}
+
+function tryStringifyJsonSafe(value: unknown): string | null {
+  try {
+    return stringifyJsonSafe(value);
+  } catch {
+    return null;
+  }
+}
+
+function tryStripTurnItemPayloadColumns(payload: Record<string, unknown>): string | null {
+  try {
+    return stripTurnItemPayloadColumns(payload);
+  } catch {
+    return null;
+  }
+}
+
+// Depth-safe JSON serialization via explicit-stack stringifyJsonSafe; returns null when unencodable.
+const encodeTurnItemPayloadSafe = Effect.fnUntraced(function* (item: OrchestrationV2TurnItem) {
+  const encoded = yield* Effect.result(encodeTurnItemUnknown(item));
+  if (Result.isFailure(encoded)) return null;
+  return tryStringifyJsonSafe(encoded.success);
+});
+
+const encodeStrippedProjectionPayloadSafe = Effect.fnUntraced(function* (
+  item: OrchestrationV2TurnItem,
+) {
+  const encoded = yield* Effect.result(encodeTurnItemUnknown(item));
+  if (Result.isFailure(encoded)) return null;
+  return tryStripTurnItemPayloadColumns(encoded.success as Record<string, unknown>);
+});
+
+// Untraced: runs once per candidate event. Undefined when unreadable/unencodable, json: null when unchanged.
 const strippedEventPayload = Effect.fnUntraced(function* (payloadJson: string) {
   const decoded = yield* Effect.result(decodeTurnItemPayload(payloadJson));
   if (Result.isFailure(decoded)) return undefined;
   const stripped = stripUnservedToolOutputImageBytes(decoded.success);
   if (stripped === decoded.success) return { itemId: decoded.success.id, json: null };
+  const json = yield* encodeTurnItemPayloadSafe(stripped);
+  if (json === null) return undefined;
   return {
     itemId: decoded.success.id,
-    json: yield* encodeTurnItemPayload(stripped),
+    json,
   };
 });
 
-// Untraced: runs once per candidate projection row. Undefined when unreadable, null when unchanged.
+// Untraced: runs once per candidate projection row. Undefined when unreadable/unencodable, null when unchanged.
 const strippedProjectionRow = Effect.fnUntraced(function* (row: TurnItemPayloadColumnRow) {
   const hydrated = hydrateTurnItemPayloadObject(row);
   if (hydrated === null) return undefined;
@@ -364,10 +431,157 @@ const strippedProjectionRow = Effect.fnUntraced(function* (row: TurnItemPayloadC
   if (Result.isFailure(decoded)) return undefined;
   const stripped = stripUnservedToolOutputImageBytes(decoded.success);
   if (stripped === decoded.success) return null;
-  const encoded = yield* encodeTurnItemPayload(stripped);
-  const stored = stripTurnItemPayloadColumns(encoded);
+  const stored = yield* encodeStrippedProjectionPayloadSafe(stripped);
+  if (stored === null) return undefined;
   return stored === row.payload_json ? null : stored;
 });
+
+type DecodedPromptRef =
+  | { readonly kind: "ok"; readonly promptSequence: number | null }
+  | { readonly kind: "unreadable" };
+
+function extractPromptSequenceFromRawJson(payloadJson: string): DecodedPromptRef {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadJson);
+  } catch {
+    return { kind: "unreadable" };
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return { kind: "unreadable" };
+  }
+  const value = (parsed as { readonly promptSequence?: unknown }).promptSequence;
+  if (value === undefined || value === null) {
+    return { kind: "ok", promptSequence: null };
+  }
+  if (typeof value === "number" && Number.isInteger(value)) {
+    return { kind: "ok", promptSequence: value };
+  }
+  return { kind: "unreadable" };
+}
+
+function isThreadPayloadRedacted(payloadJson: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadJson);
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+  const record = parsed as Record<string, unknown>;
+  return (
+    record.title === DELETED_THREAD_TITLE &&
+    !("guestShare" in record && record.guestShare !== undefined && record.guestShare !== null)
+  );
+}
+
+function redactThreadPayloadJson(payloadJson: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadJson);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const source = parsed as Record<string, unknown>;
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (key === "guestShare") continue;
+    next[key] = key === "title" ? DELETED_THREAD_TITLE : value;
+  }
+  next.title = DELETED_THREAD_TITLE;
+  try {
+    return stringifyJsonSafe(next);
+  } catch {
+    return null;
+  }
+}
+
+interface ThreadTombstoneColumns {
+  readonly thread_id: string;
+  readonly project_id: string;
+  readonly default_provider: string;
+  readonly runtime_mode: string;
+  readonly interaction_mode: string;
+  readonly active_provider_thread_id: string | null;
+  readonly created_at: string;
+  readonly updated_at: string;
+  readonly archived_at: string | null;
+  readonly deleted_at: string | null;
+}
+
+function buildMinimalDeletedThreadTombstone(row: ThreadTombstoneColumns): string | null {
+  if (row.deleted_at === null) return null;
+  const decoded = decodeThreadJsonOption({
+    createdBy: "user",
+    creationSource: "web",
+    id: row.thread_id,
+    projectId: row.project_id,
+    title: DELETED_THREAD_TITLE,
+    providerInstanceId: row.default_provider,
+    modelSelection: {
+      instanceId: row.default_provider,
+      model: "deleted",
+    },
+    runtimeMode: row.runtime_mode,
+    interactionMode: row.interaction_mode,
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: row.active_provider_thread_id,
+    lineage: {
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId: row.thread_id,
+    },
+    forkedFrom: null,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    archivedAt: row.archived_at,
+    deletedAt: row.deleted_at,
+  });
+  if (Option.isNone(decoded)) return null;
+  try {
+    return stringifyJsonSafe(encodeThreadJsonObject(decoded.value));
+  } catch {
+    return null;
+  }
+}
+
+function isFailedOutboxPayloadRedacted(payloadJson: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadJson);
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+  const record = parsed as Record<string, unknown>;
+  if (typeof record.title === "string" && record.title !== DELETED_THREAD_TITLE) return false;
+  if ("feedback" in record && record.feedback !== undefined) return false;
+  if ("answers" in record && record.answers !== undefined) return false;
+  return true;
+}
+
+function redactFailedOutboxPayloadJson(payloadJson: string): string | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payloadJson);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const source = parsed as Record<string, unknown>;
+  const next: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (key === "feedback" || key === "answers") continue;
+    next[key] = key === "title" && typeof value === "string" ? DELETED_THREAD_TITLE : value;
+  }
+  try {
+    return stringifyJsonSafe(next);
+  } catch {
+    return null;
+  }
+}
 
 // Conservative RFC 8259 candidate filter: accepts whitespace before `:`, JSON `\u` escapes,
 // oversized MCP App results (>256 KiB), and deep/malformed rows; JS stripping decides authority.
@@ -381,197 +595,213 @@ const hasDynamicToolEventCandidateSql = (alias?: string) => {
   return `((${column} LIKE '%"dynamic_tool"%' OR ${column} LIKE '%\\u%' OR NOT json_valid(${column})) AND ${hasRawImageBodyCandidateSql(alias)})`;
 };
 
-// Shared short-snapshot bounded readers: re-measure only the next prospective slice via lightweight
-// `octet_length(payload_json)` (no repeated `LIKE`/`json_valid`) and fetch payloads inside one snapshot.
-const fetchNextBoundedProjectionBatchByRowIds = Effect.fnUntraced(function* (
+// Shared short-snapshot bounded reader: re-measures only the next prospective slice via
+// `octet_length(payload_json)` inside a read-only snapshot and fetches rows under `maxBatchBytes`.
+const fetchNextBoundedBatch = <K, Row>(
   sql: SqlClient.SqlClient,
-  candidates: ReadonlyArray<CandidateEstimate<number>>,
+  cursor: CandidateCursor<K>,
   maxBatchBytes: number,
-) {
-  if (candidates.length === 0) {
-    return {
-      rows: [] as ReadonlyArray<IndexedTurnItemPayloadRow>,
-      remaining: [] as Array<CandidateEstimate<number>>,
-    };
-  }
-  const { prospective, tail } = takeProspectivePrefix(
-    candidates,
-    IMAGE_STRIP_BATCH_SIZE,
-    maxBatchBytes,
-  );
-  const prospectiveRowIds = prospective.map((entry) => entry.key);
-  return yield* sql
+  querySizes: (
+    keys: ReadonlyArray<K>,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly key: K; readonly payloadBytes: number }>,
+    SqlError.SqlError
+  >,
+  queryRows: (keys: ReadonlyArray<K>) => Effect.Effect<ReadonlyArray<Row>, SqlError.SqlError>,
+): Effect.Effect<ReadonlyArray<Row>, SqlError.SqlError> => {
+  if (!cursor.hasMore) return Effect.succeed([]);
+  const prospective = cursor.takeProspective(IMAGE_STRIP_BATCH_SIZE, maxBatchBytes);
+  const prospectiveKeys = prospective.map((entry) => entry.key);
+  return sql
     .withTransaction(
       Effect.gen(function* () {
-        const sizes = yield* sql<{
-          readonly row_id: number;
-          readonly payload_bytes: number;
-        }>`
-          SELECT rowid AS row_id, octet_length(payload_json) AS payload_bytes
-          FROM orchestration_v2_projection_turn_items
-          WHERE rowid IN ${sql.in(prospectiveRowIds)}
-            AND type = 'dynamic_tool'
-          ORDER BY rowid ASC
-        `;
+        const sizes = yield* querySizes(prospectiveKeys);
         if (sizes.length === 0) {
           return {
-            rows: [] as ReadonlyArray<IndexedTurnItemPayloadRow>,
-            remaining: tail,
+            rows: [] as ReadonlyArray<Row>,
+            deferred: [] as ReadonlyArray<CandidateEstimate<K>>,
           };
         }
         const { batch, remaining: deferred } = takeNextBoundedBatch(
-          sizes.map((row) => ({ key: row.row_id, payloadBytes: row.payload_bytes })),
+          sizes,
           IMAGE_STRIP_BATCH_SIZE,
           maxBatchBytes,
         );
-        const rows = yield* sql<IndexedTurnItemPayloadRow>`
-          SELECT
-            rowid AS row_id,
-            ${sql.literal(TURN_ITEM_PAYLOAD_COLUMN_SELECT)}
-          FROM orchestration_v2_projection_turn_items
-          WHERE rowid IN ${sql.in(batch.map((entry) => entry.key))}
-          ORDER BY rowid ASC
-        `;
+        const rows = yield* queryRows(batch.map((entry) => entry.key));
         return {
           rows,
-          remaining: [
-            ...deferred.map((entry) => ({ key: entry.key, estimatedBytes: entry.payloadBytes })),
-            ...tail,
-          ],
+          deferred: deferred.map((entry) => ({
+            key: entry.key,
+            estimatedBytes: entry.payloadBytes,
+          })),
         };
       }),
     )
-    .pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-});
+    .pipe(
+      NodeSqliteClient.readOnly,
+      NodeSqliteClient.inBackground,
+      Effect.map(({ rows, deferred }) => {
+        if (deferred.length > 0) cursor.pushDeferred(deferred);
+        return rows;
+      }),
+    );
+};
 
-const fetchNextBoundedProjectionBatchByIds = Effect.fnUntraced(function* (
-  sql: SqlClient.SqlClient,
-  candidates: ReadonlyArray<CandidateEstimate<string>>,
+// In-transaction variant for callers already holding a transaction (no nested readOnly wrapper).
+const fetchNextBoundedBatchInTransaction = <K, Row>(
+  cursor: CandidateCursor<K>,
   maxBatchBytes: number,
-) {
-  if (candidates.length === 0) {
-    return {
-      rows: [] as ReadonlyArray<IndexedTurnItemPayloadRow>,
-      remaining: [] as Array<CandidateEstimate<string>>,
-    };
-  }
-  const { prospective, tail } = takeProspectivePrefix(
-    candidates,
-    IMAGE_STRIP_BATCH_SIZE,
-    maxBatchBytes,
-  );
-  const prospectiveIds = prospective.map((entry) => entry.key);
-  return yield* sql
-    .withTransaction(
-      Effect.gen(function* () {
-        const sizes = yield* sql<{
-          readonly turn_item_id: string;
-          readonly payload_bytes: number;
-        }>`
-          SELECT turn_item_id, octet_length(payload_json) AS payload_bytes
-          FROM orchestration_v2_projection_turn_items
-          WHERE turn_item_id IN ${sql.in(prospectiveIds)}
-            AND type = 'dynamic_tool'
-          ORDER BY rowid ASC
-        `;
-        if (sizes.length === 0) {
-          return {
-            rows: [] as ReadonlyArray<IndexedTurnItemPayloadRow>,
-            remaining: tail,
-          };
-        }
-        const { batch, remaining: deferred } = takeNextBoundedBatch(
-          sizes.map((row) => ({ key: row.turn_item_id, payloadBytes: row.payload_bytes })),
-          IMAGE_STRIP_BATCH_SIZE,
-          maxBatchBytes,
-        );
-        const rows = yield* sql<IndexedTurnItemPayloadRow>`
-          SELECT
-            rowid AS row_id,
-            ${sql.literal(TURN_ITEM_PAYLOAD_COLUMN_SELECT)}
-          FROM orchestration_v2_projection_turn_items
-          WHERE turn_item_id IN ${sql.in(batch.map((entry) => entry.key))}
-          ORDER BY rowid ASC
-        `;
-        return {
-          rows,
-          remaining: [
-            ...deferred.map((entry) => ({ key: entry.key, estimatedBytes: entry.payloadBytes })),
-            ...tail,
-          ],
-        };
-      }),
-    )
-    .pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-});
+  querySizes: (
+    keys: ReadonlyArray<K>,
+  ) => Effect.Effect<
+    ReadonlyArray<{ readonly key: K; readonly payloadBytes: number }>,
+    SqlError.SqlError
+  >,
+  queryRows: (keys: ReadonlyArray<K>) => Effect.Effect<ReadonlyArray<Row>, SqlError.SqlError>,
+): Effect.Effect<ReadonlyArray<Row>, SqlError.SqlError> => {
+  if (!cursor.hasMore) return Effect.succeed([]);
+  const prospective = cursor.takeProspective(IMAGE_STRIP_BATCH_SIZE, maxBatchBytes);
+  const prospectiveKeys = prospective.map((entry) => entry.key);
+  return Effect.gen(function* () {
+    const sizes = yield* querySizes(prospectiveKeys);
+    if (sizes.length === 0) return [] as ReadonlyArray<Row>;
+    const { batch, remaining: deferred } = takeNextBoundedBatch(
+      sizes,
+      IMAGE_STRIP_BATCH_SIZE,
+      maxBatchBytes,
+    );
+    const rows = yield* queryRows(batch.map((entry) => entry.key));
+    if (deferred.length > 0) {
+      cursor.pushDeferred(
+        deferred.map((entry) => ({ key: entry.key, estimatedBytes: entry.payloadBytes })),
+      );
+    }
+    return rows;
+  });
+};
 
-const fetchNextBoundedEventBatchBySequences = Effect.fnUntraced(function* (
+const fetchNextBoundedProjectionBatchByRowIds = (
   sql: SqlClient.SqlClient,
-  candidates: ReadonlyArray<CandidateEstimate<number>>,
+  cursor: CandidateCursor<number>,
   maxBatchBytes: number,
-) {
-  if (candidates.length === 0) {
-    return {
-      rows: [] as ReadonlyArray<{ readonly sequence: number; readonly payload_json: string }>,
-      remaining: [] as Array<CandidateEstimate<number>>,
-    };
-  }
-  const { prospective, tail } = takeProspectivePrefix(
-    candidates,
-    IMAGE_STRIP_BATCH_SIZE,
+) =>
+  fetchNextBoundedBatch<number, IndexedTurnItemPayloadRow>(
+    sql,
+    cursor,
     maxBatchBytes,
+    (keys) =>
+      sql<{ readonly row_id: number; readonly payload_bytes: number }>`
+        SELECT rowid AS row_id, octet_length(payload_json) AS payload_bytes
+        FROM orchestration_v2_projection_turn_items
+        WHERE rowid IN ${sql.in(keys)}
+          AND type = 'dynamic_tool'
+        ORDER BY rowid ASC
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({ key: row.row_id, payloadBytes: row.payload_bytes })),
+        ),
+      ),
+    (keys) => sql<IndexedTurnItemPayloadRow>`
+      SELECT
+        rowid AS row_id,
+        ${sql.literal(TURN_ITEM_PAYLOAD_COLUMN_SELECT)}
+      FROM orchestration_v2_projection_turn_items
+      WHERE rowid IN ${sql.in(keys)}
+      ORDER BY rowid ASC
+    `,
   );
-  const prospectiveSequences = prospective.map((entry) => entry.key);
-  return yield* sql
-    .withTransaction(
-      Effect.gen(function* () {
-        const sizes = yield* sql<{
-          readonly sequence: number;
-          readonly payload_bytes: number;
-        }>`
-          SELECT sequence, octet_length(payload_json) AS payload_bytes
-          FROM orchestration_events
-          WHERE sequence IN ${sql.in(prospectiveSequences)}
-            AND application_event_version = 2
-            AND event_type = 'turn-item.updated'
-          ORDER BY sequence ASC
-        `;
-        if (sizes.length === 0) {
-          return {
-            rows: [] as ReadonlyArray<{
-              readonly sequence: number;
-              readonly payload_json: string;
-            }>,
-            remaining: tail,
-          };
-        }
-        const { batch, remaining: deferred } = takeNextBoundedBatch(
-          sizes.map((row) => ({ key: row.sequence, payloadBytes: row.payload_bytes })),
-          IMAGE_STRIP_BATCH_SIZE,
-          maxBatchBytes,
-        );
-        const rows = yield* sql<{
-          readonly sequence: number;
-          readonly payload_json: string;
-        }>`
-          SELECT sequence, payload_json
-          FROM orchestration_events
-          WHERE sequence IN ${sql.in(batch.map((entry) => entry.key))}
-            AND application_event_version = 2
-            AND event_type = 'turn-item.updated'
-          ORDER BY sequence ASC
-        `;
-        return {
-          rows,
-          remaining: [
-            ...deferred.map((entry) => ({ key: entry.key, estimatedBytes: entry.payloadBytes })),
-            ...tail,
-          ],
-        };
-      }),
-    )
-    .pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-});
+
+const fetchNextBoundedProjectionBatchByIds = (
+  sql: SqlClient.SqlClient,
+  cursor: CandidateCursor<string>,
+  maxBatchBytes: number,
+) =>
+  fetchNextBoundedBatch<string, IndexedTurnItemPayloadRow>(
+    sql,
+    cursor,
+    maxBatchBytes,
+    (keys) =>
+      sql<{ readonly turn_item_id: string; readonly payload_bytes: number }>`
+        SELECT turn_item_id, octet_length(payload_json) AS payload_bytes
+        FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id IN ${sql.in(keys)}
+          AND type = 'dynamic_tool'
+        ORDER BY rowid ASC
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({ key: row.turn_item_id, payloadBytes: row.payload_bytes })),
+        ),
+      ),
+    (keys) => sql<IndexedTurnItemPayloadRow>`
+      SELECT
+        rowid AS row_id,
+        ${sql.literal(TURN_ITEM_PAYLOAD_COLUMN_SELECT)}
+      FROM orchestration_v2_projection_turn_items
+      WHERE turn_item_id IN ${sql.in(keys)}
+      ORDER BY rowid ASC
+    `,
+  );
+
+const fetchNextBoundedEventBatchBySequences = (
+  sql: SqlClient.SqlClient,
+  cursor: CandidateCursor<number>,
+  maxBatchBytes: number,
+) =>
+  fetchNextBoundedBatch<number, { readonly sequence: number; readonly payload_json: string }>(
+    sql,
+    cursor,
+    maxBatchBytes,
+    (keys) =>
+      sql<{ readonly sequence: number; readonly payload_bytes: number }>`
+        SELECT sequence, octet_length(payload_json) AS payload_bytes
+        FROM orchestration_events
+        WHERE sequence IN ${sql.in(keys)}
+          AND application_event_version = 2
+          AND event_type = 'turn-item.updated'
+        ORDER BY sequence ASC
+      `.pipe(
+        Effect.map((rows) =>
+          rows.map((row) => ({ key: row.sequence, payloadBytes: row.payload_bytes })),
+        ),
+      ),
+    (keys) => sql<{ readonly sequence: number; readonly payload_json: string }>`
+      SELECT sequence, payload_json
+      FROM orchestration_events
+      WHERE sequence IN ${sql.in(keys)}
+        AND application_event_version = 2
+        AND event_type = 'turn-item.updated'
+      ORDER BY sequence ASC
+    `,
+  );
+
+const fetchNextBoundedAnyEventBatchBySequences = (
+  sql: SqlClient.SqlClient,
+  cursor: CandidateCursor<number>,
+  maxBatchBytes: number,
+  inTransaction: boolean,
+) => {
+  const querySizes = (keys: ReadonlyArray<number>) =>
+    sql<{ readonly sequence: number; readonly payload_bytes: number }>`
+      SELECT sequence, octet_length(payload_json) AS payload_bytes
+      FROM orchestration_events
+      WHERE sequence IN ${sql.in(keys)}
+      ORDER BY sequence ASC
+    `.pipe(
+      Effect.map((rows) =>
+        rows.map((row) => ({ key: row.sequence, payloadBytes: row.payload_bytes })),
+      ),
+    );
+  const queryRows = (keys: ReadonlyArray<number>) =>
+    sql<{ readonly sequence: number; readonly payload_json: string }>`
+      SELECT sequence, payload_json
+      FROM orchestration_events
+      WHERE sequence IN ${sql.in(keys)}
+      ORDER BY sequence ASC
+    `;
+  return inTransaction
+    ? fetchNextBoundedBatchInTransaction(cursor, maxBatchBytes, querySizes, queryRows)
+    : fetchNextBoundedBatch(sql, cursor, maxBatchBytes, querySizes, queryRows);
+};
 
 /**
  * Read-only measurement of recoverable unserved tool-output image bytes across both
@@ -630,14 +860,15 @@ export const measureUnstrippedToolOutputImageBytes = Effect.gen(function* () {
     `;
     const last = rows.at(-1);
     if (last === undefined) break;
-    let remaining: ReadonlyArray<CandidateEstimate<number>> = rows
-      .filter((row) => row.candidate === 1)
-      .map((row) => ({ key: row.row_id, estimatedBytes: row.payload_bytes }));
-    while (remaining.length > 0) {
-      const next = yield* fetchNextBoundedProjectionBatchByRowIds(sql, remaining, maxBatchBytes);
-      remaining = next.remaining;
-      if (next.rows.length === 0) continue;
-      for (const row of next.rows) {
+    const cursor = new CandidateCursor<number>(
+      rows
+        .filter((row) => row.candidate === 1)
+        .map((row) => ({ key: row.row_id, estimatedBytes: row.payload_bytes })),
+    );
+    while (cursor.hasMore) {
+      const batch = yield* fetchNextBoundedProjectionBatchByRowIds(sql, cursor, maxBatchBytes);
+      if (batch.length === 0) continue;
+      for (const row of batch) {
         const stripped = yield* strippedProjectionRow(row);
         if (stripped !== undefined && stripped !== null) {
           recoverableBytes += Math.max(
@@ -682,14 +913,15 @@ export const measureUnstrippedToolOutputImageBytes = Effect.gen(function* () {
     `;
     const last = rows.at(-1);
     if (last === undefined) break;
-    let remaining: ReadonlyArray<CandidateEstimate<number>> = rows
-      .filter((row) => row.candidate === 1)
-      .map((row) => ({ key: row.sequence, estimatedBytes: row.payload_bytes }));
-    while (remaining.length > 0) {
-      const next = yield* fetchNextBoundedEventBatchBySequences(sql, remaining, maxBatchBytes);
-      remaining = next.remaining;
-      if (next.rows.length === 0) continue;
-      for (const event of next.rows) {
+    const cursor = new CandidateCursor<number>(
+      rows
+        .filter((row) => row.candidate === 1)
+        .map((row) => ({ key: row.sequence, estimatedBytes: row.payload_bytes })),
+    );
+    while (cursor.hasMore) {
+      const batch = yield* fetchNextBoundedEventBatchBySequences(sql, cursor, maxBatchBytes);
+      if (batch.length === 0) continue;
+      for (const event of batch) {
         const stripped = yield* strippedEventPayload(event.payload_json);
         if (stripped !== undefined && stripped.json !== null) {
           recoverableBytes += Math.max(
@@ -745,101 +977,325 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               AND last_sequence >= ${minRowId}
           `.pipe(Effect.asVoid);
 
-    const findMinImageStripItemRowIdForEvents = Effect.fnUntraced(function* (
-      sequences: ReadonlyArray<number>,
-      maxBatchBytes: number,
-    ) {
-      if (sequences.length === 0) return null;
-      const [cursorRow] = yield* sql<{ readonly last_sequence: number }>`
-        SELECT last_sequence
-        FROM orchestration_v2_projection_metadata
-        WHERE projection_name = ${TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}
-      `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-      const savedCursor = cursorRow?.last_sequence;
-      if (savedCursor === undefined || savedCursor <= 0) return null;
+    // Pass-scoped rewind coordinator: caches saved cursor, verified-clean projection rowids,
+    // and exhausted thread-level fallback scans so multi-page event pruning stays O(N).
+    const makeRewindCoordinator = (maxBatchBytes: number) => {
+      let loadedCursor = false;
+      let savedCursor: number | null = null;
+      const checkedCleanRowIds = new Set<number>();
+      const scannedFallbackThreads = new Set<string>();
 
-      const candidates = yield* sql<{
-        readonly row_id: number;
-        readonly payload_bytes: number;
-      }>`
-        SELECT DISTINCT row_id, payload_bytes
-        FROM (
-          SELECT p.rowid AS row_id, octet_length(p.payload_json) AS payload_bytes
+      const loadSavedCursor = Effect.fnUntraced(function* () {
+        if (!loadedCursor) {
+          const [cursorRow] = yield* sql<{ readonly last_sequence: number }>`
+            SELECT last_sequence
+            FROM orchestration_v2_projection_metadata
+            WHERE projection_name = ${TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}
+          `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+          savedCursor = cursorRow?.last_sequence ?? null;
+          loadedCursor = true;
+        }
+        return savedCursor !== null && savedCursor > 0 ? savedCursor : null;
+      });
+
+      // Confirm actual strippable image content via JS before durably rewinding the cursor so
+      // clean rows with unrelated matching keys never trigger false rewinds; cache clean rowids.
+      const findFirstStrippableRowId = Effect.fnUntraced(function* (
+        candidates: ReadonlyArray<CandidateEstimate<number>>,
+      ) {
+        const filtered = candidates.filter((entry) => !checkedCleanRowIds.has(entry.key));
+        if (filtered.length === 0) return null;
+        const cursor = new CandidateCursor<number>(filtered);
+        while (cursor.hasMore) {
+          const batch = yield* fetchNextBoundedProjectionBatchByRowIds(sql, cursor, maxBatchBytes);
+          if (batch.length === 0) continue;
+          for (const row of batch) {
+            const stripped = yield* strippedProjectionRow(row);
+            if (stripped !== undefined && stripped !== null) {
+              return row.row_id;
+            }
+            if (stripped === null) {
+              checkedCleanRowIds.add(row.row_id);
+            }
+          }
+        }
+        return null;
+      });
+
+      const findMinRowIdForEvents = Effect.fnUntraced(function* (sequences: ReadonlyArray<number>) {
+        if (sequences.length === 0) return null;
+        const initialCursor = yield* loadSavedCursor();
+        if (initialCursor === null) return null;
+
+        let bestRowId: number | null = null;
+        let limitRowId = initialCursor;
+
+        // 1. SQLite-valid events with text $.id join directly on the turn_item_id primary key.
+        const validCandidates = yield* sql<{
+          readonly row_id: number;
+          readonly payload_bytes: number;
+        }>`
+          SELECT DISTINCT p.rowid AS row_id, octet_length(p.payload_json) AS payload_bytes
           FROM orchestration_events AS e
           JOIN orchestration_v2_projection_turn_items AS p
             ON p.turn_item_id = CASE
-              WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.id')
+              WHEN json_valid(e.payload_json) AND json_type(e.payload_json, '$.id') = 'text'
+              THEN json_extract(e.payload_json, '$.id')
             END
           WHERE e.sequence IN ${sql.in(sequences)}
             AND e.application_event_version = 2
             AND e.event_type = 'turn-item.updated'
             AND json_valid(e.payload_json)
-            AND p.rowid <= ${savedCursor}
+            AND json_type(e.payload_json, '$.id') = 'text'
+            AND p.rowid <= ${limitRowId}
             AND p.type = 'dynamic_tool'
             AND ${sql.literal(hasRawImageBodyCandidateSql("p"))}
-          UNION ALL
-          SELECT p.rowid AS row_id, octet_length(p.payload_json) AS payload_bytes
-          FROM orchestration_events AS e
-          JOIN orchestration_v2_projection_turn_items AS p
-            ON p.thread_id = e.stream_id
-          WHERE e.sequence IN ${sql.in(sequences)}
-            AND e.application_event_version = 2
-            AND e.event_type = 'turn-item.updated'
-            AND NOT json_valid(e.payload_json)
-            AND p.rowid <= ${savedCursor}
-            AND p.type = 'dynamic_tool'
-            AND ${sql.literal(hasRawImageBodyCandidateSql("p"))}
-        )
-        ORDER BY row_id ASC
-      `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-      if (candidates.length === 0) return null;
+          ORDER BY p.rowid ASC
+        `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
 
-      let remaining: ReadonlyArray<CandidateEstimate<number>> = candidates.map((entry) => ({
-        key: entry.row_id,
-        estimatedBytes: entry.payload_bytes,
-      }));
-      // Confirm actual strippable image content via JS before durably rewinding the cursor so
-      // clean rows with unrelated matching keys (e.g. metadata.data) never trigger false rewinds.
-      while (remaining.length > 0) {
-        const next = yield* fetchNextBoundedProjectionBatchByRowIds(sql, remaining, maxBatchBytes);
-        remaining = next.remaining;
-        if (next.rows.length === 0) continue;
-        for (const row of next.rows) {
-          const stripped = yield* strippedProjectionRow(row);
-          if (stripped !== undefined && stripped !== null) {
-            return row.row_id;
+        if (validCandidates.length > 0) {
+          const hit = yield* findFirstStrippableRowId(
+            validCandidates.map((entry) => ({
+              key: entry.row_id,
+              estimatedBytes: entry.payload_bytes,
+            })),
+          );
+          if (hit !== null) {
+            bestRowId = hit;
+            limitRowId = hit - 1;
           }
         }
+
+        // 2. Decode SQLite-unreadable events once in bounded batches to recover text $.id;
+        // only genuinely unparseable events without a text id fall back to a paged thread scan.
+        if (limitRowId > 0) {
+          const unparsedEvents = yield* sql<{
+            readonly sequence: number;
+            readonly stream_id: string;
+            readonly payload_bytes: number;
+          }>`
+            SELECT sequence, stream_id, octet_length(payload_json) AS payload_bytes
+            FROM orchestration_events
+            WHERE sequence IN ${sql.in(sequences)}
+              AND application_event_version = 2
+              AND event_type = 'turn-item.updated'
+              AND NOT json_valid(payload_json)
+            ORDER BY sequence ASC
+          `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+
+          if (unparsedEvents.length > 0) {
+            const streamBySeq = new Map(
+              unparsedEvents.map((row) => [row.sequence, row.stream_id] as const),
+            );
+            const decodedItemIds = new Set<string>();
+            const fallbackThreads = new Set<string>();
+            const eventCursor = new CandidateCursor<number>(
+              unparsedEvents.map((row) => ({
+                key: row.sequence,
+                estimatedBytes: row.payload_bytes,
+              })),
+            );
+            while (eventCursor.hasMore) {
+              const eventBatch = yield* fetchNextBoundedEventBatchBySequences(
+                sql,
+                eventCursor,
+                maxBatchBytes,
+              );
+              for (const event of eventBatch) {
+                const parsed = parseJsonObjectSafe(event.payload_json);
+                const id = parsed !== null && typeof parsed.id === "string" ? parsed.id : null;
+                if (id !== null) {
+                  decodedItemIds.add(id);
+                } else {
+                  const threadId = streamBySeq.get(event.sequence);
+                  if (threadId !== undefined && !scannedFallbackThreads.has(threadId)) {
+                    fallbackThreads.add(threadId);
+                  }
+                }
+              }
+            }
+
+            if (decodedItemIds.size > 0 && limitRowId > 0) {
+              const decodedCandidates = yield* sql<{
+                readonly row_id: number;
+                readonly payload_bytes: number;
+              }>`
+                SELECT rowid AS row_id, octet_length(payload_json) AS payload_bytes
+                FROM orchestration_v2_projection_turn_items
+                WHERE turn_item_id IN ${sql.in(Array.from(decodedItemIds))}
+                  AND rowid <= ${limitRowId}
+                  AND type = 'dynamic_tool'
+                  AND ${sql.literal(hasRawImageBodyCandidateSql())}
+                ORDER BY rowid ASC
+              `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+              if (decodedCandidates.length > 0) {
+                const hit = yield* findFirstStrippableRowId(
+                  decodedCandidates.map((entry) => ({
+                    key: entry.row_id,
+                    estimatedBytes: entry.payload_bytes,
+                  })),
+                );
+                if (hit !== null) {
+                  bestRowId = bestRowId === null ? hit : Math.min(bestRowId, hit);
+                  limitRowId = bestRowId - 1;
+                }
+              }
+            }
+
+            for (const threadId of fallbackThreads) {
+              if (limitRowId <= 0) break;
+              if (scannedFallbackThreads.has(threadId)) continue;
+              const threadLimit = limitRowId;
+              let rowCursor = 0;
+              let foundHit = false;
+              while (rowCursor < threadLimit) {
+                const page = yield* sql<{
+                  readonly row_id: number;
+                  readonly candidate: number;
+                  readonly payload_bytes: number;
+                }>`
+                  SELECT
+                    rowid AS row_id,
+                    CASE
+                      WHEN type = 'dynamic_tool' AND ${sql.literal(hasRawImageBodyCandidateSql())}
+                      THEN 1
+                      ELSE 0
+                    END AS candidate,
+                    CASE
+                      WHEN type = 'dynamic_tool' AND ${sql.literal(hasRawImageBodyCandidateSql())}
+                      THEN octet_length(payload_json)
+                      ELSE 0
+                    END AS payload_bytes
+                  FROM orchestration_v2_projection_turn_items
+                  WHERE thread_id = ${threadId}
+                    AND rowid > ${rowCursor}
+                    AND rowid <= ${threadLimit}
+                  ORDER BY rowid ASC
+                  LIMIT ${IMAGE_STRIP_SCAN_WINDOW}
+                `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+                const last = page.at(-1);
+                if (last === undefined) break;
+                const candidates = page
+                  .filter((row) => row.candidate === 1)
+                  .map((row) => ({ key: row.row_id, estimatedBytes: row.payload_bytes }));
+                if (candidates.length > 0) {
+                  const hit = yield* findFirstStrippableRowId(candidates);
+                  if (hit !== null) {
+                    bestRowId = bestRowId === null ? hit : Math.min(bestRowId, hit);
+                    limitRowId = bestRowId - 1;
+                    foundHit = true;
+                    break;
+                  }
+                }
+                rowCursor = last.row_id;
+                if (page.length < IMAGE_STRIP_SCAN_WINDOW) break;
+              }
+              if (!foundHit && threadLimit === initialCursor) {
+                scannedFallbackThreads.add(threadId);
+              }
+            }
+          }
+        }
+
+        return bestRowId;
+      });
+
+      const noteRewind = (minRowId: number) => {
+        if (savedCursor !== null && minRowId > 0) {
+          savedCursor = Math.min(savedCursor, minRowId - 1);
+        }
+      };
+
+      return { findMinRowIdForEvents, noteRewind };
+    };
+
+    const collectUnparsedPromptReferences = Effect.fnUntraced(function* (
+      candidates: ReadonlyArray<CandidateEstimate<number>>,
+      maxBatchBytes: number,
+      referenced: Set<number>,
+      inTransaction: boolean,
+    ) {
+      if (candidates.length === 0) return false;
+      const cursor = new CandidateCursor<number>(candidates);
+      while (cursor.hasMore) {
+        const batch = yield* fetchNextBoundedAnyEventBatchBySequences(
+          sql,
+          cursor,
+          maxBatchBytes,
+          inTransaction,
+        );
+        for (const event of batch) {
+          const decoded = extractPromptSequenceFromRawJson(event.payload_json);
+          if (decoded.kind === "unreadable") return true;
+          if (decoded.promptSequence !== null) referenced.add(decoded.promptSequence);
+        }
       }
-      return null;
+      return false;
     });
 
     // Collects anchors whose prompt later rows borrow through promptSequence.
+    // Decodes deep valid JSON in bounded batches and fails closed when any holder is unreadable.
     const readPromptReferences = Effect.fnUntraced(function* (
       afterSequence: number,
       throughSequence: number,
+      maxBatchBytes: number,
       betweenPages: Effect.Effect<void>,
     ) {
       const referenced = new Set<number>();
       for (let cursor = afterSequence; cursor < throughSequence;) {
         const windowEnd = Math.min(cursor + REFERENCE_SCAN_WINDOW, throughSequence);
-        const rows = yield* sql<{ readonly prompt_sequence: number }>`
-          SELECT CASE
-            WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.promptSequence')
-          END AS prompt_sequence
+        const rows = yield* sql<{
+          readonly sequence: number;
+          readonly prompt_sequence: number | null;
+          readonly unparsed_json: number;
+          readonly payload_bytes: number;
+        }>`
+          SELECT
+            sequence,
+            CASE
+              WHEN json_valid(payload_json)
+                AND json_type(payload_json, '$.promptSequence') = 'integer'
+              THEN json_extract(payload_json, '$.promptSequence')
+            END AS prompt_sequence,
+            CASE WHEN NOT json_valid(payload_json) THEN 1 ELSE 0 END AS unparsed_json,
+            CASE WHEN NOT json_valid(payload_json) THEN octet_length(payload_json) ELSE 0 END AS payload_bytes
           FROM orchestration_events
           WHERE sequence > ${cursor}
             AND sequence <= ${windowEnd}
             AND event_type IN ('subagent.updated', 'turn-item.updated')
-            AND CASE
-              WHEN json_valid(payload_json) THEN json_type(payload_json, '$.promptSequence')
-            END = 'integer'
+            AND (
+              NOT json_valid(payload_json)
+              OR (
+                json_valid(payload_json)
+                AND json_type(payload_json, '$.promptSequence') IS NOT NULL
+                AND json_type(payload_json, '$.promptSequence') <> 'null'
+              )
+            )
         `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-        for (const row of rows) referenced.add(row.prompt_sequence);
+        const unparsed: Array<CandidateEstimate<number>> = [];
+        for (const row of rows) {
+          if (row.unparsed_json === 1) {
+            unparsed.push({ key: row.sequence, estimatedBytes: row.payload_bytes });
+          } else if (row.prompt_sequence !== null) {
+            referenced.add(row.prompt_sequence);
+          } else {
+            // Non-null, non-integer promptSequence in valid JSON: fail closed.
+            return { referenced, unreadable: true };
+          }
+        }
+        if (unparsed.length > 0) {
+          const unreadable = yield* collectUnparsedPromptReferences(
+            unparsed,
+            maxBatchBytes,
+            referenced,
+            false,
+          );
+          if (unreadable) return { referenced, unreadable: true };
+        }
         cursor = windowEnd;
         yield* betweenPages;
       }
-      return referenced;
+      return { referenced, unreadable: false };
     });
 
     const pruneEvents = Effect.fnUntraced(function* (
@@ -848,13 +1304,31 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       now: DateTime.Utc,
       betweenPages: Effect.Effect<void>,
     ) {
-      const referenced = yield* readPromptReferences(throughSequence, head, betweenPages);
+      const maxBatchBytes = yield* ToolOutputImageStripBatchMaxBytes;
+      const tailRefs = yield* readPromptReferences(
+        throughSequence,
+        head,
+        maxBatchBytes,
+        betweenPages,
+      );
+      if (tailRefs.unreadable) return 0;
+      const referenced = tailRefs.referenced;
       // Stream heads at or below the boundary are kept, so the anchors they borrow must stay too.
-      const keptHeadReferences = yield* sql<{ readonly prompt_sequence: number }>`
-        SELECT CASE
-          WHEN json_valid(event.payload_json)
-          THEN json_extract(event.payload_json, '$.promptSequence')
-        END AS prompt_sequence
+      const keptHeadReferences = yield* sql<{
+        readonly sequence: number;
+        readonly prompt_sequence: number | null;
+        readonly unparsed_json: number;
+        readonly payload_bytes: number;
+      }>`
+        SELECT
+          event.sequence,
+          CASE
+            WHEN json_valid(event.payload_json)
+              AND json_type(event.payload_json, '$.promptSequence') = 'integer'
+            THEN json_extract(event.payload_json, '$.promptSequence')
+          END AS prompt_sequence,
+          CASE WHEN NOT json_valid(event.payload_json) THEN 1 ELSE 0 END AS unparsed_json,
+          CASE WHEN NOT json_valid(event.payload_json) THEN octet_length(event.payload_json) ELSE 0 END AS payload_bytes
         FROM (
           SELECT MAX(sequence) AS sequence FROM orchestration_events
           GROUP BY aggregate_kind, stream_id
@@ -862,17 +1336,39 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         JOIN orchestration_events AS event ON event.sequence = heads.sequence
         WHERE heads.sequence <= ${throughSequence}
           AND event.event_type IN ('subagent.updated', 'turn-item.updated')
-          AND CASE
-            WHEN json_valid(event.payload_json)
-            THEN json_type(event.payload_json, '$.promptSequence')
-          END = 'integer'
+          AND (
+            NOT json_valid(event.payload_json)
+            OR (
+              json_valid(event.payload_json)
+              AND json_type(event.payload_json, '$.promptSequence') IS NOT NULL
+              AND json_type(event.payload_json, '$.promptSequence') <> 'null'
+            )
+          )
       `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-      for (const row of keptHeadReferences) referenced.add(row.prompt_sequence);
+      const unparsedHeads: Array<CandidateEstimate<number>> = [];
+      for (const row of keptHeadReferences) {
+        if (row.unparsed_json === 1) {
+          unparsedHeads.push({ key: row.sequence, estimatedBytes: row.payload_bytes });
+        } else if (row.prompt_sequence !== null) {
+          referenced.add(row.prompt_sequence);
+        } else {
+          return 0;
+        }
+      }
+      if (unparsedHeads.length > 0) {
+        const unreadable = yield* collectUnparsedPromptReferences(
+          unparsedHeads,
+          maxBatchBytes,
+          referenced,
+          false,
+        );
+        if (unreadable) return 0;
+      }
       yield* betweenPages;
+      const rewindCoordinator = makeRewindCoordinator(maxBatchBytes);
       let referencesThrough = head;
       let deleted = 0;
       let cursor = 0;
-      const maxBatchBytes = yield* ToolOutputImageStripBatchMaxBytes;
       while (cursor < throughSequence) {
         const rows = yield* sql<{ readonly sequence: number; readonly prunable: number }>`
           SELECT
@@ -905,49 +1401,96 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const candidates = rows.filter((row) => row.prunable === 1).map((row) => row.sequence);
         // Never hold a transaction or the reader lock across a yield or a rest.
         const rewindRowId =
-          candidates.length > 0
-            ? yield* findMinImageStripItemRowIdForEvents(candidates, maxBatchBytes)
-            : null;
+          candidates.length > 0 ? yield* rewindCoordinator.findMinRowIdForEvents(candidates) : null;
         yield* Effect.yieldNow;
+        let blockedByUnreadableAppend = false;
         if (candidates.length > 0) {
-          deleted += yield* sql.withTransaction(
+          const outcome = yield* sql.withTransaction(
             Effect.gen(function* () {
               // Rows appended since the reference scan may borrow a prompt from a candidate.
               const appended = yield* sql<{
                 readonly sequence: number;
                 readonly prompt_sequence: number | null;
+                readonly unparsed_json: number;
+                readonly invalid_prompt_type: number;
+                readonly payload_bytes: number;
               }>`
                 SELECT
                   sequence,
                   CASE
                     WHEN event_type IN ('subagent.updated', 'turn-item.updated')
                       AND json_valid(payload_json)
-                    THEN CASE
-                      WHEN json_type(payload_json, '$.promptSequence') = 'integer'
-                      THEN json_extract(payload_json, '$.promptSequence')
-                    END
-                  END AS prompt_sequence
+                      AND json_type(payload_json, '$.promptSequence') = 'integer'
+                    THEN json_extract(payload_json, '$.promptSequence')
+                  END AS prompt_sequence,
+                  CASE
+                    WHEN event_type IN ('subagent.updated', 'turn-item.updated')
+                      AND NOT json_valid(payload_json)
+                    THEN 1
+                    ELSE 0
+                  END AS unparsed_json,
+                  CASE
+                    WHEN event_type IN ('subagent.updated', 'turn-item.updated')
+                      AND json_valid(payload_json)
+                      AND json_type(payload_json, '$.promptSequence') IS NOT NULL
+                      AND json_type(payload_json, '$.promptSequence') NOT IN ('integer', 'null')
+                    THEN 1
+                    ELSE 0
+                  END AS invalid_prompt_type,
+                  CASE
+                    WHEN event_type IN ('subagent.updated', 'turn-item.updated')
+                      AND NOT json_valid(payload_json)
+                    THEN octet_length(payload_json)
+                    ELSE 0
+                  END AS payload_bytes
                 FROM orchestration_events
                 WHERE sequence > ${referencesThrough}
+                ORDER BY sequence ASC
               `;
+              const unparsedAppended: Array<CandidateEstimate<number>> = [];
+              let nextReferencesThrough = referencesThrough;
               for (const row of appended) {
-                if (row.prompt_sequence !== null) referenced.add(row.prompt_sequence);
-                referencesThrough = Math.max(referencesThrough, row.sequence);
+                if (row.invalid_prompt_type === 1) {
+                  return { count: 0, unreadable: true, rewound: false };
+                }
+                if (row.unparsed_json === 1) {
+                  unparsedAppended.push({ key: row.sequence, estimatedBytes: row.payload_bytes });
+                } else if (row.prompt_sequence !== null) {
+                  referenced.add(row.prompt_sequence);
+                }
+                nextReferencesThrough = Math.max(nextReferencesThrough, row.sequence);
               }
+              if (unparsedAppended.length > 0) {
+                const unreadable = yield* collectUnparsedPromptReferences(
+                  unparsedAppended,
+                  maxBatchBytes,
+                  referenced,
+                  true,
+                );
+                if (unreadable) {
+                  return { count: 0, unreadable: true, rewound: false };
+                }
+              }
+              referencesThrough = nextReferencesThrough;
               const obsolete = candidates.filter((sequence) => !referenced.has(sequence));
-              if (obsolete.length === 0) return 0;
+              if (obsolete.length === 0) return { count: 0, unreadable: false, rewound: false };
               if (rewindRowId !== null) {
                 yield* rewindImageStripItemCursor(rewindRowId, now);
               }
               yield* sql`DELETE FROM orchestration_events WHERE sequence IN ${sql.in(obsolete)}`;
-              return obsolete.length;
+              return { count: obsolete.length, unreadable: false, rewound: rewindRowId !== null };
             }),
           );
+          if (outcome.rewound && rewindRowId !== null) {
+            rewindCoordinator.noteRewind(rewindRowId);
+          }
+          deleted += outcome.count;
+          blockedByUnreadableAppend = outcome.unreadable;
           yield* Effect.yieldNow;
         }
         // Rest after every page, including the last, so the next loop starts a fresh slice.
         yield* betweenPages;
-        if (rows.length < PAGE_SIZE) break;
+        if (blockedByUnreadableAppend || rows.length < PAGE_SIZE) break;
         cursor = rows.at(-1)?.sequence ?? throughSequence;
       }
       return deleted;
@@ -1022,96 +1565,489 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       return { deletedEventCount, deletedReceiptCount };
     });
 
-    // Sources read by live run forks or pending merge-backs, including their ancestors.
-    const referencedSources = sql`referenced_sources(thread_id) AS (
-        SELECT CASE WHEN json_valid(fork.payload_json)
-          THEN json_extract(fork.payload_json, '$.forkedFrom.threadId') END
+    interface UnparsedThreadMember {
+      readonly threadId: string;
+      readonly updatedAt: string;
+      readonly archivedAt: string | null;
+      readonly deletedAt: string | null;
+      readonly pinnedAt: unknown;
+      readonly relationshipToParent: unknown;
+      readonly sideChat: boolean;
+      readonly settledOverride: unknown;
+      readonly settledAt: unknown;
+      readonly forceWarm: boolean;
+    }
+
+    const isUnparsedMemberWarm = (member: UnparsedThreadMember, idleBefore: string): boolean =>
+      member.forceWarm ||
+      member.updatedAt >= idleBefore ||
+      member.pinnedAt != null ||
+      (member.relationshipToParent !== "subagent" &&
+        !member.sideChat &&
+        member.archivedAt === null &&
+        member.deletedAt === null &&
+        !(member.settledOverride === "settled" && member.settledAt != null));
+
+    // Decodes threads whose payload_json exceeds SQLite's 1,000-level JSON limit or is malformed,
+    // so fork ancestry and family membership never silently disappear under NOT json_valid.
+    const readUnparsedThreadDependencyState = Effect.fnUntraced(function* () {
+      const unparsedThreadIds = new Set<string>();
+      const unreadableThreadIds = new Set<string>();
+      const unreadableForkThreadIds = new Set<string>();
+      const forkParentByThreadId = new Map<string, string>();
+      const liveForkParents = new Set<string>();
+      const membersByRoot = new Map<string, Array<UnparsedThreadMember>>();
+      let hasUnreadableLiveThread = false;
+      let hasUnreadableAnyThread = false;
+      let hasUnknownFamilyThread = false;
+      let threadCursor = "";
+
+      while (true) {
+        const rows = yield* sql<{
+          readonly thread_id: string;
+          readonly updated_at: string;
+          readonly archived_at: string | null;
+          readonly deleted_at: string | null;
+          readonly payload_json: string;
+        }>`
+          SELECT thread_id, updated_at, archived_at, deleted_at, payload_json
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id > ${threadCursor}
+            AND NOT json_valid(payload_json)
+          ORDER BY thread_id ASC
+          LIMIT ${PAGE_SIZE}
+        `;
+        if (rows.length === 0) break;
+        for (const row of rows) {
+          unparsedThreadIds.add(row.thread_id);
+          let record = parseJsonObjectSafe(row.payload_json);
+          let recoveredFromCreatedEvent = false;
+          if (record === null) {
+            // forkedFrom and lineage.rootThreadId are immutable from thread.created; recover them
+            // when the projection row itself is corrupt while keeping mutable activity warm.
+            const [createdEvent] = yield* sql<{ readonly payload_json: string }>`
+              SELECT payload_json
+              FROM orchestration_events
+                INDEXED BY idx_orchestration_events_agent_stream_sequence
+              WHERE application_event_version = 2
+                AND aggregate_kind = 'thread'
+                AND stream_id = ${row.thread_id}
+                AND event_type = 'thread.created'
+              ORDER BY sequence ASC
+              LIMIT 1
+            `;
+            if (createdEvent !== undefined) {
+              record = parseJsonObjectSafe(createdEvent.payload_json);
+              if (record !== null) recoveredFromCreatedEvent = true;
+            }
+          }
+          if (record === null) {
+            unreadableThreadIds.add(row.thread_id);
+            hasUnreadableAnyThread = true;
+            if (row.deleted_at === null) hasUnreadableLiveThread = true;
+            continue;
+          }
+
+          // Extract run-fork parent (fail closed if forkedFrom is malformed).
+          const forkedFrom = record.forkedFrom;
+          if (forkedFrom !== undefined && forkedFrom !== null) {
+            if (typeof forkedFrom !== "object" || Array.isArray(forkedFrom)) {
+              unreadableForkThreadIds.add(row.thread_id);
+              if (row.deleted_at === null) hasUnreadableLiveThread = true;
+            } else {
+              const forkRecord = forkedFrom as Record<string, unknown>;
+              if (forkRecord.type === "run") {
+                if (typeof forkRecord.threadId === "string" && forkRecord.threadId.length > 0) {
+                  forkParentByThreadId.set(row.thread_id, forkRecord.threadId);
+                  if (row.deleted_at === null) liveForkParents.add(forkRecord.threadId);
+                } else {
+                  unreadableForkThreadIds.add(row.thread_id);
+                  if (row.deleted_at === null) hasUnreadableLiveThread = true;
+                }
+              }
+            }
+          }
+
+          // Extract family membership and warm-activity fields (fail closed if lineage is missing).
+          const lineage = record.lineage;
+          if (
+            typeof lineage !== "object" ||
+            lineage === null ||
+            Array.isArray(lineage) ||
+            typeof (lineage as Record<string, unknown>).rootThreadId !== "string"
+          ) {
+            hasUnknownFamilyThread = true;
+          } else {
+            const lineageRecord = lineage as Record<string, unknown>;
+            const rootThreadId = lineageRecord.rootThreadId as string;
+            let list = membersByRoot.get(rootThreadId);
+            if (list === undefined) {
+              list = [];
+              membersByRoot.set(rootThreadId, list);
+            }
+            list.push({
+              threadId: row.thread_id,
+              updatedAt: row.updated_at,
+              archivedAt: row.archived_at,
+              deletedAt: row.deleted_at,
+              pinnedAt: record.pinnedAt,
+              relationshipToParent: lineageRecord.relationshipToParent,
+              sideChat: lineageRecord.sideChat === true,
+              settledOverride: record.settledOverride,
+              settledAt: record.settledAt,
+              forceWarm: recoveredFromCreatedEvent,
+            });
+          }
+        }
+        const last = rows.at(-1);
+        if (last === undefined || rows.length < PAGE_SIZE) break;
+        threadCursor = last.thread_id;
+      }
+
+      return {
+        unparsedThreadIds,
+        unreadableThreadIds,
+        unreadableForkThreadIds,
+        forkParentByThreadId,
+        liveForkParents,
+        membersByRoot,
+        hasUnreadableLiveThread,
+        hasUnreadableAnyThread,
+        hasUnknownFamilyThread,
+      };
+    });
+
+    type UnparsedThreadDependencyState = Effect.Success<
+      ReturnType<typeof readUnparsedThreadDependencyState>
+    >;
+
+    // Sources read by live run forks or pending merge-backs, expanded transitively across both
+    // SQLite-valid and deep JSON threads; fails closed when any live or referenced fork is unreadable.
+    const resolveReferencedSources = Effect.fnUntraced(function* (
+      dep: UnparsedThreadDependencyState,
+    ) {
+      if (dep.hasUnreadableLiveThread) {
+        return { blocked: true, referenced: new Set<string>() };
+      }
+
+      const [invalidLiveFork] = yield* sql<{ readonly bad: number }>`
+        SELECT 1 AS bad
         FROM orchestration_v2_projection_threads AS fork
         WHERE fork.deleted_at IS NULL
-          AND CASE WHEN json_valid(fork.payload_json)
-            THEN json_extract(fork.payload_json, '$.forkedFrom.type') END = 'run'
+          AND json_valid(fork.payload_json)
+          AND json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+          AND json_type(fork.payload_json, '$.forkedFrom.threadId') <> 'text'
+        LIMIT 1
+      `;
+      if (invalidLiveFork !== undefined) {
+        return { blocked: true, referenced: new Set<string>() };
+      }
+
+      const directRows = yield* sql<{ readonly thread_id: string }>`
+        SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId') AS thread_id
+        FROM orchestration_v2_projection_threads AS fork
+        WHERE fork.deleted_at IS NULL
+          AND json_valid(fork.payload_json)
+          AND json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
+          AND json_type(fork.payload_json, '$.forkedFrom.threadId') = 'text'
         UNION
-        SELECT transfer.source_thread_id
+        SELECT transfer.source_thread_id AS thread_id
         FROM orchestration_v2_projection_context_transfers AS transfer
         JOIN orchestration_v2_projection_threads AS target
           ON target.thread_id = transfer.target_thread_id
-        WHERE transfer.type = 'merge_back' AND transfer.status = 'pending'
+        WHERE transfer.type = 'merge_back'
+          AND transfer.status = 'pending'
           AND target.deleted_at IS NULL
-        UNION
-        SELECT CASE WHEN json_valid(fork.payload_json)
-          THEN json_extract(fork.payload_json, '$.forkedFrom.threadId') END
-        FROM referenced_sources
-        JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = referenced_sources.thread_id
-        WHERE CASE WHEN json_valid(fork.payload_json)
-          THEN json_extract(fork.payload_json, '$.forkedFrom.type') END = 'run'
-      )`;
+      `;
+
+      const referenced = new Set<string>();
+      const frontier: Array<string> = [];
+      const enqueue = (threadId: string) => {
+        if (threadId.length === 0 || referenced.has(threadId)) return;
+        referenced.add(threadId);
+        frontier.push(threadId);
+      };
+      for (const row of directRows) enqueue(row.thread_id);
+      for (const parentId of dep.liveForkParents) enqueue(parentId);
+
+      let index = 0;
+      while (index < frontier.length) {
+        const batch = frontier.slice(index, index + PAGE_SIZE);
+        index += batch.length;
+        const sqlBatch: Array<string> = [];
+        for (const threadId of batch) {
+          if (dep.unreadableThreadIds.has(threadId) || dep.unreadableForkThreadIds.has(threadId)) {
+            return { blocked: true, referenced };
+          }
+          if (dep.unparsedThreadIds.has(threadId)) {
+            const parentId = dep.forkParentByThreadId.get(threadId);
+            if (parentId !== undefined) enqueue(parentId);
+          } else {
+            sqlBatch.push(threadId);
+          }
+        }
+        if (sqlBatch.length === 0) continue;
+        const parentRows = yield* sql<{
+          readonly parent_id: string | null;
+          readonly unreadable: number;
+        }>`
+          SELECT
+            CASE
+              WHEN json_valid(payload_json)
+                AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
+                AND json_type(payload_json, '$.forkedFrom.threadId') = 'text'
+              THEN json_extract(payload_json, '$.forkedFrom.threadId')
+            END AS parent_id,
+            CASE
+              WHEN NOT json_valid(payload_json) THEN 1
+              WHEN json_extract(payload_json, '$.forkedFrom.type') = 'run'
+                AND json_type(payload_json, '$.forkedFrom.threadId') <> 'text'
+              THEN 1
+              ELSE 0
+            END AS unreadable
+          FROM orchestration_v2_projection_threads
+          WHERE thread_id IN ${sql.in(sqlBatch)}
+        `;
+        for (const row of parentRows) {
+          if (row.unreadable === 1) return { blocked: true, referenced };
+          if (row.parent_id !== null) enqueue(row.parent_id);
+        }
+      }
+
+      return { blocked: false, referenced };
+    });
+
+    // Transactional dependency gate for every destructive step in purgeThreads.
+    const isThreadStillPurgeable = Effect.fnUntraced(function* (threadId: string) {
+      const [eligible] = yield* sql<{ readonly ok: number }>`
+        SELECT (
+          EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_threads
+            WHERE thread_id = ${threadId} AND deleted_at IS NOT NULL
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_effect_outbox AS effect
+            WHERE effect.thread_id = ${threadId}
+              AND effect.status IN ('pending', 'running')
+              AND effect.effect_type NOT IN ('thread-content.purge', 'thread-title.generate')
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_subagents AS task
+            JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
+            WHERE task.child_thread_id = ${threadId}
+              AND task.status IN ('idle', 'pending', 'running', 'waiting')
+              AND parent.deleted_at IS NULL
+          )
+        ) AS ok
+      `;
+      if (eligible?.ok !== 1) return false;
+      const dep = yield* readUnparsedThreadDependencyState();
+      const refs = yield* resolveReferencedSources(dep);
+      return !refs.blocked && !refs.referenced.has(threadId);
+    });
+
+    const whilePurgeable =
+      (threadId: string) =>
+      <A, E, R>(write: Effect.Effect<A, E, R>) =>
+        sql.withTransaction(
+          Effect.flatMap(isThreadStillPurgeable(threadId), (ok) =>
+            ok ? Effect.asSome(write) : Effect.succeedNone,
+          ),
+        );
+
+    // Verifies whether any SQLite-unreadable retained representation of a deleted thread still holds
+    // unredacted conversation content or failed-outbox metadata.
+    const hasUnredactedUnparsedRepresentations = Effect.fnUntraced(function* (
+      threadId: string,
+      maxBatchBytes: number,
+    ) {
+      const [threadRow] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json
+        FROM orchestration_v2_projection_threads
+        WHERE thread_id = ${threadId}
+          AND NOT json_valid(payload_json)
+      `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+      if (threadRow !== undefined && !isThreadPayloadRedacted(threadRow.payload_json)) {
+        return true;
+      }
+
+      let seqCursor = 0;
+      while (true) {
+        const events = yield* sql<{
+          readonly sequence: number;
+          readonly payload_bytes: number;
+        }>`
+          SELECT sequence, octet_length(payload_json) AS payload_bytes
+          FROM orchestration_events
+            INDEXED BY idx_orchestration_events_agent_stream_sequence
+          WHERE application_event_version = 2
+            AND aggregate_kind = 'thread'
+            AND stream_id = ${threadId}
+            AND event_type IN ('thread.created', 'thread.deleted')
+            AND sequence > ${seqCursor}
+            AND NOT json_valid(payload_json)
+          ORDER BY sequence ASC
+          LIMIT ${PAGE_SIZE}
+        `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+        if (events.length === 0) break;
+        const cursor = new CandidateCursor<number>(
+          events.map((row) => ({ key: row.sequence, estimatedBytes: row.payload_bytes })),
+        );
+        while (cursor.hasMore) {
+          const batch = yield* fetchNextBoundedAnyEventBatchBySequences(
+            sql,
+            cursor,
+            maxBatchBytes,
+            false,
+          );
+          for (const event of batch) {
+            if (!isThreadPayloadRedacted(event.payload_json)) return true;
+          }
+        }
+        const last = events.at(-1);
+        if (last === undefined || events.length < PAGE_SIZE) break;
+        seqCursor = last.sequence;
+      }
+
+      let effectCursor = "";
+      while (true) {
+        const failedEffects = yield* sql<{
+          readonly effect_id: string;
+          readonly payload_json: string;
+        }>`
+          SELECT effect_id, payload_json
+          FROM orchestration_v2_effect_outbox
+          WHERE thread_id = ${threadId}
+            AND status = 'failed'
+            AND effect_type <> 'thread-content.purge'
+            AND effect_id > ${effectCursor}
+            AND NOT json_valid(payload_json)
+          ORDER BY effect_id ASC
+          LIMIT ${PAGE_SIZE}
+        `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+        if (failedEffects.length === 0) break;
+        for (const effect of failedEffects) {
+          if (!isFailedOutboxPayloadRedacted(effect.payload_json)) return true;
+        }
+        const last = failedEffects.at(-1);
+        if (last === undefined || failedEffects.length < PAGE_SIZE) break;
+        effectCursor = last.effect_id;
+      }
+
+      return false;
+    });
 
     // A run fork shows its source's history without copying it, through any chain of forks, and a
     // pending merge-back still reads its source. Such a deleted thread keeps its content until
     // every live thread that shows it is deleted too.
-    const purgeableThreads = (deletedThreadId: ThreadId | undefined) =>
-      sql<{
+    const purgeableThreads = Effect.fnUntraced(function* (
+      deletedThreadId: ThreadId | undefined,
+      maxBatchBytes: number,
+    ) {
+      const { blocked, referenced, dep } = yield* sql
+        .withTransaction(
+          Effect.gen(function* () {
+            const depState = yield* readUnparsedThreadDependencyState();
+            const refs = yield* resolveReferencedSources(depState);
+            return { ...refs, dep: depState };
+          }),
+        )
+        .pipe(NodeSqliteClient.readOnly);
+      if (blocked) return [] as ReadonlyArray<{ readonly thread_id: string }>;
+
+      if (deletedThreadId !== undefined) {
+        // Deleting a fork can release the deleted sources it was the last to show, across both
+        // SQLite-valid and deep JSON ancestors.
+        const candidateIds = new Set<string>();
+        const queue: Array<string> = [deletedThreadId];
+        candidateIds.add(deletedThreadId);
+        let index = 0;
+        while (index < queue.length) {
+          const batch = queue.slice(index, index + PAGE_SIZE);
+          index += batch.length;
+          const sqlBatch: Array<string> = [];
+          for (const threadId of batch) {
+            if (dep.unparsedThreadIds.has(threadId)) {
+              const parentId = dep.forkParentByThreadId.get(threadId);
+              if (parentId !== undefined && !candidateIds.has(parentId)) {
+                candidateIds.add(parentId);
+                queue.push(parentId);
+              }
+            } else {
+              sqlBatch.push(threadId);
+            }
+          }
+          if (sqlBatch.length === 0) continue;
+          const parentRows = yield* sql<{ readonly parent_id: string | null }>`
+            SELECT CASE
+              WHEN json_valid(payload_json)
+                AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
+                AND json_type(payload_json, '$.forkedFrom.threadId') = 'text'
+              THEN json_extract(payload_json, '$.forkedFrom.threadId')
+            END AS parent_id
+            FROM orchestration_v2_projection_threads
+            WHERE thread_id IN ${sql.in(sqlBatch)}
+          `.pipe(NodeSqliteClient.readOnly);
+          for (const row of parentRows) {
+            if (row.parent_id !== null && !candidateIds.has(row.parent_id)) {
+              candidateIds.add(row.parent_id);
+              queue.push(row.parent_id);
+            }
+          }
+        }
+        const unreferencedCandidates = Array.from(candidateIds).filter((id) => !referenced.has(id));
+        if (unreferencedCandidates.length === 0) {
+          return [] as ReadonlyArray<{ readonly thread_id: string }>;
+        }
+        return yield* sql<{ readonly thread_id: string }>`
+          SELECT thread.thread_id
+          FROM orchestration_v2_projection_threads AS thread
+          WHERE thread.thread_id IN ${sql.in(unreferencedCandidates)}
+            AND thread.deleted_at IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_effect_outbox AS effect
+              WHERE effect.thread_id = thread.thread_id
+                AND effect.status IN ('pending', 'running')
+                AND effect.effect_type NOT IN ('thread-content.purge', 'thread-title.generate')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_subagents AS task
+              JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
+              WHERE task.child_thread_id = thread.thread_id
+                AND task.status IN ('idle', 'pending', 'running', 'waiting')
+                AND parent.deleted_at IS NULL
+            )
+        `.pipe(NodeSqliteClient.readOnly);
+      }
+
+      const rows = yield* sql<{
         readonly thread_id: string;
+        readonly has_definitely_dirty: number;
+        readonly needs_js_check: number;
       }>`
-      WITH RECURSIVE ${referencedSources},
-      candidate(thread_id) AS (${
-        deletedThreadId === undefined
-          ? sql`SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL`
-          : // Deleting a fork can release the deleted sources it was the last to show.
-            sql`
-              SELECT ${deletedThreadId}
-              UNION
-              SELECT CASE WHEN json_valid(fork.payload_json)
-                THEN json_extract(fork.payload_json, '$.forkedFrom.threadId') END
-              FROM candidate
-              JOIN orchestration_v2_projection_threads AS fork
-                ON fork.thread_id = candidate.thread_id
-              WHERE CASE WHEN json_valid(fork.payload_json)
-                THEN json_extract(fork.payload_json, '$.forkedFrom.type') END = 'run'
-            `
-      })
-      SELECT thread.thread_id
-      FROM candidate
-      JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = candidate.thread_id
-      WHERE thread.deleted_at IS NOT NULL
-        AND thread.thread_id NOT IN (SELECT thread_id FROM referenced_sources WHERE thread_id IS NOT NULL)
-        -- Earlier effects still read the thread; a later purge or sweep takes it.
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_effect_outbox AS effect
-          WHERE effect.thread_id = thread.thread_id
-            AND effect.status IN ('pending', 'running')
-            -- Title generation has its own lane and needs nothing the purge removes.
-            AND effect.effect_type NOT IN ('thread-content.purge', 'thread-title.generate')
-        )
-        -- A live parent settles its delegated task from this child's runs.
-        AND NOT EXISTS (
-          SELECT 1 FROM orchestration_v2_projection_subagents AS task
-          JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
-          WHERE task.child_thread_id = thread.thread_id
-            AND task.status IN ('idle', 'pending', 'running', 'waiting')
-            AND parent.deleted_at IS NULL
-        )
-        -- The delete's own purge always runs; the sweep only takes threads with something left.
-        AND ${
-          deletedThreadId !== undefined
-            ? sql`1 = 1`
-            : sql.or([
+        WITH candidate AS (
+          SELECT
+            thread.thread_id,
+            (
+              ${sql.or([
                 sql`thread.title <> ${DELETED_THREAD_TITLE}`,
+                sql`CASE WHEN json_valid(thread.payload_json)
+                  THEN json_extract(thread.payload_json, '$.title') IS NOT ${DELETED_THREAD_TITLE}
+                    OR json_type(thread.payload_json, '$.guestShare') IS NOT NULL
+                  ELSE 0 END`,
                 // A thread renamed to the placeholder still has its first title in thread.created.
                 sql`EXISTS (
-            SELECT 1 FROM orchestration_events
-              INDEXED BY idx_orchestration_events_agent_stream_sequence
-            WHERE application_event_version = 2
-              AND aggregate_kind = 'thread'
-              AND stream_id = thread.thread_id
-              AND event_type IN ('thread.created', 'thread.deleted')
-              AND CASE WHEN json_valid(payload_json)
-                THEN json_extract(payload_json, '$.title') IS NOT ${DELETED_THREAD_TITLE}
-                ELSE 0 END
-          )`,
-                sql`CASE WHEN json_valid(thread.payload_json)
-                  THEN json_type(thread.payload_json, '$.guestShare') IS NOT NULL
-                  ELSE 0 END`,
+                  SELECT 1 FROM orchestration_events
+                    INDEXED BY idx_orchestration_events_agent_stream_sequence
+                  WHERE application_event_version = 2
+                    AND aggregate_kind = 'thread'
+                    AND stream_id = thread.thread_id
+                    AND event_type IN ('thread.created', 'thread.deleted')
+                    AND CASE WHEN json_valid(payload_json)
+                      THEN json_extract(payload_json, '$.title') IS NOT ${DELETED_THREAD_TITLE}
+                        OR json_type(payload_json, '$.guestShare') IS NOT NULL
+                      ELSE 0 END
+                )`,
                 // An interrupted pass leaves events the purge does not keep.
                 sql`EXISTS (
                   SELECT 1 FROM orchestration_events
@@ -1127,141 +2063,397 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                         ELSE 1 END
                     )
                 )`,
-                // The purge deletes settled requests and clears a failed one's error.
+                // The purge deletes settled requests and clears a failed one's error/text.
                 sql`EXISTS (
                   SELECT 1 FROM orchestration_v2_effect_outbox AS effect
                   WHERE effect.thread_id = thread.thread_id
                     AND effect.effect_type <> 'thread-content.purge'
                     AND (
                       effect.status IN ('succeeded', 'cancelled')
-                      OR (effect.status = 'failed' AND effect.last_error IS NOT NULL)
+                      OR (
+                        effect.status = 'failed'
+                        AND (
+                          effect.last_error IS NOT NULL
+                          OR CASE WHEN json_valid(effect.payload_json)
+                            THEN (
+                              (json_type(effect.payload_json, '$.title') = 'text'
+                                AND json_extract(effect.payload_json, '$.title') <> ${DELETED_THREAD_TITLE})
+                              OR json_type(effect.payload_json, '$.feedback') IS NOT NULL
+                              OR json_type(effect.payload_json, '$.answers') IS NOT NULL
+                            )
+                            ELSE 0 END
+                        )
+                      )
                     )
                 )`,
                 ...DELETED_THREAD_CONTENT_TABLES.map(
                   (table) =>
                     sql`EXISTS (SELECT 1 FROM ${sql(table)} WHERE thread_id = thread.thread_id)`,
                 ),
-              ])
+              ])}
+            ) AS has_definitely_dirty,
+            (
+              NOT json_valid(thread.payload_json)
+              OR EXISTS (
+                SELECT 1 FROM orchestration_events
+                  INDEXED BY idx_orchestration_events_agent_stream_sequence
+                WHERE application_event_version = 2
+                  AND aggregate_kind = 'thread'
+                  AND stream_id = thread.thread_id
+                  AND event_type IN ('thread.created', 'thread.deleted')
+                  AND NOT json_valid(payload_json)
+              )
+              OR EXISTS (
+                SELECT 1 FROM orchestration_v2_effect_outbox AS effect
+                WHERE effect.thread_id = thread.thread_id
+                  AND effect.effect_type <> 'thread-content.purge'
+                  AND effect.status = 'failed'
+                  AND NOT json_valid(effect.payload_json)
+              )
+            ) AS needs_js_check
+          FROM orchestration_v2_projection_threads AS thread
+          WHERE thread.deleted_at IS NOT NULL
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_effect_outbox AS effect
+              WHERE effect.thread_id = thread.thread_id
+                AND effect.status IN ('pending', 'running')
+                AND effect.effect_type NOT IN ('thread-content.purge', 'thread-title.generate')
+            )
+            AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_subagents AS task
+              JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
+              WHERE task.child_thread_id = thread.thread_id
+                AND task.status IN ('idle', 'pending', 'running', 'waiting')
+                AND parent.deleted_at IS NULL
+            )
+        )
+        SELECT thread_id, has_definitely_dirty, needs_js_check
+        FROM candidate
+        WHERE has_definitely_dirty = 1 OR needs_js_check = 1
+      `.pipe(NodeSqliteClient.readOnly);
+
+      const eligible: Array<{ readonly thread_id: string }> = [];
+      for (const row of rows) {
+        if (referenced.has(row.thread_id)) continue;
+        if (row.has_definitely_dirty === 1) {
+          eligible.push({ thread_id: row.thread_id });
+          continue;
         }
-    `.pipe(NodeSqliteClient.readOnly);
+        if (row.needs_js_check === 1) {
+          const unredacted = yield* hasUnredactedUnparsedRepresentations(
+            row.thread_id,
+            maxBatchBytes,
+          );
+          if (unredacted) eligible.push({ thread_id: row.thread_id });
+        }
+      }
+      return eligible;
+    });
 
     const purgeThreads = Effect.fnUntraced(function* (
       deletedThreadId: ThreadId | undefined,
       betweenPages: Effect.Effect<void>,
     ) {
-      const threads = yield* purgeableThreads(deletedThreadId);
+      const maxBatchBytes = yield* ToolOutputImageStripBatchMaxBytes;
+      const threads = yield* purgeableThreads(deletedThreadId, maxBatchBytes);
       const now = DateTime.formatIso(yield* DateTime.now);
       let purged = 0;
-      // Each statement commits on its own, so a huge thread never holds the writer for long.
-      const drain = Effect.fnUntraced(function* (
-        deleteBatch: Effect.Effect<ReadonlyArray<unknown>, SqlError.SqlError>,
-      ) {
-        for (;;) {
-          const rows = yield* deleteBatch;
-          purged += rows.length;
-          yield* Effect.yieldNow;
-          yield* betweenPages;
-          if (rows.length < PURGE_BATCH_SIZE) return;
-        }
-      });
       for (const { thread_id: threadId } of threads) {
-        // A crash can erase messages but leave the cleanup effects, so the decision is saved
-        // before the first deletion. Retries never promote it once usage or settled effects
-        // have disappeared.
-        yield* sql`
-          INSERT INTO worktree_unused_side_chats (
-            thread_id, command_id, purge_effect_id, deleted_at, project_id, worktree_path,
-            branch, root_thread_id, parent_thread_id, state
-          )
-          SELECT t.thread_id, p.command_id, p.effect_id, t.deleted_at, t.project_id,
-            CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.worktreePath') END,
-            CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.branch') END,
-            CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END,
-            CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
-            CASE
-              WHEN (SELECT count(DISTINCT e.effect_type) FROM orchestration_v2_effect_outbox e
-                WHERE e.thread_id = t.thread_id AND e.command_id = p.command_id AND e.status = 'succeeded'
-                  AND e.effect_type IN ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup')) = 3
-              THEN 'pending'
-              ELSE 'unproven'
-            END
-          FROM orchestration_v2_projection_threads t
-          JOIN orchestration_v2_effect_outbox p ON p.thread_id = t.thread_id
-          WHERE t.thread_id = ${threadId} AND t.deleted_at IS NOT NULL
-            AND p.effect_type = 'thread-content.purge' AND p.status IN ('pending', 'running')
-            AND CASE WHEN json_valid(p.payload_json)
-              THEN json_type(p.payload_json, '$.unusedSideChat') = 'true' ELSE 0 END
-            AND CASE WHEN json_valid(t.payload_json) THEN (
-              json_type(t.payload_json, '$.lineage.sideChat') = 'true'
-              AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'fork'
-              AND json_extract(t.payload_json, '$.lineage.rootThreadId') IS NOT NULL
-              AND json_extract(t.payload_json, '$.lineage.parentThreadId') IS NOT NULL
-              AND json_extract(t.payload_json, '$.worktreePath') IS NOT NULL
-              AND json_extract(t.payload_json, '$.branch') IS NOT NULL
-            ) ELSE 0 END
-          ON CONFLICT(thread_id) DO NOTHING
-        `;
-        // Usage found by any purge revokes the receipt, also one completed by an earlier purge.
-        yield* sql`
-          UPDATE worktree_unused_side_chats AS s SET state = 'refused'
-          WHERE s.thread_id = ${threadId} AND s.state <> 'refused'
-            AND (EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = s.thread_id)
-              OR EXISTS (SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = s.thread_id)
-              OR EXISTS (SELECT 1 FROM command_runs WHERE thread_id = s.thread_id)
-              OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e
-                WHERE e.thread_id = s.thread_id AND e.effect_id <> s.purge_effect_id AND e.status <> 'succeeded'))
-        `;
-        const tombstone = sql`(
-          SELECT CASE WHEN json_valid(payload_json)
-            THEN json_remove(json_set(payload_json, '$.title', ${DELETED_THREAD_TITLE}), '$.guestShare')
-            ELSE payload_json
-          END
-          FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
-        )`;
-        yield* sql`
-          UPDATE orchestration_events
-          SET payload_json = CASE WHEN json_valid(payload_json)
-            THEN json_remove(
-              json_set(payload_json, '$.title', ${DELETED_THREAD_TITLE}),
-              '$.guestShare'
-            )
-            ELSE payload_json
-          END
-          WHERE application_event_version = 2
-            AND aggregate_kind = 'thread'
-            AND stream_id = ${threadId}
-            AND event_type IN ('thread.created', 'thread.deleted')
-        `;
-        // The head row only holds the stream's position, so any other head becomes the tombstone.
-        // First, so the head never borrows a prompt from an anchor already deleted below.
-        yield* sql`
-          UPDATE orchestration_events
-          SET event_type = 'thread.deleted', payload_json = ${tombstone}, metadata_json = '{}'
-          WHERE sequence = (
-              SELECT MAX(sequence) FROM orchestration_events
+        const guard = whilePurgeable(threadId);
+        // Each statement commits inside `guard`, revalidating fork/merge-back/outbox/subagent
+        // dependencies before deleting or mutating any batch.
+        const drain = Effect.fnUntraced(function* (
+          deleteBatch: Effect.Effect<ReadonlyArray<unknown>, SqlError.SqlError>,
+        ) {
+          for (;;) {
+            const result = yield* guard(deleteBatch);
+            if (Option.isNone(result)) return false;
+            purged += result.value.length;
+            yield* Effect.yieldNow;
+            yield* betweenPages;
+            if (result.value.length < PURGE_BATCH_SIZE) return true;
+          }
+        });
+
+        const resolveTombstoneInTx = Effect.fnUntraced(function* () {
+          const [threadRow] = yield* sql<
+            ThreadTombstoneColumns & {
+              readonly payload_json: string;
+              readonly is_json_valid: number;
+            }
+          >`
+            SELECT
+              thread_id,
+              project_id,
+              default_provider,
+              runtime_mode,
+              interaction_mode,
+              active_provider_thread_id,
+              created_at,
+              updated_at,
+              archived_at,
+              deleted_at,
+              payload_json,
+              json_valid(payload_json) AS is_json_valid
+            FROM orchestration_v2_projection_threads
+            WHERE thread_id = ${threadId}
+          `;
+          if (threadRow === undefined) return { threadRow: undefined, tombstoneJson: null };
+          let tombstoneJson = redactThreadPayloadJson(threadRow.payload_json);
+          if (tombstoneJson === null) {
+            const eventRows = yield* sql<{ readonly payload_json: string }>`
+              SELECT payload_json
+              FROM orchestration_events
+                INDEXED BY idx_orchestration_events_agent_stream_sequence
               WHERE application_event_version = 2
                 AND aggregate_kind = 'thread'
                 AND stream_id = ${threadId}
-            )
-            AND event_type NOT IN ('thread.created', 'thread.deleted')
-            AND NOT (
-              event_type = 'run.updated'
-              AND CASE WHEN json_valid(payload_json)
-                THEN json_extract(payload_json, '$.status') = 'running'
-                ELSE 1 END
-            )
-        `;
+                AND event_type IN ('thread.deleted', 'thread.created')
+              ORDER BY sequence DESC
+              LIMIT 20
+            `;
+            for (const eventRow of eventRows) {
+              tombstoneJson = redactThreadPayloadJson(eventRow.payload_json);
+              if (tombstoneJson !== null) break;
+            }
+          }
+          if (tombstoneJson === null) {
+            tombstoneJson = buildMinimalDeletedThreadTombstone(threadRow);
+          }
+          return { threadRow, tombstoneJson };
+        });
+
+        // A crash can erase messages but leave the cleanup effects, so the decision is saved
+        // before the first deletion. Retries never promote it once usage or settled effects
+        // have disappeared.
+        const initialSetup = yield* guard(
+          Effect.gen(function* () {
+            yield* sql`
+              INSERT INTO worktree_unused_side_chats (
+                thread_id, command_id, purge_effect_id, deleted_at, project_id, worktree_path,
+                branch, root_thread_id, parent_thread_id, state
+              )
+              SELECT t.thread_id, p.command_id, p.effect_id, t.deleted_at, t.project_id,
+                CASE WHEN json_valid(t.payload_json) AND json_type(t.payload_json, '$.worktreePath') = 'text'
+                  THEN json_extract(t.payload_json, '$.worktreePath') END,
+                CASE WHEN json_valid(t.payload_json) AND json_type(t.payload_json, '$.branch') = 'text'
+                  THEN json_extract(t.payload_json, '$.branch') END,
+                CASE WHEN json_valid(t.payload_json) AND json_type(t.payload_json, '$.lineage.rootThreadId') = 'text'
+                  THEN json_extract(t.payload_json, '$.lineage.rootThreadId') END,
+                CASE WHEN json_valid(t.payload_json) AND json_type(t.payload_json, '$.lineage.parentThreadId') = 'text'
+                  THEN json_extract(t.payload_json, '$.lineage.parentThreadId') END,
+                CASE
+                  WHEN (SELECT count(DISTINCT e.effect_type) FROM orchestration_v2_effect_outbox e
+                    WHERE e.thread_id = t.thread_id AND e.command_id = p.command_id AND e.status = 'succeeded'
+                      AND e.effect_type IN ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup')) = 3
+                  THEN 'pending'
+                  ELSE 'unproven'
+                END
+              FROM orchestration_v2_projection_threads t
+              JOIN orchestration_v2_effect_outbox p ON p.thread_id = t.thread_id
+              WHERE t.thread_id = ${threadId} AND t.deleted_at IS NOT NULL
+                AND p.effect_type = 'thread-content.purge' AND p.status IN ('pending', 'running')
+                AND CASE WHEN json_valid(p.payload_json)
+                  THEN json_type(p.payload_json, '$.unusedSideChat') = 'true' ELSE 0 END
+                AND CASE WHEN json_valid(t.payload_json) THEN (
+                  json_type(t.payload_json, '$.lineage.sideChat') = 'true'
+                  AND json_extract(t.payload_json, '$.lineage.relationshipToParent') = 'fork'
+                  AND json_type(t.payload_json, '$.lineage.rootThreadId') = 'text'
+                  AND json_type(t.payload_json, '$.lineage.parentThreadId') = 'text'
+                  AND json_type(t.payload_json, '$.worktreePath') = 'text'
+                  AND json_type(t.payload_json, '$.branch') = 'text'
+                ) ELSE 0 END
+              ON CONFLICT(thread_id) DO NOTHING
+            `;
+            const { threadRow, tombstoneJson } = yield* resolveTombstoneInTx();
+            if (threadRow !== undefined && threadRow.is_json_valid === 0) {
+              const parsed = parseJsonObjectSafe(threadRow.payload_json);
+              const lineage =
+                parsed !== null &&
+                typeof parsed.lineage === "object" &&
+                parsed.lineage !== null &&
+                !Array.isArray(parsed.lineage)
+                  ? (parsed.lineage as Record<string, unknown>)
+                  : null;
+              if (
+                parsed !== null &&
+                lineage !== null &&
+                lineage.sideChat === true &&
+                lineage.relationshipToParent === "fork" &&
+                typeof lineage.rootThreadId === "string" &&
+                typeof lineage.parentThreadId === "string" &&
+                typeof parsed.worktreePath === "string" &&
+                typeof parsed.branch === "string"
+              ) {
+                yield* sql`
+                  INSERT INTO worktree_unused_side_chats (
+                    thread_id, command_id, purge_effect_id, deleted_at, project_id, worktree_path,
+                    branch, root_thread_id, parent_thread_id, state
+                  )
+                  SELECT t.thread_id, p.command_id, p.effect_id, t.deleted_at, t.project_id,
+                    ${parsed.worktreePath},
+                    ${parsed.branch},
+                    ${lineage.rootThreadId},
+                    ${lineage.parentThreadId},
+                    CASE
+                      WHEN (SELECT count(DISTINCT e.effect_type) FROM orchestration_v2_effect_outbox e
+                        WHERE e.thread_id = t.thread_id AND e.command_id = p.command_id AND e.status = 'succeeded'
+                          AND e.effect_type IN ('scheduled-tasks.cleanup', 'terminal.cleanup', 'preview.cleanup')) = 3
+                      THEN 'pending'
+                      ELSE 'unproven'
+                    END
+                  FROM orchestration_v2_projection_threads t
+                  JOIN orchestration_v2_effect_outbox p ON p.thread_id = t.thread_id
+                  WHERE t.thread_id = ${threadId} AND t.deleted_at IS NOT NULL
+                    AND p.effect_type = 'thread-content.purge' AND p.status IN ('pending', 'running')
+                    AND CASE WHEN json_valid(p.payload_json)
+                      THEN json_type(p.payload_json, '$.unusedSideChat') = 'true' ELSE 0 END
+                  ON CONFLICT(thread_id) DO NOTHING
+                `;
+              }
+            }
+            // Usage found by any purge revokes the receipt, also one completed by an earlier purge.
+            yield* sql`
+              UPDATE worktree_unused_side_chats AS s SET state = 'refused'
+              WHERE s.thread_id = ${threadId} AND s.state <> 'refused'
+                AND (EXISTS (SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = s.thread_id)
+                  OR EXISTS (SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = s.thread_id)
+                  OR EXISTS (SELECT 1 FROM command_runs WHERE thread_id = s.thread_id)
+                  OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox e
+                    WHERE e.thread_id = s.thread_id AND e.effect_id <> s.purge_effect_id AND e.status <> 'succeeded'))
+            `;
+            yield* sql`
+              UPDATE orchestration_events
+              SET payload_json = json_remove(
+                json_set(payload_json, '$.title', ${DELETED_THREAD_TITLE}),
+                '$.guestShare'
+              )
+              WHERE application_event_version = 2
+                AND aggregate_kind = 'thread'
+                AND stream_id = ${threadId}
+                AND event_type IN ('thread.created', 'thread.deleted')
+                AND json_valid(payload_json)
+            `;
+            // The head row only holds the stream's position, so any other head becomes the tombstone.
+            // First, so the head never borrows a prompt from an anchor already deleted below.
+            if (tombstoneJson !== null) {
+              yield* sql`
+                UPDATE orchestration_events
+                SET event_type = 'thread.deleted', payload_json = ${tombstoneJson}, metadata_json = '{}'
+                WHERE sequence = (
+                    SELECT MAX(sequence) FROM orchestration_events
+                    WHERE application_event_version = 2
+                      AND aggregate_kind = 'thread'
+                      AND stream_id = ${threadId}
+                  )
+                  AND event_type NOT IN ('thread.created', 'thread.deleted')
+                  AND NOT (
+                    event_type = 'run.updated'
+                    AND CASE WHEN json_valid(payload_json)
+                      THEN json_extract(payload_json, '$.status') = 'running'
+                      ELSE 1 END
+                  )
+              `;
+            }
+            return tombstoneJson;
+          }),
+        );
+        if (Option.isNone(initialSetup)) continue;
+        const fallbackTombstone = initialSetup.value;
+
+        // Redact any deep or malformed thread.created/thread.deleted events in bounded batches.
+        let aborted = false;
+        let unparsedEventCursor = 0;
+        while (!aborted) {
+          const unparsedEventRows = yield* sql<{
+            readonly sequence: number;
+            readonly payload_bytes: number;
+          }>`
+            SELECT sequence, octet_length(payload_json) AS payload_bytes
+            FROM orchestration_events
+              INDEXED BY idx_orchestration_events_agent_stream_sequence
+            WHERE application_event_version = 2
+              AND aggregate_kind = 'thread'
+              AND stream_id = ${threadId}
+              AND event_type IN ('thread.created', 'thread.deleted')
+              AND sequence > ${unparsedEventCursor}
+              AND NOT json_valid(payload_json)
+            ORDER BY sequence ASC
+            LIMIT ${PAGE_SIZE}
+          `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+          if (unparsedEventRows.length === 0) break;
+          const eventCursor = new CandidateCursor<number>(
+            unparsedEventRows.map((row) => ({
+              key: row.sequence,
+              estimatedBytes: row.payload_bytes,
+            })),
+          );
+          while (eventCursor.hasMore) {
+            const batch = yield* fetchNextBoundedAnyEventBatchBySequences(
+              sql,
+              eventCursor,
+              maxBatchBytes,
+              false,
+            );
+            const eventUpdates: Array<{
+              readonly sequence: number;
+              readonly originalJson: string;
+              readonly redactedJson: string;
+            }> = [];
+            for (const event of batch) {
+              if (isThreadPayloadRedacted(event.payload_json)) continue;
+              const redacted = redactThreadPayloadJson(event.payload_json) ?? fallbackTombstone;
+              if (redacted !== null && redacted !== event.payload_json) {
+                eventUpdates.push({
+                  sequence: event.sequence,
+                  originalJson: event.payload_json,
+                  redactedJson: redacted,
+                });
+              }
+            }
+            if (eventUpdates.length > 0) {
+              const applied = yield* guard(
+                Effect.forEach(
+                  eventUpdates,
+                  ({ sequence, originalJson, redactedJson }) => sql`
+                    UPDATE orchestration_events
+                    SET payload_json = ${redactedJson}
+                    WHERE sequence = ${sequence}
+                      AND payload_json = ${originalJson}
+                  `,
+                ),
+              );
+              if (Option.isNone(applied)) {
+                aborted = true;
+                break;
+              }
+              yield* Effect.yieldNow;
+            }
+          }
+          const last = unparsedEventRows.at(-1);
+          if (last === undefined || unparsedEventRows.length < PAGE_SIZE) break;
+          unparsedEventCursor = last.sequence;
+          yield* betweenPages;
+        }
+        if (aborted) continue;
+
         for (const table of DELETED_THREAD_CONTENT_TABLES) {
-          yield* drain(sql`
+          const ok = yield* drain(sql`
             DELETE FROM ${sql(table)}
             WHERE rowid IN (
               SELECT rowid FROM ${sql(table)} WHERE thread_id = ${threadId} LIMIT ${PURGE_BATCH_SIZE}
             )
             RETURNING 1 AS purged
           `);
+          if (!ok) {
+            aborted = true;
+            break;
+          }
         }
+        if (aborted) continue;
+
         // Keep only what the pruner keeps for any stream: replay still delivers the deletion.
-        yield* drain(sql`
+        const drainedEvents = yield* drain(sql`
           DELETE FROM orchestration_events
           WHERE sequence IN (
             SELECT sequence FROM orchestration_events
@@ -1288,38 +2480,114 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           )
           RETURNING 1 AS purged
         `);
+        if (!drainedEvents) continue;
+
         // Settled requests can hold answers, feedback, and titles. A failed one stays as the
         // marker that keeps a deleted thread's worktree, so only its text goes.
-        yield* sql`
-          DELETE FROM orchestration_v2_effect_outbox
-          WHERE thread_id = ${threadId} AND status IN ('succeeded', 'cancelled')
-        `;
-        yield* sql`
-          UPDATE orchestration_v2_effect_outbox
-          SET payload_json = CASE
-            WHEN NOT json_valid(payload_json) THEN payload_json
-            WHEN json_type(payload_json, '$.title') = 'text'
-              THEN json_set(payload_json, '$.title', ${DELETED_THREAD_TITLE})
-            ELSE json_remove(payload_json, '$.feedback', '$.answers')
-          END,
-            last_error = NULL
-          WHERE thread_id = ${threadId} AND status = 'failed'
-        `;
+        const outboxStep = yield* guard(
+          Effect.gen(function* () {
+            yield* sql`
+              DELETE FROM orchestration_v2_effect_outbox
+              WHERE thread_id = ${threadId} AND status IN ('succeeded', 'cancelled')
+            `;
+            yield* sql`
+              UPDATE orchestration_v2_effect_outbox
+              SET payload_json = json_remove(
+                    CASE
+                      WHEN json_type(payload_json, '$.title') = 'text'
+                      THEN json_set(payload_json, '$.title', ${DELETED_THREAD_TITLE})
+                      ELSE payload_json
+                    END,
+                    '$.feedback',
+                    '$.answers'
+                  ),
+                  last_error = NULL
+              WHERE thread_id = ${threadId}
+                AND status = 'failed'
+                AND json_valid(payload_json)
+            `;
+          }),
+        );
+        if (Option.isNone(outboxStep)) continue;
+
+        let failedEffectCursor = "";
+        while (!aborted) {
+          const unparsedEffects = yield* sql<{
+            readonly effect_id: string;
+            readonly payload_json: string;
+          }>`
+            SELECT effect_id, payload_json
+            FROM orchestration_v2_effect_outbox
+            WHERE thread_id = ${threadId}
+              AND status = 'failed'
+              AND effect_id > ${failedEffectCursor}
+              AND NOT json_valid(payload_json)
+            ORDER BY effect_id ASC
+            LIMIT ${PAGE_SIZE}
+          `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+          if (unparsedEffects.length === 0) break;
+          const effectUpdates: Array<{
+            readonly effectId: string;
+            readonly originalJson: string;
+            readonly redactedJson: string;
+          }> = [];
+          for (const effect of unparsedEffects) {
+            const redacted = redactFailedOutboxPayloadJson(effect.payload_json);
+            if (redacted !== null) {
+              effectUpdates.push({
+                effectId: effect.effect_id,
+                originalJson: effect.payload_json,
+                redactedJson: redacted,
+              });
+            }
+          }
+          if (effectUpdates.length > 0) {
+            const applied = yield* guard(
+              Effect.forEach(
+                effectUpdates,
+                ({ effectId, originalJson, redactedJson }) => sql`
+                  UPDATE orchestration_v2_effect_outbox
+                  SET payload_json = ${redactedJson}, last_error = NULL
+                  WHERE effect_id = ${effectId}
+                    AND status = 'failed'
+                    AND payload_json = ${originalJson}
+                `,
+              ),
+            );
+            if (Option.isNone(applied)) {
+              aborted = true;
+              break;
+            }
+          }
+          const last = unparsedEffects.at(-1);
+          if (last === undefined || unparsedEffects.length < PAGE_SIZE) break;
+          failedEffectCursor = last.effect_id;
+          yield* betweenPages;
+        }
+        if (aborted) continue;
+
         // Its v1 events then go with the imported-history prune, and no import refills it.
-        yield* sql`
-          UPDATE orchestration_v2_legacy_imports
-          SET transcript_imported_at = ${now}
-          WHERE thread_id = ${threadId} AND transcript_imported_at IS NULL
-        `;
-        // Last, because the new title is what marks the purge as done.
-        yield* sql`
-          UPDATE projection_threads SET title = ${DELETED_THREAD_TITLE} WHERE thread_id = ${threadId}
-        `;
-        yield* sql`
-          UPDATE orchestration_v2_projection_threads
-          SET title = ${DELETED_THREAD_TITLE}, payload_json = ${tombstone}
-          WHERE thread_id = ${threadId}
-        `;
+        // Last, because the new title and redacted tombstone are what mark the purge as done.
+        yield* guard(
+          Effect.gen(function* () {
+            yield* sql`
+              UPDATE orchestration_v2_legacy_imports
+              SET transcript_imported_at = ${now}
+              WHERE thread_id = ${threadId} AND transcript_imported_at IS NULL
+            `;
+            const { tombstoneJson } = yield* resolveTombstoneInTx();
+            if (tombstoneJson !== null) {
+              yield* sql`
+                UPDATE projection_threads SET title = ${DELETED_THREAD_TITLE} WHERE thread_id = ${threadId}
+              `;
+              yield* sql`
+                UPDATE orchestration_v2_projection_threads
+                SET title = ${DELETED_THREAD_TITLE}, payload_json = ${tombstoneJson}
+                WHERE thread_id = ${threadId}
+              `;
+            }
+          }),
+        );
       }
       return purged;
     });
@@ -1408,13 +2676,14 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           Effect.mapError((cause) => new ProjectionMaintenanceError({ operation, cause })),
         );
 
-    // Untraced: runs once per item row and event. Undefined when the payload does not decode,
+    // Untraced: runs once per item row and event. Undefined when unreadable/unencodable,
     // null when the item keeps its full output.
     const prunedItemPayload = Effect.fnUntraced(function* (payloadJson: string) {
       const decoded = yield* Effect.result(decodeTurnItemPayload(payloadJson));
       if (Result.isFailure(decoded)) return undefined;
       if (keepsFullOutput(decoded.success)) return null;
-      return yield* encodeTurnItemPayload(projectTurnItemForWire(decoded.success));
+      const encoded = yield* encodeTurnItemPayloadSafe(projectTurnItemForWire(decoded.success));
+      return encoded ?? undefined;
     });
 
     // Hydrates from one raw payload_json fetch plus indexed columns so retention never double-fetches.
@@ -1424,16 +2693,21 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       const decoded = yield* Effect.result(decodeTurnItemUnknown(hydrated));
       if (Result.isFailure(decoded)) return undefined;
       if (keepsFullOutput(decoded.success)) return null;
-      const encoded = yield* encodeTurnItemPayload(projectTurnItemForWire(decoded.success));
-      return stripTurnItemPayloadColumns(encoded);
+      const stored = yield* encodeStrippedProjectionPayloadSafe(
+        projectTurnItemForWire(decoded.success),
+      );
+      return stored ?? undefined;
     });
 
     // A fork reads inherited items from its source's rows, and side chats and subagents live in
     // their parent's view, so a chat is cold only when its whole family is: every listed chat
     // settled, archived or deleted, none pinned, and none active since idleBefore.
-    const familyIsCold = (threadId: string, rootThreadId: string, idleBefore: string) =>
-      sql<{ readonly cold: number }>`
-        WITH RECURSIVE ${referencedSources}
+    const familyIsCold = Effect.fnUntraced(function* (
+      threadId: string,
+      rootThreadId: string,
+      idleBefore: string,
+    ) {
+      const [row] = yield* sql<{ readonly cold: number }>`
         SELECT (
           EXISTS (
             SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ${rootThreadId}
@@ -1462,9 +2736,44 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                 ) ELSE 1 END
               )
           )
-          AND NOT EXISTS (SELECT 1 FROM referenced_sources WHERE thread_id = ${threadId})
         ) AS cold
-      `.pipe(Effect.map((rows) => rows[0]?.cold === 1));
+      `;
+      if (row?.cold !== 1) return false;
+      const dep = yield* readUnparsedThreadDependencyState();
+      if (dep.hasUnreadableAnyThread || dep.hasUnknownFamilyThread) return false;
+      const unparsedMembers = dep.membersByRoot.get(rootThreadId);
+      if (
+        unparsedMembers !== undefined &&
+        unparsedMembers.some((member) => isUnparsedMemberWarm(member, idleBefore))
+      ) {
+        return false;
+      }
+      const refs = yield* resolveReferencedSources(dep);
+      return !refs.blocked && !refs.referenced.has(threadId);
+    });
+
+    const resolveRootThreadId = Effect.fnUntraced(function* (
+      threadId: string,
+      sqlRootThreadId: string | null,
+      unparsedJson: number,
+    ) {
+      if (sqlRootThreadId !== null) return sqlRootThreadId;
+      if (unparsedJson !== 1) return null;
+      const [row] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json
+        FROM orchestration_v2_projection_threads
+        WHERE thread_id = ${threadId}
+      `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
+      if (row === undefined) return null;
+      const parsed = parseJsonObjectSafe(row.payload_json);
+      if (parsed === null) return null;
+      const lineage = parsed.lineage;
+      const root =
+        typeof lineage === "object" && lineage !== null && !Array.isArray(lineage)
+          ? (lineage as { readonly rootThreadId?: unknown }).rootThreadId
+          : undefined;
+      return typeof root === "string" ? root : null;
+    });
 
     // Pacing leaves time for the family to reopen, so every write checks it again inside its
     // transaction, which the single writer serializes with every other write.
@@ -1477,69 +2786,36 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           ),
         );
 
-    const fetchNextBoundedRetentionProjectionBatch = Effect.fnUntraced(function* (
-      candidates: ReadonlyArray<CandidateEstimate<string>>,
+    const fetchNextBoundedRetentionProjectionBatch = (
+      cursor: CandidateCursor<string>,
       idleBefore: string,
       maxBatchBytes: number,
-    ) {
-      if (candidates.length === 0) {
-        return {
-          rows: [] as ReadonlyArray<TurnItemPayloadColumnRow>,
-          remaining: [] as Array<CandidateEstimate<string>>,
-        };
-      }
-      const { prospective, tail } = takeProspectivePrefix(
-        candidates,
-        IMAGE_STRIP_BATCH_SIZE,
+    ) =>
+      fetchNextBoundedBatch<string, TurnItemPayloadColumnRow>(
+        sql,
+        cursor,
         maxBatchBytes,
+        (keys) =>
+          sql<{ readonly turn_item_id: string; readonly payload_bytes: number }>`
+            SELECT turn_item_id, octet_length(payload_json) AS payload_bytes
+            FROM orchestration_v2_projection_turn_items
+            WHERE turn_item_id IN ${sql.in(keys)}
+              AND type IN ('command_execution', 'dynamic_tool')
+              AND status IN ${sql.in(SETTLED_ITEM_STATUSES)}
+              AND updated_at < ${idleBefore}
+            ORDER BY ordinal ASC, turn_item_id ASC
+          `.pipe(
+            Effect.map((rows) =>
+              rows.map((row) => ({ key: row.turn_item_id, payloadBytes: row.payload_bytes })),
+            ),
+          ),
+        (keys) => sql<TurnItemPayloadColumnRow>`
+          SELECT ${sql.literal(TURN_ITEM_PAYLOAD_COLUMN_SELECT)}
+          FROM orchestration_v2_projection_turn_items
+          WHERE turn_item_id IN ${sql.in(keys)}
+          ORDER BY ordinal ASC, turn_item_id ASC
+        `,
       );
-      const prospectiveIds = prospective.map((entry) => entry.key);
-      return yield* sql
-        .withTransaction(
-          Effect.gen(function* () {
-            const sizes = yield* sql<{
-              readonly turn_item_id: string;
-              readonly payload_bytes: number;
-            }>`
-              SELECT turn_item_id, octet_length(payload_json) AS payload_bytes
-              FROM orchestration_v2_projection_turn_items
-              WHERE turn_item_id IN ${sql.in(prospectiveIds)}
-                AND type IN ('command_execution', 'dynamic_tool')
-                AND status IN ${sql.in(SETTLED_ITEM_STATUSES)}
-                AND updated_at < ${idleBefore}
-              ORDER BY ordinal ASC, turn_item_id ASC
-            `;
-            if (sizes.length === 0) {
-              return {
-                rows: [] as ReadonlyArray<TurnItemPayloadColumnRow>,
-                remaining: tail,
-              };
-            }
-            const { batch, remaining: deferred } = takeNextBoundedBatch(
-              sizes.map((row) => ({ key: row.turn_item_id, payloadBytes: row.payload_bytes })),
-              IMAGE_STRIP_BATCH_SIZE,
-              maxBatchBytes,
-            );
-            const rows = yield* sql<TurnItemPayloadColumnRow>`
-              SELECT ${sql.literal(TURN_ITEM_PAYLOAD_COLUMN_SELECT)}
-              FROM orchestration_v2_projection_turn_items
-              WHERE turn_item_id IN ${sql.in(batch.map((entry) => entry.key))}
-              ORDER BY ordinal ASC, turn_item_id ASC
-            `;
-            return {
-              rows,
-              remaining: [
-                ...deferred.map((entry) => ({
-                  key: entry.key,
-                  estimatedBytes: entry.payloadBytes,
-                })),
-                ...tail,
-              ],
-            };
-          }),
-        )
-        .pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-    });
 
     // Projection rows first, then every event of those items, so a rebuild replays the pruned shape.
     // Each read scans one bounded page; writes run in their own short transaction between pages.
@@ -1574,7 +2850,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
       const lastSequence = stream?.last_sequence ?? 0;
 
-      const prunedItemIds = new Set<string>();
+      // Track settled item IDs needing historical event reconciliation independently of whether
+      // their current projection row is rewritten (e.g. replacement MCP App keeps its live output
+      // while earlier ordinary tool events for the same ID are still evaluated and pruned).
+      const reconcileEventItemIds = new Set<string>();
       let hadConflict = false;
       let ordinalCursor = Number.MIN_SAFE_INTEGER;
       let itemCursor = "";
@@ -1608,28 +2887,36 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           ORDER BY ordinal, turn_item_id
           LIMIT ${PAGE_SIZE}
         `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-        let remainingCandidates: ReadonlyArray<CandidateEstimate<string>> = items
-          .filter((row) => row.candidate === 1)
-          .map((row) => ({ key: row.turn_item_id, estimatedBytes: row.payload_bytes }));
-        while (remainingCandidates.length > 0) {
-          const next = yield* fetchNextBoundedRetentionProjectionBatch(
-            remainingCandidates,
+        const candidateCursor = new CandidateCursor<string>(
+          items
+            .filter((row) => row.candidate === 1)
+            .map((row) => ({ key: row.turn_item_id, estimatedBytes: row.payload_bytes })),
+        );
+        while (candidateCursor.hasMore) {
+          const batch = yield* fetchNextBoundedRetentionProjectionBatch(
+            candidateCursor,
             input.idleBefore,
             maxBatchBytes,
           );
-          remainingCandidates = next.remaining;
-          if (next.rows.length === 0) continue;
+          if (batch.length === 0) continue;
           const updates: Array<{
             readonly row: TurnItemPayloadColumnRow;
             readonly json: string;
           }> = [];
-          for (const row of next.rows) {
+          for (const row of batch) {
             const pruned = yield* prunedProjectionRow(row);
-            if (pruned === undefined) unreadableItemCount += 1;
-            // A pass that stopped before rewriting the events left this row pruned.
-            else if (pruned === null) continue;
-            else if (pruned === row.payload_json) prunedItemIds.add(row.turn_item_id);
-            else updates.push({ row, json: pruned });
+            if (pruned === undefined) {
+              unreadableItemCount += 1;
+              reconcileEventItemIds.add(row.turn_item_id);
+            } else if (pruned === null) {
+              // Live projection keeps full output (e.g. MCP App); still inspect historical events
+              // for this item ID independently so superseded ordinary tool events get pruned.
+              reconcileEventItemIds.add(row.turn_item_id);
+            } else if (pruned === row.payload_json) {
+              reconcileEventItemIds.add(row.turn_item_id);
+            } else {
+              updates.push({ row, json: pruned });
+            }
           }
           yield* Effect.yieldNow;
           if (updates.length > 0) {
@@ -1651,7 +2938,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             if (Option.isNone(updated)) return done(false);
             const updatedIds = new Set(updated.value.flat().map((row) => row.turn_item_id));
             for (const id of updatedIds) {
-              prunedItemIds.add(id);
+              reconcileEventItemIds.add(id);
               itemCount += 1;
             }
             yield* Effect.yieldNow;
@@ -1662,7 +2949,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               // Withhold the completion mark on any concurrent overwrite and still reconcile
               // pre-race events (<= lastSequence) so an output-less revision cannot leave them behind.
               hadConflict = true;
-              for (const id of conflictedItemIds) prunedItemIds.add(id);
+              for (const id of conflictedItemIds) reconcileEventItemIds.add(id);
             }
           }
         }
@@ -1674,7 +2961,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       }
 
       let sequenceCursor = 0;
-      while (prunedItemIds.size > 0) {
+      while (reconcileEventItemIds.size > 0) {
         const events = yield* sql<{
           readonly sequence: number;
           readonly item_id: string | null;
@@ -1687,6 +2974,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               WHEN application_event_version = 2
                 AND event_type = 'turn-item.updated'
                 AND json_valid(payload_json)
+                AND json_type(payload_json, '$.id') = 'text'
               THEN json_extract(payload_json, '$.id')
             END AS item_id,
             CASE
@@ -1713,37 +3001,47 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const unparsedSequences = new Set(
           events.filter((event) => event.unparsed_json === 1).map((event) => event.sequence),
         );
-        let remainingMatched: ReadonlyArray<CandidateEstimate<number>> = events
-          .filter(
-            (event) =>
-              (event.item_id !== null && prunedItemIds.has(event.item_id)) ||
-              event.unparsed_json === 1,
-          )
-          .map((event) => ({ key: event.sequence, estimatedBytes: event.payload_bytes }));
-        while (remainingMatched.length > 0) {
-          const next = yield* fetchNextBoundedEventBatchBySequences(
+        const matchedCursor = new CandidateCursor<number>(
+          events
+            .filter(
+              (event) =>
+                (typeof event.item_id === "string" && reconcileEventItemIds.has(event.item_id)) ||
+                event.unparsed_json === 1,
+            )
+            .map((event) => ({ key: event.sequence, estimatedBytes: event.payload_bytes })),
+        );
+        while (matchedCursor.hasMore) {
+          const batch = yield* fetchNextBoundedEventBatchBySequences(
             sql,
-            remainingMatched,
+            matchedCursor,
             maxBatchBytes,
           );
-          remainingMatched = next.remaining;
-          if (next.rows.length === 0) continue;
+          if (batch.length === 0) continue;
           const updates: Array<{
             readonly sequence: number;
             readonly originalJson: string;
             readonly json: string;
           }> = [];
-          for (const event of next.rows) {
+          for (const event of batch) {
             if (unparsedSequences.has(event.sequence)) {
               const decoded = yield* Effect.result(decodeTurnItemPayload(event.payload_json));
               if (Result.isFailure(decoded)) {
                 unreadableItemCount += 1;
                 continue;
               }
-              if (!prunedItemIds.has(decoded.success.id) || keepsFullOutput(decoded.success)) {
+              if (
+                !reconcileEventItemIds.has(decoded.success.id) ||
+                keepsFullOutput(decoded.success)
+              ) {
                 continue;
               }
-              const pruned = yield* encodeTurnItemPayload(projectTurnItemForWire(decoded.success));
+              const pruned = yield* encodeTurnItemPayloadSafe(
+                projectTurnItemForWire(decoded.success),
+              );
+              if (pruned === null) {
+                unreadableItemCount += 1;
+                continue;
+              }
               if (pruned !== event.payload_json) {
                 updates.push({
                   sequence: event.sequence,
@@ -1784,18 +3082,19 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             const updatedSequences = new Set(written.value.flat().map((row) => row.sequence));
             eventCount += updatedSequences.size;
             yield* Effect.yieldNow;
-            let remainingMissed: ReadonlyArray<CandidateEstimate<number>> = updates
-              .filter(({ sequence }) => !updatedSequences.has(sequence))
-              .map(({ sequence }) => ({ key: sequence, estimatedBytes: null }));
-            while (remainingMissed.length > 0) {
-              const check = yield* fetchNextBoundedEventBatchBySequences(
+            const missedCursor = new CandidateCursor<number>(
+              updates
+                .filter(({ sequence }) => !updatedSequences.has(sequence))
+                .map(({ sequence }) => ({ key: sequence, estimatedBytes: null })),
+            );
+            while (missedCursor.hasMore) {
+              const checkBatch = yield* fetchNextBoundedEventBatchBySequences(
                 sql,
-                remainingMissed,
+                missedCursor,
                 maxBatchBytes,
               );
-              remainingMissed = check.remaining;
-              if (check.rows.length === 0) continue;
-              for (const row of check.rows) {
+              if (checkBatch.length === 0) continue;
+              for (const row of checkBatch) {
                 const rechecked = yield* prunedItemPayload(row.payload_json);
                 if (
                   rechecked === undefined ||
@@ -1881,6 +3180,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             readonly thread_id: string;
             readonly updated_at: string;
             readonly root_thread_id: string | null;
+            readonly unparsed_json: number;
             readonly candidate: number;
           }>`
             WITH page AS (
@@ -1894,7 +3194,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               page.thread_id,
               page.updated_at,
               CASE WHEN json_valid(page.payload_json)
+                AND json_type(page.payload_json, '$.lineage.rootThreadId') = 'text'
                 THEN json_extract(page.payload_json, '$.lineage.rootThreadId') END AS root_thread_id,
+              CASE WHEN NOT json_valid(page.payload_json) THEN 1 ELSE 0 END AS unparsed_json,
               (
                 page.updated_at < ${idleBefore}
                 AND (
@@ -1909,10 +3211,16 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
 
           for (const thread of threads) {
-            if (thread.candidate !== 1 || thread.root_thread_id === null) continue;
+            if (thread.candidate !== 1) continue;
+            const rootThreadId = yield* resolveRootThreadId(
+              thread.thread_id,
+              thread.root_thread_id,
+              thread.unparsed_json,
+            );
+            if (rootThreadId === null) continue;
             const result = yield* pruneThreadToolOutput({
               threadId: thread.thread_id,
-              rootThreadId: thread.root_thread_id,
+              rootThreadId,
               updatedAt: thread.updated_at,
               idleBefore,
               betweenPages,
@@ -1978,6 +3286,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       `;
 
       const maxBatchBytes = yield* ToolOutputImageStripBatchMaxBytes;
+      const rewindCoordinator = makeRewindCoordinator(maxBatchBytes);
       const seen = new Set<string>();
       // Provider turns whose newest event has no token usage keep the newest one that has it.
       const missingTokenUsage = new Set<string>();
@@ -1986,7 +3295,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const rows = yield* sql<{
           readonly sequence: number;
           readonly event_type: string;
-          readonly entity_id: string | null;
+          readonly entity_id: unknown;
           readonly commanded: number;
           readonly has_token_usage: number;
         }>`
@@ -1996,18 +3305,26 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             CASE
               WHEN event_type IN ${sql.in(LATEST_ONLY_EVENT_TYPES)}
                 AND json_valid(payload_json)
-              THEN CASE
-                WHEN event_type <> 'turn-item.updated'
+                AND (
+                  event_type <> 'turn-item.updated'
                   OR json_extract(payload_json, '$.type') IS NOT 'subagent'
-                THEN json_extract(
+                )
+                AND json_type(
                   payload_json,
                   CASE
                     WHEN event_type = 'provider-thread.pinned-instructions-set'
                     THEN '$.providerThreadId'
                     ELSE '$.id'
                   END
-                )
-              END
+                ) = 'text'
+              THEN json_extract(
+                payload_json,
+                CASE
+                  WHEN event_type = 'provider-thread.pinned-instructions-set'
+                  THEN '$.providerThreadId'
+                  ELSE '$.id'
+                END
+              )
             END AS entity_id,
             command_id IS NOT NULL AS commanded,
             CASE
@@ -2025,7 +3342,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
         const obsolete: number[] = [];
         for (const row of rows) {
-          if (row.entity_id === null) continue;
+          if (typeof row.entity_id !== "string") continue;
           const key = encodeEntityKey([row.event_type, input.threadId, row.entity_id]);
           if (!seen.has(key)) {
             seen.add(key);
@@ -2040,9 +3357,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           }
         }
         const rewindRowId =
-          obsolete.length > 0
-            ? yield* findMinImageStripItemRowIdForEvents(obsolete, maxBatchBytes)
-            : null;
+          obsolete.length > 0 ? yield* rewindCoordinator.findMinRowIdForEvents(obsolete) : null;
         yield* Effect.yieldNow;
         if (obsolete.length > 0) {
           const now = yield* DateTime.now;
@@ -2058,6 +3373,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             ),
           );
           if (Option.isNone(deleted)) return done(false);
+          if (rewindRowId !== null) rewindCoordinator.noteRewind(rewindRowId);
           deletedEventCount += obsolete.length;
           yield* Effect.yieldNow;
         }
@@ -2086,6 +3402,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           const threads = yield* sql<{
             readonly thread_id: string;
             readonly root_thread_id: string | null;
+            readonly unparsed_json: number;
             readonly candidate: number;
           }>`
             WITH page AS (
@@ -2098,7 +3415,9 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             SELECT
               page.thread_id,
               CASE WHEN json_valid(page.payload_json)
+                AND json_type(page.payload_json, '$.lineage.rootThreadId') = 'text'
                 THEN json_extract(page.payload_json, '$.lineage.rootThreadId') END AS root_thread_id,
+              CASE WHEN NOT json_valid(page.payload_json) THEN 1 ELSE 0 END AS unparsed_json,
               (
                 page.updated_at < ${idleBefore}
                 AND COALESCE(history.compacted_through_sequence, 0) < (
@@ -2116,10 +3435,16 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
 
           for (const thread of threads) {
-            if (thread.candidate !== 1 || thread.root_thread_id === null) continue;
+            if (thread.candidate !== 1) continue;
+            const rootThreadId = yield* resolveRootThreadId(
+              thread.thread_id,
+              thread.root_thread_id,
+              thread.unparsed_json,
+            );
+            if (rootThreadId === null) continue;
             const result = yield* compactThreadHistory({
               threadId: thread.thread_id,
-              rootThreadId: thread.root_thread_id,
+              rootThreadId,
               idleBefore,
               betweenPages,
             });
@@ -2194,33 +3519,30 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       const conflictedIds = yield* applyBatch(initialRows);
       if (conflictedIds.length > 0) {
         const stillConflictedIds: Array<string> = [];
-        let remainingRetry: ReadonlyArray<CandidateEstimate<string>> = conflictedIds.map((id) => ({
-          key: id,
-          estimatedBytes: null,
-        }));
-        while (remainingRetry.length > 0) {
-          const next = yield* fetchNextBoundedProjectionBatchByIds(
+        const retryCursor = new CandidateCursor<string>(
+          conflictedIds.map((id) => ({ key: id, estimatedBytes: null })),
+        );
+        while (retryCursor.hasMore) {
+          const batch = yield* fetchNextBoundedProjectionBatchByIds(
             sql,
-            remainingRetry,
+            retryCursor,
             maxBatchBytes,
           );
-          remainingRetry = next.remaining;
-          if (next.rows.length === 0) continue;
-          const missed = yield* applyBatch(next.rows);
+          if (batch.length === 0) continue;
+          const missed = yield* applyBatch(batch);
           for (const id of missed) stillConflictedIds.push(id);
         }
-        let remainingCheck: ReadonlyArray<CandidateEstimate<string>> = stillConflictedIds.map(
-          (id) => ({ key: id, estimatedBytes: null }),
+        const checkCursor = new CandidateCursor<string>(
+          stillConflictedIds.map((id) => ({ key: id, estimatedBytes: null })),
         );
-        while (remainingCheck.length > 0) {
-          const next = yield* fetchNextBoundedProjectionBatchByIds(
+        while (checkCursor.hasMore) {
+          const batch = yield* fetchNextBoundedProjectionBatchByIds(
             sql,
-            remainingCheck,
+            checkCursor,
             maxBatchBytes,
           );
-          remainingCheck = next.remaining;
-          if (next.rows.length === 0) continue;
-          for (const row of next.rows) {
+          if (batch.length === 0) continue;
+          for (const row of batch) {
             const remaining = yield* strippedProjectionRow(row);
             if (remaining !== null && remaining !== undefined) {
               unresolvedConflict = true;
@@ -2252,18 +3574,16 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       let unresolvedConflict = false;
       let minConflictedRowId: number | null = null;
       const conflictedItemIds = new Set<string>();
-      let remaining: ReadonlyArray<CandidateEstimate<string>> = itemIds.map((id) => ({
-        key: id,
-        estimatedBytes: null,
-      }));
+      const cursor = new CandidateCursor<string>(
+        itemIds.map((id) => ({ key: id, estimatedBytes: null })),
+      );
       let batchIndex = 0;
-      while (remaining.length > 0) {
+      while (cursor.hasMore) {
         if (batchIndex > 0) yield* betweenPages;
         // Re-measure only the next prospective slice inside a fresh reader snapshot after each pause.
-        const next = yield* fetchNextBoundedProjectionBatchByIds(sql, remaining, maxBatchBytes);
-        remaining = next.remaining;
-        if (next.rows.length === 0) continue;
-        const applied = yield* applyProjectionRows(next.rows, maxBatchBytes);
+        const batch = yield* fetchNextBoundedProjectionBatchByIds(sql, cursor, maxBatchBytes);
+        if (batch.length === 0) continue;
+        const applied = yield* applyProjectionRows(batch, maxBatchBytes);
         itemCount += applied.itemCount;
         unreadableItemCount += applied.unreadableItemCount;
         if (applied.unresolvedConflict) unresolvedConflict = true;
@@ -2353,22 +3673,23 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
         const last = rows.at(-1);
         if (last === undefined) break;
-        let remaining: ReadonlyArray<CandidateEstimate<number>> = rows
-          .filter((row) => row.candidate === 1)
-          .map((row) => ({ key: row.row_id, estimatedBytes: row.payload_bytes }));
-        const hadCandidates = remaining.length > 0;
+        const itemCandidateCursor = new CandidateCursor<number>(
+          rows
+            .filter((row) => row.candidate === 1)
+            .map((row) => ({ key: row.row_id, estimatedBytes: row.payload_bytes })),
+        );
+        const hadCandidates = itemCandidateCursor.hasMore;
         let windowUpdated = false;
         let windowConflict = false;
         let windowMinConflictedRowId: number | null = null;
-        while (remaining.length > 0) {
-          const next = yield* fetchNextBoundedProjectionBatchByRowIds(
+        while (itemCandidateCursor.hasMore) {
+          const batch = yield* fetchNextBoundedProjectionBatchByRowIds(
             sql,
-            remaining,
+            itemCandidateCursor,
             maxBatchBytes,
           );
-          remaining = next.remaining;
-          if (next.rows.length === 0) continue;
-          const applied = yield* applyProjectionRows(next.rows, maxBatchBytes);
+          if (batch.length === 0) continue;
+          const applied = yield* applyProjectionRows(batch, maxBatchBytes);
           itemCount += applied.itemCount;
           unreadableItemCount += applied.unreadableItemCount;
           for (const id of applied.strippedItemIds) strippedItemIdsThisPass.add(id);
@@ -2441,16 +3762,21 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
         const last = rows.at(-1);
         if (last === undefined) break;
-        let remaining: ReadonlyArray<CandidateEstimate<number>> = rows
-          .filter((row) => row.candidate === 1)
-          .map((row) => ({ key: row.sequence, estimatedBytes: row.payload_bytes }));
-        const hadCandidates = remaining.length > 0;
+        const eventCandidateCursor = new CandidateCursor<number>(
+          rows
+            .filter((row) => row.candidate === 1)
+            .map((row) => ({ key: row.sequence, estimatedBytes: row.payload_bytes })),
+        );
+        const hadCandidates = eventCandidateCursor.hasMore;
         let windowUpdated = false;
         let windowConflict = false;
-        while (remaining.length > 0) {
-          const next = yield* fetchNextBoundedEventBatchBySequences(sql, remaining, maxBatchBytes);
-          remaining = next.remaining;
-          if (next.rows.length === 0) continue;
+        while (eventCandidateCursor.hasMore) {
+          const batch = yield* fetchNextBoundedEventBatchBySequences(
+            sql,
+            eventCandidateCursor,
+            maxBatchBytes,
+          );
+          if (batch.length === 0) continue;
           const updates: Array<{
             readonly sequence: number;
             readonly itemId: string;
@@ -2458,7 +3784,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             readonly json: string;
           }> = [];
           const reconcileIds = new Set<string>();
-          for (const event of next.rows) {
+          for (const event of batch) {
             const stripped = yield* strippedEventPayload(event.payload_json);
             if (stripped === undefined) {
               unreadableItemCount += 1;
@@ -2527,19 +3853,20 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             if (updatedSet.size > 0) windowUpdated = true;
             yield* Effect.yieldNow;
 
-            let remainingMissed: ReadonlyArray<CandidateEstimate<number>> = readyUpdates
-              .filter(({ sequence }) => !updatedSet.has(sequence))
-              .map(({ sequence }) => ({ key: sequence, estimatedBytes: null }));
-            while (remainingMissed.length > 0) {
+            const missedEventCursor = new CandidateCursor<number>(
+              readyUpdates
+                .filter(({ sequence }) => !updatedSet.has(sequence))
+                .map(({ sequence }) => ({ key: sequence, estimatedBytes: null })),
+            );
+            while (missedEventCursor.hasMore) {
               // Confirm missed rows were deleted or converted to tombstones rather than left unstripped.
-              const check = yield* fetchNextBoundedEventBatchBySequences(
+              const checkBatch = yield* fetchNextBoundedEventBatchBySequences(
                 sql,
-                remainingMissed,
+                missedEventCursor,
                 maxBatchBytes,
               );
-              remainingMissed = check.remaining;
-              if (check.rows.length === 0) continue;
-              for (const row of check.rows) {
+              if (checkBatch.length === 0) continue;
+              for (const row of checkBatch) {
                 const rechecked = yield* strippedEventPayload(row.payload_json);
                 if (rechecked !== undefined && rechecked.json !== null) {
                   windowConflict = true;

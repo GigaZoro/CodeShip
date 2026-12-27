@@ -32,6 +32,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 import { turnItemDetailResult } from "./WireProjection.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 
@@ -1051,9 +1052,12 @@ function makeObservedSqlClient(
   sql: SqlClient.SqlClient,
   onPayloadBatch: (measurement: PayloadBatchMeasurement) => void,
 ): SqlClient.SqlClient {
-  const fn = ((strings: TemplateStringsArray, ...args: ReadonlyArray<unknown>) => {
-    const query = strings.join("?");
-    const statement = sql(strings, ...args);
+  const fn = ((first: TemplateStringsArray | string, ...args: ReadonlyArray<unknown>) => {
+    if (typeof first === "string") {
+      return (sql as unknown as (...values: ReadonlyArray<unknown>) => unknown)(first, ...args);
+    }
+    const query = first.join("?");
+    const statement = sql(first, ...args);
     if (!isTopLevelPayloadBatchSql(query)) return statement;
     return statement.pipe(
       Effect.tap((rows) =>
@@ -2436,6 +2440,20 @@ it.effect(
             occurredAt: oldDay,
             payload: deepItem,
           },
+        ],
+      });
+      // Also insert a truly malformed JSON event row strictly in the prunable range (before head).
+      yield* sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          'event:dj:malformed', 'thread', ${threadId}, 3, 'turn-item.updated',
+          ${DateTime.formatIso(oldDay)}, 'server', '{broken-json', '{}', 2
+        )
+      `;
+      yield* sink.write({
+        events: [
           {
             id: EventId.make("event:dj:head"),
             type: "turn-item.updated",
@@ -2445,16 +2463,6 @@ it.effect(
           },
         ],
       });
-      // Also insert a truly malformed JSON event row in the prunable range.
-      yield* sql`
-        INSERT INTO orchestration_events (
-          event_id, aggregate_kind, stream_id, stream_version, event_type,
-          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
-        ) VALUES (
-          'event:dj:malformed', 'thread', ${threadId}, 99, 'turn-item.updated',
-          ${DateTime.formatIso(oldDay)}, 'server', '{broken-json', '{}', 2
-        )
-      `;
       const [maxSeqRow] = yield* sql<{ readonly seq: number }>`
         SELECT MAX(sequence) AS seq FROM orchestration_events
       `;
@@ -2557,23 +2565,26 @@ it.effect(
       `;
 
       let grewDuringPause = false;
-      const reconcileFetchCounts: Array<number> = [];
-      const observeFetches: Statement.Transformer = (statement) => {
-        const [query, params] = statement.compile();
+      const observedReconcileBatches: Array<
+        PayloadBatchMeasurement & { readonly afterGrowth: boolean }
+      > = [];
+      const observedSql = makeObservedSqlClient(sql, (measurement) => {
         if (
-          query.includes("FROM orchestration_v2_projection_turn_items") &&
-          query.includes("WHERE turn_item_id IN") &&
-          !query.includes("octet_length")
+          measurement.query.includes("FROM orchestration_v2_projection_turn_items") &&
+          measurement.query.includes("WHERE turn_item_id IN")
         ) {
-          reconcileFetchCounts.push(params.length);
+          observedReconcileBatches.push({ ...measurement, afterGrowth: grewDuringPause });
         }
-        return Effect.succeed(statement);
-      };
+      });
+      const observedLayer = Layer.fresh(ProjectionMaintenance.layer).pipe(
+        Layer.provide(Layer.succeed(SqlClient.SqlClient, observedSql)),
+      );
 
-      const pass = yield* maintenance
-        .stripStoredToolOutputImageBytes({
+      const pass = yield* Effect.gen(function* () {
+        const observedMaint = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        return yield* observedMaint.stripStoredToolOutputImageBytes({
           betweenPages: Effect.gen(function* () {
-            if (grewDuringPause || reconcileFetchCounts.length === 0) return;
+            if (grewDuringPause || observedReconcileBatches.length === 0) return;
             grewDuringPause = true;
             // Grow targets[1] and targets[2] to ~40 KB base64 each (~80 KB combined > 60 KB cap).
             for (const target of targets.slice(1)) {
@@ -2601,16 +2612,27 @@ it.effect(
               `;
             }
           }).pipe(Effect.orDie),
-        })
-        .pipe(
-          Effect.provideService(ProjectionMaintenance.ToolOutputImageStripBatchMaxBytes, 60_000),
-          Effect.provideService(Statement.CurrentTransformer, observeFetches),
-        );
+        });
+      }).pipe(
+        Effect.provide(observedLayer),
+        Effect.provideService(ProjectionMaintenance.ToolOutputImageStripBatchMaxBytes, 60_000),
+      );
 
       assert.isTrue(grewDuringPause);
       assert.deepEqual(pass, { itemCount: 3, eventCount: 3, unreadableItemCount: 0 });
-      // Every single reconciliation fetch must stay at 1 row once rows grow to ~40 KB under the 60 KB cap.
-      assert.deepEqual(reconcileFetchCounts, [1, 1, 1]);
+      assert.equal(observedReconcileBatches.length, 3);
+      for (const batch of observedReconcileBatches) {
+        assert.equal(batch.rowCount, 1);
+        assert.isAtMost(batch.payloadBytes, 60_000);
+      }
+      const postGrowthBatches = observedReconcileBatches.filter((batch) => batch.afterGrowth);
+      assert.equal(postGrowthBatches.length, 2);
+      assert.isTrue(
+        postGrowthBatches.every(
+          (batch) =>
+            batch.rowCount === 1 && batch.payloadBytes >= 40_000 && batch.payloadBytes <= 60_000,
+        ),
+      );
     }).pipe(Effect.provide(layerTest)),
 );
 
@@ -2638,7 +2660,7 @@ it.effect(
         ],
       });
 
-      const retryFetchCounts: Array<number> = [];
+      const retryBatches: Array<PayloadBatchMeasurement> = [];
       const race = makeWriteTransactionRace(
         sql,
         (query) =>
@@ -2663,18 +2685,16 @@ it.effect(
               WHERE turn_item_id = ${item.id}
             `;
           }).pipe(Effect.asVoid),
+        1,
+        (measurement) => {
+          if (
+            measurement.query.includes("FROM orchestration_v2_projection_turn_items") &&
+            measurement.query.includes("WHERE turn_item_id IN")
+          ) {
+            retryBatches.push(measurement);
+          }
+        },
       );
-      const observeAndRace: Statement.Transformer = (statement, client, fiber, span) => {
-        const [query, params] = statement.compile();
-        if (
-          query.includes("FROM orchestration_v2_projection_turn_items") &&
-          query.includes("WHERE turn_item_id IN") &&
-          !query.includes("octet_length")
-        ) {
-          retryFetchCounts.push(params.length);
-        }
-        return race.transformer(statement, client, fiber, span);
-      };
 
       const growPass = yield* Effect.gen(function* () {
         const racingMaint = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
@@ -2682,12 +2702,16 @@ it.effect(
       }).pipe(
         Effect.provide(race.layer),
         Effect.provideService(ProjectionMaintenance.ToolOutputImageStripBatchMaxBytes, 60_000),
-        Effect.provideService(Statement.CurrentTransformer, observeAndRace),
+        Effect.provideService(Statement.CurrentTransformer, race.transformer),
       );
 
       assert.equal(growPass.itemCount, 3);
-      assert.isAtLeast(retryFetchCounts.length, 2);
-      assert.isAtMost(Math.max(...retryFetchCounts), 2);
+      assert.isAtLeast(retryBatches.length, 2);
+      for (const batch of retryBatches) {
+        assert.isAtMost(batch.payloadBytes, 60_000);
+        assert.isAtMost(batch.rowCount, 2);
+      }
+      assert.isTrue(retryBatches.some((batch) => batch.payloadBytes >= 25_000));
     }).pipe(Effect.provide(layerTest)),
 );
 
@@ -3068,37 +3092,49 @@ it.effect(
 );
 
 it.effect(
-  "inspection, backfill, and prune rewind handle whitespace-separated and unicode-escaped JSON image keys",
+  "inspection, prune rewind, and incremental backfill handle whitespace-separated JSON image keys without masking base64 markers",
   () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const sink = yield* EventSink.EventSinkV2;
       const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
-      const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
-      const threadId = ThreadId.make("thread:alt-json-encodings");
-      const spacedItem = makeReadImageItem(threadId, "turn-item:alt:spaced", 1, now, 12_000, 3);
-      const escapedItem = makeReadImageItem(threadId, "turn-item:alt:escaped", 2, now, 12_000, 4);
+      const oldDay = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:alt-json-whitespace");
+      const pngBase64 = Buffer.alloc(12_000, 3).toString("base64");
+      // Uses `{ type: "image", mimeType: "image/png", data: ... }` so there is NO `"base64"` substring.
+      const spacedItem: OrchestrationV2TurnItem = {
+        ...makePlainReadToolItem(threadId, "turn-item:alt:spaced", oldDay, {
+          content: [{ type: "image", mimeType: "image/png", data: pngBase64 }],
+        }),
+        viewedImagePath: "/workspace/spaced.png",
+      };
+      const headItem = {
+        ...makePlainReadToolItem(threadId, "turn-item:alt:spaced-head", oldDay, { text: "head" }),
+        ordinal: 2,
+      };
       yield* sink.write({
         events: [
-          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:alt:t") },
           {
-            id: EventId.make("event:alt:spaced"),
+            ...threadCreated(makeThread(threadId, oldDay), oldDay),
+            id: EventId.make("event:as:t"),
+          },
+          {
+            id: EventId.make("event:as:spaced"),
             type: "turn-item.updated",
             threadId,
-            occurredAt: now,
+            occurredAt: oldDay,
             payload: spacedItem,
           },
           {
-            id: EventId.make("event:alt:escaped"),
+            id: EventId.make("event:as:head"),
             type: "turn-item.updated",
             threadId,
-            occurredAt: now,
-            payload: escapedItem,
+            occurredAt: oldDay,
+            payload: headItem,
           },
         ],
       });
 
-      // Rewrite stored JSON with valid alternate RFC 8259 serializations (`"data" :` and `"d\u0061ta"`).
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
         SET payload_json = REPLACE(payload_json, '"data":', '"data" : ')
@@ -3107,8 +3143,89 @@ it.effect(
       yield* sql`
         UPDATE orchestration_events
         SET payload_json = REPLACE(payload_json, '"data":', '"data" : ')
-        WHERE event_id = 'event:alt:spaced'
+        WHERE event_id = 'event:as:spaced'
       `;
+      const [stored] = yield* sql<{ readonly row_id: number; readonly payload_json: string }>`
+        SELECT rowid AS row_id, payload_json
+        FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${spacedItem.id}
+      `;
+      assert.isFalse(stored!.payload_json.includes("base64"));
+      assert.isTrue(stored!.payload_json.includes('"data" : '));
+
+      assert.isAbove(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 30_000);
+
+      // Seed saved cursor past this row and prune its event to prove real rewind + incremental recovery.
+      const [maxSeq] = yield* sql<{ readonly seq: number }>`
+        SELECT MAX(sequence) AS seq FROM orchestration_events
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', 1, ${maxSeq!.seq}, ${DateTime.formatIso(oldDay)}),
+               ('event-log-prune-mark', 1, ${maxSeq!.seq}, ${DateTime.formatIso(oldDay)}),
+               (${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}, 1, 1001, ${DateTime.formatIso(oldDay)})
+        ON CONFLICT(projection_name) DO UPDATE SET
+          last_sequence = excluded.last_sequence,
+          updated_at = excluded.updated_at
+      `;
+      yield* TestClock.setTime(Date.parse("2026-10-03T00:00:00.000Z"));
+      yield* maintenance.pruneEventStore();
+
+      const [cursorAfterPrune] = yield* sql<{ readonly last_sequence: number }>`
+        SELECT last_sequence FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}
+      `;
+      assert.equal(cursorAfterPrune?.last_sequence, stored!.row_id - 1);
+
+      const pass = yield* maintenance.stripStoredToolOutputImageBytes();
+      assert.deepEqual(pass, { itemCount: 1, eventCount: 0, unreadableItemCount: 0 });
+      assert.equal(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "inspection, prune rewind, and incremental backfill handle unicode-escaped JSON image keys",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const oldDay = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:alt-json-unicode");
+      const pngBase64 = Buffer.alloc(12_000, 4).toString("base64");
+      const escapedItem: OrchestrationV2TurnItem = {
+        ...makePlainReadToolItem(threadId, "turn-item:alt:escaped", oldDay, {
+          content: [{ type: "image", mimeType: "image/png", data: pngBase64 }],
+        }),
+        viewedImagePath: "/workspace/escaped.png",
+      };
+      const headItem = {
+        ...makePlainReadToolItem(threadId, "turn-item:alt:escaped-head", oldDay, { text: "head" }),
+        ordinal: 2,
+      };
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated(makeThread(threadId, oldDay), oldDay),
+            id: EventId.make("event:au:t"),
+          },
+          {
+            id: EventId.make("event:au:escaped"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: escapedItem,
+          },
+          {
+            id: EventId.make("event:au:head"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: headItem,
+          },
+        ],
+      });
+
       yield* sql`
         UPDATE orchestration_v2_projection_turn_items
         SET payload_json = REPLACE(payload_json, '"data":', '"d\\u0061ta":')
@@ -3121,12 +3238,41 @@ it.effect(
           '"dynamic_tool"',
           '"dynamic_\\u0074ool"'
         )
-        WHERE event_id = 'event:alt:escaped'
+        WHERE event_id = 'event:au:escaped'
       `;
+      const [stored] = yield* sql<{ readonly row_id: number; readonly payload_json: string }>`
+        SELECT rowid AS row_id, payload_json
+        FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${escapedItem.id}
+      `;
+      assert.isFalse(stored!.payload_json.includes("base64"));
+      assert.isFalse(stored!.payload_json.includes('"data"'));
 
-      assert.isAbove(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 60_000);
-      const pass = yield* maintenance.stripStoredToolOutputImageBytes({ fullScan: true });
-      assert.deepEqual(pass, { itemCount: 2, eventCount: 2, unreadableItemCount: 0 });
+      assert.isAbove(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 30_000);
+
+      const [maxSeq] = yield* sql<{ readonly seq: number }>`
+        SELECT MAX(sequence) AS seq FROM orchestration_events
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', 1, ${maxSeq!.seq}, ${DateTime.formatIso(oldDay)}),
+               ('event-log-prune-mark', 1, ${maxSeq!.seq}, ${DateTime.formatIso(oldDay)}),
+               (${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}, 1, 1001, ${DateTime.formatIso(oldDay)})
+        ON CONFLICT(projection_name) DO UPDATE SET
+          last_sequence = excluded.last_sequence,
+          updated_at = excluded.updated_at
+      `;
+      yield* TestClock.setTime(Date.parse("2026-10-03T00:00:00.000Z"));
+      yield* maintenance.pruneEventStore();
+
+      const [cursorAfterPrune] = yield* sql<{ readonly last_sequence: number }>`
+        SELECT last_sequence FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}
+      `;
+      assert.equal(cursorAfterPrune?.last_sequence, stored!.row_id - 1);
+
+      const pass = yield* maintenance.stripStoredToolOutputImageBytes();
+      assert.deepEqual(pass, { itemCount: 1, eventCount: 0, unreadableItemCount: 0 });
       assert.equal(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 0);
     }).pipe(Effect.provide(layerTest)),
 );
@@ -3271,5 +3417,1024 @@ it.effect(
         projectionSizeVisits: count,
         eventSizeVisits: count,
       });
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "purge preserves deleted source history when referenced by a deep live fork, a transitive deep intermediate fork, or alongside a malformed live thread",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const runId = RunId.make("run:deep-fork-src");
+      const sourceId = ThreadId.make("thread:deep-fork-source");
+      const midId = ThreadId.make("thread:deep-fork-mid");
+      const liveForkId = ThreadId.make("thread:deep-fork-live");
+      const deepLiveForkId = ThreadId.make("thread:deep-live-direct-fork");
+      const directSourceId = ThreadId.make("thread:deep-live-direct-source");
+      const unrefDeletedId = ThreadId.make("thread:malformed-guard-source");
+      const malformedLiveId = ThreadId.make("thread:malformed-live-guard");
+
+      let deepField: unknown = "leaf";
+      for (let depth = 0; depth < 1_005; depth += 1) deepField = [deepField];
+
+      // 1. Direct deep live fork -> deleted source
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(directSourceId, now), deletedAt: now }, now),
+            id: EventId.make("event:df:ds:t"),
+          },
+          {
+            id: EventId.make("event:df:ds:item"),
+            type: "turn-item.updated",
+            threadId: directSourceId,
+            occurredAt: now,
+            payload: makePlainReadToolItem(directSourceId, "turn-item:df:ds:1", now, {
+              text: "direct source content",
+            }),
+          },
+          {
+            ...threadCreated(
+              {
+                ...makeThread(deepLiveForkId, now),
+                forkedFrom: { type: "run", threadId: directSourceId, runId },
+              },
+              now,
+            ),
+            id: EventId.make("event:df:dlf:t"),
+          },
+          // 2. Transitive chain: live valid fork -> deleted deep intermediate -> deleted source
+          {
+            ...threadCreated({ ...makeThread(sourceId, now), deletedAt: now }, now),
+            id: EventId.make("event:df:src:t"),
+          },
+          {
+            id: EventId.make("event:df:src:item"),
+            type: "turn-item.updated",
+            threadId: sourceId,
+            occurredAt: now,
+            payload: makePlainReadToolItem(sourceId, "turn-item:df:src:1", now, {
+              text: "transitive source content",
+            }),
+          },
+          {
+            ...threadCreated(
+              {
+                ...makeThread(midId, now),
+                deletedAt: now,
+                forkedFrom: { type: "run", threadId: sourceId, runId },
+              },
+              now,
+            ),
+            id: EventId.make("event:df:mid:t"),
+          },
+          {
+            id: EventId.make("event:df:mid:item"),
+            type: "turn-item.updated",
+            threadId: midId,
+            occurredAt: now,
+            payload: makePlainReadToolItem(midId, "turn-item:df:mid:1", now, {
+              text: "intermediate content",
+            }),
+          },
+          {
+            ...threadCreated(
+              {
+                ...makeThread(liveForkId, now),
+                forkedFrom: { type: "run", threadId: midId, runId },
+              },
+              now,
+            ),
+            id: EventId.make("event:df:live:t"),
+          },
+        ],
+      });
+
+      // Add a 1,005-level unrelated field to both deepLiveForkId and midId so json_valid() is 0.
+      for (const tid of [deepLiveForkId, midId]) {
+        const [row] = yield* sql<{ readonly payload_json: string }>`
+          SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${tid}
+        `;
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET payload_json = ${JSON.stringify({ ...(JSON.parse(row!.payload_json) as Record<string, unknown>), extra: deepField })}
+          WHERE thread_id = ${tid}
+        `;
+      }
+
+      assert.equal(yield* maintenance.purgeDeletedThread(directSourceId), 0);
+      assert.equal(yield* maintenance.purgeDeletedThread(sourceId), 0);
+      assert.equal((yield* maintenance.pruneEventStore()).purgedRowCount, 0);
+      assert.lengthOf(
+        yield* sql`SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE thread_id IN (${directSourceId}, ${sourceId}, ${midId})`,
+        3,
+      );
+
+      // 3. Unrelated malformed live thread whose thread.created is also unreadable fails closed.
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(unrefDeletedId, now), deletedAt: now }, now),
+            id: EventId.make("event:df:unref:t"),
+          },
+          {
+            id: EventId.make("event:df:unref:item"),
+            type: "turn-item.updated",
+            threadId: unrefDeletedId,
+            occurredAt: now,
+            payload: makePlainReadToolItem(unrefDeletedId, "turn-item:df:unref:1", now, {
+              text: "protected while live thread unreadable",
+            }),
+          },
+          {
+            ...threadCreated(makeThread(malformedLiveId, now), now),
+            id: EventId.make("event:df:bad:t"),
+          },
+        ],
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = '{corrupt-live-fork'
+        WHERE thread_id = ${malformedLiveId}
+      `;
+      yield* sql`
+        UPDATE orchestration_events
+        SET payload_json = '{corrupt-live-fork'
+        WHERE event_id = 'event:df:bad:t'
+      `;
+      assert.equal(yield* maintenance.purgeDeletedThread(unrefDeletedId), 0);
+      assert.lengthOf(
+        yield* sql`SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE thread_id = ${unrefDeletedId}`,
+        1,
+      );
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "cold retention and history compaction preserve an archived root when an active family member has >1,000-level JSON or any thread is malformed",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const oldAt = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const idleBefore = DateTime.makeUnsafe("2026-10-10T00:00:00.000Z");
+      const rootId = ThreadId.make("thread:deep-family-root");
+      const childId = ThreadId.make("thread:deep-family-active-child");
+      let deepField: unknown = "leaf";
+      for (let depth = 0; depth < 1_005; depth += 1) deepField = [deepField];
+
+      const item = makePlainReadToolItem(rootId, "turn-item:dfr:1", oldAt, {
+        text: "root output ".repeat(500),
+      });
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(rootId, oldAt), archivedAt: oldAt }, oldAt),
+            id: EventId.make("event:dfr:root"),
+          },
+          {
+            id: EventId.make("event:dfr:i1"),
+            type: "turn-item.updated",
+            threadId: rootId,
+            occurredAt: oldAt,
+            payload: item,
+          },
+          {
+            id: EventId.make("event:dfr:i2"),
+            type: "turn-item.updated",
+            threadId: rootId,
+            occurredAt: oldAt,
+            payload: { ...item, output: { text: "root output v2 ".repeat(500) } },
+          },
+          {
+            ...threadCreated(
+              {
+                ...makeThread(childId, oldAt),
+                lineage: {
+                  rootThreadId: rootId,
+                  parentThreadId: rootId,
+                  relationshipToParent: "fork",
+                },
+              },
+              oldAt,
+            ),
+            id: EventId.make("event:dfr:child"),
+          },
+        ],
+      });
+
+      const [childRow] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${childId}
+      `;
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = ${JSON.stringify({ ...(JSON.parse(childRow!.payload_json) as Record<string, unknown>), extra: deepField })}
+        WHERE thread_id = ${childId}
+      `;
+
+      const retained = yield* maintenance.pruneColdThreadToolOutput({ idleBefore });
+      assert.equal(retained.threadCount, 0);
+      assert.equal(retained.itemCount, 0);
+      const compacted = yield* maintenance.compactColdThreadHistory({ idleBefore });
+      assert.equal(compacted.threadCount, 0);
+      assert.equal(compacted.deletedEventCount, 0);
+
+      // Even after archiving the deep child, a malformed thread elsewhere still fails closed.
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET archived_at = ${DateTime.formatIso(oldAt)}, payload_json = '{broken-thread'
+        WHERE thread_id = ${childId}
+      `;
+      const blockedRetention = yield* maintenance.pruneColdThreadToolOutput({ idleBefore });
+      assert.equal(blockedRetention.threadCount, 0);
+      const blockedCompaction = yield* maintenance.compactColdThreadHistory({ idleBefore });
+      assert.equal(blockedCompaction.threadCount, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "pruneEventStore preserves borrowed prompt anchors for deeply nested retained heads and fails closed on malformed prompt holders",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const oldDay = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:deep-prompt-ref");
+      let deepField: unknown = "leaf";
+      for (let depth = 0; depth < 1_005; depth += 1) deepField = [deepField];
+
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated(makeThread(threadId, oldDay), oldDay),
+            id: EventId.make("event:dp:1"),
+          },
+          {
+            id: EventId.make("event:dp:2"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: makePlainReadToolItem(threadId, "turn-item:dp:drop", oldDay, { text: "drop" }),
+          },
+          {
+            id: EventId.make("event:dp:3"),
+            type: "subagent.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: {
+              id: NodeId.make("subagent:dp"),
+              threadId,
+              runId: null,
+              parentNodeId: NodeId.make("node:dp-parent"),
+              origin: "provider_native",
+              createdBy: "agent",
+              driver: providerDriver,
+              providerInstanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              nativeTaskRef: {
+                driver: providerDriver,
+                nativeId: "dp-review",
+                strength: "strong",
+              },
+              prompt: "borrowed prompt anchor",
+              progress: "running",
+              title: "Review",
+              model: null,
+              status: "running",
+              result: null,
+              startedAt: oldDay,
+              completedAt: null,
+              updatedAt: oldDay,
+            },
+          },
+          {
+            id: EventId.make("event:dp:4"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: {
+              ...makePlainReadToolItem(threadId, "turn-item:dp:drop2", oldDay, { text: "drop2" }),
+              ordinal: 2,
+            },
+          },
+          {
+            id: EventId.make("event:dp:5"),
+            type: "subagent.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: {
+              id: NodeId.make("subagent:dp"),
+              threadId,
+              runId: null,
+              parentNodeId: NodeId.make("node:dp-parent"),
+              origin: "provider_native",
+              createdBy: "agent",
+              driver: providerDriver,
+              providerInstanceId,
+              providerThreadId: null,
+              childThreadId: null,
+              nativeTaskRef: {
+                driver: providerDriver,
+                nativeId: "dp-review",
+                strength: "strong",
+              },
+              prompt: "borrowed prompt anchor",
+              progress: "done",
+              title: "Review",
+              model: null,
+              status: "completed",
+              result: "done",
+              startedAt: oldDay,
+              completedAt: oldDay,
+              updatedAt: oldDay,
+            },
+          },
+        ],
+      });
+
+      const seqRows = yield* sql<{
+        readonly sequence: number;
+        readonly event_id: string;
+        readonly payload_json: string;
+      }>`
+        SELECT sequence, event_id, payload_json
+        FROM orchestration_events
+        WHERE stream_id = ${threadId}
+        ORDER BY sequence ASC
+      `;
+      const anchorSeq = seqRows.find((row) => row.event_id === "event:dp:3")!.sequence;
+      const headRow = seqRows.find((row) => row.event_id === "event:dp:5")!;
+      // Make retained head event deeply nested (>1,000 levels) while keeping promptSequence intact.
+      const deepHeadPayload = {
+        ...(JSON.parse(headRow.payload_json) as Record<string, unknown>),
+        promptSequence: anchorSeq,
+        extra: deepField,
+      };
+      yield* sql`
+        UPDATE orchestration_events
+        SET payload_json = ${JSON.stringify(deepHeadPayload)}
+        WHERE sequence = ${headRow.sequence}
+      `;
+
+      const maxSeq = headRow.sequence;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', 1, ${maxSeq}, ${DateTime.formatIso(oldDay)}),
+               ('event-log-prune-mark', 1, ${maxSeq}, ${DateTime.formatIso(oldDay)})
+        ON CONFLICT(projection_name) DO UPDATE SET
+          last_sequence = excluded.last_sequence,
+          updated_at = excluded.updated_at
+      `;
+      yield* TestClock.setTime(Date.parse("2026-10-03T00:00:00.000Z"));
+      const pruned = yield* maintenance.pruneEventStore();
+      assert.equal(pruned.deletedEventCount, 2);
+
+      const keptIds = (yield* sql<{ readonly event_id: string }>`
+          SELECT event_id FROM orchestration_events WHERE stream_id = ${threadId} ORDER BY sequence ASC
+        `).map((row) => row.event_id);
+      assert.deepEqual(keptIds, ["event:dp:1", "event:dp:3", "event:dp:5"]);
+
+      // Now corrupt the retained head to malformed JSON and insert a prunable event below it:
+      // pruneEventStore must fail closed and delete 0 events.
+      yield* sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (
+          'event:dp:6', 'thread', ${threadId}, 99, 'subagent.updated',
+          ${DateTime.formatIso(oldDay)}, 'server', '{corrupt-head', '{}', 2
+        )
+      `;
+      const [newMax] = yield* sql<{ readonly seq: number }>`
+        SELECT MAX(sequence) AS seq FROM orchestration_events
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', 1, ${newMax!.seq}, ${DateTime.formatIso(oldDay)}),
+               ('event-log-prune-mark', 1, ${newMax!.seq}, ${DateTime.formatIso(oldDay)})
+        ON CONFLICT(projection_name) DO UPDATE SET
+          last_sequence = excluded.last_sequence,
+          updated_at = excluded.updated_at
+      `;
+      const blocked = yield* maintenance.pruneEventStore();
+      assert.equal(blocked.deletedEventCount, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "cold-thread retention reconciles historical ordinary tool events after a same-timestamp MCP App replacement during a pause",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const oldAt = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const idleBefore = DateTime.makeUnsafe("2026-10-10T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:retention-mcp-replace");
+      const oldOrdinaryBody = "OLD-ORDINARY-OUTPUT-".repeat(1_500);
+      const items = Array.from({ length: 51 }, (_, index) => ({
+        ...makePlainReadToolItem(threadId, `turn-item:mcpr:${index + 1}`, oldAt, {
+          text: index === 50 ? oldOrdinaryBody : `item-${index + 1}-`.repeat(20),
+        }),
+        ordinal: index + 1,
+      }));
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(threadId, oldAt), archivedAt: oldAt }, oldAt),
+            id: EventId.make("event:mcpr:t"),
+          },
+          ...items.map((item, index) => ({
+            id: EventId.make(`event:mcpr:i:${index + 1}`),
+            type: "turn-item.updated" as const,
+            threadId,
+            occurredAt: oldAt,
+            payload: item,
+          })),
+        ],
+      });
+
+      const appRef = {
+        attachmentId: "att-mcp-replace",
+        server: "charts",
+        tool: "render",
+        resourceUri: "ui://charts/render",
+      };
+      const liveMcpMarker = "LIVE-MCP-APP-RESULT-PAYLOAD";
+      let replaced = false;
+      const pass1 = yield* maintenance.pruneColdThreadToolOutput({
+        idleBefore,
+        betweenPages: Effect.gen(function* () {
+          if (replaced) return;
+          replaced = true;
+          // During pause 1, replace unread item 51 with an MCP App at the exact same timestamp.
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make("event:mcpr:replace-51"),
+                type: "turn-item.updated",
+                threadId,
+                occurredAt: oldAt,
+                payload: {
+                  ...items[50]!,
+                  toolName: "mcp__charts__render",
+                  output: {
+                    [MCP_APP_OUTPUT_KEY]: appRef,
+                    result: { content: [{ type: "text", text: liveMcpMarker }] },
+                  },
+                },
+              },
+            ],
+          });
+        }).pipe(Effect.orDie),
+      });
+      // Pass 1 already reconciled item 51's superseded ordinary event (<= lastSequence) while
+      // withholding the completion mark because the stream head moved during the pause.
+      assert.isTrue(replaced);
+      assert.equal(pass1.threadCount, 0);
+      assert.equal(pass1.eventCount, 51);
+      assert.lengthOf(
+        yield* sql`SELECT thread_id FROM orchestration_v2_thread_output_retention WHERE thread_id = ${threadId}`,
+        0,
+      );
+
+      // Pass 2 confirms nothing stale remains, preserves the live MCP App, and publishes the mark.
+      const pass2 = yield* maintenance.pruneColdThreadToolOutput({ idleBefore });
+      assert.equal(pass2.threadCount, 1);
+      assert.equal(pass2.itemCount, 0);
+      assert.equal(pass2.eventCount, 0);
+      assert.lengthOf(
+        yield* sql`SELECT thread_id FROM orchestration_v2_thread_output_retention WHERE thread_id = ${threadId}`,
+        1,
+      );
+
+      const eventsFor51 = yield* sql<{ readonly event_id: string; readonly payload_json: string }>`
+        SELECT event_id, payload_json
+        FROM orchestration_events
+        WHERE stream_id = ${threadId}
+          AND event_id IN ('event:mcpr:i:51', 'event:mcpr:replace-51')
+        ORDER BY sequence ASC
+      `;
+      const oldEvent51 = eventsFor51.find((row) => row.event_id === "event:mcpr:i:51")!;
+      const mcpEvent51 = eventsFor51.find((row) => row.event_id === "event:mcpr:replace-51")!;
+      assert.isFalse(oldEvent51.payload_json.includes(oldOrdinaryBody));
+      assert.isTrue(mcpEvent51.payload_json.includes(liveMcpMarker));
+
+      const [proj51] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_turn_items
+        WHERE turn_item_id = ${items[50]!.id}
+      `;
+      assert.isTrue(proj51!.payload_json.includes(liveMcpMarker));
+
+      // Pass 3 skips cleanly with zero stale output left behind.
+      const pass3 = yield* maintenance.pruneColdThreadToolOutput({ idleBefore });
+      assert.equal(pass3.threadCount, 0);
+      assert.equal(pass3.itemCount, 0);
+      assert.equal(pass3.eventCount, 0);
+
+      // Also verify before-pass MCP App replacement: a thread whose projection is already an MCP
+      // App at pass start still reconciles and prunes its earlier ordinary tool event.
+      const preThreadId = ThreadId.make("thread:retention-mcp-before-pass");
+      const preItem = makePlainReadToolItem(preThreadId, "turn-item:mcp-pre:1", oldAt, {
+        text: oldOrdinaryBody,
+      });
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(preThreadId, oldAt), archivedAt: oldAt }, oldAt),
+            id: EventId.make("event:mcpp:t"),
+          },
+          {
+            id: EventId.make("event:mcpp:old"),
+            type: "turn-item.updated",
+            threadId: preThreadId,
+            occurredAt: oldAt,
+            payload: preItem,
+          },
+          {
+            id: EventId.make("event:mcpp:mcp"),
+            type: "turn-item.updated",
+            threadId: preThreadId,
+            occurredAt: oldAt,
+            payload: {
+              ...preItem,
+              toolName: "mcp__charts__render",
+              output: {
+                [MCP_APP_OUTPUT_KEY]: appRef,
+                result: { content: [{ type: "text", text: liveMcpMarker }] },
+              },
+            },
+          },
+        ],
+      });
+      const prePass = yield* maintenance.pruneColdThreadToolOutput({ idleBefore });
+      assert.equal(prePass.threadCount, 1);
+      assert.equal(prePass.itemCount, 0);
+      assert.equal(prePass.eventCount, 1);
+      const [preOldEvent] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_events WHERE event_id = 'event:mcpp:old'
+      `;
+      const [preMcpEvent] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_events WHERE event_id = 'event:mcpp:mcp'
+      `;
+      assert.isFalse(preOldEvent!.payload_json.includes(oldOrdinaryBody));
+      assert.isTrue(preMcpEvent!.payload_json.includes(liveMcpMarker));
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "purge redacts >1,000-level deep thread projection, created/deleted events, and failed outbox payloads, and reports zero work on re-sweep",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:deep-purge-redaction");
+      let deepField: unknown = "leaf";
+      for (let depth = 0; depth < 1_005; depth += 1) deepField = [deepField];
+
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated(
+              { ...makeThread(threadId, now), title: "Secret deep conversation", deletedAt: now },
+              now,
+            ),
+            id: EventId.make("event:dpr:created"),
+          },
+          {
+            id: EventId.make("event:dpr:item"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: makePlainReadToolItem(threadId, "turn-item:dpr:1", now, {
+              text: "secret tool output",
+            }),
+          },
+        ],
+      });
+
+      const [threadRow] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+      `;
+      const deepThreadJson = JSON.stringify({
+        ...(JSON.parse(threadRow!.payload_json) as Record<string, unknown>),
+        guestShare: { token: "secret-guest-token" },
+        extra: deepField,
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = ${deepThreadJson}
+        WHERE thread_id = ${threadId}
+      `;
+      yield* sql`
+        UPDATE orchestration_events
+        SET payload_json = ${deepThreadJson}
+        WHERE event_id = 'event:dpr:created'
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_effect_outbox (
+          effect_id, command_id, thread_id, effect_type, payload_json, status,
+          attempt_count, available_at, last_error, created_at, updated_at
+        ) VALUES (
+          'effect:dpr:failed', 'cmd:dpr', ${threadId}, 'user-input.reply',
+          ${JSON.stringify({
+            title: "Secret deep conversation",
+            feedback: "secret user feedback",
+            answers: { q1: "secret answer" },
+            extra: deepField,
+          })},
+          'failed', 1, ${DateTime.formatIso(now)}, 'sensitive error', ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}
+        )
+      `;
+
+      const first = yield* maintenance.pruneEventStore();
+      assert.isAtLeast(first.purgedRowCount, 1);
+
+      const [redactedThread] = yield* sql<{
+        readonly title: string;
+        readonly payload_json: string;
+      }>`
+        SELECT title, payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${threadId}
+      `;
+      assert.equal(redactedThread?.title, ProjectionMaintenance.DELETED_THREAD_TITLE);
+      assert.isFalse(redactedThread!.payload_json.includes("Secret deep conversation"));
+      assert.isFalse(redactedThread!.payload_json.includes("secret-guest-token"));
+      assert.equal(
+        (JSON.parse(redactedThread!.payload_json) as { readonly title: string }).title,
+        ProjectionMaintenance.DELETED_THREAD_TITLE,
+      );
+
+      const retainedEvents = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_events WHERE stream_id = ${threadId}
+      `;
+      assert.isAtLeast(retainedEvents.length, 1);
+      for (const ev of retainedEvents) {
+        assert.isFalse(ev.payload_json.includes("Secret deep conversation"));
+        assert.isFalse(ev.payload_json.includes("secret-guest-token"));
+        assert.equal(
+          (JSON.parse(ev.payload_json) as { readonly title: string }).title,
+          ProjectionMaintenance.DELETED_THREAD_TITLE,
+        );
+      }
+
+      const [redactedEffect] = yield* sql<{
+        readonly payload_json: string;
+        readonly last_error: string | null;
+      }>`
+        SELECT payload_json, last_error FROM orchestration_v2_effect_outbox
+        WHERE effect_id = 'effect:dpr:failed'
+      `;
+      assert.isNull(redactedEffect?.last_error);
+      assert.isFalse(redactedEffect!.payload_json.includes("Secret deep conversation"));
+      assert.isFalse(redactedEffect!.payload_json.includes("secret user feedback"));
+      assert.isFalse(redactedEffect!.payload_json.includes("secret answer"));
+
+      // Second sweep verifies every retained deep representation is already redacted and does 0 work.
+      const second = yield* maintenance.pruneEventStore();
+      assert.equal(second.purgedRowCount, 0);
+
+      // Also verify a deleted thread whose projection and thread.created are genuinely corrupt
+      // receives a valid minimal tombstone, and stops showing work on re-sweep.
+      const corruptThreadId = ThreadId.make("thread:corrupt-purge-tombstone");
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated(
+              {
+                ...makeThread(corruptThreadId, now),
+                title: "Corrupt secret title",
+                deletedAt: now,
+              },
+              now,
+            ),
+            id: EventId.make("event:cpt:created"),
+          },
+          {
+            id: EventId.make("event:cpt:item"),
+            type: "turn-item.updated",
+            threadId: corruptThreadId,
+            occurredAt: now,
+            payload: makePlainReadToolItem(corruptThreadId, "turn-item:cpt:1", now, {
+              text: "purgeable corrupt thread item",
+            }),
+          },
+        ],
+      });
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = '{corrupt-deleted-projection'
+        WHERE thread_id = ${corruptThreadId}
+      `;
+      yield* sql`
+        UPDATE orchestration_events
+        SET payload_json = '{corrupt-deleted-created'
+        WHERE event_id = 'event:cpt:created'
+      `;
+      const corruptPurge = yield* maintenance.pruneEventStore();
+      assert.isAtLeast(corruptPurge.purgedRowCount, 1);
+      const [minimalThread] = yield* sql<{ readonly title: string; readonly payload_json: string }>`
+        SELECT title, payload_json FROM orchestration_v2_projection_threads
+        WHERE thread_id = ${corruptThreadId}
+      `;
+      assert.equal(minimalThread?.title, ProjectionMaintenance.DELETED_THREAD_TITLE);
+      assert.equal(
+        (JSON.parse(minimalThread!.payload_json) as { readonly title: string }).title,
+        ProjectionMaintenance.DELETED_THREAD_TITLE,
+      );
+      const [minimalCreated] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_events WHERE event_id = 'event:cpt:created'
+      `;
+      assert.equal(
+        (JSON.parse(minimalCreated!.payload_json) as { readonly title: string }).title,
+        ProjectionMaintenance.DELETED_THREAD_TITLE,
+      );
+      assert.equal((yield* maintenance.pruneEventStore()).purgedRowCount, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "purge aborts remaining destructive batches when a live fork is created mid-purge during betweenPages",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const sourceId = ThreadId.make("thread:mid-purge-source");
+      const forkId = ThreadId.make("thread:mid-purge-live-fork");
+      const runId = RunId.make("run:mid-purge");
+      // 75 items require two 50-row purge batches, giving betweenPages a boundary mid-purge.
+      const items = Array.from({ length: 75 }, (_, index) => ({
+        ...makePlainReadToolItem(sourceId, `turn-item:mp:${index + 1}`, now, {
+          text: `item-${index + 1}`,
+        }),
+        ordinal: index + 1,
+      }));
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(sourceId, now), deletedAt: now }, now),
+            id: EventId.make("event:mp:t"),
+          },
+          ...items.map((item, index) => ({
+            id: EventId.make(`event:mp:i:${index + 1}`),
+            type: "turn-item.updated" as const,
+            threadId: sourceId,
+            occurredAt: now,
+            payload: item,
+          })),
+        ],
+      });
+
+      let forked = false;
+      yield* maintenance.pruneEventStore(
+        Effect.gen(function* () {
+          if (forked) return;
+          const remaining = yield* sql<{ readonly cnt: number }>`
+            SELECT COUNT(*) AS cnt FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ${sourceId}
+          `;
+          if ((remaining[0]?.cnt ?? 75) < 75) {
+            forked = true;
+            yield* sink.write({
+              events: [
+                {
+                  ...threadCreated(
+                    {
+                      ...makeThread(forkId, now),
+                      forkedFrom: { type: "run", threadId: sourceId, runId },
+                    },
+                    now,
+                  ),
+                  id: EventId.make("event:mp:fork"),
+                },
+              ],
+            });
+          }
+        }).pipe(Effect.orDie),
+      );
+      assert.isTrue(forked);
+      const surviving = yield* sql<{ readonly cnt: number }>`
+        SELECT COUNT(*) AS cnt FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ${sourceId}
+      `;
+      assert.equal(surviving[0]?.cnt, 25);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "compactColdThreadHistory preserves latest-only events with non-text entity IDs without throwing SchemaError",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const oldDay = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const idleBefore = DateTime.makeUnsafe("2026-10-10T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:non-text-entity-id");
+      const normalItem = makePlainReadToolItem(threadId, "turn-item:ntei:normal", oldDay, {
+        text: "v1",
+      });
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated({ ...makeThread(threadId, oldDay), archivedAt: oldDay }, oldDay),
+            id: EventId.make("event:ntei:t"),
+          },
+          {
+            id: EventId.make("event:ntei:n1"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: normalItem,
+          },
+          {
+            id: EventId.make("event:ntei:n2"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: { ...normalItem, output: { text: "v2" } },
+          },
+        ],
+      });
+
+      yield* sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES
+          ('event:ntei:num-id', 'thread', ${threadId}, 10, 'turn-item.updated',
+            ${DateTime.formatIso(oldDay)}, 'server', '{"id":5,"type":"dynamic_tool"}', '{}', 2),
+          ('event:ntei:num-pt', 'thread', ${threadId}, 11, 'provider-thread.pinned-instructions-set',
+            ${DateTime.formatIso(oldDay)}, 'server', '{"providerThreadId":7}', '{}', 2)
+      `;
+
+      const compacted = yield* maintenance.compactColdThreadHistory({ idleBefore });
+      assert.equal(compacted.threadCount, 1);
+      assert.equal(compacted.deletedEventCount, 1);
+      const preserved = yield* sql<{ readonly event_id: string }>`
+        SELECT event_id FROM orchestration_events
+        WHERE event_id IN ('event:ntei:num-id', 'event:ntei:num-pt')
+      `;
+      assert.lengthOf(preserved, 2);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "10,000-level nested Read image persists through ingest, inspection, and backfill without stack overflow",
+  () =>
+    Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:deep-10k-image");
+      const readBase64 = Buffer.alloc(4_000, 7).toString("base64");
+      let nestedOutput: unknown = {
+        type: "image",
+        source: { type: "base64", media_type: "image/png", data: readBase64 },
+      };
+      for (let depth = 0; depth < 10_000; depth += 1) nestedOutput = [nestedOutput];
+
+      const rawItem: OrchestrationV2TurnItem = {
+        ...makePlainReadToolItem(threadId, "turn-item:deep10k:raw", now, nestedOutput),
+        viewedImagePath: "/workspace/deep10k-raw.png",
+      };
+      const ingestStrippedItem = stripUnservedToolOutputImageBytes({
+        ...makePlainReadToolItem(threadId, "turn-item:deep10k:ingest", now, nestedOutput),
+        ordinal: 2,
+        viewedImagePath: "/workspace/deep10k-ingest.png",
+      });
+
+      // Both raw and ingest-stripped 10,000-level items persist cleanly through EventSink.
+      yield* sink.write({
+        events: [
+          { ...threadCreated(makeThread(threadId, now), now), id: EventId.make("event:d10k:t") },
+          {
+            id: EventId.make("event:d10k:raw"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: rawItem,
+          },
+          {
+            id: EventId.make("event:d10k:ingest"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: now,
+            payload: ingestStrippedItem,
+          },
+        ],
+      });
+
+      assert.isAbove(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 10_000);
+      const pass = yield* maintenance.stripStoredToolOutputImageBytes({ fullScan: true });
+      assert.deepEqual(pass, { itemCount: 1, eventCount: 1, unreadableItemCount: 0 });
+      assert.equal(yield* ProjectionMaintenance.measureUnstrippedToolOutputImageBytes, 0);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "pruneEventStore rewinds deep turn-item events in linear projection visits without quadratic fallback scans",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const sink = yield* EventSink.EventSinkV2;
+      const oldDay = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
+      const threadId = ThreadId.make("thread:linear-deep-rewind");
+      let deepField: unknown = "leaf";
+      for (let depth = 0; depth < 1_005; depth += 1) deepField = [deepField];
+
+      const count = 200;
+      const cleanEvents: Array<OrchestrationV2DomainEvent> = Array.from(
+        { length: count },
+        (_, index) => ({
+          id: EventId.make(`event:ldr:item:${index}`),
+          type: "turn-item.updated" as const,
+          threadId,
+          occurredAt: oldDay,
+          payload: {
+            ...makePlainReadToolItem(threadId, `turn-item:ldr:${index}`, oldDay, {
+              content: [
+                {
+                  type: "image",
+                  source: { type: "base64", media_type: "image/png", sizeBytes: 12_000 },
+                },
+              ],
+              metadata: { data: "caption" },
+            }),
+            ordinal: index + 1,
+            viewedImagePath: `/workspace/ldr-${index}.png`,
+            input: deepField,
+          },
+        }),
+      );
+      yield* sink.write({
+        events: [
+          {
+            ...threadCreated(makeThread(threadId, oldDay), oldDay),
+            id: EventId.make("event:ldr:t"),
+          },
+          ...cleanEvents,
+          {
+            id: EventId.make("event:ldr:head"),
+            type: "turn-item.updated",
+            threadId,
+            occurredAt: oldDay,
+            payload: {
+              ...makePlainReadToolItem(threadId, "turn-item:ldr:head", oldDay, { text: "head" }),
+              ordinal: count + 1,
+            },
+          },
+        ],
+      });
+
+      const [maxSeq] = yield* sql<{ readonly seq: number }>`
+        SELECT MAX(sequence) AS seq FROM orchestration_events
+      `;
+      const [maxRowId] = yield* sql<{ readonly row_id: number }>`
+        SELECT MAX(rowid) AS row_id FROM orchestration_v2_projection_turn_items
+      `;
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', 1, ${maxSeq!.seq}, ${DateTime.formatIso(oldDay)}),
+               ('event-log-prune-mark', 1, ${maxSeq!.seq}, ${DateTime.formatIso(oldDay)}),
+               (${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}, 1, ${maxRowId!.row_id + 100}, ${DateTime.formatIso(oldDay)})
+        ON CONFLICT(projection_name) DO UPDATE SET
+          last_sequence = excluded.last_sequence,
+          updated_at = excluded.updated_at
+      `;
+      yield* TestClock.setTime(Date.parse("2026-10-03T00:00:00.000Z"));
+
+      let projectionPayloadVisits = 0;
+      const observedSql = makeObservedSqlClient(sql, (measurement) => {
+        if (measurement.query.includes("FROM orchestration_v2_projection_turn_items")) {
+          projectionPayloadVisits += measurement.rowCount;
+        }
+      });
+      const observedLayer = Layer.fresh(ProjectionMaintenance.layer).pipe(
+        Layer.provide(Layer.succeed(SqlClient.SqlClient, observedSql)),
+      );
+      const pruned = yield* Effect.gen(function* () {
+        const maint = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+        return yield* maint.pruneEventStore();
+      }).pipe(Effect.provide(observedLayer));
+
+      assert.equal(pruned.deletedEventCount, count);
+      // Linear O(N): each of the 200 deep events resolves its own turn_item_id and visits its
+      // projection at most once (<= 200 total visits, vs 800 under quadratic fallback joins).
+      assert.isAtMost(projectionPayloadVisits, count);
+      const [cursor] = yield* sql<{ readonly last_sequence: number }>`
+        SELECT last_sequence FROM orchestration_v2_projection_metadata
+        WHERE projection_name = ${ProjectionMaintenance.TOOL_OUTPUT_IMAGE_STRIP_ITEMS_CURSOR}
+      `;
+      assert.equal(cursor?.last_sequence, maxRowId!.row_id + 100);
     }).pipe(Effect.provide(layerTest)),
 );

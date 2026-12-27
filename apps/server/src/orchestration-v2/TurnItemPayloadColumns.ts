@@ -17,6 +17,140 @@ const TURN_ITEM_PAYLOAD_COLUMNS = [
 export const TURN_ITEM_PAYLOAD_COLUMN_KEYS: ReadonlyArray<string> = TURN_ITEM_PAYLOAD_COLUMNS.map(
   ([key]) => key,
 );
+const TURN_ITEM_PAYLOAD_COLUMN_KEY_SET = new Set(TURN_ITEM_PAYLOAD_COLUMN_KEYS);
+
+/**
+ * RFC 8259 JSON serializer using native `JSON.stringify` on the fast path and an explicit-stack
+ * fallback when deep (>5,000-level) nesting overflows the call stack.
+ */
+export function stringifyJsonSafe(root: unknown): string {
+  try {
+    const serialized = JSON.stringify(root);
+    if (serialized === undefined) {
+      throw new TypeError("Value is not JSON-serializable");
+    }
+    return serialized;
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error;
+  }
+
+  const unwrapToJson = (value: unknown, key: string): unknown => {
+    if (typeof value === "object" && value !== null) {
+      const candidate = (value as { readonly toJSON?: unknown }).toJSON;
+      if (typeof candidate === "function") {
+        return candidate.call(value, key);
+      }
+    }
+    return value;
+  };
+
+  type ArrayFrame = {
+    readonly kind: "array";
+    readonly source: ReadonlyArray<unknown>;
+    index: number;
+  };
+  type ObjectFrame = {
+    readonly kind: "object";
+    readonly source: Record<string, unknown>;
+    readonly keys: ReadonlyArray<string>;
+    index: number;
+    emitted: number;
+  };
+  type Frame = ArrayFrame | ObjectFrame;
+
+  const ancestors = new Set<object>();
+  const parts: Array<string> = [];
+  const stack: Array<Frame> = [];
+
+  const pushUnwrapped = (value: unknown, inArray: boolean): boolean => {
+    if (value === null) {
+      parts.push("null");
+      return true;
+    }
+    const valueType = typeof value;
+    if (valueType === "string" || valueType === "number" || valueType === "boolean") {
+      parts.push(JSON.stringify(value));
+      return true;
+    }
+    if (valueType === "bigint") {
+      throw new TypeError("Do not know how to serialize a BigInt");
+    }
+    if (valueType !== "object") {
+      if (inArray) {
+        parts.push("null");
+        return true;
+      }
+      return false;
+    }
+    const obj = value as object;
+    if (ancestors.has(obj)) {
+      throw new TypeError("Converting circular structure to JSON");
+    }
+    if (Array.isArray(obj)) {
+      ancestors.add(obj);
+      parts.push("[");
+      stack.push({ kind: "array", source: obj, index: 0 });
+      return true;
+    }
+    const tag = Object.prototype.toString.call(obj);
+    if (tag === "[object Number]" || tag === "[object String]" || tag === "[object Boolean]") {
+      parts.push(JSON.stringify(obj.valueOf()));
+      return true;
+    }
+    ancestors.add(obj);
+    parts.push("{");
+    stack.push({
+      kind: "object",
+      source: obj as Record<string, unknown>,
+      keys: Object.keys(obj),
+      index: 0,
+      emitted: 0,
+    });
+    return true;
+  };
+
+  if (!pushUnwrapped(unwrapToJson(root, ""), false)) {
+    throw new TypeError("Value is not JSON-serializable");
+  }
+
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1]!;
+    if (frame.kind === "array") {
+      if (frame.index < frame.source.length) {
+        if (frame.index > 0) parts.push(",");
+        const index = frame.index;
+        frame.index += 1;
+        pushUnwrapped(unwrapToJson(frame.source[index], String(index)), true);
+        continue;
+      }
+      parts.push("]");
+      ancestors.delete(frame.source);
+      stack.pop();
+      continue;
+    }
+
+    if (frame.index < frame.keys.length) {
+      const entryKey = frame.keys[frame.index]!;
+      frame.index += 1;
+      const unwrapped = unwrapToJson(frame.source[entryKey], entryKey);
+      const valueType = typeof unwrapped;
+      if (valueType === "undefined" || valueType === "function" || valueType === "symbol") {
+        continue;
+      }
+      if (frame.emitted > 0) parts.push(",");
+      frame.emitted += 1;
+      parts.push(`${JSON.stringify(entryKey)}:`);
+      pushUnwrapped(unwrapped, false);
+      continue;
+    }
+
+    parts.push("}");
+    ancestors.delete(frame.source);
+    stack.pop();
+  }
+
+  return parts.join("");
+}
 
 export interface TurnItemPayloadColumnRow {
   readonly turn_item_id: string;
@@ -61,11 +195,15 @@ export function hydrateTurnItemPayloadObject(
 }
 
 export function stripTurnItemPayloadColumns(payload: Record<string, unknown> | string): string {
-  const rest = {
-    ...(typeof payload === "string" ? (JSON.parse(payload) as Record<string, unknown>) : payload),
-  };
-  for (const key of TURN_ITEM_PAYLOAD_COLUMN_KEYS) delete rest[key];
-  return JSON.stringify(rest);
+  const source =
+    typeof payload === "string" ? (JSON.parse(payload) as Record<string, unknown>) : payload;
+  const rest: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(source)) {
+    if (!TURN_ITEM_PAYLOAD_COLUMN_KEY_SET.has(key)) {
+      rest[key] = value;
+    }
+  }
+  return stringifyJsonSafe(rest);
 }
 
 // json_set with a NULL column writes JSON null, which the item schema's NullOr keys decode.

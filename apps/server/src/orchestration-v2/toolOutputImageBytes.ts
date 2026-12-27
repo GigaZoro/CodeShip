@@ -71,7 +71,9 @@ type RecordFrame = {
   readonly keys: ReadonlyArray<string>;
   readonly imageBody: boolean;
   index: number;
-  next: UnknownRecord | undefined;
+  changed: boolean;
+  overrides: Map<string, unknown> | undefined;
+  removedKeys: Set<string> | undefined;
   removedBody: string | undefined;
 };
 
@@ -89,14 +91,15 @@ function applyChildResult(parent: StripFrame, result: unknown): void {
   }
   const key = parent.keys[parent.index]!;
   if (result !== parent.source[key]) {
-    parent.next ??= { ...parent.source };
-    parent.next[key] = result;
+    parent.changed = true;
+    parent.overrides ??= new Map();
+    parent.overrides.set(key, result);
   }
   parent.index += 1;
 }
 
 // Explicit-stack traversal avoids call-stack limits so deeply nested (>1,000-level) outputs
-// still strip unserved image bodies while preserving structural sharing and served exclusions.
+// still strip unserved image bodies while preserving structural sharing and fast-mode objects.
 function strip(root: unknown, context: StripContext): unknown {
   const ancestors = new Set<object>();
   const enter = (value: unknown, key: string | undefined): StripFrame | null => {
@@ -116,7 +119,9 @@ function strip(root: unknown, context: StripContext): unknown {
       keys: Object.keys(record),
       imageBody: isImageBody(record, key),
       index: 0,
-      next: undefined,
+      changed: false,
+      overrides: undefined,
+      removedKeys: undefined,
       removedBody: undefined,
     };
   };
@@ -148,8 +153,9 @@ function strip(root: unknown, context: StripContext): unknown {
       const entryKey = frame.keys[frame.index]!;
       const entry = frame.source[entryKey];
       if (frame.imageBody && IMAGE_BODY_KEYS.has(entryKey) && isBase64Body(entry)) {
-        frame.next ??= { ...frame.source };
-        delete frame.next[entryKey];
+        frame.changed = true;
+        frame.removedKeys ??= new Set();
+        frame.removedKeys.add(entryKey);
         frame.removedBody = entry;
         frame.index += 1;
         continue;
@@ -165,10 +171,21 @@ function strip(root: unknown, context: StripContext): unknown {
 
     ancestors.delete(frame.source);
     stack.pop();
-    if (frame.next !== undefined && frame.removedBody !== undefined) {
-      frame.next.sizeBytes = base64DecodedLength(frame.removedBody);
+    let result: UnknownRecord = frame.source;
+    if (frame.changed) {
+      // Construct a fresh record without `delete` so V8 keeps fast properties for JSON serialization.
+      const next: UnknownRecord = {};
+      for (const entryKey of frame.keys) {
+        if (frame.removedKeys?.has(entryKey)) continue;
+        next[entryKey] = frame.overrides?.has(entryKey)
+          ? frame.overrides.get(entryKey)
+          : frame.source[entryKey];
+      }
+      if (frame.removedBody !== undefined) {
+        next.sizeBytes = base64DecodedLength(frame.removedBody);
+      }
+      result = next;
     }
-    const result = frame.next ?? frame.source;
     if (stack.length === 0) return result;
     applyChildResult(stack[stack.length - 1]!, result);
   }

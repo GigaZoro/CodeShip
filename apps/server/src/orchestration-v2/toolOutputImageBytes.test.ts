@@ -10,6 +10,7 @@ import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
 import { turnItemDetailResult } from "./WireProjection.ts";
+import { stringifyJsonSafe } from "./TurnItemPayloadColumns.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
 
 const PNG_BYTES = 3_000;
@@ -278,6 +279,38 @@ describe("stripUnservedToolOutputImageBytes", () => {
       viewedImagePath: "/tmp/deep.png",
     };
     expect(stripUnservedToolOutputImageBytes(cleanItem)).toBe(cleanItem);
+  });
+
+  it("strips unserved image bodies nested beneath 10,000 array levels and stays serializable", () => {
+    let nestedImage: unknown = {
+      type: "image",
+      source: { type: "base64", media_type: "image/png", data: PNG_BASE64 },
+    };
+    let nestedClean: unknown = {
+      type: "image",
+      source: { type: "base64", media_type: "image/png", sizeBytes: PNG_BYTES },
+    };
+    for (let depth = 0; depth < 10_000; depth += 1) {
+      nestedImage = [nestedImage];
+      nestedClean = [nestedClean];
+    }
+
+    const dirtyItem: OrchestrationV2TurnItem = {
+      ...toolItem(nestedImage),
+      viewedImagePath: "/tmp/deep-10k.png",
+    };
+    const stripped = stripUnservedToolOutputImageBytes(dirtyItem);
+    expect(stripped !== dirtyItem).toBe(true);
+    const safeJson = stringifyJsonSafe(stripped);
+    expect(safeJson.includes(PNG_BASE64)).toBe(false);
+    expect(safeJson.includes(`"sizeBytes":${PNG_BYTES}`)).toBe(true);
+    expect((JSON.parse(safeJson) as { readonly id: string }).id).toBe(dirtyItem.id);
+
+    const cleanItem: OrchestrationV2TurnItem = {
+      ...toolItem(nestedClean),
+      viewedImagePath: "/tmp/deep-10k.png",
+    };
+    expect(stripUnservedToolOutputImageBytes(cleanItem) === cleanItem).toBe(true);
   });
 
   it("strips a served-position image larger than an asset may serve", () => {

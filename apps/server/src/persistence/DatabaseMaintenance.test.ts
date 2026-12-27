@@ -1,6 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { EventId, ProjectId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import {
+  EventId,
+  MessageId,
+  ProjectId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -729,6 +735,7 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
           const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
           const oldAt = DateTime.makeUnsafe("2026-10-01T00:00:00.000Z");
           const now = DateTime.makeUnsafe("2026-11-13T00:00:00.000Z");
+          yield* TestClock.setTime(DateTime.toEpochMillis(now));
           const archivedThreadId = ThreadId.make("thread:archived-deep-json");
           const activeThreadId = ThreadId.make("thread:active-img-alongside-deep");
           const instanceId = ProviderInstanceId.make("claudeAgent");
@@ -892,6 +899,234 @@ it.layer(DatabaseMaintenance.layer.pipe(Layer.provideMerge(NodeServices.layer)))
           assert.isAbove((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 150_000);
           yield* maintenance.compact(dbPath, { toolOutputAfterDays: 7 });
           assert.equal((yield* maintenance.inspect(dbPath)).unstrippedToolImageBytes, 0);
+
+          // With clock pinned to November 2026, both cold-history and retention marks must be written.
+          const marks = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const history = yield* sql<{ readonly thread_id: string }>`
+              SELECT thread_id FROM orchestration_v2_thread_history_compaction
+              WHERE thread_id = ${archivedThreadId}
+            `;
+            const retention = yield* sql<{ readonly thread_id: string }>`
+              SELECT thread_id FROM orchestration_v2_thread_output_retention
+              WHERE thread_id = ${archivedThreadId}
+            `;
+            return { history, retention };
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath, readonly: true })));
+          assert.lengthOf(marks.history, 1);
+          assert.lengthOf(marks.retention, 1);
+        }).pipe(Effect.scoped),
+    );
+
+    it.effect(
+      "completes forced full offline compaction and rebuilds message search when a projected thread exceeds SQLite's JSON nesting limit",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+          const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-compact-deep-search-" });
+          const dbPath = path.join(baseDir, "userdata", "statev2.sqlite");
+          const now = DateTime.makeUnsafe("2026-11-13T00:00:00.000Z");
+          yield* TestClock.setTime(DateTime.toEpochMillis(now));
+          const deepThreadId = ThreadId.make("thread:deep-search-parent");
+          const deepSubagentId = ThreadId.make("thread:deep-search-subagent");
+          const instanceId = ProviderInstanceId.make("claudeAgent");
+          let deepField: unknown = "leaf";
+          for (let depth = 0; depth < 1_005; depth += 1) deepField = [deepField];
+
+          yield* Effect.gen(function* () {
+            const sink = yield* EventSink.EventSinkV2;
+            yield* sink.write({
+              events: [
+                {
+                  id: EventId.make("event:ds:t1"),
+                  type: "thread.created",
+                  threadId: deepThreadId,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: deepThreadId,
+                    projectId: ProjectId.make("project:ds"),
+                    title: "Deep parent thread",
+                    providerInstanceId: instanceId,
+                    modelSelection: { instanceId, model: "claude-opus-5-6" },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: null,
+                    activeProviderThreadId: null,
+                    lineage: {
+                      rootThreadId: deepThreadId,
+                      parentThreadId: null,
+                      relationshipToParent: null,
+                    },
+                    forkedFrom: null,
+                    createdBy: "user",
+                    creationSource: "web",
+                    createdAt: now,
+                    updatedAt: now,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                },
+                {
+                  id: EventId.make("event:ds:m1"),
+                  type: "message.updated",
+                  threadId: deepThreadId,
+                  occurredAt: now,
+                  payload: {
+                    createdBy: "user",
+                    creationSource: "web",
+                    id: MessageId.make("msg:ds:user"),
+                    threadId: deepThreadId,
+                    runId: null,
+                    nodeId: null,
+                    role: "user",
+                    text: "Findable deepthreadneedle message",
+                    attachments: [],
+                    streaming: false,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                },
+                {
+                  id: EventId.make("event:ds:sub"),
+                  type: "thread.created",
+                  threadId: deepSubagentId,
+                  providerInstanceId: instanceId,
+                  occurredAt: now,
+                  payload: {
+                    id: deepSubagentId,
+                    projectId: ProjectId.make("project:ds"),
+                    title: "Deep subagent thread",
+                    providerInstanceId: instanceId,
+                    modelSelection: { instanceId, model: "claude-opus-5-6" },
+                    runtimeMode: "full-access",
+                    interactionMode: "default",
+                    branch: null,
+                    worktreePath: null,
+                    activeProviderThreadId: null,
+                    lineage: {
+                      rootThreadId: deepThreadId,
+                      parentThreadId: deepThreadId,
+                      relationshipToParent: "subagent",
+                    },
+                    forkedFrom: null,
+                    createdBy: "agent",
+                    creationSource: "web",
+                    createdAt: now,
+                    updatedAt: now,
+                    archivedAt: null,
+                    settledOverride: null,
+                    settledAt: null,
+                    lastVisitedAt: null,
+                    deletedAt: null,
+                  },
+                },
+                {
+                  id: EventId.make("event:ds:m2"),
+                  type: "message.updated",
+                  threadId: deepSubagentId,
+                  occurredAt: now,
+                  payload: {
+                    createdBy: "agent",
+                    creationSource: "web",
+                    id: MessageId.make("msg:ds:subagent"),
+                    threadId: deepSubagentId,
+                    runId: null,
+                    nodeId: null,
+                    role: "assistant",
+                    text: "Hidden subagentneedle message",
+                    attachments: [],
+                    streaming: false,
+                    createdAt: now,
+                    updatedAt: now,
+                  },
+                },
+              ],
+            });
+            const sql = yield* SqlClient.SqlClient;
+            // Inject >1,000-level valid JSON into both projected thread rows so json_valid() is 0.
+            for (const tid of [deepThreadId, deepSubagentId]) {
+              const [row] = yield* sql<{ readonly payload_json: string }>`
+                SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${tid}
+              `;
+              const updated = {
+                ...(JSON.parse(row!.payload_json) as Record<string, unknown>),
+                extra: deepField,
+              };
+              yield* sql`
+                UPDATE orchestration_v2_projection_threads
+                SET payload_json = ${JSON.stringify(updated)}
+                WHERE thread_id = ${tid}
+              `;
+            }
+            // Also inject a valid deep assistant message payload and a genuinely corrupt row
+            // (role='assistant' avoids the unrelated deferred-command partial index on user rows).
+            yield* sql`
+              INSERT INTO orchestration_v2_projection_messages (
+                message_id, thread_id, run_id, node_id, role, streaming,
+                created_at, updated_at, payload_json
+              ) VALUES
+                ('msg:ds:deep-payload', ${deepThreadId}, NULL, NULL, 'assistant', 0,
+                  ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)},
+                  ${JSON.stringify({
+                    id: "msg:ds:deep-payload",
+                    threadId: deepThreadId,
+                    role: "assistant",
+                    text: "Findable deepmsgpayloadneedle text",
+                    extra: deepField,
+                  })}),
+                ('msg:ds:corrupt', ${deepThreadId}, NULL, NULL, 'assistant', 0,
+                  ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)},
+                  '{corrupt-message-json')
+            `;
+            yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+          }).pipe(
+            Effect.provide(
+              EventSink.layer.pipe(
+                Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+                Layer.provideMerge(Sqlite.layerFromPath(dbPath)),
+              ),
+            ),
+          );
+
+          const steps: Array<DatabaseMaintenance.DatabaseCompactStep> = [];
+          yield* maintenance
+            .compact(dbPath, { toolOutputAfterDays: 7 }, (step) =>
+              Effect.sync(() => {
+                steps.push(step);
+              }),
+            )
+            .pipe(
+              Effect.provideService(DatabaseMaintenance.FullVacuumFragmentationThresholdBytes, 0),
+            );
+
+          assert.deepEqual(steps, ["prune-events", "vacuum", "rebuild-search", "checkpoint"]);
+
+          const hits = yield* Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            const parentHits = yield* sql<{ readonly text: string }>`
+              SELECT text FROM orchestration_v2_message_search
+              WHERE orchestration_v2_message_search MATCH '"deepthreadneedle"'
+            `;
+            const deepMsgHits = yield* sql<{ readonly text: string }>`
+              SELECT text FROM orchestration_v2_message_search
+              WHERE orchestration_v2_message_search MATCH '"deepmsgpayloadneedle"'
+            `;
+            const subagentHits = yield* sql<{ readonly text: string }>`
+              SELECT text FROM orchestration_v2_message_search
+              WHERE orchestration_v2_message_search MATCH '"subagentneedle"'
+            `;
+            return { parentHits, deepMsgHits, subagentHits };
+          }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath, readonly: true })));
+          assert.lengthOf(hits.parentHits, 1);
+          assert.lengthOf(hits.deepMsgHits, 1);
+          assert.lengthOf(hits.subagentHits, 0);
         }).pipe(Effect.scoped),
     );
   },

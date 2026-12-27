@@ -129,13 +129,9 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
   });
   const databaseRepairDescription =
     vacuumPlan === "full"
-      ? `${
-          status.incrementalVacuumEnabled
-            ? "Removes old tool output and unserved tool images, then returns unused space to disk."
-            : "Removes old tool output and unserved tool images, then returns unused space to disk and turns on automatic shrinking."
-        }\n  Rewrites the whole ${formatBytes(status.databaseBytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.`
+      ? `Removes old tool output and unserved tool images, then returns unused space to disk and turns on automatic shrinking.\n  Rewrites the whole ${formatBytes(status.databaseBytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.`
       : vacuumPlan === "incremental-or-full"
-        ? `Removes old tool output and unserved tool images, then returns freed pages in place unless cleanup leaves at least ${formatBytes(thresholdBytes)} fragmented.\n  If fragmentation crosses that threshold, rewrites the whole ${formatBytes(status.databaseBytes)} database, which can take more than an hour on a large database or slow disk and may need temporary disk space.\n  Pauses the background service, if installed, while it runs.`
+        ? `Removes old tool output and unserved tool images, then checks fragmentation after cleanup: if at least ${formatBytes(thresholdBytes)} is fragmented, rewrites the whole ${formatBytes(status.databaseBytes)} database (which can take more than an hour on a large database or slow disk and may need temporary disk space); otherwise returns freed pages in place.\n  Pauses the background service, if installed, while it runs.`
         : "Removes old tool output and unserved tool images, then returns freed pages in place without rewriting the whole database.\n  Pauses the background service, if installed, while it runs.";
   const repairs = [
     ...(status.incrementalVacuumEnabled &&

@@ -125,8 +125,9 @@ const selectOfflineVacuumMode = (input: {
     : "incremental";
 
 /**
- * Predicts whether offline compaction will definitely run full VACUUM, definitely stay in-place,
- * or may escalate to full VACUUM if cleanup pushes intra-page fragmentation over the threshold.
+ * Predicts whether offline compaction will definitely run full VACUUM (enabling incremental
+ * auto_vacuum), definitely stay in-place, or decide after cleanup finishes based on whether
+ * post-cleanup fragmentation is at or above the threshold.
  */
 export const planOfflineVacuum = (input: {
   readonly incrementalVacuumEnabled: boolean;
@@ -135,12 +136,12 @@ export const planOfflineVacuum = (input: {
   readonly fragmentedBytes: number;
   readonly thresholdBytes?: number;
 }): OfflineVacuumPlan => {
+  if (!input.incrementalVacuumEnabled) return "full";
   const threshold = input.thresholdBytes ?? DATABASE_COMPACTION_RECOMMENDED_BYTES;
-  if (selectOfflineVacuumMode({ ...input, thresholdBytes: threshold }) === "full") {
-    return "full";
-  }
   const liveBytes = Math.max(0, input.databaseBytes - input.reclaimableBytes);
-  return input.fragmentedBytes + liveBytes >= threshold ? "incremental-or-full" : "incremental";
+  return input.fragmentedBytes >= threshold || input.fragmentedBytes + liveBytes >= threshold
+    ? "incremental-or-full"
+    : "incremental";
 };
 
 export class DatabaseMaintenance extends Context.Service<

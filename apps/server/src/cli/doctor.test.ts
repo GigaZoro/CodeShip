@@ -695,7 +695,8 @@ it.effect(
       const output = fixLogs.join("\n");
       // Doctor must never promise in-place-only reclamation when post-cleanup fragmentation can cross.
       assert.notInclude(output, "without rewriting the whole database");
-      assert.include(output, "If fragmentation crosses that threshold, rewrites the whole");
+      assert.include(output, "checks fragmentation after cleanup:");
+      assert.include(output, "otherwise returns freed pages in place");
       assert.include(output, "temporary disk space");
       assert.include(output, "Rewriting the database file");
       assert.include(output, "Rebuilding the search index");
@@ -705,5 +706,188 @@ it.effect(
         return yield* maint.inspect(dbPath);
       }).pipe(Effect.provide(doctorDeps));
       assert.equal(after.unstrippedToolImageBytes, 0);
+    }).pipe(Effect.provide(layerHost)),
+);
+
+it.effect(
+  "--fix discloses conditional rewrite and runs incremental vacuum when cleanup lowers fragmentation below the threshold",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-doctor-downward-" });
+      const userdataDir = path.join(baseDir, "userdata");
+      yield* fs.makeDirectory(userdataDir, { recursive: true });
+      const dbPath = path.join(userdataDir, "statev2.sqlite");
+      const now = DateTime.makeUnsafe("2026-12-26T00:00:00.000Z");
+      const deletedThreadId = ThreadId.make("thread:doctor-downward-deleted");
+      const liveThreadId = ThreadId.make("thread:doctor-downward-live");
+      const instanceId = ProviderInstanceId.make("claudeAgent");
+      // Each ~1.5 KiB row leaves ~1 KiB unused inside its 4 KiB B-tree leaf page. Purging the
+      // deleted thread frees those leaf pages onto the freelist, lowering dbstat unused bytes
+      // strictly below the pre-cleanup threshold so offline repair stays incremental.
+      const padText = "x".repeat(1_500);
+      const events: Array<OrchestrationV2DomainEvent> = [
+        {
+          id: EventId.make("event:doctor-dn:live"),
+          type: "thread.created",
+          threadId: liveThreadId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: liveThreadId,
+            projectId: ProjectId.make("project:doctor-dn"),
+            title: "Live chat",
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: liveThreadId,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            forkedFrom: null,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: null,
+          },
+        },
+        {
+          id: EventId.make("event:doctor-dn:deleted"),
+          type: "thread.created",
+          threadId: deletedThreadId,
+          providerInstanceId: instanceId,
+          occurredAt: now,
+          payload: {
+            id: deletedThreadId,
+            projectId: ProjectId.make("project:doctor-dn"),
+            title: "Deleted fragmented chat",
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "claude-opus-5-6" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            activeProviderThreadId: null,
+            lineage: {
+              rootThreadId: deletedThreadId,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            forkedFrom: null,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: now,
+            updatedAt: now,
+            archivedAt: null,
+            settledOverride: null,
+            settledAt: null,
+            lastVisitedAt: null,
+            deletedAt: now,
+          },
+        },
+        ...Array.from({ length: 120 }, (_, index): OrchestrationV2DomainEvent => ({
+          id: EventId.make(`event:doctor-dn:item:${index}`),
+          type: "turn-item.updated",
+          threadId: deletedThreadId,
+          occurredAt: now,
+          payload: {
+            id: TurnItemId.make(`${deletedThreadId}:item:${index}`),
+            threadId: deletedThreadId,
+            runId: null,
+            nodeId: null,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: index + 1,
+            status: "completed",
+            startedAt: now,
+            completedAt: now,
+            updatedAt: now,
+            title: "Read",
+            type: "dynamic_tool",
+            toolName: "Read",
+            input: { file_path: `/workspace/dn-${index}.txt` },
+            output: { text: padText },
+          },
+        })),
+      ];
+
+      yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.write({ events });
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA wal_checkpoint(TRUNCATE)`;
+      }).pipe(
+        Effect.provide(
+          EventSink.layer.pipe(
+            Layer.provideMerge(Layer.mergeAll(EventStore.layer, ProjectionStore.layer)),
+            Layer.provideMerge(Sqlite.layerFromPath(dbPath)),
+          ),
+        ),
+      );
+
+      const doctorDeps = Layer.mergeAll(
+        Layer.mock(BootService.BootService)({
+          withStopped: (operation) =>
+            operation.pipe(Effect.map((result) => ({ result, restarted: false }))),
+        }),
+        DatabaseMaintenanceModule.layer,
+      );
+      const before = yield* Effect.gen(function* () {
+        const maint = yield* DatabaseMaintenance;
+        return yield* maint.inspect(dbPath);
+      }).pipe(Effect.provide(doctorDeps));
+      assert.isTrue(before.incrementalVacuumEnabled);
+      assert.isAbove(before.fragmentedBytes, 0);
+
+      // Pin threshold at pre-cleanup fragmentation so pre-cleanup is >= threshold while purging
+      // the deleted thread frees fragmented leaf pages and drops fragmentation below threshold.
+      const thresholdBytes = before.fragmentedBytes;
+      const paths = {
+        baseDir,
+        settingsPath: path.join(userdataDir, "settings.json"),
+        dbPath,
+        serverRuntimeStatePath: path.join(userdataDir, "server-runtime.json"),
+      };
+
+      const fixLogs: Array<string> = [];
+      yield* runDoctor(paths, { fix: true, dryRun: false, interactive: false }).pipe(
+        Effect.provide(doctorDeps),
+        Effect.provideService(
+          DatabaseMaintenanceModule.FullVacuumFragmentationThresholdBytes,
+          thresholdBytes,
+        ),
+        Effect.provideService(Console.Console, {
+          ...globalThis.console,
+          log: (...args: ReadonlyArray<unknown>) => fixLogs.push(args.join(" ")),
+          warn: () => {},
+        }),
+      );
+      const output = fixLogs.join("\n");
+      // Must announce conditional post-cleanup decision (never a definite full rewrite), then run in place.
+      assert.include(output, "checks fragmentation after cleanup:");
+      assert.include(output, "otherwise returns freed pages in place");
+      assert.notInclude(output, "Rewrites the whole ");
+      assert.include(output, "Reclaiming freed database pages in place");
+      assert.notInclude(output, "Rewriting the database file");
+      assert.notInclude(output, "Rebuilding the search index");
+
+      const after = yield* Effect.gen(function* () {
+        const maint = yield* DatabaseMaintenance;
+        return yield* maint.inspect(dbPath);
+      }).pipe(Effect.provide(doctorDeps));
+      assert.isBelow(after.fragmentedBytes, thresholdBytes);
     }).pipe(Effect.provide(layerHost)),
 );

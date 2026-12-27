@@ -109,7 +109,11 @@ import {
   MODEL_NOT_SUPPORTED_FAILURE_CODE,
 } from "@t3tools/provider-core/server/failure";
 import { nodePayloadSql, stripNodePayloadColumns } from "./NodePayloadColumns.ts";
-import { TURN_ITEM_PAYLOAD_REMOVE_PATHS, turnItemPayloadSql } from "./TurnItemPayloadColumns.ts";
+import {
+  stringifyJsonSafe,
+  TURN_ITEM_PAYLOAD_REMOVE_PATHS,
+  turnItemPayloadSql,
+} from "./TurnItemPayloadColumns.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Hash from "effect/Hash";
 import * as Option from "effect/Option";
@@ -2261,9 +2265,19 @@ const encodeMessagePayload = Schema.encodeEffect(
 const encodePlanPayload = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2PlanArtifactSchema),
 );
-export const encodeTurnItemPayload = Schema.encodeEffect(
+const encodeTurnItemPayloadObject = Schema.encodeEffect(OrchestrationV2TurnItemJsonSchema);
+const encodeTurnItemPayloadFallback = Schema.encodeEffect(
   Schema.fromJsonString(OrchestrationV2TurnItemJsonSchema),
 );
+export const encodeTurnItemPayload = (item: OrchestrationV2TurnItem) =>
+  encodeTurnItemPayloadObject(item).pipe(
+    Effect.flatMap((encoded) =>
+      Effect.try({
+        try: () => stringifyJsonSafe(encoded),
+        catch: () => item,
+      }).pipe(Effect.catch((bad) => encodeTurnItemPayloadFallback(bad))),
+    ),
+  );
 // The codec every *Json payload schema uses for timestamps, so index columns match payload_json.
 const encodePayloadTimestamp = Schema.encodeEffect(Schema.DateTimeUtcFromString);
 const encodeCheckpointScopePayload = Schema.encodeEffect(
