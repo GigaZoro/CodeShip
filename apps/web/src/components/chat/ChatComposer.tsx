@@ -282,6 +282,7 @@ import {
   resolveActiveTurnDefault,
   composerRunsDraftLocally,
   resolveComposerDispatchMode,
+  resolveOfflineSubmit,
   type ComposerDispatchMode,
 } from "@t3tools/client-runtime/state/composer-dispatch";
 import {
@@ -1116,15 +1117,6 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
         runtimeModeCeilingDenial ??
         (multipleModelSelections === null ? providerSendBlockReason : null)));
   const isSendDisabled = sendDisabledReason !== null;
-  // Plain text to a thread the machine already has waits in this browser for it to reconnect.
-  // An answer or an approval's redirect only means something to the run waiting for it now.
-  const offlineQueueMachine =
-    environmentUnavailable !== null &&
-    routeKind === "server" &&
-    !activePendingProgress &&
-    pendingApprovals.length === 0
-      ? environmentUnavailable.label
-      : null;
   const selectedProviderStatus = selectedProviderEntry?.snapshot ?? null;
   const skillAvailability = resolveProjectSettings(settings, activeProjectId).settings
     .skillAvailability;
@@ -1314,6 +1306,30 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       composerThreadContexts.length +
       composerEnvironmentContexts.length,
   });
+  const offeredCommands = {
+    sideChat: props.sideChatAvailable === true || (props.sideChatDisabledReason ?? null) !== null,
+    usageLimits: props.onUsageLimitsCommand !== undefined,
+    codexFeedback: selectedProvider === "codex" && multipleModelSelections === null,
+    freshSession: props.onFreshSession !== undefined,
+  };
+  const offlineSubmit =
+    environmentUnavailable === null
+      ? null
+      : resolveOfflineSubmit({
+          ...offeredCommands,
+          text: prompt,
+          holdsOnlyText:
+            !messageHasPreparingImages &&
+            !composerDraftHasUserContent({ ...composerDraft, prompt: "" }),
+          existingThread: routeKind === "server",
+          answersQuestion: activePendingProgress !== null,
+          redirectsApproval: pendingApprovals.length > 0,
+          editingQueuedMessage: isEditingQueuedMessage,
+        });
+  const offlineQueueMachine =
+    environmentUnavailable !== null && offlineSubmit === "queue"
+      ? environmentUnavailable.label
+      : null;
   const composerTriggerKind = composerTrigger?.kind ?? null;
   const compactSlashCommandAvailable =
     composerTrigger?.kind === "slash-command" &&
@@ -1440,7 +1456,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isSendDisabled ||
     noProviderAvailable ||
     projectSelectionRequired ||
-    (environmentUnavailable !== null && offlineQueueMachine === null) ||
+    offlineSubmit === "cannot-wait" ||
     (!hasMessageToSend && !showResumeAction);
   const collapsedComposerPrimaryActionLabel = composerSendHeld
     ? t("Sending when ready")
@@ -2135,7 +2151,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     (activePendingProgress ? attachmentBlockReason : sendDisabledReason) ??
     (speechInput.preparing ? t("Preparing voice input") : null);
   const primaryActionEnvironmentUnavailable =
-    (environmentUnavailable !== null && offlineQueueMachine === null) ||
+    offlineSubmit === "cannot-wait" ||
     (!activePendingProgress && (noProviderAvailable || projectSelectionRequired));
   const dictationShortcutLabel = useDictationShortcut({
     keybindings,
@@ -2854,10 +2870,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
       composerThreadContexts.length === 0 &&
       composerEnvironmentContexts.length === 0 &&
       replyTo === null,
-    sideChat: props.sideChatAvailable === true || (props.sideChatDisabledReason ?? null) !== null,
-    usageLimits: props.onUsageLimitsCommand !== undefined,
-    codexFeedback: selectedProvider === "codex" && multipleModelSelections === null,
-    freshSession: props.onFreshSession !== undefined,
+    ...offeredCommands,
   });
   const replyBannerItems: readonly ThreadNotice[] = replyTo
     ? [

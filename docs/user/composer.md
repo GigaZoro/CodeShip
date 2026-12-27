@@ -122,6 +122,11 @@ composer and **Cancel** drops it. They send in order once the machine is back, b
 a run that is still going, and a message the machine refuses stays there with the
 reason. Attachments and context still need the machine connected.
 
+So do changes to a message already queued on that machine, and the commands `/side`,
+`/btw` and Codex `/feedback`. Sending one of these while it is offline sends nothing:
+your text stays in the composer, an edit stays open, and a notice says why. `/clear` and
+`/usage-limits` work right away.
+
 ## Custom models
 
 On web and desktop, use Settings → Providers & models → **Models** to add an unlisted model with a custom

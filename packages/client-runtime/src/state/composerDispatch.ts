@@ -70,20 +70,66 @@ export function alternateComposerDispatchAction(
   }) as ActiveTurnComposerAction;
 }
 
-/** The composer runs these drafts itself, so they never queue for or steer a running turn. */
-export function composerRunsDraftLocally(input: {
+interface ComposerCommandDraft {
   readonly text: string;
   readonly holdsOnlyText: boolean;
   readonly sideChat: boolean;
   readonly usageLimits: boolean;
   readonly codexFeedback: boolean;
   readonly freshSession: boolean;
-}): boolean {
-  if (input.sideChat && parseSideChatCommand(input.text) !== null) return true;
-  if (!input.holdsOnlyText) return false;
-  return (
-    (input.usageLimits && isUsageLimitsCommand(input.text)) ||
-    (input.codexFeedback && parseCodexFeedbackCommand(input.text) !== null) ||
-    (input.freshSession && isClearComposerCommand(input.text))
-  );
+}
+
+/** A command the composer runs itself, named after the flag that offers it. */
+export type LocalComposerCommand = Exclude<keyof ComposerCommandDraft, "text" | "holdsOnlyText">;
+
+function localComposerCommand(input: ComposerCommandDraft): LocalComposerCommand | null {
+  if (input.sideChat && parseSideChatCommand(input.text) !== null) return "sideChat";
+  if (!input.holdsOnlyText) return null;
+  if (input.usageLimits && isUsageLimitsCommand(input.text)) return "usageLimits";
+  if (input.codexFeedback && parseCodexFeedbackCommand(input.text) !== null) return "codexFeedback";
+  if (input.freshSession && isClearComposerCommand(input.text)) return "freshSession";
+  return null;
+}
+
+/** The composer runs these drafts itself, so they never queue for or steer a running turn. */
+export function composerRunsDraftLocally(input: ComposerCommandDraft): boolean {
+  return localComposerCommand(input) !== null;
+}
+
+/** What a submit does while the machine is offline; only `queue` and `run` do anything. */
+export type OfflineSubmit =
+  /** Waits on this device and is sent once the machine is back. */
+  | "queue"
+  /** A command that needs no machine. */
+  | "run"
+  | "edit-needs-machine"
+  | "command-needs-machine"
+  /** Attachments and context are uploaded to the machine. */
+  | "content-needs-machine"
+  /** The start of a thread, an answer or an approval's redirect. */
+  | "cannot-wait";
+
+const LOCAL_COMMAND_OFFLINE: Record<LocalComposerCommand, OfflineSubmit> = {
+  sideChat: "command-needs-machine",
+  usageLimits: "run",
+  codexFeedback: "command-needs-machine",
+  freshSession: "run",
+};
+
+/** Decides what may wait offline, for the send itself and for the button that names it. */
+export function resolveOfflineSubmit(
+  input: ComposerCommandDraft & {
+    readonly existingThread: boolean;
+    readonly answersQuestion: boolean;
+    readonly redirectsApproval: boolean;
+    readonly editingQueuedMessage: boolean;
+  },
+): OfflineSubmit {
+  if (input.answersQuestion) return "cannot-wait";
+  // The queued message is on the machine; kept here, its new text would be a second message.
+  if (input.editingQueuedMessage) return "edit-needs-machine";
+  const command = localComposerCommand(input);
+  if (command !== null) return LOCAL_COMMAND_OFFLINE[command];
+  if (!input.existingThread || input.redirectsApproval) return "cannot-wait";
+  return input.holdsOnlyText ? "queue" : "content-needs-machine";
 }

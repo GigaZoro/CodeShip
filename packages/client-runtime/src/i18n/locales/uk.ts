@@ -11596,7 +11596,10 @@ const catalog: MessageCatalog = {
   "Not connected, so its links are not shown.": "Підключення немає, тому зв’язки не показано.",
   "Not connected, so this is its last reading.": "Не підключено, тож це останнє зчитування.",
   "Not connected:": "Не підключено:",
+  "Not connected: command not run": "Немає підключення: команду не виконано",
   "Not connected: message not sent": "Немає підключення: повідомлення не надіслано",
+  "Not connected: queued message not updated":
+    "Немає підключення: повідомлення в черзі не оновлено",
   "Not connected. Add a personal api key to list its issues.":
     "Немає підключення. Додайте персональний ключ API, щоб отримати список задач.",
   "Not deleted. Nothing changed on the server.": "Не видалено. На сервері нічого не змінилося.",
@@ -18029,6 +18032,8 @@ const catalog: MessageCatalog = {
     "Цей клієнт старіший за сервер у середовищі {environment}. Показано останні сумісні дані.",
   "This client requires a newer server. Update T3.CodeShip on {label} to connect.":
     "Цей клієнт потребує новішого сервера. Оновіть T3.CodeShip на {label}, щоб підключитися.",
+  "This command can't wait. Send it again once the machine is connected.":
+    "Ця команда не може чекати. Надішліть її ще раз, коли комп’ютер підключиться.",
   "This command is too long.": "Ця команда задовга.",
   "This comment makes the message too long to send. Shorten it to save and close.":
     "Через цей коментар повідомлення задовге для надсилання. Скоротіть його, щоб зберегти й закрити.",
@@ -21382,6 +21387,8 @@ const catalog: MessageCatalog = {
   "Your draft is saved on this device. Connect to an environment to choose its first model.":
     "Вашу чернетку збережено на цьому пристрої. Підключіться до середовища, щоб вибрати першу модель.",
   "Your edit is still in the composer.": "Вашу правку збережено в полі повідомлення.",
+  "Your edit stays open. Save it again once the machine is connected.":
+    "Ваша правка залишається відкритою. Збережіть її ще раз, коли комп’ютер підключиться.",
   "Your installed themes changed while this package was downloading. Try again.":
     "Встановлені теми змінилися, поки завантажувався пакет. Спробуйте ще раз.",
   "Your instructions shape commit messages and pull request titles and descriptions.":

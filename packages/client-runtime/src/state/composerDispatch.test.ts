@@ -4,8 +4,11 @@ import {
   compactionBlocksSteering,
   composerRunsDraftLocally,
   alternateComposerDispatchAction,
+  type LocalComposerCommand,
+  type OfflineSubmit,
   resolveActiveTurnDefault,
   resolveComposerDispatchMode,
+  resolveOfflineSubmit,
 } from "./composerDispatch.ts";
 
 describe("resolveActiveTurnDefault", () => {
@@ -109,4 +112,47 @@ it("treats only the commands the composer runs itself as local", () => {
   expect(composerRunsDraftLocally({ ...all, text: "fix the bug" })).toBe(false);
   expect(composerRunsDraftLocally({ ...all, holdsOnlyText: false, text: "/clear" })).toBe(false);
   expect(composerRunsDraftLocally({ ...all, holdsOnlyText: false, text: "/side why?" })).toBe(true);
+});
+
+it("decides per command and edit mode what a submit does while the machine is offline", () => {
+  // Typed by command: a new one does not compile until its offline behavior is stated here.
+  const commands: Record<LocalComposerCommand, readonly [offline: OfflineSubmit, ...string[]]> = {
+    sideChat: ["command-needs-machine", "/side why?", "/btw why?", "/side"],
+    usageLimits: ["run", "/usage-limits"],
+    codexFeedback: ["command-needs-machine", "/feedback slow"],
+    freshSession: ["run", "/clear"],
+  };
+  const plain = {
+    holdsOnlyText: true,
+    sideChat: true,
+    usageLimits: true,
+    codexFeedback: true,
+    freshSession: true,
+    existingThread: true,
+    answersQuestion: false,
+    redirectsApproval: false,
+    editingQueuedMessage: false,
+  };
+  const rows = Object.values(commands).flatMap(([offline, ...texts]) =>
+    texts.map((text) => ({ text, offline })),
+  );
+  for (const { text, offline } of [...rows, { text: "fix the bug", offline: "queue" }]) {
+    expect([text, resolveOfflineSubmit({ ...plain, text })]).toEqual([text, offline]);
+    const editing = resolveOfflineSubmit({ ...plain, text, editingQueuedMessage: true });
+    expect([text, editing]).toEqual([text, "edit-needs-machine"]);
+  }
+
+  const text = "fix the bug";
+  expect(resolveOfflineSubmit({ ...plain, text, holdsOnlyText: false })).toBe(
+    "content-needs-machine",
+  );
+  expect(resolveOfflineSubmit({ ...plain, text, existingThread: false })).toBe("cannot-wait");
+  expect(resolveOfflineSubmit({ ...plain, text, redirectsApproval: true })).toBe("cannot-wait");
+  expect(resolveOfflineSubmit({ ...plain, text: "/side why?", answersQuestion: true })).toBe(
+    "cannot-wait",
+  );
+  // Where a command is not offered, its text is a message like any other.
+  expect(resolveOfflineSubmit({ ...plain, text: "/feedback slow", codexFeedback: false })).toBe(
+    "queue",
+  );
 });

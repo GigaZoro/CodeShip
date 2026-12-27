@@ -885,6 +885,10 @@ const client = new Proxy(handlers, {
     }),
 });
 
+let connectionLost = Deferred.makeUnsafe<never, ConnectionAttemptError>();
+/** Set while the machine is away; a reconnect waits for it. */
+let machineBack: Deferred.Deferred<void> | null = null;
+
 const session: EnvironmentConnectionLease["session"] = {
   client: client as unknown as WsRpcProtocolClient,
   initialConfig: Effect.sync(serverConfig),
@@ -892,7 +896,7 @@ const session: EnvironmentConnectionLease["session"] = {
   ready: Effect.void,
   probe: Effect.void,
   inboundFrames: Effect.succeed(0),
-  closed: Effect.never,
+  closed: Effect.suspend(() => Deferred.await(connectionLost)),
 };
 
 /** Stands in for client-runtime's ConnectionDriver: every connection opens the session above. */
@@ -900,18 +904,20 @@ export const fakeDriver = {
   connect: (
     entry: ConnectionCatalogEntry,
   ): Effect.Effect<EnvironmentConnectionLease, ConnectionAttemptError, Scope.Scope> =>
-    Effect.succeed({
-      prepared: {
-        environmentId: ENVIRONMENT_ID,
-        label: descriptor.label,
-        httpBaseUrl: window.location.origin,
-        socketUrl: window.location.origin.replace(/^http/, "ws"),
-        httpAuthorization: null,
-        target: entry.target,
-      },
-      session,
-      refusedRouteIds: [],
-    }),
+    Effect.suspend(() => (machineBack ? Deferred.await(machineBack) : Effect.void)).pipe(
+      Effect.as({
+        prepared: {
+          environmentId: ENVIRONMENT_ID,
+          label: descriptor.label,
+          httpBaseUrl: window.location.origin,
+          socketUrl: window.location.origin.replace(/^http/, "ws"),
+          httpAuthorization: null,
+          target: entry.target,
+        },
+        session,
+        refusedRouteIds: [],
+      }),
+    ),
   preflight: () => Effect.succeed(true),
   checkHost: () => Effect.succeed<RouteCheck>("unchecked"),
 };
@@ -1079,6 +1085,27 @@ export async function answerAssetUrls(): Promise<void> {
       Deferred.succeed(reply, { relativeUrl: "/api/assets/fake", expiresAt: 4_102_444_800_000 }),
     );
   }
+}
+
+/** Drops the connection to the machine; it can reconnect once this is disposed. */
+export async function loseConnection(): Promise<Disposable> {
+  // Imported late: this module stands in for a part of that one while it loads.
+  const { ConnectionTransientError } = await import("@t3tools/client-runtime/connection");
+  const back = Deferred.makeUnsafe<void>();
+  machineBack = back;
+  Effect.runSync(
+    Deferred.fail(
+      connectionLost,
+      new ConnectionTransientError({ reason: "transport", detail: "The machine went to sleep." }),
+    ),
+  );
+  return {
+    [Symbol.dispose]: () => {
+      connectionLost = Deferred.makeUnsafe();
+      machineBack = null;
+      Effect.runSync(Deferred.succeed(back, undefined));
+    },
+  };
 }
 
 /** Commands the app dispatched to the environment, oldest first. */

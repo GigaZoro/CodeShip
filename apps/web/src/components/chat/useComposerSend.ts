@@ -115,7 +115,11 @@ import {
 } from "./composerSend.logic";
 import { useMultipleModelSend } from "./useMultipleModelSend";
 import type { SideChatMessage } from "./useSideChat";
-import { type ComposerDispatchMode } from "@t3tools/client-runtime/state/composer-dispatch";
+import {
+  type ComposerDispatchMode,
+  type OfflineSubmit,
+  resolveOfflineSubmit,
+} from "@t3tools/client-runtime/state/composer-dispatch";
 import {
   getUploadedAttachments,
   refreshExpiredAttachmentUploads,
@@ -168,6 +172,25 @@ import type { useUsageLimitsPanel } from "./useUsageLimitsPanel";
 import type { useWorktreeSetup } from "./useWorktreeSetup";
 
 const ENVIRONMENT_UNAVAILABLE_SEND_TOAST_TRAIL_SIZE = 3;
+
+const ONLY_TEXT_WAITS_NOTICE = {
+  title: msg("Not connected: message not sent"),
+  description: msg(
+    "Only plain text can wait for the machine to reconnect. Send attachments and context once it is connected.",
+  ),
+};
+const OFFLINE_NOTICES = {
+  "edit-needs-machine": {
+    title: msg("Not connected: queued message not updated"),
+    description: msg("Your edit stays open. Save it again once the machine is connected."),
+  },
+  "command-needs-machine": {
+    title: msg("Not connected: command not run"),
+    description: msg("This command can't wait. Send it again once the machine is connected."),
+  },
+  "content-needs-machine": ONLY_TEXT_WAITS_NOTICE,
+  "cannot-wait": ONLY_TEXT_WAITS_NOTICE,
+} satisfies Record<Exclude<OfflineSubmit, "queue" | "run">, { title: string; description: string }>;
 
 function readEnvironmentPresentation(environmentId: EnvironmentId) {
   return appAtomRegistry.get(environmentPresentations.presentationsAtom).get(environmentId);
@@ -433,14 +456,12 @@ export function useComposerSend(input: ComposerSendInput) {
     // What the user pressed send on; uploads below can take a while, and a redirect must not
     // decline approvals for a draft that changed meanwhile.
     let promptAtSend = detachedOverride ? detachedOverride.prompt : promptRef.current;
-    if (
-      usageLimitsOffered &&
-      usageLimitsKey !== null &&
+    const holdsOnlyText =
       !directAnnotation &&
       !draftHasNonPromptContent(composerDraftTarget) &&
-      countPreparingComposerImages(composerTargetKey(composerDraftTarget)) === 0 &&
-      isUsageLimitsCommand(promptAtSend)
-    ) {
+      countPreparingComposerImages(composerTargetKey(composerDraftTarget)) === 0;
+    const usageLimitsCommandOffered = usageLimitsOffered && usageLimitsKey !== null;
+    if (usageLimitsCommandOffered && holdsOnlyText && isUsageLimitsCommand(promptAtSend)) {
       if (openUsageLimits()) {
         setComposerDraftPrompt(composerDraftTarget, "");
         if (currentRouteThreadKeyRef.current === routeThreadKey) {
@@ -524,46 +545,53 @@ export function useComposerSend(input: ComposerSendInput) {
       });
       return;
     }
-    if (activeEnvironmentUnavailable) {
-      const queueCtx = composerRef.current?.getSendContext();
-      // Plain text to a thread the machine already has can wait in this browser for a reconnect.
-      // Attachments and context are uploaded to the machine, so they still need it connected.
-      if (
-        queueCtx &&
-        isServerThread &&
-        !directAnnotation &&
-        !queueCtx.answeringPendingUserInput &&
-        pendingApprovalsRef.current.length === 0 &&
-        queueCtx.multipleModelSelections === null &&
-        !draftHasNonPromptContent(composerDraftTarget) &&
-        promptAtSend.trim().length > 0
-      ) {
-        useThreadOutboxStore.getState().enqueue({
-          environmentId,
-          threadId: activeThread.id,
-          commandId: CommandId.make(randomUUID()),
-          messageId: newMessageId(),
+    const sendsToCodex = sendCtx?.selectedProvider === "codex";
+    // Several models each start a new thread.
+    const sendsOneModel = sendCtx?.multipleModelSelections === null;
+    const offlineSubmit = activeEnvironmentUnavailable
+      ? resolveOfflineSubmit({
           text: promptAtSend,
-          modelSelection: queueCtx.selectedModelSelection,
-          runtimeMode,
-          interactionMode: activeThread.interactionMode,
-          createdAt: new Date().toISOString(),
-        });
-        promptRef.current = "";
-        setComposerDraftPrompt(composerDraftTarget, "");
-        composerRef.current?.resetCursorState();
-        return;
-      }
+          holdsOnlyText,
+          sideChat: onSideChat !== undefined || sideChatDisabledReason !== null,
+          usageLimits: usageLimitsCommandOffered,
+          codexFeedback: sendsToCodex && sendsOneModel,
+          freshSession: freshSessionAvailable,
+          existingThread: isServerThread && sendsOneModel,
+          answersQuestion: sendCtx?.answeringPendingUserInput === true,
+          redirectsApproval: pendingApprovalsRef.current.length > 0,
+          editingQueuedMessage: queuedRunEdit.isEditing,
+        })
+      : null;
+    if (offlineSubmit === "queue") {
+      if (!sendCtx || promptAtSend.trim().length === 0) return;
+      useThreadOutboxStore.getState().enqueue({
+        environmentId,
+        threadId: activeThread.id,
+        commandId: CommandId.make(randomUUID()),
+        messageId: newMessageId(),
+        text: promptAtSend,
+        modelSelection: sendCtx.selectedModelSelection,
+        runtimeMode,
+        interactionMode: activeThread.interactionMode,
+        createdAt: new Date().toISOString(),
+      });
+      promptRef.current = "";
+      setComposerDraftPrompt(composerDraftTarget, "");
+      composerRef.current?.resetCursorState();
+      return;
+    }
+    // A command that needs no machine goes on to its own branch below.
+    if (offlineSubmit !== null && offlineSubmit !== "run") {
+      const notice = OFFLINE_NOTICES[offlineSubmit];
       const toastSlot = environmentUnavailableSendToastSlotRef.current;
       environmentUnavailableSendToastSlotRef.current =
         (toastSlot + 1) % ENVIRONMENT_UNAVAILABLE_SEND_TOAST_TRAIL_SIZE;
       toastManager.add({
         ...stackedThreadToast({
           type: "warning",
-          title: t("Not connected: message not sent"),
-          description: t(
-            "Only plain text can wait for the machine to reconnect. Send attachments and context once it is connected.",
-          ),
+          title: t(notice.title),
+          description: t(notice.description),
+          data: { source: "user-action" },
         }),
         id: `chat-send-environment-unavailable:${toastSlot}`,
       });
@@ -898,7 +926,7 @@ export function useComposerSend(input: ComposerSendInput) {
         composerEnvironmentContexts.length,
     });
     const feedbackCommand =
-      ctxSelectedProvider === "codex" &&
+      sendsToCodex &&
       composerImages.length === 0 &&
       composerFiles.length === 0 &&
       sendableComposerTerminalContexts.length === 0 &&

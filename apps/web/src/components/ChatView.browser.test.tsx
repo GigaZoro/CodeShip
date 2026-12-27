@@ -26,7 +26,7 @@ import type * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import { expect, it, vi } from "vite-plus/test";
-import { cdp, page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent, type Locator } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 import { openCommandPalette } from "~/commandPaletteBus";
@@ -45,6 +45,8 @@ import { useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentThreadDetails } from "~/state/threads";
+import { startThreadOutboxDelivery } from "~/threadOutboxDelivery";
+import { useThreadOutboxStore } from "~/threadOutboxStore";
 import {
   ENVIRONMENT_ID,
   PROJECT_ID,
@@ -56,6 +58,7 @@ import {
   emitThreadSynchronized,
   hasPendingAssetUrl,
   installFakeEnvironment,
+  loseConnection,
   pendingRequest,
   rejectPendingCommand,
   runningRun,
@@ -970,6 +973,94 @@ it.each([
     whileSyncing: beforeLine,
     synced: beforeLine,
   });
+});
+
+/** The messages this browser keeps for the thread until its machine is back. */
+const waitingOffline = (threadId: ThreadId) =>
+  useThreadOutboxStore
+    .getState()
+    .messages.filter((message) => message.threadId === threadId)
+    .map((message) => message.text);
+
+async function replaceDraft(editor: Locator, text: string) {
+  await userEvent.click(editor);
+  await userEvent.keyboard("{ControlOrMeta>}a{/ControlOrMeta}");
+  await insertText(text);
+  await expect.element(editor).toHaveTextContent(text);
+}
+
+it("saving a queued message edit while the machine is offline does not queue a second message", async () => {
+  await page.viewport(1400, 900);
+  const working = threadWorking("offline-edit");
+  const queued = {
+    ...runningRun(working.id, "queued-run", 3, "queued-message"),
+    status: "queued" as const,
+    startedAt: null,
+  };
+  using _environment = installFakeEnvironment([{ ...working, runs: [...working.runs, queued] }]);
+  await using _app = await openSendTest(working.id);
+  await userEvent.click(page.getByRole("button", { name: "Edit queued message" }));
+  const editor = page.getByRole("textbox", { name: `Message ${working.title}`, exact: true });
+
+  using _outage = await loseConnection();
+  await replaceDraft(editor, "Run lint and tests");
+  await userEvent.keyboard("{Enter}");
+
+  expect(waitingOffline(working.id)).toEqual([]);
+  await expect.element(page.getByText("Not connected: queued message not updated")).toBeVisible();
+  await expect.element(editor).toHaveTextContent("Run lint and tests");
+  await expect
+    .element(page.getByRole("button", { name: "Cancel editing queued message" }))
+    .toBeVisible();
+  await expect.element(page.getByRole("button", { name: "Update queued message" })).toBeEnabled();
+});
+
+it("only a plain message waits for an offline machine; commands stay in the composer", async () => {
+  await page.viewport(1400, 900);
+  const thread = threadWithHistory("offline-commands", 1);
+  using _environment = installFakeEnvironment([thread], { acceptCommands: true });
+  await using _app = await openSendTest(thread.id);
+  using _delivery = { [Symbol.dispose]: startThreadOutboxDelivery(appAtomRegistry) };
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByRole("textbox", { name: `Message ${thread.title}`, exact: true });
+  const submit = page.getByRole("button", { name: "Submit message" });
+
+  {
+    using _outage = await loseConnection();
+    await replaceDraft(editor, "Fix the build");
+    await userEvent.click(
+      page.getByRole("button", { name: "Queue until Render scenarios reconnects" }),
+    );
+    expect(waitingOffline(thread.id)).toEqual(["Fix the build"]);
+
+    const notices = page.getByText("Not connected: command not run");
+    for (const [index, command] of ["/side why?", "/btw why?", "/feedback slow"].entries()) {
+      await replaceDraft(editor, command);
+      await userEvent.keyboard("{Enter}");
+      expect(waitingOffline(thread.id)).toEqual(["Fix the build"]);
+      await expect.element(notices).toHaveLength(index + 1);
+      await expect.element(editor).toHaveTextContent(command);
+      await expect.element(submit).toBeEnabled();
+    }
+
+    await replaceDraft(editor, "/clear");
+    await expect.element(submit).toBeEnabled();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(editor).not.toHaveTextContent("/clear");
+    expect(waitingOffline(thread.id)).toEqual(["Fix the build"]);
+  }
+  await expect
+    .element(page.getByText("Your next message starts a fresh session").first())
+    .toBeVisible();
+  await vi.waitFor(
+    () => {
+      expect(dispatchedCommands()).toContainEqual(
+        expect.objectContaining({ type: "message.dispatch", text: "Fix the build" }),
+      );
+      expect(waitingOffline(thread.id)).toEqual([]);
+    },
+    { timeout: 10_000 },
+  );
 });
 
 it("draws the sync line below an approval that has no row of its own", async () => {
