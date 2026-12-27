@@ -1243,6 +1243,101 @@ describe("what a handoff keeps whole and what it shortens", () => {
     expect(sent).toMatch(/x{900}\.\.\./u);
     expect(sent).not.toMatch(/x{998}/u);
   });
+
+  const saying = (body: string) => ({
+    comment: { ...remark, body, url: `${pullRequest.url}#pullrequestreview-9` },
+    thread: {
+      ...thread,
+      comments: [
+        { ...remark, id: "c1", body, reviewUrl: `${pullRequest.url}#pullrequestreview-9` },
+      ],
+    },
+  });
+  const findings = { reviewThreads: [], comments: [], checks: [], commentsTruncated: false };
+  const remarkBuilders: ReadonlyArray<
+    readonly [string, (said: ReturnType<typeof saying>) => unknown]
+  > = [
+    [
+      "fixing one remark",
+      ({ comment }) =>
+        buildFixFindingHandoff({ ...pullRequest, finding: { kind: "comment", comment } }),
+    ],
+    [
+      "fixing one thread",
+      ({ thread }) =>
+        buildFixFindingHandoff({ ...pullRequest, finding: { kind: "thread", thread } }),
+    ],
+    [
+      "fixing every remark",
+      ({ comment }) =>
+        buildFixFindingsHandoff({ ...pullRequest, ...findings, comments: [comment] }),
+    ],
+    [
+      "fixing every thread",
+      ({ thread }) =>
+        buildFixFindingsHandoff({ ...pullRequest, ...findings, reviewThreads: [thread] }),
+    ],
+    [
+      "adding a remark to the chat",
+      ({ comment }) =>
+        buildPullRequestCommentContext(
+          { ...pullRequest, reviewThreads: [] },
+          { kind: "comment", comment },
+        ),
+    ],
+    [
+      "adding a thread to the chat",
+      ({ thread }) =>
+        buildPullRequestCommentContext(
+          { ...pullRequest, reviewThreads: [] },
+          { kind: "thread", thread },
+        ),
+    ],
+    [
+      "adding a review with its line comments to the chat",
+      ({ comment, thread }) =>
+        buildPullRequestCommentContext(
+          { ...pullRequest, reviewThreads: [thread] },
+          { kind: "comment", comment: { ...comment, body: "See the line comments." } },
+        ),
+    ],
+  ];
+
+  it.each(remarkBuilders)(
+    "sends a bot's remark without its hidden notes when %s",
+    (_name, build) => {
+      const sent = JSON.stringify(
+        build(
+          saying(
+            `<!-- ${"bot state ".repeat(200)}-->\nThis leaks the token.\n\n\`\`\`html\n<!-- kept -->\n\`\`\``,
+          ),
+        ),
+      );
+      expect(sent).toContain("reviewer");
+      expect(sent).toContain("This leaks the token.");
+      expect(sent).toContain("<!-- kept -->");
+      expect(sent).not.toContain("bot state");
+    },
+  );
+
+  it.each(["<!-- bot state -->", "<!-- bot state left open"])(
+    "leaves out findings that hold only hidden notes: %s",
+    (body) => {
+      const { comment, thread } = saying(body);
+      const every = buildFixFindingsHandoff({
+        ...pullRequest,
+        ...findings,
+        comments: [comment],
+        reviewThreads: [thread],
+      });
+      expect(every.reviewComments).toHaveLength(1);
+      expect(every.prompt).toContain("No unresolved review findings were returned");
+      expect(every.prompt).not.toContain("reviewer:");
+      expect(
+        buildFixFindingHandoff({ ...pullRequest, finding: { kind: "comment", comment } }).prompt,
+      ).not.toContain("bot state");
+    },
+  );
 });
 
 describe("adding a remark to the chat", () => {

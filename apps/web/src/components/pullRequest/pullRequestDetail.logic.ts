@@ -943,14 +943,29 @@ function terminologyForUrl(url: string): ChangeRequestTerminology {
     .changeRequest;
 }
 
+/**
+ * A remark as every text for the agent quotes it: who wrote it, where, and its words without a
+ * bot's hidden notes. Null when there are no words in it.
+ */
+function quotedRemark(
+  remark: Pick<PullRequestComment, "author" | "body">,
+  where = "",
+  shorten: (value: string) => string = (value) => value,
+): string | null {
+  const body = readableBody(remark.body);
+  return body === null
+    ? null
+    : `${shorten(remark.author?.login ?? "ghost")}${where}: ${shorten(body)}`;
+}
+
+/** A remark with no line to attach it to, short enough to quote in a prompt. */
+function boundedRemark(comment: PullRequestComment): string | null {
+  const where = comment.path === null ? "" : ` on \`${boundedField(comment.path)}\``;
+  return quotedRemark(comment, where, boundedField);
+}
+
 function reviewThreadText(thread: PullRequestReviewThread): string {
-  return thread.comments
-    .flatMap((comment) => {
-      const body = readableBody(comment.body);
-      return body === null ? [] : [`${comment.author?.login ?? "ghost"}: ${body}`];
-    })
-    .join("\n")
-    .trim();
+  return thread.comments.flatMap((comment) => quotedRemark(comment) ?? []).join("\n");
 }
 
 /** A thread's line, marked when it is numbered as in the base branch, the diff's left side. */
@@ -1064,8 +1079,7 @@ export function buildFixFindingsHandoff(input: {
   readonly inThisThread?: boolean;
 }): FixFindingsHandoff {
   const threads = input.reviewThreads.filter(
-    (thread) =>
-      !thread.isResolved && thread.comments.some((comment) => comment.body.trim().length > 0),
+    (thread) => !thread.isResolved && reviewThreadText(thread) !== "",
   );
   const attached = new Set(
     input.reviewThreads.flatMap((thread) => thread.comments.map((comment) => comment.id)),
@@ -1076,12 +1090,7 @@ export function buildFixFindingsHandoff(input: {
         (comment.kind === "review" || comment.kind === "review-comment") &&
         !attached.has(comment.id),
     )
-    .flatMap((comment) => {
-      const body = visibleBody(comment.body);
-      if (body === null) return [];
-      const where = comment.path === null ? "" : ` on \`${boundedField(comment.path)}\``;
-      return [`${boundedField(comment.author?.login ?? "ghost")}${where}: ${boundedField(body)}`];
-    });
+    .flatMap((comment) => boundedRemark(comment) ?? []);
   const failingChecks = input.checks
     .filter((check) => check.status === "failure" || check.status === "cancelled")
     .map((check) =>
@@ -1184,14 +1193,12 @@ export function buildFixFindingHandoff(input: {
     };
   }
   if (input.finding.kind === "comment") {
-    const comment = input.finding.comment;
-    const body = visibleBody(comment.body) ?? "";
-    const where = comment.path === null ? "" : ` on \`${boundedField(comment.path)}\``;
+    const remark = boundedRemark(input.finding.comment);
     return {
       prompt: [
         "Fix the review remark quoted below. It names no line, so find what it refers to before changing anything.",
         ...preamble,
-        `> ${boundedField(comment.author?.login ?? "ghost")}${where}: ${boundedField(body)}`,
+        ...(remark === null ? [] : [`> ${remark}`]),
       ].join("\n"),
       reviewComments: [pullRequestContextComment(input, [])],
     };
@@ -1318,20 +1325,19 @@ export function buildPullRequestCommentContext(
         };
   }
   const comment = subject.comment;
-  const body = readableBody(comment.body);
-  if (body === null) return null;
-  const author = comment.author?.login ?? "ghost";
+  const remark = quotedRemark(comment);
+  if (remark === null) return null;
   return {
     id: `pr-comment:${pullRequest.url}:comment:${comment.id}`,
     sectionId: `pull-request:${pullRequestNumber}`,
     // oxlint-disable-next-line t3code/no-untranslated-copy -- context title sent to the agent
     sectionTitle: `PR #${pullRequestNumber} conversation`,
     // The chip wears `filePath rangeLabel`: the file a remark names, or who wrote one that names none.
-    filePath: comment.path ?? `@${author}`,
+    filePath: comment.path ?? `@${comment.author?.login ?? "ghost"}`,
     startIndex: 0,
     endIndex: 0,
     rangeLabel: "comment",
-    text: remarkText(`${author}: ${body}`.trim(), reviewLineComments(comment, pullRequest)),
+    text: remarkText(remark, reviewLineComments(comment, pullRequest)),
     diff: "",
     ...(comment.path === null
       ? {}
@@ -1372,13 +1378,10 @@ function reviewLineComments(
   if (anchor?.kind !== "timeline" || !/^pullrequestreview-\d+$/i.test(anchor.anchor)) return [];
   const posted = reviewThreads.flatMap((thread) =>
     thread.comments.flatMap((lineComment) => {
-      const body = readableBody(lineComment.body);
-      if (body === null || !pullRequestAnchorMatchesUrl(anchor.anchor, lineComment.reviewUrl)) {
-        return [];
-      }
+      if (!pullRequestAnchorMatchesUrl(anchor.anchor, lineComment.reviewUrl)) return [];
       const line = reviewThreadLine(thread);
       const at = line === null ? "" : ` line ${line}`;
-      return [`${lineComment.author?.login ?? "ghost"} on \`${thread.path}\`${at}: ${body}`];
+      return quotedRemark(lineComment, ` on \`${thread.path}\`${at}`) ?? [];
     }),
   );
   // Threads or their replies can be partly loaded; then an empty match proves nothing.
