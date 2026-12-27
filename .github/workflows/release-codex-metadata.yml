@@ -41,8 +41,12 @@ jobs:
           [[ "$RECIPE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
           recipe=docs/operations/codex-metadata
           workflow=.github/workflows/release-codex-metadata.yml
-          mkdir -p "codeship/$recipe" codeship/.github/workflows
-          for file in "$recipe"/{codeship-metadata.patch,cargo-lock.diff,package.mjs,package.test.mjs,smoke.py} "$workflow"; do
+          files=("$recipe"/{codeship-metadata.patch,cargo-lock.diff,package.mjs,package.test.mjs,smoke.py} "$workflow")
+          if [[ "$RUNNER_OS" == Linux && "$GITHUB_JOB" == build ]]; then
+            files+=(.github/actions/setup-apt-mirrors/action.yml)
+          fi
+          for file in "${files[@]}"; do
+            mkdir -p "codeship/${file%/*}"
             gh api --header 'Accept: application/vnd.github.raw+json' \
               "repos/$GITHUB_REPOSITORY/contents/$file?ref=$RECIPE_COMMIT" > "codeship/$file"
           done
@@ -83,6 +87,10 @@ jobs:
       CMAKE_POLICY_VERSION_MINIMUM: "3.5"
     steps:
       - *fetch-recipe
+
+      # The upstream musl installer runs apt-get on a metadata cache miss.
+      - uses: ./codeship/.github/actions/setup-apt-mirrors
+        if: runner.os == 'Linux'
 
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:

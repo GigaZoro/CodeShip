@@ -107,24 +107,36 @@ describe("Ubuntu packages in GitHub Actions", () => {
     for (const file of NodeFS.globSync(["workflows/*.{yml,yaml}", "**/action.{yml,yaml}"], {
       cwd: github,
     })) {
-      const workflow = file.startsWith("workflows");
-      const jobs = workflow
+      const jobs = file.startsWith("workflows")
         ? decodeWorkflow(read(file)).jobs
         : { action: decodeAction(read(file)).runs };
       for (const [name, { steps = [] }] of Object.entries(jobs)) {
-        const setup = steps.findIndex(
-          (step) => step.uses === "./.github/actions/setup-apt-mirrors",
+        // Playwright, browser setup and Codex's musl installer run apt-get internally.
+        const commands = steps.map((step) => step.run?.replace(/^\s*#.*$/gm, "") ?? "");
+        const first = commands.findIndex((run) =>
+          /\bapt-get\b|\bapt\s+(?:update|install)\b|\binstall-deps\b|--with-deps\b|\bbrowser setup\b|install-musl-build-tools\.sh/.test(
+            run,
+          ),
         );
-        for (const [index, step] of steps.entries()) {
-          // Playwright and browser setup run apt-get internally.
-          const commands = step.run?.replace(/^\s*#.*$/gm, "") ?? "";
-          if (!/\bapt-get\b|\binstall-deps\b|--with-deps\b|\bbrowser setup\b/.test(commands))
-            continue;
-          checked.add(name);
-          const condition = steps[setup]?.if;
-          if (setup < 0 || setup >= index || (!workflow && condition && condition !== step.if)) {
-            missing.push(`${file} > ${name} > step ${index + 1}`);
-          }
+        if (first < 0) continue;
+        checked.add(name);
+        const setup = steps
+          .slice(0, first)
+          .find(
+            (step) =>
+              step.uses === "./.github/actions/setup-apt-mirrors" ||
+              step.uses === "./codeship/.github/actions/setup-apt-mirrors",
+          );
+        const condition = steps[first]?.if;
+        if (
+          !setup ||
+          (setup.if && setup.if !== condition && !condition?.endsWith(` && ${setup.if}`))
+        ) {
+          missing.push(`${file} > ${name} > setup before step ${first + 1}`);
+        }
+        const firstOperation = /\bapt(?:-get)?\s+(update|install)\b/.exec(commands.join("\n"));
+        if (firstOperation?.[1] === "install") {
+          missing.push(`${file} > ${name} > update before install`);
         }
       }
     }
