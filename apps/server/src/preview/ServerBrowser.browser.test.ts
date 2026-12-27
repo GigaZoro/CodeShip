@@ -186,7 +186,6 @@ function fileChooserElement(accept: string) {
 
 function makeContext(onClose?: (context: BrowserContext) => void, initialUrl = "about:blank") {
   const events = new NodeEvents.EventEmitter();
-  const nativeFileChooser = vi.fn();
   const setChooserFiles = vi.fn(async (_files: unknown) => {});
   const sessions: ReturnType<typeof makeSession>[] = [];
   let url = initialUrl;
@@ -199,19 +198,13 @@ function makeContext(onClose?: (context: BrowserContext) => void, initialUrl = "
     once: (name: string, callback: (...args: unknown[]) => void) => events.once(name, callback),
     off: (name: string, callback: (...args: unknown[]) => void) => events.off(name, callback),
     emit: (name: string, ...args: unknown[]) => events.emit(name, ...args),
-    nativeFileChooser,
     setChooserFiles,
-    openFileChooser: () => {
-      if (
-        !events.emit("filechooser", {
-          isMultiple: () => false,
-          element: () => fileChooserElement(".csv"),
-          setFiles: setChooserFiles,
-        })
-      ) {
-        nativeFileChooser();
-      }
-    },
+    openFileChooser: () =>
+      events.emit("filechooser", {
+        isMultiple: () => false,
+        element: () => fileChooserElement(".csv"),
+        setFiles: setChooserFiles,
+      }),
     emitAsync: (name: string, ...args: unknown[]) =>
       Promise.all(events.listeners(name).map((listener) => listener(...args))),
     setDefaultTimeout: vi.fn(),
@@ -3904,6 +3897,36 @@ it.effect("tells the desktop that a viewer picks files before the page gets them
       onViewerActed = viewer.input({ type: "releaseControl" });
       expect(yield* pick(["b.csv"])).toBe(false);
       expect(desktopActs).toEqual(["viewer acts"]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("offers the agent a file picker the desktop's page opens after the agent's step", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker } = yield* ready;
+      desktopRendersNext = true;
+      const opened = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+      });
+      const tabId = PreviewTabId.make(opened.tabId!);
+      const { page } = desktopConnections.at(-1)!.context;
+      const status = broker.invoke<PreviewAutomationStatus>({
+        scope,
+        tabId,
+        operation: "status",
+        input: {},
+      });
+
+      // A picker that nothing here listens for opens on the person's screen.
+      expect(page.openFileChooser()).toBe(true);
+      expect((yield* status).fileChooser).toEqual({ multiple: false, accept: ".csv" });
+      const paths = ["/report.csv"];
+      yield* broker.invoke({ scope, tabId, operation: "upload", input: { paths } });
+      expect(page.setChooserFiles).toHaveBeenCalledExactlyOnceWith(paths, expect.anything());
+      expect((yield* status).fileChooser).toBeNull();
     }),
   ).pipe(Effect.provide(layer)),
 );

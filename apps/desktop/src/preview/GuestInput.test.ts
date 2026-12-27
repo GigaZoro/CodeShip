@@ -426,7 +426,7 @@ describe("preview guest input", () => {
         { text: "note" },
         undefined,
         undefined,
-        () => {
+        async () => {
           if (held) throw new Error("Held");
         },
       );
