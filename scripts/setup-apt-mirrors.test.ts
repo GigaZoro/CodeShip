@@ -94,6 +94,7 @@ describe("Ubuntu packages in GitHub Actions", () => {
       );
       const config = NodeChildProcess.execFileSync("apt-config", ["dump"], options);
       expect(config).toContain('Acquire::Retries "3";');
+      expect(config).toContain('Acquire::Retries::Delay "false";');
       expect(config).toContain('Acquire::http::Timeout "15";');
       expect(config).toContain('Acquire::https::Timeout "15";');
     } finally {

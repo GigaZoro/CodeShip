@@ -36,10 +36,13 @@ runs:
           'Components: main universe' \
           'Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg' \
           | sudo tee /etc/apt/codeship-ubuntu.sources > /dev/null
+        # APT delays retries for each index before trying the next mirror.
+        # With a refused connection those delays can exhaust CI's five-minute wait.
         sudo tee /etc/apt/apt.conf.d/99-codeship-ubuntu > /dev/null <<'EOF'
         Dir::Etc::sourcelist "/etc/apt/codeship-ubuntu.sources";
         Dir::Etc::sourceparts "-";
         Acquire::Retries "3";
+        Acquire::Retries::Delay "false";
         Acquire::http::Timeout "15";
         Acquire::https::Timeout "15";
         EOF
