@@ -217,7 +217,16 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
       shellHistory?: "preserve" | "suppress";
     },
   ) => {
-    if (!hasTerminalWriteAccess() || !activeThreadId || !activeProject || !activeThread) return;
+    if (!activeThreadId || !activeProject || !activeThread) return;
+    const reportWriteRefused = () =>
+      setThreadError(
+        activeThreadId,
+        t("Pair this client again with permission to run terminal commands."),
+      );
+    if (!hasTerminalWriteAccess()) {
+      reportWriteRefused();
+      return;
+    }
     if (options?.rememberAsLastInvoked !== false) {
       setLastInvokedScriptByProjectId((current) => {
         if (current[activeProject.id] === script.id) return current;
@@ -288,8 +297,12 @@ export function useChatTerminalActions(input: ChatTerminalActionsInput) {
       options?.shellHistory === "preserve"
         ? `${script.command}\r`
         : projectScriptTerminalInput(script.command),
+      activeThreadRef,
     );
-    if (!writeResult) return;
+    if (!writeResult) {
+      reportWriteRefused();
+      return;
+    }
     if (writeResult._tag === "Failure") {
       if (!isAtomCommandInterrupted(writeResult)) {
         const error = squashAtomCommandFailure(writeResult);

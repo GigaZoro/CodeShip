@@ -117,10 +117,9 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
   };
 
   /** Ends a session and deletes its history. A failed close falls back to typing `exit`. */
-  const closeTerminalSession = (terminalId: string, target = threadRef) => {
-    if (!target || !readEnvironmentScope(target.environmentId, AuthTerminalOperateScope)) return;
-    const environmentId = target.environmentId;
-    const threadId = target.threadId;
+  const closeTerminalSession = (terminalId: string, target: ScopedThreadRef) => {
+    const { environmentId, threadId } = target;
+    if (!readEnvironmentScope(environmentId, AuthTerminalOperateScope)) return;
     void holdTerminalIdWhileClosing(target, terminalId, async () => {
       const closeResult = await closeTerminalCommand({
         environmentId,
@@ -136,12 +135,14 @@ export function useThreadTerminalActions(threadRef: ScopedThreadRef | null) {
     });
   };
 
-  const writeToTerminal = (terminalId: string, data: string) => {
-    if (!threadRef || !canWrite()) return null;
-    return writeTerminal({
-      environmentId: threadRef.environmentId,
-      input: { threadId: threadRef.threadId, terminalId, data },
-    });
+  /**
+   * Callers write after a wait, when another chat may be on screen with the same terminal ids,
+   * so they name the thread. Null when its connection may not write.
+   */
+  const writeToTerminal = (terminalId: string, data: string, target: ScopedThreadRef) => {
+    const { environmentId, threadId } = target;
+    if (!readEnvironmentScope(environmentId, AuthTerminalOperateScope)) return null;
+    return writeTerminal({ environmentId, input: { threadId, terminalId, data } });
   };
 
   return {
