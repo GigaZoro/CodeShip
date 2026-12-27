@@ -22,6 +22,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -506,6 +507,135 @@ it.effect("a deleted thread keeps only its tombstone", () =>
     assert.deepEqual(yield* projections.getThreadProjection(live.id), liveProjection);
     assert.equal(yield* maintenance.purgeDeletedThread(deleted.id), 0);
   }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("purge keeps a recovered thread deleted when only its creation event survives", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const createdAt = yield* DateTime.now;
+    const archivedAt = DateTime.add(createdAt, { hours: 1 });
+    const deletedAt = DateTime.add(createdAt, { hours: 2 });
+    const thread = makeThread(ThreadId.make("thread:purge-recovered"), createdAt);
+    yield* writeThread(thread, createdAt);
+    yield* deleteThread({ ...thread, archivedAt }, deletedAt);
+    // The deletion event has aged out. The creation event still describes a live thread.
+    yield* sql`
+      DELETE FROM orchestration_events
+      WHERE stream_id = ${thread.id} AND event_type = 'thread.deleted'
+    `;
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads SET payload_json = '{broken'
+      WHERE thread_id = ${thread.id}
+    `;
+
+    assert.isAbove(yield* maintenance.purgeDeletedThread(thread.id), 0);
+    const rows = yield* sql<{ readonly payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${thread.id}
+      UNION ALL
+      SELECT payload_json FROM orchestration_events
+      WHERE stream_id = ${thread.id} AND event_type = 'thread.deleted'
+    `;
+    assert.lengthOf(rows, 2);
+    for (const row of rows) {
+      assert.include(JSON.parse(row.payload_json), {
+        deletedAt: DateTime.formatIso(deletedAt),
+        updatedAt: DateTime.formatIso(deletedAt),
+        archivedAt: DateTime.formatIso(archivedAt),
+        title: ProjectionMaintenance.DELETED_THREAD_TITLE,
+      });
+    }
+    const missing = yield* Effect.flip(projections.getThreadSnapshot(thread.id));
+    assert.instanceOf(missing, ProjectionStore.ProjectionStoreThreadNotFoundError);
+    assert.equal((yield* maintenance.pruneEventStore()).purgedRowCount, 0);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("purge clears unreadable failed requests but retains their worktree markers", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const now = yield* DateTime.now;
+    const deleted = makeThread(ThreadId.make("thread:purge-broken-request"), now);
+    yield* writeThread(deleted, now);
+    yield* deleteThread(deleted, now);
+    for (const [id, payload] of [
+      ["truncated", '{"answers":"private'],
+      ["array", '["private"]'],
+    ] as const) {
+      yield* sql`
+        INSERT INTO orchestration_v2_effect_outbox (
+          effect_id, command_id, thread_id, effect_type, payload_json, status,
+          attempt_count, available_at, last_error, created_at, updated_at
+        ) VALUES (
+          ${id}, ${id}, ${deleted.id}, 'user-input.reply', ${payload}, 'failed',
+          1, ${DateTime.formatIso(now)}, 'private error', ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}
+        )
+      `;
+    }
+    yield* maintenance.purgeDeletedThread(deleted.id);
+    const failed = yield* sql<{
+      readonly payload_json: string;
+      readonly last_error: string | null;
+    }>`
+      SELECT payload_json, last_error FROM orchestration_v2_effect_outbox
+      WHERE thread_id = ${deleted.id} AND status = 'failed'
+    `;
+    assert.lengthOf(failed, 2);
+    for (const row of failed) {
+      assert.isNull(row.last_error);
+      assert.deepEqual(JSON.parse(row.payload_json), {});
+    }
+    assert.equal((yield* maintenance.pruneEventStore()).purgedRowCount, 0);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect(
+  "an unreadable live dependency warns once per maintenance pass without leaking text",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+      const now = yield* DateTime.now;
+      const live = makeThread(ThreadId.make("thread:bad-reference"), now);
+      yield* writeThread(live, now);
+      for (const id of ["older", "newer"]) {
+        const thread = makeThread(ThreadId.make(`thread:blocked:${id}`), now);
+        yield* writeThread(thread, now);
+        yield* deleteThread(thread, now);
+      }
+      yield* sql`
+      UPDATE orchestration_v2_projection_threads SET payload_json = '{private payload'
+      WHERE thread_id = ${live.id}
+    `;
+      yield* sql`
+      UPDATE orchestration_events SET payload_json = '{private payload'
+      WHERE stream_id = ${live.id} AND event_type = 'thread.created'
+    `;
+      const warnings: string[] = [];
+      const logger = Logger.make(({ logLevel, message }) => {
+        if (logLevel === "Warn") warnings.push(JSON.stringify(message));
+      });
+      const capture = Logger.layer([logger], { mergeWithExisting: false });
+      for (let pass = 1; pass <= 2; pass++) {
+        const result = yield* maintenance.pruneEventStore().pipe(Effect.provide(capture));
+        assert.equal(result.purgedRowCount, 0);
+        assert.lengthOf(warnings, pass);
+      }
+      const idleBefore = DateTime.add(now, { days: 1 });
+      const cold = yield* maintenance
+        .compactColdThreadHistory({ idleBefore })
+        .pipe(Effect.provide(capture));
+      assert.equal(cold.threadCount, 0);
+      assert.lengthOf(warnings, 3);
+      assert.include(warnings[0]!, "fork");
+      assert.include(warnings[2]!, "family");
+      for (const warning of warnings) {
+        assert.include(warning, "unreadable");
+        assert.notInclude(warning, "private payload");
+      }
+    }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("a deleted run-fork source stays until its last live fork is deleted", () =>

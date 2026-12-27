@@ -113,6 +113,28 @@ export class ProjectionMaintenanceV2 extends Context.Service<
   ProjectionMaintenanceV2Shape
 >()("t3/orchestration-v2/ProjectionMaintenance/ProjectionMaintenanceV2") {}
 
+// A single damaged row can stop every batch. Count the blocked checks within this pass and
+// report them once, outside the write transactions, without logging any stored text.
+class DependencyHolds extends Context.Service<
+  DependencyHolds,
+  { prompt: number; fork: number; family: number }
+>()("t3/orchestration-v2/ProjectionMaintenance/DependencyHolds") {}
+
+const reportDependencyHolds =
+  (operation: string) =>
+  <A, E>(pass: Effect.Effect<A, E, DependencyHolds>) =>
+    Effect.gen(function* () {
+      const holds = { prompt: 0, fork: 0, family: 0 };
+      const result = yield* Effect.provideService(pass, DependencyHolds, holds);
+      if (holds.prompt + holds.fork + holds.family > 0) {
+        yield* Effect.logWarning("Skipped cleanup due to unreadable history references", {
+          operation,
+          ...holds,
+        });
+      }
+      return result;
+    });
+
 /** The one retention rule for old tool output, shared by the server's storage pass and `t3 doctor`. */
 export const pruneToolOutputAfterDays = Effect.fn("ProjectionMaintenance.pruneToolOutputAfterDays")(
   function* (days: number | null, betweenPages?: Effect.Effect<void>) {
@@ -460,7 +482,7 @@ function extractPromptSequenceFromRawJson(payloadJson: string): DecodedPromptRef
   return { kind: "unreadable" };
 }
 
-function isThreadPayloadRedacted(payloadJson: string): boolean {
+function isThreadPayloadRedacted(payloadJson: string, deletedAt?: string): boolean {
   let parsed: unknown;
   try {
     parsed = JSON.parse(payloadJson);
@@ -471,15 +493,26 @@ function isThreadPayloadRedacted(payloadJson: string): boolean {
   const record = parsed as Record<string, unknown>;
   return (
     record.title === DELETED_THREAD_TITLE &&
+    (deletedAt === undefined || record.deletedAt === deletedAt) &&
     !("guestShare" in record && record.guestShare !== undefined && record.guestShare !== null)
   );
 }
 
-function redactThreadPayloadJson(payloadJson: string): string | null {
+function redactThreadPayloadJson(
+  payloadJson: string,
+  projection?: ThreadTombstoneColumns,
+): string | null {
   const source = parseJsonObjectSafe(payloadJson);
   if (source === null) return null;
   const { guestShare: _guestShare, ...next } = source;
   next.title = DELETED_THREAD_TITLE;
+  // A creation event can be the only readable copy. Its timestamps predate the deletion.
+  // Keep the original event historical, but use the current row for any deletion tombstone.
+  if (projection !== undefined) {
+    next.deletedAt = projection.deleted_at;
+    next.archivedAt = projection.archived_at;
+    next.updatedAt = projection.updated_at;
+  }
   return tryStringifyJsonSafe(next);
 }
 
@@ -550,7 +583,8 @@ function isFailedOutboxPayloadRedacted(payloadJson: string): boolean {
 
 function redactFailedOutboxPayloadJson(payloadJson: string): string | null {
   const source = parseJsonObjectSafe(payloadJson);
-  if (source === null) return null;
+  // Only the failed marker protects the worktree. Never keep undecodable request text.
+  if (source === null) return "{}";
   const { feedback: _feedback, answers: _answers, ...next } = source;
   if (typeof next.title === "string") next.title = DELETED_THREAD_TITLE;
   return tryStringifyJsonSafe(next);
@@ -1284,7 +1318,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         maxBatchBytes,
         betweenPages,
       );
-      if (tailRefs.unreadable) return 0;
+      const holds = yield* DependencyHolds;
+      if (tailRefs.unreadable) {
+        holds.prompt++;
+        return 0;
+      }
       const referenced = tailRefs.referenced;
       // Stream heads at or below the boundary are kept, so the anchors they borrow must stay too.
       const keptHeadReferences = yield* sql<{
@@ -1325,6 +1363,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         } else if (row.prompt_sequence !== null) {
           referenced.add(row.prompt_sequence);
         } else {
+          holds.prompt++;
           return 0;
         }
       }
@@ -1335,7 +1374,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           referenced,
           false,
         );
-        if (unreadable) return 0;
+        if (unreadable) {
+          holds.prompt++;
+          return 0;
+        }
       }
       yield* betweenPages;
       const rewindCoordinator = makeRewindCoordinator(maxBatchBytes);
@@ -1459,6 +1501,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           }
           deleted += outcome.count;
           blockedByUnreadableAppend = outcome.unreadable;
+          if (blockedByUnreadableAppend) holds.prompt++;
           yield* Effect.yieldNow;
         }
         // Rest after every page, including the last, so the next loop starts a fresh slice.
@@ -1711,9 +1754,13 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     const resolveReferencedSources = Effect.fnUntraced(function* (
       dep: UnparsedThreadDependencyState,
     ) {
-      if (dep.hasUnreadableLiveThread) {
-        return { blocked: true, referenced: new Set<string>() };
-      }
+      const holds = yield* DependencyHolds;
+      const referenced = new Set<string>();
+      const blocked = () => {
+        holds.fork++;
+        return { blocked: true, referenced };
+      };
+      if (dep.hasUnreadableLiveThread) return blocked();
 
       const directRows = yield* sql<{ readonly thread_id: string | null }>`
         SELECT ${runForkSource} AS thread_id
@@ -1730,7 +1777,6 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           AND target.deleted_at IS NULL
       `;
 
-      const referenced = new Set<string>();
       const frontier: Array<string> = [];
       const enqueue = (threadId: string | null) => {
         if (threadId === null || referenced.has(threadId)) return true;
@@ -1740,7 +1786,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         return true;
       };
       for (const row of directRows) {
-        if (!enqueue(row.thread_id)) return { blocked: true, referenced };
+        if (!enqueue(row.thread_id)) return blocked();
       }
       for (const parentId of dep.liveForkParents) enqueue(parentId);
 
@@ -1751,7 +1797,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         const sqlBatch: Array<string> = [];
         for (const threadId of batch) {
           if (dep.unreadableThreadIds.has(threadId) || dep.unreadableForkThreadIds.has(threadId)) {
-            return { blocked: true, referenced };
+            return blocked();
           }
           if (dep.unparsedThreadIds.has(threadId)) {
             const parentId = dep.forkParentByThreadId.get(threadId);
@@ -1767,7 +1813,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           WHERE thread_id IN ${sql.in(sqlBatch)}
         `;
         for (const row of parentRows) {
-          if (!enqueue(row.parent_id)) return { blocked: true, referenced };
+          if (!enqueue(row.parent_id)) return blocked();
         }
       }
 
@@ -1818,13 +1864,19 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       threadId: string,
       maxBatchBytes: number,
     ) {
-      const [threadRow] = yield* sql<{ readonly payload_json: string }>`
-        SELECT payload_json
+      const [threadRow] = yield* sql<{
+        readonly payload_json: string;
+        readonly deleted_at: string;
+      }>`
+        SELECT payload_json, deleted_at
         FROM orchestration_v2_projection_threads
         WHERE thread_id = ${threadId}
           AND NOT json_valid(payload_json)
       `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
-      if (threadRow !== undefined && !isThreadPayloadRedacted(threadRow.payload_json)) {
+      if (
+        threadRow !== undefined &&
+        !isThreadPayloadRedacted(threadRow.payload_json, threadRow.deleted_at)
+      ) {
         return true;
       }
 
@@ -1985,6 +2037,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                 sql`thread.title <> ${DELETED_THREAD_TITLE}`,
                 sql`CASE WHEN json_valid(thread.payload_json)
                   THEN json_extract(thread.payload_json, '$.title') IS NOT ${DELETED_THREAD_TITLE}
+                    OR json_extract(thread.payload_json, '$.deletedAt') IS NOT thread.deleted_at
                     OR json_type(thread.payload_json, '$.guestShare') IS NOT NULL
                   ELSE 0 END`,
                 // A thread renamed to the placeholder still has its first title in thread.created.
@@ -2028,7 +2081,8 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                           effect.last_error IS NOT NULL
                           OR CASE WHEN json_valid(effect.payload_json)
                             THEN (
-                              (json_type(effect.payload_json, '$.title') = 'text'
+                              json_type(effect.payload_json) <> 'object'
+                              OR (json_type(effect.payload_json, '$.title') = 'text'
                                 AND json_extract(effect.payload_json, '$.title') <> ${DELETED_THREAD_TITLE})
                               OR json_type(effect.payload_json, '$.feedback') IS NOT NULL
                               OR json_type(effect.payload_json, '$.answers') IS NOT NULL
@@ -2151,7 +2205,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             WHERE thread_id = ${threadId}
           `;
           if (threadRow === undefined) return { threadRow: undefined, tombstoneJson: null };
-          let tombstoneJson = redactThreadPayloadJson(threadRow.payload_json);
+          let tombstoneJson = redactThreadPayloadJson(threadRow.payload_json, threadRow);
           if (tombstoneJson === null) {
             const eventRows = yield* sql<{ readonly payload_json: string }>`
               SELECT payload_json
@@ -2165,7 +2219,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               LIMIT 20
             `;
             for (const eventRow of eventRows) {
-              tombstoneJson = redactThreadPayloadJson(eventRow.payload_json);
+              tombstoneJson = redactThreadPayloadJson(eventRow.payload_json, threadRow);
               if (tombstoneJson !== null) break;
             }
           }
@@ -2444,19 +2498,23 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             `;
             yield* sql`
               UPDATE orchestration_v2_effect_outbox
-              SET payload_json = json_remove(
-                    CASE
-                      WHEN json_type(payload_json, '$.title') = 'text'
-                      THEN json_set(payload_json, '$.title', ${DELETED_THREAD_TITLE})
-                      ELSE payload_json
-                    END,
-                    '$.feedback',
-                    '$.answers'
-                  ),
-                  last_error = NULL
+              SET last_error = NULL,
+                  payload_json = CASE
+                    -- The bounded pass below distinguishes deep objects from damaged requests.
+                    WHEN NOT json_valid(payload_json) THEN payload_json
+                    WHEN json_type(payload_json) <> 'object' THEN '{}'
+                    ELSE json_remove(
+                      CASE
+                        WHEN json_type(payload_json, '$.title') = 'text'
+                        THEN json_set(payload_json, '$.title', ${DELETED_THREAD_TITLE})
+                        ELSE payload_json
+                      END,
+                      '$.feedback',
+                      '$.answers'
+                    )
+                  END
               WHERE thread_id = ${threadId}
                 AND status = 'failed'
-                AND json_valid(payload_json)
             `;
           }),
         );
@@ -2546,6 +2604,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
 
     const purgeDeletedThread: ProjectionMaintenanceV2Shape["purgeDeletedThread"] = (threadId) =>
       purgeThreads(threadId, Effect.void).pipe(
+        reportDependencyHolds("purge deleted thread"),
         Effect.withSpan("ProjectionMaintenance.purgeDeletedThread"),
         Effect.mapError(
           (cause) => new ProjectionMaintenanceError({ operation: "purge deleted thread", cause }),
@@ -2616,6 +2675,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           reclaimableBytes,
         };
       },
+      reportDependencyHolds("prune event store"),
       Effect.mapError(
         (cause) => new ProjectionMaintenanceError({ operation: "prune event store", cause }),
       ),
@@ -2692,7 +2752,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       `;
       if (row?.cold !== 1) return false;
       const dep = yield* readUnparsedThreadDependencyState();
-      if (dep.hasUnreadableAnyThread || dep.hasUnknownFamilyThread) return false;
+      if (dep.hasUnreadableAnyThread || dep.hasUnknownFamilyThread) {
+        const holds = yield* DependencyHolds;
+        holds.family++;
+        return false;
+      }
       const unparsedMembers = dep.membersByRoot.get(rootThreadId);
       if (
         unparsedMembers !== undefined &&
@@ -2710,21 +2774,25 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       unparsedJson: number,
     ) {
       if (sqlRootThreadId !== null) return sqlRootThreadId;
-      if (unparsedJson !== 1) return null;
+      const holds = yield* DependencyHolds;
+      if (unparsedJson !== 1) {
+        holds.family++;
+        return null;
+      }
       const [row] = yield* sql<{ readonly payload_json: string }>`
         SELECT payload_json
         FROM orchestration_v2_projection_threads
         WHERE thread_id = ${threadId}
       `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
       if (row === undefined) return null;
-      const parsed = parseJsonObjectSafe(row.payload_json);
-      if (parsed === null) return null;
-      const lineage = parsed.lineage;
+      const lineage = parseJsonObjectSafe(row.payload_json)?.lineage;
       const root =
         typeof lineage === "object" && lineage !== null && !Array.isArray(lineage)
           ? (lineage as { readonly rootThreadId?: unknown }).rootThreadId
           : undefined;
-      return typeof root === "string" ? root : null;
+      if (typeof root === "string") return root;
+      holds.family++;
+      return null;
     });
 
     // Pacing leaves time for the family to reopen, so every write checks it again inside its
@@ -3192,6 +3260,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
 
         return { threadCount, itemCount, eventCount, unreadableItemCount };
       },
+      reportDependencyHolds("prune cold thread tool output"),
       mapError("prune cold thread tool output"),
     );
 
@@ -3413,6 +3482,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
 
         return { threadCount, deletedEventCount };
       },
+      reportDependencyHolds("compact cold thread history"),
       mapError("compact cold thread history"),
     );
 
