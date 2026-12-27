@@ -18,8 +18,11 @@ export const interceptPageDialogs = (
     closed,
   }: {
     opened: (dialog: PageDialog) => void;
-    /** The person answers one in the box; the page goes on right after. */
-    answered: () => void;
+    /**
+     * One is answered here, and the page goes on right after. Electron itself answers one it
+     * opens no box for, prompt() among them, instead of the person.
+     */
+    answered: (byPerson: boolean) => void;
     /** The page dropped its dialog, or left without one. */
     closed: () => void;
   },
@@ -42,8 +45,7 @@ export const interceptPageDialogs = (
         showBox.call(contents, info, (accept: boolean, text: string) => {
           if (!waits()) return;
           open = null;
-          // Electron itself answers one it opens no box for, prompt() among them, right away.
-          if (!opening) answered();
+          answered(!opening);
           answer(accept, text);
         });
         opening = false;

@@ -3,6 +3,7 @@ import { it as effectIt } from "@effect/vitest";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import type {
+  DesktopBrowserEvent,
   DesktopPreviewFindResultEvent,
   DesktopPreviewRecordingInputEvent,
   PreviewAnnotationPayload,
@@ -375,6 +376,9 @@ const makeTestPreviewWebContents = (
   } as unknown as TestPreviewWebContents;
 };
 
+// oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
+const settle = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+
 /** A debugger's answers that Playwright needs before it hears a page's dialogs. */
 const answerPlaywright = async (method: string) =>
   method === "Target.getTargetInfo" ? { targetInfo: { targetId: "GUEST" } } : undefined;
@@ -392,8 +396,7 @@ const hearDialogs = (
       yield* host.handleCommandLine(
         JSON.stringify({ type: "cdp", ...serverTab, message: JSON.stringify(message) }),
       );
-      // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
-      yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+      yield* settle;
     }
   });
 
@@ -832,8 +835,10 @@ describe("PreviewManager", () => {
                 personActed: () => {},
                 pressRelayed: () => false,
                 pageDialogOpened: () => {},
+                pageDialogAnswered: () => {},
                 pageDialogClosed: () => {},
                 pressedBehindDialog: () => {},
+                downloadBegan: () => {},
                 humanStartedDownload: () => true,
                 agentLedPage: () => false,
                 placeDownload: () => true,
@@ -2490,6 +2495,17 @@ describe("PreviewManager", () => {
       yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
       const host = yield* DesktopBrowserHost.DesktopBrowserHost;
       const manager = yield* PreviewManager.PreviewManager;
+      const asking: Array<readonly [string, boolean]> = [];
+      yield* host.events.pipe(
+        Stream.map((line) => JSON.parse(new TextDecoder().decode(line)) as DesktopBrowserEvent),
+        Stream.runForEach((event) =>
+          Effect.sync(() => {
+            if (event.type === "personAnswers") asking.push([event.tabId, event.active]);
+          }),
+        ),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
       const openGuest = (id: number, agentOpened: boolean) =>
         Effect.gen(function* () {
           const guest = makeEmittingGuest(id);
@@ -2552,6 +2568,17 @@ describe("PreviewManager", () => {
       yield* manager.navigate("tab_43", "https://example.com/elsewhere");
       expect(left.answer.mock.calls).toEqual([[false, ""]]);
       expect(left.asked()).toBe(false);
+
+      // The server hears of each question a person was asked, and of its end.
+      yield* settle;
+      expect(asking).toEqual([
+        ["server-tab-42", true],
+        ["server-tab-42", false],
+        ["server-tab-43", true],
+        ["server-tab-43", false],
+        ["server-tab-43", true],
+        ["server-tab-43", false],
+      ]);
     }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
@@ -3251,7 +3278,7 @@ describe("PreviewManager", () => {
       /** Whether Electron is left to ask where to save a download the server cannot take. */
       const asks = (source: Electron.WebContents) => {
         const preventDefault = vi.fn();
-        listener({ preventDefault }, {}, source);
+        listener({ preventDefault }, { getURLChain: () => [] }, source);
         return preventDefault.mock.calls.length === 0;
       };
       const openGuest = (id: number, agentOpened: boolean) =>
@@ -3299,6 +3326,39 @@ describe("PreviewManager", () => {
       // A page that is no browser tab's keeps Electron's own behavior.
       expect(asks({} as Electron.WebContents)).toBe(true);
     }).pipe(Effect.provide(managerLayer())),
+  );
+
+  effectIt.effect("never asks where to save a file that the agent's navigation brought late", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const manager = yield* PreviewManager.PreviewManager;
+      yield* manager.getBrowserSession("downloads");
+      const listener = previewSession.on.mock.calls.find(
+        ([event]) => event === "will-download",
+      )![1];
+      const guest = makeEmittingGuest(42);
+      fromId.mockReturnValue(guest.wc);
+      const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+      yield* manager.createTab("tab_1", { serverTab });
+      yield* manager.registerWebview("tab_1", 42);
+      const step = (active: boolean) =>
+        host.handleCommandLine(JSON.stringify({ type: "agentStep", ...serverTab, active }));
+      const asks = (...urls: ReadonlyArray<string>) => {
+        const preventDefault = vi.fn();
+        listener({ preventDefault }, { getURLChain: () => urls }, guest.wc);
+        return preventDefault.mock.calls.length === 0;
+      };
+
+      const url = "https://example.com/report";
+      yield* step(true);
+      guest.events.emit("did-start-navigation", { url, isMainFrame: true, isSameDocument: false });
+      yield* step(false);
+      now.mockReturnValue(1_060_000);
+      expect(asks("https://example.com/persons")).toBe(true);
+      expect(asks(url, "https://cdn.example.com/report.pdf")).toBe(false);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
   effectIt.effect("opens what an agent's tab opens behind the person's work", () =>
