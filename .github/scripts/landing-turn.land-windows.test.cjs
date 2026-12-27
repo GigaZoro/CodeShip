@@ -10,6 +10,7 @@ const {
 const { land } = require("./landing-turn.api.testkit.cjs");
 const { ZERO } = require("./landing-turn.env.testkit.cjs");
 const { setup } = require("./landing-turn.repo.testkit.cjs");
+const { signalServer } = require("./landing-turn.signals.testkit.cjs");
 
 test("land pushes to a temporary ref, runs Windows check alongside local check, refuses push on failure, and deletes the temporary ref", async () => {
   const { root, origin, git, clone, commit } = setup();
@@ -158,6 +159,8 @@ test("land pushes to a temporary ref, runs Windows check alongside local check, 
 
 test("the temporary Windows ref push stops retrying once aborted or timed out", async () => {
   const { root, origin, git, clone, commit } = setup();
+  let timeOutPush;
+  const signals = await signalServer(root, () => timeOutPush());
   try {
     const lander = clone("lander");
     const base = git(origin, "rev-parse", "main");
@@ -202,7 +205,17 @@ test("the temporary Windows ref push stops retrying once aborted or timed out", 
     assert.equal(abortedResult.status, "aborted");
     assert.equal(abortedWaits.filter((ms) => ms === PUSH_MS).length, 1);
 
-    // A push that timed out is not retried, and its ref, which origin may have taken, is cleaned up.
+    // Hold the reply after origin takes the ref. A fast refusal could otherwise beat the timeout.
+    fs.unlinkSync(path.join(origin, "hooks", "pre-receive"));
+    fs.writeFileSync(
+      path.join(origin, "hooks", "post-receive"),
+      `#!/bin/sh
+while read old new ref; do
+  if [ "$new" != "${ZERO}" ]; then ${signals.command("pushed")}; fi
+done
+`,
+      { mode: 0o755 },
+    );
     const timedOutWaits = [];
     const timedOutResult = await runManagedWindowsCheck({
       cwd: lander,
@@ -214,7 +227,7 @@ test("the temporary Windows ref push stops retrying once aborted or timed out", 
       after: (ms, fn) => {
         timedOutWaits.push(ms);
         if (ms === PUSH_MS) {
-          queueMicrotask(fn);
+          timeOutPush = fn;
           return () => {};
         }
         const timer = setTimeout(fn, ms);
@@ -222,6 +235,7 @@ test("the temporary Windows ref push stops retrying once aborted or timed out", 
       },
     });
     assert.equal(timedOutResult.status, "unreadable");
+    assert.match(timedOutResult.reason, /did not finish within/);
     assert.equal(timedOutWaits.filter((ms) => ms === PUSH_MS).length, 1);
     assert.ok(
       timedOutWaits.length > 1,
@@ -229,6 +243,7 @@ test("the temporary Windows ref push stops retrying once aborted or timed out", 
     );
     assert.equal(git(origin, "for-each-ref", "refs/heads/landing-win-check"), "");
   } finally {
+    await signals.close();
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

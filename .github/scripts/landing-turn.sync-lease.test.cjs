@@ -673,6 +673,7 @@ test("a sync lease prevents a new speculative check and aborts an active one whi
       // Part 1: sync lease taken while speculative check is running aborts it promptly and leaves queue.
       const specStarted = Promise.withResolvers();
       const specAborted = Promise.withResolvers();
+      const firstPublished = Promise.withResolvers();
       releaseHolder = Promise.withResolvers();
       const specSettled = Promise.withResolvers();
       let checkCalls = 0;
@@ -681,14 +682,18 @@ test("a sync lease prevents a new speculative check and aborts an active one whi
         { cwd: holder, remote: origin, runId: "holder", machine: ELSEWHERE },
         async (_turn, _signal, _pushMain, publishCandidate) => {
           assert.equal(publishCandidate(candidate), true);
+          firstPublished.resolve();
           await releaseHolder.promise;
         },
       );
 
+      await Promise.race([firstPublished.promise, holding]);
       const waiting = land({
         cwd: lander,
         remote: origin,
-        pollMs: 1_500,
+        // The first poll sees the candidate. Let the lease watcher interrupt its check
+        // before polling the unchanged holder again, regardless of Git process startup time.
+        sleep: async () => assert.equal((await specSettled.promise).checkingStarted, true),
         maxWaitMs: 30_000,
         conflictWatchMs: 50,
         onSpeculativeSettled: (info) => specSettled.resolve(info),
@@ -749,7 +754,6 @@ test("a sync lease prevents a new speculative check and aborts an active one whi
       const result2 = await land({
         cwd: lander2,
         remote: origin,
-        pollMs: 1_500,
         maxWaitMs: 30_000,
         // Long conflictWatchMs so startSpeculative's own sync-lease check is what blocks speculation.
         conflictWatchMs: 60_000,
