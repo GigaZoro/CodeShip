@@ -836,13 +836,12 @@ describe("PreviewManager", () => {
                 windowInput: () => {},
                 personActed: () => {},
                 keyRelayed: () => false,
-                takeRelayedButton: () => false,
+                takeRelayedInput: () => false,
                 shortcutPressed: () => {},
                 takeUnusedShortcut: () => true,
                 pageDialogOpened: () => {},
                 pageDialogAnswered: () => {},
                 pageDialogClosed: () => {},
-                downloadBegan: () => {},
                 personLedPage: () => true,
                 agentLedPage: () => false,
                 placeDownload: () => true,
@@ -1163,7 +1162,7 @@ describe("PreviewManager", () => {
         if (way !== "menu reload") {
           // The agent's own press leaves the page too, and the page stays the agent's.
           using _key = vi.spyOn(host, "keyRelayed").mockReturnValue(true);
-          using _button = vi.spyOn(host, "takeRelayedButton").mockReturnValue(true);
+          using _button = vi.spyOn(host, "takeRelayedInput").mockReturnValue(true);
           yield* press;
           expect(host.agentLedPage(contents)).toBe(true);
         }
@@ -3710,37 +3709,123 @@ describe("PreviewManager", () => {
     }).pipe(Effect.provide(managerLayer())),
   );
 
-  effectIt.effect("never asks where to save a file that the agent's navigation brought late", () =>
-    Effect.gen(function* () {
-      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
-      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
-      const manager = yield* PreviewManager.PreviewManager;
-      yield* manager.getBrowserSession("downloads");
-      const listener = previewSession.on.mock.calls.find(
-        ([event]) => event === "will-download",
-      )![1];
-      const guest = makeEmittingGuest(42);
-      fromId.mockReturnValue(guest.wc);
-      const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
-      yield* manager.createTab("tab_1", { serverTab });
-      yield* manager.registerWebview("tab_1", 42);
-      const step = (active: boolean) =>
-        host.handleCommandLine(JSON.stringify({ type: "agentStep", ...serverTab, active }));
-      const asks = (...urls: ReadonlyArray<string>) => {
-        const preventDefault = vi.fn();
-        listener({ preventDefault }, { getURLChain: () => urls }, guest.wc);
-        return preventDefault.mock.calls.length === 0;
-      };
+  effectIt.effect.each(["page's navigation", "frame's navigation", "download link"] as const)(
+    "keeps a file that the agent's %s brings late in a person's tab away from the person",
+    (cause) =>
+      Effect.gen(function* () {
+        const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+        const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+        const manager = yield* PreviewManager.PreviewManager;
+        yield* manager.getBrowserSession("downloads");
+        const listener = previewSession.on.mock.calls.find(
+          ([event]) => event === "will-download",
+        )![1];
+        const guest = makeEmittingGuest(42);
+        fromId.mockReturnValue(guest.wc);
+        const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+        yield* manager.createTab("tab_1", { serverTab });
+        yield* manager.registerWebview("tab_1", 42);
+        const url = "https://example.com/report";
+        const begin = (taken: boolean) => {
+          using _place = vi.spyOn(host, "placeDownload").mockReturnValue(taken);
+          const preventDefault = vi.fn();
+          const item = Object.assign(new NodeEvents.EventEmitter(), {
+            getURLChain: () => [url, "https://cdn.example.com/report.pdf"],
+          });
+          listener({ preventDefault }, item, guest.wc);
+          return { cancelled: preventDefault.mock.calls.length > 0, item };
+        };
+        /** Whether Electron asks where to save one, and whether one the server takes is shown to them. */
+        const reachesPerson = () => ({
+          asks: !begin(false).cancelled,
+          copies: begin(true).item.listenerCount("done") > 0,
+        });
+        const step = (active: boolean) =>
+          host.handleCommandLine(JSON.stringify({ type: "agentStep", ...serverTab, active }));
+        guest.events.emit("before-mouse-event", {}, { type: "mouseDown", button: "left" });
+        expect(reachesPerson()).toEqual({ asks: true, copies: true });
 
-      const url = "https://example.com/report";
-      yield* step(true);
-      guest.events.emit("did-start-navigation", { url, isMainFrame: true, isSameDocument: false });
-      yield* step(false);
-      now.mockReturnValue(1_060_000);
-      expect(asks("https://example.com/persons")).toBe(true);
-      expect(asks(url, "https://cdn.example.com/report.pdf")).toBe(false);
-    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+        yield* step(true);
+        if (cause !== "download link") {
+          const isMainFrame = cause === "page's navigation";
+          guest.events.emit("did-start-navigation", { url, isMainFrame, isSameDocument: false });
+        }
+        yield* step(false);
+        now.mockReturnValue(1_060_000);
+        expect(reachesPerson()).toEqual({ asks: false, copies: false });
+
+        guest.events.emit("before-mouse-event", {}, { type: "mouseDown", button: "left" });
+        expect(reachesPerson()).toEqual({ asks: true, copies: true });
+      }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  const press = { type: "mouseDown", button: "left" };
+  const key = { type: "keyDown", key: "a", code: "KeyA" };
+  effectIt.effect.each([
+    {
+      act: "press",
+      heard: ["before-mouse-event", press],
+      sent: ["Input.dispatchMouseEvent", { type: "mousePressed", button: "left", x: 1, y: 1 }],
+    },
+    {
+      act: "touch",
+      heard: ["input-event", { type: "touchStart" }],
+      sent: ["Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 1, y: 1 }] }],
+    },
+    {
+      act: "key",
+      heard: ["before-input-event", key],
+      sent: ["Input.dispatchKeyEvent", { ...key, text: "a" }],
+    },
+  ] as const)(
+    "gives a page to the person at their $act right after the agent's own, which gives it nothing",
+    ({ act, heard: [event, input], sent: [method, params] }) =>
+      Effect.gen(function* () {
+        const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+        const manager = yield* PreviewManager.PreviewManager;
+        const guest = makeEmittingGuest(42);
+        fromId.mockReturnValue(guest.wc);
+        const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+        yield* manager.createTab("tab_1", { serverTab });
+        yield* manager.registerWebview("tab_1", 42);
+        yield* hearDialogs(host, serverTab);
+
+        const hear = vi.fn(() => {
+          guest.events.emit(event, { preventDefault: vi.fn() }, input);
+        });
+        const answer = Promise.withResolvers<object>();
+        // Electron tells of a relayed press or touch as it is sent, and of a key that is typed there.
+        Object.assign(guest.wc, { isFocused: () => false, sendInputEvent: hear });
+        guest.debugger.sendCommand.mockImplementation(async (command) => {
+          if (command === "Runtime.evaluate") return { result: { value: true } };
+          if (command !== method) return undefined;
+          hear();
+          return answer.promise;
+        });
+        yield* host.handleCommandLine(
+          JSON.stringify({
+            type: "cdp",
+            ...serverTab,
+            message: JSON.stringify({ id: 3, method, params, sessionId: "t3-preview-page" }),
+          }),
+        );
+        yield* settle;
+        expect(hear, act).toHaveBeenCalled();
+        expect(host.agentLedPage(guest.wc)).toBe(true);
+        answer.resolve({});
+        yield* settle;
+
+        // The page asks something then, which waits for the agent.
+        const show = vi.fn();
+        guest.debugger.emit("message", {}, "Page.javascriptDialogOpening", {}, "");
+        host.pageDialogOpened(guest.wc, { show, dismiss: () => {}, withdraw: () => {} });
+        expect(show).not.toHaveBeenCalled();
+
+        hear();
+        expect(host.personLedPage(guest.wc)).toBe(true);
+        expect(show).toHaveBeenCalledOnce();
+      }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
   effectIt.effect("opens what an agent's tab opens behind the person's work", () =>
