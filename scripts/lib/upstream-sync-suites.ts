@@ -218,7 +218,7 @@ export function createCheckCoverageCollector(worktree: string) {
   const roots = worktreeRoots(worktree);
   const requestedByDir = new Map<string, Set<string>>();
   const replayedFilesByDir = new Map<string, Set<string>>();
-  const pendingReplayedCountByDir = new Map<string, number>();
+  const remainingReplayedByDir = new Map<string, Set<string>>();
   const passed = new Set<string>();
   const skipped = new Set<string>();
   let sawStepHeader = false;
@@ -230,29 +230,32 @@ export function createCheckCoverageCollector(worktree: string) {
   } | null = null;
   let currentBlock: { readonly dir: string; readonly allowedFiles: ReadonlySet<string> } | null =
     null;
-  let inForeignRun = false;
+  let foreignRunDepth = 0;
   let remainder = "";
 
   function recordReplayedLaunch(dir: string, files: ReadonlySet<string>): void {
-    const target = replayedFilesByDir.get(dir) ?? new Set<string>();
-    for (const file of files) target.add(file);
-    replayedFilesByDir.set(dir, target);
-    pendingReplayedCountByDir.set(dir, (pendingReplayedCountByDir.get(dir) ?? 0) + 1);
+    const all = replayedFilesByDir.get(dir) ?? new Set<string>();
+    const remaining = remainingReplayedByDir.get(dir) ?? new Set<string>();
+    for (const file of files) {
+      all.add(file);
+      if (!passed.has(file) && !skipped.has(file)) remaining.add(file);
+    }
+    replayedFilesByDir.set(dir, all);
+    remainingReplayedByDir.set(dir, remaining);
   }
 
-  function consumeReplayedRun(runDir: string): {
+  function matchReplayedRun(runDir: string): {
     readonly dir: string;
     readonly allowedFiles: ReadonlySet<string>;
   } | null {
     // Sort longest package dir first so specific packages match before the root (`""`) fallback
-    // even when launches are batched ahead of their RUN blocks with root launched last.
-    const candidates = [...pendingReplayedCountByDir.entries()]
-      .filter(([, count]) => count > 0)
+    // regardless of launch or output ordering, matching only dirs with unobserved replayed files.
+    const candidates = [...remainingReplayedByDir.entries()]
+      .filter(([, remaining]) => remaining.size > 0)
       .map(([dir]) => dir)
       .toSorted((a, b) => b.length - a.length);
     for (const dir of candidates) {
       if (replayedRunMatchesDir(runDir, dir)) {
-        pendingReplayedCountByDir.set(dir, (pendingReplayedCountByDir.get(dir) ?? 1) - 1);
         return { dir, allowedFiles: replayedFilesByDir.get(dir)! };
       }
     }
@@ -265,7 +268,7 @@ export function createCheckCoverageCollector(worktree: string) {
       inTestStep = false;
       currentBlock = null;
       lastLaunch = null;
-      inForeignRun = false;
+      foreignRunDepth = 0;
       return;
     }
     const stepMatch = STEP_HEADER.exec(line);
@@ -275,14 +278,14 @@ export function createCheckCoverageCollector(worktree: string) {
         sawStepHeader = true;
         requestedByDir.clear();
         replayedFilesByDir.clear();
-        pendingReplayedCountByDir.clear();
+        remainingReplayedByDir.clear();
         passed.clear();
         skipped.clear();
       }
       inTestStep = TEST_STEP_PASS.test(line);
       currentBlock = null;
       lastLaunch = null;
-      inForeignRun = false;
+      foreignRunDepth = 0;
       return;
     }
     if (sawStepHeader && !inTestStep) return;
@@ -304,7 +307,7 @@ export function createCheckCoverageCollector(worktree: string) {
       if (replayed) recordReplayedLaunch(dir, taskFiles);
       lastLaunch = { dir, files: taskFiles, replayed };
       currentBlock = null;
-      inForeignRun = false;
+      foreignRunDepth = 0;
       return;
     }
 
@@ -321,40 +324,36 @@ export function createCheckCoverageCollector(worktree: string) {
 
     const runMatch = VITEST_RUN_HEADER.exec(line);
     if (runMatch) {
+      if (currentBlock !== null || foreignRunDepth > 0) {
+        foreignRunDepth += 1;
+        return;
+      }
       const runDir = runMatch[1]!;
       const inWorktree = relativeToWorktree(roots, runDir);
       if (inWorktree !== null) {
         const allowedFiles = requestedByDir.get(inWorktree);
         if (allowedFiles !== undefined) {
-          if ((pendingReplayedCountByDir.get(inWorktree) ?? 0) > 0) {
-            pendingReplayedCountByDir.set(
-              inWorktree,
-              (pendingReplayedCountByDir.get(inWorktree) ?? 1) - 1,
-            );
-          }
           currentBlock = { dir: inWorktree, allowedFiles };
-          inForeignRun = false;
         } else {
-          inForeignRun = true;
+          foreignRunDepth = 1;
         }
         return;
       }
-      const replayedBlock = consumeReplayedRun(runDir);
+      const replayedBlock = matchReplayedRun(runDir);
       if (replayedBlock !== null) {
         currentBlock = replayedBlock;
-        inForeignRun = false;
       } else {
-        inForeignRun = true;
+        foreignRunDepth = 1;
       }
       return;
     }
 
     if (VITEST_RUN_END.test(line)) {
-      if (inForeignRun) inForeignRun = false;
+      if (foreignRunDepth > 0) foreignRunDepth -= 1;
       else currentBlock = null;
       return;
     }
-    if (inForeignRun || currentBlock === null) return;
+    if (foreignRunDepth > 0 || currentBlock === null) return;
 
     const moduleMatch = VITEST_MODULE_LINE.exec(line);
     if (!moduleMatch) return;
@@ -368,6 +367,7 @@ export function createCheckCoverageCollector(worktree: string) {
     const resolved = resolveReportedModulePath(currentBlock.dir, filePath, hasProjectBadge);
     if (resolved === null || !currentBlock.allowedFiles.has(resolved)) return;
 
+    remainingReplayedByDir.get(currentBlock.dir)?.delete(resolved);
     const isSkipped =
       symbol === "↓" || symbol === "-" || totalTests === 0 || skippedTests === totalTests;
     if (isSkipped) {

@@ -1320,6 +1320,92 @@ describe("upstream sync suites (AB#18874)", () => {
     });
   });
 
+  it("preserves coverage across mixed fresh and cached groups in the same directory in both RUN orders, including a pending root replay", () => {
+    const worktree = "/work/CodeShip-sync-current";
+    const otherWorktree = "/work/CodeShip-sync-previous";
+    const launches = [
+      "> vp test (4 files)  pass  8.0s",
+      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/cached.test.ts' './src/cached-skip.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
+      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/fresh.test.ts' -- --passWithNoTests",
+      "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './native/kde-snap-shot/src/activate.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
+      "",
+    ];
+    const freshServerBlock = [
+      ` RUN  v5.1.1 ${worktree}/apps/server`,
+      " ✓ src/fresh.test.ts (3 tests) 10ms",
+      " Test Files  1 passed (1)",
+      "",
+    ];
+    const cachedServerBlock = [
+      ` RUN  v5.1.1 ${otherWorktree}/apps/server`,
+      " ✓ src/cached.test.ts (2 tests) 5ms",
+      " ↓ src/cached-skip.test.ts (1 test | 1 skipped)",
+      " Test Files  1 passed | 1 skipped (2)",
+      "",
+    ];
+    const cachedRootBlock = [
+      ` RUN  v5.1.1 ${otherWorktree}`,
+      " ✓ |@t3tools/desktop (unit)| ../../native/kde-snap-shot/src/activate.test.ts (2 tests) 5ms",
+      " Test Files  1 passed (1)",
+      "",
+    ];
+    const expected = {
+      passed: [
+        "apps/server/src/cached.test.ts",
+        "apps/server/src/fresh.test.ts",
+        "native/kde-snap-shot/src/activate.test.ts",
+      ],
+      skipped: ["apps/server/src/cached-skip.test.ts"],
+    };
+
+    // Fresh server RUN arrives before cached server RUN, with a pending root replay.
+    expect(
+      parseCheckTestCoverage(
+        worktree,
+        [...launches, ...freshServerBlock, ...cachedServerBlock, ...cachedRootBlock].join("\n"),
+      ),
+    ).toEqual(expected);
+
+    // Cached server RUN arrives before fresh server RUN.
+    expect(
+      parseCheckTestCoverage(
+        worktree,
+        [...launches, ...cachedServerBlock, ...freshServerBlock, ...cachedRootBlock].join("\n"),
+      ),
+    ).toEqual(expected);
+
+    // Pending root replay arrives between fresh server RUN and cached server RUN.
+    expect(
+      parseCheckTestCoverage(
+        worktree,
+        [...launches, ...freshServerBlock, ...cachedRootBlock, ...cachedServerBlock].join("\n"),
+      ),
+    ).toEqual(expected);
+
+    // Nested fixture RUN inside an open scripts block must not steal a pending server replay.
+    const nestedInterference = [
+      ...launches,
+      "~/scripts$ VITE_CACHE_PATH= node '../scripts/lib/run-cached-test-group.ts' --allow-excluded './lib/demo.test.ts' -- --passWithNoTests",
+      ` RUN  v5.1.1 ${worktree}/scripts`,
+      ` RUN  v5.1.1 /tmp/fixture/apps/server`,
+      " ✓ src/cached.test.ts (1 test) 1ms",
+      " Test Files  1 passed (1)",
+      " ✓ lib/demo.test.ts (1 test) 2ms",
+      " Test Files  1 passed (1)",
+      "",
+      ...freshServerBlock,
+      ...cachedRootBlock,
+    ].join("\n");
+    expect(parseCheckTestCoverage(worktree, nestedInterference)).toEqual({
+      passed: [
+        "apps/server/src/fresh.test.ts",
+        "native/kde-snap-shot/src/activate.test.ts",
+        "scripts/lib/demo.test.ts",
+      ],
+      skipped: [],
+    });
+  });
+
   it("canonicalizes package directory aliases before deduplication and server timeout selection", async () => {
     const repo = fixture({
       seed: {
