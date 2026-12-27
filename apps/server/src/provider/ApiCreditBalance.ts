@@ -297,6 +297,10 @@ export const make = Effect.gen(function* () {
       row.unpriced_checks -
       (row.pending_id !== null && active.get(instanceId)?.id === row.pending_id ? 1 : 0);
     const stopped = row.grant_stopped_at !== null;
+    // Keep the first evidence of unresolved usage separate from the provider's
+    // refusal time. A later meter read or successful call must not move it.
+    const unpricedSince =
+      unpriced > 0 ? (row.grant_stopped_at ?? row.pending_since ?? row.checked_at) : null;
     const historyUsd = stopped ? row.grant_stop_history_usd : 0;
     const total = combinedSpend(row.check_spend_usd, historyUsd);
     const meterFault = stopped && (total === null || total < grantCapUsd(row.grant_usd));
@@ -315,7 +319,7 @@ export const make = Effect.gen(function* () {
       ? [row.charge_stopped_at, API_CREDIT_CHARGE_REASON]
       : grantStopOnly
         ? [row.grant_stopped_at, grantStopReason({ unpricedUsage })]
-        : [row.exhausted_at ?? (unpriced > 0 ? row.pending_since : null), row.reason];
+        : [row.exhausted_at ?? unpricedSince, row.reason];
     const balance: ServerProviderApiCredit = {
       linkedPlanInstanceId: ProviderInstanceId.make(row.linked_plan_instance_id),
       grantUsd: row.grant_usd,
@@ -323,8 +327,6 @@ export const make = Effect.gen(function* () {
       cycleEnd: row.cycle_end,
       balanceState: exhausted ? "exhausted" : "available",
       checkedAt: row.checked_at,
-      // Older balances and corrected cycles can have an unresolved count without
-      // a receipt. Use the persisted observation, never the time of this read.
       ...(exhausted ? { exhaustedAt: exhaustedAt ?? row.checked_at } : {}),
       ...(reason ? { reason } : {}),
       spendUsd: total,
@@ -359,7 +361,7 @@ export const make = Effect.gen(function* () {
     return {
       balance,
       checkUsd: row.check_spend_usd,
-      unpricedChecks: unpriced > 0,
+      unpricedSince,
       stoppedHistory: row.grant_stop_history_usd,
     };
   };
@@ -389,7 +391,9 @@ export const make = Effect.gen(function* () {
         // check receipts. Always combine history with those receipts exactly once.
         balances.set(id, { ...balance, spendUsd: combinedSpend(checkUsd, last.spent.spendUsd) });
       } else {
-        balances.set(id, balance);
+        // Only a grant stop has durable history. After restart the other rows
+        // have just the check subtotal until a scan accounts for paid turns.
+        balances.set(id, balance.grantStopped ? balance : { ...balance, spendUsd: null });
       }
     }
     yield* usage.publishCreditStops(creditStopReport(balances, history));
@@ -423,7 +427,7 @@ export const make = Effect.gen(function* () {
     instanceId: ProviderInstanceId,
     config: ApiCreditConfiguration,
   ) {
-    yield* snapshot(instanceId);
+    const previous = yield* readBalance(instanceId);
     let rows =
       yield* sql<BalanceRow>`SELECT * FROM api_credit_balances WHERE instance_id = ${instanceId}`.pipe(
         Effect.orDie,
@@ -468,11 +472,15 @@ export const make = Effect.gen(function* () {
                   | "charge_lifted_at"
                 >
               >`
-            SELECT MAX(grant_stopped_at) AS grant_stopped_at, MIN(charge_stopped_at) AS charge_stopped_at,
+            SELECT COALESCE(MAX(grant_stopped_at), MIN(CASE WHEN unpriced_checks > 0
+              AND NOT EXISTS (SELECT 1 FROM api_credit_check_usage c
+                WHERE c.instance_id = b.instance_id AND c.cycle_end = b.cycle_end)
+              THEN checked_at END)) AS grant_stopped_at,
+              MIN(charge_stopped_at) AS charge_stopped_at,
               SUM(check_spend_usd) AS check_spend_usd, SUM(unpriced_checks) AS unpriced_checks,
               SUM(probe_count_in_cycle) AS probe_count_in_cycle, SUM(probe_spend_usd) AS probe_spend_usd,
               MAX(charge_lifted_at) AS charge_lifted_at, MIN(metering_started_at) AS metering_started_at
-            FROM api_credit_balances WHERE linked_plan_instance_id = ${instanceId} OR instance_id = ${instanceId}`;
+            FROM api_credit_balances b WHERE linked_plan_instance_id = ${instanceId} OR instance_id = ${instanceId}`;
               if (!totals) return yield* Effect.die("Missing companion billing totals");
               // Count only receipts from the same balances and cycles as the totals above.
               for (const entry of related) {
@@ -527,22 +535,33 @@ export const make = Effect.gen(function* () {
       const advanced = Date.parse(cycle.cycleStart) >= Date.parse(previousEnd);
       const uncertain =
         !advanced && cycle.cycleStart !== row.cycle_start && row.check_spend_usd > 0;
-      // Settled checks have no receipt left to date the new stop.
-      const firstUncertain = uncertain && row.unpriced_checks === 0;
+      const sameHistory =
+        cycle.cycleStart === row.cycle_start &&
+        cycle.cycleEnd === row.cycle_end &&
+        config.linkedPlanInstanceId === row.linked_plan_instance_id;
+      const total = combinedSpend(row.check_spend_usd, row.grant_stop_history_usd);
+      // Only a priced cap stop can lift on a grant increase. The new grant
+      // still needs confirmation and a fresh meter read before admission.
+      const lifted =
+        sameHistory &&
+        config.cycleEnd === row.cycle_anchor &&
+        row.grant_stopped_at !== null &&
+        row.unpriced_checks === 0 &&
+        total !== null &&
+        total >= grantCapUsd(row.grant_usd) &&
+        total < grantCapUsd(config.grantUsd);
+      // The edit itself can create a stop even while a live receipt is masked.
+      const grantStoppedAt =
+        advanced || lifted
+          ? null
+          : (row.grant_stopped_at ?? (uncertain ? (previous?.unpricedSince ?? now) : null));
       const updated =
         yield* sql`UPDATE api_credit_balances SET linked_plan_instance_id = ${config.linkedPlanInstanceId},
         grant_usd = ${config.grantUsd}, cycle_anchor = ${config.cycleEnd}, cycle_start = ${cycle.cycleStart}, cycle_end = ${cycle.cycleEnd},
         balance_state = ${advanced ? "available" : row.balance_state},
-        checked_at = ${firstUncertain ? now : row.checked_at},
         exhausted_at = ${advanced ? null : row.exhausted_at}, reason = ${advanced ? null : row.reason},
-        grant_stopped_at = CASE WHEN ${advanced ? 1 : 0} = 1 THEN NULL ELSE grant_stopped_at END,
-        grant_stop_history_usd = ${
-          cycle.cycleStart === row.cycle_start &&
-          cycle.cycleEnd === row.cycle_end &&
-          config.linkedPlanInstanceId === row.linked_plan_instance_id
-            ? row.grant_stop_history_usd
-            : null
-        },
+        grant_stopped_at = ${grantStoppedAt},
+        grant_stop_history_usd = ${sameHistory && !lifted ? row.grant_stop_history_usd : null},
         billing_confirmed_at = NULL, billing_confirmed_until = NULL, billing_binding = NULL,
         probe_count_in_cycle = CASE WHEN ${advanced ? 1 : 0} THEN 0 ELSE probe_count_in_cycle END,
         probe_spend_usd = CASE WHEN ${advanced ? 1 : 0} THEN 0 ELSE probe_spend_usd END,
@@ -575,9 +594,11 @@ export const make = Effect.gen(function* () {
     state: "available" | "exhausted",
     reason: string | null,
   ) {
-    if ((yield* snapshot(instanceId)) === undefined) return;
+    const previous = yield* readBalance(instanceId);
+    if (!previous) return;
     const now = DateTime.formatIso(yield* DateTime.now);
     yield* sql`UPDATE api_credit_balances SET balance_state = ${state}, checked_at = ${now},
+      grant_stopped_at = COALESCE(grant_stopped_at, ${previous.unpricedSince}),
       exhausted_at = ${state === "exhausted" ? now : null}, reason = ${reason} WHERE instance_id = ${instanceId}`.pipe(
       Effect.orDie,
     );
@@ -726,7 +747,7 @@ export const make = Effect.gen(function* () {
     const result = new Map<ProviderInstanceId, ServerProviderApiCredit>();
     let changed = false;
     lastHistory.clear();
-    for (const [instanceId, { balance, checkUsd, unpricedChecks, stoppedHistory }] of balances) {
+    for (const [instanceId, { balance, checkUsd, unpricedSince, stoppedHistory }] of balances) {
       if (balance.stopKind === "charge_reported") yield* disable(instanceId);
       const spent = history.get(instanceId);
       if (spent)
@@ -737,7 +758,8 @@ export const make = Effect.gen(function* () {
           spent,
         });
       const spendUsd = combinedSpend(checkUsd, spent?.spendUsd);
-      const unpricedUsage = unpricedChecks || spent?.unpricedUsage === true || spendUsd === null;
+      const unpricedUsage =
+        unpricedSince !== null || spent?.unpricedUsage === true || spendUsd === null;
       const stop = apiCreditGrantStopReached({
         grantUsd: balance.grantUsd,
         spendUsd,
@@ -749,7 +771,7 @@ export const make = Effect.gen(function* () {
       if (stop !== (balance.grantStopped === true) || stoppedHistory !== pricedHistory) {
         const now = DateTime.formatIso(yield* DateTime.now);
         yield* sql`UPDATE api_credit_balances SET
-          grant_stopped_at = ${stop ? sql`COALESCE(grant_stopped_at, ${now})` : null},
+          grant_stopped_at = ${stop ? sql`COALESCE(grant_stopped_at, ${unpricedSince ?? now})` : null},
           grant_stop_history_usd = ${pricedHistory}
           WHERE instance_id = ${instanceId} AND cycle_end = ${balance.cycleEnd}`.pipe(Effect.orDie);
         changed = true;

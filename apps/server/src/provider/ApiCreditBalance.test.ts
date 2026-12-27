@@ -165,6 +165,8 @@ it.effect.each([
           assert.equal(snapshot?.stopKind, "meter_fault");
           assert.isNull(snapshot?.spendUsd);
           assert.include(snapshot!.reason!, "Spending is unknown");
+          yield* balance.configure(grantInstance, { ...grantConfig, grantUsd: 20 });
+          assert.equal((yield* balance.snapshot(grantInstance))?.stopKind, "meter_fault");
         } else {
           assert.equal(
             snapshot?.reason,
@@ -259,76 +261,137 @@ it.effect("rebuilds the stop report on restart without reading history or adding
   ),
 );
 
-it.effect.each(["cycle correction", "legacy balance"] as const)(
-  "reports a stop without a receipt through restart and merge after a %s",
-  (source) =>
+it.effect.each([
+  { error: "API Error: 402", kind: "charge_reported" },
+  { error: "Credit balance is too low", kind: "provider_refused" },
+] as const)(
+  "never publishes check spend alone as total spend after restart for $kind",
+  ({ error, kind }) =>
     Effect.gen(function* () {
-      const observed = "2026-11-19T12:00:00.000Z";
-      const corrected = "2026-11-19T12:05:00.000Z";
+      yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
       const reports: CreditStopReport[] = [];
-      let scans = 0;
       const make = ApiCreditBalance.make.pipe(
         Effect.provideService(ApiCreditBalance.ApiCreditSpend, {
-          priceTokens: () => Effect.succeed([0.25]),
+          priceTokens: () => Effect.succeed([]),
           readAccountSpend: () =>
-            Effect.sync(() => {
-              scans++;
-              return new Map([[grantInstance, { spendUsd: 0, unpricedUsage: false }]]);
-            }),
+            Effect.succeed(new Map([[grantInstance, { spendUsd: 2, unpricedUsage: false }]])),
           publishCreditStops: (report) =>
             Effect.sync(() => {
               reports.push(report);
             }),
         }),
       );
-      yield* TestClock.setTime(Date.parse(observed));
       const meter = yield* make;
       yield* meter.configure(grantInstance, grantConfig);
-      const config =
-        source === "cycle correction"
-          ? { ...grantConfig, cycleEnd: "2026-12-02T00:00:00.000Z" }
-          : grantConfig;
-      if (source === "cycle correction") {
-        yield* confirmTestBilling(meter, grantInstance, "fixture", grantConfig.cycleEnd);
-        const finish = yield* meter.beginCheck(grantInstance, "text_generation", "fixture");
-        yield* finish(checkTokens);
-        assert.equal((yield* meter.snapshot(grantInstance))?.spendUsd, 0.25);
-        yield* TestClock.setTime(Date.parse(corrected));
-        yield* meter.configure(grantInstance, config);
-      } else {
-        yield* legacyCheckSpend(grantInstance, null);
-      }
-      const previousScans = scans;
-      const checkReport = (instanceId: ProviderInstanceId) => {
-        const accounts = reports.at(-1)!.accounts;
-        assert.lengthOf(accounts, 1);
-        assert.include(accounts[0]!, {
-          instanceId,
-          stopKind: "missing_usage",
-          unpricedUsage: true,
-          exhaustedAt: source === "cycle correction" ? corrected : observed,
-        });
-      };
-      if (source === "cycle correction") checkReport(grantInstance);
-      yield* TestClock.adjust("1 minute");
-      reports.length = 0;
+      yield* legacyCheckSpend(grantInstance, 0.25);
+      yield* meter.meter;
+      yield* meter.recordFailure(grantInstance, "claudeAgent", error);
+      assert.equal(reports.at(-1)?.accounts[0]?.spendUsd, 2.25);
       const restarted = yield* make;
-      checkReport(grantInstance);
-      const plan = config.linkedPlanInstanceId;
-      yield* restarted.configure(plan, config);
-      checkReport(plan);
-      const held = yield* restarted.snapshot(plan);
-      assert.equal(held?.balanceState, "exhausted");
-      assert.equal(held?.stopKind, "missing_usage");
-      assert.equal(held?.exhaustedAt, reports.at(-1)?.accounts[0]?.exhaustedAt);
-      assert.equal(scans, previousScans);
-      yield* TestClock.setTime(Date.parse(config.cycleEnd));
-      assert.equal((yield* restarted.snapshot(plan))?.balanceState, "available");
-      assert.deepEqual(reports.at(-1)?.accounts, []);
+      assert.equal(reports.at(-1)?.accounts[0]?.stopKind, kind);
+      assert.isNull(reports.at(-1)?.accounts[0]?.spendUsd);
+      yield* restarted.meter;
+      assert.equal(reports.at(-1)?.accounts[0]?.spendUsd, 2.25);
+      yield* restarted.configure(grantInstance, { ...grantConfig, grantUsd: 20 });
+      assert.equal((yield* restarted.snapshot(grantInstance))?.stopKind, kind);
+      assert.equal(reports.at(-1)?.accounts[0]?.stopKind, kind);
     }).pipe(
       Effect.scoped,
       Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), SqlitePersistence.layerMemory)),
     ),
+);
+
+it.effect.each([
+  "cycle correction",
+  "legacy balance",
+  "correction during a live request",
+  "correction before a late success",
+] as const)("reports a stop without a receipt through restart and merge after a %s", (source) =>
+  Effect.gen(function* () {
+    const observed = "2026-11-19T12:00:00.000Z";
+    const corrected = "2026-11-19T12:05:00.000Z";
+    const reports: CreditStopReport[] = [];
+    let scans = 0;
+    const make = ApiCreditBalance.make.pipe(
+      Effect.provideService(ApiCreditBalance.ApiCreditSpend, {
+        priceTokens: () => Effect.succeed([0.25]),
+        readAccountSpend: (accounts) =>
+          Effect.sync(() => {
+            scans++;
+            return new Map(
+              accounts.map(({ instanceId }) => [instanceId, { spendUsd: 0, unpricedUsage: false }]),
+            );
+          }),
+        publishCreditStops: (report) =>
+          Effect.sync(() => {
+            reports.push(report);
+          }),
+      }),
+    );
+    yield* TestClock.setTime(Date.parse(observed));
+    const meter = yield* make;
+    yield* meter.configure(grantInstance, grantConfig);
+    const legacy = source === "legacy balance";
+    const config = !legacy ? { ...grantConfig, cycleEnd: "2026-12-02T00:00:00.000Z" } : grantConfig;
+    if (!legacy) {
+      yield* confirmTestBilling(meter, grantInstance, "fixture", grantConfig.cycleEnd);
+      const finish = yield* meter.beginCheck(grantInstance, "text_generation", "fixture");
+      yield* finish(checkTokens);
+      assert.equal((yield* meter.snapshot(grantInstance))?.spendUsd, 0.25);
+      const cancel =
+        source === "correction during a live request"
+          ? yield* meter.beginCheck(grantInstance, "text_generation", "fixture")
+          : undefined;
+      yield* TestClock.setTime(Date.parse(corrected));
+      yield* meter.configure(grantInstance, config);
+      if (cancel) yield* cancel("not_sent");
+      if (source === "correction before a late success") {
+        yield* TestClock.adjust("1 minute");
+        yield* meter.recordSuccess(grantInstance);
+      }
+    } else {
+      yield* legacyCheckSpend(grantInstance, null);
+    }
+    const previousScans = scans;
+    const checkReport = (instanceId: ProviderInstanceId) => {
+      const accounts = reports.at(-1)!.accounts;
+      assert.lengthOf(accounts, 1);
+      assert.include(accounts[0]!, {
+        instanceId,
+        stopKind: "missing_usage",
+        unpricedUsage: true,
+        exhaustedAt: legacy ? observed : corrected,
+      });
+    };
+    if (!legacy) checkReport(grantInstance);
+    yield* TestClock.adjust("1 minute");
+    reports.length = 0;
+    const restarted = yield* make;
+    checkReport(grantInstance);
+    const plan = config.linkedPlanInstanceId;
+    // The newer companion has no unresolved spend of its own.
+    yield* restarted.configure(ProviderInstanceId.make("newer"), config);
+    yield* restarted.configure(plan, config);
+    checkReport(plan);
+    const held = yield* restarted.snapshot(plan);
+    assert.equal(held?.balanceState, "exhausted");
+    assert.equal(held?.stopKind, "missing_usage");
+    assert.equal(held?.exhaustedAt, reports.at(-1)?.accounts[0]?.exhaustedAt);
+    assert.equal(scans, previousScans);
+    yield* TestClock.adjust("1 hour");
+    yield* restarted.meter;
+    checkReport(plan);
+    yield* TestClock.adjust("1 hour");
+    yield* restarted.assertAvailable(plan).pipe(Effect.flip);
+    assert.equal((yield* restarted.snapshot(plan))?.exhaustedAt, held?.exhaustedAt);
+    checkReport(plan);
+    yield* TestClock.setTime(Date.parse(config.cycleEnd));
+    assert.equal((yield* restarted.snapshot(plan))?.balanceState, "available");
+    assert.deepEqual(reports.at(-1)?.accounts, []);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), SqlitePersistence.layerMemory)),
+  ),
 );
 
 it.effect("keeps a meter fault distinct from a spent grant and rejects invalid debits", () =>
@@ -373,6 +436,10 @@ it.effect("keeps the grant stop through successful calls until the cap or cycle 
         yield* balance.recordSuccess(grantInstance);
         assert.equal((yield* balance.snapshot(grantInstance))?.balanceState, "exhausted");
         yield* balance.configure(grantInstance, { ...grantConfig, grantUsd: 20 });
+        const raised = yield* balance.snapshot(grantInstance);
+        assert.isUndefined(raised?.stopKind);
+        assert.isFalse(raised?.unpricedUsage);
+        assert.isTrue(raised?.unattested);
         yield* balance.assertAvailable(grantInstance);
         assert.equal((yield* balance.snapshot(grantInstance))?.grantStopped, undefined);
         yield* Ref.set(metered, { spendUsd: 19, unpricedUsage: false });
@@ -587,6 +654,10 @@ it.effect("never overwrites an abandoned receipt report with an earlier history 
     assert.equal(abandoned?.[0]?.stopKind, "missing_usage");
     assert.equal(abandoned?.[0]?.exhaustedAt, now);
     assert.deepEqual(reports.at(-1)?.accounts, abandoned);
+    yield* TestClock.adjust("1 hour");
+    yield* meter.meter;
+    assert.equal((yield* meter.snapshot(grantInstance))?.exhaustedAt, now);
+    assert.equal(reports.at(-1)?.accounts[0]?.exhaustedAt, now);
   }).pipe(
     Effect.scoped,
     Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), SqlitePersistence.layerMemory)),
