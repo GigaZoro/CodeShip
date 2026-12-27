@@ -90,7 +90,11 @@ repair that touches it.
 3. Spot-check the app in Ukrainian and in the development pseudo-language
    (Settings → General → Language → Pseudo, dev builds only): untranslated text shows up
    without the `⟦…⟧` brackets.
-4. Land it the way the developer asks. Every push to `main` publishes a release. To land on `main`,
+4. Before each landing, get independent approval for the entire checked range from `base` to
+   `checked` in `node scripts/upstream-sync.ts status`. Record it on this machine as described in
+   [Approval for the candidate](../../../docs/operations/development.md#approval-for-the-candidate).
+   Every new merge from `verify` needs fresh checks and approval, even with no conflicts.
+5. Land it the way the developer asks. Every push to `main` publishes a release. To land on `main`,
    run `node scripts/upstream-sync.ts land`: it pushes only the commit `check` last passed for,
    as a fast-forward of the base that pass ran against, merges a main that moved into that commit
    at most twice without moving the checkout (each time the sync fast-forwards to the merge and

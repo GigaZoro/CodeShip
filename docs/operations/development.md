@@ -276,11 +276,13 @@ One atomic push then moves main and deletes the lease (and any candidate ref), a
 ### Approval for the candidate
 
 Record the independent review with the landing machine's `~/.agents/tools/review-receipt.mjs record` before landing.
-Use the reviewed commit and its full diff base. For a work item, include `AB#<id>` in the commit and pass the same ID with `--item`.
+Use the reviewed commit and its full diff base. For a work item, include `AB#<id>` in the commit subject and pass the same ID with `--item`.
+Only first-parent subjects identify the stack’s items. The review still covers the full diff, including merged code.
 One review of the entire stack under one of its items covers the stack. For work without an item, omit `--item` for a commit-scoped receipt.
 The managed repository requires approval even when the candidate omits the item or removes the machine manifest.
 
-The lander checks the final candidate after validation and the pre-push hook checks Git's proposed update again.
+The lander checks approval before queuing unless a finalizer can supply it under the turn.
+It always checks the final candidate after validation and the pre-push hook checks Git's proposed update again.
 Both use the shared receipt verifier on the publishing host, including when a cached check passed or a custom finalizer ran.
 If main advanced, the verifier must prove the rebase identical before approval can carry over. The rebased tree still needs its own checks.
 On `review-failed`, check the receipt on that host. If the change differs, have the new candidate reviewed.
@@ -373,7 +375,7 @@ Windows does not show that a parent ended, so a lander there keeps its place.
 A remote landing keeps its place too: its run on the landing host outlives its lander by design, and landing again follows that run.
 Origin is public, so a lease and a queue entry name their machine by the first 12 hex digits of the SHA-256 of its host name;
 `node -e 'console.log(require("node:crypto").createHash("sha256").update(require("node:os").hostname()).digest("hex").slice(0,12))'` prints this machine's.
-`.vite-hooks/pre-push` refuses a push to `main` from anyone else, one that does not delete the lease in the same push, or one for a tree no pass covers (the hook cannot tell whether a push is atomic,
+`.vite-hooks/pre-push` refuses a push to `main` from anyone else, one that does not delete the lease in the same push, one without approval or one for a tree no pass covers (the hook cannot tell whether a push is atomic,
 so land only with `land`), and a `check:changed` run the lander starts under the turn has the machine's check budget to itself:
 from its first step until it ends, other runs start no new step, while steps they already run finish.
 `vp run check:changed` for your own work needs none of this.

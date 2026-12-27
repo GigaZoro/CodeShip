@@ -1,8 +1,8 @@
 #!/bin/sh
 # core.hooksPath is this folder (machine-config.json), so git runs this file itself: no install needed.
-# A push to main needs the landing turn, so main cannot move under the checked tree (landing-turn.cjs), and a
-# `vp run check:changed` pass for the exact tree it pushes. It also runs fork release preflight's notes check:
-# one that fails there blocks every later release.
+# A push to main needs the landing turn, independent approval of the candidate and a
+# `vp run check:changed` pass for the pushed tree against current main. Check the notes
+# here too because a failure in release preflight blocks every later release.
 refs=$(cat)
 # Each line read from the right: git gives the local ref as typed, which may hold spaces, and `verify` refuses a line
 # it cannot read this way.

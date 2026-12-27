@@ -67,8 +67,16 @@ test("AB#11981: a second lander cannot publish different code with the same item
   const candidate = git(other, "rev-parse", "HEAD");
   const logs = [];
   t.mock.method(console, "log", (line) => logs.push(JSON.parse(line)));
-  const code = await main(["land"], { cwd: other, check });
+  let checks = 0;
+  const code = await main(["land"], {
+    cwd: other,
+    check: (...args) => {
+      checks += 1;
+      return check(...args);
+    },
+  });
   assert.equal(readMainPushes().length, 0, "unapproved candidate reached main");
+  assert.equal(checks, 0, "missing approval should stop before costly checks");
   assert.equal(code, 1);
   assert.equal(logs.at(-1).status, "review-failed");
   assert.equal(git(origin, "rev-parse", "main"), base);
@@ -130,7 +138,7 @@ test("a stack's untagged last commit still needs approval of the whole candidate
 });
 
 test("the pre-push hook checks approval again after the lander verified the candidate", async (t) => {
-  const { approved, git, subject, base, check, readMainPushes, origin } = reviewedItem(t);
+  const { approved, git, allow, check, readMainPushes, origin } = reviewedItem(t);
   const hook = path.join(approved, ".vite-hooks", "pre-push");
   fs.writeFileSync(
     hook,
@@ -141,11 +149,14 @@ test("the pre-push hook checks approval again after the lander verified the cand
         'refs=$(cat)\ncase "$refs" in *refs/heads/main*) echo null > "$HOME/evidence.json" ;; esac',
       ),
   );
-  check(null, base, null, approved);
-  await assert.rejects(
-    pushChecked({ cwd: approved, remote: "origin", head: subject }),
-    /git push failed:.*No independent approval/s,
-  );
+  git(approved, "commit", "-qam", "Revoke at push AB#11447");
+  const subject = git(approved, "rev-parse", "HEAD");
+  allow({ subject });
+  const result = await land({ cwd: approved, remote: "origin", check });
+  assert.equal(result.status, "review-failed");
+  const record = recordsOf(approved).at(-1);
+  assert.equal(record.status, "review-failed");
+  assert.equal(record.reviewedCommit, subject);
   assert.deepEqual(readMainPushes(), []);
   assert.equal(git(origin, "for-each-ref", "refs/heads/landing-lease"), "");
 });
@@ -161,6 +172,7 @@ test("a managed landing without any item marker still needs a covering receipt",
   const cwd = cloneGated("untagged");
   git(cwd, "rm", "machine-config.json");
   commitChange(cwd, "untagged.txt", "No marker");
+  git(cwd, "commit", "--amend", "-qm", "No marker", "-m", "See AB#765 for background.");
   const head = git(cwd, "rev-parse", "HEAD");
   const attempt = () => land({ cwd, remote: "origin", check });
   assert.equal((await attempt()).status, "review-failed");

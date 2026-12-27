@@ -197,6 +197,29 @@ function fastForward(worktree: string, result: Awaited<ReturnType<typeof land>>)
   return result.commit;
 }
 
+function managedSync() {
+  const repo = fixture({ seed: { "machine-config.json": "{}" } });
+  const home = NodePath.dirname(repo.sync);
+  vi.stubEnv("HOME", home);
+  vi.stubEnv("USERPROFILE", home);
+  writeFiles(home, {
+    ".agents/tools/review-receipt.mjs": `import fs from "node:fs";
+      export function findCoveringApproval(cwd, { base, head, item }) {
+        const receipt = JSON.parse(fs.readFileSync(new URL("../../review.json", import.meta.url)));
+        return { receipt, covered: item === null && receipt?.base === base && receipt.reviewed_commit === head };
+      }`,
+    "review.json": "null",
+  });
+  repo.addUpstreamCommits("Upstream cites AB#123");
+  begin(repo.sync, START);
+  passCheck(repo.sync);
+  const approve = () => {
+    const receipt = { base: repo.originMain(), reviewed_commit: repo.head(), verdict: "approved" };
+    writeFiles(home, { "review.json": JSON.stringify(receipt) });
+  };
+  return { ...repo, approve };
+}
+
 describe("upstream sync", () => {
   it("does nothing when main already has upstream", () => {
     const repo = fixture({ upToDate: true });
@@ -210,6 +233,38 @@ describe("upstream sync", () => {
     passCheck(repo.sync);
     expect(await land(repo.sync, later(60))).toEqual({ status: "landed", commit: repo.head() });
     expect(repo.originMain()).toBe(repo.head());
+  });
+
+  it("reports missing approval for a managed sync and lands the reviewed merge", async () => {
+    const repo = managedSync();
+    const base = repo.originMain();
+    expect(await land(repo.sync, later(60))).toMatchObject({
+      status: "review-failed",
+      base,
+      commit: repo.head(),
+    });
+    expect(repo.originMain()).toBe(base);
+    repo.approve();
+    expect(await land(repo.sync, later(65))).toEqual({ status: "landed", commit: repo.head() });
+    expect(repo.originMain()).toBe(repo.head());
+  });
+
+  it("requires new approval for a managed sync after verify merges main", async () => {
+    const repo = managedSync();
+    repo.approve();
+    repo.advanceMain({ "elsewhere.txt": "new\n" });
+    const base = repo.originMain();
+    const commit = fastForward(repo.sync, await land(repo.sync, later(60)));
+    passCheck(repo.sync);
+    expect(await land(repo.sync, later(70))).toMatchObject({
+      status: "review-failed",
+      base,
+      commit,
+    });
+    expect(repo.originMain()).toBe(base);
+    repo.approve();
+    expect(await land(repo.sync, later(75))).toEqual({ status: "landed", commit });
+    expect(repo.originMain()).toBe(commit);
   });
 
   it("names the files upstream conflicts on as the checkout spells them", () => {

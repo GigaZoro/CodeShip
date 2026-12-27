@@ -1098,8 +1098,16 @@ function reviewItems(cwd, base, head) {
   if (!OBJECT_ID.test(base ?? "") || !OBJECT_ID.test(head ?? "")) {
     throw new Error("Cannot verify approval without the main and candidate commit ids.");
   }
-  const messages = git(cwd, ["log", "--format=%B", "--no-notes", `${base}..${head}`, "--"]).stdout;
-  const items = new Set(messages.toUpperCase().match(/\bAB#\d+\b/g));
+  // Only the local stack's subjects name its Tasks. Bodies and imported history can cite unrelated work.
+  const subjects = git(cwd, [
+    "log",
+    "--first-parent",
+    "--format=%s",
+    "--no-notes",
+    `${base}..${head}`,
+    "--",
+  ]).stdout;
+  const items = new Set(subjects.toUpperCase().match(/\bAB#\d+\b/g));
   if (
     !items.size &&
     git(cwd, ["ls-tree", "--full-tree", "--name-only", base, "--", "machine-config.json"]).stdout
@@ -1174,13 +1182,21 @@ async function reviewForPush(cwd, base, head) {
       landed: () => recordCarry(cwd, base, head, receipt, verifier),
     };
   }
-  return { reviewedCommit, reason: "no covering approval" };
+  const scope = [...items].join(", ");
+  return {
+    reviewedCommit,
+    reason: scope ? `no covering approval for ${scope}` : "no covering approval",
+  };
 }
 
 class ReviewRefused extends Error {
+  static prefix(base, commit) {
+    return `No independent approval for ${base}..${commit} `;
+  }
+
   constructor(base, commit, reviewedCommit, reason) {
     super(
-      `No independent approval for ${base}..${commit} (reviewed ${reviewedCommit ?? "none"}): ${reason}. Record a covering approval with review-receipt.mjs on the landing host.`,
+      `${ReviewRefused.prefix(base, commit)}(reviewed ${reviewedCommit ?? "none"}): ${reason}. Record a covering approval with review-receipt.mjs on the landing host.`,
     );
     this.result = { status: "review-failed", commit, base, reviewedCommit };
   }
@@ -1401,7 +1417,7 @@ async function runWithTurn(
     // holder whose lease another lander took, however late the holder would learn of it. No renewal may move the lease
     // under the push, so the push starts on a fresh lease and is stopped before that lease runs out. A call's limit counts
     // the machine's sleep, so a push that ran out of it with less time awake runs again, on a renewed lease.
-    const pushUnderLease = async (branch, commit) => {
+    const pushUnderLease = async (branch, commit, base, review) => {
       progress("push");
       cancel();
       let sent = false;
@@ -1454,7 +1470,18 @@ async function runWithTurn(
             continue;
           }
           if (!pushed.timedOut || awakeClock() - started >= leftMs) {
-            failure = new Error(`git push failed: ${pushMessage}`);
+            failure =
+              review &&
+              pushMessage
+                .split("\n")
+                .some((line) => line.startsWith(ReviewRefused.prefix(base, commit)))
+                ? new ReviewRefused(
+                    base,
+                    commit,
+                    review.reviewedCommit,
+                    "the pre-push hook refused approval",
+                  )
+                : new Error(`git push failed: ${pushMessage}`);
             break;
           }
         }
@@ -1486,7 +1513,7 @@ async function runWithTurn(
       progress("verify");
       const review = await requireReview(options.cwd, base, commit);
       if (review) options.onReview?.(review.reviewedCommit);
-      const pushed = await pushUnderLease(branch, commit);
+      const pushed = await pushUnderLease(branch, commit, base, review);
       if (pushed && review) {
         try {
           review.landed();
@@ -4552,6 +4579,12 @@ async function runLanding(
   // A relaunch after a rebase may follow an older lander's rebase, which kept no record.
   if (rebased) recordRemoteRebase(rebased.head);
 
+  const reviewFailure = (error) => {
+    if (!(error instanceof ReviewRefused)) throw error;
+    report(error.message);
+    record.note({ reviewedCommit: error.result.reviewedCommit });
+    return error.result;
+  };
   const attemptLanding = async (attemptRebased) => {
     // Before the wait, so a conflict stops the landing with no turn held. The CLI then lands the rebased commit again
     // from its tree, so the wait runs that tree's copy of this script, checking against the base it rebased onto.
@@ -4593,6 +4626,14 @@ async function runLanding(
     if (unformatted) return unformatted;
     const notesFailure = releaseNotesFailure(cwd, checked, tip, report);
     if (notesFailure) return notesFailure;
+    // A finalizer can supply the receipt under the turn. Always check again at publication.
+    if (!finalize) {
+      try {
+        await requireReview(cwd, checked, tip);
+      } catch (error) {
+        return reviewFailure(error);
+      }
+    }
     // Before the wait too, so a failure holds no turn and the turn lasts for the push alone while main stays still.
     let endSlotWait = null;
     let preSlot;
@@ -5469,10 +5510,7 @@ async function runLanding(
                 if (!(await record.time("push", () => pushMain(branch, tip, base))))
                   return lostTurn();
               } catch (error) {
-                if (!(error instanceof ReviewRefused)) throw error;
-                report(error.message);
-                record.note({ reviewedCommit: error.result.reviewedCommit });
-                return error.result;
+                return reviewFailure(error);
               }
               return {
                 status: "landed",
@@ -8213,6 +8251,7 @@ module.exports = {
   keepAwake,
   withTurn,
   pushChecked,
+  ReviewRefused,
   verifyPush,
   land,
   landRemote,

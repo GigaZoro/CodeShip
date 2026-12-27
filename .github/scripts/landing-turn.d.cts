@@ -1,3 +1,11 @@
+export class ReviewRefused extends Error {
+  readonly result: {
+    readonly status: "review-failed";
+    readonly base: string;
+    readonly commit: string;
+    readonly reviewedCommit: string | null;
+  };
+}
 export function pushChecked(options: {
   cwd: string;
   remote: string;
