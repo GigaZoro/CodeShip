@@ -24,6 +24,7 @@ import * as Stream from "effect/Stream";
 import { createCdpRelayConnection, type CdpRelayConnection } from "./CdpRelay.ts";
 import {
   type FrameDetachWatch,
+  type InputDelivery,
   MODIFIER_BITS,
   type PointerRoute,
   routeMouseToFrame,
@@ -85,18 +86,19 @@ export interface PageDialog {
   readonly withdraw: () => void;
 }
 
-/** What a page's window reports of a press: a key that went down or a mouse button that came up. */
-export type GuestPress =
-  | Pick<Electron.Input, "key" | (typeof MODIFIER_BITS)[number][1]>
-  // Electron names no modifiers for the mouse.
-  | { readonly button: string };
+/** A key press by what it types and the modifiers it is held with. */
+export type Shortcut = Pick<Electron.Input, "key" | (typeof MODIFIER_BITS)[number][1]>;
 
-/** One relayed command, by who sent it. */
-interface RelayedCommand {
-  readonly fromAgent: boolean;
+/** Input a relay sent to the page, from that moment until the page answers it or is replaced. */
+interface RelayedInput {
+  /** The act it is; null when it is none, as a viewer's pointer that only travels. */
+  readonly by: "agentActedAt" | "viewerPressedAt" | null;
   readonly params: Record<string, unknown>;
-  /** Credits its sender with acting in the page now. */
-  readonly acted: () => void;
+  readonly sentAt: number;
+  /** Whether the window told of its press, which it does once. */
+  heard: boolean;
+  /** Ends the wait for an answer that a replaced page never gives. */
+  readonly pageLeft: () => void;
 }
 
 /** Who opened one guest and who acted in it last. */
@@ -105,11 +107,15 @@ interface GuestActivity {
   opener: GuestOpener;
   /** The server tab it shows, which it stays while devtools hold its debugger. */
   tabKey: DesktopBrowserTabKey | null;
+  /** Input the page has not answered; until it does, a press the page reports can be this one. */
+  readonly relayedInput: Set<RelayedInput>;
+  /** Whether a relay hands the page input right now, which the window hears of as it happens. */
+  sendingInput: boolean;
   /**
-   * Input the page has not answered; until it does, a press the page reports can be this one.
-   * Emptied once someone else takes over, whose lead an older command's answer must not end.
+   * How often the person pressed each shortcut that the page may use first, since a relay last did.
+   * The page says later that it left one unused, but not whose press that was.
    */
-  readonly relayedInput: Set<RelayedCommand>;
+  readonly personShortcuts: Map<string, number>;
   /** Whether a step of the agent's runs that nobody took the page over from. */
   agentStep: boolean;
   /**
@@ -120,8 +126,10 @@ interface GuestActivity {
   agentNavigation: string | null;
   /** The page's open dialog, which waits for the agent until the person at this window is asked. */
   dialog: { readonly page: PageDialog; readonly personAsked: boolean } | null;
-  /** When a relay last gave the page input, for the agent or a viewer. */
+  /** When a relay last gave the page input, for the agent or a viewer, or the page answered it. */
   relayedAt: number;
+  /** When the page last answered relayed input, also of a sender someone took over from since. */
+  answeredAt: number;
   /** When the agent last acted in the page. */
   agentActedAt: number;
   /** When a person last acted in the page through a viewer. */
@@ -137,6 +145,15 @@ export interface GuestAct {
   /** Whether it put a new page in the guest, so nobody listens to anything there yet. */
   readonly newPage: boolean;
 }
+
+/** One name for a shortcut the window hears, the page reports or a relay sends. */
+const chordOf = (key: unknown, modifiers: unknown) =>
+  `${Number(modifiers ?? 0)} ${String(key).toLowerCase()}`;
+const chordOfShortcut = (shortcut: Shortcut) =>
+  chordOf(
+    shortcut.key,
+    MODIFIER_BITS.reduce((bits, [bit, name]) => (shortcut[name] ? bits | bit : bits), 0),
+  );
 
 const keyOf = ({ threadId, tabId }: DesktopBrowserTabKey) => `${threadId}\u0000${tabId}`;
 
@@ -314,8 +331,14 @@ export class DesktopBrowserHost extends Context.Service<
     readonly windowInput: (source: Electron.WebContents) => void;
     /** The person used the tab's controls or turned to its window, which no agent does. */
     readonly personActed: (source: Electron.WebContents) => void;
-    /** Whether the page's window got this key or mouse button from the relay, not from the person. */
-    readonly pressRelayed: (source: Electron.WebContents, press: GuestPress) => boolean;
+    /** Whether the key the window hears of right now came from a relay, not from the person. */
+    readonly keyRelayed: (source: Electron.WebContents) => boolean;
+    /** Whether the window heard a relay let go of this mouse button; asked once for each. */
+    readonly takeRelayedButton: (source: Electron.WebContents, button: string) => boolean;
+    /** The person pressed a shortcut that the page may use before the app does. */
+    readonly shortcutPressed: (source: Electron.WebContents, shortcut: Shortcut) => void;
+    /** The page left a shortcut unused: whether the app may act on it, once for each press of the person's. */
+    readonly takeUnusedShortcut: (source: Electron.WebContents, shortcut: Shortcut) => boolean;
     /** Shows a page's dialog to the person, leaves it for the agent, or answers it. */
     readonly pageDialogOpened: (source: Electron.WebContents, page: PageDialog) => void;
     /** The page's dialog was answered in this window, by the person or by Electron for them. */
@@ -383,10 +406,13 @@ export const make = Effect.gen(function* () {
       opener: "person",
       tabKey: null,
       relayedInput: new Set(),
+      sendingInput: false,
+      personShortcuts: new Map(),
       agentStep: false,
       agentNavigation: null,
       dialog: null,
       relayedAt: Number.NEGATIVE_INFINITY,
+      answeredAt: Number.NEGATIVE_INFINITY,
       agentActedAt: Number.NEGATIVE_INFINITY,
       viewerPressedAt: Number.NEGATIVE_INFINITY,
       personPressedAt: Number.NEGATIVE_INFINITY,
@@ -401,9 +427,7 @@ export const make = Effect.gen(function* () {
     source.on("did-navigate", () => {
       endAgentNavigation(activity, true);
       // The old page may never answer input that led here, and what the new one does follows it.
-      const unanswered = [...activity.relayedInput];
-      activity.relayedInput.clear();
-      for (const { acted } of unanswered) acted();
+      for (const { pageLeft } of activity.relayedInput) pageLeft();
     });
     source.on("destroyed", () => setDialog(source, null));
     return activity;
@@ -411,8 +435,15 @@ export const make = Effect.gen(function* () {
   const lately = (at: number) => performance.now() - at <= AGENT_INPUT_WINDOW_MS;
   const actedElsewhereAt = ({ relayedAt, agentActedAt, viewerPressedAt }: GuestActivity) =>
     Math.max(relayedAt, agentActedAt, viewerPressedAt);
-  const agentInputWaits = ({ relayedInput }: GuestActivity) =>
-    [...relayedInput].some(({ fromAgent }) => fromAgent);
+  /** Whether nobody else acted in the page since it was sent this input. */
+  const leadsStill = (activity: GuestActivity, { by, sentAt }: RelayedInput) =>
+    (["agentActedAt", "viewerPressedAt", "personPressedAt"] as const).every(
+      (actor) => actor === by || activity[actor] <= sentAt,
+    );
+  const agentInputWaits = (activity: GuestActivity) =>
+    [...activity.relayedInput].some(
+      (input) => input.by === "agentActedAt" && leadsStill(activity, input),
+    );
   /** Whether the agent used the page last, and what it did still runs or only just ended. */
   const agentActs = (activity: GuestActivity) =>
     activity.agentActedAt > Math.max(activity.viewerPressedAt, activity.personPressedAt) &&
@@ -423,7 +454,7 @@ export const make = Effect.gen(function* () {
     // A script the agent left running in its tab can start a download minutes after its last command.
     return (
       activity.opener === "person" &&
-      activity.relayedInput.size === 0 &&
+      ![...activity.relayedInput].some(({ sentAt }) => sentAt >= activity.personPressedAt) &&
       !activity.agentStep &&
       !lately(actedElsewhereAt(activity))
     );
@@ -457,8 +488,15 @@ export const make = Effect.gen(function* () {
     activity.agentNavigation = null;
     actedNow(activity, "agentActedAt", newPage);
   };
+  /** What the page does next follows its answer too, and is the sender's unless someone acted since. */
+  const inputAnswered = (activity: GuestActivity, input: RelayedInput) => {
+    if (!activity.relayedInput.delete(input)) return;
+    activity.answeredAt = performance.now();
+    if (activity.personPressedAt > input.sentAt) return;
+    actedNow(activity, "relayedAt");
+    if (input.by !== null && leadsStill(activity, input)) actedNow(activity, input.by);
+  };
   const takeOver = (activity: GuestActivity) => {
-    activity.relayedInput.clear();
     activity.agentStep = false;
     activity.agentNavigation = null;
   };
@@ -1017,38 +1055,63 @@ export const make = Effect.gen(function* () {
       method: string,
       params: Record<string, unknown>,
       sessionId: string | undefined,
-      relayed: RelayedCommand,
+      { by, acted }: Pick<RelayedInput, "by"> & { readonly acted: () => void },
     ) => {
-      const { acted } = relayed;
-      // Asked again at each dispatch: all of it can change while the input waits its turn.
-      const beforeDispatch = async () => {
+      const ready = async () => {
         for (;;) {
           if (tab.relay !== relay) throw new Error("The preview connection that sent this closed.");
           if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
-          // A busy page handles input long after it was sent.
-          activity.relayedInput.add(relayed);
           acted();
           if (tab.fileRequests.change === null) return;
           await tab.fileRequests.change;
         }
       };
-      try {
-        if (method.startsWith("Input.")) await beforeDispatch();
-        const result = await sendPageCommand(
-          webContents,
-          debuggee,
-          method,
+      const deliver: InputDelivery = async (dispatch) => {
+        // Asked again: all of it can change while the input waits its turn.
+        await ready();
+        if (method === "Input.dispatchKeyEvent" && KEY_PRESS.has(params["type"])) {
+          activity.personShortcuts.delete(chordOf(params["key"], params["modifiers"]));
+        }
+        const { promise: left, resolve: leave } = Promise.withResolvers<unknown>();
+        const input: RelayedInput = {
+          by,
           params,
-          sessionId,
-          routeMouse,
-          beforeDispatch,
-        );
-        if (method === "Network.clearBrowserCookies") await cookiesCleared?.();
-        return result;
-      } finally {
-        // Settled already when the page left without answering or someone took over.
-        if (activity.relayedInput.delete(relayed)) acted();
-      }
+          sentAt: performance.now(),
+          heard: false,
+          pageLeft: () => {
+            inputAnswered(activity, input);
+            leave({});
+          },
+        };
+        // A busy page handles input long after it was sent.
+        activity.relayedInput.add(input);
+        const handOver = () => {
+          activity.sendingInput = true;
+          try {
+            return dispatch();
+          } finally {
+            activity.sendingInput = false;
+          }
+        };
+        try {
+          return await Promise.race([handOver(), left]);
+        } finally {
+          inputAnswered(activity, input);
+        }
+      };
+      // The page's focus decides how typed input goes there, so it is read after this wait.
+      if (method.startsWith("Input.")) await ready();
+      const result = await sendPageCommand(
+        webContents,
+        debuggee,
+        method,
+        params,
+        sessionId,
+        routeMouse,
+        deliver,
+      );
+      if (method === "Network.clearBrowserCookies") await cookiesCleared?.();
+      return result;
     };
     const detachedOwners = new Set<string>();
     /** Viewers and recordings stream; the agent's own sessions never do. */
@@ -1089,16 +1152,18 @@ export const make = Effect.gen(function* () {
           // Scripts and navigations are the server's own too: `agentStep` tells which are the agent's.
           const acts = method.startsWith("Input.");
           const fromAgent = owner === undefined || !streamingOwners.has(owner);
-          const viewerPress = !fromAgent && acts && !POINTER_TRAVEL.has(params["type"]);
+          const by = fromAgent
+            ? "agentActedAt"
+            : POINTER_TRAVEL.has(params["type"])
+              ? null
+              : "viewerPressedAt";
           const acted = () => {
-            if (!acts) return;
             actedNow(activity, "relayedAt");
-            if (fromAgent) actedNow(activity, "agentActedAt");
-            else if (viewerPress) actedNow(activity, "viewerPressedAt");
+            if (by === "viewerPressedAt") takeOver(activity);
+            if (by !== null) actedNow(activity, by);
           };
           if (fromAgent && PAGE_USE_METHOD.test(method)) tab.agentUsed = true;
-          if (viewerPress) takeOver(activity);
-          acted();
+          if (acts) acted();
           // Waits for focus emulation; insertText and other non-CDP input would not queue behind it.
           const forward = (current?: () => boolean) => {
             const change = tab.focusChange;
@@ -1106,7 +1171,7 @@ export const make = Effect.gen(function* () {
             const sendUnlessStale = () =>
               stale()
                 ? Promise.reject(new Error("The page this screenshot was for has moved on."))
-                : send(method, params, sessionId, { fromAgent, params, acted });
+                : send(method, params, sessionId, { by, acted });
             const run = () =>
               current === undefined || stale()
                 ? sendUnlessStale()
@@ -1467,7 +1532,7 @@ export const make = Effect.gen(function* () {
   const pageInput = (source: Electron.WebContents) => {
     const activity = guests.get(source);
     if (activity === undefined || activity.relayedInput.size > 0) return;
-    if (!lately(activity.relayedAt)) personPressed(activity);
+    if (!lately(Math.max(activity.relayedAt, activity.answeredAt))) personPressed(activity);
   };
 
   const windowInput = (source: Electron.WebContents) => {
@@ -1484,23 +1549,33 @@ export const make = Effect.gen(function* () {
     cancelHeldDialog(source);
   };
 
-  // The window hears of a press while the relay still waits for its answer.
-  const pressRelayed = (source: Electron.WebContents, press: GuestPress) => {
-    const isPress = ({ params }: RelayedCommand) => {
-      if ("button" in press) {
-        return params["type"] === "mouseReleased" && params["button"] === press.button;
-      }
-      const modifiers = MODIFIER_BITS.reduce(
-        (bits, [bit, name]) => (press[name] ? bits | bit : bits),
-        0,
-      );
-      return (
-        KEY_PRESS.has(params["type"]) &&
-        String(params["key"]).toLowerCase() === press.key.toLowerCase() &&
-        (params["modifiers"] ?? 0) === modifiers
-      );
-    };
-    return [...(guests.get(source)?.relayedInput ?? [])].some(isPress);
+  // The window never hears of a key sent over the debugger, and of one typed into an unfocused page
+  // while it is typed.
+  const keyRelayed = (source: Electron.WebContents) => guests.get(source)?.sendingInput === true;
+
+  // Over a cross-site frame, the window hears of a button only after it was sent, but before the
+  // page answers it.
+  const takeRelayedButton = (source: Electron.WebContents, button: string) => {
+    const input = [...(guests.get(source)?.relayedInput ?? [])].find(
+      ({ params, heard }) =>
+        !heard && params["type"] === "mouseReleased" && params["button"] === button,
+    );
+    if (input) input.heard = true;
+    return input !== undefined;
+  };
+
+  const shortcutPressed = (source: Electron.WebContents, shortcut: Shortcut) => {
+    const { personShortcuts } = activityOf(source);
+    const chord = chordOfShortcut(shortcut);
+    personShortcuts.set(chord, (personShortcuts.get(chord) ?? 0) + 1);
+  };
+
+  const takeUnusedShortcut = (source: Electron.WebContents, shortcut: Shortcut) => {
+    const { personShortcuts } = activityOf(source);
+    const chord = chordOfShortcut(shortcut);
+    const presses = personShortcuts.get(chord) ?? 0;
+    if (presses > 0) personShortcuts.set(chord, presses - 1);
+    return presses > 0;
   };
 
   const downloadBegan = (source: Electron.WebContents, item: Electron.DownloadItem) => {
@@ -1635,7 +1710,10 @@ export const make = Effect.gen(function* () {
     pageDialogOpened,
     pageDialogAnswered,
     pageDialogClosed,
-    pressRelayed,
+    keyRelayed,
+    takeRelayedButton,
+    shortcutPressed,
+    takeUnusedShortcut,
     downloadBegan,
     humanStartedDownload,
     keepRendering,

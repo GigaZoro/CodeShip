@@ -61,6 +61,21 @@ const command = (
     }),
   );
 };
+/** Sends the page input that the fake debugger holds until it is released. */
+const sendInput = (
+  host: DesktopBrowserHost.DesktopBrowserHost["Service"],
+  method: string,
+  params: Record<string, unknown>,
+) =>
+  host
+    .handleCommandLine(
+      encodeJson({
+        type: "cdp",
+        ...key,
+        message: encodeJson({ id: 1, method, params, sessionId: "t3-preview-page" }),
+      }),
+    )
+    .pipe(Effect.andThen(settle));
 /** Tells the server's client which page it has. */
 const attachToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
   host
@@ -2474,8 +2489,8 @@ describe("DesktopBrowserHost", () => {
       yield* command(host, 2, "Input.dispatchMouseEvent");
       yield* settle;
       expect(debuggee.sent).toEqual([1]);
+      // The page that left never answers the first press, which the second waits for.
       debuggee.navigate();
-      debuggee.release();
       yield* settle;
       expect(debuggee.sent).toEqual([1, 2]);
 
@@ -2484,6 +2499,126 @@ describe("DesktopBrowserHost", () => {
       host.pageInput(source);
       expect(host.agentLedPage(source)).toBe(true);
       expect(host.humanStartedDownload(source)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("gives a new page its input after a server left the old one an unanswered press", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, later } = yield* uploadPage("person");
+      yield* command(host, 1, "Input.dispatchMouseEvent");
+      yield* command(host, 2, "Input.dispatchMouseEvent");
+      yield* settle;
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* later(1_000);
+      debuggee.navigate();
+      yield* settle;
+      expect(debuggee.sent).toEqual([1]);
+
+      // The press that never left the queue makes nobody the page's leader.
+      yield* later(60_000);
+      expect(host.agentLedPage(source)).toBe(false);
+      expect(host.humanStartedDownload(source)).toBe(true);
+      yield* command(host, 3, "Input.dispatchMouseEvent");
+      yield* settle;
+      expect(debuggee.sent).toEqual([1, 3]);
+      expect(host.agentLedPage(source)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["new page", "late answer"] as const)(
+    "leaves the agent the page it uses since a viewer's press, which ends in a %s",
+    (ending) =>
+      Effect.gen(function* () {
+        const { host, debuggee, source, later } = yield* uploadPage("person");
+        Object.assign(source, { focusedFrame: {} });
+        const viewer = yield* connectViewer(host);
+        yield* viewer(3, "Input.dispatchKeyEvent", "keyDown");
+        yield* settle;
+        expect(debuggee.sent).toContain(3);
+        yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+
+        yield* later(1_000);
+        yield* agentStep(host, true);
+        debuggee.startNavigation("https://example.com/agents");
+        yield* later(1_000);
+        if (ending === "new page") debuggee.navigate();
+        else debuggee.release();
+        yield* settle;
+        expect(host.agentLedPage(source)).toBe(true);
+        const { answers, dialog } = pageDialog();
+        host.pageDialogOpened(source, dialog);
+        expect(answers).not.toContain("shown");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("ends the agent's step at a viewer's press that had to wait for the page", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, later } = yield* uploadPage("person");
+      const viewer = yield* connectViewer(host);
+      yield* settle;
+      debuggee.release();
+      yield* settle;
+      yield* command(host, 3, "Input.dispatchMouseEvent");
+      yield* viewer(4, "Input.dispatchMouseEvent", "mousePressed");
+      yield* settle;
+      expect(debuggee.sent.at(-1)).toBe(3);
+
+      yield* later(1_000);
+      yield* agentStep(host, true);
+      expect(host.agentLedPage(source)).toBe(true);
+      yield* later(1_000);
+      debuggee.release();
+      yield* settle;
+      expect(debuggee.sent.at(-1)).toBe(4);
+      yield* later(1_000);
+      yield* agentStep(host, false);
+      expect(host.agentLedPage(source)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("takes no late press of the agent's for the person's", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, later } = yield* uploadPage("person");
+      yield* command(host, 1, "Input.dispatchMouseEvent");
+      yield* settle;
+      yield* later(10_000);
+      host.personActed(source);
+      yield* later(1_000);
+      yield* agentActs(host);
+      // The press they took over from holds their page for the agent no longer.
+      yield* later(5_001);
+      expect(host.agentLedPage(source)).toBe(false);
+      expect(host.humanStartedDownload(source)).toBe(true);
+
+      // The page tells of the press only as it answers it, once the agent leads again.
+      yield* agentStep(host, true);
+      yield* later(1_000);
+      debuggee.release();
+      yield* settle;
+      host.pageInput(source);
+      expect(host.agentLedPage(source)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("types past the app's own field when the page loses focus while the text waits", () =>
+    Effect.gen(function* () {
+      let slow = false;
+      const { host, debuggee, source } = yield* uploadPage("person", {
+        holdFileRequests: () => slow,
+        answer: (method) =>
+          method === "Runtime.evaluate" ? { result: { value: true } } : undefined,
+      });
+      const insertText = vi.fn(async () => {});
+      Object.assign(source, { focusedFrame: {}, insertText });
+      slow = true;
+      yield* sendInput(host, "Input.insertText", { text: "note" });
+      expect(insertText).not.toHaveBeenCalled();
+      // The person goes to the app's composer; keys sent over the debugger would follow them there.
+      Object.assign(source, { focusedFrame: null });
+      debuggee.settleFileRequests();
+      yield* settle;
+      expect(insertText).toHaveBeenCalledExactlyOnceWith("note");
+      expect(debuggee.methods).not.toContain("Input.insertText");
     }).pipe(Effect.scoped),
   );
 
@@ -2674,62 +2809,58 @@ describe("DesktopBrowserHost", () => {
       }).pipe(Effect.scoped),
   );
 
-  it.effect("tells a relayed key or button from the person's until the page answers it", () =>
+  it.effect("tells a relayed key from the person's only while it is typed", () =>
+    Effect.gen(function* () {
+      const host = yield* makeDrawnHost;
+      let lookups = 0;
+      const debuggee = makeDebuggee({
+        // The page says where its focus is, then stays busy with the key.
+        answer: (method) =>
+          method === "Runtime.evaluate" && ++lookups === 1
+            ? { result: { value: true } }
+            : undefined,
+      });
+      const heard: Array<boolean> = [];
+      const source = Object.assign(debuggee.tab.webContents, {
+        focusedFrame: null,
+        sendInputEvent: () => void heard.push(host.keyRelayed(source)),
+      });
+      host.attach(key, debuggee.tab);
+      expect(host.keyRelayed(source)).toBe(false);
+
+      yield* sendInput(host, "Input.dispatchKeyEvent", { type: "rawKeyDown", key: "r" });
+      expect(heard).toEqual([true]);
+      expect(debuggee.methods).toEqual(["Runtime.evaluate"]);
+      expect(host.keyRelayed(source)).toBe(false);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("tells a relayed thumb button from the person's once, until the page answers it", () =>
     Effect.gen(function* () {
       const host = yield* makeDrawnHost;
       const debuggee = makeDebuggee();
       const source = debuggee.tab.webContents;
       host.attach(key, debuggee.tab);
-      const held = { alt: false, control: false, meta: false, shift: false };
-      const presses = {
-        r: { ...held, key: "r" },
-        "Ctrl+R": { ...held, key: "r", control: true },
-        F5: { ...held, key: "F5" },
-        back: { button: "back" },
-        forward: { button: "forward" },
-      };
-      const relayed = () =>
-        Object.entries(presses).flatMap(([name, press]) =>
-          host.pressRelayed(source, press) ? [name] : [],
-        );
-      const send = (id: number, method: string, params: Record<string, unknown>) =>
-        Effect.andThen(
-          host.handleCommandLine(
-            encodeJson({
-              type: "cdp",
-              ...key,
-              message: encodeJson({
-                id,
-                method,
-                params: { id, ...params },
-                sessionId: "t3-preview-page",
-              }),
-            }),
-          ),
-          settle,
-        );
-      expect(relayed()).toEqual([]);
+      const thumb = (type: string) =>
+        sendInput(host, "Input.dispatchMouseEvent", { type, button: "back" });
+      const answered = Effect.andThen(
+        Effect.sync(() => debuggee.release()),
+        settle,
+      );
+      expect(host.takeRelayedButton(source, "back")).toBe(false);
 
-      // A press of the same key with other modifiers is another one: the person can reload the
-      // page while it still types the agent's letter.
-      for (const [type, params, expected] of [
-        ["rawKeyDown", { key: "R" }, ["r"]],
-        ["keyDown", { key: "r", modifiers: 0 }, ["r"]],
-        ["rawKeyDown", { key: "r", modifiers: 2 }, ["Ctrl+R"]],
-        ["keyUp", { key: "F5" }, []],
-        ["rawKeyDown", { key: "F5" }, ["F5"]],
-        ["mousePressed", { button: "back" }, []],
-        ["mouseReleased", { button: "back" }, ["back"]],
-      ] as const) {
-        const method = type.startsWith("mouse")
-          ? "Input.dispatchMouseEvent"
-          : "Input.dispatchKeyEvent";
-        yield* send(1, method, { type, ...params });
-        expect(relayed(), `${type} ${encodeJson(params)}`).toEqual(expected);
-        debuggee.release();
-        yield* settle;
-        expect(relayed()).toEqual([]);
-      }
+      yield* thumb("mousePressed");
+      expect(host.takeRelayedButton(source, "back")).toBe(false);
+      yield* answered;
+      yield* thumb("mouseReleased");
+      expect(host.takeRelayedButton(source, "forward")).toBe(false);
+      expect(host.takeRelayedButton(source, "back")).toBe(true);
+      // The person goes back too, while the page is still busy with the agent's button.
+      expect(host.takeRelayedButton(source, "back")).toBe(false);
+      yield* answered;
+      yield* thumb("mouseReleased");
+      yield* answered;
+      expect(host.takeRelayedButton(source, "back")).toBe(false);
     }).pipe(Effect.scoped),
   );
 

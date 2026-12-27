@@ -417,7 +417,7 @@ const makeEmittingGuest = (id: number) => {
     isAttached: () => false,
     attach: vi.fn(),
     detach: vi.fn(),
-    sendCommand: vi.fn(answerPlaywright),
+    sendCommand: vi.fn<(method: string) => Promise<unknown>>(answerPlaywright),
   });
   const events = Object.assign(new NodeEvents.EventEmitter(), mock, {
     isDevToolsOpened: () => false,
@@ -834,7 +834,10 @@ describe("PreviewManager", () => {
                 pageInput: () => {},
                 windowInput: () => {},
                 personActed: () => {},
-                pressRelayed: () => false,
+                keyRelayed: () => false,
+                takeRelayedButton: () => false,
+                shortcutPressed: () => {},
+                takeUnusedShortcut: () => true,
                 pageDialogOpened: () => {},
                 pageDialogAnswered: () => {},
                 pageDialogClosed: () => {},
@@ -1158,7 +1161,8 @@ describe("PreviewManager", () => {
 
         if (way !== "menu reload") {
           // The agent's own press leaves the page too, and the page stays the agent's.
-          using _relayed = vi.spyOn(host, "pressRelayed").mockReturnValue(true);
+          using _key = vi.spyOn(host, "keyRelayed").mockReturnValue(true);
+          using _button = vi.spyOn(host, "takeRelayedButton").mockReturnValue(true);
           yield* press;
           expect(host.agentLedPage(contents)).toBe(true);
         }
@@ -1389,7 +1393,7 @@ describe("PreviewManager", () => {
               typeof vi.fn
             >;
             const pageShortcut = ipcOn.mock.calls.find(
-              ([channel]) => channel === "preview:page-shortcut",
+              ([channel]) => channel === "preview:page-unhandled-shortcut",
             )![1];
             pageShortcut(
               {},
@@ -1400,7 +1404,6 @@ describe("PreviewManager", () => {
                 ctrlKey: !usesMeta,
                 shiftKey: false,
                 altKey: false,
-                handled: false,
               },
             );
             expect(send).toHaveBeenCalledExactlyOnceWith(
@@ -1444,7 +1447,6 @@ describe("PreviewManager", () => {
                 ctrlKey: true,
                 shiftKey: false,
                 altKey: true,
-                handled: false,
               },
             );
             expect(send).toHaveBeenCalledTimes(usesMeta ? 2 : 1);
@@ -2408,145 +2410,164 @@ describe("PreviewManager", () => {
     }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
-  effectIt.effect("gives the app around a page the person's shortcuts, never an agent's", () =>
-    Effect.gen(function* () {
-      const { manager, guest, say } = yield* openSharedTab;
-      const app = { isDestroyed: () => false, send: vi.fn(), focus: vi.fn() };
-      const reload = vi.fn();
-      Object.assign(guest.wc, {
-        hostWebContents: app,
-        isFocused: () => true,
-        focusedFrame: {},
-        reload,
-      });
-      yield* manager.setForwardedShortcuts([
-        { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
-        { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
-        { command: "preview.zoomIn", shortcut: parseKeybindingShortcut("mod+i")! },
-      ]);
-      // The page answers a key only once it handled it, after the window heard of it.
-      let answer: (() => void) | undefined;
-      guest.debugger.sendCommand.mockImplementation((method) =>
-        method === "Input.dispatchKeyEvent"
-          ? new Promise((resolve) => {
-              answer = () => resolve(undefined);
-            })
-          : answerPlaywright(method),
+  /** A shared tab in an app with shortcuts of its own, whose page stays busy with an agent's keys. */
+  const openTabWithShortcuts = Effect.gen(function* () {
+    const shared = yield* openSharedTab;
+    const { manager, guest, say } = shared;
+    const app = { isDestroyed: () => false, send: vi.fn(), focus: vi.fn() };
+    const reload = vi.fn();
+    const hears = (input: Partial<Electron.Input>) => {
+      const preventDefault = vi.fn();
+      guest.events.emit(
+        "before-input-event",
+        { preventDefault },
+        { type: "keyDown", meta: false, control: false, shift: false, alt: false, ...input },
       );
-      const press = (key: string, more: Partial<Electron.Input> = {}) => {
-        const preventDefault = vi.fn();
-        guest.events.emit(
-          "before-input-event",
-          { preventDefault },
-          {
-            type: "keyDown",
-            key,
-            code: `Key${key.toUpperCase()}`,
-            meta: true,
-            control: false,
-            shift: false,
-            alt: false,
-            ...more,
-          },
-        );
-        return preventDefault.mock.calls.length === 0 ? "the page's" : "the app's";
-      };
-      const agentPresses = (key: string) =>
-        Effect.gen(function* () {
-          yield* say({
-            type: "cdp",
-            message: JSON.stringify({
-              id: 1,
-              method: "Input.dispatchKeyEvent",
-              params: { type: "keyDown", key, modifiers: 4 },
-              sessionId: "t3-preview-page",
-            }),
-          });
-          const whose = press(key);
-          answer!();
-          yield* settle;
-          return whose;
-        });
-      const report = vi
-        .mocked(guest.wc.ipc.on)
-        .mock.calls.find(([channel]) => channel === "preview:page-shortcut")![1];
-      const pageReports = (outcome: "handled" | "unhandled", key = "f") =>
+      return preventDefault.mock.calls.length === 0 ? "the page's" : "the app's";
+    };
+    Object.assign(guest.wc, {
+      hostWebContents: app,
+      isFocused: () => true,
+      focusedFrame: {},
+      reload,
+      // The window hears these while they are typed, and never of a key sent over the debugger.
+      sendInputEvent: ({ keyCode, modifiers = [] }: Electron.KeyboardInputEvent) =>
+        void hears({
+          key: keyCode,
+          code: `Key${keyCode.toUpperCase()}`,
+          meta: modifiers.includes("meta"),
+          shift: modifiers.includes("shift"),
+        }),
+    });
+    guest.debugger.sendCommand.mockImplementation((method) => {
+      if (method === "Input.dispatchKeyEvent") return new Promise(() => {});
+      if (method === "Runtime.evaluate") return Promise.resolve({ result: { value: true } });
+      return answerPlaywright(method);
+    });
+    yield* manager.setForwardedShortcuts([
+      { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
+      { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
+      { command: "preview.zoomIn", shortcut: parseKeybindingShortcut("shift+f")! },
+    ]);
+    const report = vi
+      .mocked(guest.wc.ipc.on)
+      .mock.calls.find(([channel]) => channel === "preview:page-unhandled-shortcut")![1];
+    type Held = "meta" | "shift";
+    return {
+      ...shared,
+      app,
+      reload,
+      /** Which of the app's actions ran since this was last asked. */
+      ran: () => app.send.mock.calls.splice(0).map(([, action]) => action),
+      personPresses: (held: Held, key: string, more: Partial<Electron.Input> = {}) =>
+        hears({ key, code: `Key${key.toUpperCase()}`, [held]: true, ...more }),
+      agentPresses: (held: Held, key: string) =>
+        say({
+          type: "cdp",
+          message: JSON.stringify({
+            id: 1,
+            method: "Input.dispatchKeyEvent",
+            params: { type: "keyDown", key, modifiers: held === "meta" ? 4 : 8 },
+            sessionId: "t3-preview-page",
+          }),
+        }),
+      /** The page says that it left a press unused, but not whose it was. */
+      pageLeaves: (held: Held, key: string) =>
         report({} as never, {
           key,
           code: `Key${key.toUpperCase()}`,
-          metaKey: true,
+          metaKey: held === "meta",
           ctrlKey: false,
-          shiftKey: false,
+          shiftKey: held === "shift",
           altKey: false,
-          handled: outcome === "handled",
-        });
+        }),
+    };
+  });
 
-      expect(yield* agentPresses("l")).toBe("the page's");
-      expect(yield* agentPresses("f")).toBe("the page's");
-      pageReports("unhandled");
-      // A reload is the page's own, but the person did not use its shortcut.
-      expect(yield* agentPresses("r")).toBe("the app's");
-      expect(reload).toHaveBeenCalledOnce();
-      expect(app.send).not.toHaveBeenCalled();
-      expect(app.focus).not.toHaveBeenCalled();
-
-      expect(press("l")).toBe("the app's");
-      expect(app.focus).toHaveBeenCalledOnce();
-      expect(press("f")).toBe("the page's");
-      pageReports("unhandled");
-      expect(app.send.mock.calls).toEqual([
-        ["desktop:menu-action", "preview.focusUrl", "shortcut"],
-        ["desktop:menu-action", "preview.find", "shortcut"],
-      ]);
-
-      /** How often the app takes a press while the page reports these, one for each press. */
-      const taken = (...outcomes: ReadonlyArray<"handled" | "unhandled">) => {
-        app.send.mockClear();
-        return outcomes.map((outcome) => {
-          pageReports(outcome);
-          return app.send.mock.calls.length;
-        });
-      };
-      // Both press it before the page reports either press, in one order and then the other.
-      press("f");
-      yield* agentPresses("f");
-      expect(taken("unhandled", "handled")).toEqual([1, 1]);
-      yield* agentPresses("f");
-      press("f");
-      expect(taken("unhandled", "handled")).toEqual([0, 0]);
-      yield* agentPresses("f");
-      press("f");
-      expect(taken("handled", "unhandled")).toEqual([0, 1]);
-
-      // A press the page never reports leaves its place to nobody else's: one that a frame of it
-      // took, one that a new page replaced, and one that got lost.
-      const frame = { parent: {} };
-      Object.assign(guest.wc, { focusedFrame: frame });
-      press("f");
-      Object.assign(guest.wc, { focusedFrame: {} });
-      yield* agentPresses("f");
-      expect(taken("unhandled")).toEqual([0]);
-      press("f");
-      guest.events.emit("did-navigate", {});
-      yield* agentPresses("f");
-      expect(taken("unhandled")).toEqual([0]);
+  effectIt.effect("gives the app around a page the person's shortcuts, never an agent's", () =>
+    Effect.gen(function* () {
+      const { app, ran, personPresses, agentPresses, pageLeaves } = yield* openTabWithShortcuts;
       const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
       yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-      press("f");
-      now.mockReturnValue(1_005_001);
-      yield* agentPresses("f");
-      expect(taken("unhandled")).toEqual([0]);
-      // It reports presses in their order, so this one says that the older one got lost.
-      press("f");
-      press("i");
-      pageReports("unhandled", "i");
-      expect(app.send.mock.calls).toEqual([["desktop:menu-action", "preview.zoomIn", "shortcut"]]);
-      yield* agentPresses("f");
-      expect(taken("unhandled")).toEqual([0]);
-      // The page reports nothing of a key that is held down.
-      press("f", { isAutoRepeat: true });
-      yield* agentPresses("f");
-      expect(taken("unhandled")).toEqual([0]);
+      const later = (ms: number) => now.mockReturnValue(performance.now() + ms);
+
+      // The person's own press works at any time after one of the agent's that the page never answers.
+      yield* agentPresses("meta", "l");
+      expect(app.focus).not.toHaveBeenCalled();
+      later(5_100);
+      expect(personPresses("meta", "l")).toBe("the app's");
+      expect(app.focus).toHaveBeenCalledOnce();
+      expect(ran()).toEqual(["preview.focusUrl"]);
+
+      yield* agentPresses("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual([]);
+
+      // A busy page tells of each press only once it gets to it.
+      expect(personPresses("meta", "f")).toBe("the page's");
+      later(4_950);
+      expect(personPresses("meta", "f")).toBe("the page's");
+      later(60_000);
+      pageLeaves("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual(["preview.find", "preview.find"]);
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual([]);
+
+      // Another shortcut of the same key is another press.
+      personPresses("meta", "f");
+      yield* agentPresses("shift", "F");
+      pageLeaves("shift", "F");
+      expect(ran()).toEqual([]);
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual(["preview.find"]);
+      personPresses("shift", "F");
+      yield* agentPresses("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual([]);
+      pageLeaves("shift", "F");
+      expect(ran()).toEqual(["preview.zoomIn"]);
+
+      // Both press the same one, and the page uses neither: the app acts once, for the person.
+      yield* agentPresses("meta", "f");
+      personPresses("meta", "f");
+      pageLeaves("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual(["preview.find"]);
+
+      // A press that the page used, or a key held down, never makes a later one of the agent's count.
+      personPresses("meta", "f");
+      personPresses("meta", "f", { isAutoRepeat: true });
+      yield* agentPresses("meta", "f");
+      pageLeaves("meta", "f");
+      expect(ran()).toEqual([]);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect("keeps what an agent types into an unfocused page from the app around it", () =>
+    Effect.gen(function* () {
+      const { guest, app, reload, ran, personPresses, agentPresses, pageLeaves } =
+        yield* openTabWithShortcuts;
+      Object.assign(guest.wc, { focusedFrame: null });
+      yield* agentPresses("meta", "l");
+      yield* agentPresses("meta", "f");
+      pageLeaves("meta", "f");
+      // The person clicks into the page after it said where to type the agent's key.
+      guest.debugger.sendCommand.mockImplementationOnce(async () => {
+        Object.assign(guest.wc, { focusedFrame: {} });
+        return { result: { value: true } };
+      });
+      yield* agentPresses("meta", "l");
+      Object.assign(guest.wc, { focusedFrame: null });
+      expect(app.focus).not.toHaveBeenCalled();
+      expect(reload).not.toHaveBeenCalled();
+
+      // A reload is the page's own, but the person did not use its shortcut.
+      yield* agentPresses("meta", "r");
+      expect(reload).toHaveBeenCalledOnce();
+      expect(ran()).toEqual([]);
+      expect(personPresses("meta", "r")).toBe("the app's");
+      expect(ran()).toEqual(["preview.refresh"]);
     }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
