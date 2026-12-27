@@ -1158,9 +1158,14 @@ function threadSelectionAfterPick(current: ModelSelection, pick: ModelSelection)
   return pick.options === undefined && picksAutoAgain(current, pick) ? current : pick;
 }
 
-/** Auto offers a person no options, but a composer saves an edit with those of the model it shows. */
-function queuedSelectionAfterEdit(current: ModelSelection, edited: ModelSelection): ModelSelection {
-  return picksAutoAgain(current, edited) ? current : edited;
+/** Auto offers a person no options, but a composer saves an edit with those of the model it shows.
+ * A message keeps the exact selection its route proved, even before the chat has started a run. */
+function queuedSelectionAfterEdit(
+  current: ModelSelection,
+  keepsAuto: boolean,
+  edited: ModelSelection,
+): ModelSelection {
+  return picksAutoAgain(threadSelectionWithAuto(current, keepsAuto), edited) ? current : edited;
 }
 
 function dispatchKeepsAuto(
@@ -18450,10 +18455,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : resolveStartedAutoSelection(
             projection,
             queuedSelectionAfterEdit(
-              threadSelectionWithAuto(
-                queuedSelection,
-                queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage),
-              ),
+              queuedSelection,
+              queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage),
               command.modelSelection,
             ),
           );

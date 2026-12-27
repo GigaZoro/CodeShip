@@ -38,6 +38,7 @@ import {
   SpawnScopeKey,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { acpProviderOptionDescriptors } from "@t3tools/provider-acp/server/sessionConfig";
 import {
   type PullRequestCheck,
   type PullRequestComment,
@@ -446,6 +447,21 @@ const antigravityProviderInstance = {
   },
 } satisfies ProviderInstance;
 
+const acpRegistryInstanceId = ProviderInstanceId.make("acp_registry_test");
+const acpRegistryDriver = ProviderDriverKind.make("acpRegistry");
+const acpRegistryProviderInstance = {
+  ...providerInstance,
+  instanceId: acpRegistryInstanceId,
+  driverKind: acpRegistryDriver,
+  continuationIdentity: { driverKind: acpRegistryDriver, continuationKey: "acpRegistry:test" },
+  displayName: "ACP Registry test",
+  orchestrationAdapter: {
+    ...orchestrationAdapter,
+    instanceId: acpRegistryInstanceId,
+    driver: acpRegistryDriver,
+  },
+} satisfies ProviderInstance;
+
 const layerTestProviderInstanceRegistry = Layer.merge(
   ModelManifest.layerTest,
   Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
@@ -457,6 +473,7 @@ const layerTestProviderInstanceRegistry = Layer.merge(
           claudeProviderInstance,
           claudeAlternateProviderInstance,
           antigravityProviderInstance,
+          acpRegistryProviderInstance,
         ].find((instance) => instanceId === instance.instanceId),
       ),
     listInstances: Effect.succeed([
@@ -465,6 +482,7 @@ const layerTestProviderInstanceRegistry = Layer.merge(
       claudeProviderInstance,
       claudeAlternateProviderInstance,
       antigravityProviderInstance,
+      acpRegistryProviderInstance,
     ]),
     listUnavailable: Effect.succeed([]),
     streamChanges: Stream.empty,
@@ -22849,29 +22867,55 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
     offers(slug, { reasoningEffort: ["medium", "high", "xhigh"] }),
   );
   const claudeModels = BUNDLED_CLAUDE_MODEL_CATALOG.models.map(({ model }) => model);
-  const antigravityModels = [
-    offers("gemini-4-neon", { thought_level: ["high", "xhigh"], mode: ["default", "yolo"] }),
+  /** What the registry lists for an agent that offers modes and names a funded model. */
+  const acpRegistryModels: ReadonlyArray<ServerProviderModel> = [
+    {
+      slug: "default",
+      name: "Default",
+      isCustom: false,
+      isDefault: true,
+      funding: "included",
+      capabilities: {
+        optionDescriptors: acpProviderOptionDescriptors({
+          configOptions: [
+            {
+              type: "select",
+              id: "mode",
+              name: "Mode",
+              category: "mode",
+              currentValue: "yolo",
+              options: ["default", "yolo"].map((value) => ({ value, name: value })),
+            },
+          ],
+          modeState: undefined,
+        }),
+      },
+    },
   ];
   const autoProfileOf = (
     instanceId: ProviderInstanceId,
     accountDriver: ProviderDriverKind,
     models: ReadonlyArray<ServerProviderModel>,
+    required?: ModelSelection["options"],
   ): ModelSelection =>
-    resolveQuotaAwareAutoProfiles({ instanceId, driver: accountDriver, models })[0]!;
+    resolveQuotaAwareAutoProfiles(
+      { instanceId, driver: accountDriver, models },
+      undefined,
+      required,
+    )[0]!;
   const codexAutoSelection = autoProfileOf(modelSelection.instanceId, driver, codexModels);
   const claudeSelection = autoProfileOf(claudeInstanceId, claudeDriver, claudeModels);
   const claudeAlternateSelection = { ...claudeSelection, instanceId: claudeAlternateInstanceId };
-  const antigravitySelection = autoProfileOf(
-    antigravityInstanceId,
-    antigravityDriver,
-    antigravityModels,
-  );
+  const acpRegistryInMode = (mode: string) =>
+    autoProfileOf(acpRegistryInstanceId, acpRegistryDriver, acpRegistryModels, [
+      { id: "mode", value: mode },
+    ]);
   let codexHasRoom: boolean;
   let codexAlternateHasRoom: boolean;
   let claudeHasRoom: boolean;
   let claudeAlternateHasRoom: boolean;
-  let antigravityHasRoom: boolean;
   let codexPaysPerUse: boolean;
+  let hasAcpRegistryAccount: boolean;
   const readProviders = Effect.map(DateTime.now, (now) => {
     const checkedAt = DateTime.formatIso(now);
     const account = (
@@ -22896,9 +22940,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         checkedAt,
         windows: [
           {
-            ...(accountDriver === antigravityDriver
-              ? { id: "gemini-weekly", scope: "gemini-default" }
-              : { id: "weekly" }),
+            id: "weekly",
             kind: "weekly",
             label: "Weekly",
             usedPercent: hasRoom ? 10 : 100,
@@ -22914,7 +22956,23 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       account(alternateInstanceId, driver, codexModels, codexAlternateHasRoom),
       account(claudeInstanceId, claudeDriver, claudeModels, claudeHasRoom),
       account(claudeAlternateInstanceId, claudeDriver, claudeModels, claudeAlternateHasRoom),
-      account(antigravityInstanceId, antigravityDriver, antigravityModels, antigravityHasRoom),
+      ...(hasAcpRegistryAccount
+        ? [
+            {
+              instanceId: acpRegistryInstanceId,
+              driver: acpRegistryDriver,
+              enabled: true,
+              installed: true,
+              version: null,
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt,
+              models: acpRegistryModels,
+              slashCommands: [],
+              skills: [],
+            } satisfies ServerProvider,
+          ]
+        : []),
     ];
   });
   // Accounts whose workspace funding the registry has a recent reading for.
@@ -22928,14 +22986,14 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       alternateInstanceId,
       claudeInstanceId,
       claudeAlternateInstanceId,
-      antigravityInstanceId,
+      acpRegistryInstanceId,
     ],
     providerInstances: {
       [modelSelection.instanceId]: { driver, enabled: true },
       [alternateInstanceId]: { driver, enabled: true },
       [claudeInstanceId]: { driver: claudeDriver, enabled: true },
       [claudeAlternateInstanceId]: { driver: claudeDriver, enabled: true },
-      [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+      [acpRegistryInstanceId]: { driver: acpRegistryDriver, enabled: true },
     },
   };
   const routingLayer = accountRoutingLayer.pipe(
@@ -22984,8 +23042,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         codexAlternateHasRoom = false;
         claudeHasRoom = true;
         claudeAlternateHasRoom = false;
-        antigravityHasRoom = false;
         codexPaysPerUse = false;
+        hasAcpRegistryAccount = false;
         fundingRead = true;
       });
       const setupLimitedThread = Effect.fnUntraced(function* (
@@ -23246,7 +23304,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
                 select: ({ accepts, requiredOptions }) =>
                   Effect.gen(function* () {
                     for (const provider of yield* readProviders) {
-                      if (provider.usageLimits!.windows[0]!.usedPercent >= 100) continue;
+                      // An ACP Registry account reports no usage.
+                      if ((provider.usageLimits?.windows[0]?.usedPercent ?? 0) >= 100) continue;
                       const selection = resolveQuotaAwareAutoProfiles(
                         provider,
                         undefined,
@@ -23437,8 +23496,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           quotaAwareAuto: true,
         };
       };
-      /** An idle Auto chat whose first turn ran on this account, model and options. */
-      const startIdleAutoChat = Effect.fnUntraced(function* (
+      /** An Auto chat that has sent nothing and shows this account, model and options. */
+      const createAutoChat = Effect.fnUntraced(function* (
         threadId: ThreadId,
         shown: ModelSelection,
       ) {
@@ -23448,7 +23507,6 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         const settings = yield* ServerSettings.ServerSettingsService;
         const projectId = ProjectId.make(`${threadId}:project`);
         const auto = { ...shown, quotaAwareAuto: true };
-        const account = (yield* readProviders).find((p) => p.instanceId === shown.instanceId)!;
         const now = yield* DateTime.now;
         const runs = orchestrator
           .getThreadProjection(threadId)
@@ -23497,6 +23555,16 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             })
             .pipe(Effect.orDie),
         );
+        return { auto, runs, complete };
+      });
+      /** An idle Auto chat whose first turn ran on this account, model and options. */
+      const startIdleAutoChat = Effect.fnUntraced(function* (
+        threadId: ThreadId,
+        shown: ModelSelection,
+      ) {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const { auto, runs, complete } = yield* createAutoChat(threadId, shown);
+        const account = (yield* readProviders).find((p) => p.instanceId === shown.instanceId)!;
         yield* orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make(`${threadId}:first`),
@@ -23520,13 +23588,13 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
           return yield* ingestor.ingestNormalized({
             providerSessionId: ProviderSessionId.make(`${threadId}:session`),
-            providerInstanceId: antigravityInstanceId,
+            providerInstanceId: acpRegistryInstanceId,
             threadId,
             event: {
               type: "thread_model_selection.updated",
-              driver: antigravityDriver,
+              driver: acpRegistryDriver,
               threadId,
-              instanceId: antigravityInstanceId,
+              instanceId: acpRegistryInstanceId,
               changes: [{ id: "mode", from: "yolo", to: "default" }],
             },
           });
@@ -23643,6 +23711,64 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           }),
       );
 
+      it.effect.each([
+        { picksAgain: "nowhere" },
+        { picksAgain: "in the chat" },
+        { picksAgain: "on the message" },
+      ])(
+        "starts the first Auto messages of a chat after an update held them, Auto picked again $picksAgain",
+        ({ picksAgain }) =>
+          Effect.gen(function* () {
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threadId = ThreadId.make(`auto-first-held:${picksAgain.replaceAll(" ", "-")}`);
+            const { auto, runs, complete } = yield* createAutoChat(threadId, claudeSelection);
+            const messageIds = ["first", "second"].map((name) =>
+              MessageId.make(`${threadId}:${name}`),
+            );
+            const drain = yield* UpdateDrain;
+            yield* Effect.gen(function* () {
+              yield* SubscriptionRef.set(drain, { holders: 1, peopleHolders: 1, admitting: 0 });
+              for (const messageId of messageIds) {
+                yield* sendToChat(threadId, {
+                  commandId: CommandId.make(`${messageId}:sent`),
+                  messageId,
+                  modelSelection: auto,
+                  dispatchMode: { type: "start_immediately" },
+                  ...byPerson,
+                });
+              }
+              if (picksAgain === "in the chat") {
+                yield* orchestrator.dispatch({
+                  type: "thread.model-selection.set",
+                  commandId: CommandId.make(`${threadId}:auto-again`),
+                  threadId,
+                  modelSelection: autoModeTarget({ selection: auto }),
+                });
+              }
+              if (picksAgain === "on the message") {
+                for (const run of yield* runs) {
+                  yield* orchestrator.dispatch({
+                    type: "queued-run.edit",
+                    commandId: CommandId.make(`${run.id}:auto-again`),
+                    threadId,
+                    runId: run.id,
+                    text: "edited",
+                    modelSelection: composerSelection(run.modelSelection),
+                  });
+                }
+              }
+            }).pipe(
+              Effect.ensuring(
+                SubscriptionRef.set(drain, { holders: 0, peopleHolders: 0, admitting: 0 }),
+              ),
+            );
+            for (const messageId of messageIds) {
+              yield* orchestrator.resumeQueuedRuns;
+              yield* complete(yield* assertStartedOn(threadId, messageId, claudeSelection));
+            }
+          }),
+      );
+
       it.effect("clears the options of an Auto chat only when the pick names none explicitly", () =>
         Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -23666,11 +23792,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       it.effect("gives an Auto message a new route after its agent left the saved mode", () =>
         Effect.gen(function* () {
           const threadId = ThreadId.make("auto-agent-left-mode");
-          antigravityHasRoom = true;
-          const { auto } = yield* startIdleAutoChat(threadId, {
-            ...antigravitySelection,
-            options: [...antigravitySelection.options!, { id: "mode", value: "yolo" }],
-          });
+          hasAcpRegistryAccount = true;
+          const { auto } = yield* startIdleAutoChat(threadId, acpRegistryInMode("yolo"));
           const reported = yield* reportLeftMode(threadId);
           assert.deepEqual(
             reported.map((stored) => stored.event.type),
@@ -23684,10 +23807,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             ...byPerson,
           });
           // A new decision for the same account and model, in the mode the agent chose.
-          yield* assertStartedOn(threadId, messageId, {
-            ...antigravitySelection,
-            options: [...antigravitySelection.options!, { id: "mode", value: "default" }],
-          });
+          yield* assertStartedOn(threadId, messageId, acpRegistryInMode("default"));
         }),
       );
 
