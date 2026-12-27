@@ -238,6 +238,12 @@ the current prompt and its attachments for later. Wait for uploads to finish fir
 With an empty composer, the same shortcut restores a single stash or opens the
 stash menu when there are several.
 
+While the agent waits for your answer to a question, the message box holds that
+answer, so nothing can be stashed and the shortcut opens the stash menu. A
+restored prompt goes into the answer, after what you already typed, and your
+unsent message stays as it was. A prompt with something an answer can't carry,
+such as terminal output, review comments or a machine, stays in the stash.
+
 The stash holds up to 100 prompts, and images take up most of its browser
 storage. When it is full, stashing leaves the composer as it is; restore or
 delete a stash to make room. Stashes are never discarded automatically.

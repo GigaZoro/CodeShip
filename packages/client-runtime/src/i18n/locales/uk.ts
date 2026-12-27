@@ -3256,6 +3256,7 @@ const catalog: MessageCatalog = {
   "Answer the agent's approval request first.":
     "Спочатку відповідайте на запит агента на схвалення.",
   "Answer the agent's question first.": "Спочатку відповідайте на запитання агента.",
+  "Answer the question before you stash": "Спершу дайте відповідь на запитання",
   "Answer the question to edit queued messages":
     "Дайте відповідь на запитання, щоб редагувати повідомлення в черзі",
   "Answer:": "Відповідь:",
@@ -9566,6 +9567,8 @@ const catalog: MessageCatalog = {
   "It opens in T3.CodeShip if you're connected to the machine it runs on.":
     "Він відкриється в T3.CodeShip, якщо ви підключені до комп’ютера, на якому він працює.",
   "It really helps T3.CodeShip grow.": "Це справді допомагає T3.CodeShip розвиватися.",
+  "It stays in the stash. Restore it after you answer the question.":
+    "Він залишився у відкладених. Відновіть його після відповіді на запитання.",
   "It stays on your T3 Connect account and keeps its host space. Deregister it in {accountPageLink} to free it.":
     "Він залишається у вашому обліковому записі T3 Connect і займає місце хоста. Скасуйте його реєстрацію в {accountPageLink}, щоб звільнити.",
   "It stays on your T3 Connect account and keeps its host space. Deregister it under T3 Account → T3 Connect to free it.":
@@ -11679,6 +11682,8 @@ const catalog: MessageCatalog = {
   "Nothing to sign in to on {machine}.": "На {machine} нічого входити.",
   "Nothing under these filters": "Нічого за цими фільтрами",
   "Nothing waits on you.": "Від вас нічого не потрібно.",
+  "Nothing was stashed. Your answer and your unsent message are unchanged.":
+    "Нічого не відкладено. Ваша відповідь і ненадіслане повідомлення не змінилися.",
   "Nothing was written on {machine}": "На {machine} нічого не записано",
   "Nothing yet.": "Поки що нічого.",
   "Notice details": "Деталі сповіщення",
@@ -14261,8 +14266,6 @@ const catalog: MessageCatalog = {
   "Restore stashed prompt: {prompt}": "Відновити відкладений запит: {prompt}",
   "Restore the settings on these pages to their defaults. Connections, accounts, your own lists and the rules for deleting data and settling or parking threads stay as they are.":
     "Поверніть параметрам на цих сторінках значення за замовчуванням. Підключення, облікові записи, ваші власні списки та правила видалення даних, завершення й паркування чатів не зміняться.",
-  "Restore this prompt after the agent's question is answered.":
-    "Відновіть цей запит після відповіді на запитання агента.",
   "Restore this prompt in the environment that received its files.":
     "Відновіть цей запит у середовищі, яке отримало його файли.",
   "Restored {count} threads.": {
@@ -16286,8 +16289,6 @@ const catalog: MessageCatalog = {
   "Stashed files belong to another environment": "Збережені файли належать іншому середовищу",
   "Stashed images did not attach": "Збережені зображення не додано",
   "Stashed images were not saved": "Збережені зображення не збережено",
-  "Stashed machines can't go in an answer":
-    "Комп’ютери з відкладеного не можна додати до відповіді",
   "Stashed prompt will not survive a reload": "Збережений запит не переживе перезавантаження",
   "Stashed prompts": "Відкладені запити",
   "Stashed prompts: {count}. Open stash.": "Відкладені запити: {count}. Відкрити.",
@@ -18510,6 +18511,7 @@ const catalog: MessageCatalog = {
     "Автоматичний режим вимкнено в налаштуваннях Claude цього проєкту.",
   "This prompt came from a link. Read it before you send.":
     "Цей запит прийшов із посилання. Прочитайте його перед надсиланням.",
+  "This prompt can't go in the answer": "Цей запит не можна додати до відповіді",
   "This prompt had hidden characters, it may be malicious":
     "У цьому запиті були приховані символи, він може бути шкідливим",
   "This prompt had hidden characters, it may be malicious. They were removed. Read it before you send.":

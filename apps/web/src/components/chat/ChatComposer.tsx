@@ -2734,8 +2734,17 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     readTerminalContexts: () => composerTerminalContextsRef.current,
     routeThreadRef,
     projectSelectionRequired,
-    pendingUserInputs,
-    activePendingProgress,
+    openAnswer:
+      pendingUserInputs.length === 0
+        ? null
+        : {
+            takesText:
+              activePendingProgress !== null &&
+              !isChoiceOnlyPendingQuestion &&
+              !activePendingIsResponding,
+            takesThreads: !isLiteralPendingAnswer,
+            takesAttachments: questionTakesSnapShots,
+          },
     prompt,
     composerMenuOpen,
     isComposerCollapsedMobile,
@@ -2746,7 +2755,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     isComposerDraftTargetOpen: (key) => composerDraftTargetKeyRef.current === key,
     composerEditorRef,
     isRevertingCheckpoint: () => isRevertingCheckpointRef.current,
-    pendingThreadImportsRef,
+    applyPromptReplacement,
+    addComposerImagesToDraft,
+    addComposerFilesToDraft,
+    countReservedAttachments,
     setComposerCursor,
     setComposerTrigger,
     importContextRecords,

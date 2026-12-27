@@ -29,6 +29,7 @@ import { expect, it, vi } from "vite-plus/test";
 import { cdp, page, userEvent } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
+import { openCommandPalette } from "~/commandPaletteBus";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
@@ -378,7 +379,7 @@ it("a machine chip stashed in one thread restores with its machine in another", 
   await userEvent.click(page.getByRole("button", { name: /^Stashed prompts/ }));
   await userEvent.click(page.getByRole("button", { name: /^Restore stashed prompt/ }));
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain("Stashed machines can't go in an answer"),
+    expect(document.body.textContent).toContain("This prompt can't go in the answer"),
   );
   expect(usePromptStashStore.getState().entries).toHaveLength(1);
 
@@ -445,10 +446,86 @@ it("a question that opens while a stashed file is checked keeps a machine stash"
   await answerAssetUrls();
 
   await vi.waitFor(() =>
-    expect(document.body.textContent).toContain("Stashed machines can't go in an answer"),
+    expect(document.body.textContent).toContain("This prompt can't go in the answer"),
   );
   expect(usePromptStashStore.getState().entries).toHaveLength(1);
   usePromptStashStore.getState().takeEntry("stash-late-question");
+});
+
+it("the stash works on the open answer and leaves the unsent message alone", async () => {
+  const asking = threadWithQuestion("thread-stash-answer", "Which file should change?");
+  const typed = {
+    ...asking,
+    items: asking.items.map((item) =>
+      item.type === "user_input_request"
+        ? {
+            ...item,
+            questions: item.questions.map((question) => ({ ...question, allowCustomAnswer: true })),
+          }
+        : item,
+    ),
+  };
+  using _environment = installFakeEnvironment([typed]);
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const target = scopeThreadRef(ENVIRONMENT_ID, asking.id);
+  const store = useComposerDraftStore.getState();
+  const image = new File([PNG], "shot.png", { type: "image/png" });
+  store.setPrompt(target, "Unsent message");
+  store.addImages(target, [
+    {
+      type: "image",
+      id: "unsent-image",
+      name: image.name,
+      mimeType: image.type,
+      sizeBytes: image.size,
+      previewUrl: URL.createObjectURL(image),
+      file: image,
+    },
+  ]);
+  const unsent = () => {
+    const draft = store.getComposerDraft(target);
+    return { prompt: draft?.prompt, images: draft?.images.map(({ id }) => id) };
+  };
+  const before = unsent();
+  usePromptStashStore.getState().stashEntry({
+    id: "stash-into-answer",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    prompt: "and its test",
+    attachments: [],
+    droppedImageNames: [],
+  });
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${asking.id}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  const editor = page.getByTestId("composer-editor");
+  await expect
+    .element(page.getByLabelText("Message input").getByText("Which file should change?"))
+    .toBeVisible();
+  await userEvent.click(editor);
+  await insertText("src/index.ts");
+  await expect.element(editor).toHaveTextContent("src/index.ts");
+
+  await act(() => openCommandPalette({ query: ">Stash prompt" }));
+  await userEvent.click(page.getByRole("option", { name: /^Stash prompt/ }));
+  await expect.element(page.getByText("Answer the question before you stash")).toBeVisible();
+  expect(usePromptStashStore.getState().entries).toHaveLength(1);
+  expect(unsent()).toEqual(before);
+
+  await userEvent.click(page.getByRole("button", { name: /^Stashed prompts/ }));
+  await userEvent.click(page.getByRole("button", { name: /^Restore stashed prompt/ }));
+  await vi.waitFor(() =>
+    expect(editor.element().textContent).toMatch(/src\/index\.ts\s*and its test/),
+  );
+  expect(usePromptStashStore.getState().entries).toEqual([]);
+  expect(unsent()).toEqual(before);
 });
 
 it("a new draft does not load its reserved thread before the server lists it", async () => {

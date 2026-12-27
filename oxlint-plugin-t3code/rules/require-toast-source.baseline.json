@@ -36,7 +36,7 @@
   "apps/web/src/components/chat/useComposerContextImport.ts": 1,
   "apps/web/src/components/chat/useComposerSelection.ts": 1,
   "apps/web/src/components/chat/useComposerSend.ts": 18,
-  "apps/web/src/components/chat/useComposerStash.ts": 14,
+  "apps/web/src/components/chat/useComposerStash.ts": 13,
   "apps/web/src/components/chat/useDraftEnvironmentRouting.ts": 4,
   "apps/web/src/components/chat/useForceStopThread.ts": 3,
   "apps/web/src/components/chat/useMultipleModelSend.ts": 2,

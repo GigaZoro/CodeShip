@@ -304,7 +304,6 @@ export function useComposerContextImport(input: {
   const importContextRecords = (
     records: ReadonlyArray<ComposerContextRecord>,
     sourceEnvironmentId: EnvironmentId | null,
-    threadDraftTarget = attachmentDraftTarget,
   ): ReadonlyMap<string, string> => {
     const rewritten = new Map<string, string>();
     const dependentAttachmentLocalIds = new Map<string, string>();
@@ -416,7 +415,7 @@ export function useComposerContextImport(input: {
           )
             break;
           // Threads reuse their destination record by identity, reminting only on an ID collision.
-          const threads = getComposerDraft(threadDraftTarget)?.threadContexts ?? [];
+          const threads = getComposerDraft(attachmentDraftTarget)?.threadContexts ?? [];
           const attached = threads.find(
             (thread) =>
               thread.environmentId === record.environmentId && thread.threadId === record.threadId,
@@ -426,7 +425,7 @@ export function useComposerContextImport(input: {
             (threads.some((thread) => thread.contextId === record.contextId)
               ? { ...record, contextId: toKindScopedComposerContextId("thread", randomUUID()) }
               : record);
-          addComposerDraftThreadContexts(threadDraftTarget, [imported], {
+          addComposerDraftThreadContexts(attachmentDraftTarget, [imported], {
             appendReference: false,
           });
           rewritten.set(record.contextId, imported.contextId);

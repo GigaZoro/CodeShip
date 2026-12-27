@@ -271,7 +271,7 @@ it.each(["same", "other-environment"] as const)(
     let importedId: string | undefined;
     await act(() => {
       importedId = importer
-        .importContextRecords([pasted], pasted.environmentId, target)
+        .importContextRecords([pasted], pasted.environmentId)
         .get(pasted.contextId);
     });
     const records = store.getComposerDraft(target)!.threadContexts;
@@ -282,7 +282,7 @@ it.each(["same", "other-environment"] as const)(
     expect(records).toHaveLength(otherEnvironment ? 2 : 1);
     expect(records[0]).toEqual(first);
     await act(() => {
-      const repeated = importer.importContextRecords([pasted], pasted.environmentId, target);
+      const repeated = importer.importContextRecords([pasted], pasted.environmentId);
       expect(repeated.get(pasted.contextId)).toBe(importedId);
     });
     expect(store.getComposerDraft(target)!.threadContexts).toEqual(records);
