@@ -1,11 +1,14 @@
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { resolveQuotaAwareAutoProfile } from "@t3tools/shared/serverSettings";
 import { assert, describe, it } from "@effect/vitest";
 
+import { compileClaudeModelSelection } from "../claudeModelOptions.ts";
 import { resolveProviderCatalog, type ModelManifestData } from "./ModelManifest.ts";
 import {
   BUNDLED_CLAUDE_MODEL_CATALOG,
   capClaudeCatalogEffort,
+  claudeReportedModels,
   type ClaudeModelCatalog,
   formatClaudeVersionUpgradeMessage,
   getClaudeCatalogModelCapabilities,
@@ -266,6 +269,107 @@ describe("Claude model catalog", () => {
       resolveClaudeModelsForVersion(catalog, "3.2.0").map((model) => model.slug),
       ["claude-synthetic-next", "claude-custom-tuned"],
     );
+  });
+
+  it.each([
+    "claude-opus-9-10",
+    "us.anthropic.claude-opus-9-10-20260101-v1:0[1m]",
+    "claude-opus-9-10@20260101",
+  ])("offers Auto the release Claude Code resolves opus to (%s)", (resolvedModel) => {
+    const previous = "claude-opus-9-9";
+    const latest = "claude-opus-9-10";
+    const instanceId = ProviderInstanceId.make("claudeAgent");
+    const base: ClaudeModelCatalog = {
+      models: [
+        {
+          model: {
+            slug: previous,
+            name: "Opus 9.9",
+            aliases: ["opus", "opus-9.9"],
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "effort",
+                  type: "select",
+                  label: "Reasoning",
+                  options: [{ id: "xhigh", label: "Extra High" }],
+                },
+              ],
+            },
+          },
+          runtime: {},
+          compatibility: {},
+        },
+      ],
+    };
+    const report = {
+      value: "opus",
+      resolvedModel,
+      displayName: "Opus 9.10",
+      description: "",
+      supportsEffort: true,
+      supportedEffortLevels: ["xhigh" as const],
+    };
+    const catalog = withClaudeCodeModelRoutes(base, [report, { ...report, value: "opus[1m]" }]);
+    const models = resolveClaudeModelsForVersion(catalog, "3.2.0");
+    assert.strictEqual(
+      resolveQuotaAwareAutoProfile({ driver: CLAUDE, instanceId, models })?.model,
+      latest,
+    );
+    assert.deepStrictEqual(
+      models.map((model) => model.slug),
+      [previous, latest],
+    );
+    assert.strictEqual(resolveClaudeModelSlug(catalog, "opus"), latest);
+    assert.strictEqual(resolveClaudeModelSlug(catalog, "opus-9.9"), previous);
+    const compiled = compileClaudeModelSelection({ instanceId, model: latest }, catalog);
+    assert.strictEqual(compiled.apiModelId, "opus");
+    assert.isUndefined(compiled.effort);
+    assert.strictEqual(
+      resolveClaudeCatalogApiModelId(catalog, { instanceId, model: previous }),
+      previous,
+    );
+    assert.strictEqual(resolveClaudeModelSlug(base, "opus"), previous);
+    assert.deepStrictEqual(
+      claudeReportedModels(catalog, [], [report, { ...report, value: resolvedModel }]),
+      [],
+    );
+  });
+
+  it("ignores custom, mismatched and malformed family aliases", () => {
+    const base = BUNDLED_CLAUDE_MODEL_CATALOG;
+    const report = { value: "opus", resolvedModel: "claude-opus-9-10" };
+    assert.strictEqual(withClaudeCodeModelRoutes(base, [report], ["opus"]), base);
+    assert.strictEqual(withClaudeCodeModelRoutes(base, [report], [report.resolvedModel]), base);
+    assert.strictEqual(
+      withClaudeCodeModelRoutes(base, [
+        { ...report, resolvedModel: "claude-sonnet-9-10" },
+        { ...report, resolvedModel: "claude-opus-9-10-extra" },
+        { ...report, value: "opus[invalid]" },
+      ]),
+      base,
+    );
+  });
+
+  it("cannot reintroduce a version-gated model through a dated backend ID", () => {
+    const gated = {
+      value: "us.anthropic.claude-opus-9-10-20260101-v1:0",
+      displayName: "Opus",
+      description: "",
+    };
+    const catalog: ClaudeModelCatalog = {
+      models: [
+        {
+          model: { slug: "claude-opus-9-10", name: "Opus", isCustom: false, capabilities: null },
+          compatibility: { minVersion: "3.2.0" },
+          runtime: {},
+        },
+      ],
+    };
+    const routed = withClaudeCodeModelRoutes(catalog, [gated]);
+    assert.deepStrictEqual(resolveClaudeModelsForVersion(routed, "3.1.0"), []);
+    assert.deepStrictEqual(claudeReportedModels(routed, [], [gated]), []);
   });
 
   // Rows Claude Code 2.1.310 reports from initialization for each configuration.

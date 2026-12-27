@@ -173,6 +173,33 @@ function stripClaudeContextWindowSuffix(value: string): string {
   return value.replace(/\[[^\]]*\]$/, "").trim();
 }
 
+type ReportedModel = Pick<ClaudeModelInfo, "value"> & Partial<ClaudeModelInfo>;
+
+function reportedModel(slug: string, info: ReportedModel): ServerProviderModel {
+  const efforts = info.supportsEffort ? (info.supportedEffortLevels ?? []) : [];
+  return {
+    slug,
+    name: info.displayName?.trim() || slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: efforts.length
+        ? [
+            {
+              id: "effort",
+              label: "Reasoning",
+              type: "select",
+              // `default` is not an effort, so choosing it sends none and Claude Code picks.
+              options: [
+                { id: "default", label: "Default", isDefault: true },
+                ...efforts.map((id) => ({ id, label: CLAUDE_EFFORT_LABELS[id] ?? id })),
+              ],
+            },
+          ]
+        : [],
+    },
+  };
+}
+
 export function claudeReportedModels(
   catalog: ClaudeModelCatalog,
   customModels: ReadonlyArray<CustomModelSetting>,
@@ -190,33 +217,15 @@ export function claudeReportedModels(
     const slug = info.value.trim();
     // `default` is Claude Code's pointer at its own default model, not a model.
     if (!slug || slug === "default") continue;
-    const ids = [slug, info.resolvedModel ?? ""]
-      .map((id) => stripClaudeContextWindowSuffix(id).toLowerCase())
-      .filter((id) => id.length > 0);
+    const ids = [slug, info.resolvedModel ?? ""].flatMap((raw) => {
+      const id = stripClaudeContextWindowSuffix(raw).toLowerCase();
+      if (!id) return [];
+      const release = claudeRelease(stripClaudeBackendDecoration(id));
+      return release ? [id, release.slug] : [id];
+    });
     if (ids.some((id) => known.has(id))) continue;
     for (const id of ids) known.add(id);
-    const efforts = info.supportsEffort ? (info.supportedEffortLevels ?? []) : [];
-    models.push({
-      slug,
-      name: info.displayName.trim() || slug,
-      isCustom: false,
-      capabilities: {
-        optionDescriptors: efforts.length
-          ? [
-              {
-                id: "effort",
-                label: "Reasoning",
-                type: "select",
-                // `default` is not an effort, so choosing it sends none and Claude Code picks.
-                options: [
-                  { id: "default", label: "Default", isDefault: true },
-                  ...efforts.map((id) => ({ id, label: CLAUDE_EFFORT_LABELS[id] ?? id })),
-                ],
-              },
-            ]
-          : [],
-      },
-    });
+    models.push(reportedModel(slug, info));
   }
   return models;
 }
@@ -244,6 +253,14 @@ function stripClaudeBackendDecoration(wireModel: string): string {
     .replace(/@[^@]*$/, "");
 }
 
+function claudeRelease(firstPartyModel: string) {
+  const slug = firstPartyModel.replace(/-\d{8}$/, "");
+  const family = /^claude-([a-z]+)-\d+(?:[.-]\d+)*$/.exec(slug)?.[1];
+  return family && CLAUDE_CODE_FAMILY_ALIASES.has(family)
+    ? { family, slug: slug.replaceAll(".", "-") }
+    : undefined;
+}
+
 /**
  * On Bedrock, Vertex and similar backends Claude Code does not accept the first-party slug: it
  * either sends it verbatim or, when `availableModels` excludes it, silently runs the default
@@ -252,25 +269,62 @@ function stripClaudeBackendDecoration(wireModel: string): string {
  */
 export function withClaudeCodeModelRoutes(
   catalog: ClaudeModelCatalog,
-  reportedModels: ReadonlyArray<Pick<ClaudeModelInfo, "value" | "resolvedModel">>,
+  reportedModels: ReadonlyArray<ReportedModel>,
+  customModels: ReadonlyArray<CustomModelSetting> = [],
 ): ClaudeModelCatalog {
+  if (!reportedModels.length) return catalog;
+  const custom = new Set(
+    readCustomModelEntries(customModels).map(({ slug }) =>
+      stripClaudeContextWindowSuffix(slug).toLowerCase(),
+    ),
+  );
   const apiModels = new Map<string, string>();
+  const releases = new Map<string, ClaudeCatalogModel>();
   for (const reported of reportedModels) {
-    if (reported.value === "default") continue;
+    const raw = reported.value.trim();
+    const value = stripClaudeContextWindowSuffix(raw);
+    if (!value || value === "default" || custom.has(value.toLowerCase())) continue;
     const wireModel = stripClaudeContextWindowSuffix(reported.resolvedModel ?? reported.value);
     const firstPartyModel = stripClaudeBackendDecoration(wireModel);
-    if (firstPartyModel === wireModel) continue;
-    const entry = resolveClaudeCatalogModel(catalog, firstPartyModel);
-    if (!entry || apiModels.has(entry.model.slug)) continue;
-    apiModels.set(entry.model.slug, stripClaudeContextWindowSuffix(reported.value));
+    const release = claudeRelease(firstPartyModel);
+    const entry =
+      resolveClaudeCatalogModel(catalog, firstPartyModel) ??
+      (release && resolveClaudeCatalogModel(catalog, release.slug));
+    if (entry) {
+      if (
+        firstPartyModel !== wireModel &&
+        !entry.model.isCustom &&
+        !apiModels.has(entry.model.slug)
+      ) {
+        apiModels.set(entry.model.slug, value);
+      }
+      continue;
+    }
+
+    // The CLI can advance a family alias before the manifest catches up. Keep versioned
+    // pins on their own entries and advertise only the capabilities the CLI actually reports.
+    if (release?.family !== value || custom.has(release.slug)) continue;
+    if (raw !== value && (raw !== `${value}[1m]` || releases.has(value))) continue;
+    releases.set(value, {
+      model: { ...reportedModel(release.slug, reported), aliases: [value] },
+      apiModel: raw,
+      runtime: { effortMap: { default: null } },
+      compatibility: {},
+    });
   }
-  if (apiModels.size === 0) return catalog;
-  return {
-    models: catalog.models.map((entry) => {
-      const apiModel = apiModels.get(entry.model.slug);
-      return apiModel ? { ...entry, apiModel } : entry;
-    }),
-  };
+  if (apiModels.size === 0 && releases.size === 0) return catalog;
+  const models = catalog.models.map((entry) => {
+    const { model } = entry;
+    const apiModel = apiModels.get(model.slug);
+    const aliases = model.aliases?.filter((alias) => !releases.has(alias));
+    if (!apiModel && aliases?.length === model.aliases?.length) return entry;
+    return {
+      ...entry,
+      ...(apiModel ? { apiModel } : {}),
+      model: { ...model, aliases },
+    };
+  });
+  return { models: [...models, ...releases.values()] };
 }
 
 export function resolveClaudeModelSlug(catalog: ClaudeModelCatalog, slugOrAlias: string): string {

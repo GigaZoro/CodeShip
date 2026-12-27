@@ -109,6 +109,7 @@ import {
   formatClaudeVersionUpgradeMessage,
   resolveClaudeModelsForVersion,
   resolveClaudeUpdateRequiredModels,
+  withClaudeCodeModelRoutes,
   withUltracodeToggle,
 } from "./ClaudeModelCatalog.ts";
 
@@ -957,12 +958,17 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
     probeResult && Result.isSuccess(probeResult) ? probeResult.success : undefined;
   const probeFailure =
     probeResult && Result.isFailure(probeResult) ? probeResult.failure : undefined;
-  const models = capClaudeCatalogEffort(
+  const liveCatalog = withClaudeCodeModelRoutes(
     modelCatalog,
+    capabilities?.models ?? [],
+    claudeSettings.customModels,
+  );
+  const models = capClaudeCatalogEffort(
+    liveCatalog,
     claudeProviderModels(
       [
-        ...resolveClaudeModelsForVersion(modelCatalog, parsedVersion),
-        ...claudeReportedModels(modelCatalog, claudeSettings.customModels, capabilities?.models),
+        ...resolveClaudeModelsForVersion(liveCatalog, parsedVersion),
+        ...claudeReportedModels(liveCatalog, claudeSettings.customModels, capabilities?.models),
       ],
       claudeSettings.customModels,
     ),
