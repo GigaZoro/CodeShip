@@ -1141,6 +1141,20 @@ function threadSelectionWithAuto(
   return keepAuto ? { ...pinned, quotaAwareAuto: true } : pinned;
 }
 
+/** Clients send an Auto pick without options. Picked again on the account and model Auto already
+ * uses, it changes nothing: the saved options, and the route that proves them, stay. An empty list
+ * clears them. */
+function selectionAfterPick(current: ModelSelection, pick: ModelSelection): ModelSelection {
+  return current.quotaAwareAuto === true &&
+    pick.quotaAwareAuto === true &&
+    pick.quotaBinding === undefined &&
+    pick.options === undefined &&
+    pick.instanceId === current.instanceId &&
+    pick.model === current.model
+    ? current
+    : pick;
+}
+
 function dispatchKeepsAuto(
   thread: Pick<OrchestrationV2AppThread, "modelSelection" | "autoRouteOwnerRunId">,
   command:
@@ -7263,7 +7277,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const dispatchThreadMutation = Effect.fn("orchestrationV2.dispatch.threadMutation")(function* (
-    command: Extract<
+    requested: Extract<
       OrchestrationV2ServerCommand,
       {
         readonly type:
@@ -7313,15 +7327,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       readonly cancelledRunId?: RunId;
     },
   ) {
-    const thread = yield* projectionStore.getThread(command.threadId).pipe(
+    const thread = yield* projectionStore.getThread(requested.threadId).pipe(
       Effect.mapError(
         (cause) =>
           new OrchestratorProjectionError({
-            threadId: command.threadId,
+            threadId: requested.threadId,
             cause,
           }),
       ),
     );
+    const command =
+      requested.type === "thread.model-selection.set" || requested.type === "provider.switch"
+        ? {
+            ...requested,
+            modelSelection: selectionAfterPick(
+              threadSelectionWithAuto(thread.modelSelection, threadIsAuto(thread)),
+              requested.modelSelection,
+            ),
+          }
+        : requested;
     if (thread.deletedAt !== null) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
@@ -18411,11 +18435,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: "A guest's message cannot be edited. Cancel it instead.",
       });
     }
+    const queuedSelection = queuedRunModelSelection(projection, queuedRun);
     const editedSelection =
       command.modelSelection === undefined
         ? undefined
-        : resolveStartedAutoSelection(projection, command.modelSelection);
-    const modelSelection = editedSelection ?? queuedRunModelSelection(projection, queuedRun);
+        : resolveStartedAutoSelection(
+            projection,
+            selectionAfterPick(
+              threadSelectionWithAuto(
+                queuedSelection,
+                queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage),
+              ),
+              command.modelSelection,
+            ),
+          );
+    const modelSelection = editedSelection ?? queuedSelection;
     yield* ensureGoalCommandSupported(
       command,
       { text: command.text, attachments: command.attachments ?? queuedMessage.attachments },

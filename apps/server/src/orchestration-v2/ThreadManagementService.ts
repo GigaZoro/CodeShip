@@ -1310,6 +1310,18 @@ const make = Effect.gen(function* () {
     return records.thread.reviewAssignment !== undefined;
   });
 
+  /** The account that did the work a run hands to a reviewer. The run the thread shows can be a
+   * message that is still queued for another account. */
+  const authorInstanceId = Effect.fn("ThreadManagementService.authorInstanceId")(function* (
+    thread: OrchestrationV2ThreadShell,
+    runId: RunId,
+  ) {
+    const { runs } = yield* orchestrator.getThreadRecords(thread.id, ["runs"], { runIds: [runId] });
+    return (
+      runs.find((run) => run.id === runId)?.providerInstanceId ?? thread.modelSelection.instanceId
+    );
+  });
+
   const readRoutingConstraints = Effect.fn("ThreadManagementService.readRoutingConstraints")(
     function* (commandId: CommandId, threadId: ThreadId, runId?: RunId) {
       if (Option.isNone(accountRouting)) return yield* routingUnavailable(commandId);
@@ -1632,6 +1644,10 @@ const make = Effect.gen(function* () {
       const runtimeMode =
         command.type === "delegated_task.request" ? command.runtimeMode : thread.runtimeMode;
       const binding = selection.quotaAwareAuto ? selection.quotaBinding : undefined;
+      const reviewOfInstanceId =
+        command.type === "delegated_task.request" && command.role === "review"
+          ? yield* authorInstanceId(thread, command.parentRunId)
+          : undefined;
       const destination: AutoQuotaRouting.QuotaDestinationRequest = {
         requestId: command.commandId,
         requestedAtMs,
@@ -1654,12 +1670,7 @@ const make = Effect.gen(function* () {
           ? {}
           : {
               ...(command.role === undefined ? {} : { role: command.role }),
-              ...(command.role === "review"
-                ? {
-                    reviewOfInstanceId: (thread.latestRunModelSelection ?? thread.modelSelection)
-                      .instanceId,
-                  }
-                : {}),
+              ...(reviewOfInstanceId === undefined ? {} : { reviewOfInstanceId }),
               ...(command.workflowParticipation === undefined
                 ? {}
                 : {

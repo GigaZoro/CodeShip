@@ -1169,6 +1169,58 @@ it.effect.each([{ scheduled: false }, { scheduled: true }])(
   },
 );
 
+it.effect("a review looks for another provider than the one its parent run used (AB#20440)", () => {
+  const dispatched: Array<OrchestrationV2ServerCommand> = [];
+  const reviewed: Array<ProviderInstanceId | undefined> = [];
+  const author = ProviderInstanceId.make("codex_work");
+  const parentRunId = RunId.make("run:thread-management:author");
+  // A person's message queued for another provider already set what the thread picks and shows.
+  const queued = { instanceId: ProviderInstanceId.make("claude_max"), model: "claude-opus-5-6" };
+  const layer = layerDispatchChokepointTest(
+    ServerSettings.layerTest({
+      providerInstances: {
+        [author]: { driver: "codex", enabled: true },
+        [queued.instanceId]: { driver: "claudeAgent", enabled: true },
+      },
+    }),
+    {
+      started: true,
+      activeRunId: parentRunId,
+      runs: () => [{ id: parentRunId, ordinal: 1, providerInstanceId: author }],
+      modelSelection: queued,
+      latestRunModelSelection: queued,
+      accountRouting: Layer.mock(AccountRouting.AccountRouting)({}),
+      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+        withAdmission: (effect) => effect,
+        select: ({ reviewOfInstanceId }) => {
+          reviewed.push(reviewOfInstanceId);
+          return Effect.fail(new AutoQuotaRouting.QuotaRouteUnavailable({ message: "stop here" }));
+        },
+      }),
+    },
+  )(dispatched);
+  return Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* Effect.flip(
+      threads.dispatch({
+        type: "delegated_task.request",
+        createdBy: "agent",
+        creationSource: "mcp",
+        commandId: CommandId.make("command:review-of-author"),
+        parentThreadId: ThreadId.make("thread:thread-management:chokepoint"),
+        parentRunId,
+        parentNodeId: NodeId.make("node:review-of-author"),
+        task: "Review the diff.",
+        role: "review",
+        modelSelection: { ...queued, quotaAwareAuto: true },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      }),
+    );
+    expect(reviewed).toEqual([author]);
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect.each([
   { name: "offers a task's saved fallbacks to routing for a chat that already ran", started: true },
   { name: "leaves a task's first run in a new chat to the launch check", started: false },

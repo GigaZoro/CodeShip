@@ -1005,6 +1005,30 @@ it("offers each restored draft when sends fail in two closed chats (AB#20442)", 
   await vi.waitFor(() => expect(openDrafts.elements()).toHaveLength(2));
 });
 
+it("keeps the reason of every send that fails after leaving the same chat (AB#20442)", async () => {
+  const thread = threadWithHistory("away-twice", 1);
+  using _environment = holdMessageDispatch(thread);
+  await using app = await openSendTest(thread.id);
+  const notices = page.getByRole("region", { name: "Notifications" });
+  for (const [index, reason] of ["First reason", "Second reason"].entries()) {
+    await act(() =>
+      app.router.navigate({
+        to: "/$environmentId/$threadId",
+        params: { environmentId: ENVIRONMENT_ID, threadId: thread.id },
+      }),
+    );
+    await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+    await userEvent.click(page.getByTestId("composer-editor"));
+    await userEvent.keyboard(`Message ${index}{Enter}`);
+    await vi.waitFor(() => expect(sentMessages()).toHaveLength(index + 1));
+    await act(() => app.router.navigate({ to: "/settings/general" }));
+    await rejectPendingCommand(reason);
+    await expect.element(notices.getByText(new RegExp(reason))).toBeVisible();
+  }
+
+  await expect.element(notices.getByText(/First reason/)).toBeVisible();
+});
+
 it("keeps every failed message copyable when sends fail one after another (AB#20442)", async () => {
   const thread = threadWithHistory("two-failed-sends", 1);
   using _environment = holdMessageDispatch(thread);

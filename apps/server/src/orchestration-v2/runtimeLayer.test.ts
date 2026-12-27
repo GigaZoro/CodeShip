@@ -67,6 +67,7 @@ import {
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { autoModeTarget } from "@t3tools/shared/serverSettings";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -402,6 +403,18 @@ const claudeProviderInstance = {
   },
 } satisfies ProviderInstance;
 
+const claudeAlternateInstanceId = ProviderInstanceId.make("claude_alternate");
+const claudeAlternateProviderInstance = {
+  ...claudeProviderInstance,
+  instanceId: claudeAlternateInstanceId,
+  continuationIdentity: { driverKind: claudeDriver, continuationKey: "claude:test:alternate" },
+  displayName: "Claude alternate test",
+  orchestrationAdapter: {
+    ...claudeProviderInstance.orchestrationAdapter,
+    instanceId: claudeAlternateInstanceId,
+  },
+} satisfies ProviderInstance;
+
 const antigravityInstanceId = ProviderInstanceId.make("antigravity_test");
 const antigravityDriver = ProviderDriverKind.make("antigravity");
 const antigravityProviderInstance = {
@@ -431,6 +444,7 @@ const layerTestProviderInstanceRegistry = Layer.merge(
           providerInstance,
           alternateProviderInstance,
           claudeProviderInstance,
+          claudeAlternateProviderInstance,
           antigravityProviderInstance,
         ].find((instance) => instanceId === instance.instanceId),
       ),
@@ -438,6 +452,7 @@ const layerTestProviderInstanceRegistry = Layer.merge(
       providerInstance,
       alternateProviderInstance,
       claudeProviderInstance,
+      claudeAlternateProviderInstance,
       antigravityProviderInstance,
     ]),
     listUnavailable: Effect.succeed([]),
@@ -22805,129 +22820,94 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
   const claudeModel = "claude-opus-5-5";
   const claudeSelection: ModelSelection = { instanceId: claudeInstanceId, model: claudeModel };
   const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
-  const makeProviders = (
-    now: DateTime.Utc,
-    codexFree: boolean,
-    codexAlternateFree: boolean,
-    claudeFree: boolean,
-    codexPaysPerUse: boolean,
-  ): ServerProvider[] => {
-    const farReset = DateTime.formatIso(DateTime.add(now, { days: 5 }));
-    return [
-      {
-        instanceId: modelSelection.instanceId,
-        driver,
-        enabled: true,
-        installed: true,
-        version: null,
-        status: "ready",
-        ...(codexPaysPerUse
-          ? { billingKind: "payPerUse", auth: { status: "authenticated", type: "apiKey" } }
-          : { auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" } }),
-        checkedAt: DateTime.formatIso(now),
-        models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
-        usageLimits: {
-          checkedAt: DateTime.formatIso(now),
-          windows: [
-            {
-              id: "weekly",
-              kind: "weekly",
-              label: "Weekly",
-              usedPercent: codexFree ? 10 : 100,
-              resetsAt: farReset,
-            },
-          ],
-        },
-        slashCommands: [],
-        skills: [],
-      },
-      {
-        instanceId: alternateInstanceId,
-        driver,
-        enabled: true,
-        installed: true,
-        version: null,
-        status: "ready",
-        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
-        checkedAt: DateTime.formatIso(now),
-        models: [{ slug: modelSelection.model, name: "GPT", isCustom: false, capabilities: null }],
-        usageLimits: {
-          checkedAt: DateTime.formatIso(now),
-          windows: [
-            {
-              id: "weekly",
-              kind: "weekly",
-              label: "Weekly",
-              usedPercent: codexAlternateFree ? 10 : 100,
-              resetsAt: farReset,
-            },
-          ],
-        },
-        slashCommands: [],
-        skills: [],
-      },
-      {
-        instanceId: claudeInstanceId,
-        driver: claudeDriver,
-        enabled: true,
-        installed: true,
-        version: null,
-        status: "ready",
-        auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" },
-        checkedAt: DateTime.formatIso(now),
-        models: [
-          {
-            slug: claudeModel,
-            name: "Claude Opus 5.5",
-            isCustom: false,
-            capabilities: null,
-          },
-        ],
-        usageLimits: {
-          checkedAt: DateTime.formatIso(now),
-          windows: [
-            {
-              id: "weekly",
-              kind: "weekly",
-              label: "Weekly",
-              usedPercent: claudeFree ? 18 : 100,
-              resetsAt: farReset,
-            },
-          ],
-        },
-        slashCommands: [],
-        skills: [],
-      },
-    ];
+  const claudeAlternateSelection: ModelSelection = {
+    instanceId: claudeAlternateInstanceId,
+    model: claudeModel,
+    options: [{ id: "effort", value: "high" }],
+  };
+  const antigravitySelection: ModelSelection = {
+    instanceId: antigravityInstanceId,
+    model: "gemini-4-neon",
   };
   let codexHasRoom: boolean;
   let codexAlternateHasRoom: boolean;
   let claudeHasRoom: boolean;
+  let claudeAlternateHasRoom: boolean;
+  let antigravityHasRoom: boolean;
   let codexPaysPerUse: boolean;
+  const readProviders = Effect.map(DateTime.now, (now) => {
+    const checkedAt = DateTime.formatIso(now);
+    const account = (
+      { instanceId, model }: ModelSelection,
+      accountDriver: ProviderDriverKind,
+      hasRoom: boolean,
+      paysPerUse = false,
+    ): ServerProvider => ({
+      instanceId,
+      driver: accountDriver,
+      enabled: true,
+      installed: true,
+      version: null,
+      status: "ready",
+      ...(paysPerUse
+        ? { billingKind: "payPerUse", auth: { status: "authenticated", type: "apiKey" } }
+        : { auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" } }),
+      checkedAt,
+      models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+      usageLimits: {
+        checkedAt,
+        windows: [
+          {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: hasRoom ? 10 : 100,
+            resetsAt: DateTime.formatIso(DateTime.add(now, { days: 5 })),
+          },
+        ],
+      },
+      slashCommands: [],
+      skills: [],
+    });
+    return [
+      account(modelSelection, driver, codexHasRoom, codexPaysPerUse),
+      account(
+        { ...modelSelection, instanceId: alternateInstanceId },
+        driver,
+        codexAlternateHasRoom,
+      ),
+      account(claudeSelection, claudeDriver, claudeHasRoom),
+      account(claudeAlternateSelection, claudeDriver, claudeAlternateHasRoom),
+      account(antigravitySelection, antigravityDriver, antigravityHasRoom),
+    ];
+  });
   // Accounts whose workspace funding the registry has a recent reading for.
   let fundingRead: boolean;
   const fundingProbes: Array<ProviderInstanceId> = [];
+  const accountSettings = {
+    failoverLimitedThreads: true,
+    autoResumeLimitedThreads: true,
+    providerInstanceFailoverOrder: [
+      modelSelection.instanceId,
+      alternateInstanceId,
+      claudeInstanceId,
+      claudeAlternateInstanceId,
+      antigravityInstanceId,
+    ],
+    providerInstances: {
+      [modelSelection.instanceId]: { driver, enabled: true },
+      [alternateInstanceId]: { driver, enabled: true },
+      [claudeInstanceId]: { driver: claudeDriver, enabled: true },
+      [claudeAlternateInstanceId]: { driver: claudeDriver, enabled: true },
+      [antigravityInstanceId]: { driver: antigravityDriver, enabled: true },
+    },
+  };
   const routingLayer = accountRoutingLayer.pipe(
     Layer.provide(
       Layer.mergeAll(
-        ServerSettings.layerTest({
-          failoverLimitedThreads: true,
-          autoResumeLimitedThreads: true,
-          providerInstanceFailoverOrder: [
-            modelSelection.instanceId,
-            alternateInstanceId,
-            claudeInstanceId,
-          ],
-          providerInstances: {
-            [modelSelection.instanceId]: { driver, enabled: true },
-            [alternateInstanceId]: { driver, enabled: true },
-            [claudeInstanceId]: { driver: claudeDriver, enabled: true },
-          },
-        }).pipe(Layer.orDie),
+        ServerSettings.layerTest(accountSettings).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
-          getProviders: Effect.map(DateTime.now, (now) =>
-            makeProviders(now, codexHasRoom, codexAlternateHasRoom, claudeHasRoom, codexPaysPerUse),
-          ),
+          getProviders: readProviders,
           observedWorkspaceFunding: () => Effect.sync(() => (fundingRead ? "included" : "unknown")),
           fundingForWorkspace: ({ provider }) =>
             Effect.sync(() => {
@@ -22967,6 +22947,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         codexHasRoom = false;
         codexAlternateHasRoom = false;
         claudeHasRoom = true;
+        claudeAlternateHasRoom = false;
+        antigravityHasRoom = false;
         codexPaysPerUse = false;
         fundingRead = true;
       });
@@ -23224,17 +23206,31 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               routingLayer,
               Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
                 withAdmission: (effect) => effect,
-                select: ({ requiredOptions }) =>
-                  Effect.sync(() => ({
-                    ...autoDecision,
-                    ...(claudeHasRoom ? { driver: claudeDriver } : {}),
-                    selection: {
-                      ...(claudeHasRoom
-                        ? claudeSelection
-                        : { ...modelSelection, instanceId: alternateInstanceId }),
-                      ...(requiredOptions && { options: requiredOptions }),
-                    },
-                  })),
+                select: ({ accepts, requiredOptions }) =>
+                  Effect.gen(function* () {
+                    const open = (yield* readProviders).filter(
+                      ({ usageLimits }) => usageLimits!.windows[0]!.usedPercent < 100,
+                    );
+                    for (const selection of [
+                      claudeSelection,
+                      claudeAlternateSelection,
+                      { ...modelSelection, instanceId: alternateInstanceId },
+                      modelSelection,
+                      antigravitySelection,
+                    ]) {
+                      const provider = open.find((p) => p.instanceId === selection.instanceId);
+                      const route = {
+                        ...selection,
+                        ...(requiredOptions && { options: requiredOptions }),
+                      };
+                      if (provider && accepts(provider, route)) {
+                        return { ...autoDecision, driver: provider.driver, selection: route };
+                      }
+                    }
+                    return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
+                      message: "No account with room is accepted.",
+                    });
+                  }),
               }),
             ]),
           ),
@@ -23396,20 +23392,16 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       );
 
       const byPerson = { createdBy: "user", creationSource: "web" } as const;
-      /** An idle Auto chat whose first turn ran on the first account with these options. */
+      /** An idle Auto chat whose first turn ran on this account, model and options. */
       const startIdleAutoChat = Effect.fnUntraced(function* (
         threadId: ThreadId,
-        options: NonNullable<ModelSelection["options"]>,
+        shown: ModelSelection,
       ) {
-        codexHasRoom = true;
-        codexAlternateHasRoom = true;
-        claudeHasRoom = false;
         recordedLimits.clear();
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
         const settings = yield* ServerSettings.ServerSettingsService;
         const projectId = ProjectId.make(`${threadId}:project`);
-        const shown: ModelSelection = { ...modelSelection, options };
         const auto = { ...shown, quotaAwareAuto: true };
         const now = yield* DateTime.now;
         const runs = orchestrator
@@ -23429,20 +23421,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               },
             ],
           });
-        yield* settings.updateSettings({
-          failoverLimitedThreads: true,
-          autoResumeLimitedThreads: true,
-          providerInstanceFailoverOrder: [
-            modelSelection.instanceId,
-            alternateInstanceId,
-            claudeInstanceId,
-          ],
-          providerInstances: {
-            [modelSelection.instanceId]: { driver, enabled: true },
-            [alternateInstanceId]: { driver, enabled: true },
-            [claudeInstanceId]: { driver: claudeDriver, enabled: true },
-          },
-        });
+        yield* settings.updateSettings(accountSettings);
         yield* seedProject({
           projectId,
           title: "Checkout",
@@ -23489,20 +23468,20 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         yield* complete(firstRun);
         return { auto, runs, complete, firstRun };
       });
-      /** What an agent that leaves plan mode by itself reports when its turn ends. */
-      const reportLeftPlanMode = Effect.fnUntraced(
-        function* (threadId: ThreadId, instanceId: ProviderInstanceId) {
+      /** What an agent on the ACP adapter reports at the end of a turn in which it left its mode. */
+      const reportLeftMode = Effect.fnUntraced(
+        function* (threadId: ThreadId) {
           const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
           return yield* ingestor.ingestNormalized({
             providerSessionId: ProviderSessionId.make(`${threadId}:session`),
-            providerInstanceId: instanceId,
+            providerInstanceId: antigravityInstanceId,
             threadId,
             event: {
               type: "thread_model_selection.updated",
-              driver,
+              driver: antigravityDriver,
               threadId,
-              instanceId,
-              changes: [{ id: "mode", from: "plan", to: "default" }],
+              instanceId: antigravityInstanceId,
+              changes: [{ id: "mode", from: "yolo", to: "default" }],
             },
           });
         },
@@ -23537,21 +23516,25 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       it.effect.each([
         { sent: "while it runs", running: true },
         { sent: "while it runs and the first account stays full", running: true, staysFull: true },
+        { sent: "while it runs, before Auto is picked again", running: true, picksAgain: "chat" },
+        { sent: "while it runs, then edited with Auto", running: true, picksAgain: "message" },
         { sent: "after it ends" },
         { sent: "after it ends and the first account stays full", staysFull: true },
         { sent: "after its account ran out", runsOut: true },
       ])(
         "starts the Auto messages after a silent /compact that switched accounts, sent $sent (AB#20440)",
-        ({ sent, running = false, staysFull = false, runsOut = false }) =>
+        ({ sent, running = false, staysFull = false, runsOut = false, picksAgain }) =>
           Effect.gen(function* () {
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const threadId = ThreadId.make(`silent-compact-owner:${sent.replaceAll(" ", "-")}`);
-            const { auto, runs, complete, firstRun } = yield* startIdleAutoChat(threadId, [
-              { id: "reasoningEffort", value: "xhigh" },
-            ]);
+            const { auto, runs, complete, firstRun } = yield* startIdleAutoChat(threadId, {
+              ...claudeSelection,
+              options: [{ id: "effort", value: "xhigh" }],
+            });
 
             // The first account has no room when the composer compacts the idle chat.
-            codexHasRoom = false;
+            claudeHasRoom = false;
+            claudeAlternateHasRoom = true;
             yield* sendToChat(threadId, {
               commandId: CommandId.make(`${threadId}:compact`),
               messageId: MessageId.make(`${threadId}:compact`),
@@ -23562,18 +23545,16 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               ...byPerson,
             });
             const compaction = (yield* runs)[1]!;
-            assert.equal(compaction.providerInstanceId, alternateInstanceId);
+            assert.deepEqual(compaction.modelSelection, claudeAlternateSelection);
             if (!running) yield* complete(compaction);
             const { thread } = yield* orchestrator.getThreadProjection(threadId);
             assert.equal(thread.autoRouteOwnerRunId, compaction.id);
             assert.equal((yield* orchestrator.getThreadShell(threadId))?.latestRunId, firstRun.id);
 
-            codexHasRoom = !runsOut && !staysFull;
-            codexAlternateHasRoom = !runsOut;
-            claudeHasRoom = runsOut;
-            const expected: ModelSelection = runsOut
-              ? claudeSelection
-              : { ...modelSelection, instanceId: alternateInstanceId };
+            claudeHasRoom = !runsOut && !staysFull;
+            claudeAlternateHasRoom = !runsOut;
+            codexHasRoom = runsOut;
+            const expected = runsOut ? modelSelection : claudeAlternateSelection;
             const messageIds = ["next", "last"].map((name) =>
               MessageId.make(`${threadId}:${name}`),
             );
@@ -23588,26 +23569,63 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               });
             if (running) {
               yield* Effect.forEach(messageIds, send, { discard: true });
+              const again = {
+                commandId: CommandId.make(`${threadId}:auto-again`),
+                threadId,
+                modelSelection: autoModeTarget({ selection: thread.modelSelection }),
+              };
+              if (picksAgain === "chat") {
+                yield* orchestrator.dispatch({ type: "thread.model-selection.set", ...again });
+              } else if (picksAgain === "message") {
+                yield* orchestrator.dispatch({
+                  type: "queued-run.edit",
+                  runId: (yield* runs).find((run) => run.userMessageId === messageIds[0])!.id,
+                  text: "edited",
+                  ...again,
+                });
+              }
               yield* complete(compaction);
             }
             for (const messageId of messageIds) {
               if (running) yield* orchestrator.resumeQueuedRuns;
               else yield* send(messageId);
-              const run = yield* assertStartedOn(threadId, messageId, expected);
-              // Auto saves no mode for a chat like this, so an agent's own change adds nothing.
-              assert.deepEqual(yield* reportLeftPlanMode(threadId, run.providerInstanceId), []);
-              yield* complete(run);
+              yield* complete(yield* assertStartedOn(threadId, messageId, expected));
             }
           }),
+      );
+
+      it.effect("clears the options of an Auto chat only when the pick names none explicitly", () =>
+        Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const threadId = ThreadId.make("auto-pick-clears-options");
+          const { auto } = yield* startIdleAutoChat(threadId, {
+            ...claudeSelection,
+            options: [{ id: "effort", value: "xhigh" }],
+          });
+          const pick = Effect.fnUntraced(function* (name: string, selection: ModelSelection) {
+            yield* orchestrator.dispatch({
+              type: "thread.model-selection.set",
+              commandId: CommandId.make(`${threadId}:${name}`),
+              threadId,
+              modelSelection: selection,
+            });
+            return (yield* orchestrator.getThreadProjection(threadId)).thread.modelSelection;
+          });
+          const again = autoModeTarget({ selection: auto });
+          assert.deepEqual((yield* pick("again", again)).options, auto.options);
+          assert.deepEqual((yield* pick("clear", { ...again, options: [] })).options ?? [], []);
+        }),
       );
 
       it.effect("gives an Auto message a new route after its agent left the saved mode", () =>
         Effect.gen(function* () {
           const threadId = ThreadId.make("auto-agent-left-mode");
-          const { auto, firstRun } = yield* startIdleAutoChat(threadId, [
-            { id: "mode", value: "plan" },
-          ]);
-          const reported = yield* reportLeftPlanMode(threadId, firstRun.providerInstanceId);
+          antigravityHasRoom = true;
+          const { auto } = yield* startIdleAutoChat(threadId, {
+            ...antigravitySelection,
+            options: [{ id: "mode", value: "yolo" }],
+          });
+          const reported = yield* reportLeftMode(threadId);
           assert.deepEqual(
             reported.map((stored) => stored.event.type),
             ["thread.model-selection-updated"],
@@ -23619,10 +23637,9 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             dispatchMode: { type: "start_immediately" },
             ...byPerson,
           });
-          // The stubbed router's pick: a new decision, for the mode the agent chose.
+          // A new decision for the same account and model, in the mode the agent chose.
           yield* assertStartedOn(threadId, messageId, {
-            ...modelSelection,
-            instanceId: alternateInstanceId,
+            ...antigravitySelection,
             options: [{ id: "mode", value: "default" }],
           });
         }),

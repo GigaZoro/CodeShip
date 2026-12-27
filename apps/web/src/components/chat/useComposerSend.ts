@@ -1723,6 +1723,8 @@ export function useComposerSend(input: ComposerSendInput) {
         ? null
         : (thrownErrorMessage(squashAtomCommandFailure(failure), t) ??
           t(msg("Failed to send message.")));
+      // Same-titled notices of a chat merge, which would drop an earlier message's reason.
+      const noticeId = `message-not-sent:${messageIdForSend}`;
       const threadClosed = currentRouteThreadKeyRef.current !== routeThreadKey;
       const closedThreadTitle = threadClosed && !draftId ? threadDisplayTitle(activeThread) : null;
       const draftClosed = Boolean(draftId) && (threadClosed || backgroundDraftOpened);
@@ -1750,8 +1752,7 @@ export function useComposerSend(input: ComposerSendInput) {
         // An image-only message has nothing to copy, but its failure still needs a notice.
         toastManager.add(
           stackedThreadToast({
-            // Same-titled notices without an action merge, which would drop an earlier reason.
-            id: `message-not-sent:${messageIdForSend}`,
+            id: noticeId,
             type: "error",
             title: failureTitle,
             description: sendFailureDescription({
@@ -1805,6 +1806,7 @@ export function useComposerSend(input: ComposerSendInput) {
         } else if (!draftId) {
           toastManager.add(
             stackedThreadToast({
+              id: noticeId,
               type: "error",
               title: failureTitle,
               data: { source: "user-action", noticeThreadKey: routeThreadKey },
@@ -1819,6 +1821,7 @@ export function useComposerSend(input: ComposerSendInput) {
         if (draftClosed && !keptNewDraft) {
           toastManager.add(
             stackedThreadToast({
+              id: noticeId,
               type: "error",
               title:
                 submissionIntent === "background"
