@@ -1786,8 +1786,9 @@ describe("upstream sync suites (AB#18874)", () => {
         "package.json": JSON.stringify({
           name: "suites-large-fixture",
           private: true,
-          scripts: { "check:changed": 'node -e ""' },
+          scripts: { "check:changed": "node check-stub.mjs" },
         }),
+        "check-stub.mjs": "process.exitCode = 0;\n",
         "apps/pkg/package.json": JSON.stringify({
           name: "@t3tools/pkg",
           scripts: { test: "vp test run" },

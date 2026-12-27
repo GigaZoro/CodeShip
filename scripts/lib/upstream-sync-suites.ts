@@ -461,6 +461,8 @@ export async function discoverPackageConfiguredTests(
       const context = await createVitest("test", {
         ...options,
         watch: false,
+        // Discovery only globs specs; keep Vitest from writing node_modules/.vitest-cache into the checkout.
+        fsModuleCache: false,
       });
       try {
         const specs = await context.globTestSpecifications();
