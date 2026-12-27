@@ -6,7 +6,7 @@ import {
   PersistedComposerFileAttachment,
   PersistedComposerImageAttachment,
 } from "./composerDraftStore";
-import { createMemoryStorage, type StateStorage } from "./lib/storage";
+import { browserStorage, createTabSharedStorage } from "./lib/tabSharedStorage";
 
 export const PROMPT_STASH_STORAGE_KEY = "t3code:prompt-stash:v2";
 const LEGACY_PROMPT_STASH_STORAGE_KEY = "t3code:prompt-stash:v1";
@@ -33,7 +33,6 @@ export type PromptStashEntry = typeof StashEntrySchema.Type;
 const PersistedPromptStashState = Schema.Struct({
   entries: Schema.Array(StashEntrySchema),
 });
-type PersistedPromptStashState = typeof PersistedPromptStashState.Type;
 
 const decodePersistedPromptStashState = Schema.decodeUnknownSync(PersistedPromptStashState);
 
@@ -73,17 +72,11 @@ export function partitionStashAttachments(
   return { kept, droppedNames };
 }
 
-// Accessing localStorage itself can throw SecurityError before get/set.
-function resolveBaseStorage(): { storage: StateStorage; durable: boolean } {
-  try {
-    if (typeof localStorage !== "undefined") {
-      return { storage: localStorage, durable: true };
-    }
-  } catch {}
-  return { storage: createMemoryStorage(), durable: false };
-}
-
-const { storage: baseStashStorage, durable: storageIsDurable } = resolveBaseStorage();
+const stashStorage = createTabSharedStorage({
+  key: PROMPT_STASH_STORAGE_KEY,
+  version: PROMPT_STASH_STORAGE_VERSION,
+  restore: decodePersistedPromptStashState,
+});
 
 const unpersistedFinalizedEntryIds = new Set<string>();
 
@@ -92,37 +85,13 @@ function persistEntries(entries: ReadonlyArray<PromptStashEntry>): {
   written: boolean;
   durable: boolean;
 } {
-  try {
-    baseStashStorage.setItem(
-      PROMPT_STASH_STORAGE_KEY,
-      JSON.stringify({
-        version: PROMPT_STASH_STORAGE_VERSION,
-        state: { entries },
-      }),
-    );
-    unpersistedFinalizedEntryIds.clear();
-    return { written: true, durable: storageIsDurable };
-  } catch (error) {
-    console.error("[PROMPT-STASH] Could not persist stash (storage quota?).", error);
-    return { written: false, durable: false };
-  }
-}
-
-function readStoredEntries(): ReadonlyArray<PromptStashEntry> | null {
-  try {
-    const raw = baseStashStorage.getItem(PROMPT_STASH_STORAGE_KEY);
-    if (typeof raw !== "string" || raw.length === 0) return null;
-    const parsed: unknown = JSON.parse(raw);
-    const state = (parsed as { state?: unknown } | null)?.state;
-    if (!state) return null;
-    return decodePersistedPromptStashState(state).entries;
-  } catch {
-    return null;
-  }
+  const result = stashStorage.write({ entries });
+  if (result.written) unpersistedFinalizedEntryIds.clear();
+  return result;
 }
 
 function readPersistedEntries(): ReadonlyArray<PromptStashEntry> | null {
-  return readStoredEntries()?.map(clearOrphanedPendingImages) ?? null;
+  return stashStorage.read()?.entries.map(clearOrphanedPendingImages) ?? null;
 }
 
 /**
@@ -130,7 +99,7 @@ function readPersistedEntries(): ReadonlyArray<PromptStashEntry> | null {
  * Local encoding and failed finalize writes retain ownership while the stored entry exists.
  */
 function latestEntries(memory: ReadonlyArray<PromptStashEntry>): ReadonlyArray<PromptStashEntry> {
-  const stored = readStoredEntries();
+  const stored = stashStorage.read()?.entries;
   if (!stored) return memory;
   const storedIds = new Set(stored.map((entry) => entry.id));
   for (const id of unpersistedFinalizedEntryIds) {
@@ -223,7 +192,7 @@ export const usePromptStashStore = create<PromptStashStoreState>()((set, get) =>
 
 {
   try {
-    baseStashStorage.removeItem(LEGACY_PROMPT_STASH_STORAGE_KEY);
+    browserStorage.removeItem(LEGACY_PROMPT_STASH_STORAGE_KEY);
   } catch {}
   const persisted = readPersistedEntries();
   if (persisted) {
@@ -232,6 +201,6 @@ export const usePromptStashStore = create<PromptStashStoreState>()((set, get) =>
 }
 
 export function writePromptStashStorageForTest(raw: string): void {
-  baseStashStorage.setItem(PROMPT_STASH_STORAGE_KEY, raw);
+  browserStorage.setItem(PROMPT_STASH_STORAGE_KEY, raw);
   usePromptStashStore.setState({ entries: readPersistedEntries() ?? [] });
 }

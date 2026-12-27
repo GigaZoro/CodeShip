@@ -29,9 +29,10 @@ export function useQueuedMessagesBanner(input: {
   if (environmentId === null || threadId === null || messages.length === 0) return null;
   const threadRef = scopeThreadRef(environmentId, threadId);
   const edit = (message: QueuedThreadMessage) => {
+    // Another tab may have sent it or taken it back since this list was drawn.
+    if (!removeMessage(message.messageId)) return;
     const current = getComposerDraft(threadRef)?.prompt.trim() ?? "";
     setPrompt(threadRef, current.length === 0 ? message.text : `${current}\n\n${message.text}`);
-    removeMessage(message.messageId);
   };
   const failed = messages.some((message) => message.failure !== null);
   const machine = input.machineLabel ?? t("its machine");

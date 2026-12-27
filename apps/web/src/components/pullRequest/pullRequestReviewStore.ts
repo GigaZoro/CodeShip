@@ -1,9 +1,9 @@
 import { type PullRequestRef, PullRequestReviewCommentDraft } from "@t3tools/contracts";
+import * as Equal from "effect/Equal";
 import * as Schema from "effect/Schema";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
 
-import { resolveStorage } from "../../lib/storage";
+import { shareBetweenTabs } from "../../lib/tabSharedStorage";
 import { randomUUID } from "../../lib/utils";
 
 export type PendingReviewComment = PullRequestReviewCommentDraft & { readonly id: string };
@@ -42,22 +42,22 @@ const isPendingComment = (entry: unknown): entry is PendingReviewComment =>
 
 type PersistedReviewDrafts = Pick<PullRequestReviewStoreState, "drafts" | "summaries">;
 
-function restoreReviewDrafts(persisted: unknown): PersistedReviewDrafts {
-  const candidate = persisted as Partial<Record<keyof PersistedReviewDrafts, unknown>> | null;
+function restoreReviewDrafts(saved: unknown): PersistedReviewDrafts {
+  const candidate = saved as Partial<Record<keyof PersistedReviewDrafts, unknown>>;
   const drafts: Record<string, ReadonlyArray<PendingReviewComment>> = {};
-  for (const [key, comments] of Object.entries(candidate?.drafts ?? {})) {
+  for (const [key, comments] of Object.entries(candidate.drafts ?? {})) {
     const valid = Array.isArray(comments) ? comments.filter(isPendingComment) : [];
     if (valid.length > 0) drafts[key] = valid;
   }
   const summaries: Record<string, string> = {};
-  for (const [key, body] of Object.entries(candidate?.summaries ?? {})) {
+  for (const [key, body] of Object.entries(candidate.summaries ?? {})) {
     if (typeof body === "string") summaries[key] = body;
   }
   return { drafts, summaries };
 }
 
 export const usePullRequestReviewStore = create<PullRequestReviewStoreState>()(
-  persist(
+  shareBetweenTabs(
     (set) => ({
       drafts: {},
       summaries: {},
@@ -86,9 +86,10 @@ export const usePullRequestReviewStore = create<PullRequestReviewStoreState>()(
         }),
       removeComments: (key, comments) =>
         set((state) => {
-          // A comment edited during submission has a new identity and stays pending.
-          const submitted = new Set(comments);
-          const remaining = (state.drafts[key] ?? EMPTY).filter((entry) => !submitted.has(entry));
+          // A comment edited during submission no longer equals the submitted one and stays pending.
+          const remaining = (state.drafts[key] ?? EMPTY).filter(
+            (entry) => !comments.some((submitted) => Equal.equals(submitted, entry)),
+          );
           if (remaining.length > 0) return { drafts: { ...state.drafts, [key]: remaining } };
           const { [key]: _removed, ...rest } = state.drafts;
           return { drafts: rest };
@@ -109,12 +110,10 @@ export const usePullRequestReviewStore = create<PullRequestReviewStoreState>()(
         }),
     }),
     {
-      name: "t3code:pull-request-review-drafts:v1",
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof localStorage !== "undefined" ? localStorage : undefined),
-      ),
-      partialize: ({ drafts, summaries }) => ({ drafts, summaries }),
-      merge: (persisted, current) => ({ ...current, ...restoreReviewDrafts(persisted) }),
+      key: "t3code:pull-request-review-drafts:v1",
+      version: 0,
+      select: ({ drafts, summaries }) => ({ drafts, summaries }),
+      restore: restoreReviewDrafts,
     },
   ),
 );

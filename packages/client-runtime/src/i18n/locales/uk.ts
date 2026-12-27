@@ -6046,6 +6046,7 @@ const catalog: MessageCatalog = {
   "Could not preview this file.": "Не вдалося показати попередній перегляд цього файлу.",
   "Could not put {names} on": "Не вдалося додати мітку {names}",
   "Could not queue task": "Не вдалося поставити завдання в чергу",
+  "Could not queue this message": "Не вдалося поставити це повідомлення в чергу",
   "Could not re-run {count} checks": {
     one: "Не вдалося повторно запустити {count} перевірку",
     few: "Не вдалося повторно запустити {count} перевірки",

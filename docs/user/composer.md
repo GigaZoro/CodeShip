@@ -120,7 +120,10 @@ offline waits in that browser or app: the send button reads **Queue until … re
 The waiting messages show above the composer, where **Edit** puts one back in the
 composer and **Cancel** drops it. They send in order once the machine is back, behind
 a run that is still going, and a message the machine refuses stays there with the
-reason. Attachments and context still need the machine connected.
+reason. All open tabs and windows of that browser or app share the waiting messages: you can
+edit or cancel one in any of them, and each is sent once. If the browser has no room to keep a
+message, your text stays in the composer and a notice says so. Attachments and context still
+need the machine connected.
 
 So do changes to a message already queued on that machine, and the commands `/side`,
 `/btw` and Codex `/feedback`. Sending one of these while it is offline sends nothing:

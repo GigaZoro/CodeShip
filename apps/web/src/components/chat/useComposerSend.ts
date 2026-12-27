@@ -564,7 +564,7 @@ export function useComposerSend(input: ComposerSendInput) {
       : null;
     if (offlineSubmit === "queue") {
       if (!sendCtx || promptAtSend.trim().length === 0) return;
-      useThreadOutboxStore.getState().enqueue({
+      const queued = useThreadOutboxStore.getState().enqueue({
         environmentId,
         threadId: activeThread.id,
         commandId: CommandId.make(randomUUID()),
@@ -575,6 +575,17 @@ export function useComposerSend(input: ComposerSendInput) {
         interactionMode: activeThread.interactionMode,
         createdAt: new Date().toISOString(),
       });
+      if (!queued) {
+        toastManager.add({
+          type: "error",
+          title: t("Could not queue this message"),
+          description: t(
+            "Browser storage rejected the write, so the composer was left as-is. Free up site data and try again.",
+          ),
+          data: { source: "user-action" },
+        });
+        return;
+      }
       promptRef.current = "";
       setComposerDraftPrompt(composerDraftTarget, "");
       composerRef.current?.resetCursorState();

@@ -9,9 +9,8 @@ import {
 } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
 
-import { resolveStorage } from "./lib/storage";
+import { shareBetweenTabs } from "./lib/tabSharedStorage";
 
 const QueuedThreadMessage = Schema.Struct({
   environmentId: EnvironmentId,
@@ -29,13 +28,18 @@ const QueuedThreadMessage = Schema.Struct({
 });
 export type QueuedThreadMessage = typeof QueuedThreadMessage.Type;
 
+export const THREAD_OUTBOX_STORAGE_KEY = "t3code:thread-outbox:v1";
 const isQueuedThreadMessage = Schema.is(QueuedThreadMessage);
 
 interface ThreadOutboxState {
   readonly messages: ReadonlyArray<QueuedThreadMessage>;
-  readonly enqueue: (message: Omit<QueuedThreadMessage, "failure">) => void;
-  readonly remove: (messageId: MessageId) => void;
+  /** False when the browser could not store the message; it does not wait then. */
+  readonly enqueue: (message: Omit<QueuedThreadMessage, "failure">) => boolean;
+  /** False when the message no longer waited: another tab sent, edited or cancelled it. */
+  readonly remove: (messageId: MessageId) => boolean;
   readonly markFailed: (messageId: MessageId, failure: string) => void;
+  /** The messages that wait now in any tab, also when this tab was not told of a change yet. */
+  readonly readLatest: () => ReadonlyArray<QueuedThreadMessage>;
 }
 
 /**
@@ -43,35 +47,43 @@ interface ThreadOutboxState {
  * until the machine reconnects, then send in the order they were written.
  */
 export const useThreadOutboxStore = create<ThreadOutboxState>()(
-  persist(
-    (set) => ({
-      messages: [],
-      enqueue: (message) =>
-        set((state) => ({ messages: [...state.messages, { ...message, failure: null }] })),
-      remove: (messageId) =>
-        set((state) => ({
-          messages: state.messages.filter((message) => message.messageId !== messageId),
-        })),
-      markFailed: (messageId, failure) =>
-        set((state) => ({
-          messages: state.messages.map((message) =>
-            message.messageId === messageId ? { ...message, failure } : message,
+  shareBetweenTabs(
+    (set, get) => {
+      const readLatest = () => {
+        set((state) => state);
+        return get().messages;
+      };
+      return {
+        messages: [],
+        // Undone when refused: the composer keeps the text then, so it must not wait here as well.
+        enqueue: (message) =>
+          set(
+            (state) => ({ messages: [...state.messages, { ...message, failure: null }] }),
+            "undo",
           ),
-        })),
-    }),
+        remove: (messageId) => {
+          if (!readLatest().some((message) => message.messageId === messageId)) return false;
+          set((state) => ({
+            messages: state.messages.filter((message) => message.messageId !== messageId),
+          }));
+          return true;
+        },
+        markFailed: (messageId, failure) =>
+          set((state) => ({
+            messages: state.messages.map((message) =>
+              message.messageId === messageId ? { ...message, failure } : message,
+            ),
+          })),
+        readLatest,
+      };
+    },
     {
-      name: "t3code:thread-outbox:v1",
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof window !== "undefined" ? window.localStorage : undefined),
-      ),
+      key: THREAD_OUTBOX_STORAGE_KEY,
       version: 1,
-      partialize: (state) => ({ messages: state.messages }),
-      merge: (persisted, current) => {
-        const messages = (persisted as { messages?: unknown } | null)?.messages;
-        return {
-          ...current,
-          messages: Array.isArray(messages) ? messages.filter(isQueuedThreadMessage) : [],
-        };
+      select: ({ messages }) => ({ messages }),
+      restore: (saved): Pick<ThreadOutboxState, "messages"> => {
+        const { messages } = saved as { messages?: unknown };
+        return { messages: Array.isArray(messages) ? messages.filter(isQueuedThreadMessage) : [] };
       },
     },
   ),

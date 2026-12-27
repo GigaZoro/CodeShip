@@ -46,7 +46,7 @@ import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { environmentThreadDetails } from "~/state/threads";
 import { startThreadOutboxDelivery } from "~/threadOutboxDelivery";
-import { useThreadOutboxStore } from "~/threadOutboxStore";
+import { THREAD_OUTBOX_STORAGE_KEY, useThreadOutboxStore } from "~/threadOutboxStore";
 import {
   ENVIRONMENT_ID,
   PROJECT_ID,
@@ -1013,6 +1013,35 @@ it("saving a queued message edit while the machine is offline does not queue a s
     .element(page.getByRole("button", { name: "Cancel editing queued message" }))
     .toBeVisible();
   await expect.element(page.getByRole("button", { name: "Update queued message" })).toBeEnabled();
+});
+
+it("Edit returns a waiting message to the composer, unless another tab already took it", async () => {
+  await page.viewport(1400, 900);
+  const thread = threadWithHistory("offline-take-back", 1);
+  using _environment = installFakeEnvironment([thread]);
+  await using _app = await openSendTest(thread.id);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByRole("textbox", { name: `Message ${thread.title}`, exact: true });
+  const queue = page.getByRole("button", { name: "Queue until Render scenarios reconnects" });
+  const editWaiting = page.getByRole("button", { name: "Edit", exact: true });
+
+  using _outage = await loseConnection();
+  await replaceDraft(editor, "Fix the build");
+  await userEvent.click(queue);
+  await userEvent.click(editWaiting);
+  await expect.element(editor).toHaveTextContent("Fix the build");
+  expect(waitingOffline(thread.id)).toEqual([]);
+
+  await userEvent.click(queue);
+  await expect.element(editor).not.toHaveTextContent("Fix the build");
+  // Another tab takes it, and the browser has not told this one.
+  localStorage.setItem(
+    THREAD_OUTBOX_STORAGE_KEY,
+    JSON.stringify({ version: 1, state: { messages: [] } }),
+  );
+  await userEvent.click(editWaiting);
+  await expect.element(editWaiting).not.toBeInTheDocument();
+  await expect.element(editor).not.toHaveTextContent("Fix the build");
 });
 
 it("only a plain message waits for an offline machine; commands stay in the composer", async () => {

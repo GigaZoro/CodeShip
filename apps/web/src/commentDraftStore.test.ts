@@ -1,9 +1,15 @@
 import { beforeEach, describe, expect, it } from "vite-plus/test";
 
+import { browserTabs } from "../test/browserTabs";
 import { useCommentDraftStore } from "./commentDraftStore";
 
-const { persist } = useCommentDraftStore;
-const saved = (drafts: unknown) => ({ state: { drafts } as never, version: 0 });
+/** The drafts a tab starts with when the browser already stores `state`. */
+async function draftsRestoredFrom(state: unknown) {
+  using tabs = browserTabs();
+  tabs.localStorage.setItem("t3code:comment-drafts:v1", JSON.stringify({ state, version: 0 }));
+  const tab = await tabs.open(() => import("./commentDraftStore"));
+  return tab.useCommentDraftStore.getState().drafts;
+}
 
 describe("commentDraftStore", () => {
   beforeEach(() => useCommentDraftStore.setState({ drafts: {} }));
@@ -17,16 +23,12 @@ describe("commentDraftStore", () => {
   });
 
   it("restores saved drafts and drops entries that are not text", async () => {
-    const { name, storage } = persist.getOptions();
-    storage!.setItem(name!, saved({ "issue:7": "Same here", "issue:8": 3, "issue:9": "" }));
-    await persist.rehydrate();
-    expect(useCommentDraftStore.getState().drafts).toEqual({ "issue:7": "Same here" });
+    expect(
+      await draftsRestoredFrom({ drafts: { "issue:7": "Same here", "issue:8": 3, "issue:9": "" } }),
+    ).toEqual({ "issue:7": "Same here" });
   });
 
   it("starts empty when the saved value has no drafts", async () => {
-    const { name, storage } = persist.getOptions();
-    storage!.setItem(name!, { state: null as never, version: 0 });
-    await persist.rehydrate();
-    expect(useCommentDraftStore.getState().drafts).toEqual({});
+    expect(await draftsRestoredFrom(null)).toEqual({});
   });
 });

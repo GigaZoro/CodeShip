@@ -113,7 +113,9 @@ export function startThreadOutboxDelivery(registry: AtomRegistry.AtomRegistry): 
   };
 
   const drainOnce = () => {
-    const { messages, markFailed } = useThreadOutboxStore.getState();
+    const { readLatest, markFailed } = useThreadOutboxStore.getState();
+    // Every open tab sends, and a browser can tell this one late that another cancelled a message.
+    const messages = readLatest();
     if (messages.length === 0) return;
     const environments = registry.get(environmentSummaries.environmentsAtom);
     for (const message of nextQueuedMessagePerThread(messages, inFlight)) {

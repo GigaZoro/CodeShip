@@ -1,15 +1,14 @@
 import { create } from "zustand";
-import { createJSONStorage, persist } from "zustand/middleware";
 
-import { resolveStorage } from "./lib/storage";
+import { shareBetweenTabs } from "./lib/tabSharedStorage";
 
 interface CommentDraftStoreState {
   readonly drafts: Readonly<Record<string, string>>;
   readonly setDraft: (key: string, body: string) => void;
 }
 
-function restoreCommentDrafts(persisted: unknown): Pick<CommentDraftStoreState, "drafts"> {
-  const drafts = (persisted as { drafts?: unknown } | null)?.drafts;
+function restoreCommentDrafts(saved: unknown): Pick<CommentDraftStoreState, "drafts"> {
+  const drafts = (saved as { drafts?: unknown }).drafts;
   return {
     drafts: Object.fromEntries(
       Object.entries(drafts ?? {}).filter(
@@ -21,7 +20,7 @@ function restoreCommentDrafts(persisted: unknown): Pick<CommentDraftStoreState, 
 
 /** Unsent comments on issues and pull requests, kept while other pages and tabs are open. */
 export const useCommentDraftStore = create<CommentDraftStoreState>()(
-  persist(
+  shareBetweenTabs(
     (set) => ({
       drafts: {},
       setDraft: (key, body) =>
@@ -31,12 +30,10 @@ export const useCommentDraftStore = create<CommentDraftStoreState>()(
         }),
     }),
     {
-      name: "t3code:comment-drafts:v1",
-      storage: createJSONStorage(() =>
-        resolveStorage(typeof localStorage !== "undefined" ? localStorage : undefined),
-      ),
-      partialize: ({ drafts }) => ({ drafts }),
-      merge: (persisted, current) => ({ ...current, ...restoreCommentDrafts(persisted) }),
+      key: "t3code:comment-drafts:v1",
+      version: 0,
+      select: ({ drafts }) => ({ drafts }),
+      restore: restoreCommentDrafts,
     },
   ),
 );
