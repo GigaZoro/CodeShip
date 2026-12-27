@@ -64,9 +64,10 @@ if (process.env.T3CODE_TEST_KEEP_PROVIDER_ENV !== "1") {
     );
   };
   beforeEach(({ onTestFinished }) => {
-    failOnRefused("Something before this server test");
-    // The first one registered runs last, after the test's own hooks and cleanup.
+    // The first one registered runs last, after the test's own hooks and cleanup. The check below may
+    // throw, and those still run.
     onTestFinished(() => failOnRefused("A server test"));
+    failOnRefused("Something before this server test");
   });
-  afterAll(() => failOnRefused("Something after the last server test"));
+  afterAll(() => failOnRefused("Something outside a server test"));
 }

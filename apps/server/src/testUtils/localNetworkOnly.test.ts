@@ -92,13 +92,16 @@ Object.assign(process.env, { NODE_USE_ENV_PROXY: "1", HTTP_PROXY: proxy, HTTPS_P
 export default { test: ${JSON.stringify({
       setupFiles: [NodePath.join(import.meta.dirname, "serverTestEnv.setup.ts")],
     })} };`,
+    "swallow.mjs": `
+import * as NodeNet from "node:net";
+
+export const swallow = (port) =>
+  new Promise((resolve) => NodeNet.connect(port, "${OUTSIDE}").once("error", () => resolve()));
+`,
     "outside.test.mjs": `
 import * as NodeHttp from "node:http";
-import * as NodeNet from "node:net";
-import { afterAll, describe, it } from "vite-plus/test";
-
-const swallow = (port) =>
-  new Promise((resolve) => NodeNet.connect(port, "${OUTSIDE}").once("error", () => resolve()));
+import { afterAll, afterEach, describe, it } from "vite-plus/test";
+import { swallow } from "./swallow.mjs";
 
 it("swallows its refused connection", () => swallow(1001));
 it("fetches through the proxy", () => fetch("https://${OUTSIDE}:1002/").catch(() => {}));
@@ -109,7 +112,21 @@ describe("a suite", () => {
   afterAll(() => swallow(1005));
   it("stays on this machine", () => {});
 });
-it("comes after that suite", () => {});
+describe("the next suite", () => {
+  afterEach(({ task }) => task.name === "comes after that suite" && swallow(1006));
+  it("comes after that suite", () => {});
+  it("stays on this machine too", () => {});
+});
+`,
+    "before.test.mjs": `
+import { beforeAll, it } from "vite-plus/test";
+import { swallow } from "./swallow.mjs";
+
+beforeAll(async () => {
+  await swallow(1007);
+  throw new Error("the setup of this file failed");
+});
+it("never runs", () => {});
 `,
   },
 });
@@ -127,9 +144,17 @@ it("a refusal that the code swallows fails the test that caused it", async ({ si
       `> ${test}\nError: A server test tried to reach ${OUTSIDE}:${port}.`,
     );
   }
+  for (const [opener, port] of [
+    ["Something before this server test", 1005],
+    ["A server test", 1006],
+  ]) {
+    expect(terminal).toContain(
+      `> comes after that suite\nError: ${opener} tried to reach ${OUTSIDE}:${port}.`,
+    );
+  }
   expect(terminal).toContain(
-    `> comes after that suite\nError: Something before this server test tried to reach ${OUTSIDE}:1005.`,
+    `Error: Something outside a server test tried to reach ${OUTSIDE}:1007.`,
   );
-  expect(terminal).toMatch(/Tests\s+5 failed \| 1 passed \(6\)/);
+  expect(terminal).toMatch(/Tests\s+5 failed \| 2 passed \| 1 skipped \(8\)/);
   expect(status).toBe(1);
 });
