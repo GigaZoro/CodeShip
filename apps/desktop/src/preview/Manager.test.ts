@@ -2436,7 +2436,7 @@ describe("PreviewManager", () => {
           key: keyCode,
           code: `Key${keyCode.toUpperCase()}`,
           meta: modifiers.includes("meta"),
-          shift: modifiers.includes("shift"),
+          control: modifiers.includes("control"),
         }),
     });
     guest.debugger.sendCommand.mockImplementation((method) => {
@@ -2447,12 +2447,12 @@ describe("PreviewManager", () => {
     yield* manager.setForwardedShortcuts([
       { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
       { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
-      { command: "preview.zoomIn", shortcut: parseKeybindingShortcut("shift+f")! },
+      { command: "preview.zoomIn", shortcut: parseKeybindingShortcut("ctrl+f")! },
     ]);
     const report = vi
       .mocked(guest.wc.ipc.on)
       .mock.calls.find(([channel]) => channel === "preview:page-unhandled-shortcut")![1];
-    type Held = "meta" | "shift";
+    type Held = "meta" | "control";
     return {
       ...shared,
       app,
@@ -2467,7 +2467,7 @@ describe("PreviewManager", () => {
           message: JSON.stringify({
             id: 1,
             method: "Input.dispatchKeyEvent",
-            params: { type: "keyDown", key, modifiers: held === "meta" ? 4 : 8 },
+            params: { type: "keyDown", key, modifiers: held === "meta" ? 4 : 2 },
             sessionId: "t3-preview-page",
           }),
         }),
@@ -2477,8 +2477,8 @@ describe("PreviewManager", () => {
           key,
           code: `Key${key.toUpperCase()}`,
           metaKey: held === "meta",
-          ctrlKey: false,
-          shiftKey: held === "shift",
+          ctrlKey: held === "control",
+          shiftKey: false,
           altKey: false,
         }),
     };
@@ -2516,28 +2516,31 @@ describe("PreviewManager", () => {
 
       // Another shortcut of the same key is another press.
       personPresses("meta", "f");
-      yield* agentPresses("shift", "F");
-      pageLeaves("shift", "F");
+      yield* agentPresses("control", "f");
+      pageLeaves("control", "f");
       expect(ran()).toEqual([]);
       pageLeaves("meta", "f");
       expect(ran()).toEqual(["preview.find"]);
-      personPresses("shift", "F");
+      personPresses("control", "f");
       yield* agentPresses("meta", "f");
       pageLeaves("meta", "f");
       expect(ran()).toEqual([]);
-      pageLeaves("shift", "F");
+      pageLeaves("control", "f");
       expect(ran()).toEqual(["preview.zoomIn"]);
 
-      // Both press the same one, and the page uses neither: the app acts once, for the person.
+      // Both press the same one, and the page uses neither: the app acts once, for the person,
+      // however long they hold the key.
+      yield* agentPresses("meta", "f");
       yield* agentPresses("meta", "f");
       personPresses("meta", "f");
+      expect(personPresses("meta", "f", { isAutoRepeat: true })).toBe("the page's");
+      pageLeaves("meta", "f");
       pageLeaves("meta", "f");
       pageLeaves("meta", "f");
       expect(ran()).toEqual(["preview.find"]);
 
-      // A press that the page used, or a key held down, never makes a later one of the agent's count.
+      // A press that the page used never makes a later one of the agent's count.
       personPresses("meta", "f");
-      personPresses("meta", "f", { isAutoRepeat: true });
       yield* agentPresses("meta", "f");
       pageLeaves("meta", "f");
       expect(ran()).toEqual([]);
