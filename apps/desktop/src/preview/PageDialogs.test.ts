@@ -20,7 +20,8 @@ const interceptedPage = () => {
   const closed = vi.fn();
   /** What the page and the host heard, in order. */
   const heard: unknown[] = [];
-  const answered = () => void heard.push("answered");
+  const answered = (byPerson: boolean) =>
+    void heard.push(byPerson ? "person answers" : "Electron answers");
   expect(
     interceptPageDialogs(page.contents, {
       opened: (dialog) => opened.push(dialog),
@@ -56,16 +57,16 @@ describe("interceptPageDialogs", () => {
     // The page goes on from the answer, so whose it is must be known before.
     click(true);
     click(false);
-    expect(heard).toEqual(["answered", [true, ""]]);
+    expect(heard).toEqual(["person answers", [true, ""]]);
   });
 
-  it("credits nobody with an answer Electron gives without a box", () => {
+  it("does not take an answer Electron gives without a box for the person's", () => {
     const { showBox, heard, ask } = interceptedPage();
     showBox.mockImplementation((_info, answer: (accept: boolean, text: string) => void) =>
       answer(false, ""),
     );
     ask().dialog.show();
-    expect(heard).toEqual([[false, ""]]);
+    expect(heard).toEqual(["Electron answers", [false, ""]]);
   });
 
   it("closes the box of a dialog that was answered elsewhere, and no other", () => {

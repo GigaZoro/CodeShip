@@ -863,18 +863,18 @@ const make = Effect.gen(function* () {
     });
 
   /**
-   * The person at the desktop is reading the open dialog in the app's own box, so the agent must
-   * neither answer it nor close the tab. A person who controls a viewer still may answer: that box
-   * can be far from them. The desktop itself refuses an answer that crosses its question.
+   * The person at the desktop is reading a dialog of the tab's in the app's own box, so the agent
+   * must neither answer it nor close the tab, connected or not. A person who controls a viewer
+   * still may answer: that box can be far from them. The desktop itself refuses an answer that
+   * crosses its question.
    */
-  const personAnswers = (tab: ServerTab) =>
-    tab.dialog !== null &&
-    tab.desktop !== null &&
-    desktopChannel.personAnswersDialog(tab, tab.dialog.id);
+  const refuseForPersonsAnswer = (tab: DesktopBrowserChannel.DesktopTabKey) => {
+    if (desktopChannel.personAnswers(tab)) throw humanControls();
+  };
 
   /** An open dialog holds the page, so nothing an agent does there gets through until its answer. */
   const refuseBehindDialog = (tab: ServerTab) => {
-    if (personAnswers(tab)) throw humanControls();
+    refuseForPersonsAnswer(tab);
     if (tab.dialog)
       throw new BrowserControlInterrupted({
         message: "A browser dialog is pending. Read preview_status and use preview_dialog first.",
@@ -2009,6 +2009,14 @@ const make = Effect.gen(function* () {
     );
   };
 
+  /** Without its page it would stay listed, but a person who is asked something there has it. */
+  const closeTabWithoutPage = (snapshot: PreviewSessionSnapshot) =>
+    desktopChannel.personAnswers(snapshot)
+      ? Effect.void
+      : manager
+          .close({ threadId: ThreadId.make(snapshot.threadId), tabId: snapshot.tabId })
+          .pipe(Effect.ignore);
+
   const ensureTab = (snapshot: PreviewSessionSnapshot): Promise<ServerTab> => {
     const key = tabKey(snapshot.threadId, snapshot.tabId);
     const pending = pendingTabs.get(key);
@@ -2025,13 +2033,8 @@ const make = Effect.gen(function* () {
             { cause },
           ),
         );
-        // A tab the desktop never shows has no page to drive, and would stay listed without one.
-        if (isDesktopAttachTimeoutError(cause))
-          runFork(
-            manager
-              .close({ threadId: ThreadId.make(snapshot.threadId), tabId: snapshot.tabId })
-              .pipe(Effect.ignore),
-          );
+        // A tab the desktop never shows has no page to drive.
+        if (isDesktopAttachTimeoutError(cause)) runFork(closeTabWithoutPage(snapshot));
         throw cause;
       })
       .finally(() => {
@@ -2091,6 +2094,7 @@ const make = Effect.gen(function* () {
         tab.control.agentId !== null &&
         !reclaimingTabs.has(tab) &&
         !isVisible(tab) &&
+        !desktopChannel.personAnswers(tab) &&
         tab.usedAt < cutoff,
     );
   };
@@ -2155,13 +2159,7 @@ const make = Effect.gen(function* () {
               Effect.tryPromise({
                 try: () => ensureTab(snapshot),
                 catch: ServerBrowserPage.toOperationError,
-              }).pipe(
-                Effect.onError(() =>
-                  manager
-                    .close({ threadId: ThreadId.make(snapshot.threadId), tabId: snapshot.tabId })
-                    .pipe(Effect.ignore),
-                ),
-              ),
+              }).pipe(Effect.onError(() => closeTabWithoutPage(snapshot))),
             ),
           ),
       () =>
@@ -2282,7 +2280,7 @@ const make = Effect.gen(function* () {
         ownedByCaller: tab.control.agentId === agentSessionId,
         generation: tab.control.generation,
       },
-      dialog: tab.dialog && !personAnswers(tab) ? dialogStatus(tab.dialog) : null,
+      dialog: tab.dialog && !desktopChannel.personAnswers(tab) ? dialogStatus(tab.dialog) : null,
       fileChooser: tab.fileChooser
         ? { multiple: tab.fileChooser.chooser.isMultiple(), accept: tab.fileChooser.accept }
         : null,
@@ -2668,6 +2666,7 @@ const make = Effect.gen(function* () {
     if (existing) return existing;
     const snapshot = await runPromise(listedServerSession(threadId, tabId));
     if (!snapshot) return undefined;
+    refuseForPersonsAnswer(snapshot);
     const started = await runPromise(
       Effect.tryPromise({
         // A tab closed while it waited is no longer open: requireTab says so.
@@ -2934,8 +2933,10 @@ const make = Effect.gen(function* () {
         : await serverSessionOwner(request.threadId, request.tabId);
       if (owner !== undefined) {
         if (owner === null) throw notAnAgentTab();
+        const key = { threadId: request.threadId, tabId: request.tabId };
+        refuseForPersonsAnswer(key);
         opening?.closed.abort();
-        await runPromise(manager.close({ threadId: request.threadId, tabId: request.tabId }));
+        await runPromise(manager.close(key));
         return {};
       }
     }
@@ -2944,7 +2945,8 @@ const make = Effect.gen(function* () {
     // Closing must unblock an action waiting on a dialog, without queueing behind it.
     if (request.operation === "close") {
       if (tab.control.agentId === null) throw notAnAgentTab();
-      if (tab.control.controller !== null || personAnswers(tab)) throw humanControls();
+      if (tab.control.controller !== null) throw humanControls();
+      refuseForPersonsAnswer(tab);
       await runPromise(manager.close({ threadId: tab.threadId, tabId: tab.tabId }));
       dropTab(tab, false);
       return {};
@@ -2956,7 +2958,7 @@ const make = Effect.gen(function* () {
         await resolveDialog(tab, input as PreviewAutomationDialogInput, false);
       } catch (cause) {
         // The desktop refused it for that person, perhaps while it was on its way.
-        if (personAnswers(tab)) throw humanControls();
+        refuseForPersonsAnswer(tab);
         throw cause;
       }
       return statusWithTitle(tab, request.agentSessionId);

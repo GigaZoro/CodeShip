@@ -65,8 +65,11 @@ export class DesktopBrowserChannel extends Context.Service<
     readonly awaitShown: (key: DesktopTabKey, timeout: Duration.Input) => Effect.Effect<boolean>;
     /** A load failure the desktop saw, possibly before the server connected to the tab. */
     readonly loadFailure: (key: DesktopTabKey) => PreviewAutomationLoadError | undefined;
-    /** Whether the desktop asks the person there about this dialog, so no agent may answer it. */
-    readonly personAnswersDialog: (key: DesktopTabKey, dialogId: string) => boolean;
+    /**
+     * Whether the desktop asks the person there about a dialog of the tab's, so no agent may
+     * answer it or close the tab. The box outlives the tab's connection, as devtools end that.
+     */
+    readonly personAnswers: (key: DesktopTabKey) => boolean;
     readonly endpoint: (key: DesktopTabKey) => Effect.Effect<string, never, Scope.Scope>;
     readonly pointer: (
       key: DesktopTabKey,
@@ -119,7 +122,7 @@ const noDesktop = DesktopBrowserChannel.of({
     return Effect.succeed(false);
   }),
   loadFailure: () => undefined,
-  personAnswersDialog: () => false,
+  personAnswers: () => false,
 });
 
 const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function* (
@@ -135,8 +138,8 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
   const shownTabs = new Map<string, boolean>();
   const shownReports = yield* PubSub.unbounded<string>();
   const loadFailures = new Map<string, PreviewAutomationLoadError>();
-  /** The last dialog of each tab that the person at the desktop was asked about. */
-  const personDialogs = new Map<string, string>();
+  /** Tabs with a dialog that the person at the desktop is asked about. */
+  const personTabs = new Set<string>();
   const inbound = new Map<string, Queue.Queue<string>>();
   const writeLock = yield* Semaphore.make(1);
   const closed = yield* Deferred.make<void>();
@@ -155,7 +158,6 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     attachedTabs.delete(id);
     shownTabs.delete(id);
     loadFailures.delete(id);
-    personDialogs.delete(id);
     const queue = inbound.get(id);
     if (queue) yield* Queue.shutdown(queue);
     yield* PubSub.publish(changes, { key, change: "detached" as const });
@@ -166,7 +168,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
     for (const [id, key] of attachedTabs) yield* detach(id, key);
     shownTabs.clear();
     loadFailures.clear();
-    personDialogs.clear();
+    personTabs.clear();
     yield* Deferred.succeed(closed, undefined);
     yield* Effect.logWarning("desktop browser channel closed; agent tabs now run headless");
   });
@@ -199,8 +201,9 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
         case "shown":
           shownTabs.set(id, event.shown);
           return event.shown ? PubSub.publish(shownReports, id) : Effect.void;
-        case "personDialog":
-          personDialogs.set(id, event.dialogId);
+        case "personAnswers":
+          if (event.active) personTabs.add(id);
+          else personTabs.delete(id);
           return Effect.void;
         case "declined":
           return PubSub.publish(changes, { key, change: event.type });
@@ -343,7 +346,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
       );
     }),
     loadFailure: (key) => loadFailures.get(keyOf(key)),
-    personAnswersDialog: (key, dialogId) => personDialogs.get(keyOf(key)) === dialogId,
+    personAnswers: (key) => personTabs.has(keyOf(key)),
     endpoint,
     turn: Effect.fn("DesktopBrowserChannel.turn")(function (threadId, active) {
       return command({ type: "turn", threadId, active });

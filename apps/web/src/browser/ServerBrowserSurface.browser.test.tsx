@@ -5,7 +5,7 @@ import type {
   PreviewStreamInput,
 } from "@t3tools/client-runtime/preview/server-browser-stream";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { cdp, userEvent } from "vite-plus/test/browser";
 
 import { act, fakeTimers, render } from "../../test/render";
 
@@ -222,22 +222,22 @@ describe("ServerBrowserSurface history", () => {
 });
 
 describe("ServerBrowserSurface dialogs", () => {
+  // The page asks the same thing each time, so only the id tells its dialogs apart.
+  const ask = (id: string) =>
+    act(() =>
+      mocks.createClient.mock.calls.at(-1)![1].onControl?.({
+        canOperate: true,
+        controller: "you",
+        generation: 1,
+        dialog: { id, type: "prompt", message: "Name?", defaultValue: "Guest" },
+      }),
+    );
+  const answers = () => mocks.sent.filter((input) => input.type === "dialog");
+
   it("answers the dialog on screen, and starts a new one with its own text", async () => {
     setup();
     const { screen } = await renderSurface("you");
     await using _screen = screen;
-    const handlers = mocks.createClient.mock.calls.at(-1)![1];
-    // The page asks the same thing each time, so only the id tells its dialogs apart.
-    const ask = (id: string) =>
-      act(() =>
-        handlers.onControl?.({
-          canOperate: true,
-          controller: "you",
-          generation: 1,
-          dialog: { id, type: "prompt", message: "Name?", defaultValue: "Guest" },
-        }),
-      );
-    const answers = () => mocks.sent.filter((input) => input.type === "dialog");
 
     await ask("first");
     await screen.getByLabelText("Dialog response").fill("Alice");
@@ -251,6 +251,60 @@ describe("ServerBrowserSurface dialogs", () => {
     await expect.element(screen.getByLabelText("Dialog response")).toHaveValue("Guest");
     await screen.getByRole("button", { name: "Dismiss" }).click();
     expect(answers().at(-1)).toEqual({ type: "dialog", accept: false, dialogId: "second" });
+  });
+
+  it("gives a press begun on one request to no other that takes its place", async () => {
+    setup();
+    const { screen } = await renderSurface("you");
+    await using _screen = screen;
+    const chooseFiles = (chooser: string) =>
+      act(() =>
+        mocks.createClient.mock.calls.at(-1)![1].onFileChooser?.({
+          multiple: false,
+          accept: "",
+          uploadUrl: `https://preview.test/upload?chooser=${chooser}`,
+          credentials: false,
+        }),
+      );
+    const mouse = async (type: "mousePressed" | "mouseReleased", name: string) => {
+      const button = screen.getByRole("button", { name }).element().getBoundingClientRect();
+      const frame = window.frameElement?.getBoundingClientRect();
+      await cdp().send("Input.dispatchMouseEvent", {
+        type,
+        x: button.x + button.width / 2 + (frame?.x ?? 0),
+        y: button.y + button.height / 2 + (frame?.y ?? 0),
+        button: "left",
+        buttons: type === "mouseReleased" ? 0 : 1,
+        clickCount: 1,
+      });
+    };
+
+    await ask("first");
+    await mouse("mousePressed", "Accept");
+    await ask("second");
+    await mouse("mouseReleased", "Accept");
+    expect(answers()).toEqual([]);
+    await mouse("mousePressed", "Accept");
+    await mouse("mouseReleased", "Accept");
+    expect(answers()).toEqual([
+      { type: "dialog", accept: true, dialogId: "second", promptText: "Guest" },
+    ]);
+
+    const sendsFiles = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response());
+    try {
+      await chooseFiles("first");
+      await mouse("mousePressed", "Cancel");
+      await chooseFiles("second");
+      await mouse("mouseReleased", "Cancel");
+      expect(sendsFiles).not.toHaveBeenCalled();
+      await mouse("mousePressed", "Cancel");
+      await mouse("mouseReleased", "Cancel");
+      expect(sendsFiles.mock.calls.map(([url]) => url)).toEqual([
+        "https://preview.test/upload?chooser=second",
+      ]);
+    } finally {
+      sendsFiles.mockRestore();
+    }
   });
 });
 

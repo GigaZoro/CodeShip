@@ -100,6 +100,8 @@ interface RelayedCommand {
 /** Who opened one guest and who acted in it last. */
 interface GuestActivity {
   opener: GuestOpener;
+  /** The server tab it shows, which it stays while devtools hold its debugger. */
+  tabKey: DesktopBrowserTabKey | null;
   /**
    * Input the page has not answered; until it does, a press the page reports can be this one.
    * Emptied once someone else takes over, whose lead an older command's answer must not end.
@@ -108,10 +110,11 @@ interface GuestActivity {
   /** Whether a step of the agent's runs that nobody took the page over from. */
   agentStep: boolean;
   /**
-   * Whether a navigation runs that began as the agent acted, and nobody took the page over from.
-   * It can outlast the step that began it, and only its end says whether it is a download.
+   * Where a navigation went that began as the agent acted, and nobody took the page over from.
+   * The page or the file it brings can come long after that act, and is the agent's then. Chromium
+   * does not say when it brings neither, so waiting for it makes nothing else the agent's.
    */
-  agentNavigation: boolean;
+  agentNavigation: string | null;
   /** Whether an agent's press, not a person's, gave the guest the focus it has. */
   agentFocused: boolean;
   /** The page's open dialog, which waits for the agent until the person at this window is asked. */
@@ -269,7 +272,12 @@ export class DesktopBrowserHost extends Context.Service<
     readonly setShown: (key: DesktopBrowserTabKey, shown: boolean | undefined) => void;
     /** Whether the client draws the guest at full detail while it is captured. */
     readonly setCaptureDrawn: (key: DesktopBrowserTabKey, drawn: boolean | undefined) => void;
-    readonly claimGuest: (source: Electron.WebContents, opener: GuestOpener) => void;
+    /** Says who opened a guest, and which server tab it shows, if any. */
+    readonly claimGuest: (
+      source: Electron.WebContents,
+      opener: GuestOpener,
+      tabKey?: DesktopBrowserTabKey,
+    ) => void;
     /** Undefined for a page that is no browser tab's. */
     readonly guestOpener: (source: Electron.WebContents) => GuestOpener | undefined;
     /** The page took a press or key, which the agent's own input causes too. */
@@ -280,10 +288,14 @@ export class DesktopBrowserHost extends Context.Service<
     readonly pressRelayed: (source: Electron.WebContents, press: GuestPress) => boolean;
     /** Shows a page's dialog to the person, leaves it for the agent, or answers it. */
     readonly pageDialogOpened: (source: Electron.WebContents, page: PageDialog) => void;
+    /** The page's dialog was answered in this window, by the person or by Electron for them. */
+    readonly pageDialogAnswered: (source: Electron.WebContents, byPerson: boolean) => void;
     /** The page dropped the dialog it had open, if any. */
     readonly pageDialogClosed: (source: Electron.WebContents) => void;
     /** A press reached a page whose dialog waits for the agent; a person's takes the dialog over. */
     readonly pressedBehindDialog: (source: Electron.WebContents) => void;
+    /** A download began. One the agent's navigation led to is the agent's, however late it came. */
+    readonly downloadBegan: (source: Electron.WebContents, item: Electron.DownloadItem) => void;
     readonly humanStartedDownload: (source: Electron.WebContents) => boolean;
     /** Whether what the page does now follows the agent, not a person here or at a viewer. */
     readonly agentLedPage: (source: Electron.WebContents) => boolean;
@@ -325,14 +337,20 @@ export const make = Effect.gen(function* () {
   // Kept apart from attachment: a guest acts before its debugger attaches and while DevTools
   // holds it, and a reattached one must not forget who acted.
   const guests = new WeakMap<Electron.WebContents, GuestActivity>();
+  /** Tabs whose person is asked about a dialog here, and the guest that asks. */
+  const personAnswers = new Map<
+    string,
+    { readonly key: DesktopBrowserTabKey; readonly source: Electron.WebContents }
+  >();
   const activityOf = (source: Electron.WebContents) => {
     const known = guests.get(source);
     if (known) return known;
     const activity: GuestActivity = {
       opener: "person",
+      tabKey: null,
       relayedInput: new Set(),
       agentStep: false,
-      agentNavigation: false,
+      agentNavigation: null,
       agentFocused: false,
       dialog: null,
       relayedAt: Number.NEGATIVE_INFINITY,
@@ -342,13 +360,12 @@ export const make = Effect.gen(function* () {
     };
     guests.set(source, activity);
     // Heard on the page itself: DevTools can take the debugger while a navigation runs.
-    source.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
-      if (isMainFrame && !isSameDocument && agentActs(activity)) activity.agentNavigation = true;
+    source.on("did-start-navigation", ({ url, isMainFrame, isSameDocument }) => {
+      if (isMainFrame && !isSameDocument)
+        activity.agentNavigation = agentActs(activity) ? url : null;
     });
-    const navigationEnded = () => endAgentAct(activity, "agentNavigation");
-    source.on("did-navigate", navigationEnded);
-    // A navigation that turns into a download commits nothing and fails nothing.
-    source.on("did-stop-loading", navigationEnded);
+    source.on("did-navigate", () => endAgentNavigation(activity));
+    source.on("destroyed", () => setDialog(source, null));
     return activity;
   };
   const lately = (at: number) => performance.now() - at <= AGENT_INPUT_WINDOW_MS;
@@ -357,26 +374,44 @@ export const make = Effect.gen(function* () {
   /** Whether the agent used the page last, and what it did still runs or only just ended. */
   const agentActs = (activity: GuestActivity) =>
     activity.agentActedAt > Math.max(activity.viewerPressedAt, activity.personPressedAt) &&
-    (activity.agentStep ||
-      activity.agentNavigation ||
-      agentInputWaits(activity) ||
-      lately(activity.agentActedAt));
-  /** What the page does next follows it. One that somebody took over from gives the agent nothing. */
-  const endAgentAct = (activity: GuestActivity, act: "agentStep" | "agentNavigation") => {
-    if (!activity[act]) return;
-    activity[act] = false;
+    (activity.agentStep || agentInputWaits(activity) || lately(activity.agentActedAt));
+  // What the page does next follows these ends. An act somebody took over gives the agent nothing.
+  const endAgentStep = (activity: GuestActivity) => {
+    if (!activity.agentStep) return;
+    activity.agentStep = false;
+    activity.agentActedAt = performance.now();
+  };
+  const endAgentNavigation = (activity: GuestActivity) => {
+    if (activity.agentNavigation === null) return;
+    activity.agentNavigation = null;
     activity.agentActedAt = performance.now();
   };
   const takeOver = (activity: GuestActivity) => {
     activity.relayedInput.clear();
     activity.agentStep = false;
-    activity.agentNavigation = false;
+    activity.agentNavigation = null;
+  };
+  /** Tells the server whether a person is asked in the guest's tab, once it is known to be one. */
+  const reportPersonAnswers = (source: Electron.WebContents) => {
+    const { tabKey, dialog } = activityOf(source);
+    if (tabKey === null) return;
+    const id = keyOf(tabKey);
+    const active = dialog?.personAsked === true;
+    // A guest that another one replaced in the tab no longer speaks for it.
+    if (active === (personAnswers.get(id)?.source === source)) return;
+    if (active) personAnswers.set(id, { key: tabKey, source });
+    else personAnswers.delete(id);
+    emit({ type: "personAnswers", ...tabKey, active });
+  };
+  const setDialog = (source: Electron.WebContents, dialog: GuestActivity["dialog"]) => {
+    activityOf(source).dialog = dialog;
+    reportPersonAnswers(source);
   };
   /** Cancels a dialog that waits for the agent, which would hold the page forever. */
-  const cancelHeldDialog = (activity: GuestActivity) => {
-    const { dialog } = activity;
+  const cancelHeldDialog = (source: Electron.WebContents) => {
+    const { dialog } = activityOf(source);
     if (!dialog || dialog.personAsked) return;
-    activity.dialog = null;
+    setDialog(source, null);
     dialog.page.dismiss();
   };
   /** Threads whose agent turn runs, by the server's account. */
@@ -403,11 +438,7 @@ export const make = Effect.gen(function* () {
     [...tabs.values()].find((tab) => tab.debuggee.webContents === source);
   /** From here on only a person answers it: in this window's box, or at a viewer. */
   const askPerson = (source: Electron.WebContents, page: PageDialog) => {
-    activityOf(source).dialog = { page, personAsked: true };
-    const tab = tabOf(source);
-    if (tab && tab.dialogId !== null) {
-      emit({ type: "personDialog", ...tab.key, dialogId: tab.dialogId });
-    }
+    setDialog(source, { page, personAsked: true });
     page.show();
   };
 
@@ -750,9 +781,9 @@ export const make = Effect.gen(function* () {
 
   /** Nobody is left to say that the agent's step ended, or to answer a dialog for it. */
   const dropAgent = (tab: AttachedTab) => {
-    const activity = activityOf(tab.debuggee.webContents);
-    endAgentAct(activity, "agentStep");
-    cancelHeldDialog(activity);
+    const { webContents } = tab.debuggee;
+    endAgentStep(activityOf(webContents));
+    cancelHeldDialog(webContents);
   };
 
   const dropRelay = (tab: AttachedTab) => {
@@ -1090,9 +1121,8 @@ export const make = Effect.gen(function* () {
           params = { ...(params as object), dialogId: tab.dialogId } satisfies DesktopDialogOpening;
         } else if (method === "Page.javascriptDialogClosed") {
           tab.dialogId = null;
-          const activity = activityOf(debuggee.webContents);
-          const closed = activity.dialog;
-          activity.dialog = null;
+          const closed = activityOf(debuggee.webContents).dialog;
+          setDialog(debuggee.webContents, null);
           closed?.page.withdraw();
         }
         trackFrameSession(tab, method, params);
@@ -1253,7 +1283,7 @@ export const make = Effect.gen(function* () {
         if (command.value.active) {
           activity.agentStep = true;
           activity.agentActedAt = performance.now();
-        } else endAgentAct(activity, "agentStep");
+        } else endAgentStep(activity);
         return;
       }
       if (command.value.type === "viewerActed") {
@@ -1265,8 +1295,16 @@ export const make = Effect.gen(function* () {
       relayFor(tab).receive(command.value.message);
     });
 
-  const claimGuest = (source: Electron.WebContents, opener: GuestOpener) => {
-    activityOf(source).opener = opener;
+  const claimGuest = (
+    source: Electron.WebContents,
+    opener: GuestOpener,
+    tabKey: DesktopBrowserTabKey | null = null,
+  ) => {
+    const activity = activityOf(source);
+    activity.opener = opener;
+    activity.tabKey = tabKey;
+    // Its first page can have asked already.
+    reportPersonAnswers(source);
   };
 
   const personPressed = (activity: GuestActivity) => {
@@ -1282,10 +1320,9 @@ export const make = Effect.gen(function* () {
   };
 
   const personActed = (source: Electron.WebContents) => {
-    const activity = activityOf(source);
-    personPressed(activity);
+    personPressed(activityOf(source));
     // A page that waits for its answer neither reloads nor leaves.
-    cancelHeldDialog(activity);
+    cancelHeldDialog(source);
   };
 
   // The window hears of a press while the relay still waits for its answer.
@@ -1307,6 +1344,14 @@ export const make = Effect.gen(function* () {
     return [...(guests.get(source)?.relayedInput ?? [])].some(isPress);
   };
 
+  const downloadBegan = (source: Electron.WebContents, item: Electron.DownloadItem) => {
+    const activity = guests.get(source);
+    // Redirects follow the address that the navigation started with.
+    if (activity && item.getURLChain()[0] === activity.agentNavigation) {
+      endAgentNavigation(activity);
+    }
+  };
+
   const humanStartedDownload = (source: Electron.WebContents) => {
     const activity = guests.get(source);
     if (activity === undefined) return false;
@@ -1318,7 +1363,6 @@ export const make = Effect.gen(function* () {
       activity.opener === "person" &&
       activity.relayedInput.size === 0 &&
       !activity.agentStep &&
-      !activity.agentNavigation &&
       !lately(actedElsewhereAt)
     );
   };
@@ -1338,7 +1382,7 @@ export const make = Effect.gen(function* () {
     if (!agentLedPage(source)) return askPerson(source, page);
     const tab = tabOf(source);
     if (tab && tab.dialogId !== null && tab.relay?.hearsDialogs()) {
-      activityOf(source).dialog = { page, personAsked: false };
+      setDialog(source, { page, personAsked: false });
       return;
     }
     runFork(
@@ -1349,9 +1393,16 @@ export const make = Effect.gen(function* () {
     page.dismiss();
   };
 
+  const pageDialogAnswered = (source: Electron.WebContents, byPerson: boolean) => {
+    if (byPerson) personPressed(activityOf(source));
+    // While devtools hold the debugger, or nothing listens over it, only this says that it ended.
+    setDialog(source, null);
+    const tab = tabOf(source);
+    if (tab) tab.dialogId = null;
+  };
+
   const pageDialogClosed = (source: Electron.WebContents) => {
-    const activity = guests.get(source);
-    if (activity) activity.dialog = null;
+    setDialog(source, null);
     const tab = tabOf(source);
     if (!tab || tab.dialogId === null) return;
     // A renderer that dies takes its dialog along, and the debugger never says that it closed.
@@ -1388,9 +1439,12 @@ export const make = Effect.gen(function* () {
     }),
   );
 
-  const announceAll = Effect.suspend(() => {
+  const announceAll = Effect.gen(function* () {
     forgetBackend();
-    return Effect.forEach(
+    for (const { key } of personAnswers.values()) {
+      yield* PubSub.publish(outbox, { type: "personAnswers", ...key, active: true });
+    }
+    yield* Effect.forEach(
       [...tabs.values()],
       (tab) => {
         dropRelay(tab);
@@ -1439,9 +1493,11 @@ export const make = Effect.gen(function* () {
     pageInput,
     personActed,
     pageDialogOpened,
+    pageDialogAnswered,
     pageDialogClosed,
     pressedBehindDialog,
     pressRelayed,
+    downloadBegan,
     humanStartedDownload,
     keepRendering,
     agentLedPage,

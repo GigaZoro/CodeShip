@@ -1205,7 +1205,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const holdPageDialogs = (contents: Electron.WebContents) => {
     const held = interceptPageDialogs(contents, {
       opened: (dialog) => browserHost.pageDialogOpened(contents, dialog),
-      answered: () => browserHost.personActed(contents),
+      answered: (byPerson) => browserHost.pageDialogAnswered(contents, byPerson),
       closed: () => browserHost.pageDialogClosed(contents),
     });
     if (held) return;
@@ -2076,7 +2076,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     yield* attempt({ operation: "registerWebview.restoreZoomFactor", tabId, webContentsId }, () =>
       wc.setZoomFactor(currentTab.zoomFactor),
     );
-    browserHost.claimGuest(wc, currentTab.agentOpened ? "agent" : "person");
+    browserHost.claimGuest(wc, currentTab.agentOpened ? "agent" : "person", currentTab.serverTab);
     yield* attempt({ operation: "registerWebview.restoreAudioMuted", tabId, webContentsId }, () =>
       wc.setAudioMuted(currentTab.audioMuted),
     );
@@ -4274,6 +4274,7 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     if (downloadSessions.has(session)) return;
     downloadSessions.add(session);
     session.on("will-download", (event, item, source) => {
+      browserHost.downloadBegan(source, item);
       const human = browserHost.humanStartedDownload(source);
       if (!browserHost.placeDownload(source, item)) {
         // Electron then asks the person where to save it, which only a download of theirs may do.
