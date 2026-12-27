@@ -2,8 +2,11 @@ import { deriveAvailableRevertTurnCounts } from "@t3tools/client-runtime/state/t
 import { rewindToMessage } from "./chat/chatViewSend";
 import * as session from "../state/session";
 import {
+  buildMessageContext,
   environmentContextRecord,
   environmentContextReference,
+  previewAnnotationContextReference,
+  reviewCommentContextReference,
   threadContextReference,
 } from "../lib/composerContextRecords";
 import { threadContextRecord } from "@t3tools/shared/composerContextReferences";
@@ -30,7 +33,10 @@ import {
 } from "./ChatView.logic";
 import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import { deriveProviderInstanceEntries } from "../providerInstances";
-import { ensureInlineContextReferences } from "../lib/composerContextReferences";
+import {
+  ensureInlineContextReferences,
+  formatInlineContextReference,
+} from "../lib/composerContextReferences";
 import {
   responseContextRecord,
   responseContextReference,
@@ -64,7 +70,7 @@ import {
   isThreadWaitingOnWork,
   resolveThreadStatus,
 } from "@t3tools/client-runtime/state/thread-status";
-import type { Thread } from "../types";
+import type { ChatMessage, Thread } from "../types";
 import { DraftId, hydrateImagesFromPersisted, useComposerDraftStore } from "../composerDraftStore";
 import { derivePhase } from "../session-logic";
 import { makeThreadFixture, makeThreadProjectionFixture } from "../test-fixtures";
@@ -928,28 +934,13 @@ describe("waitForRevertedMessage", () => {
 
   afterEach(() => vi.restoreAllMocks());
 
-  it("restores the rewound message's thread and machine mentions beside the existing draft", async () => {
+  /** Rewinds to before the given message on a server that completes the rollback at once. */
+  function rewindTo(message: Pick<ChatMessage, "text" | "context" | "attachments">) {
     const { state, projection } = projectionAtom();
     vi.spyOn(session, "readPreparedConnection").mockReturnValue({
       httpBaseUrl: "http://localhost",
     } as never);
-    useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
-    const thread = (id: string, title: string) =>
-      threadContextRecord(
-        { environmentId: threadRef.environmentId, threadId: ThreadId.make(id) },
-        title,
-      );
-    const drafted = thread("drafted-thread", "Drafted thread");
-    const mentioned = thread("referenced-thread", "Other thread");
-    const machine = environmentContextRecord(EnvironmentId.make("env-2"), "Build box");
-    useComposerDraftStore.getState().addThreadContexts(threadRef, [drafted]);
-    const draftPrompt = useComposerDraftStore.getState().getComposerDraft(threadRef)!.prompt;
-    const sentPrompt = ensureInlineContextReferences("Review", [
-      threadContextReference(mentioned),
-      environmentContextReference(machine),
-    ]).trim();
-
-    const result = await rewindToMessage({
+    return rewindToMessage({
       message: {
         id: messageId,
         role: "user",
@@ -957,8 +948,7 @@ describe("waitForRevertedMessage", () => {
         streaming: false,
         createdAt: "2026-03-29T00:00:10.000Z",
         updatedAt: "2026-03-29T00:00:10.000Z",
-        text: sentPrompt,
-        context: { version: 1, records: [mentioned, machine] },
+        ...message,
       },
       environmentId: threadRef.environmentId,
       routeThreadRef: threadRef,
@@ -968,9 +958,8 @@ describe("waitForRevertedMessage", () => {
       checkpoint: undefined,
       draftTarget: threadRef,
       composerHasPendingAttachments: false,
-      createAssetUrl: async () => {
-        throw new Error("No attachment expected");
-      },
+      createAssetUrl: async () =>
+        AsyncResult.success({ relativeUrl: "/attachment/restored", expiresAt: 0 }),
       revertThreadCheckpoint: async () => {
         appAtomRegistry.set(state, {
           data: Option.some({
@@ -987,6 +976,29 @@ describe("waitForRevertedMessage", () => {
         return AsyncResult.success(undefined);
       },
     });
+  }
+
+  it("restores the rewound message's thread and machine mentions beside the existing draft", async () => {
+    useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+    const thread = (id: string, title: string) =>
+      threadContextRecord(
+        { environmentId: threadRef.environmentId, threadId: ThreadId.make(id) },
+        title,
+      );
+    const drafted = thread("drafted-thread", "Drafted thread");
+    const mentioned = thread("referenced-thread", "Other thread");
+    const machine = environmentContextRecord(EnvironmentId.make("env-2"), "Build box");
+    useComposerDraftStore.getState().addThreadContexts(threadRef, [drafted]);
+    const draftPrompt = useComposerDraftStore.getState().getComposerDraft(threadRef)!.prompt;
+    const sentPrompt = ensureInlineContextReferences("Review", [
+      threadContextReference(mentioned),
+      environmentContextReference(machine),
+    ]).trim();
+
+    const result = await rewindTo({
+      text: sentPrompt,
+      context: { version: 1, records: [mentioned, machine] },
+    });
 
     const prompt = `${draftPrompt}\n\n${sentPrompt}`;
     expect(result).toEqual({ error: null, prompt });
@@ -995,6 +1007,102 @@ describe("waitForRevertedMessage", () => {
       threadContexts: [drafted, mentioned],
       environmentContexts: [machine],
     });
+  });
+
+  it("brings back everything a rewound message carried, so sending it again sends the same", async () => {
+    useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+    using _fetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async () => new Response(new Uint8Array([1, 2, 3])));
+    const terminal = {
+      id: "terminal-lines",
+      threadId: threadRef.threadId,
+      createdAt: now,
+      terminalId: "terminal-1",
+      terminalLabel: "Terminal 1",
+      lineStart: 3,
+      lineEnd: 4,
+      text: "error: boom\n  at main.ts:1",
+    };
+    const comment = {
+      id: "comment-1",
+      sectionId: "file:src/main.ts",
+      sectionTitle: "File comment",
+      filePath: "src/main.ts",
+      startIndex: 0,
+      endIndex: 1,
+      rangeLabel: "+1 to +2",
+      text: "Handle the empty case",
+      diff: "+const a = 1;",
+    };
+    const annotation = {
+      id: "annotation-1",
+      pageUrl: "http://localhost:3000/checkout",
+      pageTitle: "Checkout",
+      comment: "Make this bigger",
+      elements: [],
+      regions: [{ id: "region-1", rect: { x: 1, y: 1, width: 5, height: 5 } }],
+      strokes: [],
+      styleChanges: [],
+      screenshot: null,
+      createdAt: now,
+    };
+    const screenshot = {
+      type: "image" as const,
+      id: "server-screenshot",
+      name: "preview.png",
+      mimeType: "image/png",
+      sizeBytes: 3,
+    };
+    const replyTo = responseContextRecord({
+      citation: {
+        version: 1,
+        environmentId: threadRef.environmentId,
+        threadId: threadRef.threadId,
+        messageId: MessageId.make("answer-1"),
+        text: "The build is green",
+        start: 0,
+        end: 18,
+        prefix: "",
+        suffix: "",
+      },
+      itemId: TurnItemId.make("answer-item-1"),
+      subagents: [],
+    });
+    const context = buildMessageContext({
+      terminalContexts: [terminal],
+      reviewComments: [comment],
+      previewAnnotations: [annotation],
+      replyTo,
+      attachments: [
+        { attachment: { ...screenshot, id: annotation.id }, attachmentId: screenshot.id },
+      ],
+    });
+    const text = ensureInlineContextReferences("Fix", [
+      terminalContextReference(terminal),
+      reviewCommentContextReference(comment),
+      previewAnnotationContextReference(annotation),
+    ]).trim();
+
+    const result = await rewindTo({
+      text: `${formatInlineContextReference(responseContextReference(replyTo))} ${text}`,
+      context,
+      attachments: [screenshot],
+    });
+
+    const draft = useComposerDraftStore.getState().getComposerDraft(threadRef)!;
+    expect(result).toEqual({ error: null, prompt: text });
+    // The reply returns above the composer, the rest behind the chips the text still has.
+    expect(draft).toMatchObject({ prompt: text, replyTo });
+    expect(
+      buildMessageContext({
+        ...draft,
+        attachments: draft.images.map((attachment) => ({
+          attachment,
+          attachmentId: screenshot.id,
+        })),
+      }),
+    ).toEqual(context);
   });
 
   it("rejects with the projected reason when the rollback fails for good", async () => {

@@ -49,8 +49,8 @@ import {
   waitForRevertedMessage,
 } from "../ChatView.logic";
 import { readPreparedConnection } from "../../state/session";
-import { recallComposerMessage } from "./composerPromptHistory";
 import { createSendInFlight } from "./optimisticUserMessages";
+import { rewoundMessageDraft } from "./rewoundMessageDraft";
 
 // Kept per route so a send in flight, and the multiple-model selections, survive
 // ChatView remounting while the user navigates.
@@ -164,9 +164,9 @@ export async function startFanoutThread(input: {
 }
 
 /**
- * Reverts the thread to before `message` and puts that message's text, mentions
- * and attachments back in the composer draft. Returns the restored prompt, or the
- * error to show; on error the draft is untouched.
+ * Reverts the thread to before `message` and puts that message, with everything it
+ * carried, back in the composer draft. Returns the restored prompt, or the error to
+ * show; on error the draft is untouched.
  */
 export async function rewindToMessage(input: {
   readonly message: ChatMessage;
@@ -252,39 +252,59 @@ export async function rewindToMessage(input: {
         ),
       });
     }
-    const currentPrompt = store.getComposerDraft(draftTarget)?.prompt ?? "";
-    const { prompt: restoredPrompt, mentions } = recallComposerMessage(message);
-    const nextPrompt =
-      restoredPrompt.length === 0
+    const current = store.getComposerDraft(draftTarget);
+    const currentPrompt = current?.prompt ?? "";
+    const restored = rewoundMessageDraft({ message, draft: current, threadId: input.threadId });
+    store.setPrompt(
+      draftTarget,
+      restored.prompt.length === 0
         ? currentPrompt
         : currentPrompt.length > 0
-          ? `${currentPrompt}\n\n${restoredPrompt}`
-          : restoredPrompt;
-    store.setPrompt(draftTarget, nextPrompt);
+          ? `${currentPrompt}\n\n${restored.prompt}`
+          : restored.prompt,
+    );
     // The restored prompt already carries the chips; these add only their records.
-    store.addThreadContexts(draftTarget, mentions.threadContexts, { appendReference: false });
-    store.addEnvironmentContexts(draftTarget, mentions.environmentContexts, {
-      appendReference: false,
-    });
+    const chipsPlaced = { appendReference: false };
+    store.addTerminalContexts(draftTarget, restored.terminalContexts, chipsPlaced);
+    for (const comment of restored.reviewComments)
+      store.addReviewComment(draftTarget, comment, chipsPlaced);
+    for (const annotation of restored.previewAnnotations)
+      store.addPreviewAnnotation(draftTarget, annotation, chipsPlaced);
+    store.addThreadContexts(draftTarget, restored.threadContexts, chipsPlaced);
+    store.addEnvironmentContexts(draftTarget, restored.environmentContexts, chipsPlaced);
+    if (restored.replyTo && !current?.replyTo) store.setReplyTo(draftTarget, restored.replyTo);
     const images: ComposerImageAttachment[] = [];
     const restoredFiles: ComposerFileAttachment[] = [];
     files.forEach((file, index) => {
+      const sent = message.attachments![index]!;
       const attachment = {
-        id: randomUUID(),
+        id: restored.attachmentIds[index]!,
         name: file.name,
         mimeType: file.type,
         sizeBytes: file.size,
         file,
       };
-      if (message.attachments?.[index]?.type === "image") {
-        images.push({ ...attachment, type: "image", previewUrl: URL.createObjectURL(file) });
+      if (sent.type === "image") {
+        images.push({
+          ...attachment,
+          type: "image",
+          previewUrl: URL.createObjectURL(file),
+          ...("source" in sent && sent.source ? { source: sent.source } : {}),
+        });
       } else {
-        restoredFiles.push({ ...attachment, type: "file" });
+        restoredFiles.push({
+          ...attachment,
+          type: "file",
+          ...(sent.type === "file" && "source" in sent && sent.source
+            ? { source: sent.source }
+            : {}),
+        });
       }
     });
     store.addImages(draftTarget, images, { allowDuplicates: true });
-    store.addFiles(draftTarget, restoredFiles, { allowDuplicates: true });
-    return { error: null, prompt: nextPrompt };
+    // The composer drops a file no chip points at, so one sent without a chip gets it here.
+    store.addFiles(draftTarget, restoredFiles, { allowDuplicates: true, appendReference: true });
+    return { error: null, prompt: store.getComposerDraft(draftTarget)?.prompt ?? "" };
   } catch (error) {
     return { error: error instanceof Error ? error.message : t("Failed to revert thread state.") };
   }

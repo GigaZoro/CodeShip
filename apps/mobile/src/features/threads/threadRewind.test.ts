@@ -1,4 +1,5 @@
-import { ComposerContextId, type ChatAttachment } from "@t3tools/contracts";
+import { COMPOSER_CONTEXT_KINDS, ComposerContextId, type ChatAttachment } from "@t3tools/contracts";
+import { composerContextRecordFixtures } from "@t3tools/contracts/testing/composerContextRecords";
 import {
   ATTACHMENT_ONLY_BOOTSTRAP_PROMPT,
   collectComposerContextReferences,
@@ -68,6 +69,31 @@ describe("restoredRewindDraftContent", () => {
     ]);
     // No chip names the log, so it comes back separately to get one.
     expect(result.unreferencedFiles.map((attachment) => attachment.id)).toEqual(["local-log"]);
+  });
+
+  // The fixtures name every kind in the contracts, so a kind added there is checked here too.
+  it.each(COMPOSER_CONTEXT_KINDS)("brings a sent %s chip and its record back", (kind) => {
+    const record = composerContextRecordFixtures[kind];
+    const attachment = "attachmentId" in record ? record : null;
+
+    const { content } = restoredRewindDraftContent({
+      message: {
+        text: `Look at ${formatComposerContextReference(record)} please`,
+        context: { version: 1, records: [record] },
+        attachments: attachment
+          ? [sent(attachment.attachmentId, "file", attachment.name, attachment.mimeType)]
+          : [],
+      },
+      restored: attachment ? [local("local", "file", attachment.name, attachment.mimeType)] : [],
+      createId: () => "fresh",
+    });
+
+    expect(content.context?.records).toEqual([
+      { ...record, contextId: "fresh", ...(attachment ? { attachmentId: "local" } : {}) },
+    ]);
+    expect(collectComposerContextReferences(content.text)).toMatchObject([
+      { kind, contextId: "fresh" },
+    ]);
   });
 
   it("restores an attachment-only message with an empty prompt", () => {

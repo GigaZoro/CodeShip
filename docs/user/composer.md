@@ -232,8 +232,10 @@ inside it, or a folder that contains it, since
 restoring would erase their changes. Completed subagents belonging to the reverting
 thread do not block restoring that same worktree, provided they have no queued or
 active work, pending requests, or background tasks. A thread that works in the project
-directory rewinds the conversation only. The selected prompt and its attachments return to the composer for editing and
-resending. Any unsent draft stays above the restored prompt.
+directory rewinds the conversation only. The selected prompt returns to the composer for editing and
+resending, with everything it was sent with: attachments, review comments, terminal text, page
+annotations, mentions and the answer it replies to. Any unsent draft stays above the restored
+prompt. If that draft already replies to an answer, it keeps its own reply.
 
 This removes the selected message and later conversation from the active thread
 and provider history. It does not undo external actions or separate provider

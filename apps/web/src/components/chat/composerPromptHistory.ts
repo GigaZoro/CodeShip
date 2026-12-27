@@ -12,7 +12,7 @@ import {
 import { Schema } from "effect";
 import { PLAN_IMPLEMENTATION_PROMPT_PREFIX } from "../../proposedPlan";
 
-const CLAUDE_ULTRATHINK_PREFIX = "Ultrathink:\n";
+export const CLAUDE_ULTRATHINK_PREFIX = "Ultrathink:\n";
 const REVIEW_COMMENT_BLOCK_PATTERN = /<review_comment\b[^>]*>[\s\S]*?<\/review_comment>/g;
 const TRAILING_LEGACY_CONTEXT =
   /\n*<(terminal_context|element_context|preview_annotation)>\n([\s\S]*?)\n<\/\1>\s*$/;
@@ -139,7 +139,7 @@ export function recallableComposerPrompt(
 }
 
 /** A sent message's text as the composer can hold it, with the mention records its chips need. */
-export function recallComposerMessage(
+function recallComposerMessage(
   message: Pick<ComposerPromptHistoryMessage, "text" | "context">,
 ): Pick<ComposerPromptHistoryEntry, "prompt" | "mentions"> {
   const records = message.context?.records ?? [];
