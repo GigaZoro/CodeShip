@@ -9,12 +9,16 @@ import {
   runAtomCommand,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
+import {
+  createQueuedThreadFamilies,
+  type ThreadFamilyRead,
+} from "@t3tools/client-runtime/state/threads";
 import type { MessageId } from "@t3tools/contracts";
 import type { AtomRegistry } from "effect/reactivity";
 
 import { environmentSummaries } from "./state/presentation";
 import { environmentShell, liveShellEnvironmentIdsAtom } from "./state/shell";
-import { environmentThreadShells, threadEnvironment } from "./state/threads";
+import { environmentThreadShells, threadEnvironment, threadFamilies } from "./state/threads";
 import {
   nextQueuedMessagePerThread,
   type QueuedThreadMessage,
@@ -22,7 +26,7 @@ import {
 } from "./threadOutboxStore";
 import { t } from "~/i18n";
 
-// A connected machine that dropped one send gets another try after this long.
+// A connected machine that dropped a send or the read of a chat gets another try after this long.
 const RETRY_DELAY_MS = 5_000;
 
 /**
@@ -112,19 +116,36 @@ export function startThreadOutboxDelivery(registry: AtomRegistry.AtomRegistry): 
     }
   };
 
+  const queuedFamilies = createQueuedThreadFamilies(registry, threadFamilies, drain);
+
   const drainOnce = () => {
     const { readLatest, markFailed } = useThreadOutboxStore.getState();
     // Every open tab sends, and a browser can tell this one late that another cancelled a message.
     const messages = readLatest();
+    queuedFamilies.retain(
+      new Set(messages.filter(({ failure }) => failure === null).map(({ messageId }) => messageId)),
+    );
     if (messages.length === 0) return;
     const environments = registry.get(environmentSummaries.environmentsAtom);
     for (const message of nextQueuedMessagePerThread(messages, inFlight)) {
+      const threadExists = () =>
+        registry
+          .get(environmentThreadShells.environmentThreadIndexAtom(message.environmentId))
+          .has(message.threadId);
+      const { status: shellStatus } = registry.get(
+        environmentShell.stateValueAtom(message.environmentId),
+      );
+      let familyRead: ThreadFamilyRead = "pending";
+      if (shellStatus === "live" && !threadExists()) {
+        familyRead = queuedFamilies.read(message);
+        if (familyRead !== "settled") scheduleRetry();
+      }
       const action = resolveThreadOutboxDeliveryAction({
         isCreation: false,
-        threadExists: registry
-          .get(environmentThreadShells.environmentThreadIndexAtom(message.environmentId))
-          .has(message.threadId),
-        shellStatus: registry.get(environmentShell.stateValueAtom(message.environmentId)).status,
+        // Asked again: a family that is already loaded adds the chat at once.
+        threadExists: threadExists(),
+        shellStatus,
+        familyRead,
         environmentConnected:
           environments.find((environment) => environment.environmentId === message.environmentId)
             ?.connectionState === "connected",
@@ -145,6 +166,7 @@ export function startThreadOutboxDelivery(registry: AtomRegistry.AtomRegistry): 
   drain();
   return () => {
     for (const unsubscribe of unsubscribes) unsubscribe();
+    queuedFamilies.retain(new Set());
     if (retryTimer !== null) clearTimeout(retryTimer);
   };
 }

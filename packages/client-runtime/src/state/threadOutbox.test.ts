@@ -16,43 +16,25 @@ import {
 } from "./threadOutbox.ts";
 
 describe("thread outbox delivery", () => {
-  it("only removes a missing-thread message after shell synchronization is live", () => {
-    expect(
-      resolveThreadOutboxDeliveryAction({
-        isCreation: false,
-        threadExists: false,
-        shellStatus: "synchronizing",
-        environmentConnected: true,
-      }),
-    ).toBe("wait");
-    expect(
-      resolveThreadOutboxDeliveryAction({
-        isCreation: false,
-        threadExists: false,
-        shellStatus: "live",
-        environmentConnected: true,
-      }),
-    ).toBe("remove");
-    expect(
-      resolveThreadOutboxDeliveryAction({
-        isCreation: false,
-        threadExists: true,
-        shellStatus: "live",
-        environmentConnected: true,
-      }),
-    ).toBe("send");
-  });
-
-  it("removes a missing-thread message only after a settled family read when idle children can be omitted", () => {
+  it("removes a missing-thread message only after a settled family read on a live shell", () => {
     const missing = {
       isCreation: false,
       threadExists: false,
       shellStatus: "live",
       environmentConnected: true,
     } as const;
+    // @ts-expect-error A caller must say whether the thread is gone or only left out.
+    expect(resolveThreadOutboxDeliveryAction(missing)).toBe("wait");
     expect(resolveThreadOutboxDeliveryAction({ ...missing, familyRead: "pending" })).toBe("wait");
     expect(resolveThreadOutboxDeliveryAction({ ...missing, familyRead: "failed" })).toBe("wait");
     expect(resolveThreadOutboxDeliveryAction({ ...missing, familyRead: "settled" })).toBe("remove");
+    expect(
+      resolveThreadOutboxDeliveryAction({
+        ...missing,
+        familyRead: "settled",
+        shellStatus: "synchronizing",
+      }),
+    ).toBe("wait");
   });
 
   it("sends existing-thread messages whenever connected so queued messages can steer", () => {
@@ -61,6 +43,7 @@ describe("thread outbox delivery", () => {
         isCreation: false,
         threadExists: true,
         shellStatus: "live",
+        familyRead: "pending",
         environmentConnected: true,
       }),
     ).toBe("send");
@@ -69,6 +52,7 @@ describe("thread outbox delivery", () => {
         isCreation: false,
         threadExists: true,
         shellStatus: "live",
+        familyRead: "pending",
         environmentConnected: false,
       }),
     ).toBe("wait");

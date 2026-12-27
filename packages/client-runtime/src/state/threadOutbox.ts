@@ -4,17 +4,23 @@ import type { ThreadFamilyRead } from "./threads.ts";
 
 export type ThreadOutboxDeliveryAction = "wait" | "remove" | "send";
 
-export function resolveThreadOutboxDeliveryAction(input: {
-  readonly isCreation: boolean;
-  readonly threadExists: boolean;
-  readonly shellStatus: EnvironmentShellStatus;
-  readonly environmentConnected: boolean;
-  /**
-   * Set when the shell can leave idle subagent children out: absence alone is not deletion there,
-   * only a settled family read without the row is.
-   */
-  readonly familyRead?: ThreadFamilyRead;
-}): ThreadOutboxDeliveryAction {
+export function resolveThreadOutboxDeliveryAction(
+  input: {
+    readonly threadExists: boolean;
+    readonly shellStatus: EnvironmentShellStatus;
+    readonly environmentConnected: boolean;
+  } & (
+    | { readonly isCreation: true }
+    | {
+        readonly isCreation: false;
+        /**
+         * The shell leaves older settled threads and idle subagent children out, so absence alone
+         * is not deletion: only a settled family read without the row is.
+         */
+        readonly familyRead: ThreadFamilyRead;
+      }
+  ),
+): ThreadOutboxDeliveryAction {
   if (input.isCreation) {
     if (input.threadExists) {
       return "remove";
@@ -23,10 +29,7 @@ export function resolveThreadOutboxDeliveryAction(input: {
     return input.environmentConnected && input.shellStatus === "live" ? "send" : "wait";
   }
   if (!input.threadExists) {
-    return input.shellStatus === "live" &&
-      (input.familyRead === undefined || input.familyRead === "settled")
-      ? "remove"
-      : "wait";
+    return input.shellStatus === "live" && input.familyRead === "settled" ? "remove" : "wait";
   }
   return input.environmentConnected ? "send" : "wait";
 }

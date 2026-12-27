@@ -3,6 +3,7 @@ import {
   EnvironmentId,
   MessageId,
   OrchestrationDispatchCommandError,
+  OrchestrationV2GetShellSnapshotError,
   ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
@@ -24,7 +25,11 @@ const machine = await vi.hoisted(async () => {
     connected: Atom.make(false).pipe(Atom.keepAlive),
     /** Answers one send; a rejection fails the command with it. */
     startTurn: vi.fn<(input: { readonly commandId: string }) => Promise<void>>(),
+    /** The chats in the machine's list, which leaves out older settled ones and idle subagents. */
     shellThreads: Atom.make<ReadonlyArray<string>>([]).pipe(Atom.keepAlive),
+    /** Answers one read of the chats related to a chat the list leaves out. */
+    readFamily: vi.fn<() => Promise<ReadonlyArray<string>>>(),
+    loadedFamilies: Atom.make(0).pipe(Atom.keepAlive),
   };
 });
 vi.mock("./state/presentation", async () => {
@@ -49,13 +54,29 @@ vi.mock("./state/shell", async () => {
   };
 });
 vi.mock("./state/threads", async () => {
-  const { Atom } = await import("effect/reactivity");
+  const { AsyncResult, Atom } = await import("effect/reactivity");
   const Effect = await import("effect/Effect");
-  const indexAtom = Atom.make(
-    (get) => new Map(get(machine.shellThreads).map((id) => [id, { id, runs: [], session: null }])),
+  const familyAtom = Atom.make(
+    Effect.tryPromise({
+      try: () => machine.readFamily(),
+      catch: (error) => error as OrchestrationV2GetShellSnapshotError,
+    }),
   );
+  const indexAtom = Atom.make((get) => {
+    const family =
+      get(machine.loadedFamilies) === 0 ? [] : AsyncResult.getOrElse(get(familyAtom), () => []);
+    return new Map([...get(machine.shellThreads), ...family].map((id) => [id, { id }]));
+  });
   return {
     environmentThreadShells: { environmentThreadIndexAtom: () => indexAtom },
+    threadFamilies: {
+      familyAtom: () => familyAtom,
+      mount: (registry: AtomRegistry.AtomRegistry) => {
+        registry.update(machine.loadedFamilies, (count) => count + 1);
+        return () => registry.update(machine.loadedFamilies, (count) => count - 1);
+      },
+      refresh: (registry: AtomRegistry.AtomRegistry) => registry.refresh(familyAtom),
+    },
     threadEnvironment: {
       startTurn: {
         label: "start-turn",
@@ -101,6 +122,7 @@ function setup() {
   stack.defer(() => registry.dispose());
   registry.set(machine.shellThreads, [THREAD_ID]);
   machine.startTurn.mockReset().mockResolvedValue(undefined);
+  machine.readFamily.mockReset().mockResolvedValue([]);
   return {
     registry,
     openTab: async () => {
@@ -148,5 +170,58 @@ describe("two open tabs", () => {
     await vi.advanceTimersByTimeAsync(0);
 
     expect((await browser.openTab()).getState().messages).toEqual([]);
+  });
+});
+
+describe("a chat the machine's list leaves out", () => {
+  it("a queued message to a chat missing from the live list waits for the family read and is then sent", async () => {
+    using browser = setup();
+    browser.registry.set(machine.shellThreads, []);
+    const family = Promise.withResolvers<ReadonlyArray<string>>();
+    machine.readFamily.mockReturnValueOnce(family.promise);
+    const outbox = await browser.openTab();
+    outbox.getState().enqueue(message("waiting"));
+
+    await browser.connect();
+    expect(browser.sent()).toEqual([]);
+    expect(outbox.getState().messages).toMatchObject([{ messageId: "waiting", failure: null }]);
+
+    family.resolve([THREAD_ID]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(browser.sent()).toEqual(["command-waiting"]);
+    expect(outbox.getState().messages).toEqual([]);
+    expect(browser.registry.get(machine.loadedFamilies)).toBe(0);
+  });
+
+  it("marks the message as failed when a finished read lacks the chat too", async () => {
+    using browser = setup();
+    browser.registry.set(machine.shellThreads, []);
+    const outbox = await browser.openTab();
+    outbox.getState().enqueue(message("deleted"));
+
+    await browser.connect();
+
+    expect(browser.sent()).toEqual([]);
+    expect(outbox.getState().messages).toMatchObject([
+      { failure: "The thread no longer exists on its machine." },
+    ]);
+    expect(browser.registry.get(machine.loadedFamilies)).toBe(0);
+  });
+
+  it("keeps the message waiting after a failed read and reads again", async () => {
+    using browser = setup();
+    browser.registry.set(machine.shellThreads, []);
+    machine.readFamily
+      .mockRejectedValueOnce(new OrchestrationV2GetShellSnapshotError({ message: "Busy" }))
+      .mockResolvedValueOnce([THREAD_ID]);
+    const outbox = await browser.openTab();
+    outbox.getState().enqueue(message("retried"));
+
+    await browser.connect();
+    expect(outbox.getState().messages).toMatchObject([{ failure: null }]);
+    expect(machine.readFamily).toHaveBeenCalledOnce();
+
+    await vi.advanceTimersToNextTimerAsync();
+    expect(browser.sent()).toEqual(["command-retried"]);
   });
 });

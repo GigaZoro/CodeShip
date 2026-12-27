@@ -4,6 +4,7 @@ import { translatableMessage } from "../errors/translatable.ts";
 import {
   ORCHESTRATION_V2_WS_METHODS,
   type EnvironmentId,
+  type MessageId,
   type OrchestrationV2ShellSnapshot,
   type OrchestrationV2ThreadFamily,
   type OrchestrationV2ThreadShell,
@@ -256,5 +257,50 @@ export function createThreadFamilyAtoms<R, ER, E>(
     mount,
     mountRows,
     refresh,
+  };
+}
+
+/**
+ * The families of threads that queued messages go to and the shell left out. Each stays mounted
+ * while its message waits, so the row stays readable through dispatch.
+ */
+export function createQueuedThreadFamilies(
+  registry: AtomRegistry.AtomRegistry,
+  families: Pick<ReturnType<typeof createThreadFamilyAtoms>, "familyAtom" | "mount" | "refresh">,
+  /** For a caller that would not notice it: an empty family changes no merged row. */
+  onSettled?: () => void,
+) {
+  const releases = new Map<MessageId, () => void>();
+  return {
+    /** Starts the read, or starts it again after it failed, so call it again to retry. */
+    read: (message: {
+      readonly messageId: MessageId;
+      readonly environmentId: EnvironmentId;
+      readonly threadId: ThreadId;
+    }): ThreadFamilyRead => {
+      const { messageId, environmentId, threadId } = message;
+      const family = families.familyAtom(environmentId, threadId);
+      if (!releases.has(messageId)) {
+        const release = families.mount(registry, environmentId, threadId);
+        const unsubscribe = registry.subscribe(family, (result) => {
+          if (threadFamilyRead(result) === "settled") onSettled?.();
+        });
+        releases.set(messageId, () => {
+          unsubscribe();
+          release();
+        });
+      }
+      const read = threadFamilyRead(registry.get(family));
+      if (read === "failed") families.refresh(registry, environmentId, threadId);
+      return read;
+    },
+    /** Releases the family of every message that no longer waits. */
+    retain: (waiting: ReadonlySet<MessageId>): void => {
+      for (const [messageId, release] of releases) {
+        if (waiting.has(messageId)) continue;
+        releases.delete(messageId);
+        release();
+      }
+    },
   };
 }

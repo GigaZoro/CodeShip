@@ -12,7 +12,10 @@ import {
   type AtomCommandResult,
   reportAtomCommandResult,
 } from "@t3tools/client-runtime/state/runtime";
-import { threadFamilyRead, type ThreadFamilyRead } from "@t3tools/client-runtime/state/threads";
+import {
+  createQueuedThreadFamilies,
+  type ThreadFamilyRead,
+} from "@t3tools/client-runtime/state/threads";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { managedRuntimeModeDenial } from "@t3tools/client-runtime/contract-labels";
 import {
@@ -792,9 +795,7 @@ export function createThreadOutboxDelivery(): {
     MessageId,
     { readonly revision: number; readonly workspace: QueuedThreadCreation }
   >();
-  // Targets the shell may have left out hold their thread family until they leave the queue, so
-  // the row stays readable through dispatch.
-  const familyMounts = new Map<MessageId, () => void>();
+  const queuedFamilies = createQueuedThreadFamilies(appAtomRegistry, threadFamilies);
   const blockedRecoveries = new Map<
     MessageId,
     { readonly message: QueuedThreadMessage; readonly unsubscribe: () => void }
@@ -1279,41 +1280,15 @@ export function createThreadOutboxDelivery(): {
     );
     const shellStatus = shellStatuses.get(nextQueuedMessage.environmentId) ?? "empty";
     const serverConfig = serverConfigs.get(nextQueuedMessage.environmentId);
-    let familyRead: ThreadFamilyRead | undefined;
-    if (
-      thread === undefined &&
-      creation === undefined &&
-      serverConfig?.shellThreadFamilies === true
-    ) {
-      // The family keeps the row readable through dispatch once it loads; the current shell
-      // generation's read decides whether the thread is gone.
-      if (!familyMounts.has(nextQueuedMessage.messageId)) {
-        familyMounts.set(
-          nextQueuedMessage.messageId,
-          threadFamilies.mount(
-            appAtomRegistry,
-            nextQueuedMessage.environmentId,
-            nextQueuedMessage.threadId,
-          ),
-        );
-      }
-      familyRead = threadFamilyRead(
-        appAtomRegistry.get(
-          threadFamilies.familyAtom(nextQueuedMessage.environmentId, nextQueuedMessage.threadId),
-        ),
-      );
+    let familyRead: ThreadFamilyRead = "pending";
+    if (thread === undefined && creation === undefined) {
+      familyRead = queuedFamilies.read(nextQueuedMessage);
       if (familyRead === "settled") {
         // The rows read at the start of this pass can lag the family that just settled;
         // decide from the merged rows as they are now.
         thread = findThread(
           appAtomRegistry.get(environmentThreadShells.threadShellsAtom),
           nextQueuedMessage,
-        );
-      } else if (familyRead === "failed") {
-        threadFamilies.refresh(
-          appAtomRegistry,
-          nextQueuedMessage.environmentId,
-          nextQueuedMessage.threadId,
         );
       }
     }
@@ -1325,14 +1300,14 @@ export function createThreadOutboxDelivery(): {
       // A resend goes through the same gates as the first launch.
       threadExists: thread !== undefined && !resendLaunch,
       shellStatus,
+      familyRead,
       environmentConnected: environment?.connectionState === "connected",
-      ...(familyRead === undefined ? {} : { familyRead }),
     });
     if (
       deliveryAction === "wait" &&
       shellStatus === "live" &&
-      familyRead !== undefined &&
-      familyRead !== "settled"
+      thread === undefined &&
+      creation === undefined
     ) {
       // An empty family read changes no merged row, so nothing else would wake the thread.
       return { _tag: "Backoff", messageId };
@@ -1414,6 +1389,7 @@ export function createThreadOutboxDelivery(): {
           isCreation: creation !== undefined,
           threadExists: liveThread !== undefined && !resendLaunch,
           shellStatus,
+          familyRead,
           environmentConnected: environment?.connectionState === "connected",
         });
         if (liveDeliveryAction !== "send") return;
@@ -1521,12 +1497,7 @@ export function createThreadOutboxDelivery(): {
     for (const messageId of launchedCreations.keys()) {
       if (!queuedMessageIds.has(messageId)) launchedCreations.delete(messageId);
     }
-    for (const [messageId, release] of familyMounts) {
-      if (!queuedMessageIds.has(messageId)) {
-        release();
-        familyMounts.delete(messageId);
-      }
-    }
+    queuedFamilies.retain(queuedMessageIds);
 
     for (const [threadKey, entry] of threadFibers) {
       if ((queuedMessagesByThreadKey[threadKey]?.length ?? 0) > 0 || entry.retiring) continue;
@@ -1580,8 +1551,7 @@ export function createThreadOutboxDelivery(): {
       appAtomRegistry.set(retryingQueuedMessageIdsAtom, {});
       for (const blocked of blockedRecoveries.values()) blocked.unsubscribe();
       blockedRecoveries.clear();
-      for (const release of familyMounts.values()) release();
-      familyMounts.clear();
+      queuedFamilies.retain(new Set());
     },
   };
 }
