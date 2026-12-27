@@ -92,6 +92,7 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as CheckpointService from "./CheckpointService.ts";
+import { NetworkProbe } from "./NetworkProbe.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import {
   decodeReleaseRequest,
@@ -1472,6 +1473,7 @@ function makeLocalCommandHarness(input: {
       : Layer.succeed(GitWorkflow.GitWorkflowService, input.gitWorkflow);
   const layer = ProviderTurnStart.layer.pipe(
     Layer.provideMerge(WorktreeSetupTracker.layer),
+    Layer.provideMerge(Layer.succeed(NetworkProbe, Effect.succeed(true))),
     Layer.provide(
       Layer.mergeAll(
         Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({

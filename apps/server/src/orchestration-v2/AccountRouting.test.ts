@@ -17,6 +17,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as AccountRouting from "./AccountRouting.ts";
 import { evaluateRecoveryScarcity } from "./RecoveryResumeGuard.ts";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
+import { NetworkProbe } from "./NetworkProbe.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
@@ -4798,7 +4799,7 @@ describe("verified funding for automatic admission", () => {
             observedAt: null,
             inventory: "unknown",
           },
-        });
+        }).pipe(Effect.provideService(NetworkProbe, Effect.succeed(true)));
         cache.clear();
         assert.isNull(yield* recheck);
         revoked = true;
