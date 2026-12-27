@@ -9524,6 +9524,8 @@ const catalog: MessageCatalog = {
   "It has no files.": "У ньому немає файлів.",
   "It has not answered Stop. Force stop ends the turn and kills the agent's processes, unless other working threads share them.":
     "Він не відповів на «Зупинити». Примусова зупинка завершує хід і вбиває процеси агента, якщо їх не використовують інші чати в роботі.",
+  "It is below your draft. Read it before you send.":
+    "Він під вашою чернеткою. Прочитайте його перед надсиланням.",
   "It is shared with {count} working threads. Stop those to free it.": {
     one: "Він спільний з {count} активним чатом. Зупиніть його, щоб звільнити.",
     few: "Він спільний з {count} активними чатами. Зупиніть їх, щоб звільнити.",
@@ -10015,7 +10017,6 @@ const catalog: MessageCatalog = {
   "Linked items unavailable": "Пов’язані елементи недоступні",
   "Linked machines": "Пов’язані комп’ютери",
   "Linked one way": "Пов’язано в одному напрямку",
-  "Linked prompt ready": "Запит із посилання готовий",
   "Linked prompt ready. Replace draft?": "Запит із посилання готовий. Замінити чернетку?",
   "Linked pull requests": "Прив’язані пул-реквести",
   "Linked thread": "Зв’язаний чат",
@@ -13953,7 +13954,6 @@ const catalog: MessageCatalog = {
   "Repeated commands": "Повторювані команди",
   Replace: "Замінити",
   "Replace API key": "Замінити ключ API",
-  "Replace draft": "Замінити чернетку",
   "Replace it with this version?": "Замінити її цією версією?",
   "Replaces {name}": "Замінює {name}",
   "Replay a recorded turn": "Відтворити записаний хід",
@@ -18679,8 +18679,6 @@ const catalog: MessageCatalog = {
     "Цей файл теми використовує непідтримувану версію. Очікується {version}.",
   "this thread": "цей чат",
   "This thread": "Цей чат",
-  "This thread already has a draft. Replace it with the linked prompt?":
-    "У цьому чаті вже є чернетка. Замінити її запитом із посилання?",
   "This thread does not have a workspace path to copy.":
     "У цього чату немає шляху до робочого простору, який можна скопіювати.",
   "This thread does not have a workspace path to save into.":

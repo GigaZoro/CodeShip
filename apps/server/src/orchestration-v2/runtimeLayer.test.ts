@@ -22975,6 +22975,12 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         : []),
     ];
   });
+  const autoRouteTo = (account: ServerProvider, selection: ModelSelection) => ({
+    ...autoDecision,
+    driver: account.driver,
+    selection,
+    inventory: account.usageLimits ? ("measured" as const) : ("unknown" as const),
+  });
   // Accounts whose workspace funding the registry has a recent reading for.
   let fundingRead: boolean;
   const fundingProbes: Array<ProviderInstanceId> = [];
@@ -23311,9 +23317,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
                         undefined,
                         requiredOptions,
                       ).find((profile) => accepts(provider, profile));
-                      if (selection) {
-                        return { ...autoDecision, driver: provider.driver, selection };
-                      }
+                      if (selection) return autoRouteTo(provider, selection);
                     }
                     return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
                       message: "No account with room is accepted.",
@@ -23575,7 +23579,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           ...byPerson,
           modelSelection: shown,
           requestedModelSelection: auto,
-          autoRoute: { ...autoDecision, driver: account.driver, selection: shown },
+          autoRoute: autoRouteTo(account, shown),
           dispatchMode: { type: "start_immediately" },
         });
         const firstRun = (yield* runs)[0]!;

@@ -3919,98 +3919,119 @@ it.effect("resolves a later Auto message to a manual pin made after the last run
   }).pipe(Effect.provide(layer));
 });
 
+const claudeRoute = {
+  driver: "claudeAgent",
+  model: "claude-opus-5-6",
+  shown: [{ id: "effort", value: "max" }],
+  held: [{ id: "effort", value: "high" }],
+  proven: [{ id: "effort", value: "high" }],
+  inventory: "measured",
+} as const;
 it.effect.each([
-  { scenario: "stays on the route its owner run proved", owner: "proves the pick" },
-  { scenario: "gets a new route when its owner run is gone", owner: "missing" },
-  { scenario: "gets a new route when its agent changed mode since", owner: "proves another mode" },
-] as const)("a started Auto message $scenario (AB#20440)", ({ owner }) => {
-  const dispatched: OrchestrationV2ServerCommand[] = [];
-  const checked: ModelSelection[] = [];
-  const required: Array<ModelSelection["options"]> = [];
-  const presented = {
-    instanceId: ProviderInstanceId.make("claude_old"),
-    model: "claude-opus-5-6",
-    options: [{ id: "effort", value: "max" }],
-  };
-  const saved = {
-    instanceId: ProviderInstanceId.make("claude_new"),
-    model: "claude-opus-5-6",
-    options: [
-      { id: "effort", value: "high" },
-      { id: "mode", value: "default" },
+  {
+    scenario: "stays on the route its owner run proved",
+    owner: "proves the pick",
+    ...claudeRoute,
+  },
+  { scenario: "gets a new route when its owner run is gone", owner: "missing", ...claudeRoute },
+  {
+    // Only an ACP agent reports that it left its mode, and its other options stay as they were.
+    scenario: "gets a new route when its agent changed mode since",
+    owner: "proves another mode",
+    driver: "acpRegistry",
+    model: "default",
+    shown: [
+      { id: "mode", value: "yolo" },
+      { id: "thought_level", value: "high" },
     ],
-  };
-  const silentCompaction = RunId.make("run:silent-compaction");
-  const decision = {
-    version: 1,
-    selection: saved,
-    driver: ProviderDriverKind.make("claudeAgent"),
-    workClass: "interactive",
-    reason: "only_available",
-    entitlement: "claude-plan",
-    decidedAt: "2026-12-26T12:00:00Z",
-    alternative: null,
-    resetsAt: null,
-    observedAt: null,
-    inventory: "measured",
-  } as const;
-  const route =
-    owner === "proves another mode"
-      ? { ...decision, selection: { ...saved, options: [{ id: "mode", value: "plan" }] } }
-      : decision;
-  const layer = layerDispatchChokepointTest(
-    ServerSettings.layerTest({
-      providerInstances: {
-        [presented.instanceId]: { driver: "claudeAgent", enabled: true },
-        [saved.instanceId]: { driver: "claudeAgent", enabled: true },
+    held: [
+      { id: "mode", value: "default" },
+      { id: "thought_level", value: "high" },
+    ],
+    proven: [
+      { id: "mode", value: "yolo" },
+      { id: "thought_level", value: "high" },
+    ],
+    // An ACP agent reports no usage windows.
+    inventory: "unknown",
+  } as const,
+])(
+  "a started Auto message $scenario (AB#20440)",
+  ({ owner, driver, model, shown, held, proven, inventory }) => {
+    const dispatched: OrchestrationV2ServerCommand[] = [];
+    const checked: ModelSelection[] = [];
+    const required: Array<ModelSelection["options"]> = [];
+    const presented = { instanceId: ProviderInstanceId.make("shown"), model, options: shown };
+    const saved = { instanceId: ProviderInstanceId.make("held"), model, options: held };
+    const silentCompaction = RunId.make("run:silent-compaction");
+    const decision = {
+      version: 1,
+      selection: saved,
+      driver: ProviderDriverKind.make(driver),
+      workClass: "interactive",
+      reason: "only_available",
+      entitlement: "held-plan",
+      decidedAt: "2026-12-26T12:00:00Z",
+      alternative: null,
+      resetsAt: null,
+      observedAt: null,
+      inventory,
+    } as const;
+    const route = { ...decision, selection: { ...saved, options: proven } };
+    const layer = layerDispatchChokepointTest(
+      ServerSettings.layerTest({
+        providerInstances: {
+          [presented.instanceId]: { driver, enabled: true },
+          [saved.instanceId]: { driver, enabled: true },
+        },
+      }),
+      {
+        started: true,
+        tailRunId: silentCompaction,
+        autoRouteOwnerRunId: silentCompaction,
+        runs: () =>
+          owner === "missing" ? [] : [{ id: silentCompaction, ordinal: 2, autoRoute: route }],
+        modelSelection: { ...saved, quotaAwareAuto: true },
+        latestRunModelSelection: presented,
+        accountRouting: Layer.mock(AccountRouting.AccountRouting)({
+          getAutoRoutingConstraints: () => Effect.undefined,
+          routeStartedAuto: ({ selection }) => {
+            checked.push(selection);
+            return Effect.succeed({ kind: "stay", selection });
+          },
+        }),
+        quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
+          withAdmission: (effect) => effect,
+          select: ({ requiredOptions }) => {
+            required.push(requiredOptions);
+            return Effect.succeed(decision);
+          },
+        }),
       },
-    }),
-    {
-      started: true,
-      tailRunId: silentCompaction,
-      autoRouteOwnerRunId: silentCompaction,
-      runs: () =>
-        owner === "missing" ? [] : [{ id: silentCompaction, ordinal: 2, autoRoute: route }],
-      modelSelection: { ...saved, quotaAwareAuto: true },
-      latestRunModelSelection: presented,
-      accountRouting: Layer.mock(AccountRouting.AccountRouting)({
-        getAutoRoutingConstraints: () => Effect.undefined,
-        routeStartedAuto: ({ selection }) => {
-          checked.push(selection);
-          return Effect.succeed({ kind: "stay", selection });
-        },
-      }),
-      quotaRouting: Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
-        withAdmission: (effect) => effect,
-        select: ({ requiredOptions }) => {
-          required.push(requiredOptions);
-          return Effect.succeed(decision);
-        },
-      }),
-    },
-  )(dispatched);
-  return Effect.gen(function* () {
-    const threads = yield* ThreadManagementService.ThreadManagementService;
-    yield* threads.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("command:after-silent-compaction"),
-      threadId: ThreadId.make("thread:thread-management:chokepoint"),
-      messageId: MessageId.make("message:after-silent-compaction"),
-      modelSelection: { ...presented, quotaAwareAuto: true },
-      text: "Continue",
-      attachments: [],
-      dispatchMode: { type: "start_immediately" },
-      createdBy: "user",
-      creationSource: "web",
-    });
-    expect(checked).toEqual([saved]);
-    expect(dispatched).toMatchObject([{ modelSelection: saved }]);
-    // Admission and the provider start accept a message that stays only on an exact proof.
-    expect("autoRoute" in dispatched[0]!).toBe(owner !== "proves the pick");
-    // A new route on the same account keeps the options the chat holds.
-    expect(required).toEqual(owner === "proves the pick" ? [] : [saved.options]);
-  }).pipe(Effect.provide(layer));
-});
+    )(dispatched);
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      yield* threads.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("command:after-silent-compaction"),
+        threadId: ThreadId.make("thread:thread-management:chokepoint"),
+        messageId: MessageId.make("message:after-silent-compaction"),
+        modelSelection: { ...presented, quotaAwareAuto: true },
+        text: "Continue",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "user",
+        creationSource: "web",
+      });
+      expect(checked).toEqual([saved]);
+      expect(dispatched).toMatchObject([{ modelSelection: saved }]);
+      // Admission and the provider start accept a message that stays only on an exact proof.
+      expect("autoRoute" in dispatched[0]!).toBe(owner !== "proves the pick");
+      // A new route on the same account keeps the options the chat holds.
+      expect(required).toEqual(owner === "proves the pick" ? [] : [saved.options]);
+    }).pipe(Effect.provide(layer));
+  },
+);
 
 it.effect(
   "an Auto message from a composer that shows an older account asks no options of the next one (AB#20440)",

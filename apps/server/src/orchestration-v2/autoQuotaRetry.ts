@@ -432,7 +432,8 @@ export const retryRefusedAutoRun = Effect.fn("AutoQuotaRouting.retryRefusedRun")
         payload: {
           ...thread,
           providerInstanceId: choice.selection.instanceId,
-          modelSelection: choice.selection,
+          // A client sends the chat's selection back; without the mark that takes it off Auto.
+          modelSelection: { ...choice.selection, quotaAwareAuto: true as const },
           activeProviderThreadId: providerThreadId,
           updatedAt: now,
         },
