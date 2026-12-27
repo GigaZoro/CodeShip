@@ -155,6 +155,28 @@ const make = Effect.gen(function* () {
       Effect.orDie,
     );
 
+  const projectCommandsForScope = (scope: McpThreadInvocationScope) =>
+    // The agent asks, so its thread's modes decide what of the project's own code runs for it:
+    // as they are when each piece is about to run, since the fetch in between can take a while.
+    loadThread(scope).pipe(
+      Effect.map(({ thread }) =>
+        TaskFolders.projectCommandsForAgent(thread.linkOrigin, thread, maxRuntimeMode),
+      ),
+      // A thread that cannot be read might be below Full access.
+      Effect.orElseSucceed((): TaskFolders.ProjectCommands => "agent-below-full-access"),
+    );
+
+  // The repository's hooks are its own code: below Full access, Git starts none of them.
+  const withRepositoryHooksForScope = (scope: McpThreadInvocationScope) =>
+    Effect.provideServiceEffect(
+      GitVcsDriver.RepositoryHooks,
+      projectCommandsForScope(scope).pipe(
+        Effect.map((policy): GitVcsDriver.RepositoryHooksPolicy =>
+          policy === "permitted" ? { _tag: "all" } : { _tag: "none" },
+        ),
+      ),
+    );
+
   const performHandoff = Effect.fn("WorktreeMcpService.performHandoff")(function* (
     scope: McpThreadInvocationScope,
     input: WorktreeMcpHandoffInput,
@@ -178,34 +200,18 @@ const make = Effect.gen(function* () {
 
     const project = yield* loadProject(scope, projection.thread.projectId);
     const projectCwd = project.workspaceRoot;
-    // The agent asks, so its thread's modes decide what of the project's own code runs for it:
-    // as they are when each piece is about to run, since the fetch in between can take a while.
-    const projectCommandsNow = loadThread(scope).pipe(
-      Effect.map(({ thread }) =>
-        TaskFolders.projectCommandsForAgent(thread.linkOrigin, thread, maxRuntimeMode),
-      ),
-      // A thread that cannot be read might be below Full access.
-      Effect.orElseSucceed((): TaskFolders.ProjectCommands => "agent-below-full-access"),
-    );
-    // The repository's hooks are its own code: below Full access, Git starts none of them.
-    const withRepositoryHooksNow = Effect.provideServiceEffect(
-      GitVcsDriver.RepositoryHooks,
-      projectCommandsNow.pipe(
-        Effect.map((policy): GitVcsDriver.RepositoryHooksPolicy =>
-          policy === "permitted" ? { _tag: "all" } : { _tag: "none" },
-        ),
-      ),
-    );
+    const projectCommandsNow = projectCommandsForScope(scope);
+    const withRepositoryHooksNow = withRepositoryHooksForScope(scope);
 
     // A project that tracks repositories moves into a task folder: its own folder, which need
     // not be a repository, and a worktree of each tracked one.
     const taskPlan = yield* taskFolders
       .plan({ projectId: project.id })
-      .pipe(asOperationFailed("Unable to read the project's repositories"));
+      .pipe(withRepositoryHooksNow, asOperationFailed("Unable to read the project's repositories"));
     const projectIsRepository = taskPlan === null || taskPlan.projectIsRepository;
     const localStatus = yield* gitWorkflow
       .localStatus({ cwd: projectCwd })
-      .pipe(asOperationFailed("Unable to read git status"));
+      .pipe(withRepositoryHooksNow, asOperationFailed("Unable to read git status"));
     if (projectIsRepository && !localStatus.isRepo) {
       return yield* failure(
         "invalid_request",
@@ -216,12 +222,13 @@ const make = Effect.gen(function* () {
     const localBranchNames = projectIsRepository
       ? yield* gitWorkflow
           .listLocalBranchNames(projectCwd)
-          .pipe(asOperationFailed("Unable to list branches"))
+          .pipe(withRepositoryHooksNow, asOperationFailed("Unable to list branches"))
       : [];
     if (localBranchNames.includes(input.branch)) {
       const existingRef = yield* gitWorkflow
         .listRefs({ cwd: projectCwd, query: input.branch, refKind: "local" })
         .pipe(
+          withRepositoryHooksNow,
           Effect.map((result) =>
             result.refs.find((ref) => ref.name === input.branch && ref.isRemote !== true),
           ),
@@ -432,7 +439,7 @@ const make = Effect.gen(function* () {
 
         yield* vcsStatusBroadcaster
           .refreshStatus(worktreePath)
-          .pipe(Effect.ignoreCause({ log: true }), Effect.forkDetach);
+          .pipe(withRepositoryHooksNow, Effect.ignoreCause({ log: true }), Effect.forkDetach);
 
         let setupScript: WorktreeMcpSetupScriptStatus = { status: "skipped" };
         // The saved setup script is the project's code too: below Full access it waits for a person.
@@ -529,6 +536,7 @@ const make = Effect.gen(function* () {
         worktreePath === null
           ? null
           : yield* gitWorkflow.unmergedWork({ cwd: worktreePath }).pipe(
+              withRepositoryHooksForScope(scope),
               Effect.map(({ unmergedCommitCount, changedFileCount }) => ({
                 unmergedCommitCount,
                 changedFileCount,
