@@ -426,8 +426,9 @@ describe("preview guest input", () => {
         { text: "note" },
         undefined,
         undefined,
-        async () => {
+        async (dispatch) => {
           if (held) throw new Error("Held");
+          return dispatch();
         },
       );
     const typing = type();
