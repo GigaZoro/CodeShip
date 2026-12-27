@@ -37,6 +37,8 @@ export interface SqliteClientConfig {
   readonly readerWorker?: boolean | undefined;
   /** Runs the writer and WAL checkpoints off the event loop. Ignored for in-memory databases. */
   readonly writerWorker?: boolean | undefined;
+  /** `false` leaves checkpoints to the caller, for a job that opens a database once. */
+  readonly checkpointWorker?: boolean | undefined;
   /** Uncheckpointed WAL frame cap that triggers an immediate passive checkpoint. */
   readonly checkpointFrames?: number | undefined;
   /** Minimum interval between background WAL checkpoints unless `checkpointFrames` is reached. */
@@ -1087,7 +1089,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   // Opening now fails the layer for a file that is not a database, not its first query.
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
-  if (writerWorker && options.readonly !== true) {
+  if (writerWorker && options.readonly !== true && options.checkpointWorker !== false) {
     const positiveInt = (value: number | undefined, fallback: number, min: number) =>
       value !== undefined && Number.isFinite(value) ? Math.max(min, Math.trunc(value)) : fallback;
     const checkpointFrames = positiveInt(options.checkpointFrames, CHECKPOINT_FRAMES, 1);

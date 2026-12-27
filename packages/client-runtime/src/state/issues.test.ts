@@ -184,6 +184,13 @@ describe("createIssueEnvironmentAtoms", () => {
       yield* shows("Edited title");
       expect(calls).toEqual(["summary 1", "detail 1", "summary 1"]);
 
+      // A link that opened the issue may leave the host out; the row still shows that read.
+      title = "Linked title";
+      const { host: _host, ...linkedRef } = at("1").input;
+      registry.mount(issues.detail({ ...at("1"), input: linkedRef }));
+      yield* shows("Linked title");
+      expect(calls.splice(3)).toEqual(["detail 1", "summary 1"]);
+
       const unlinked = issues.detail(at("2"));
       registry.mount(unlinked);
       yield* AtomRegistry.getResult(registry, unlinked, { suspendOnWaiting: true });

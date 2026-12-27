@@ -2,6 +2,7 @@ import { NotebookTextIcon } from "lucide-react";
 import { lazy, Suspense, useState } from "react";
 import { t } from "~/i18n";
 
+import { RenderErrorBoundary } from "./RenderErrorBoundary";
 import { Button } from "./ui/button";
 import {
   Dialog,
@@ -38,15 +39,32 @@ function ReleaseNotes() {
           onChange={(event) => setQuery(event.target.value)}
         />
       </DialogHeader>
-      <Suspense
+      <RenderErrorBoundary
         fallback={
           <DialogPanel>
-            <Spinner size="md" tone="muted" />
+            <p role="alert">{t("Could not load the release notes.")}</p>
+            {/* Browsers remember a failed import, so only a reload asks for it again. */}
+            <Button
+              className="mt-3"
+              variant="outline"
+              size="sm"
+              onClick={() => window.location.reload()}
+            >
+              {t("Reload app")}
+            </Button>
           </DialogPanel>
         }
       >
-        <ReleaseNotesHistory key={search} search={search} />
-      </Suspense>
+        <Suspense
+          fallback={
+            <DialogPanel>
+              <Spinner size="md" tone="muted" />
+            </DialogPanel>
+          }
+        >
+          <ReleaseNotesHistory key={search} search={search} />
+        </Suspense>
+      </RenderErrorBoundary>
     </>
   );
 }

@@ -229,14 +229,14 @@ export const withThreadCatalog = <
                   }).pipe(Effect.andThen(Effect.fail(catalogUnavailable()))),
                 ),
               );
-            const served = yield* core.tools.list(invocation);
+            const served = yield* Effect.cached(core.tools.list(invocation));
             const { tools: pinned, direct } =
               (yield* stored(catalog.read(threadScope))) ??
-              (yield* stored(catalog.pin(threadScope, served)));
+              (yield* stored(catalog.pin(threadScope, yield* served)));
             const tools =
               invocation.requestContext.clientInfo?.name === CODEX_MCP_CLIENT
                 ? pinned
-                : withServedAnswers(pinned, served);
+                : withServedAnswers(pinned, yield* served);
             if (!deferred) return tools.filter((tool) => tool.name !== TOOL_SEARCH);
             const loaded = yield* stored(catalog.loaded(threadId));
             return tools.filter((tool) => direct.has(tool.name) || loaded.has(tool.name));
