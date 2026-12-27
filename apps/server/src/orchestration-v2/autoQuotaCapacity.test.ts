@@ -440,6 +440,7 @@ describe("autoQuotaCapacities", () => {
       typeof verifyInitializedAutoRoute
     >[0]["registry"]["confirmAutoCredentialOwner"],
     bound = false,
+    online = true,
   ) => {
     const candidates = { ...context([observed]), mcpSignInsNeeded: new Map() };
     const decision: AutoRouteDecision = {
@@ -467,7 +468,7 @@ describe("autoQuotaCapacities", () => {
         ...(confirmAutoCredentialOwner === undefined ? {} : { confirmAutoCredentialOwner }),
       },
       accounts: { quotaCandidateContext: () => Effect.succeed(candidates) },
-    });
+    }).pipe(Effect.provideService(NetworkProbe, Effect.succeed(online)));
   };
 
   // regression: AB#15580 a lookup that timed out left the account unnamed, and the turn ended as if
@@ -478,13 +479,12 @@ describe("autoQuotaCapacities", () => {
     { check: "never answered", confirm: neverAnswered },
   ])("leaves a start whose account has no name yet to a retry: owner check $check", (row) =>
     Effect.gen(function* () {
-      const check = verifySavedLogin(owner(a, "google-account"), owner(b), row.confirm, true).pipe(
-        Effect.flip,
-      );
-      expect(yield* check).toBeInstanceOf(AutoStartAccountUnanswered);
-      expect(
-        yield* check.pipe(Effect.provideService(NetworkProbe, Effect.succeed(false))),
-      ).toBeInstanceOf(AutoAccountCheckOfflineError);
+      const check = (online: boolean) =>
+        verifySavedLogin(owner(a, "google-account"), owner(b), row.confirm, true, online).pipe(
+          Effect.flip,
+        );
+      expect(yield* check(true)).toBeInstanceOf(AutoStartAccountUnanswered);
+      expect(yield* check(false)).toBeInstanceOf(AutoAccountCheckOfflineError);
     }),
   );
 
