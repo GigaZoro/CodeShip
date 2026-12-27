@@ -23209,23 +23209,11 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         });
         return yield* wakeRunOf(threadId);
       });
-      /** Sends the way clients and server senders do: the account is chosen before admission. */
-      const sendToChat = Effect.fnUntraced(
-        function* (
-          threadId: ThreadId,
-          sent: Pick<DispatchCommand, "createdBy" | "creationSource"> & Partial<DispatchCommand>,
-        ) {
+      /** Dispatches the way clients and server senders do: the account is chosen before admission. */
+      const dispatchRouted = Effect.fnUntraced(
+        function* (command: OrchestrationV2Command) {
           const threads = yield* ThreadManagementService.ThreadManagementService;
-          yield* threads.dispatch({
-            type: "message.dispatch",
-            commandId: CommandId.make(`${threadId}:sent`),
-            threadId,
-            messageId: MessageId.make(`${threadId}:sent`),
-            text: "Go on.",
-            attachments: [],
-            dispatchMode: { type: "queue_after_active" },
-            ...sent,
-          });
+          yield* threads.dispatch(command);
         },
         Effect.provide(
           ThreadManagementService.layer.pipe(
@@ -23250,6 +23238,20 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           ),
         ),
       );
+      const sendToChat = (
+        threadId: ThreadId,
+        sent: Pick<DispatchCommand, "createdBy" | "creationSource"> & Partial<DispatchCommand>,
+      ) =>
+        dispatchRouted({
+          type: "message.dispatch",
+          commandId: CommandId.make(`${threadId}:sent`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:sent`),
+          text: "Go on.",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          ...sent,
+        });
       const wakeRunOf = Effect.fnUntraced(function* (threadId: ThreadId) {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         return (yield* orchestrator.getThreadProjection(threadId)).runs.find(
@@ -23394,7 +23396,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       it.effect.each([
         { sent: "while it runs", running: true },
         { sent: "after it ends" },
-        { sent: "while it runs and its agent changed mode", running: true, changesMode: true },
+        { sent: "while it runs, before its agent changed mode", running: true, changesMode: true },
         { sent: "after it ends and its agent changed mode", changesMode: true },
         { sent: "after its account ran out", runsOut: true },
       ])(
@@ -23516,20 +23518,27 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               : {
                   ...modelSelection,
                   instanceId: alternateInstanceId,
-                  ...(changesMode && { options: [{ id: "mode", value: "default" }] }),
+                  ...(changesMode && !running && { options: [{ id: "mode", value: "default" }] }),
                 };
-            if (changesMode)
-              yield* eventSink.write({
-                events: [
-                  {
-                    id: EventId.make(`${threadId}:mode-changed`),
-                    type: "thread.model-selection-updated",
-                    threadId,
-                    occurredAt: now,
-                    payload: { ...thread, modelSelection: { ...expected, quotaAwareAuto: true } },
+            const changeMode = eventSink.write({
+              events: [
+                {
+                  id: EventId.make(`${threadId}:mode-changed`),
+                  type: "thread.model-selection-updated",
+                  threadId,
+                  occurredAt: now,
+                  payload: {
+                    ...thread,
+                    modelSelection: {
+                      ...expected,
+                      options: [{ id: "mode", value: "default" }],
+                      quotaAwareAuto: true,
+                    },
                   },
-                ],
-              });
+                },
+              ],
+            });
+            if (changesMode && !running) yield* changeMode;
             codexHasRoom = !runsOut;
             codexAlternateHasRoom = !runsOut;
             claudeHasRoom = runsOut;
@@ -23542,8 +23551,20 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               ...byPerson,
             });
             if (running) {
+              // An agent's own mode change is saved when its turn ends, after the message queued.
+              if (changesMode) yield* changeMode;
               yield* complete(compaction);
               yield* orchestrator.resumeQueuedRuns;
+            }
+            if (running && changesMode) {
+              const held = (yield* runs).find((run) => run.userMessageId === messageId)!;
+              assert.equal(held.status, "queued");
+              assert.isTrue(held.queueNeedsAutoRoute);
+              yield* dispatchRouted({
+                type: "queue.resume",
+                commandId: CommandId.make(`${threadId}:resume`),
+                threadId,
+              });
             }
             const after = yield* orchestrator.getThreadProjection(threadId);
             const next = after.runs.find((run) => run.userMessageId === messageId)!;

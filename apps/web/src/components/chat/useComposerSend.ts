@@ -1750,6 +1750,8 @@ export function useComposerSend(input: ComposerSendInput) {
         // An image-only message has nothing to copy, but its failure still needs a notice.
         toastManager.add(
           stackedThreadToast({
+            // Same-titled notices without an action merge, which would drop an earlier reason.
+            id: `message-not-sent:${messageIdForSend}`,
             type: "error",
             title: failureTitle,
             description: sendFailureDescription({

@@ -1036,6 +1036,40 @@ it("keeps every failed message copyable when sends fail one after another (AB#20
   ]);
 });
 
+it("keeps the reason of every failed image-only message (AB#20442)", async () => {
+  const thread = threadWithHistory("two-failed-images", 1);
+  using _environment = holdMessageDispatch(thread);
+  using _uploads = acceptAttachmentUploads();
+  await using _app = await openSendTest(thread.id);
+  await expect.element(page.getByText(`Answer 0 for ${thread.id}.`)).toBeVisible();
+  const editor = page.getByTestId("composer-editor");
+  const draftImages = () =>
+    useComposerDraftStore.getState().getComposerDraft(scopeThreadRef(ENVIRONMENT_ID, thread.id))
+      ?.images ?? [];
+  const pasteImage = async () => {
+    const clipboardData = new DataTransfer();
+    clipboardData.items.add(new File([PNG], "shot.png", { type: "image/png" }));
+    (await editor.findElement()).dispatchEvent(
+      new ClipboardEvent("paste", { clipboardData, bubbles: true, cancelable: true }),
+    );
+    await vi.waitFor(() => expect(draftImages()).toHaveLength(1));
+  };
+  const notices = page.getByRole("region", { name: "Notifications" });
+
+  await userEvent.click(editor);
+  await pasteImage();
+  for (const [index, reason] of ["First reason", "Second reason"].entries()) {
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(sentMessages()).toHaveLength(index + 1));
+    expect(draftImages()).toHaveLength(0);
+    await pasteImage();
+    await rejectPendingCommand(reason);
+    await expect.element(notices.getByText(new RegExp(reason))).toBeVisible();
+  }
+
+  await expect.element(notices.getByText(/First reason/)).toBeVisible();
+});
+
 it("does not restore a delivered message if the dispatch reply fails after the server echo", async () => {
   const thread = threadWithHistory("confirmed-send", 1);
   using _environment = holdMessageDispatch(thread);
