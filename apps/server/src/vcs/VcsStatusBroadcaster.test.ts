@@ -29,6 +29,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import { applyGitStatusStreamEvent } from "@t3tools/shared/git";
 
+import * as GitVcsDriver from "./GitVcsDriver.ts";
 import * as VcsAutomaticFetchInterval from "./VcsAutomaticFetchInterval.ts";
 import * as VcsStatusBroadcaster from "./VcsStatusBroadcaster.ts";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
@@ -2664,6 +2665,105 @@ describe("VcsStatusBroadcaster", () => {
       assert.equal(state.remoteStatusCalls, 3);
     }).pipe(Effect.provide(layerTestFor(state)));
   });
+
+  it.effect(
+    "preserves each queued refresh caller's RepositoryHooks policy in both orders without sharing incompatible policies",
+    () => {
+      const observedPolicies: Array<GitVcsDriver.RepositoryHooksPolicy> = [];
+      const state: Parameters<typeof layerTestFor>[0] = {
+        currentLocalStatus: baseLocalStatus,
+        currentRemoteStatus: baseRemoteStatus,
+        localStatusCalls: 0,
+        remoteStatusCalls: 0,
+        localInvalidationCalls: 0,
+        remoteInvalidationCalls: 0,
+      };
+
+      return Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+
+        // Order 1: unrestricted ("all") running while two restricted ("none") and one "all" queue behind it.
+        const firstStarted = yield* Deferred.make<void>();
+        const finishFirst = yield* Deferred.make<void>();
+        let gatedFirst = true;
+        state.beforeRemoteStatus = Effect.gen(function* () {
+          observedPolicies.push(yield* GitVcsDriver.RepositoryHooks);
+          if (gatedFirst) {
+            gatedFirst = false;
+            yield* Deferred.succeed(firstStarted, undefined);
+            yield* Deferred.await(finishFirst);
+          }
+        });
+
+        const unrestrictedFirst = yield* broadcaster
+          .refreshStatus("/repo")
+          .pipe(
+            Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
+            Effect.forkScoped,
+          );
+        yield* Deferred.await(firstStarted);
+
+        const queuedRound1 = yield* Effect.all(
+          [
+            broadcaster
+              .refreshStatus("/repo")
+              .pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" })),
+            broadcaster
+              .refreshStatus("/repo")
+              .pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" })),
+            broadcaster
+              .refreshStatus("/repo")
+              .pipe(Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" })),
+          ],
+          { concurrency: "unbounded" },
+        ).pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* Deferred.succeed(finishFirst, undefined);
+        yield* Fiber.join(unrestrictedFirst);
+        yield* Fiber.join(queuedRound1);
+
+        // Two "none" callers coalesce into one restricted follow-up; "all" gets its own follow-up.
+        assert.deepStrictEqual(observedPolicies, [
+          { _tag: "all" },
+          { _tag: "none" },
+          { _tag: "all" },
+        ]);
+
+        // Order 2: restricted ("none") running while unrestricted ("all") queues behind it.
+        observedPolicies.length = 0;
+        const secondStarted = yield* Deferred.make<void>();
+        const finishSecond = yield* Deferred.make<void>();
+        let gatedSecond = true;
+        state.beforeRemoteStatus = Effect.gen(function* () {
+          observedPolicies.push(yield* GitVcsDriver.RepositoryHooks);
+          if (gatedSecond) {
+            gatedSecond = false;
+            yield* Deferred.succeed(secondStarted, undefined);
+            yield* Deferred.await(finishSecond);
+          }
+        });
+
+        const restrictedFirst = yield* broadcaster
+          .refreshStatus("/repo")
+          .pipe(
+            Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "none" }),
+            Effect.forkScoped,
+          );
+        yield* Deferred.await(secondStarted);
+
+        const queuedUnrestricted = yield* broadcaster
+          .refreshStatus("/repo")
+          .pipe(
+            Effect.provideService(GitVcsDriver.RepositoryHooks, { _tag: "all" }),
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        yield* Deferred.succeed(finishSecond, undefined);
+        yield* Fiber.join(restrictedFirst);
+        yield* Fiber.join(queuedUnrestricted);
+
+        assert.deepStrictEqual(observedPolicies, [{ _tag: "none" }, { _tag: "all" }]);
+      }).pipe(Effect.provide(layerTestFor(state)));
+    },
+  );
 
   it.effect("a failed refresh releases interrupted waiters and runs the shared follow-up", () => {
     const state: Parameters<typeof layerTestFor>[0] = {
