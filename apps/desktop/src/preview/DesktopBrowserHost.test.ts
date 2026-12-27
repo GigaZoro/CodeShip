@@ -120,6 +120,34 @@ const RELAY_RESETS: ReadonlyArray<readonly [string, Record<string, unknown>]> = 
 ];
 const SCREENCAST_RESET = ["Page.stopScreencast", {}] as const;
 
+/** One frame of a page, which runs what it is told only once it is done with its input. */
+const makeFrame = () => {
+  let token: string | null = "FRAME-TOKEN";
+  const { promise: idle, resolve: finish } = Promise.withResolvers<unknown>();
+  return {
+    frame: {
+      get frameToken() {
+        // As Electron does for a frame that crashed or was removed.
+        if (token === null) throw new Error("Render frame was disposed");
+        return token;
+      },
+      executeJavaScript: () => idle,
+    },
+    finish: () => finish(0),
+    crash: () => void (token = null),
+    /** Another site's page takes the frame's place, and the old one answers nothing. */
+    leave: () => void (token = "NEXT-TOKEN"),
+  };
+};
+
+/** Finds the mouse over the page's one cross-site frame. */
+const FRAME_LOOKUP: Record<string, unknown> = {
+  "Page.getLayoutMetrics": { cssLayoutViewport: { pageX: 0, pageY: 0 } },
+  "DOM.getNodeForLocation": { backendNodeId: 1 },
+  "DOM.describeNode": { node: { frameId: "FRAME" } },
+  "DOM.getBoxModel": { model: { content: [0, 0, 100, 0, 100, 100, 0, 100] } },
+};
+
 let nextWebContentsId = 1;
 const makeDebuggee = (
   options: {
@@ -137,6 +165,7 @@ const makeDebuggee = (
     readonly hold?: ReadonlyArray<string>;
     /** Whether this session, undefined for the page, is slow to hear where its file requests go. */
     readonly holdFileRequests?: (sessionId: string | undefined) => boolean;
+    readonly frames?: ReadonlyArray<ReturnType<typeof makeFrame>["frame"]>;
   } = {},
 ) => {
   const emitter = new NodeEvents.EventEmitter();
@@ -238,6 +267,7 @@ const makeDebuggee = (
     getUserAgent: () => "Electron",
     isLoadingMainFrame: () => options.loading === true,
     isDestroyed: () => destroyed,
+    mainFrame: { framesInSubtree: options.frames ?? [] },
   });
   return {
     tab: {
@@ -1549,13 +1579,7 @@ describe("DesktopBrowserHost", () => {
   it.effect("fails mouse input whose frame detaches before taking it, then moves on", () =>
     Effect.gen(function* () {
       const host = yield* makeDrawnHost;
-      const lookup: Record<string, unknown> = {
-        "Page.getLayoutMetrics": { cssLayoutViewport: { pageX: 0, pageY: 0 } },
-        "DOM.getNodeForLocation": { backendNodeId: 1 },
-        "DOM.describeNode": { node: { frameId: "FRAME" } },
-        "DOM.getBoxModel": { model: { content: [0, 0, 100, 0, 100, 100, 0, 100] } },
-      };
-      const debuggee = makeDebuggee({ answer: (method) => lookup[method] });
+      const debuggee = makeDebuggee({ answer: (method) => FRAME_LOOKUP[method] });
       host.attach(key, debuggee.tab);
       const errors: Array<string> = [];
       yield* host.events.pipe(
@@ -2669,6 +2693,57 @@ describe("DesktopBrowserHost", () => {
         expect(host.mayBeRelayed(source)).toBe(true);
         yield* later(1);
         expect(host.mayBeRelayed(source)).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(
+    (["its connection", "the page's debugger"] as const).flatMap((lost) =>
+      (["finish", "crash", "leave"] as const).map((ending) => [lost, ending] as const),
+    ),
+  )(
+    "holds a press that lost its answer with %s for a relayed one until its frame can %s",
+    ([lost, ending]) =>
+      Effect.gen(function* () {
+        const page = makeFrame();
+        const busy = makeFrame();
+        const { host, debuggee, source, later } = yield* uploadPage("person", {
+          answer: (method) => FRAME_LOOKUP[method],
+          frames: [page.frame, busy.frame],
+        });
+        debuggee.emit("Target.attachedToTarget", {
+          sessionId: "FRAME-SESSION",
+          targetInfo: { targetId: "FRAME", type: "iframe" },
+        });
+        yield* command(host, 3, "Input.dispatchMouseEvent");
+        yield* settle;
+        expect(debuggee.sessionIds.at(-1)).toBe("FRAME-SESSION");
+
+        if (lost === "its connection") {
+          yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+          debuggee.emit("Target.detachedFromTarget", { sessionId: "FRAME-SESSION" });
+        } else {
+          debuggee.refuse(3);
+        }
+        page.finish();
+        yield* settle;
+
+        // What the press does is still the agent's, until someone takes the page over.
+        yield* later(60_000);
+        expect(host.agentLedPage(source)).toBe(true);
+        host.personActed(source);
+        expect(host.agentLedPage(source)).toBe(false);
+        yield* later(60_000);
+        expect(host.mayBeRelayed(source)).toBe(true);
+
+        busy[ending]();
+        yield* settle;
+        if (ending === "finish") {
+          // Electron tells of the menu just after the frame is done with the press.
+          expect(host.mayBeRelayed(source)).toBe(true);
+          yield* later(5_001);
+        }
+        expect(host.mayBeRelayed(source)).toBe(false);
+        expect(host.personLedPage(source)).toBe(true);
       }).pipe(Effect.scoped),
   );
 
