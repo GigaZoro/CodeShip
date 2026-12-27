@@ -631,13 +631,11 @@ export const make = Effect.gen(function* () {
    */
   const takeScreenshot = (
     tab: AttachedTab,
-    relay: CdpRelayConnection,
-    ownerLive: () => boolean,
+    live: () => boolean,
     /** Sends only while `current` holds; holds focus only while `held`. */
     capture: (current: () => boolean, held: boolean) => Promise<unknown>,
   ) =>
     new Promise<unknown>((resolve, reject) => {
-      const live = () => tab.relay === relay && ownerLive();
       const waiting = {
         start: () => {
           if (!live()) {
@@ -1051,15 +1049,26 @@ export const make = Effect.gen(function* () {
     // person's at this window, so relayed input waits until they finish.
     const annotated = (method: string) =>
       method.startsWith("Input.") && tab.debuggee.annotating?.() === true;
+    const detachedOwners = new Set<string>();
+    /** Whether the session that sent something still stands, and the connection it came over. */
+    const connected = (owner: string | undefined) =>
+      tab.relay === relay && (owner === undefined || !detachedOwners.has(owner));
     const send = async (
       method: string,
       params: Record<string, unknown>,
       sessionId: string | undefined,
-      { by, acted }: Pick<RelayedInput, "by"> & { readonly acted: () => void },
+      {
+        owner,
+        by,
+        acted,
+      }: Pick<RelayedInput, "by"> & {
+        readonly owner: string | undefined;
+        readonly acted: () => void;
+      },
     ) => {
       const ready = async () => {
         for (;;) {
-          if (tab.relay !== relay) throw new Error("The preview connection that sent this closed.");
+          if (!connected(owner)) throw new Error("The preview connection that sent this closed.");
           if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
           acted();
           if (tab.fileRequests.change === null) return;
@@ -1113,7 +1122,6 @@ export const make = Effect.gen(function* () {
       if (method === "Network.clearBrowserCookies") await cookiesCleared?.();
       return result;
     };
-    const detachedOwners = new Set<string>();
     /** Viewers and recordings stream; the agent's own sessions never do. */
     const streamingOwners = new Set<string>();
     const relay: CdpRelayConnection = createCdpRelayConnection(
@@ -1171,7 +1179,7 @@ export const make = Effect.gen(function* () {
             const sendUnlessStale = () =>
               stale()
                 ? Promise.reject(new Error("The page this screenshot was for has moved on."))
-                : send(method, params, sessionId, { by, acted });
+                : send(method, params, sessionId, { owner, by, acted });
             const run = () =>
               current === undefined || stale()
                 ? sendUnlessStale()
@@ -1181,8 +1189,7 @@ export const make = Effect.gen(function* () {
           return method === "Page.captureScreenshot"
             ? takeScreenshot(
                 tab,
-                relay,
-                () => owner === undefined || !detachedOwners.has(owner),
+                () => connected(owner),
                 (current, held) =>
                   held ? holdFocus(tab, owner, () => forward(current)) : forward(current),
               )
