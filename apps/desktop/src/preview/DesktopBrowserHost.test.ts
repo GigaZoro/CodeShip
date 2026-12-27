@@ -2232,26 +2232,31 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("returns the file requests of a person's page to them soon after others acted", () =>
-    Effect.gen(function* () {
-      const { host, asks, later } = yield* uploadPage("person");
-      expect(asks()).toBe("person");
+  it.effect(
+    "returns the file requests of a person's page to them as others' last act expires",
+    () =>
+      Effect.gen(function* () {
+        const { host, asks, later } = yield* uploadPage("person");
+        expect(asks()).toBe("person");
 
-      yield* agentStep(host, true);
-      expect(asks()).toBe("server");
-      yield* later(60_000);
-      expect(asks()).toBe("server");
-      yield* agentStep(host, false);
-      yield* later(3_000);
-      expect(asks()).toBe("server");
-      yield* later(8_000);
-      expect(asks()).toBe("person");
+        yield* agentStep(host, true);
+        expect(asks()).toBe("server");
+        yield* later(60_000);
+        expect(asks()).toBe("server");
+        yield* agentStep(host, false);
+        yield* later(3_000);
+        yield* agentActs(host);
+        yield* later(5_000);
+        expect(asks()).toBe("server");
+        yield* later(1);
+        expect(asks()).toBe("person");
 
-      yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
-      expect(asks()).toBe("server");
-      yield* later(11_000);
-      expect(asks()).toBe("person");
-    }).pipe(Effect.scoped),
+        yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+        yield* later(5_000);
+        expect(asks()).toBe("server");
+        yield* later(1);
+        expect(asks()).toBe("person");
+      }).pipe(Effect.scoped),
   );
 
   it.effect("holds relayed input until the page heard where its file requests go", () =>
@@ -2356,6 +2361,62 @@ describe("DesktopBrowserHost", () => {
       expect(asks()).toBe("server");
       host.windowInput(source);
       expect(asks()).toBe("person");
+    }).pipe(Effect.scoped),
+  );
+
+  /** Sends the server's client more than it can take, which ends its connection to the page. */
+  const overflowRelay = (debuggee: ReturnType<typeof makeDebuggee>) =>
+    Effect.sync(() => {
+      debuggee.emit("Runtime.consoleAPICalled", {
+        args: Array(2048).fill("x".repeat(40 * 1024)),
+      });
+    }).pipe(Effect.andThen(settle));
+
+  it.effect("still follows who leads a page that its server lost to an oversized event", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, asks, later } = yield* uploadPage("person");
+      yield* attachToPage(host);
+      yield* agentStep(host, true);
+      yield* overflowRelay(debuggee);
+      // The page can still ask for the file that the agent's last click leads to.
+      yield* later(5_000);
+      expect(asks()).toBe("server");
+      yield* later(1);
+      expect(asks()).toBe("person");
+
+      // Nothing reaches the page over the old connection, and a new one goes on from there.
+      yield* agentStep(host, true);
+      expect(asks()).toBe("person");
+      host.attach(key, debuggee.tab);
+      yield* agentStep(host, true);
+      expect(asks()).toBe("server");
+      yield* later(1);
+      host.windowInput(source);
+      expect(asks()).toBe("person");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("keeps the pickers of an agent's lost page closed until a person acts there", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, asks, later } = yield* uploadPage("agent");
+      yield* attachToPage(host);
+      yield* overflowRelay(debuggee);
+      yield* later(60_000);
+      expect(asks()).toBe("server");
+      host.windowInput(source);
+      expect(asks()).toBe("person");
+
+      // A debugger that is gone is told nothing, though its page goes to the person.
+      host.attach(key, debuggee.tab);
+      yield* later(1);
+      yield* agentStep(host, true);
+      expect(asks()).toBe("server");
+      const told = debuggee.fileRequests.length;
+      host.detach(key);
+      yield* later(6_000);
+      host.windowInput(source);
+      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(debuggee.fileRequests).toHaveLength(told);
     }).pipe(Effect.scoped),
   );
 
@@ -3027,14 +3088,26 @@ describe("DesktopBrowserHost", () => {
             later(60_000);
           });
 
-        const arrivals = [() => download(SLOW, "https://cdn.example.com/file"), debuggee.navigate];
-        for (const arrive of arrivals) {
+        const newPages: Array<boolean> = [];
+        yield* host.acts.pipe(
+          Stream.runForEach(({ newPage }) => Effect.sync(() => void newPages.push(newPage))),
+          Effect.forkScoped,
+        );
+        yield* settle;
+        const arrivals = [
+          { arrive: () => download(SLOW, "https://cdn.example.com/file"), newPage: false },
+          { arrive: debuggee.navigate, newPage: true },
+        ];
+        for (const { arrive, newPage } of arrivals) {
           yield* navigate();
           // A server can answer with neither, and a frame that loads forever then hides the end.
           expect(agents()).toEqual([false, false]);
           // DevTools can take the debugger while it waits.
           host.detach(key);
           arrive();
+          yield* settle;
+          // The person can still listen to a page that a download left there.
+          expect(newPages.at(-1)).toBe(newPage);
           later(1_000);
           expect(agents()).toEqual([true, true]);
           host.attach(key, debuggee.tab);
@@ -3364,8 +3437,8 @@ describe("DesktopBrowserHost", () => {
       expect({ type, threadId, tabId }).toEqual({ type: "detached", ...key });
       expect(tabs[0]!.resets).toEqual([...RELAY_RESETS, SCREENCAST_RESET]);
       expect(tabs[1]!.resets).toEqual([]);
-      // Nobody here follows who leads the page from now on.
-      expect(tabs[0]!.fileRequests.at(-1)).toEqual([undefined, false]);
+      // The agent's page goes on without its server, and still must not ask in this window.
+      expect(tabs[0]!.fileRequests.at(-1)).toEqual([undefined, true]);
       tabs[0]!.settleFocus();
       yield* settle;
       expect(send).not.toHaveBeenCalledWith("Target.setAutoAttach", {

@@ -134,13 +134,21 @@ interface GuestActivity {
   personPressedAt: number;
 }
 
+/** Who just acted in a guest: the agent, or the person at this window. */
+export interface GuestAct {
+  readonly source: Electron.WebContents;
+  readonly by: GuestOpener;
+  /** Whether it put a new page in the guest, so nobody listens to anything there yet. */
+  readonly newPage: boolean;
+}
+
 const keyOf = ({ threadId, tabId }: DesktopBrowserTabKey) => `${threadId}\u0000${tabId}`;
 
 const trackFrameSession = (
   tab: {
     readonly frameSessions: Map<string, string>;
     readonly frameDetachListeners: Map<string, Set<() => void>>;
-    readonly fileRequestSessions: Set<string | undefined>;
+    readonly fileRequests: FileRequests;
   },
   method: string,
   params: unknown,
@@ -159,7 +167,7 @@ const trackFrameSession = (
       if (frameSession === sessionId) tab.frameSessions.delete(frameId);
     }
     if (sessionId === undefined) return;
-    tab.fileRequestSessions.delete(sessionId);
+    tab.fileRequests.sessions.delete(sessionId);
     const listeners = tab.frameDetachListeners.get(sessionId);
     tab.frameDetachListeners.delete(sessionId);
     for (const listener of listeners ?? []) listener();
@@ -187,6 +195,22 @@ const watchFrameDetach =
     };
   };
 
+/**
+ * Where one page's file requests go. It lasts as long as the page's debugger, not as the server's
+ * connection: a page the server lost still does what the agent started.
+ */
+interface FileRequests {
+  readonly debuggee: DesktopBrowserTabDebugger;
+  /** Where the server listens for them: its frames' sessions, undefined for the page's own. */
+  readonly sessions: Set<string | undefined>;
+  /** Whether they go to the server rather than open a picker in this window. */
+  taken: boolean;
+  /** Set while that changes in the page, which input sent meanwhile could overtake. */
+  change: Promise<void> | null;
+  /** Whether a timer runs that gives those of a person's page back to them. */
+  expiring: boolean;
+}
+
 interface AttachedTab {
   readonly key: DesktopBrowserTabKey;
   readonly debuggee: DesktopBrowserTabDebugger;
@@ -200,14 +224,7 @@ interface AttachedTab {
   }>;
   downloadDirectory: string | null;
   pendingDownloadGuid: string | null;
-  /** Where the server listens for the page's file requests: its frames' sessions, undefined for its own. */
-  readonly fileRequestSessions: Set<string | undefined>;
-  /** Whether those requests go to the server rather than open a picker in this window. */
-  fileRequestsTaken: boolean;
-  /** Set while that changes in the page, which input sent meanwhile could overtake. */
-  fileRequestChange: Promise<void> | null;
-  /** Whether a timer runs that gives the requests of a person's tab back to them. */
-  fileRequestsExpire: boolean;
+  readonly fileRequests: FileRequests;
   /** Names the page's open dialog to the server; null while the debugger reports none. */
   dialogId: string | null;
   driven: boolean;
@@ -321,6 +338,8 @@ export class DesktopBrowserHost extends Context.Service<
       readonly x: number;
       readonly y: number;
     }>;
+    /** Each act of the agent's and of the person at this window, in the order they came. */
+    readonly acts: Stream.Stream<GuestAct>;
     /** Whether a guest needs its frames painted while the panel hides it. */
     readonly painting: Stream.Stream<{
       readonly key: DesktopBrowserTabKey;
@@ -345,8 +364,11 @@ export const make = Effect.gen(function* () {
     readonly key: DesktopBrowserTabKey;
     readonly active: boolean;
   }>();
+  const acts = yield* PubSub.unbounded<GuestAct>();
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const tabs = new Map<string, AttachedTab>();
+  /** By tab key, and kept past the tab when only its server is gone. */
+  const fileRequests = new Map<string, FileRequests>();
   /** Counts the dialogs the debuggers reported, for their ids. */
   let dialogs = 0;
   // Kept apart from attachment: a guest acts before its debugger attaches and while DevTools
@@ -380,11 +402,13 @@ export const make = Effect.gen(function* () {
       if (isMainFrame && !isSameDocument)
         activity.agentNavigation = agentActs(activity) ? url : null;
     });
-    source.on("did-navigate", () => endAgentNavigation(activity));
+    source.on("did-navigate", () => endAgentNavigation(activity, true));
     source.on("destroyed", () => setDialog(source, null));
     return activity;
   };
   const lately = (at: number) => performance.now() - at <= AGENT_INPUT_WINDOW_MS;
+  const actedElsewhereAt = ({ relayedAt, agentActedAt, viewerPressedAt }: GuestActivity) =>
+    Math.max(relayedAt, agentActedAt, viewerPressedAt);
   const agentInputWaits = ({ relayedInput }: GuestActivity) =>
     [...relayedInput].some(({ fromAgent }) => fromAgent);
   /** Whether the agent used the page last, and what it did still runs or only just ended. */
@@ -393,24 +417,31 @@ export const make = Effect.gen(function* () {
     (activity.agentStep || agentInputWaits(activity) || lately(activity.agentActedAt));
   /** Whether what the page asks for now follows from the person at this window. */
   const personCaused = (activity: GuestActivity) => {
-    const { relayedAt, agentActedAt, viewerPressedAt } = activity;
-    const actedElsewhereAt = Math.max(relayedAt, agentActedAt, viewerPressedAt);
-    if (activity.personPressedAt > actedElsewhereAt) return true;
+    if (activity.personPressedAt > actedElsewhereAt(activity)) return true;
     // A script the agent left running in its tab can start a download minutes after its last command.
     return (
       activity.opener === "person" &&
       activity.relayedInput.size === 0 &&
       !activity.agentStep &&
-      !lately(actedElsewhereAt)
+      !lately(actedElsewhereAt(activity))
     );
   };
-  /** Every act is told here, since who acted last also decides where the page's file requests go. */
+  /** Every act is told here: who acted last decides where file requests go and what is heard. */
   const actedNow = (
     activity: GuestActivity,
     by: "relayedAt" | "agentActedAt" | "viewerPressedAt" | "personPressedAt",
+    newPage = false,
   ) => {
     activity[by] = performance.now();
     syncFileRequests(activity);
+    if (by === "agentActedAt" || by === "personPressedAt") {
+      const act: GuestAct = {
+        source: activity.source,
+        by: by === "agentActedAt" ? "agent" : "person",
+        newPage,
+      };
+      runFork(PubSub.publish(acts, act));
+    }
   };
   // What the page does next follows these ends. An act somebody took over gives the agent nothing.
   const endAgentStep = (activity: GuestActivity) => {
@@ -418,10 +449,11 @@ export const make = Effect.gen(function* () {
     activity.agentStep = false;
     actedNow(activity, "agentActedAt");
   };
-  const endAgentNavigation = (activity: GuestActivity) => {
+  /** It ends in a new page, or in a download that leaves the old one. */
+  const endAgentNavigation = (activity: GuestActivity, newPage: boolean) => {
     if (activity.agentNavigation === null) return;
     activity.agentNavigation = null;
-    actedNow(activity, "agentActedAt");
+    actedNow(activity, "agentActedAt", newPage);
   };
   const takeOver = (activity: GuestActivity) => {
     activity.relayedInput.clear();
@@ -478,11 +510,11 @@ export const make = Effect.gen(function* () {
       runFork(Effect.sleep(duration).pipe(Effect.andThen(Effect.sync(resolve))));
     });
   /** Tells one session where the page's file requests go; settles once it heard. */
-  const tellFileRequests = (tab: AttachedTab, sessionId: string | undefined) => {
-    const told = tab.debuggee.debugger
+  const tellFileRequests = (requests: FileRequests, sessionId: string | undefined) => {
+    const told = requests.debuggee.debugger
       .sendCommand(
         FILE_REQUESTS_METHOD,
-        { enabled: tab.fileRequestsTaken && tab.fileRequestSessions.has(sessionId) },
+        { enabled: requests.taken && requests.sessions.has(sessionId) },
         sessionId,
       )
       .then(
@@ -498,45 +530,44 @@ export const make = Effect.gen(function* () {
   /**
    * A page opens a file picker up to seconds after the press that led to it, and only Chromium
    * knows when. So this window shows one only while the person at it leads the page. Otherwise the
-   * server takes the request, for the agent or a viewer to answer.
+   * server takes the request, for the agent or a viewer to answer. One that left answers none, and
+   * the page then waits until a person leads it.
    */
   const syncFileRequests = (activity: GuestActivity) => {
-    const tab = tabOf(activity.source);
-    if (!tab || tab.fileRequestSessions.size === 0) return;
+    const requests = [...fileRequests.values()].find(
+      ({ debuggee }) => debuggee.webContents === activity.source,
+    );
+    if (!requests || requests.sessions.size === 0) return;
     const taken = !personCaused(activity);
-    // Nobody acts when a person's own tab counts as theirs again.
-    if (taken && activity.opener === "person" && !tab.fileRequestsExpire) {
-      tab.fileRequestsExpire = true;
-      void elapsed(AGENT_INPUT_WINDOW_MS).then(() => {
-        tab.fileRequestsExpire = false;
+    // Nobody acts when a person's own page counts as theirs again. A step or input that still runs
+    // by then is an act as it ends.
+    const theirsIn = actedElsewhereAt(activity) + AGENT_INPUT_WINDOW_MS + 1 - performance.now();
+    if (taken && activity.opener === "person" && theirsIn > 0 && !requests.expiring) {
+      requests.expiring = true;
+      void elapsed(theirsIn).then(() => {
+        requests.expiring = false;
         syncFileRequests(activity);
       });
     }
-    if (taken === tab.fileRequestsTaken) return;
-    tab.fileRequestsTaken = taken;
+    if (taken === requests.taken) return;
+    requests.taken = taken;
     const change = Promise.all(
-      [...tab.fileRequestSessions].map((sessionId) => tellFileRequests(tab, sessionId)),
+      [...requests.sessions].map((sessionId) => tellFileRequests(requests, sessionId)),
     ).then(() => {
-      if (tab.fileRequestChange === change) tab.fileRequestChange = null;
+      if (requests.change === change) requests.change = null;
     });
-    tab.fileRequestChange = change;
+    requests.change = change;
   };
   /** The server listens for one session's file requests, or stops. */
   const listenForFileRequests = (
-    tab: AttachedTab,
+    requests: FileRequests,
     sessionId: string | undefined,
     enabled: boolean,
   ) => {
-    if (enabled) tab.fileRequestSessions.add(sessionId);
-    else tab.fileRequestSessions.delete(sessionId);
-    syncFileRequests(activityOf(tab.debuggee.webContents));
-    return tellFileRequests(tab, sessionId).then(() => ({}));
-  };
-  /** Nobody here follows who leads the page any more, so its pickers open in this window again. */
-  const releaseFileRequests = (tab: AttachedTab) => {
-    if (tab.fileRequestSessions.size === 0) return;
-    tab.fileRequestSessions.clear();
-    resetDebuggee(tab, FILE_REQUESTS_METHOD, { enabled: false });
+    if (enabled) requests.sessions.add(sessionId);
+    else requests.sessions.delete(sessionId);
+    syncFileRequests(activityOf(requests.debuggee.webContents));
+    return tellFileRequests(requests, sessionId).then(() => ({}));
   };
 
   /** From here on only a person answers it: in this window's box, or at a viewer. */
@@ -996,8 +1027,8 @@ export const make = Effect.gen(function* () {
           // A busy page handles input long after it was sent.
           activity.relayedInput.add(relayed);
           acted();
-          if (tab.fileRequestChange === null) return;
-          await tab.fileRequestChange;
+          if (tab.fileRequests.change === null) return;
+          await tab.fileRequests.change;
         }
       };
       try {
@@ -1052,7 +1083,7 @@ export const make = Effect.gen(function* () {
           if (annotated(method)) return Promise.reject(new Error(t(ANNOTATING_MESSAGE)));
           if (method === "Page.handleJavaScriptDialog") return answerDialog(tab, params, sessionId);
           if (method === FILE_REQUESTS_METHOD) {
-            return listenForFileRequests(tab, sessionId, params["enabled"] === true);
+            return listenForFileRequests(tab.fileRequests, sessionId, params["enabled"] === true);
           }
           // Scripts and navigations are the server's own too: `agentStep` tells which are the agent's.
           const acts = method.startsWith("Input.");
@@ -1152,9 +1183,8 @@ export const make = Effect.gen(function* () {
       () => {
         if (tab.relay !== relay || tabs.get(keyOf(tab.key)) !== tab) return;
         releaseDebuggee(tab);
-        releaseFileRequests(tab);
         setDriven(tab, false);
-        detach(tab.key);
+        loseServer(tab.key);
       },
     );
     tab.relay = relay;
@@ -1172,7 +1202,8 @@ export const make = Effect.gen(function* () {
     return true;
   };
 
-  const detach = (key: DesktopBrowserTabKey) => {
+  /** Ends what the server does in a tab, whose page and debugger can go on without it. */
+  const loseServer = (key: DesktopBrowserTabKey) => {
     const id = keyOf(key);
     const tab = tabs.get(id);
     if (!tab) return;
@@ -1194,10 +1225,22 @@ export const make = Effect.gen(function* () {
     if (announced) emit({ type: "detached", ...key });
   };
 
+  const detach = (key: DesktopBrowserTabKey) => {
+    // The page's debugger goes too, and takes along what it was told.
+    fileRequests.delete(keyOf(key));
+    loseServer(key);
+  };
+
   const attach = (key: DesktopBrowserTabKey, debuggee: DesktopBrowserTabDebugger) => {
     const id = keyOf(key);
     if (tabs.get(id)?.debuggee.webContents === debuggee.webContents) return;
-    detach(key);
+    loseServer(key);
+    const known = fileRequests.get(id);
+    const requests: FileRequests =
+      known?.debuggee.webContents === debuggee.webContents
+        ? known
+        : { debuggee, sessions: new Set(), taken: false, change: null, expiring: false };
+    fileRequests.set(id, requests);
     const tab: AttachedTab = {
       key,
       debuggee,
@@ -1206,10 +1249,7 @@ export const make = Effect.gen(function* () {
       waitingScreenshots: [],
       downloadDirectory: null,
       pendingDownloadGuid: null,
-      fileRequestSessions: new Set(),
-      fileRequestsTaken: false,
-      fileRequestChange: null,
-      fileRequestsExpire: false,
+      fileRequests: requests,
       dialogId: null,
       driven: false,
       releaseRendering: null,
@@ -1471,7 +1511,7 @@ export const make = Effect.gen(function* () {
     const activity = guests.get(source);
     // Redirects follow the address that the navigation started with.
     if (activity && item.getURLChain()[0] === activity.agentNavigation) {
-      endAgentNavigation(activity);
+      endAgentNavigation(activity, false);
     }
   };
 
@@ -1570,6 +1610,7 @@ export const make = Effect.gen(function* () {
   return DesktopBrowserHost.of({
     pointers: Stream.fromPubSub(pointers),
     painting: Stream.fromPubSub(painting),
+    acts: Stream.fromPubSub(acts),
     // Subscribes before announcing, so no attach falls between the two.
     events: Stream.unwrap(
       Effect.gen(function* () {
