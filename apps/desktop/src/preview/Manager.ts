@@ -632,6 +632,11 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
   const firstUrls = new WeakMap<Electron.WebContents, string>();
   /** Tabs the person sent to a page before their guest was there to credit them. */
   const personSentTabs = new Set<string>();
+  /**
+   * Who last set whether a tab is heard, if anyone did: an agent's use silences a person's tab until
+   * they use it again, and what the person chose themselves no agent changes.
+   */
+  const soundSetBy = new Map<string, DesktopBrowserHost.GuestOpener>();
 
   const attempt = <A>(errorContext: PreviewOperationContext, evaluate: () => A) =>
     Effect.try({
@@ -1651,6 +1656,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         syncMenuShortcuts(window.webContents, input);
       });
     };
+    /** Page-first shortcuts whose last press was the person's; the page reports one only later. */
+    const personShortcuts = new Set<PreviewForwardedShortcut["command"]>();
     const findForwardedShortcut = (keys: Parameters<typeof matchesKeybindingShortcut>[0]) =>
       !(
         hostPlatform !== "darwin" &&
@@ -1668,6 +1675,8 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     const beforeInput = (event: Electron.Event, input: Electron.Input): void => {
       syncMenuShortcuts(wc, input);
       const host = wc.hostWebContents;
+      // An agent's or a viewer's key is meant for the page, never for the app around it.
+      const relayed = browserHost.pressRelayed(wc, input);
       const forwarded =
         input.type === "keyDown" &&
         !input.isComposing &&
@@ -1682,10 +1691,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
           shiftKey: input.shift,
           altKey: input.alt,
         });
-      if (forwarded && host) {
+      if (forwarded && relayed) {
+        personShortcuts.delete(forwarded.command);
+      } else if (forwarded && host) {
         // The page keeps these keys. Only the main-frame preload can report one it
         // left unhandled, so a focused iframe (e.g. Google Docs' input) keeps its own find or zoom.
         if (PAGE_FIRST_FORWARDED_COMMANDS.has(forwarded.command)) {
+          personShortcuts.add(forwarded.command);
           browserHost.windowInput(wc);
           return;
         }
@@ -1708,7 +1720,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         leaveByPress("shortcut.refresh", input, (guest) => guest.reload());
         // Only for the renderer's usage count: the page reloads here, and no renderer handler
         // takes this action.
-        if (host && !host.isDestroyed() && !input.isAutoRepeat) {
+        if (host && !host.isDestroyed() && !input.isAutoRepeat && !relayed) {
           host.send(MENU_ACTION_CHANNEL, "preview.refresh", "shortcut");
         }
         return;
@@ -1721,7 +1733,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       const keys = decodePageShortcutKeys(rawKeys);
       if (Option.isNone(keys)) return;
       const forwarded = findForwardedShortcut(keys.value);
-      if (!forwarded || !PAGE_FIRST_FORWARDED_COMMANDS.has(forwarded.command)) return;
+      if (!forwarded || !personShortcuts.has(forwarded.command)) return;
       host.send(MENU_ACTION_CHANNEL, forwarded.command, "shortcut");
     };
     yield* Scope.addFinalizer(
@@ -1917,6 +1929,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     clearPendingRecording(tabId);
     annotationSendEnabled.delete(tabId);
     personSentTabs.delete(tabId);
+    soundSetBy.delete(tabId);
     yield* Effect.all(
       [
         cancelPickElement(tabId),
@@ -2865,7 +2878,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       tabId,
       Effect.gen(function* () {
         const previous = (yield* SynchronizedRef.get(tabsRef)).get(tabId)?.audioMuted;
-        const committed = previous !== undefined && previous !== audioMuted;
+        if (previous === undefined) return;
+        soundSetBy.set(tabId, "person");
+        const committed = previous !== audioMuted;
         if (committed) {
           yield* update(tabId, { audioMuted });
         }
@@ -3852,6 +3867,39 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       }
     },
   );
+  /**
+   * What an agent plays in a person's tab stays silent, however late it starts. Does not wait for
+   * the tab's lock: a recording that starts can hold it for seconds, and the page would be heard.
+   */
+  const followGuestAct = Effect.fn("PreviewManager.followGuestAct")(function* ({
+    source,
+    by,
+    newPage,
+  }: DesktopBrowserHost.GuestAct) {
+    // Input can go unanswered until its page is gone.
+    if (source.isDestroyed()) return;
+    const tab = [...(yield* SynchronizedRef.get(tabsRef)).values()].find(
+      ({ webContentsId }) => webContentsId === source.id,
+    );
+    if (!tab) return;
+    const { tabId } = tab;
+    const setBy = soundSetBy.get(tabId);
+    if (by === "person") {
+      if (setBy !== "agent") return;
+      soundSetBy.delete(tabId);
+    } else {
+      if (setBy !== undefined || tab.audioMuted) return;
+      // What the person listens to already goes on, until the agent leaves its page.
+      if (!newPage && source.isCurrentlyAudible()) return;
+      soundSetBy.set(tabId, "agent");
+    }
+    yield* update(tabId, { audioMuted: by === "agent" });
+    yield* assertTabAudioMuted(tabId).pipe(
+      Effect.catch((error) =>
+        Effect.logWarning("A tab's sound did not follow who uses it.", { tabId, error }),
+      ),
+    );
+  });
   let browserHostStarted = false;
   // Subscribes before the attach that follows, so no event falls between the two.
   const listenToBrowserHost = Effect.suspend(() => {
@@ -3862,6 +3910,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
       [
         browserHost.pointers.pipe(Stream.runForEach(emitAgentPointer), listen),
         browserHost.painting.pipe(Stream.runForEach(updateServerTabCapturing), listen),
+        browserHost.acts.pipe(Stream.runForEach(followGuestAct), listen),
       ],
       { discard: true },
     );

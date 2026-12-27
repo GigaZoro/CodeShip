@@ -2290,6 +2290,203 @@ describe("PreviewManager", () => {
     ),
   );
 
+  /** A tab the person opened, which an agent uses as well. */
+  const openSharedTab = Effect.gen(function* () {
+    const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+    const manager = yield* PreviewManager.PreviewManager;
+    const guest = makeEmittingGuest(42);
+    fromId.mockReturnValue(guest.wc);
+    const serverTab = { threadId: "thread-1", tabId: "server-tab-1" };
+    yield* manager.createTab("tab_1", { serverTab });
+    yield* manager.registerWebview("tab_1", 42);
+    return {
+      manager,
+      guest,
+      /** Sends one of the server's words about the tab. */
+      say: (command: Record<string, unknown>) =>
+        host
+          .handleCommandLine(JSON.stringify({ ...serverTab, ...command }))
+          .pipe(Effect.andThen(settle)),
+    };
+  });
+
+  effectIt.effect("silences what an agent plays in a person's tab until they use it again", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const { manager, guest, say } = yield* openSharedTab;
+      let shownMuted: boolean | undefined;
+      yield* manager.subscribeStateChanges((_tabId, { audioMuted }) =>
+        Effect.sync(() => {
+          shownMuted = audioMuted;
+        }),
+      );
+      const plays = (audible: boolean) => {
+        Object.assign(guest.wc, { isCurrentlyAudible: () => audible });
+        guest.events.emit("audio-state-changed", { audible });
+      };
+      /** What the page may do, once it matches what the tab says of it. */
+      const muted = Effect.gen(function* () {
+        yield* settle;
+        const applied = guest.setAudioMuted.mock.lastCall?.[0];
+        if (shownMuted !== undefined) expect(shownMuted).toBe(applied);
+        return applied;
+      });
+      const agentActs = Effect.gen(function* () {
+        now.mockReturnValue(performance.now() + 1);
+        yield* say({ type: "agentStep", active: true });
+        yield* say({ type: "agentStep", active: false });
+      });
+      const personPresses = Effect.gen(function* () {
+        now.mockReturnValue(performance.now() + 1);
+        guest.events.emit("before-mouse-event", {}, { type: "mouseDown", button: "left" });
+        yield* settle;
+      });
+      expect(yield* muted).toBe(false);
+
+      // An act that ends only after its page is gone changes nothing, and stops nothing.
+      const gone = Object.assign(guest.wc, { isDestroyed: () => true });
+      yield* agentActs;
+      Object.assign(gone, { isDestroyed: () => false });
+      expect(yield* muted).toBe(false);
+
+      // The person's own music goes on while an agent looks something up.
+      plays(true);
+      yield* agentActs;
+      expect(yield* muted).toBe(false);
+      plays(false);
+      yield* agentActs;
+      expect(yield* muted).toBe(true);
+
+      // The agent's clip starts long after the click, and a viewer hears it on their own device.
+      now.mockReturnValue(performance.now() + 60_000);
+      plays(true);
+      expect(yield* muted).toBe(true);
+      yield* say({ type: "viewerActed" });
+      expect(yield* muted).toBe(true);
+      yield* personPresses;
+      expect(yield* muted).toBe(false);
+
+      // They listen to this page, not to the one an agent opens over it, which can play at once.
+      now.mockReturnValue(performance.now() + 1);
+      yield* say({ type: "agentStep", active: true });
+      const url = "https://example.com/clip";
+      guest.events.emit("did-start-navigation", { url, isMainFrame: true, isSameDocument: false });
+      expect(yield* muted).toBe(false);
+      guest.events.emit("did-navigate", {}, url);
+      expect(yield* muted).toBe(true);
+      yield* say({ type: "agentStep", active: false });
+      yield* personPresses;
+      expect(yield* muted).toBe(false);
+
+      // Their own choice in the tab menu outlasts whoever uses the tab next.
+      plays(false);
+      yield* agentActs;
+      expect(yield* muted).toBe(true);
+      yield* manager.setAudioMuted("tab_1", false);
+      yield* agentActs;
+      expect(yield* muted).toBe(false);
+      yield* manager.setAudioMuted("tab_1", true);
+      yield* personPresses;
+      expect(yield* muted).toBe(true);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
+  effectIt.effect("gives the app around a page the person's shortcuts, never an agent's", () =>
+    Effect.gen(function* () {
+      const { manager, guest, say } = yield* openSharedTab;
+      const app = { isDestroyed: () => false, send: vi.fn(), focus: vi.fn() };
+      const reload = vi.fn();
+      Object.assign(guest.wc, {
+        hostWebContents: app,
+        isFocused: () => true,
+        focusedFrame: {},
+        reload,
+      });
+      yield* manager.setForwardedShortcuts([
+        { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
+        { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
+      ]);
+      // The page answers a key only once it handled it, after the window heard of it.
+      let answer: (() => void) | undefined;
+      guest.debugger.sendCommand.mockImplementation((method) =>
+        method === "Input.dispatchKeyEvent"
+          ? new Promise((resolve) => {
+              answer = () => resolve(undefined);
+            })
+          : answerPlaywright(method),
+      );
+      const press = (key: string) => {
+        const preventDefault = vi.fn();
+        guest.events.emit(
+          "before-input-event",
+          { preventDefault },
+          {
+            type: "keyDown",
+            key,
+            code: `Key${key.toUpperCase()}`,
+            meta: true,
+            control: false,
+            shift: false,
+            alt: false,
+          },
+        );
+        return preventDefault.mock.calls.length === 0 ? "the page's" : "the app's";
+      };
+      const agentPresses = (key: string) =>
+        Effect.gen(function* () {
+          yield* say({
+            type: "cdp",
+            message: JSON.stringify({
+              id: 1,
+              method: "Input.dispatchKeyEvent",
+              params: { type: "keyDown", key, modifiers: 4 },
+              sessionId: "t3-preview-page",
+            }),
+          });
+          const whose = press(key);
+          answer!();
+          yield* settle;
+          return whose;
+        });
+      const leavesUnhandled = vi
+        .mocked(guest.wc.ipc.on)
+        .mock.calls.find(([channel]) => channel === "preview:page-unhandled-shortcut")![1];
+      const findKeys = {
+        key: "f",
+        code: "KeyF",
+        metaKey: true,
+        ctrlKey: false,
+        shiftKey: false,
+        altKey: false,
+      };
+
+      expect(yield* agentPresses("l")).toBe("the page's");
+      expect(yield* agentPresses("f")).toBe("the page's");
+      leavesUnhandled({} as never, findKeys);
+      // A reload is the page's own, but the person did not use its shortcut.
+      expect(yield* agentPresses("r")).toBe("the app's");
+      expect(reload).toHaveBeenCalledOnce();
+      expect(app.send).not.toHaveBeenCalled();
+      expect(app.focus).not.toHaveBeenCalled();
+
+      expect(press("l")).toBe("the app's");
+      expect(app.focus).toHaveBeenCalledOnce();
+      expect(press("f")).toBe("the page's");
+      leavesUnhandled({} as never, findKeys);
+      const forwarded = [
+        ["desktop:menu-action", "preview.focusUrl", "shortcut"],
+        ["desktop:menu-action", "preview.find", "shortcut"],
+      ];
+      expect(app.send.mock.calls).toEqual(forwarded);
+
+      // The page took that one for itself, and leaves the agent's next one unhandled.
+      yield* agentPresses("f");
+      leavesUnhandled({} as never, findKeys);
+      expect(app.send.mock.calls).toEqual(forwarded);
+    }).pipe(Effect.provide(managerLayer()), Effect.scoped),
+  );
+
   effectIt.effect("loads a guest's first page only once its tab says whose it is", () =>
     Effect.gen(function* () {
       const host = yield* DesktopBrowserHost.DesktopBrowserHost;
