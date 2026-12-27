@@ -120,9 +120,10 @@ const RELAY_RESETS: ReadonlyArray<readonly [string, Record<string, unknown>]> = 
 ];
 const SCREENCAST_RESET = ["Page.stopScreencast", {}] as const;
 
+let nextFrame = 1;
 /** One frame of a page, which runs what it is told only once it is done with its input. */
 const makeFrame = () => {
-  let token: string | null = "FRAME-TOKEN";
+  let token: string | null = `FRAME-${nextFrame++}`;
   const { promise: idle, resolve: finish } = Promise.withResolvers<unknown>();
   return {
     frame: {
@@ -132,7 +133,7 @@ const makeFrame = () => {
         return token;
       },
       executeJavaScript: () => idle,
-    },
+    } as unknown as Electron.WebFrameMain,
     finish: () => finish(0),
     crash: () => void (token = null),
     /** Another site's page takes the frame's place, and the old one answers nothing. */
@@ -165,7 +166,8 @@ const makeDebuggee = (
     readonly hold?: ReadonlyArray<string>;
     /** Whether this session, undefined for the page, is slow to hear where its file requests go. */
     readonly holdFileRequests?: (sessionId: string | undefined) => boolean;
-    readonly frames?: ReadonlyArray<ReturnType<typeof makeFrame>["frame"]>;
+    /** The page's own frame, then those in it. */
+    readonly frames?: ReadonlyArray<Electron.WebFrameMain>;
   } = {},
 ) => {
   const emitter = new NodeEvents.EventEmitter();
@@ -267,7 +269,9 @@ const makeDebuggee = (
     getUserAgent: () => "Electron",
     isLoadingMainFrame: () => options.loading === true,
     isDestroyed: () => destroyed,
-    mainFrame: { framesInSubtree: options.frames ?? [] },
+    mainFrame: Object.assign(options.frames?.[0] ?? {}, {
+      framesInSubtree: options.frames ?? [],
+    }),
   });
   return {
     tab: {
@@ -2666,8 +2670,9 @@ describe("DesktopBrowserHost", () => {
     "takes a page's late word of a press for one that %s sent it, whatever the person did since",
     (sender) =>
       Effect.gen(function* () {
-        const { host, debuggee, source, later } = yield* uploadPage("person");
-        expect(host.mayBeRelayed(source)).toBe(false);
+        const { frame } = makeFrame();
+        const { host, debuggee, source, later } = yield* uploadPage("person", { frames: [frame] });
+        expect(host.mayBeRelayed(source, frame)).toBe(false);
         if (sender === "an agent") {
           yield* command(host, 3, "Input.dispatchMouseEvent");
         } else {
@@ -2684,15 +2689,61 @@ describe("DesktopBrowserHost", () => {
         yield* later(60_000);
         host.personActed(source);
         expect(host.personLedPage(source)).toBe(true);
-        expect(host.mayBeRelayed(source)).toBe(true);
+        expect(host.mayBeRelayed(source, frame)).toBe(true);
 
         // Chromium tells of what the press did just after the page answers it.
         debuggee.release();
         yield* settle;
         yield* later(5_000);
-        expect(host.mayBeRelayed(source)).toBe(true);
+        expect(host.mayBeRelayed(source, frame)).toBe(true);
         yield* later(1);
-        expect(host.mayBeRelayed(source)).toBe(false);
+        expect(host.mayBeRelayed(source, frame)).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["lost its answer", "still awaits its answer"] as const)(
+    "takes a press for the person's in each document but the busy one while a relayed press %s",
+    (state) =>
+      Effect.gen(function* () {
+        const page = makeFrame();
+        const pressed = makeFrame();
+        const sibling = makeFrame();
+        const { host, debuggee, source, later } = yield* uploadPage("agent", {
+          answer: (method) => FRAME_LOOKUP[method],
+          frames: [page.frame, pressed.frame, sibling.frame],
+        });
+        debuggee.emit("Target.attachedToTarget", {
+          sessionId: "FRAME-SESSION",
+          targetInfo: { targetId: "FRAME", type: "iframe" },
+        });
+        yield* command(host, 3, "Input.dispatchMouseEvent");
+        yield* settle;
+        expect(debuggee.sessionIds.at(-1)).toBe("FRAME-SESSION");
+        // A sibling that hangs never held the press; the frame that took it may never let it go.
+        const [idle, busy] = state === "lost its answer" ? [pressed, sibling] : [sibling, pressed];
+        if (state === "lost its answer") debuggee.refuse(3);
+        page.finish();
+        idle.finish();
+        yield* later(1_000);
+        // Electron tells of a menu just after a frame is done with the press.
+        expect(host.mayBeRelayed(source, page.frame)).toBe(true);
+
+        yield* later(5_001);
+        expect(host.mayBeRelayed(source, page.frame)).toBe(false);
+        expect(host.mayBeRelayed(source, idle.frame)).toBe(false);
+        expect(host.mayBeRelayed(source, busy.frame)).toBe(true);
+        // Electron names no frame for a menu whose frame left since.
+        expect(host.mayBeRelayed(source, null)).toBe(true);
+        expect(host.personLedPage(source)).toBe(false);
+        host.pageInput(source);
+        expect(host.personLedPage(source)).toBe(true);
+
+        busy.finish();
+        if (state === "still awaits its answer") debuggee.release();
+        yield* settle;
+        yield* later(5_001);
+        expect(host.mayBeRelayed(source, busy.frame)).toBe(false);
+        expect(host.mayBeRelayed(source, null)).toBe(false);
       }).pipe(Effect.scoped),
   );
 
@@ -2733,16 +2784,16 @@ describe("DesktopBrowserHost", () => {
         host.personActed(source);
         expect(host.agentLedPage(source)).toBe(false);
         yield* later(60_000);
-        expect(host.mayBeRelayed(source)).toBe(true);
+        expect(host.mayBeRelayed(source, busy.frame)).toBe(true);
 
         busy[ending]();
         yield* settle;
         if (ending === "finish") {
           // Electron tells of the menu just after the frame is done with the press.
-          expect(host.mayBeRelayed(source)).toBe(true);
+          expect(host.mayBeRelayed(source, busy.frame)).toBe(true);
           yield* later(5_001);
         }
-        expect(host.mayBeRelayed(source)).toBe(false);
+        expect(host.mayBeRelayed(source, busy.frame)).toBe(false);
         expect(host.personLedPage(source)).toBe(true);
       }).pipe(Effect.scoped),
   );
