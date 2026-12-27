@@ -1,4 +1,7 @@
-import { afterAll, afterEach } from "vite-plus/test";
+// @effect-diagnostics nodeBuiltinImport:off -- resets the proxy of Node's own HTTP clients.
+import * as NodeHttp from "node:http";
+
+import { afterAll, beforeEach } from "vite-plus/test";
 
 import { SERVICE_LAUNCHER_CONTEXT_ENV } from "../cloud/serviceProtocol.ts";
 import { refuseOutsideConnections, takeRefusedConnections } from "./localNetworkOnly.ts";
@@ -19,17 +22,30 @@ if (process.env.T3CODE_TEST_KEEP_PROVIDER_ENV !== "1") {
     delete process.env[name];
     delete process.env[name.toLowerCase()];
   }
+  // With NODE_USE_ENV_PROXY=1 Node's own clients took the proxy when the process started. Node has no
+  // way to drop it, but an exception for every host does the same. @types/node lacks both members.
+  const http = NodeHttp as typeof NodeHttp & {
+    readonly globalAgent: { readonly options: { readonly proxyEnv?: unknown } };
+    readonly setGlobalProxyFromEnv: (env: Readonly<Record<string, string>>) => void;
+  };
+  if (http.globalAgent.options.proxyEnv !== undefined) {
+    const unused = "http://127.0.0.1";
+    http.setGlobalProxyFromEnv({ HTTP_PROXY: unused, HTTPS_PROXY: unused, NO_PROXY: "*" });
+  }
   refuseOutsideConnections();
   // The code under test may take a refused connection for "offline" and go on, so the test fails here.
-  const failOnRefused = () => {
+  const failOnRefused = (opener: string) => {
     const addresses = takeRefusedConnections();
     if (addresses.length === 0) return;
     throw new Error(
-      `A server test tried to reach ${[...new Set(addresses)].join(", ")}. Give the code under` +
+      `${opener} tried to reach ${[...new Set(addresses)].join(", ")}. Give the code under` +
         " test its own answer instead, for example a NetworkProbe or an HttpClient layer.",
     );
   };
-  afterEach(failOnRefused);
-  // What a hook or a fiber opened after the last test.
-  afterAll(failOnRefused);
+  beforeEach(({ onTestFinished }) => {
+    failOnRefused("Something before this server test");
+    // The first one registered runs last, after the test's own hooks and cleanup.
+    onTestFinished(() => failOnRefused("A server test"));
+  });
+  afterAll(() => failOnRefused("Something after the last server test"));
 }

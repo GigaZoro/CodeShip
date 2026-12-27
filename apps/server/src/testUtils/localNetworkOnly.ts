@@ -18,7 +18,7 @@ for (const { address, family } of Object.values(NodeOS.networkInterfaces()).flat
 const isThisMachine = (host: string): boolean => {
   const family = NodeNet.isIP(host);
   if (family !== 0) return thisMachine.check(host, family === 6 ? "ipv6" : "ipv4");
-  const name = host.toLowerCase();
+  const name = host.toLowerCase().replace(/\.$/, "");
   return name === "localhost" || name.endsWith(".localhost");
 };
 
@@ -31,7 +31,7 @@ const targetOf = (args: ReadonlyArray<unknown>): { host: string; port: string } 
     return path ? null : { host: host || "localhost", port: String(port) };
   }
   if (Number.isNaN(Number(first))) return null;
-  return { host: typeof second === "string" ? second : "localhost", port: String(first) };
+  return { host: (typeof second === "string" && second) || "localhost", port: String(first) };
 };
 
 /** The addresses outside this machine that were asked for since the last call. */
