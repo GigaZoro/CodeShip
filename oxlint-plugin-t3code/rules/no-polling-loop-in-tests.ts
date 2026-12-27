@@ -7,8 +7,9 @@ const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const FUNCTIONS = new Set(["ArrowFunctionExpression", "FunctionExpression", "FunctionDeclaration"]);
 const COUNTER_OPERATORS = new Set(["<", "<=", ">", ">="]);
 const TIMERS = new Set(["setImmediate", "setTimeout"]);
+const GROWING_COUNTS = ["length", "size"];
 const MESSAGE =
-  "Polling loop in a test. Spinning on `yieldNow`/`sleep` is scheduler- and load-dependent. Await the `Deferred`, `Queue.take`, `Stream` element, `drain()`, or `expect.poll` that marks the milestone.";
+  "Polling loop in a test. Spinning on `yieldNow`/`sleep`/`TestClock.adjust` is scheduler- and load-dependent. Await the `Deferred`, `Queue.take`, `Stream` element, `drain()`, or `expect.poll` that marks the milestone.";
 
 type LoopNode = ESTree.ForStatement | ESTree.WhileStatement | ESTree.DoWhileStatement;
 
@@ -104,6 +105,34 @@ const isWait = (sourceCode: SourceCode, node: ESTree.Node): boolean => {
   return false;
 };
 
+const isClockMove = (sourceCode: SourceCode, node: unknown): boolean => {
+  const expression = unwrapExpression(node);
+  return (
+    Option.isSome(expression) &&
+    expression.value.type === "CallExpression" &&
+    (isMember(sourceCode, expression.value.callee, "TestClock", "adjust") ||
+      isMember(sourceCode, expression.value.callee, "TestClock", "setTime"))
+  );
+};
+
+// Virtual time outruns real I/O, so a loop that only moves the test clock is a poll. One that also
+// awaits work each round, such as a drain, is paced by it. Awaits in a condition read the predicate.
+const onlyMovesClock = (sourceCode: SourceCode, body: ESTree.Node): boolean => {
+  let moves = false;
+  const awaitsWork = (node: unknown): boolean => {
+    if (Array.isArray(node)) return node.some(awaitsWork);
+    if (!isNode(node) || FUNCTIONS.has(node.type)) return false;
+    if (node.type === "IfStatement") return awaitsWork([node.consequent, node.alternate]);
+    if (node.type === "YieldExpression" || node.type === "AwaitExpression") {
+      if (!isClockMove(sourceCode, node.argument)) return true;
+      moves = true;
+      return false;
+    }
+    return Object.entries(node).some(([key, value]) => key !== "parent" && awaitsWork(value));
+  };
+  return !awaitsWork(body) && moves;
+};
+
 const hasConditionalExit = (body: ESTree.Node): boolean =>
   someDescendant(
     body,
@@ -118,10 +147,18 @@ const hasConditionalExit = (body: ESTree.Node): boolean =>
       ),
   );
 
-const isNumericBound = (node: unknown): boolean => {
+// A number, a name, a field such as `input.minutes`, or arithmetic on them. `events.length` and
+// `seen.size` grow with the system under test, so they are no bound.
+const isFixedBound = (node: unknown): boolean => {
   const expression = unwrapExpression(node);
   if (Option.isNone(expression)) return false;
   const value = expression.value;
+  if (value.type === "BinaryExpression")
+    return isFixedBound(value.left) && isFixedBound(value.right);
+  if (value.type === "MemberExpression") {
+    const property = Option.some(value.property);
+    return !value.computed && !GROWING_COUNTS.some((name) => isIdentifier(property, name));
+  }
   return (
     value.type === "Identifier" || (value.type === "Literal" && typeof value.value === "number")
   );
@@ -137,7 +174,7 @@ const updatesCounter = (node: unknown, name: string): boolean =>
         isIdentifier(unwrapExpression(child.left), name)),
   );
 
-// A bare counter (`i < 3`, `attempt < max`) that the loop itself advances
+// A bare counter (`i < 3`, `second < minutes * 60`) that the loop itself advances
 // bounds the loop without asking anything about the system under test.
 // `events.length < 1` or a counter nobody increments is a predicate.
 const isCounterTest = (loop: LoopNode): boolean => {
@@ -155,7 +192,7 @@ const isCounterTest = (loop: LoopNode): boolean => {
     return (
       Option.isSome(name) &&
       name.value.type === "Identifier" &&
-      isNumericBound(bound) &&
+      isFixedBound(bound) &&
       updatesCounter(advances, name.value.name)
     );
   });
@@ -182,7 +219,7 @@ export default defineRule({
     type: "problem",
     docs: {
       description:
-        "Disallow loops in tests that spin on yieldNow/sleep/timer ticks until a predicate holds; await the milestone instead.",
+        "Disallow loops in tests that spin on yieldNow/sleep/timer ticks or only move the test clock until a predicate holds; await the milestone instead.",
     },
     schema: [],
   },
@@ -191,7 +228,12 @@ export default defineRule({
     if (!TEST_FILE_PATTERN.test(context.filename)) return {};
 
     const check = (loop: LoopNode) => {
-      if (!someDescendant(loop.body, (node) => isWait(sourceCode, node))) return;
+      if (
+        !someDescendant(loop.body, (node) => isWait(sourceCode, node)) &&
+        !onlyMovesClock(sourceCode, loop.body)
+      ) {
+        return;
+      }
       if (!hasPredicateExit(loop)) return;
       context.report({ node: loop, message: MESSAGE });
     };
