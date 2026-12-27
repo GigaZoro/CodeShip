@@ -14,6 +14,7 @@ import {
 import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import {
+  ISSUE_SUMMARY_BATCH_LIMIT,
   IssueTrackerError,
   type IssueTrackerApi,
   type StandaloneIssueTrackerApi,
@@ -504,7 +505,10 @@ describe("IssueService", () => {
         ],
       });
       const ref = { projectId: "web" as ProjectId, tracker: GITHUB, scope: "acme/web" };
-      const keys = Array.from({ length: 60 }, (_, index) => String(index + 1));
+      // One more than a tracker is asked for at a time once the missing one joins them.
+      const keys = Array.from({ length: ISSUE_SUMMARY_BATCH_LIMIT }, (_, index) =>
+        String(index + 1),
+      );
       const shown = yield* Effect.all(
         {
           rows: Effect.forEach(keys, (key) => service.summary({ ...ref, key }), {
@@ -531,13 +535,14 @@ describe("IssueService", () => {
       expect(docs.scope).toBe("acme/docs");
       expect(missing).toMatchObject({ _tag: "IssueOperationError", reason: "not-found" });
       expect(reads).toEqual([
-        [[...keys, "404"].map((key) => `acme/web#${key}`), true],
+        [keys.map((key) => `acme/web#${key}`), true],
+        [["acme/web#404"], true],
         [["acme/docs#7"], true],
       ]);
       expect(details).toBe(0);
 
       yield* service.summary({ ...ref, key: "7" });
-      expect(reads).toHaveLength(2);
+      expect(reads).toHaveLength(3);
     }),
   );
 
