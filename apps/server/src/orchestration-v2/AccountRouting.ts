@@ -768,9 +768,9 @@ export function automaticAccountEligibility(
   if (isPayPerUseAccount(provider)) return { kind: "metered" } as const;
   if (funding === "metered") return { kind: "metered" } as const;
   const { limit, onCredits, usageAllowed } = usageStanding(provider, input, model);
-  // A scoped reset cannot lift a separate account refusal whose end is unknown.
+  // Neither a login cooldown nor a guessed hold establishes when the account reopens.
   const recovery =
-    usageAllowed || knownLimitEnd(usageLimitDetail(provider, input)) !== null
+    usageAllowed || knownLimitEnd(usageLimitDetail(provider, input))?.estimated === false
       ? knownLimitEnd(limit)
       : null;
   const limited = limit !== null || !usageAllowed;

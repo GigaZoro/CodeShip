@@ -19,6 +19,8 @@ import { evaluateRecoveryScarcity } from "./RecoveryResumeGuard.ts";
 import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import { NetworkProbe } from "./NetworkProbe.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ApiCreditBalance from "../provider/ApiCreditBalance.ts";
+import { layerWithSpend } from "../provider/ApiCreditBalance.testkit.ts";
 import * as ApiCreditRecovery from "../provider/ApiCreditRecovery.ts";
 import * as ProviderMcp from "../provider/ProviderMcp.ts";
 import { AutoStartAccountUnanswered } from "@t3tools/provider-core/server/failure";
@@ -1456,6 +1458,49 @@ describe("usageHolds and retryAccount for disabled and consolidated API-credit a
 
   const holdsFor = (...args: Parameters<typeof routingFor>) =>
     routingFor(...args).pipe(Effect.flatMap((routing) => routing.holds));
+
+  it.effect("routes a stored history fault without a reset even after the meter restarts", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(creditAt));
+      const spend = yield* Ref.make(Number.NaN);
+      yield* Effect.gen(function* () {
+        const meter = yield* ApiCreditBalance.make;
+        const { cycleEnd } = exhaustedCredit(second);
+        yield* meter.configure(primary, { linkedPlanInstanceId: second, grantUsd: 10, cycleEnd });
+        for (const [amount, kind] of [
+          [Number.NaN, "meter_fault"],
+          [9, "grant_reached"],
+          [Number.NaN, "meter_fault"],
+        ] as const) {
+          yield* Ref.set(spend, amount);
+          yield* meter.meter;
+          const restarted = yield* ApiCreditBalance.make;
+          const credit = (yield* restarted.snapshot(primary))!;
+          const routing = yield* routingFor([
+            provider(primary, {
+              billingKind: "payPerUse",
+              auth: { status: "authenticated", type: "apiKey" },
+              payPerUse: credit,
+            }),
+          ]);
+          const limit = yield* routing.launchLimit({
+            projectId,
+            selection: { instanceId: primary, model: opus.model },
+          });
+          assert.deepEqual(limit, {
+            instanceId: primary,
+            limitedUntil: kind === "grant_reached" ? cycleEnd : null,
+          });
+          assert.equal(credit.stopKind, kind);
+          assert.equal(credit.unpricedUsage, kind === "meter_fault");
+        }
+        yield* Ref.set(spend, 0);
+        yield* meter.assertAvailable(primary);
+      }).pipe(
+        Effect.provide(Layer.merge(layerWithSpend(Ref.get(spend)), SqlitePersistence.layerMemory)),
+      );
+    }),
+  );
 
   it.effect(
     "never defers a meter repair until cycle end or treats an unknown reset as available",

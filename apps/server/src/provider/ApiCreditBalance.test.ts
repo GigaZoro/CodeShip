@@ -11,6 +11,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { UsageReadError } from "@t3tools/contracts/usage";
 import type { AccountSpend } from "../usage/UsageService.ts";
 import * as ApiCreditBalance from "./ApiCreditBalance.ts";
+import type { CreditStopReport } from "./ApiCreditStops.ts";
 import {
   confirmTestBilling,
   layerNoSpend,
@@ -116,6 +117,7 @@ const grantConfig = {
 const withMeteredSpend = <A, E>(
   spend: Ref.Ref<AccountSpend | "unreadable">,
   effect: Effect.Effect<A, E, ApiCreditBalance.ApiCreditBalance>,
+  publishCreditStops?: (report: CreditStopReport) => Effect.Effect<void>,
 ) =>
   effect.pipe(
     Effect.provideServiceEffect(ApiCreditBalance.ApiCreditBalance, ApiCreditBalance.make),
@@ -123,6 +125,7 @@ const withMeteredSpend = <A, E>(
     Effect.provide(
       Layer.mergeAll(
         Layer.succeed(ApiCreditBalance.ApiCreditSpend, {
+          ...(publishCreditStops ? { publishCreditStops } : {}),
           priceTokens: (items) => Effect.succeed(items.map(() => null)),
           readAccountSpend: (accounts) =>
             Ref.get(spend).pipe(
@@ -158,13 +161,97 @@ it.effect.each([
         assert.equal(result._tag === "Failure", stopped);
         const snapshot = yield* balance.snapshot(grantInstance);
         assert.equal(snapshot?.balanceState, stopped ? "exhausted" : "available");
-        assert.equal(
-          snapshot?.reason,
-          stopped ? ApiCreditBalance.API_CREDIT_GRANT_USED_REASON : undefined,
-        );
+        if (stopped && (spend === "unreadable" || spend.unpricedUsage || spend.spendUsd === null)) {
+          assert.equal(snapshot?.stopKind, "meter_fault");
+          assert.isNull(snapshot?.spendUsd);
+          assert.include(snapshot!.reason!, "Spending is unknown");
+        } else {
+          assert.equal(
+            snapshot?.reason,
+            stopped ? ApiCreditBalance.API_CREDIT_GRANT_USED_REASON : undefined,
+          );
+        }
       }),
     );
   }),
+);
+
+it.effect("publishes provider stops, billing lifts and rollover without another meter scan", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+    const spend = yield* Ref.make<AccountSpend | "unreadable">({
+      spendUsd: 1,
+      unpricedUsage: false,
+    });
+    const reports: CreditStopReport[] = [];
+    const last = () => reports.at(-1)?.accounts.map(({ stopKind }) => stopKind);
+    yield* withMeteredSpend(
+      spend,
+      Effect.gen(function* () {
+        const meter = yield* ApiCreditBalance.ApiCreditBalance;
+        yield* meter.configure(grantInstance, grantConfig);
+        yield* meter.meter;
+        yield* meter.recordFailure(grantInstance, "claudeAgent", "API Error: 402");
+        assert.deepEqual(last(), ["charge_reported"]);
+        const charged = yield* meter.snapshot(grantInstance);
+        yield* confirmTestBilling(
+          meter,
+          grantInstance,
+          "fixture",
+          grantConfig.cycleEnd,
+          charged?.exhaustedAt,
+        );
+        assert.deepEqual(last(), []);
+        yield* meter.recordFailure(grantInstance, "claudeAgent", "Credit balance is too low");
+        assert.deepEqual(last(), ["provider_refused"]);
+        assert.equal(reports.at(-1)?.accounts[0]?.spendUsd, 1);
+        yield* TestClock.setTime(Date.parse(grantConfig.cycleEnd));
+        yield* meter.snapshot(grantInstance);
+        assert.deepEqual(last(), []);
+      }),
+      (report) =>
+        Effect.sync(() => {
+          reports.push(report);
+        }),
+    );
+  }),
+);
+
+it.effect("rebuilds the stop report on restart without reading history or adding it twice", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-19T12:00:00.000Z"));
+    const reports: CreditStopReport[] = [];
+    let scans = 0;
+    yield* Effect.gen(function* () {
+      const meter = yield* ApiCreditBalance.make;
+      yield* meter.configure(grantInstance, grantConfig);
+      yield* legacyCheckSpend(grantInstance, 1);
+      yield* meter.meter;
+      reports.length = 0;
+      const restarted = yield* ApiCreditBalance.make;
+      assert.equal(scans, 1);
+      assert.deepEqual(
+        reports.at(-1)?.accounts.map(({ stopKind, spendUsd }) => [stopKind, spendUsd]),
+        [["grant_reached", 9]],
+      );
+      assert.equal((yield* restarted.meter).get(grantInstance)?.spendUsd, 9);
+    }).pipe(
+      Effect.provideService(ApiCreditBalance.ApiCreditSpend, {
+        priceTokens: () => Effect.succeed([]),
+        readAccountSpend: () =>
+          Effect.sync(() => {
+            scans++;
+            return new Map([[grantInstance, { spendUsd: 8, unpricedUsage: false }]]);
+          }),
+        publishCreditStops: (report) =>
+          Effect.sync(() => {
+            reports.push(report);
+          }),
+      }),
+    );
+  }).pipe(
+    Effect.provide(Layer.mergeAll(ServerSettings.layerTest(), SqlitePersistence.layerMemory)),
+  ),
 );
 
 it.effect("keeps a meter fault distinct from a spent grant and rejects invalid debits", () =>
@@ -658,7 +745,7 @@ it.effect(
         yield* balance.recordSuccess(instanceId);
         // Anthropic's refusal lifts; the unpriced check keeps CodeShip's own stop in its place.
         const succeeded = yield* balance.snapshot(instanceId);
-        assert.equal(succeeded?.reason, ApiCreditBalance.API_CREDIT_GRANT_USED_REASON);
+        assert.include(succeeded!.reason!, "Spending is unknown");
         assert.equal(succeeded?.grantStopped, true);
         assert.equal(succeeded?.spendUsd, 1.75);
         yield* balance.recordFailure(instanceId, "claudeAgent", "Credit balance is too low");

@@ -460,6 +460,18 @@ describe("autoQuotaCapacities", () => {
       names: { resetAt: at(60) },
     },
     { case: "a closed allowance", input: { limits: { usageAllowed: false } }, names: {} },
+    ...[true, false].map((authRefreshFailure) => ({
+      case: `a closed allowance with a scoped window and a ${authRefreshFailure ? "login cooldown" : "guessed hold"}`,
+      input: {
+        limits: { usageAllowed: false, windows: [pool("seven_day_opus", 100, 4_320)] },
+        recorded: {
+          refusedAt: at(-1),
+          resetAt: null,
+          ...(authRefreshFailure ? { authRefreshFailure: true as const } : {}),
+        },
+      },
+      names: {},
+    })),
     {
       case: "a refusal another chat recorded",
       input: { recorded: { refusedAt: at(-1), resetAt: at(45), modelScope: "opus" } },
