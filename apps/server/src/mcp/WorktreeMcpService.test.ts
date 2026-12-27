@@ -66,6 +66,7 @@ const makeScope = (
 });
 
 interface ThreadFixture {
+  readonly runtimeMode?: OrchestrationV2ThreadProjection["thread"]["runtimeMode"];
   readonly branch?: string | null;
   readonly worktreePath?: string | null;
   readonly archivedAt?: string | null;
@@ -701,6 +702,91 @@ describe("t3_worktree_handoff", () => {
       const result = yield* runHandoff(harness, { branch: "feature/setup-dies" });
       expect(result.setupScript).toEqual({ status: "failed", detail: "setup runner defect" });
       expect(harness.dispatch).toHaveBeenCalled();
+    });
+  });
+
+  it.effect(
+    "disables repository hooks on fetch, create, and rollback when the thread is below Full access",
+    () => {
+      const observed: Array<{
+        readonly op: string;
+        readonly policy: GitVcsDriver.RepositoryHooksPolicy;
+      }> = [];
+      const recordPolicy = (op: string) =>
+        Effect.gen(function* () {
+          const policy = yield* GitVcsDriver.RepositoryHooks;
+          observed.push({ op, policy });
+        });
+      const harness = makeHarness({
+        thread: { runtimeMode: "approval-required" },
+        dispatchFails: true,
+        git: {
+          fetchWorktreeBaseCommit: () =>
+            recordPolicy("fetch").pipe(
+              Effect.as({ commitSha: "abc123", remoteRefName: "origin/dev" }),
+            ),
+          createWorktree: (input) =>
+            recordPolicy("create").pipe(
+              Effect.as({
+                worktree: {
+                  path: input.path ?? `/worktrees/project/${input.newRefName}`,
+                  refName: input.newRefName ?? "detached",
+                },
+              }),
+            ),
+          removeWorktree: () => recordPolicy("remove"),
+          deleteLocalBranch: () => recordPolicy("deleteBranch"),
+        },
+      });
+      return Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          runHandoff(harness, { branch: "feature/no-hooks", startFromOrigin: true }),
+        );
+        expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
+        expect(observed).toEqual([
+          { op: "fetch", policy: { _tag: "none" } },
+          { op: "create", policy: { _tag: "none" } },
+          { op: "remove", policy: { _tag: "none" } },
+          { op: "deleteBranch", policy: { _tag: "none" } },
+        ]);
+      });
+    },
+  );
+
+  it.effect("allows repository hooks on fetch and create when the thread has Full access", () => {
+    const observed: Array<{
+      readonly op: string;
+      readonly policy: GitVcsDriver.RepositoryHooksPolicy;
+    }> = [];
+    const recordPolicy = (op: string) =>
+      Effect.gen(function* () {
+        const policy = yield* GitVcsDriver.RepositoryHooks;
+        observed.push({ op, policy });
+      });
+    const harness = makeHarness({
+      thread: { runtimeMode: "full-access" },
+      git: {
+        fetchWorktreeBaseCommit: () =>
+          recordPolicy("fetch").pipe(
+            Effect.as({ commitSha: "abc123", remoteRefName: "origin/dev" }),
+          ),
+        createWorktree: (input) =>
+          recordPolicy("create").pipe(
+            Effect.as({
+              worktree: {
+                path: input.path ?? `/worktrees/project/${input.newRefName}`,
+                refName: input.newRefName ?? "detached",
+              },
+            }),
+          ),
+      },
+    });
+    return Effect.gen(function* () {
+      yield* runHandoff(harness, { branch: "feature/with-hooks", startFromOrigin: true });
+      expect(observed).toEqual([
+        { op: "fetch", policy: { _tag: "all" } },
+        { op: "create", policy: { _tag: "all" } },
+      ]);
     });
   });
 });
