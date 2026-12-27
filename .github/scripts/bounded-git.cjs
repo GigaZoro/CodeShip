@@ -5,6 +5,8 @@
 const { spawnTree } = require("./process-tree.cjs");
 
 const TIMED_OUT_STATUS = 124;
+// Exit 1 from merge-tree means a conflict. An interrupted git may already have written paths.
+const RUN_FAILED_STATUS = 125;
 const USAGE = "usage: bounded-git.cjs <timeoutMs> <git args…>";
 
 async function main([timeoutMs, ...args]) {
@@ -14,14 +16,15 @@ async function main([timeoutMs, ...args]) {
     process.exitCode = 2;
     return;
   }
-  const { stop, done } = spawnTree("git", args, { stdio: "inherit", windowsHide: true });
-  const timer = setTimeout(stop, Number(timeoutMs));
+  let timer;
   try {
+    const { stop, done } = spawnTree("git", args, { stdio: "inherit", windowsHide: true });
+    timer = setTimeout(stop, Number(timeoutMs));
     const { code, stopped } = await done;
-    process.exitCode = stopped ? TIMED_OUT_STATUS : (code ?? 1);
+    process.exitCode = stopped ? TIMED_OUT_STATUS : (code ?? RUN_FAILED_STATUS);
   } catch (error) {
     console.error(error.message);
-    process.exitCode = 1;
+    process.exitCode = RUN_FAILED_STATUS;
   } finally {
     clearTimeout(timer);
   }

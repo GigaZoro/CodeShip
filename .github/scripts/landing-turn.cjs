@@ -234,9 +234,16 @@ function gitResult(args, { status, stdout, stderr, timeoutMs, allowFailure, trim
   return { ok, timedOut, status, stdout: trimOutput ? stdout.trim() : stdout, stderr: message };
 }
 
-function git(cwd, args, { allowFailure = false, timeoutMs, input, trimOutput, ...options } = {}) {
+function git(
+  cwd,
+  args,
+  { allowFailure = false, timeoutMs, input, trimOutput, localRead = false, ...options } = {},
+) {
+  // The overlap scan can read hundreds of worktrees. Local reads without helpers or transports
+  // need only a direct kill, avoiding two extra Node processes per diff.
+  if (localRead) options.env = { ...options.env, GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" };
   const [argv, spawnOptions] = gitCommand(cwd, args, options);
-  const bounded = timeoutMs !== undefined;
+  const bounded = timeoutMs !== undefined && !localRead;
   const result = spawnSync(
     bounded ? process.execPath : "git",
     bounded ? [BOUNDED_GIT, String(timeoutMs), ...argv] : argv,
@@ -245,7 +252,8 @@ function git(cwd, args, { allowFailure = false, timeoutMs, input, trimOutput, ..
       input,
       encoding: "utf8",
       maxBuffer: GIT_OUTPUT_MAX_BYTES,
-      timeout: bounded ? timeoutMs + STOP_GRACE_MS : undefined,
+      timeout: bounded ? timeoutMs + STOP_GRACE_MS : timeoutMs,
+      ...(localRead && { killSignal: "SIGKILL" }),
     },
   );
   const timedOut =
@@ -2265,46 +2273,77 @@ function unmergedFiles(cwd) {
 // The rebase sums the budget file itself, so a textual conflict in it does not stop a landing.
 const SELF_MERGED_FILES = new Set(["apps/server/src/provider/agentContextBudget.json"]);
 
+// A scan shares one budget across all its git calls, however many branches or migrations it sees.
+const GIT_PROBE_MS = 30_000;
+const PROBE_UNAVAILABLE = Object.freeze({ kind: "unknown", reason: "probe_unavailable" });
+
+function gitProbe(cwd, { localRead = false } = {}) {
+  const deadline = performance.now() + GIT_PROBE_MS;
+  return (args, options) => {
+    const timeoutMs = Math.ceil(deadline - performance.now());
+    if (timeoutMs <= 0) throw new Error("Git probe timed out.");
+    return git(cwd, args, { ...options, localRead, timeoutMs });
+  };
+}
+
 /**
  * Whether the rebase onto `base` renumbers its way past a Migrations.ts conflict. With several commits changing the
  * file only the rebase can tell, pick by pick, so they count as renumbered rather than end a wait that may well land.
  */
-function renumbersOnto(cwd, base) {
-  const fork = git(cwd, ["merge-base", "HEAD", base], { allowFailure: true });
-  if (!fork.ok) return true;
+function renumbersOnto(probe, base) {
+  const fork = probe(["merge-base", "HEAD", base]);
   const range = `${fork.stdout}..HEAD`;
-  const commits = git(cwd, ["rev-list", "--count", range, "--", MIGRATIONS_FILE]).stdout;
+  const commits = probe(["rev-list", "--count", range, "--", MIGRATIONS_FILE]).stdout;
   if (commits !== "1") return true;
   // A commit main already took under another id, as a landed parent branch's, is one the rebase skips.
   const unapplied = ["--cherry-pick", "--right-only", "--no-merges", `${base}...HEAD`];
-  if (git(cwd, ["rev-list", "--count", ...unapplied, "--", MIGRATIONS_FILE]).stdout === "0") {
+  if (probe(["rev-list", "--count", ...unapplied, "--", MIGRATIONS_FILE]).stdout === "0") {
     return true;
   }
-  const stages = [fork.stdout, base, "HEAD"].map((rev) =>
-    git(cwd, ["show", `${rev}:${MIGRATIONS_FILE}`], { allowFailure: true }),
-  );
+  const stages = [];
+  for (const rev of [fork.stdout, base, "HEAD"]) {
+    const stage = probe(["show", `${rev}:${MIGRATIONS_FILE}`], { allowFailure: true });
+    if (!stage.ok) {
+      // Exit 128 can mean either a deleted registry or an object git could not read.
+      if (stage.status === 128 && !probe(["ls-tree", rev, "--", MIGRATIONS_FILE]).stdout) {
+        return false;
+      }
+      throw new Error("Could not read the migration registry.");
+    }
+    stages.push(stage);
+  }
   return appendedMigrations(stages) !== null;
 }
 
 /**
- * The files HEAD and `base` change in conflicting ways, which stop a rebase onto `base`; empty when it would go through.
- * Reads the merge without touching the worktree, so a lander can ask it while it waits for its turn.
+ * Git can report a conflict the rebase resolves itself. Only the remaining files should end a wait.
+ * @returns {{kind: "clean"} | {kind: "conflict", files: string[]} | {kind: "unknown", reason: "probe_unavailable"}}
  */
 function conflictsWith(cwd, base) {
-  const merged = git(cwd, ["merge-tree", "--write-tree", "--name-only", "-z", "HEAD", base], {
-    allowFailure: true,
-    trimOutput: false,
-  });
-  if (merged.ok) return [];
-  // -z: the tree id, the conflicted names, an empty field, then the informational messages.
-  const [, ...fields] = merged.stdout.split("\0");
-  const end = fields.indexOf("");
-  const names = (end < 0 ? fields : fields.slice(0, end)).filter(Boolean);
-  const real = names.filter(
-    (name) =>
-      !SELF_MERGED_FILES.has(name) && !(name === MIGRATIONS_FILE && renumbersOnto(cwd, base)),
-  );
-  return real.slice(0, CONFLICT_FILES_MAX);
+  const probe = gitProbe(cwd);
+  let files = [];
+  try {
+    const merged = probe(["merge-tree", "--write-tree", "--name-only", "-z", "HEAD", base], {
+      allowFailure: true,
+      trimOutput: false,
+    });
+    if (merged.ok) return { kind: "clean" };
+    if (merged.timedOut || merged.status !== 1) return PROBE_UNAVAILABLE;
+    // Missing refs and a failed bounded-git launcher can also exit 1, without a conflict report.
+    const end = merged.stdout.indexOf("\0\0");
+    if (end < 0) return PROBE_UNAVAILABLE;
+    const [tree, ...names] = merged.stdout.slice(0, end).split("\0");
+    if (!OBJECT_ID.test(tree)) return PROBE_UNAVAILABLE;
+    files = names.filter((name) => !SELF_MERGED_FILES.has(name));
+    if (files.includes(MIGRATIONS_FILE) && renumbersOnto(probe, base)) {
+      files = files.filter((name) => name !== MIGRATIONS_FILE);
+    }
+  } catch {
+    // A failed renumbering check leaves any other conflicts certain.
+    files = files.filter((name) => name !== MIGRATIONS_FILE);
+    if (files.length === 0) return PROBE_UNAVAILABLE;
+  }
+  return { kind: "conflict", files: files.slice(0, CONFLICT_FILES_MAX) };
 }
 
 /**
@@ -2424,25 +2463,39 @@ async function rebaseOnto(
  * two designs collide at landing.
  */
 function overlappingWorktrees({ cwd, base, report = () => {} }) {
-  const local = { allowFailure: true, env: { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" } };
-  const changed = (ref) => {
-    const result = git(
-      cwd,
-      ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", `${base}...${ref}`],
-      local,
-    );
-    if (!result.ok) {
-      report("Could not compare all local changes for overlap.");
-      return [];
+  const probe = gitProbe(cwd, { localRead: true });
+  let warned = false;
+  const read = (args) => {
+    try {
+      return probe(args).stdout;
+    } catch {
+      if (!warned)
+        report(
+          `landing: ${PROBE_UNAVAILABLE.reason} (git ${args[0]}). Worktree overlap results may be incomplete.`,
+        );
+      warned = true;
+      return "";
     }
-    return result.stdout.split("\n").filter(Boolean);
   };
+  const changed = (ref) =>
+    read([
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-renames",
+      "--name-only",
+      `${base}...${ref}`,
+    ])
+      .split("\n")
+      .filter(Boolean);
   const seen = new Set();
   const mine = new Set(changed("HEAD"));
   if (mine.size === 0) return [];
-  const self = path.resolve(git(cwd, ["rev-parse", "--show-toplevel"]).stdout);
+  const top = read(["rev-parse", "--show-toplevel"]);
+  if (!top) return [];
+  const self = path.resolve(top);
   const overlaps = [];
-  for (const block of git(cwd, ["worktree", "list", "--porcelain"]).stdout.split("\n\n")) {
+  for (const block of read(["worktree", "list", "--porcelain"]).split("\n\n")) {
     const fields = Object.fromEntries(
       block.split("\n").map((line) => {
         const space = line.indexOf(" ");
@@ -2465,19 +2518,14 @@ function overlappingWorktrees({ cwd, base, report = () => {} }) {
       });
     }
   }
-  const saved = git(
-    cwd,
-    [
-      "for-each-ref",
-      `--no-merged=${base}`,
-      "--count=257",
-      "--format=%(refname) %(objectname) %(symref)",
-      "refs/archive/t3-saved/",
-    ],
-    local,
-  );
-  const pins = saved.stdout.split("\n");
-  if (!saved.ok || pins.length > 256) report("Could not inspect every saved branch for overlap.");
+  const pins = read([
+    "for-each-ref",
+    `--no-merged=${base}`,
+    "--count=257",
+    "--format=%(refname) %(objectname) %(symref)",
+    "refs/archive/t3-saved/",
+  ]).split("\n");
+  if (pins.length > 256) report("Could not inspect every saved branch for overlap.");
   for (const pin of pins.slice(0, 256)) {
     const [ref, head, symbolic] = pin.split(" ");
     if (
@@ -4907,6 +4955,7 @@ async function runLanding(
     const watchForConflict = () => {
       const controller = new AbortController();
       let lastCheckedBranchSha = checked;
+      let unavailableBase;
       const looking = (async () => {
         while (!controller.signal.aborted && !conflictFound && !syncFound) {
           await sleepAbortable(conflictWatchMs, controller.signal);
@@ -4927,27 +4976,26 @@ async function runLanding(
               onConflictLook();
               return;
             }
-            if (
-              readOk &&
-              branchSha &&
-              branchSha !== lastCheckedBranchSha &&
-              !holds(cwd, branchSha)
-            ) {
+            if (readOk && branchSha && branchSha !== lastCheckedBranchSha) {
               const latestBase = await fetchMain(cwd, remote, branch, randomUUID(), {
                 ...mainCall,
                 signal: controller.signal,
               });
               if (controller.signal.aborted) return;
-              if (holds(cwd, latestBase)) {
+              const probe = conflictsWith(cwd, latestBase);
+              if (probe.kind === "unknown") {
+                if (unavailableBase !== latestBase) {
+                  report(
+                    `landing: ${probe.reason}. Could not check for conflicts with ${branch}. Will retry while waiting.`,
+                  );
+                  unavailableBase = latestBase;
+                }
+              } else {
                 lastCheckedBranchSha = latestBase;
-                onConflictLook();
-                continue;
-              }
-              const files = conflictsWith(cwd, latestBase);
-              lastCheckedBranchSha = latestBase;
-              if (files.length > 0 && !controller.signal.aborted) {
-                record.note({ base: latestBase, conflictFiles: files });
-                conflictFound = { status: "conflict", files };
+                if (probe.kind === "conflict" && probe.files.length > 0) {
+                  record.note({ base: latestBase, conflictFiles: probe.files });
+                  conflictFound = { status: "conflict", files: probe.files };
+                }
               }
             }
             onConflictLook();
@@ -7356,23 +7404,21 @@ async function landRemote({
         );
       }
       try {
-        const { stdout: localBase } = git(
-          cwd,
-          ["rev-parse", "--verify", `refs/remotes/${remote}/${branch}^{commit}`],
-          { allowFailure: true },
+        const { stdout: localBase } = gitProbe(cwd, { localRead: true })([
+          "rev-parse",
+          "--verify",
+          `refs/remotes/${remote}/${branch}^{commit}`,
+        ]);
+        const overlap = formatOverlaps(
+          overlappingWorktrees({
+            cwd,
+            base: localBase,
+            report: (text) => process.stderr.write(`${text}\n`),
+          }),
         );
-        if (localBase) {
-          const overlap = formatOverlaps(
-            overlappingWorktrees({
-              cwd,
-              base: localBase,
-              report: (text) => process.stderr.write(`${text}\n`),
-            }),
-          );
-          if (overlap) process.stderr.write(`${overlap}\n`);
-        }
+        if (overlap) process.stderr.write(`${overlap}\n`);
       } catch (error) {
-        warnLanding("list overlapping worktrees before offloading", error);
+        warnLanding("list overlapping worktrees before offloading (probe_unavailable)", error);
       }
       record.note({ remote: true, stage: "remote" });
       const runId = randomUUID();
@@ -8028,6 +8074,7 @@ module.exports = {
   main,
   // For tests alone: a turn taken outside withTurn is never renewed, and outlives a process that leaves it held.
   testing: {
+    conflictsWith,
     dropTransientRef,
     watchStarter,
     fetchMain,
