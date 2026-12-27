@@ -45,6 +45,7 @@ import {
   PullRequestOperationError,
   PullRequestUnavailableError,
 } from "@t3tools/contracts/pullRequest";
+import type { ServerProviderModel } from "@t3tools/contracts/provider";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
@@ -67,7 +68,13 @@ import {
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { autoModeTarget } from "@t3tools/shared/serverSettings";
+import {
+  buildExplicitProviderOptionSelectionsFromDescriptors,
+  createModelSelection,
+  getProviderOptionDescriptors,
+  withImplicitFastModeDefault,
+} from "@t3tools/shared/model";
+import { autoModeTarget, resolveQuotaAwareAutoProfiles } from "@t3tools/shared/serverSettings";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -120,6 +127,10 @@ import * as SharedSettings from "../sharedSettings/SharedSettings.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import { delegatedCompletionUpdated } from "./testkit/DelegatedCompletionCohort.ts";
+import {
+  BUNDLED_CLAUDE_MODEL_CATALOG,
+  getClaudeCatalogModelCapabilities,
+} from "../provider/ClaudeModelCatalog.ts";
 import * as ModelManifest from "../provider/ModelManifest.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderInstanceRegistrySync from "../provider/ProviderInstanceRegistrySync.ts";
@@ -22817,18 +22828,44 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
 
 // regression: AB#14880 usage-limited chats with queued runs, unattended wake-ups, Auto failover, and stale limitRecovery
 {
-  const claudeModel = "claude-opus-5-5";
-  const claudeSelection: ModelSelection = { instanceId: claudeInstanceId, model: claudeModel };
   const recordedLimits = new Map<ProviderInstanceId, ProjectionStore.RecordedUsageLimit[]>();
-  const claudeAlternateSelection: ModelSelection = {
-    instanceId: claudeAlternateInstanceId,
-    model: claudeModel,
-    options: [{ id: "effort", value: "high" }],
-  };
-  const antigravitySelection: ModelSelection = {
-    instanceId: antigravityInstanceId,
-    model: "gemini-4-neon",
-  };
+  const offers = (
+    slug: string,
+    options: Readonly<Record<string, ReadonlyArray<string>>>,
+  ): ServerProviderModel => ({
+    slug,
+    name: slug,
+    isCustom: false,
+    capabilities: {
+      optionDescriptors: Object.entries(options).map(([id, values]) => ({
+        id,
+        label: id,
+        type: "select",
+        options: values.map((value) => ({ id: value, label: value })),
+      })),
+    },
+  });
+  const codexModels = [modelSelection.model, "gpt-6.3-astra"].map((slug) =>
+    offers(slug, { reasoningEffort: ["medium", "high", "xhigh"] }),
+  );
+  const claudeModels = BUNDLED_CLAUDE_MODEL_CATALOG.models.map(({ model }) => model);
+  const antigravityModels = [
+    offers("gemini-4-neon", { thought_level: ["high", "xhigh"], mode: ["default", "yolo"] }),
+  ];
+  const autoProfileOf = (
+    instanceId: ProviderInstanceId,
+    accountDriver: ProviderDriverKind,
+    models: ReadonlyArray<ServerProviderModel>,
+  ): ModelSelection =>
+    resolveQuotaAwareAutoProfiles({ instanceId, driver: accountDriver, models })[0]!;
+  const codexAutoSelection = autoProfileOf(modelSelection.instanceId, driver, codexModels);
+  const claudeSelection = autoProfileOf(claudeInstanceId, claudeDriver, claudeModels);
+  const claudeAlternateSelection = { ...claudeSelection, instanceId: claudeAlternateInstanceId };
+  const antigravitySelection = autoProfileOf(
+    antigravityInstanceId,
+    antigravityDriver,
+    antigravityModels,
+  );
   let codexHasRoom: boolean;
   let codexAlternateHasRoom: boolean;
   let claudeHasRoom: boolean;
@@ -22838,8 +22875,9 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
   const readProviders = Effect.map(DateTime.now, (now) => {
     const checkedAt = DateTime.formatIso(now);
     const account = (
-      { instanceId, model }: ModelSelection,
+      instanceId: ProviderInstanceId,
       accountDriver: ProviderDriverKind,
+      models: ReadonlyArray<ServerProviderModel>,
       hasRoom: boolean,
       paysPerUse = false,
     ): ServerProvider => ({
@@ -22853,12 +22891,14 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         ? { billingKind: "payPerUse", auth: { status: "authenticated", type: "apiKey" } }
         : { auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" } }),
       checkedAt,
-      models: [{ slug: model, name: model, isCustom: false, capabilities: null }],
+      models,
       usageLimits: {
         checkedAt,
         windows: [
           {
-            id: "weekly",
+            ...(accountDriver === antigravityDriver
+              ? { id: "gemini-weekly", scope: "gemini-default" }
+              : { id: "weekly" }),
             kind: "weekly",
             label: "Weekly",
             usedPercent: hasRoom ? 10 : 100,
@@ -22870,15 +22910,11 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       skills: [],
     });
     return [
-      account(modelSelection, driver, codexHasRoom, codexPaysPerUse),
-      account(
-        { ...modelSelection, instanceId: alternateInstanceId },
-        driver,
-        codexAlternateHasRoom,
-      ),
-      account(claudeSelection, claudeDriver, claudeHasRoom),
-      account(claudeAlternateSelection, claudeDriver, claudeAlternateHasRoom),
-      account(antigravitySelection, antigravityDriver, antigravityHasRoom),
+      account(modelSelection.instanceId, driver, codexModels, codexHasRoom, codexPaysPerUse),
+      account(alternateInstanceId, driver, codexModels, codexAlternateHasRoom),
+      account(claudeInstanceId, claudeDriver, claudeModels, claudeHasRoom),
+      account(claudeAlternateInstanceId, claudeDriver, claudeModels, claudeAlternateHasRoom),
+      account(antigravityInstanceId, antigravityDriver, antigravityModels, antigravityHasRoom),
     ];
   });
   // Accounts whose workspace funding the registry has a recent reading for.
@@ -22974,6 +23010,8 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const eventSink = yield* EventSink.EventSinkV2;
         const settings = yield* ServerSettings.ServerSettingsService;
+        const shown = options.auto === true ? codexAutoSelection : modelSelection;
+        const auto = { ...codexAutoSelection, quotaAwareAuto: true };
         yield* settings.updateSettings({
           failoverLimitedThreads: options.switching !== false,
           autoResumeLimitedThreads: options.resuming !== false,
@@ -23004,8 +23042,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           creationSource: "web",
           projectId,
           title: "Limited thread",
-          modelSelection:
-            options.auto === true ? { ...modelSelection, quotaAwareAuto: true } : modelSelection,
+          modelSelection: options.auto === true ? auto : shown,
           runtimeMode: "full-access",
           interactionMode: "default",
           branch: null,
@@ -23031,11 +23068,11 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           attachments: [],
           createdBy: "user",
           creationSource: "web",
-          modelSelection,
+          modelSelection: shown,
           ...(options.scheduledTaskId && { scheduledTaskId: options.scheduledTaskId }),
           ...(options.auto === true && {
-            requestedModelSelection: { ...modelSelection, quotaAwareAuto: true },
-            autoRoute: autoDecision,
+            requestedModelSelection: auto,
+            autoRoute: { ...autoDecision, selection: shown },
           }),
           dispatchMode: { type: "start_immediately" },
         });
@@ -23208,23 +23245,15 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
                 withAdmission: (effect) => effect,
                 select: ({ accepts, requiredOptions }) =>
                   Effect.gen(function* () {
-                    const open = (yield* readProviders).filter(
-                      ({ usageLimits }) => usageLimits!.windows[0]!.usedPercent < 100,
-                    );
-                    for (const selection of [
-                      claudeSelection,
-                      claudeAlternateSelection,
-                      { ...modelSelection, instanceId: alternateInstanceId },
-                      modelSelection,
-                      antigravitySelection,
-                    ]) {
-                      const provider = open.find((p) => p.instanceId === selection.instanceId);
-                      const route = {
-                        ...selection,
-                        ...(requiredOptions && { options: requiredOptions }),
-                      };
-                      if (provider && accepts(provider, route)) {
-                        return { ...autoDecision, driver: provider.driver, selection: route };
+                    for (const provider of yield* readProviders) {
+                      if (provider.usageLimits!.windows[0]!.usedPercent >= 100) continue;
+                      const selection = resolveQuotaAwareAutoProfiles(
+                        provider,
+                        undefined,
+                        requiredOptions,
+                      ).find((profile) => accepts(provider, profile));
+                      if (selection) {
+                        return { ...autoDecision, driver: provider.driver, selection };
                       }
                     }
                     return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
@@ -23392,6 +23421,22 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       );
 
       const byPerson = { createdBy: "user", creationSource: "web" } as const;
+      /** What a web composer sends for Auto on this Claude model: all its options, filled in. */
+      const composerSelection = ({ instanceId, model, options }: ModelSelection) => {
+        const caps = getClaudeCatalogModelCapabilities(BUNDLED_CLAUDE_MODEL_CATALOG, model);
+        const selections = withImplicitFastModeDefault(caps, options);
+        return {
+          ...createModelSelection(
+            instanceId,
+            model,
+            buildExplicitProviderOptionSelectionsFromDescriptors(
+              getProviderOptionDescriptors({ caps, selections }),
+              selections,
+            ),
+          ),
+          quotaAwareAuto: true,
+        };
+      };
       /** An idle Auto chat whose first turn ran on this account, model and options. */
       const startIdleAutoChat = Effect.fnUntraced(function* (
         threadId: ThreadId,
@@ -23403,6 +23448,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         const settings = yield* ServerSettings.ServerSettingsService;
         const projectId = ProjectId.make(`${threadId}:project`);
         const auto = { ...shown, quotaAwareAuto: true };
+        const account = (yield* readProviders).find((p) => p.instanceId === shown.instanceId)!;
         const now = yield* DateTime.now;
         const runs = orchestrator
           .getThreadProjection(threadId)
@@ -23461,7 +23507,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           ...byPerson,
           modelSelection: shown,
           requestedModelSelection: auto,
-          autoRoute: { ...autoDecision, selection: shown },
+          autoRoute: { ...autoDecision, driver: account.driver, selection: shown },
           dispatchMode: { type: "start_immediately" },
         });
         const firstRun = (yield* runs)[0]!;
@@ -23527,10 +23573,10 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           Effect.gen(function* () {
             const orchestrator = yield* Orchestrator.OrchestratorV2;
             const threadId = ThreadId.make(`silent-compact-owner:${sent.replaceAll(" ", "-")}`);
-            const { auto, runs, complete, firstRun } = yield* startIdleAutoChat(threadId, {
-              ...claudeSelection,
-              options: [{ id: "effort", value: "xhigh" }],
-            });
+            const { auto, runs, complete, firstRun } = yield* startIdleAutoChat(
+              threadId,
+              claudeSelection,
+            );
 
             // The first account has no room when the composer compacts the idle chat.
             claudeHasRoom = false;
@@ -23554,7 +23600,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             claudeHasRoom = !runsOut && !staysFull;
             claudeAlternateHasRoom = !runsOut;
             codexHasRoom = runsOut;
-            const expected = runsOut ? modelSelection : claudeAlternateSelection;
+            const expected = runsOut ? codexAutoSelection : claudeAlternateSelection;
             const messageIds = ["next", "last"].map((name) =>
               MessageId.make(`${threadId}:${name}`),
             );
@@ -23569,19 +23615,22 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               });
             if (running) {
               yield* Effect.forEach(messageIds, send, { discard: true });
-              const again = {
-                commandId: CommandId.make(`${threadId}:auto-again`),
-                threadId,
-                modelSelection: autoModeTarget({ selection: thread.modelSelection }),
-              };
+              const again = { commandId: CommandId.make(`${threadId}:auto-again`), threadId };
               if (picksAgain === "chat") {
-                yield* orchestrator.dispatch({ type: "thread.model-selection.set", ...again });
+                yield* orchestrator.dispatch({
+                  type: "thread.model-selection.set",
+                  ...again,
+                  modelSelection: autoModeTarget({ selection: thread.modelSelection }),
+                });
               } else if (picksAgain === "message") {
+                const modelSelection = composerSelection(thread.modelSelection);
+                assert.notDeepEqual(modelSelection.options, thread.modelSelection.options);
                 yield* orchestrator.dispatch({
                   type: "queued-run.edit",
+                  ...again,
                   runId: (yield* runs).find((run) => run.userMessageId === messageIds[0])!.id,
                   text: "edited",
-                  ...again,
+                  modelSelection,
                 });
               }
               yield* complete(compaction);
@@ -23598,10 +23647,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         Effect.gen(function* () {
           const orchestrator = yield* Orchestrator.OrchestratorV2;
           const threadId = ThreadId.make("auto-pick-clears-options");
-          const { auto } = yield* startIdleAutoChat(threadId, {
-            ...claudeSelection,
-            options: [{ id: "effort", value: "xhigh" }],
-          });
+          const { auto } = yield* startIdleAutoChat(threadId, claudeSelection);
           const pick = Effect.fnUntraced(function* (name: string, selection: ModelSelection) {
             yield* orchestrator.dispatch({
               type: "thread.model-selection.set",
@@ -23623,7 +23669,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           antigravityHasRoom = true;
           const { auto } = yield* startIdleAutoChat(threadId, {
             ...antigravitySelection,
-            options: [{ id: "mode", value: "yolo" }],
+            options: [...antigravitySelection.options!, { id: "mode", value: "yolo" }],
           });
           const reported = yield* reportLeftMode(threadId);
           assert.deepEqual(
@@ -23640,7 +23686,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           // A new decision for the same account and model, in the mode the agent chose.
           yield* assertStartedOn(threadId, messageId, {
             ...antigravitySelection,
-            options: [{ id: "mode", value: "default" }],
+            options: [...antigravitySelection.options!, { id: "mode", value: "default" }],
           });
         }),
       );

@@ -1141,18 +1141,26 @@ function threadSelectionWithAuto(
   return keepAuto ? { ...pinned, quotaAwareAuto: true } : pinned;
 }
 
-/** Clients send an Auto pick without options. Picked again on the account and model Auto already
- * uses, it changes nothing: the saved options, and the route that proves them, stay. An empty list
- * clears them. */
-function selectionAfterPick(current: ModelSelection, pick: ModelSelection): ModelSelection {
-  return current.quotaAwareAuto === true &&
+/** Auto, picked again on the account and model it already uses. */
+function picksAutoAgain(current: ModelSelection, pick: ModelSelection): boolean {
+  return (
+    current.quotaAwareAuto === true &&
     pick.quotaAwareAuto === true &&
     pick.quotaBinding === undefined &&
-    pick.options === undefined &&
     pick.instanceId === current.instanceId &&
     pick.model === current.model
-    ? current
-    : pick;
+  );
+}
+
+/** Clients pick Auto for a chat without options, which keeps the saved options and the route that
+ * proves them. Agents may name options, or clear them with an empty list. */
+function threadSelectionAfterPick(current: ModelSelection, pick: ModelSelection): ModelSelection {
+  return pick.options === undefined && picksAutoAgain(current, pick) ? current : pick;
+}
+
+/** Auto offers a person no options, but a composer saves an edit with those of the model it shows. */
+function queuedSelectionAfterEdit(current: ModelSelection, edited: ModelSelection): ModelSelection {
+  return picksAutoAgain(current, edited) ? current : edited;
 }
 
 function dispatchKeepsAuto(
@@ -7340,7 +7348,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       requested.type === "thread.model-selection.set" || requested.type === "provider.switch"
         ? {
             ...requested,
-            modelSelection: selectionAfterPick(
+            modelSelection: threadSelectionAfterPick(
               threadSelectionWithAuto(thread.modelSelection, threadIsAuto(thread)),
               requested.modelSelection,
             ),
@@ -18441,7 +18449,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? undefined
         : resolveStartedAutoSelection(
             projection,
-            selectionAfterPick(
+            queuedSelectionAfterEdit(
               threadSelectionWithAuto(
                 queuedSelection,
                 queuedRunKeepsAuto(projection.thread, queuedRun, queuedMessage),
