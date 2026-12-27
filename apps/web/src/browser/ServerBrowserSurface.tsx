@@ -897,8 +897,10 @@ export function ServerBrowserSurface(props: {
             </p>
           </div>
         ) : null}
+        {/* Each request has its own controls: a press begun on one must not answer the next. */}
         {fileChooser && control?.controller === "you" ? (
           <div
+            key={fileChooser.uploadUrl}
             className="absolute inset-x-2 top-2 z-10 flex flex-col gap-2 rounded-lg border border-border bg-background p-3 shadow-lg"
             role="dialog"
             aria-label={t("Choose files for the page")}
@@ -932,6 +934,7 @@ export function ServerBrowserSurface(props: {
         ) : null}
         {control?.dialog ? (
           <div
+            key={control.dialog.id}
             className="absolute inset-x-2 top-2 z-10 flex flex-col gap-2 rounded-lg border border-border bg-background p-3 shadow-lg"
             role="dialog"
             aria-label={t("Browser dialog")}

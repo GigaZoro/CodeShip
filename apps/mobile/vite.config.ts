@@ -7,6 +7,7 @@ import { TEST_MAX_WORKERS } from "../../scripts/lib/test-workers.ts";
 const reactTests = [
   "src/features/files/SourceFileSurface.test.tsx",
   "src/features/browser/LocalPreviewRouteScreen.test.tsx",
+  "src/features/browser/PreviewStreamWebView.test.tsx",
   "src/features/threads/LinkedThreadSheet.test.tsx",
   "src/features/workflows/WorkflowStepCard.test.tsx",
   "src/features/threads/ThreadGuestShareSheet.test.tsx",
@@ -119,6 +120,13 @@ export default defineConfig({
       {
         extends: true,
         plugins: [
+          {
+            // Metro serves this script from what the app's build generates, which no test has.
+            name: "mobile-preview-stream-stub",
+            resolveId: (id) => (id === "@t3tools/mobile-preview-stream" ? `\0${id}` : undefined),
+            load: (id) =>
+              id === "\0@t3tools/mobile-preview-stream" ? `export default "";` : undefined,
+          },
           {
             name: `mobile-release-react-compiler-${testPlatform}`,
             enforce: "pre",

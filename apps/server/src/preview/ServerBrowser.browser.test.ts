@@ -488,8 +488,8 @@ const desktopTurns = new NodeEvents.EventEmitter();
 const desktopActs: Array<string> = [];
 /** Runs once a desktop heard that a viewer acts, before the server does what they asked for. */
 let onViewerActed: Effect.Effect<void> = Effect.void;
-/** The dialog of each desktop tab that the person at the desktop was asked about. */
-const personDialogs = new Map<string, string>();
+/** Desktop tabs with a dialog that the person at the desktop was asked about. */
+const personTabs = new Set<string>();
 const desktopConnections: Array<{
   endpoint: string;
   context: ReturnType<typeof makeContext>;
@@ -569,7 +569,7 @@ const fakeDesktopChannel = Layer.succeed(DesktopChannel.DesktopBrowserChannel, {
       desktopActs.push("viewer acts");
       return onViewerActed;
     }),
-  personAnswersDialog: (key, dialogId) => personDialogs.get(key.tabId) === dialogId,
+  personAnswers: (key) => personTabs.has(key.tabId),
 });
 const dependenciesWith = (desktopChannel: Layer.Layer<DesktopChannel.DesktopBrowserChannel>) =>
   Layer.mergeAll(
@@ -665,9 +665,10 @@ const desktopDialogs = (tabId: string, { page, sessions }: ReturnType<typeof mak
     },
     close: () => {
       current = null;
+      personTabs.delete(tabId);
       return cdp.emitAsync("Page.javascriptDialogClosed");
     },
-    askPerson: () => void personDialogs.set(tabId, current!),
+    askPerson: () => void personTabs.add(tabId),
   };
   const send = cdp.send.getMockImplementation()!;
   cdp.send.mockImplementation(async (method, input) => {
@@ -675,8 +676,7 @@ const desktopDialogs = (tabId: string, { page, sessions }: ReturnType<typeof mak
     dialogs.onAnswer?.();
     const answer = input as DesktopDialogAnswer;
     if (answer.dialogId !== current) throw new Error("This dialog is no longer open.");
-    if (!answer.viewer && personDialogs.get(tabId) === current)
-      throw new Error("A person answers this dialog.");
+    if (!answer.viewer && personTabs.has(tabId)) throw new Error("A person answers this dialog.");
     dialogs.answers.push(answer);
     void dialogs.close();
     return {};
@@ -720,7 +720,7 @@ beforeEach(() => {
   focusedFrame = null;
   desktopTabs.clear();
   shownDesktopTabs.clear();
-  personDialogs.clear();
+  personTabs.clear();
   onViewerActed = Effect.void;
   pageHistory = FIRST_PAGE;
   desktopLoadFailures.clear();
@@ -2810,6 +2810,57 @@ it.effect("leaves a dialog to the person who reads it at the desktop, not to the
       yield* broker.invoke({ scope, tabId, operation: "dialog", input: { accept: false } });
       expect(dialogs.answers.at(-1)).toEqual({ dialogId: next, accept: false, viewer: false });
       yield* broker.invoke({ scope, tabId, operation: "navigate", input: elsewhere });
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect("keeps a tab for the person who answers there while devtools hold its page", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker, browser } = yield* ready;
+      const manager = yield* Manager.PreviewManager;
+      desktopRendersNext = true;
+      const opened = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { reuseExistingTab: false, show: false },
+      });
+      const tabId = PreviewTabId.make(opened.tabId!);
+      yield* Effect.promise(() => desktopDetachReady.promise);
+      desktopTabs.delete(tabId);
+      desktopAttach = "waits";
+      desktopDetaches.emit("detach", { threadId: scope.thread.threadId, tabId });
+      yield* Effect.promise(() => desktopReleased.promise);
+      /** Why the agent is refused, unless it waits for the desktop instead. */
+      const refusal = (operation: "snapshot" | "open" | "close") =>
+        Effect.suspend(() => {
+          desktopAttachWaits = Promise.withResolvers<string>();
+          return Effect.raceFirst(
+            broker.invoke<void>({ scope, tabId, operation, input: {} }).pipe(
+              Effect.flip,
+              Effect.map((error) => (error as { reason?: string }).reason),
+            ),
+            Effect.promise(() => desktopAttachWaits.promise),
+          );
+        });
+
+      // A viewer's wait for the page ends without one, and the tab must outlive that too.
+      const viewing = yield* browser
+        .attachViewer(viewerInput(tabId, true))
+        .pipe(Effect.flip, Effect.forkChild);
+      yield* Effect.promise(() => desktopAttachWaits.promise);
+      personTabs.add(tabId);
+      expect(yield* refusal("close")).toBe("humanControl");
+      yield* TestClock.adjust("60 seconds");
+      yield* Fiber.join(viewing);
+      for (const operation of ["close", "snapshot", "open"] as const) {
+        expect(yield* refusal(operation), operation).toBe("humanControl");
+      }
+
+      personTabs.delete(tabId);
+      yield* broker.invoke({ scope, tabId, operation: "close", input: {} });
+      const { sessions } = yield* manager.list({ threadId: scope.thread.threadId });
+      expect(sessions.map((session) => session.tabId)).not.toContain(tabId);
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -5525,6 +5576,11 @@ it.effect("a full server takes back the slot of the longest idle agent tab nobod
       expect(yield* open("agent-new").pipe(Effect.flip)).toMatchObject({ reason: "tabLimit" });
       expect(releasedDesktopTabs).toEqual([]);
       shownDesktopTabs.clear();
+      // So do tabs with a question that a person reads.
+      for (const tabId of opened) personTabs.add(tabId);
+      expect(yield* open("agent-new").pipe(Effect.flip)).toMatchObject({ reason: "tabLimit" });
+      expect(releasedDesktopTabs).toEqual([]);
+      personTabs.clear();
       shownDesktopTabs.add(opened[1]!);
       desktopConnections[2]!.context.page.beforeUnload = "listen";
       const events = yield* manager.subscribeEvents;
