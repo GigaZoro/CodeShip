@@ -2396,6 +2396,46 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("ends an agent's press that a page without its server never answers", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, asks, later } = yield* uploadPage("person");
+      yield* attachToPage(host);
+      yield* command(host, 1, "Input.dispatchMouseEvent");
+      yield* settle;
+      yield* overflowRelay(debuggee);
+      yield* later(60_000);
+      expect(host.agentLedPage(source)).toBe(true);
+      expect(asks()).toBe("server");
+
+      // What the page it led to does follows from it, and only that.
+      debuggee.navigate();
+      yield* later(5_000);
+      expect(host.agentLedPage(source)).toBe(true);
+      expect(asks()).toBe("server");
+      yield* later(1);
+      expect(host.agentLedPage(source)).toBe(false);
+      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(asks()).toBe("person");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("tells a frame nothing once the page's lost server let go of it", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, asks, openFrame, later } = yield* uploadPage("person");
+      yield* attachToPage(host);
+      yield* openFrame("FRAME");
+      yield* agentStep(host, true);
+      expect(asks("FRAME")).toBe("server");
+      yield* overflowRelay(debuggee);
+      debuggee.emit("Target.detachedFromTarget", { sessionId: "FRAME" });
+      const told = () => debuggee.fileRequests.filter(([session]) => session === "FRAME");
+      const before = told().length;
+      yield* later(5_001);
+      expect(asks()).toBe("person");
+      expect(told()).toHaveLength(before);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("keeps the pickers of an agent's lost page closed until a person acts there", () =>
     Effect.gen(function* () {
       const { host, debuggee, source, asks, later } = yield* uploadPage("agent");
@@ -2493,34 +2533,32 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("credits the person with their own page while they work in it", () =>
+  it.effect("credits whoever acted last with a page that keeps the person's focus", () =>
     Effect.gen(function* () {
-      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
-      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-      const host = yield* makeDrawnHost;
-      const debuggee = makeDebuggee();
-      const source = debuggee.tab.webContents;
-      const focus = (focusedFrame: object | null) => Object.assign(source, { focusedFrame });
-      host.claimGuest(source, "person");
-      host.attach(key, debuggee.tab);
+      const { host, source, later } = yield* uploadPage("person");
+      Object.assign(source, { focusedFrame: {} });
+      const asked = () => {
+        const { answers, dialog } = pageDialog();
+        host.pageDialogOpened(source, dialog);
+        host.pageDialogClosed(source);
+        return answers;
+      };
+      host.windowInput(source);
+      expect(asked()).toEqual(["shown"]);
 
-      // Focus the agent's own press gave the guest is not the person's.
-      yield* command(host, 1, "Input.dispatchMouseEvent");
-      yield* settle;
-      focus({});
-      debuggee.release();
-      yield* settle;
+      // The agent runs a script in the page they left open.
+      yield* later(1_000);
+      yield* agentStep(host, true);
       expect(host.agentLedPage(source)).toBe(true);
+      expect(host.humanStartedDownload(source)).toBe(false);
+      expect(asked()).toEqual(["cancelled"]);
 
-      // The person takes the page over, and the agent then runs a script behind them.
-      now.mockReturnValue(1_060_000);
-      host.pageInput(source);
+      // They come back to it while the script runs.
+      yield* later(1_000);
+      host.windowInput(source);
       expect(host.agentLedPage(source)).toBe(false);
-      now.mockReturnValue(1_061_000);
-      yield* agentActs(host);
-      expect(host.agentLedPage(source)).toBe(false);
-      focus(null);
-      expect(host.agentLedPage(source)).toBe(true);
+      expect(host.humanStartedDownload(source)).toBe(true);
+      expect(asked()).toEqual(["shown"]);
     }).pipe(Effect.scoped),
   );
 
