@@ -24,6 +24,7 @@ import {
 
 import {
   buildAddSelectionToAgentHandoff,
+  buildAskAboutGuideStopHandoff,
   buildAskAboutPullRequestHandoff,
   buildExplainPullRequestHandoff,
   buildResolveConflictsPrompt,
@@ -1127,6 +1128,120 @@ describe("asking about a change rather than working on it", () => {
         url: "https://gitlab.com/pingdotgg/t3code/-/merge_requests/42",
       }),
     ).toMatch(/^MR #42 /u);
+  });
+});
+
+describe("what a handoff keeps whole and what it shortens", () => {
+  const long = "x".repeat(5_000);
+  const pullRequest = {
+    number: 42,
+    title: "Add the pull requests page",
+    url: "https://github.com/pingdotgg/t3code/pull/42",
+    headBranch: "feat/page",
+    baseBranch: "main",
+    state: "open" as const,
+    isDraft: false,
+  };
+  const selection = {
+    id: "pull-request-selection:page.tsx:12:18",
+    sectionId: "pull-request:42",
+    sectionTitle: "PR #42 review",
+    filePath: "apps/web/src/page.tsx",
+    startIndex: 11,
+    endIndex: 17,
+    rangeLabel: "L12-L18",
+    text: "",
+    diff: "+const answer = 42;",
+  };
+  const stop = { index: 0, title: "The page", summary: "It adds one.", attention: null };
+  const remark: PullRequestComment = {
+    id: "r1",
+    kind: "review",
+    author: { login: "reviewer", name: null, avatarUrl: null },
+    body: long,
+    createdAt: "2026-07-03T00:00:00Z",
+    url: null,
+    path: null,
+    reviewState: null,
+  };
+  const thread: PullRequestReviewThread = {
+    id: "t1",
+    path: "apps/web/src/page.tsx",
+    line: 12,
+    side: "right",
+    isResolved: false,
+    isOutdated: false,
+    comments: [remark],
+  };
+  const check: PullRequestCheck = {
+    name: "typecheck",
+    status: "failure",
+    description: long,
+    url: null,
+  };
+
+  it.each([
+    [
+      "a request about selected lines",
+      (request: string) =>
+        buildAddSelectionToAgentHandoff({ ...pullRequest, comment: selection, request }),
+    ],
+    [
+      "a question about a guide stop",
+      (question: string) =>
+        buildAskAboutGuideStopHandoff({
+          ...pullRequest,
+          stop: { ...stop, excerpts: [] },
+          question,
+        }),
+    ],
+  ])("sends %s whole, with its line breaks", (_name, build) => {
+    const words = `Rework this:\n\n- ${"keep the old name ".repeat(300)}\n- and test it.`;
+    expect(words.length).toBeGreaterThan(5_000);
+    expect(build(`\n${words} `).prompt).toBe(words);
+  });
+
+  it.each([
+    [
+      "a remark",
+      buildFixFindingHandoff({ ...pullRequest, finding: { kind: "comment", comment: remark } }),
+    ],
+    ["a thread", buildFixFindingHandoff({ ...pullRequest, finding: { kind: "thread", thread } })],
+    [
+      "a check result",
+      buildFixFindingHandoff({ ...pullRequest, finding: { kind: "check", check } }),
+    ],
+    [
+      "every finding",
+      buildFixFindingsHandoff({
+        ...pullRequest,
+        reviewThreads: [thread],
+        comments: [{ ...remark, id: "r2" }],
+        checks: [check],
+        commentsTruncated: false,
+      }),
+    ],
+    [
+      "a title",
+      buildAddSelectionToAgentHandoff({
+        ...pullRequest,
+        title: long,
+        comment: selection,
+        request: "why?",
+      }),
+    ],
+    [
+      "a guide's words",
+      buildAskAboutGuideStopHandoff({
+        ...pullRequest,
+        stop: { ...stop, summary: long, attention: long, excerpts: [] },
+        question: "why?",
+      }),
+    ],
+  ])("cuts %s it quotes at 1,000 characters", (_name, handoff) => {
+    const sent = JSON.stringify(handoff);
+    expect(sent).toMatch(/x{900}\.\.\./u);
+    expect(sent).not.toMatch(/x{998}/u);
   });
 });
 
