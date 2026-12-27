@@ -67,6 +67,7 @@ import { useLogicalProjectEnvironments } from "../hooks/useLogicalProjectEnviron
 import { useStableCallback } from "../hooks/useStableCallback";
 import { useProjectScriptEditing } from "./chat/useProjectScriptEditing";
 import { RightPanelSurfaceContent } from "./chat/RightPanelSurfaceContent";
+import { fileSaveKey, type FileSaveTarget } from "./files/fileSaveSessions";
 import { usePendingThreadRequests } from "./chat/usePendingThreadRequests";
 import { isScratchProject } from "@t3tools/client-runtime/state/projects";
 import { resolveWorktreeRepositorySelection } from "@t3tools/client-runtime/state/thread-repositories";
@@ -468,8 +469,6 @@ const EMPTY_RUNS: ThreadStructure["runs"] = [];
 const EMPTY_SUBAGENTS: ThreadStructure["subagents"] = [];
 const EMPTY_AUTO_UPDATE_ENVIRONMENTS: ReadonlyArray<EnvironmentPresentation> = [];
 const EMPTY_COMPOSER_BANNER_ITEMS: ReadonlyArray<ThreadNotice> = [];
-
-const EMPTY_PENDING_FILE_SURFACE_IDS: ReadonlySet<string> = new Set();
 
 function hasUncommittedQueuedMessage(
   optimisticMessages: ReadonlyArray<ChatMessage>,
@@ -1311,28 +1310,6 @@ export default function ChatView(props: ChatViewProps) {
   const activeProjectKey = activeProject
     ? `${activeProject.environmentId}:${activeProject.workspaceRoot}`
     : null;
-  const [pendingFileSurfaceIdsByProject, setPendingFileSurfaceIdsByProject] = useState<
-    ReadonlyMap<string, ReadonlySet<string>>
-  >(() => new Map());
-  const pendingFileSurfaceIds = activeProjectKey
-    ? (pendingFileSurfaceIdsByProject.get(activeProjectKey) ?? EMPTY_PENDING_FILE_SURFACE_IDS)
-    : EMPTY_PENDING_FILE_SURFACE_IDS;
-  const handleFilePendingChange = (relativePath: string, pending: boolean) => {
-    if (!activeProjectKey) return;
-    setPendingFileSurfaceIdsByProject((currentByProject) => {
-      const current = currentByProject.get(activeProjectKey) ?? EMPTY_PENDING_FILE_SURFACE_IDS;
-      const surfaceId = `file:${relativePath}`;
-      if (current.has(surfaceId) === pending) return currentByProject;
-      const next = new Set(current);
-      if (pending) next.add(surfaceId);
-      else next.delete(surfaceId);
-      const nextByProject = new Map(currentByProject);
-      if (next.size === 0) nextByProject.delete(activeProjectKey);
-      else nextByProject.set(activeProjectKey, next);
-      return nextByProject;
-    });
-  };
-  const handleFilePendingChangeStable = useStableCallback(handleFilePendingChange);
   const configuredPreviewUrls = getConfiguredPreviewUrls(activeProjectScripts);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- drops file surfaces from the right panel store once bootstrap shows the thread has no workspace
@@ -1965,6 +1942,31 @@ export default function ChatView(props: ChatViewProps) {
   const activeProjectCwd = activeProject?.workspaceRoot ?? null;
   const activeThreadWorktreePath = activeThread?.worktreePath ?? null;
   const activeWorkspaceRoot = activeThreadWorktreePath ?? activeProjectCwd ?? undefined;
+  const [pendingFileKeys, setPendingFileKeys] = useState<ReadonlySet<string>>(() => new Set());
+  const handleFilePendingChangeStable = useStableCallback(
+    (target: FileSaveTarget, pending: boolean) => {
+      const key = fileSaveKey(target);
+      setPendingFileKeys((current) => {
+        if (current.has(key) === pending) return current;
+        const next = new Set(current);
+        if (pending) next.add(key);
+        else next.delete(key);
+        return next;
+      });
+    },
+  );
+  const pendingFileSurfaceIds = new Set<string>();
+  if (activeThread && activeWorkspaceRoot !== undefined) {
+    for (const surface of renderedRightPanelSurfaces) {
+      if (surface.kind !== "file" || surface.attachment) continue;
+      const key = fileSaveKey({
+        environmentId: activeThread.environmentId,
+        cwd: activeWorkspaceRoot,
+        relativePath: surface.relativePath,
+      });
+      if (pendingFileKeys.has(key)) pendingFileSurfaceIds.add(surface.id);
+    }
+  }
   const activeTerminalLaunchContext =
     terminalUiLaunchContext?.threadId === activeThreadId ? terminalUiLaunchContext : null;
   const liveIsGitRepo = gitStatusQuery.data?.isRepo;

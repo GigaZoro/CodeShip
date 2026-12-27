@@ -56,10 +56,10 @@ describe("file save sessions", () => {
     h.sessions.acquire(target, h.onPendingChange);
     h.sessions.change(target, "a");
     h.sessions.change(target, "ab");
-    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
+    expect(h.onPendingChange).toHaveBeenLastCalledWith(target, true);
     await vi.advanceTimersByTimeAsync(500);
     expect(h.writes()).toEqual([[target, "ab"]]);
-    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
+    expect(h.onPendingChange).toHaveBeenLastCalledWith(target, false);
   });
 
   it("flushes on the last release and drops edits from retired editors", async () => {
@@ -73,7 +73,7 @@ describe("file save sessions", () => {
     h.sessions.change(target, "stale editor contents");
     await vi.runAllTimersAsync();
     expect(h.writes()).toEqual([[target, "pending edit"]]);
-    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
+    expect(h.onPendingChange).toHaveBeenLastCalledWith(target, false);
   });
 
   it("gives a replaced file a fresh session and flushes the old one", async () => {
@@ -96,7 +96,7 @@ describe("file save sessions", () => {
     using h = setup();
     h.state.unsaved = "pending draft";
     h.sessions.acquire(target, h.onPendingChange);
-    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
+    expect(h.onPendingChange).toHaveBeenLastCalledWith(target, true);
     await vi.advanceTimersByTimeAsync(500);
     expect(h.writes()).toEqual([[target, "pending draft"]]);
   });
@@ -149,7 +149,7 @@ describe("file save sessions", () => {
     h.sessions.change(target, "edit");
     const joiningListener = vi.fn();
     h.sessions.acquire(target, joiningListener);
-    expect(joiningListener).toHaveBeenCalledWith("file.txt", true);
+    expect(joiningListener).toHaveBeenCalledWith(target, true);
   });
 
   it("lets go of a released session that cannot write and recovers its draft later", async () => {
@@ -204,7 +204,7 @@ describe("file save sessions", () => {
     h.sessions.change(target, "edit");
     await vi.runAllTimersAsync();
     expect(retiredListener).not.toHaveBeenCalled();
-    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
+    expect(h.onPendingChange).toHaveBeenLastCalledWith(target, false);
   });
 
   it("requeues a draft whose retired flush failed on the live session", async () => {
@@ -227,7 +227,7 @@ describe("file save sessions", () => {
       [target, "draft"],
       [target, "draft"],
     ]);
-    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
+    expect(h.onPendingChange).toHaveBeenLastCalledWith(target, false);
   });
 
   it("keeps edits pending while unwritable and resumes them when access returns", async () => {
@@ -238,13 +238,13 @@ describe("file save sessions", () => {
     h.state.unsaved = "pending edit";
     await vi.runAllTimersAsync();
     expect(h.persist).not.toHaveBeenCalled();
-    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", true);
+    expect(h.onPendingChange).toHaveBeenLastCalledWith(target, true);
 
     h.state.writable = true;
     for (const onWritable of h.state.onWritable) onWritable();
     await vi.advanceTimersByTimeAsync(500);
     expect(h.writes()).toEqual([[target, "pending edit"]]);
-    expect(h.onPendingChange).toHaveBeenLastCalledWith("file.txt", false);
+    expect(h.onPendingChange).toHaveBeenLastCalledWith(target, false);
   });
 
   it("skips recovery while unwritable and stops watching access after release", async () => {

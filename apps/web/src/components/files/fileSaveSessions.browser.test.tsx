@@ -86,6 +86,6 @@ describe("file save sessions in React", () => {
         input: { cwd: "/workspace", relativePath: "README.md", contents: "draft" },
       },
     ]);
-    expect(onPendingChange).toHaveBeenLastCalledWith("README.md", false);
+    expect(onPendingChange).toHaveBeenLastCalledWith(target, false);
   });
 });

@@ -23,6 +23,7 @@ import {
   PersistentThreadTerminalPanel,
   type PersistentThreadTerminalPanelProps,
 } from "../PersistentThreadTerminals";
+import type { FilePendingListener } from "../files/fileSaveSessions";
 import { IssueDetailPanel } from "../issue/IssueDetailPanel";
 import { pullRequestPanelContext } from "../pullRequest/pullRequestDetail.logic";
 import { PullRequestDetailGhost, PullRequestListGhost } from "../pullRequest/PullRequestGhosts";
@@ -69,7 +70,7 @@ interface RightPanelFileProps {
   readonly availableEditors: ReadonlyArray<EditorId>;
   readonly pendingSurfaceIds: ReadonlySet<string>;
   readonly onOpenFile: (relativePath: string) => void;
-  readonly onPendingChange: (relativePath: string, pending: boolean) => void;
+  readonly onPendingChange: FilePendingListener;
 }
 
 export function RightPanelSurfaceContent(props: {

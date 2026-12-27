@@ -254,6 +254,9 @@ export interface FakeThread {
   readonly olderSettled?: true;
   readonly id: ThreadId;
   readonly title: string;
+  /** Defaults to `PROJECT_ID`; another one comes from `extraProjects`. */
+  readonly projectId?: ProjectId;
+  readonly worktreePath?: string;
   /** Defaults to `"main"`. */
   readonly branch?: string | null;
   /** Defaults to GPT-5.4 on Codex. */
@@ -548,14 +551,14 @@ function shellOf(thread: FakeThread): OrchestrationV2ThreadShell {
   );
   return {
     id: thread.id,
-    projectId: PROJECT_ID,
+    projectId: thread.projectId ?? PROJECT_ID,
     title: thread.title,
     providerInstanceId: modelSelection.instanceId,
     modelSelection,
     runtimeMode: "full-access",
     interactionMode: "default",
     branch: thread.branch === undefined ? "main" : thread.branch,
-    worktreePath: null,
+    worktreePath: thread.worktreePath ?? null,
     activeProviderThreadId: thread.providerThreads?.[0]?.id ?? null,
     ...(thread.issues === undefined ? {} : { issues: thread.issues }),
     ...(thread.pullRequests === undefined ? {} : { pullRequests: thread.pullRequests }),

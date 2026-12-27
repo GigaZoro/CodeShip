@@ -8,6 +8,7 @@ import {
   EnvironmentId,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
+  ProjectId,
   ProviderSessionId,
   RunId,
   ThreadId,
@@ -15,6 +16,8 @@ import {
   type IssueDetail,
   type IssueSummary,
   type IssueRef,
+  type ProjectReadFileInput,
+  type ProjectWriteFileInput,
   type ThreadIssueLink,
 } from "@t3tools/contracts";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
@@ -34,6 +37,7 @@ import { openCommandPalette } from "~/commandPaletteBus";
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
 import { draftSendState } from "~/components/chat/chatViewSend";
+import { getUnsavedProjectFileQueryData } from "~/components/files/projectFilesQueryState";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -836,6 +840,160 @@ it("retains each thread's diff selection when returning from another thread or S
     turnId: a.runs[0]!.id,
   });
 });
+
+/** Serves these files by full path and holds every save until `finishSave`, until disposed. */
+function holdFileSaves(files: Record<string, string>) {
+  const saves = new Map(
+    Object.keys(files).map((file) => [file, Promise.withResolvers<void>()] as const),
+  );
+  const read = answerRpc(
+    WS_METHODS.projectsReadFile,
+    ({ cwd, relativePath }: ProjectReadFileInput) =>
+      Effect.sync(() => {
+        const contents = files[`${cwd}/${relativePath}`] ?? "";
+        return { relativePath, contents, byteLength: contents.length, truncated: false };
+      }),
+  );
+  const write = answerRpc(
+    WS_METHODS.projectsWriteFile,
+    ({ cwd, relativePath, contents }: ProjectWriteFileInput) =>
+      Effect.promise(async () => {
+        await saves.get(`${cwd}/${relativePath}`)?.promise;
+        files[`${cwd}/${relativePath}`] = contents;
+        return { relativePath };
+      }),
+  );
+  return {
+    finishSave: async (cwd: string, relativePath: string) => {
+      saves.get(`${cwd}/${relativePath}`)?.resolve();
+      await vi.waitFor(() =>
+        expect(getUnsavedProjectFileQueryData(ENVIRONMENT_ID, cwd, relativePath)).toBeNull(),
+      );
+    },
+    [Symbol.dispose]: () => {
+      read[Symbol.dispose]();
+      write[Symbol.dispose]();
+    },
+  };
+}
+
+/** The dot on a file's tab in the right panel while it has unsaved text. */
+async function unsavedMark(file: string) {
+  const close = page.getByRole("button", { name: `Close ${file}`, exact: true });
+  return (await close.findElement()).querySelector("span.rounded-full");
+}
+
+async function openChatsWithFile(
+  chats: ReadonlyArray<ReturnType<typeof threadWithHistory>>,
+  file: string,
+) {
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const style = applyStylesheet();
+  // A task box in the rendered view edits the file with one click.
+  localStorage.setItem("t3code.renderMarkdown", "true");
+  await page.viewport(1400, 900);
+  for (const chat of chats) {
+    useRightPanelStore.getState().openFile(scopeThreadRef(ENVIRONMENT_ID, chat.id), file);
+  }
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/${ENVIRONMENT_ID}/${chats[0]!.id}`] }),
+  );
+  await router.load();
+  const app = await render(<AppRoot router={router} />, {
+    // AppRoot brings its own router.
+    router: false,
+  });
+  return {
+    goTo: (chat: ReturnType<typeof threadWithHistory>) =>
+      act(() =>
+        router.navigate({
+          to: "/$environmentId/$threadId",
+          params: { environmentId: ENVIRONMENT_ID, threadId: chat.id },
+        }),
+      ),
+    [Symbol.asyncDispose]: async () => {
+      await app[Symbol.asyncDispose]();
+      localStorage.removeItem("t3code.renderMarkdown");
+      style[Symbol.dispose]();
+    },
+  };
+}
+
+it("a file saved while another project's chat is open loses its unsaved mark and follows the agent", async () => {
+  const other = ProjectId.make("project-save-away");
+  const editing = threadWithHistory("save-away-editing", 1);
+  const elsewhere = { ...threadWithHistory("save-away-elsewhere", 1), projectId: other };
+  using _environment = installFakeEnvironment([editing, elsewhere], {
+    extraProjects: [{ id: other, title: "save-away" }],
+  });
+  const files = { "/workspace/render/away.md": "- [ ] Write the plan\n" };
+  using saves = holdFileSaves(files);
+  await using app = await openChatsWithFile([editing], "away.md");
+  await userEvent.click(page.getByRole("checkbox", { name: "Write the plan" }));
+  await vi.waitFor(async () => expect(await unsavedMark("away.md")).not.toBeNull());
+
+  await app.goTo(elsewhere);
+  await expect.element(page.getByText(`Answer 0 for ${elsewhere.id}.`)).toBeVisible();
+  await saves.finishSave("/workspace/render", "away.md");
+  await app.goTo(editing);
+
+  await expect.element(page.getByRole("checkbox", { name: "Write the plan" })).toBeChecked();
+  await vi.waitFor(async () => expect(await unsavedMark("away.md")).toBeNull());
+
+  files["/workspace/render/away.md"] = "The agent rewrote the plan.\n";
+  await emitThreadEvent(editing.id, {
+    type: "turn-item.updated",
+    payload: {
+      ...assistantItem(editing.id, editing.runs[0]!.id, "save-away-agent-edit", 2, ""),
+      type: "command_execution",
+      input: "write the plan",
+    },
+  });
+  await expect.element(page.getByText("The agent rewrote the plan.")).toBeVisible();
+});
+
+it.each([
+  { place: "project", cwd: "/workspace/same-path", projectId: ProjectId.make("same-path") },
+  {
+    place: "worktree",
+    cwd: "/workspace/render-worktree",
+    worktreePath: "/workspace/render-worktree",
+  },
+])(
+  "a save marks only its own file when another $place has the same path open",
+  async ({ place, cwd, ...where }) => {
+    const file = `same-${place}.md`;
+    const here = threadWithHistory(`same-path-here-${place}`, 1);
+    const there = { ...threadWithHistory(`same-path-there-${place}`, 1), ...where };
+    using _environment = installFakeEnvironment([here, there], {
+      extraProjects: [{ id: ProjectId.make("same-path"), title: "same-path" }],
+    });
+    using saves = holdFileSaves({
+      [`/workspace/render/${file}`]: "- [ ] Task here\n",
+      [`${cwd}/${file}`]: "- [ ] Task there\n",
+    });
+    await using app = await openChatsWithFile([here, there], file);
+    await userEvent.click(page.getByRole("checkbox", { name: "Task here" }));
+    await vi.waitFor(async () => expect(await unsavedMark(file)).not.toBeNull());
+
+    await app.goTo(there);
+    await expect.element(page.getByRole("checkbox", { name: "Task there" })).toBeVisible();
+    expect(await unsavedMark(file)).toBeNull();
+
+    await userEvent.click(page.getByRole("checkbox", { name: "Task there" }));
+    await vi.waitFor(async () => expect(await unsavedMark(file)).not.toBeNull());
+    await saves.finishSave("/workspace/render", file);
+    // The dot is drawn after the save reports; let a wrong removal reach the screen.
+    await act(() => {});
+    expect(await unsavedMark(file)).not.toBeNull();
+
+    await saves.finishSave(cwd, file);
+    await vi.waitFor(async () => expect(await unsavedMark(file)).toBeNull());
+  },
+);
 
 it("a stashed prompt ending in a file chip restores with the chip", async () => {
   using _environment = installFakeEnvironment([]);

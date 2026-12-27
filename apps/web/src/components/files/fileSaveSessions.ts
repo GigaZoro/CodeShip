@@ -18,7 +18,8 @@ export interface FileSaveTarget {
   readonly relativePath: string;
 }
 
-export type FilePendingListener = (relativePath: string, pending: boolean) => void;
+/** Names the whole target: a save can settle after the view shows another checkout. */
+export type FilePendingListener = (target: FileSaveTarget, pending: boolean) => void;
 
 export interface FileSaveSessionDeps {
   readonly debounceMs: number;
@@ -66,7 +67,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
       // The last surface's listeners outlive it: a flush that settles after
       // the session is released still has to clear the pending marker.
       onPendingChange: (pending) => {
-        for (const listener of listeners.keys()) listener(target.relativePath, pending);
+        for (const listener of listeners.keys()) listener(target, pending);
       },
       persist: (contents) => deps.persist(target, contents),
       onConfirmed: (contents) => deps.confirm(target, contents),
@@ -102,7 +103,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
     session.listeners.set(onPendingChange, (session.listeners.get(onPendingChange) ?? 0) + 1);
     if (!existing) recover(target, session.coordinator);
     else if (session.coordinator.unconfirmedContents !== null) {
-      onPendingChange(target.relativePath, true);
+      onPendingChange(target, true);
     }
 
     let released = false;
@@ -132,7 +133,7 @@ export function createFileSaveSessions(deps: FileSaveSessionDeps) {
   };
 }
 
-function fileSaveKey({ environmentId, cwd, relativePath }: FileSaveTarget): string {
+export function fileSaveKey({ environmentId, cwd, relativePath }: FileSaveTarget): string {
   return `${environmentId}\u0000${cwd}\u0000${relativePath}`;
 }
 
