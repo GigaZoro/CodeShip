@@ -14,9 +14,14 @@ import {
 import * as Effect from "effect/Effect";
 import { useEffect, useRef, type ReactNode } from "react";
 
+import { useBrowserSurfaceStore } from "../browser/browserSurfaceStore";
 import { retryClerkLoad } from "../components/clerk/clerkLoadFailure";
 import { environmentCatalog } from "../connection/catalog";
+import { isGuestPage } from "../guestPage";
+import { useAttachmentUploadStore } from "../lib/attachmentUploadState";
+import { claimSessionReload, startupReloadState } from "../lib/reloadGuard";
 import { runtime } from "../lib/runtime";
+import { readActivePreviewSessions } from "../previewStateStore";
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { resolveRelayClerkTokenOptions } from "./publicConfig";
 
@@ -37,20 +42,24 @@ export function activateManagedRelayAuthentication(
 type ClerkInstance = ReturnType<typeof useClerk>;
 
 const CLERK_RETRY_KEY = "t3code:clerk-load-retried";
+const LAST_CLERK_RETRY_KEY = "t3code:last-clerk-load-error-retry-at";
 const CLERK_RETRY_DELAY_MS = 5_000;
 
-// A failed Clerk script stays cached until the page reloads. The retry budget must survive
-// that reload, including when multiple saved machines need the same sign-in.
-function claimClerkRetry(): boolean {
-  try {
-    const storage = window.sessionStorage;
-    if (storage.getItem(CLERK_RETRY_KEY) !== null) return false;
-    storage.setItem(CLERK_RETRY_KEY, "1");
-    return storage.getItem(CLERK_RETRY_KEY) === "1";
-  } catch (error) {
-    console.error("Cannot guard an automatic T3 Connect reload", error);
-    return false;
-  }
+// A hosted tab or recording can start without a gesture in the main document.
+// Read live state at the deadline, including after a long offline interval.
+function canReloadForClerk(): boolean {
+  return (
+    navigator.userActivation?.hasBeenActive === false &&
+    !startupReloadState.credentialCaptured &&
+    !isGuestPage() &&
+    window.location.pathname !== "/pair" &&
+    !document.activeElement?.matches("iframe, webview") &&
+    Object.keys(readActivePreviewSessions()).length === 0 &&
+    Object.keys(useBrowserSurfaceStore.getState().activityByTabId).length === 0 &&
+    !Object.values(useAttachmentUploadStore.getState().uploadsByImageId).some(
+      (upload) => upload.status === "uploading",
+    )
+  );
 }
 
 function useClerkStartupRetry(clerk: ClerkInstance) {
@@ -62,9 +71,11 @@ function useClerkStartupRetry(clerk: ClerkInstance) {
       startup.current = false;
       if (status === "ready") {
         try {
-          window.sessionStorage.removeItem(CLERK_RETRY_KEY);
-        } catch (error) {
-          console.error("Cannot clear the T3 Connect reload guard", error);
+          if (window.sessionStorage.getItem(CLERK_RETRY_KEY) !== null) {
+            window.sessionStorage.removeItem(CLERK_RETRY_KEY);
+          }
+        } catch {
+          // A blocked or uncleared guard leaves recovery to the manual action.
         }
       }
       return;
@@ -72,15 +83,25 @@ function useClerkStartupRetry(clerk: ClerkInstance) {
     if (!startup.current) return;
 
     const listeners = new AbortController();
-    const options = { capture: true, signal: listeners.signal };
-    // A drop or an edit via an assistive device need not count as browser user activation.
+    const options = { capture: true, passive: true, signal: listeners.signal };
+    // Reading, editing with assistive devices and dropping files need not activate the page.
     const stop = () => {
       startup.current = false;
       listeners.abort();
     };
-    window.addEventListener("input", stop, options);
-    window.addEventListener("drop", stop, options);
-    window.addEventListener("paste", stop, options);
+    for (const event of [
+      "input",
+      "drop",
+      "paste",
+      "wheel",
+      "touchstart",
+      "pointerdown",
+      "keydown",
+    ]) {
+      window.addEventListener(event, stop, options);
+    }
+    // Listen to viewport scrolling without mistaking automatic thread positioning for a gesture.
+    window.addEventListener("scroll", stop, { passive: true, signal: listeners.signal });
 
     let timer: number | undefined;
     const schedule = () => {
@@ -91,9 +112,14 @@ function useClerkStartupRetry(clerk: ClerkInstance) {
           startup.current &&
           clerk.status === "error" &&
           navigator.onLine &&
-          navigator.userActivation?.hasBeenActive === false &&
-          claimClerkRetry()
+          canReloadForClerk() &&
+          claimSessionReload(CLERK_RETRY_KEY, "1")
         ) {
+          try {
+            window.sessionStorage.setItem(LAST_CLERK_RETRY_KEY, new Date().toISOString());
+          } catch (error) {
+            console.warn("Cannot record the last T3 Connect startup retry", error);
+          }
           retryClerkLoad();
         }
       }, CLERK_RETRY_DELAY_MS);

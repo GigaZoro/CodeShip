@@ -21,7 +21,6 @@ import {
   verifyPersistedAttachmentUpload,
   type PersistedAttachmentVerification,
 } from "@t3tools/client-runtime/state/attachments";
-import { create } from "zustand";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -39,18 +38,16 @@ import { environmentCatalog } from "../connection/catalog";
 import { assetEnvironment } from "../state/assets";
 import { attachmentEnvironment } from "../state/attachments";
 import { readEnvironmentScope, readPreparedConnection } from "../state/session";
-import type { AttachmentUploadState, ReadyAttachmentUpload } from "./attachmentUploadState";
+import {
+  useAttachmentUploadStore,
+  type AttachmentUploadState,
+  type ReadyAttachmentUpload,
+} from "./attachmentUploadState";
+
+export { useAttachmentUploadStore };
 
 const MAX_UPLOADS_PER_ENVIRONMENT = 3;
 const UPLOAD_TIMEOUT_MS = 5 * 60_000;
-
-interface AttachmentUploadStore {
-  readonly uploadsByImageId: Readonly<Record<string, AttachmentUploadState>>;
-}
-
-export const useAttachmentUploadStore = create<AttachmentUploadStore>(() => ({
-  uploadsByImageId: {},
-}));
 
 interface UploadJob {
   readonly image: ComposerImageAttachment | ComposerFileAttachment;
