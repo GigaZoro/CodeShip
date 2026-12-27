@@ -99,9 +99,11 @@ interface RelayedInput {
   heard: boolean;
   /** Ends the wait for an answer that a replaced page never gives. */
   readonly pageLeft: () => void;
+  /** Whether its answer may still come, which tells that the page is done with it. */
+  awaited: boolean;
   /**
-   * Once its answer was lost, the frames that may still be busy with it, by the token of the
-   * document each showed then. Undefined while its answer is awaited.
+   * The frames that have not told that they are done with it, by the token of the document each
+   * showed when asked. Undefined until then, while any frame may be busy with it.
    */
   heldBy?: Map<Electron.WebFrameMain, string>;
 }
@@ -332,8 +334,14 @@ export class DesktopBrowserHost extends Context.Service<
     readonly guestOpener: (source: Electron.WebContents) => GuestOpener | undefined;
     /** The page took a press or key, perhaps long after the agent's own input caused it. */
     readonly pageInput: (source: Electron.WebContents) => void;
-    /** Whether a press the page tells of now may be one that a relay sent it, however long ago. */
-    readonly mayBeRelayed: (source: Electron.WebContents) => boolean;
+    /**
+     * Whether a press that a frame of the page tells of now may be one that a relay sent it,
+     * however long ago. Null stands for a frame that left since.
+     */
+    readonly mayBeRelayed: (
+      source: Electron.WebContents,
+      frame: Electron.WebFrameMain | null,
+    ) => boolean;
     /** The window took a press or key for the page, as it was made or as the relay sent it. */
     readonly windowInput: (source: Electron.WebContents) => void;
     /** The person used the tab's controls or turned to its window, which no agent does. */
@@ -449,8 +457,10 @@ export const make = Effect.gen(function* () {
     }
   };
   /** Whether every document that may have been busy with this input is gone, or done with it. */
-  const letGo = ({ heldBy }: RelayedInput) =>
-    heldBy !== undefined && [...heldBy].every(([frame, token]) => documentOf(frame) !== token);
+  const letGo = ({ awaited, heldBy }: RelayedInput) =>
+    !awaited &&
+    heldBy !== undefined &&
+    [...heldBy].every(([frame, token]) => documentOf(frame) !== token);
   /** The input the page may still be busy with. */
   const inputHeld = ({ relayedInput }: GuestActivity) => {
     // Nothing tells of a frame that crashed or left with it.
@@ -519,11 +529,8 @@ export const make = Effect.gen(function* () {
     actedNow(activity, "relayedAt");
     if (input.by !== null && leadsStill(activity, input)) actedNow(activity, input.by);
   };
-  /**
-   * An answer is lost with the session it was awaited on, such as a departed server's, while the
-   * page goes on with the input. A frame runs a script only once it is done with it.
-   */
-  const answerLost = (activity: GuestActivity, input: RelayedInput) => {
+  /** Has each frame tell when it is done with the input: only then does it run a script. */
+  const askFrames = (activity: GuestActivity, input: RelayedInput) => {
     const { source } = activity;
     const heldBy = new Map<Electron.WebFrameMain, string>();
     input.heldBy = heldBy;
@@ -540,11 +547,20 @@ export const make = Effect.gen(function* () {
     for (const frame of heldBy.keys()) {
       const done = () => {
         heldBy.delete(frame);
+        if (activity.relayedInput.has(input)) activity.answeredAt = performance.now();
         settle();
       };
       // Refused by a frame that is gone, or that may run no script and so was never busy.
       frame.executeJavaScript("0").then(done, done);
     }
+  };
+  /**
+   * An answer is lost with the session it was awaited on, such as a departed server's, while the
+   * page goes on with the input.
+   */
+  const answerLost = (activity: GuestActivity, input: RelayedInput) => {
+    input.awaited = false;
+    askFrames(activity, input);
   };
   const takeOver = (activity: GuestActivity) => {
     activity.agentStep = false;
@@ -1137,6 +1153,7 @@ export const make = Effect.gen(function* () {
           params,
           sentAt: performance.now(),
           heard: false,
+          awaited: true,
           pageLeft: () => {
             inputAnswered(activity, input);
             leave({});
@@ -1144,6 +1161,10 @@ export const make = Effect.gen(function* () {
         };
         // A busy page handles input long after it was sent.
         activity.relayedInput.add(input);
+        // While one frame hangs with it, the others are the person's to use.
+        void elapsed(FRAME_ANSWER_WAIT).then(() => {
+          if (input.awaited && activity.relayedInput.has(input)) askFrames(activity, input);
+        });
         const handOver = () => {
           activity.sendingInput = true;
           try {
@@ -1590,17 +1611,21 @@ export const make = Effect.gen(function* () {
   };
 
   // Whoever acted since says nothing of the press: a busy page can hold it that long.
-  const mayBeRelayed = (source: Electron.WebContents) => {
+  const mayBeRelayed = (source: Electron.WebContents, frame: Electron.WebFrameMain | null) => {
     const activity = guests.get(source);
     if (activity === undefined) return false;
-    return (
-      inputHeld(activity).length > 0 || lately(Math.max(activity.relayedAt, activity.answeredAt))
+    if (lately(Math.max(activity.relayedAt, activity.answeredAt))) return true;
+    const token = frame === null ? null : documentOf(frame);
+    return inputHeld(activity).some(
+      ({ heldBy }) =>
+        heldBy === undefined || token === null || [...heldBy.values()].includes(token),
     );
   };
 
   const pageInput = (source: Electron.WebContents) => {
     const activity = guests.get(source);
-    if (activity !== undefined && !mayBeRelayed(source)) personPressed(activity);
+    // Only the page's own document tells of its input, not the frames in it.
+    if (activity !== undefined && !mayBeRelayed(source, source.mainFrame)) personPressed(activity);
   };
 
   const windowInput = (source: Electron.WebContents) => {
