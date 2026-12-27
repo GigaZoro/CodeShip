@@ -251,6 +251,35 @@ describe("ElectronBrowserHost", () => {
     expect(webview().isSameNode(guest)).toBe(outcome === "keeps");
   });
 
+  it("tries a tab again on time when the computer's clock was set back", async () => {
+    using _state = setup();
+    using _error = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.createTab.mockRejectedValue(new Error("The desktop is not ready."));
+    reconcilePreviewServerSessions(threadRef, {
+      sessions: [snapshot("tab_1", "2026-01-01T00:00:01.000Z")],
+      serverEpoch: "server-a",
+      revision: 1,
+    });
+    using _timers = fakeTimers();
+    await using screen = await renderHost();
+    const webview = () => screen.container.querySelector("webview")!;
+    const later = (ms: number) => act(() => vi.advanceTimersByTimeAsync(ms));
+    /** Whether the tab's webview gave way to a new one, which tries again. */
+    const triesAgainAfter = async (ms: number) => {
+      const before = webview();
+      await later(ms);
+      return !webview().isSameNode(before);
+    };
+
+    expect(await triesAgainAfter(250)).toBe(true);
+    expect(await triesAgainAfter(500)).toBe(true);
+    vi.setSystemTime(Date.now() - 3_600_000);
+    expect(await triesAgainAfter(1_000)).toBe(true);
+    // The next try waits until 30 seconds after the first.
+    expect(await triesAgainAfter(28_000)).toBe(false);
+    expect(await triesAgainAfter(500)).toBe(true);
+  });
+
   it.each(["registered", "created"])(
     "replaces a tab's webview when it was not %s",
     async (step) => {

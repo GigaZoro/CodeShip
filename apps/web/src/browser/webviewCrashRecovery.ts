@@ -19,7 +19,8 @@ export const INITIAL_WEBVIEW_CRASH_RECOVERY_STATE: WebviewCrashRecoveryState = {
 
 /**
  * A page that keeps crashing stays down after a few attempts. With `onceExhausted` "wait", for a
- * failure the page did not cause, the next attempt comes when a new window starts instead.
+ * failure the page did not cause, the next attempt comes when a new window starts instead. `now`
+ * is a monotonic reading, such as `performance.now()`: the delays are measured from it.
  */
 export function planWebviewCrashRecovery(
   state: WebviewCrashRecoveryState,

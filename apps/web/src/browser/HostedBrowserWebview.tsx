@@ -206,7 +206,7 @@ export function HostedBrowserWebview(props: {
       if (disposed || recoveryTimeout !== null) return;
       const recovery = planWebviewCrashRecovery(
         crashRecoveryRef.current,
-        Date.now(),
+        performance.now(),
         onceExhausted,
       );
       if (!recovery) return;

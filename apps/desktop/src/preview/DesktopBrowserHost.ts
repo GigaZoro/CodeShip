@@ -347,7 +347,8 @@ export class DesktopBrowserHost extends Context.Service<
     readonly pageDialogClosed: (source: Electron.WebContents) => void;
     /** A download began. One the agent's navigation led to is the agent's, however late it came. */
     readonly downloadBegan: (source: Electron.WebContents, item: Electron.DownloadItem) => void;
-    readonly humanStartedDownload: (source: Electron.WebContents) => boolean;
+    /** Whether what the page asks for now follows from the person at this window. */
+    readonly personLedPage: (source: Electron.WebContents) => boolean;
     /** Whether what the page does now follows the agent, not a person here or at a viewer. */
     readonly agentLedPage: (source: Electron.WebContents) => boolean;
     readonly placeDownload: (source: Electron.WebContents, item: Electron.DownloadItem) => boolean;
@@ -1593,7 +1594,7 @@ export const make = Effect.gen(function* () {
     }
   };
 
-  const humanStartedDownload = (source: Electron.WebContents) => {
+  const personLedPage = (source: Electron.WebContents) => {
     const activity = guests.get(source);
     return activity !== undefined && personCaused(activity);
   };
@@ -1722,7 +1723,7 @@ export const make = Effect.gen(function* () {
     shortcutPressed,
     takeUnusedShortcut,
     downloadBegan,
-    humanStartedDownload,
+    personLedPage,
     keepRendering,
     agentLedPage,
     setMainWindow,
