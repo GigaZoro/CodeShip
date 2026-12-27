@@ -65,11 +65,8 @@ export class DesktopBrowserChannel extends Context.Service<
     readonly awaitShown: (key: DesktopTabKey, timeout: Duration.Input) => Effect.Effect<boolean>;
     /** A load failure the desktop saw, possibly before the server connected to the tab. */
     readonly loadFailure: (key: DesktopTabKey) => PreviewAutomationLoadError | undefined;
-    /**
-     * Whether the page's last dialog is for the person at the desktop to answer, in the app's own
-     * box. It says nothing once that dialog closed.
-     */
-    readonly personAnswersDialog: (key: DesktopTabKey) => boolean;
+    /** Whether the desktop asks the person there about this dialog, so no agent may answer it. */
+    readonly personAnswersDialog: (key: DesktopTabKey, dialogId: string) => boolean;
     readonly endpoint: (key: DesktopTabKey) => Effect.Effect<string, never, Scope.Scope>;
     readonly pointer: (
       key: DesktopTabKey,
@@ -138,7 +135,8 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
   const shownTabs = new Map<string, boolean>();
   const shownReports = yield* PubSub.unbounded<string>();
   const loadFailures = new Map<string, PreviewAutomationLoadError>();
-  const personDialogs = new Set<string>();
+  /** The last dialog of each tab that the person at the desktop was asked about. */
+  const personDialogs = new Map<string, string>();
   const inbound = new Map<string, Queue.Queue<string>>();
   const writeLock = yield* Semaphore.make(1);
   const closed = yield* Deferred.make<void>();
@@ -202,8 +200,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
           shownTabs.set(id, event.shown);
           return event.shown ? PubSub.publish(shownReports, id) : Effect.void;
         case "personDialog":
-          if (event.active) personDialogs.add(id);
-          else personDialogs.delete(id);
+          personDialogs.set(id, event.dialogId);
           return Effect.void;
         case "declined":
           return PubSub.publish(changes, { key, change: event.type });
@@ -346,7 +343,7 @@ const makeConnected = Effect.fn("DesktopBrowserChannel.makeConnected")(function*
       );
     }),
     loadFailure: (key) => loadFailures.get(keyOf(key)),
-    personAnswersDialog: (key) => personDialogs.has(keyOf(key)),
+    personAnswersDialog: (key, dialogId) => personDialogs.get(keyOf(key)) === dialogId,
     endpoint,
     turn: Effect.fn("DesktopBrowserChannel.turn")(function (threadId, active) {
       return command({ type: "turn", threadId, active });

@@ -54,7 +54,8 @@ const NAMED_KEYS = new Set([
   "ScrollLock",
   "PrintScreen",
 ]);
-const MODIFIER_BITS = [
+/** The modifiers of CDP input, by Electron's name for each. */
+export const MODIFIER_BITS = [
   [1, "alt"],
   [2, "control"],
   [4, "meta"],
