@@ -63,14 +63,15 @@ it.each([".", "apps/server"])(
     const report: { diagnostics: ReadonlyArray<{ code: string; filename: string }> } = JSON.parse(
       result.stdout,
     );
+    // The linter reports files in the order its threads finish them.
     expect(
       report.diagnostics
-        .map(({ code, filename }) => [code, NodePath.basename(filename)])
-        .toSorted(([left = ""], [right = ""]) => left.localeCompare(right)),
+        .map(({ code, filename }) => `${code} ${NodePath.basename(filename)}`)
+        .toSorted(),
     ).toEqual([
-      ["eslint(no-restricted-imports)", "accountOrder.ts"],
-      ["eslint(no-restricted-imports)", "standingOrder.ts"],
-      ["t3code(no-global-process-runtime)", "probe.ts"],
+      "eslint(no-restricted-imports) accountOrder.ts",
+      "eslint(no-restricted-imports) standingOrder.ts",
+      "t3code(no-global-process-runtime) probe.ts",
     ]);
   },
 );
