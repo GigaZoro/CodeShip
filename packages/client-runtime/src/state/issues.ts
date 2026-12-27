@@ -221,9 +221,15 @@ export function createIssueEnvironmentAtoms<R, E>(
     // without another tracker read.
     onAnswer: (
       { environmentId, input }: { readonly environmentId: EnvironmentId; readonly input: IssueRef },
-      _value: IssueDetail,
+      { host }: IssueDetail,
       registry,
-    ) => Effect.sync(() => registry.refresh(summary({ environmentId, input: detailRef(input) }))),
+    ) =>
+      Effect.sync(() =>
+        // A row always names its host; a link that opened the issue may leave it out.
+        registry.refresh(
+          summary({ environmentId, input: detailRef({ ...input, host: input.host ?? host }) }),
+        ),
+      ),
     execute: Effect.fnUntraced(function* (
       input: IssueRef,
     ): Effect.fn.Return<

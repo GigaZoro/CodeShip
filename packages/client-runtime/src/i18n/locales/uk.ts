@@ -5934,6 +5934,7 @@ const catalog: MessageCatalog = {
   "Could not load the Office viewer.": "Не вдалося завантажити засіб перегляду Office.",
   "Could not load the Office viewer. Close the file and try again.":
     "Не вдалося завантажити засіб перегляду Office. Закрийте файл і спробуйте ще раз.",
+  "Could not load the release notes.": "Не вдалося завантажити нотатки до випуску.",
   "Could not load the run": "Не вдалося завантажити запуск",
   "Could not load the sign-in terminal. Cancel and retry sign-in.":
     "Не вдалося завантажити термінал входу. Скасуйте й повторіть вхід.",

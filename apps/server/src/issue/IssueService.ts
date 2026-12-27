@@ -133,36 +133,6 @@ class SummaryRequest extends Request.Class<
   IssueError
 > {}
 
-const summaryResolver = RequestResolver.makeGrouped<SummaryRequest, string>({
-  key: ({ request }) => request.scope,
-  resolver: Effect.fn("IssueService.readSummaries")(
-    function* (entries) {
-      const keys = [...new Set(entries.map(({ request }) => request.key))];
-      yield* Effect.annotateCurrentSpan({ "issue.count": keys.length });
-      const issues = yield* entries[0].request.read(keys);
-      const byKey = new Map(issues.map((issue) => [issue.key.toLowerCase(), issue]));
-      for (const entry of entries) {
-        const issue = byKey.get(entry.request.key.toLowerCase());
-        entry.completeUnsafe(
-          issue === undefined
-            ? Exit.fail(
-                new IssueOperationError({
-                  operation: "summary",
-                  reason: "not-found",
-                  detail: "The issue tracker could not find this issue.",
-                }),
-              )
-            : Exit.succeed(issue),
-        );
-      }
-    },
-    Effect.provideService(VcsProcess.Background, true),
-  ),
-}).pipe(
-  RequestResolver.setDelay(SUMMARY_BATCH_WINDOW),
-  RequestResolver.batchN(ISSUE_SUMMARY_BATCH_LIMIT),
-);
-
 const interactive =
   <I, A>(call: (input: I) => Effect.Effect<A, IssueError>) =>
   (input: I) =>
@@ -325,6 +295,35 @@ const make = Effect.gen(function* () {
     });
   const details = yield* makeIssueCache<TrackerIssueDetail>();
   const summaries = yield* makeIssueCache<TrackerIssueSummary>();
+  const summaryResolver = RequestResolver.makeGrouped<SummaryRequest, string>({
+    key: ({ request }) => request.scope,
+    resolver: Effect.fn("IssueService.readSummaries")(
+      function* (entries) {
+        const keys = [...new Set(entries.map(({ request }) => request.key))];
+        yield* Effect.annotateCurrentSpan({ "issue.count": keys.length });
+        const issues = yield* entries[0].request.read(keys);
+        const byKey = new Map(issues.map((issue) => [issue.key.toLowerCase(), issue]));
+        for (const entry of entries) {
+          const issue = byKey.get(entry.request.key.toLowerCase());
+          entry.completeUnsafe(
+            issue === undefined
+              ? Exit.fail(
+                  new IssueOperationError({
+                    operation: "summary",
+                    reason: "not-found",
+                    detail: "The issue tracker could not find this issue.",
+                  }),
+                )
+              : Exit.succeed(issue),
+          );
+        }
+      },
+      Effect.provideService(VcsProcess.Background, true),
+    ),
+  }).pipe(
+    RequestResolver.setDelay(SUMMARY_BATCH_WINDOW),
+    RequestResolver.batchN(ISSUE_SUMMARY_BATCH_LIMIT),
+  );
   /** Only a finished read: one still queued would hold its caller behind it. */
   const finishedDetail = (project: ProjectTrackerBinding, key: string) =>
     Cache.getSuccess(details, new IssueRead(issueCacheKey(project, key), Effect.never));

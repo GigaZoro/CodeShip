@@ -7,6 +7,7 @@ import { expect, it } from "@effect/vitest";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
@@ -330,9 +331,77 @@ it.layer(NodeServices.layer)("closeAntigravitySessionDatabases", (it) => {
       expect(yield* fs.exists(`${ended}.db-wal`)).toBe(false);
       expect(yield* readSteps(`${ended}.db`)).toEqual([{ text: "kept" }]);
       // Usage without a date of its own counts on the day the file was last written.
-      expect((yield* fs.stat(`${ended}.db`)).mtime).toEqual(Option.some(new Date(0)));
+      const { mtime } = yield* fs.stat(`${ended}.db`);
+      expect(Option.map(mtime, (date) => date.getTime())).toEqual(Option.some(0));
       expect(yield* fs.exists(`${recent}.db-wal`)).toBe(true);
       expect(yield* fs.readFileString(`${broken}.db`)).toBe("not a database");
+    }),
+  );
+
+  it.effect("leaves a database another process still has open until that process ends", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-session-files-" });
+      const conversations = path.join(profile, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const idle = path.join(conversations, SESSION_ID);
+      yield* leaveOpen(idle, 0);
+      yield* TestClock.adjust("2 hours");
+      const written = (name: string) =>
+        fs.stat(name).pipe(Effect.map(({ mtime, size }) => ({ mtime, size })));
+      const messages: Array<unknown> = [];
+      const sweep = closeAntigravitySessionDatabases(profile).pipe(
+        Effect.provide(
+          Logger.layer([Logger.make(({ message }) => messages.push(message))], {
+            mergeWithExisting: false,
+          }),
+        ),
+      );
+
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const holder = yield* Effect.acquireRelease(
+            Effect.sync(() => new NodeSqlite.DatabaseSync(`${idle}.db`, { readOnly: true })),
+            (open) => Effect.sync(() => open.close()),
+          );
+          expect(holder.prepare("SELECT text FROM steps").all()).toEqual([{ text: "kept" }]);
+          const before = [yield* written(`${idle}.db`), yield* written(`${idle}.db-wal`)];
+          yield* sweep;
+          expect([yield* written(`${idle}.db`), yield* written(`${idle}.db-wal`)]).toEqual(before);
+          expect(messages, "a database in use is not a failure").toEqual([]);
+        }),
+      );
+
+      yield* sweep;
+      expect(yield* fs.exists(`${idle}.db-wal`)).toBe(false);
+      expect(yield* readSteps(`${idle}.db`)).toEqual([{ text: "kept" }]);
+    }),
+  );
+
+  it.effect.skipIf(!symlinksSupported)("follows no link to a database or log elsewhere", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const profile = yield* fs.makeTempDirectoryScoped({ prefix: "t3-agy-session-files-" });
+      const conversations = path.join(profile, "antigravity-acp", "conversations");
+      yield* fs.makeDirectory(conversations, { recursive: true });
+      const elsewhere = path.join(profile, "elsewhere");
+      yield* leaveOpen(elsewhere, 0);
+      const linkedDatabase = path.join(conversations, SESSION_ID);
+      yield* fs.symlink(`${elsewhere}.db`, `${linkedDatabase}.db`);
+      yield* fs.copyFile(`${elsewhere}.db-wal`, `${linkedDatabase}.db-wal`);
+      yield* fs.utimes(`${linkedDatabase}.db-wal`, 0, 0);
+      const linkedLog = path.join(conversations, OTHER_SESSION_ID);
+      yield* fs.copyFile(`${elsewhere}.db`, `${linkedLog}.db`);
+      yield* fs.symlink(`${elsewhere}.db-wal`, `${linkedLog}.db-wal`);
+      yield* TestClock.adjust("2 hours");
+
+      yield* closeAntigravitySessionDatabases(profile);
+
+      expect(yield* fs.exists(`${elsewhere}.db-wal`)).toBe(true);
+      expect(yield* fs.exists(`${linkedDatabase}.db-wal`)).toBe(true);
+      expect(yield* fs.readLink(`${linkedLog}.db-wal`)).toBe(`${elsewhere}.db-wal`);
     }),
   );
 });
