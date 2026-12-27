@@ -422,7 +422,7 @@ function layerTest(input: {
 
 const rightClick = (
   page: ReturnType<typeof makeFakeBrowserWindow>,
-  params: { readonly linkURL?: string } = {},
+  params: { readonly linkURL?: string; readonly frame?: object } = {},
 ) => {
   const contextMenu = page.webContentsListeners.get("context-menu");
   assert.isDefined(contextMenu, "context-menu listener was not registered");
@@ -1031,11 +1031,9 @@ describe("DesktopWindow", () => {
         const pressed = Promise.withResolvers<void>();
         const answer = Promise.withResolvers<unknown>();
         const pageDone = Promise.withResolvers<unknown>();
-        Object.assign(page, {
-          mainFrame: {
-            framesInSubtree: [{ frameToken: "PAGE", executeJavaScript: () => pageDone.promise }],
-          },
-        });
+        const busy = { frameToken: "BUSY", executeJavaScript: () => pageDone.promise };
+        const idle = { frameToken: "IDLE", executeJavaScript: () => Promise.resolve(0) };
+        Object.assign(page, { mainFrame: { framesInSubtree: [busy, idle] } });
         browserHost.claimGuest(page, "person", key);
         browserHost.claimGuest(popup.window.webContents, "agent");
         browserHost.attach(key, {
@@ -1091,23 +1089,27 @@ describe("DesktopWindow", () => {
           yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
           now.mockReturnValue(1_060_000);
           browserHost.personActed(page);
-          rightClick(guest);
+          rightClick(guest, { frame: busy });
           assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
+          // A frame that is done with the press opens the person's menu, whatever hangs beside it.
+          const inIdleFrame = ending === "loses its answer" ? 1 : 0;
+          if (inIdleFrame) rightClick(guest, { frame: idle });
+          assert.deepEqual(opened(), { menus: inIdleFrame, focused: [inIdleFrame, 0] });
           answer.resolve({});
           pageDone.resolve(0);
           // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
           yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
-          rightClick(guest);
-          assert.deepEqual(opened(), { menus: 0, focused: [0, 0] });
+          rightClick(guest, { frame: busy });
+          assert.deepEqual(opened(), { menus: inIdleFrame, focused: [inIdleFrame, 0] });
 
           // No relay reaches a pop-up, so a right-click there is the person's.
           rightClick(popup);
-          assert.deepEqual(opened(), { menus: 1, focused: [0, 1] });
+          assert.deepEqual(opened(), { menus: inIdleFrame + 1, focused: [inIdleFrame, 1] });
 
           now.mockReturnValue(1_065_001);
           browserHost.windowInput(page);
-          rightClick(guest);
-          assert.deepEqual(opened(), { menus: 2, focused: [1, 1] });
+          rightClick(guest, { frame: busy });
+          assert.deepEqual(opened(), { menus: inIdleFrame + 2, focused: [inIdleFrame + 1, 1] });
         }).pipe(
           Effect.provide(
             layerTest({
