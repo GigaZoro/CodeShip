@@ -33,8 +33,8 @@ export interface CopySkillToMachineButtonProps {
   readonly targetInstanceId: ProviderInstanceId;
   /** The machine's name as the user knows it, for the button and messages. */
   readonly targetMachineLabel: string;
-  /** The source machine's name as the user knows it, for the linked-skill message. */
-  readonly sourceMachineLabel?: string;
+  /** The source machine's name as the user knows it, for messages. */
+  readonly sourceMachineLabel: string;
 }
 
 /** Copies one skill's folder from the source machine to the target's personal skills folder. */
@@ -45,11 +45,9 @@ export function CopySkillToMachineButton(props: CopySkillToMachineButtonProps) {
   const advertises = (environmentId: EnvironmentId) =>
     environments.find((environment) => environment.environmentId === environmentId)?.serverConfig
       ?.environment.capabilities.providerSkillCopy === true;
-  const targetCanReceive =
-    providerEntries
-      .find((entry) => entry.environmentId === props.targetEnvironmentId)
-      ?.entries.find((entry) => entry.instanceId === props.targetInstanceId)?.snapshot
-      .supportsSkillInstall === true;
+  const target = providerEntries
+    .find((entry) => entry.environmentId === props.targetEnvironmentId)
+    ?.entries.find((entry) => entry.instanceId === props.targetInstanceId);
   const canInstall = useAtomValue(
     serverEnvironment.installProviderSkill.permissionAtom(props.targetEnvironmentId),
   );
@@ -75,14 +73,13 @@ export function CopySkillToMachineButton(props: CopySkillToMachineButtonProps) {
       const description = failureMessage(exported, t(COPY_FALLBACK));
       const exportError = squashAtomCommandFailure(exported);
       if (isProviderSkillError(exportError) && exportError.reason === "linkedSkill") {
-        const source = props.sourceMachineLabel ?? t("the source machine");
         toastManager.add({
           type: "error",
           title: t("{skill} is managed by a repository", { skill: props.skillName }),
           description: t(
             "On {source} it lives in {location}. Pull that repository on {target} to get it; for agent-config, its check --fix also links missing skills.",
             {
-              source,
+              source: props.sourceMachineLabel,
               location: exportError.linkTarget ?? t("a linked folder"),
               target: props.targetMachineLabel,
             },
@@ -154,17 +151,21 @@ export function CopySkillToMachineButton(props: CopySkillToMachineButtonProps) {
             machine: props.targetMachineLabel,
           })
         : t("Could not copy {skill}", { skill: props.skillName }),
-      description: exists ? t("Replace it with this version?") : description,
+      description: exists
+        ? t("Replace the copy {agent} has there with the version from {machine}?", {
+            agent: target?.displayName ?? props.targetInstanceId,
+            machine: props.sourceMachineLabel,
+          })
+        : description,
       ...(exists
         ? {
-            id: [
+            // One question per place a skill would go, so an older one cannot undo a newer answer.
+            id: JSON.stringify([
               "skill-exists",
-              props.sourceEnvironmentId,
-              props.sourceInstanceId,
-              props.skillPath,
               props.targetEnvironmentId,
               props.targetInstanceId,
-            ].join(":"),
+              exported.value.name,
+            ]),
             timeout: 0,
             actionProps: { children: t("Replace"), onClick: () => copy(true) },
           }
@@ -173,7 +174,7 @@ export function CopySkillToMachineButton(props: CopySkillToMachineButtonProps) {
   };
 
   if (!advertises(props.sourceEnvironmentId) || !advertises(props.targetEnvironmentId)) return null;
-  if (!targetCanReceive) return null;
+  if (target?.snapshot.supportsSkillInstall !== true) return null;
 
   return (
     <Button

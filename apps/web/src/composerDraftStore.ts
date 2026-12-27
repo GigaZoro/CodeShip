@@ -4613,6 +4613,46 @@ composerDraftLoadedState = partializeComposerDraftStoreState(composerDraftStore.
 
 export const useComposerDraftStore = composerDraftStore;
 
+/**
+ * Takes up what another tab saved for this chat since. A chat this tab edited after its last save
+ * keeps those edits, and attachments that only this tab holds always stay.
+ */
+export function adoptSavedComposerDraft(target: ComposerThreadTarget): void {
+  const state = composerDraftStore.getState();
+  const threadKey = resolveComposerDraftKey(state, target);
+  const baseline = composerDraftLastWrite?.local ?? composerDraftLoadedState;
+  const stored = readStoredComposerDraftState();
+  if (!threadKey || !baseline || !stored) return;
+  const own = partializeComposerDraftStoreState(state).draftsByThreadKey[threadKey];
+  const saved =
+    normalizeCurrentPersistedComposerDraftStoreState(stored).draftsByThreadKey[threadKey];
+  if (!Equal.equals(own, baseline.draftsByThreadKey[threadKey]) || Equal.equals(own, saved)) return;
+
+  const current = state.draftsByThreadKey[threadKey] ?? createEmptyThreadDraft();
+  const adopted = saved ? toHydratedThreadDraft(saved) : createEmptyThreadDraft();
+  const savedHere = new Set(current.persistedAttachments.map((attachment) => attachment.id));
+  const next: ComposerThreadDraftState = {
+    ...adopted,
+    images: [
+      ...adopted.images.map(
+        (image) => current.images.find((candidate) => candidate.id === image.id) ?? image,
+      ),
+      ...current.images.filter((image) => !savedHere.has(image.id)),
+    ],
+    files: adopted.files.map((file) => ({
+      ...file,
+      file: current.files.find((candidate) => candidate.id === file.id)?.file ?? null,
+    })),
+    nonPersistedImageIds: current.nonPersistedImageIds,
+  };
+  for (const image of current.images) {
+    if (!next.images.includes(image)) revokeObjectPreviewUrl(image.previewUrl);
+  }
+  composerDraftStore.setState(({ draftsByThreadKey: { [threadKey]: _, ...others } }) => ({
+    draftsByThreadKey: shouldRemoveDraft(next) ? others : { ...others, [threadKey]: next },
+  }));
+}
+
 export function subscribeComposerDraftModelReconciliation(input: {
   readonly registry: AtomRegistry.AtomRegistry;
   readonly threadRefsAtom: Atom.Atom<ReadonlyArray<ScopedThreadRef>>;

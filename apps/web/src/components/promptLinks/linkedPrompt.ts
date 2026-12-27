@@ -1,7 +1,11 @@
 import { t, tn } from "~/i18n";
 import type { LinkedPrompt } from "@t3tools/shared/promptLinks";
 
-import { type ComposerThreadTarget, useComposerDraftStore } from "~/composerDraftStore";
+import {
+  adoptSavedComposerDraft,
+  type ComposerThreadTarget,
+  useComposerDraftStore,
+} from "~/composerDraftStore";
 
 import { toastManager } from "../ui/toast";
 
@@ -26,6 +30,7 @@ export function placeLinkedPrompt(
   notes: ReadonlyArray<string> = [],
 ): void {
   warnAboutHiddenCharacters(prompt);
+  adoptSavedComposerDraft(target);
   const { getComposerDraft, setPrompt } = useComposerDraftStore.getState();
   const draft = getComposerDraft(target)?.prompt.trimEnd() ?? "";
   const addition = `\n\n${prompt.text}`;

@@ -57,6 +57,8 @@ import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import { autoQuotaAccountBinding, autoQuotaEntitlementKey } from "./autoQuotaCapacity.ts";
+import { verifyInitializedAutoRoute } from "./autoQuotaRetry.ts";
 import { matchingAutoRoute } from "./autoRouteProof.ts";
 import type { DispatchCommand } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
@@ -22933,7 +22935,14 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
       status: "ready",
       ...(paysPerUse
         ? { billingKind: "payPerUse", auth: { status: "authenticated", type: "apiKey" } }
-        : { auth: { status: "authenticated", funding: "unknown", fundingScope: "workspace" } }),
+        : {
+            auth: {
+              status: "authenticated",
+              email: `${instanceId}@example.com`,
+              funding: "unknown",
+              fundingScope: "workspace",
+            },
+          }),
       checkedAt,
       models,
       usageLimits: {
@@ -22975,12 +22984,18 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         : []),
     ];
   });
-  const autoRouteTo = (account: ServerProvider, selection: ModelSelection) => ({
-    ...autoDecision,
-    driver: account.driver,
-    selection,
-    inventory: account.usageLimits ? ("measured" as const) : ("unknown" as const),
-  });
+  const autoRouteTo = (account: ServerProvider, selection: ModelSelection) =>
+    Effect.map(readProviders, (providers) => ({
+      ...autoDecision,
+      driver: account.driver,
+      selection,
+      accountBinding: autoQuotaAccountBinding(account, {
+        ...DEFAULT_SERVER_SETTINGS,
+        ...accountSettings,
+      }),
+      entitlement: autoQuotaEntitlementKey(account, providers),
+      inventory: account.usageLimits ? ("measured" as const) : ("unknown" as const),
+    }));
   // Accounts whose workspace funding the registry has a recent reading for.
   let fundingRead: boolean;
   const fundingProbes: Array<ProviderInstanceId> = [];
@@ -23008,6 +23023,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         ServerSettings.layerTest(accountSettings).pipe(Layer.orDie),
         Layer.mock(ProviderRegistry.ProviderRegistry)({
           getProviders: readProviders,
+          autoWorkspaceModels: () => Effect.undefined,
           observedWorkspaceFunding: () => Effect.sync(() => (fundingRead ? "included" : "unknown")),
           fundingForWorkspace: ({ provider }) =>
             Effect.sync(() => {
@@ -23317,7 +23333,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
                         undefined,
                         requiredOptions,
                       ).find((profile) => accepts(provider, profile));
-                      if (selection) return autoRouteTo(provider, selection);
+                      if (selection) return yield* autoRouteTo(provider, selection);
                     }
                     return yield* new AutoQuotaRouting.QuotaRouteUnavailable({
                       message: "No account with room is accepted.",
@@ -23579,7 +23595,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           ...byPerson,
           modelSelection: shown,
           requestedModelSelection: auto,
-          autoRoute: autoRouteTo(account, shown),
+          autoRoute: yield* autoRouteTo(account, shown),
           dispatchMode: { type: "start_immediately" },
         });
         const firstRun = (yield* runs)[0]!;
@@ -23613,7 +23629,7 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           ),
         ),
       );
-      /** A message started, on this selection, by the rule the provider start refuses by. */
+      /** A message started, on this selection, by the rules the provider start refuses by. */
       const assertStartedOn = Effect.fnUntraced(function* (
         threadId: ThreadId,
         messageId: MessageId,
@@ -23624,12 +23640,26 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
         const run = runs.find((candidate) => candidate.userMessageId === messageId)!;
         assert.equal(run.status, "starting");
         assert.deepEqual(run.modelSelection, expected);
-        assert.deepEqual(
-          matchingAutoRoute(thread.autoRouteOwnerRunId, run, runs)?.selection,
-          expected,
-        );
+        const decision = matchingAutoRoute(thread.autoRouteOwnerRunId, run, runs)!;
+        assert.deepEqual(decision.selection, expected);
+        yield* verifyInitializedAutoRoute({
+          decision,
+          projectId: thread.projectId,
+          threadId,
+          cwd: process.cwd(),
+          registered: new Set((yield* readProviders).map((provider) => provider.instanceId)),
+          accounts: yield* AccountRouting,
+          registry: {
+            observeAutoStartAccount: (instanceId) =>
+              Effect.map(
+                readProviders,
+                (providers) => providers.find((p) => p.instanceId === instanceId) ?? null,
+              ),
+            observeAutoStartFunding: () => Effect.succeed("included"),
+          },
+        }).pipe(Effect.provideService(NetworkProbe, Effect.succeed(true)));
         return run;
-      });
+      }, Effect.provide(routingLayer));
 
       it.effect.each([
         { sent: "while it runs", running: true },

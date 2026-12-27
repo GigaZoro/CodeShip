@@ -10,7 +10,7 @@ import { page } from "vite-plus/test/browser";
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily; importing it here keeps its first transform out of the timeout.
 import "~/components/ChatView";
-import { useComposerDraftStore } from "~/composerDraftStore";
+import { COMPOSER_DRAFT_STORAGE_KEY, useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import {
@@ -71,4 +71,15 @@ it("a linked prompt goes below the draft the chat already has, once per link (AB
   await expect
     .element(page.getByText("It is below your draft. Read it before you send.").first())
     .toBeVisible();
+
+  // Another tab saves this chat's draft while this one shows the older text.
+  const savedDrafts = () => localStorage.getItem(COMPOSER_DRAFT_STORAGE_KEY) ?? "";
+  await vi.waitFor(() => expect(savedDrafts()).toContain("Third link"));
+  localStorage.setItem(
+    COMPOSER_DRAFT_STORAGE_KEY,
+    savedDrafts().replace("My own draft", "My own draft plus notes"),
+  );
+  await router.navigate({ href: `${path}?prompt=Fourth%20link` });
+  await expect.element(composer.getByText("Fourth link")).toBeVisible();
+  await expect.element(composer.getByText("My own draft plus notes")).toBeVisible();
 });
