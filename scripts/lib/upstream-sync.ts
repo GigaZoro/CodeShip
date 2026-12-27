@@ -22,9 +22,10 @@ import {
 import {
   DEFAULT_SUITE_TIMEOUT_SECONDS,
   SERVER_SUITE_TIMEOUT_SECONDS,
+  classifyPackageSuiteCoverage,
   createCheckCoverageCollector,
   discoverPackageConfiguredTests,
-  evaluatePackageSuiteCoverage,
+  discoverPackageSuites,
   normalizePackageDirectory,
   parseCheckTestCoverage,
   type CheckedTestCoverage,
@@ -748,20 +749,17 @@ export async function planSuites(
   ];
   const stateBefore = readState(worktree);
   const commitBefore = cleanHead(worktree);
-  const initialInvalidReason = checkedCoverageInvalidReason(stateBefore, commitBefore);
 
-  let packages = await evaluatePackageSuiteCoverage({
+  const discovered = await discoverPackageSuites({
     worktree,
     directories: uniqueDirs,
-    coverage: stateBefore.checked?.coverage,
-    recordValid: initialInvalidReason === undefined,
     ...(options?.discoverConfiguredTests
       ? { discoverConfiguredTests: options.discoverConfiguredTests }
       : {}),
   });
 
-  // Revalidate clean HEAD and sync base after async Vitest discovery so a commit or base update
-  // made mid-discovery can never reuse stale step 7a coverage to skip a suite.
+  // Revalidate clean HEAD, sync base, and recorded step 7a coverage after async Vitest discovery
+  // and classify all coverage fields against this single final validated snapshot.
   const stateAfter = readState(worktree);
   const commitAfter = cleanHead(worktree);
   let invalidReason = checkedCoverageInvalidReason(stateAfter, commitAfter);
@@ -772,9 +770,10 @@ export async function planSuites(
     invalidReason = `Checkout or sync base changed during suite discovery (${commitBefore.slice(0, 12)} -> ${commitAfter.slice(0, 12)}).`;
   }
   const recordValid = invalidReason === undefined;
-  if (!recordValid) {
-    packages = packages.map((entry) => ({ ...entry, covered: false }));
-  }
+  const packages = classifyPackageSuiteCoverage(discovered, {
+    coverage: stateAfter.checked?.coverage,
+    recordValid,
+  });
 
   const toRun = packages.filter((entry) => !entry.covered).map((entry) => entry.directory);
   const defaultTimeout = toRun.includes("apps/server")

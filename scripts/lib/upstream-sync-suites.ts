@@ -500,38 +500,59 @@ export function trackedPackageTestFiles(
     .toSorted();
 }
 
-export async function evaluatePackageSuiteCoverage(input: {
+export interface DiscoveredPackageSuite {
+  readonly directory: string;
+  readonly passWithNoTests: boolean;
+  readonly tracked: ReadonlyArray<string>;
+  readonly configured: ReadonlyArray<string>;
+}
+
+export async function discoverPackageSuites(input: {
   readonly worktree: string;
   readonly directories: ReadonlyArray<string>;
-  readonly coverage: CheckedTestCoverage | undefined;
-  readonly recordValid: boolean;
   readonly discoverConfiguredTests?: (
     worktree: string,
     directory: string,
     validatedScript: string,
   ) => Promise<ReadonlyArray<string>> | ReadonlyArray<string>;
-}): Promise<ReadonlyArray<PackageSuiteCoverage>> {
+}): Promise<ReadonlyArray<DiscoveredPackageSuite>> {
   const discover = input.discoverConfiguredTests ?? discoverPackageConfiguredTests;
-  const passedSet = new Set(input.recordValid ? (input.coverage?.passed ?? []) : []);
-  const skippedSet = new Set(input.recordValid ? (input.coverage?.skipped ?? []) : []);
-  const results: Array<PackageSuiteCoverage> = [];
+  const discovered: Array<DiscoveredPackageSuite> = [];
 
   for (const rawDirectory of input.directories) {
     const directory = normalizePackageDirectory(rawDirectory, input.worktree);
     const script = readPackageTestScript(input.worktree, directory);
     const passWithNoTests = script.split(/\s+/).includes("--passWithNoTests");
     const tracked = trackedPackageTestFiles(input.worktree, directory);
-    const trackedSet = new Set(tracked);
-    const configured = new Set(await discover(input.worktree, directory, script));
-    const emptySuiteFails = configured.size === 0 && !passWithNoTests;
+    const configured = [...new Set(await discover(input.worktree, directory, script))].toSorted();
+    discovered.push({ directory, passWithNoTests, tracked, configured });
+  }
+  return discovered;
+}
+
+export function classifyPackageSuiteCoverage(
+  discovered: ReadonlyArray<DiscoveredPackageSuite>,
+  input: {
+    readonly coverage: CheckedTestCoverage | undefined;
+    readonly recordValid: boolean;
+  },
+): ReadonlyArray<PackageSuiteCoverage> {
+  const passedSet = new Set(input.recordValid ? (input.coverage?.passed ?? []) : []);
+  const skippedSet = new Set(input.recordValid ? (input.coverage?.skipped ?? []) : []);
+  const results: Array<PackageSuiteCoverage> = [];
+
+  for (const pkg of discovered) {
+    const trackedSet = new Set(pkg.tracked);
+    const configuredSet = new Set(pkg.configured);
+    const emptySuiteFails = configuredSet.size === 0 && !pkg.passWithNoTests;
 
     const excluded: Array<string> = [];
     const passed: Array<string> = [];
     const skipped: Array<string> = [];
     const uncovered: Array<string> = [];
 
-    for (const file of tracked) {
-      if (!configured.has(file)) {
+    for (const file of pkg.tracked) {
+      if (!configuredSet.has(file)) {
         excluded.push(file);
         continue;
       }
@@ -539,7 +560,7 @@ export async function evaluatePackageSuiteCoverage(input: {
       else if (skippedSet.has(file)) skipped.push(file);
       else uncovered.push(file);
     }
-    for (const file of configured) {
+    for (const file of pkg.configured) {
       if (trackedSet.has(file)) continue;
       if (passedSet.has(file)) passed.push(file);
       else if (skippedSet.has(file)) skipped.push(file);
@@ -551,7 +572,7 @@ export async function evaluatePackageSuiteCoverage(input: {
     excluded.sort();
 
     results.push({
-      directory,
+      directory: pkg.directory,
       covered: input.recordValid && uncovered.length === 0 && !emptySuiteFails,
       passedCount: passed.length,
       skipped,

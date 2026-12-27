@@ -1626,7 +1626,35 @@ describe("upstream sync suites (AB#18874)", () => {
     expect(movedBase.invalidReason).toMatch(/not current base/);
     expect(movedBase.toRun).toEqual(["apps/server"]);
 
-    // 3. Advancing HEAD during asynchronous package discovery also invalidates the 7a pass.
+    // 3. Replacing recorded step 7a coverage during discovery at the same commit and base must
+    // classify against the final snapshot rather than reusing pre-discovery coverage.
+    passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
+    const replacedDuringDiscovery = await planSuites(
+      repo.sync,
+      ["apps/server"],
+      {},
+      {
+        discoverConfiguredTests: async () => {
+          passCheck(repo.sync, { passed: [], skipped: [] });
+          return ["apps/server/src/a.test.ts"];
+        },
+      },
+    );
+    expect(replacedDuringDiscovery.recordValid).toBe(true);
+    expect(replacedDuringDiscovery.toRun).toEqual(["apps/server"]);
+    expect(replacedDuringDiscovery.packages).toEqual([
+      {
+        directory: "apps/server",
+        covered: false,
+        passedCount: 0,
+        skipped: [],
+        excluded: [],
+        uncovered: ["apps/server/src/a.test.ts"],
+      },
+    ]);
+
+    // 4. Advancing HEAD during asynchronous package discovery invalidates the 7a pass and discards
+    // all stale coverage-derived fields.
     passCheck(repo.sync, { passed: ["apps/server/src/a.test.ts"], skipped: [] });
     const movedDuringDiscovery = await planSuites(
       repo.sync,
@@ -1648,7 +1676,16 @@ describe("upstream sync suites (AB#18874)", () => {
       /HEAD .* moved past recorded step 7a commit/,
     );
     expect(movedDuringDiscovery.toRun).toEqual(["apps/server"]);
-    expect(movedDuringDiscovery.packages[0]?.covered).toBe(false);
+    expect(movedDuringDiscovery.packages).toEqual([
+      {
+        directory: "apps/server",
+        covered: false,
+        passedCount: 0,
+        skipped: [],
+        excluded: [],
+        uncovered: ["apps/server/src/a.test.ts"],
+      },
+    ]);
   });
 
   it("skips spawning vp via the CLI when all requested packages are covered", () => {
