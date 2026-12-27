@@ -12,14 +12,13 @@ import { parseLandingMetricsArguments } from "./landing-metrics.ts";
 import { parseMobileShareArguments } from "./mobile-share-replay.ts";
 import { parseRenderMetricsArguments } from "./render-metrics.ts";
 import { parseCachedTestArguments } from "./test-cached.ts";
+import { checkoutFiles } from "./checkout-files.testkit.ts";
 import { isChangedTestScript } from "./lib/cached-tests.ts";
 import {
   isRepositoryCommandManifest,
   isRepositoryCommandSource,
 } from "./lib/repository-command-source.ts";
 import { afterAll, describe, expect, it } from "vite-plus/test";
-
-import { GIT_OUTPUT_MAX_BYTES } from "../.github/scripts/git-history.cjs";
 
 const root = NodePath.resolve(import.meta.dirname, "..");
 const UNREAD = "--no-such-argument";
@@ -425,29 +424,6 @@ const EXEMPT: Readonly<Record<string, string>> = {
 
 const toRepositoryPath = (file: string) => NodePath.posix.normalize("scripts/" + file);
 
-/** Tracked files that `keep` takes, with their text. */
-function trackedFiles(
-  keep: (file: string) => boolean,
-): ReadonlyArray<{ readonly file: string; readonly text: string }> {
-  const listed = NodeChildProcess.execFileSync(
-    "git",
-    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-    {
-      cwd: root,
-      encoding: "utf8",
-      maxBuffer: GIT_OUTPUT_MAX_BYTES,
-    },
-  );
-  return listed
-    .split("\0")
-    .filter(keep)
-    .flatMap((file) => {
-      const full = NodePath.join(root, file);
-      // A sparse checkout leaves some tracked files out of the tree.
-      return NodeFS.existsSync(full) ? [{ file, text: NodeFS.readFileSync(full, "utf8") }] : [];
-    });
-}
-
 // parseArgs reads process.argv when its config names no args, and parseCommandLine hands its config to parseArgs.
 const DEFAULT_ARGV_PARSERS = new Set(["parseArgs", "parseCommandLine"]);
 
@@ -633,7 +609,7 @@ function expectRefusal(
 }
 
 describe("command-line scripts", () => {
-  const scripts = trackedFiles(isRepositoryCommandSource);
+  const scripts = checkoutFiles(root, isRepositoryCommandSource);
 
   it("lists every argv reader and no file that is gone", () => {
     const readers = scripts.filter(({ text }) => readsArgv(text)).map(({ file }) => file);
@@ -706,7 +682,8 @@ describe("command-line scripts", () => {
   // check:changed runs this test when a manifest changes, so the change that adds such a script
   // fails, not the next one that changes a test in that package.
   it("gives every package a test script check:changed can run", () => {
-    const unsupported = trackedFiles(
+    const unsupported = checkoutFiles(
+      root,
       (file) => file !== "package.json" && isRepositoryCommandManifest(file),
     ).flatMap(({ file, text }) => {
       const manifest: { readonly scripts?: { readonly test?: unknown } } = JSON.parse(text);

@@ -4372,6 +4372,20 @@ describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
     );
   });
 
+  it.each([".github/scripts/added.md", "docs/.added.md", ".github/.hidden/.added.md"])(
+    "selects a test whose declared glob covers the hidden path %s",
+    (changed) => {
+      const guard = "scripts/guard.test.ts";
+      const input = {
+        changed: [changed],
+        files: new Set([changed, guard]),
+        packages: [],
+        read: (file: string) => (file === guard ? "// @test-input ../**/*.md\n" : ""),
+      };
+      assert.deepStrictEqual([testsReaching(input), directTests(input)], [[guard], [guard]]);
+    },
+  );
+
   it.each([
     "apps/mobile/src/fixtures/package.json",
     ".repos/vendor/package.json",
