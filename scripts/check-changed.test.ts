@@ -87,6 +87,7 @@ import {
   machineBashTests,
 } from "./lib/cached-tests.ts";
 import { PUBLISH_INTERVAL, stageTestCache, testCachePartition } from "./lib/staged-test-cache.ts";
+import { TEST_TIMEOUT_MS } from "./lib/test-workers.ts";
 import { decide, readWorkspace } from "../.github/scripts/ci-changes.cjs";
 import { recordPass, workingTree } from "../.github/scripts/check-changed-receipt.cjs";
 
@@ -189,8 +190,6 @@ const holdSharedWriteLock = (database: string) =>
 // only after it returns, the file's timeout covers the most runs a case makes.
 const CHECK_RUN_MS = 180_000;
 const MAX_CHECK_RUNS = 4;
-// The root vite.config.ts's testTimeout, which cases that make no whole run keep.
-const PROJECT_TEST_MS = isWindowsHost ? 180_000 : 60_000;
 // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Cases run whole check:changed processes to completion one after another, not a hidden wait.
 vi.setConfig({ testTimeout: MAX_CHECK_RUNS * CHECK_RUN_MS });
 let caseTimeoutMs = 0;
@@ -229,7 +228,7 @@ it("countCheckRun_moreRunsThanTheTimeoutCovers_failsBeforeTheRun", () => {
 });
 
 // oxlint-disable-next-line t3code/no-test-timeout-or-unreasoned-skip -- Restores the project's limit for the cases here, which make no whole check run.
-describe("check:changed", { timeout: PROJECT_TEST_MS }, () => {
+describe("check:changed", { timeout: TEST_TIMEOUT_MS }, () => {
   it.each([
     ["apps/web/src/components/chat/TimelineWorkGroupRows.tsx", true],
     ["apps/web/src/components/sidebar/SidebarThreadRow.tsx", true],
