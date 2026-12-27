@@ -2,6 +2,7 @@ import {
   CommandId,
   MessageId,
   NodeId,
+  OrchestrationDispatchCommandError,
   ProviderSessionId,
   ProviderThreadId,
   RunId,
@@ -9,8 +10,10 @@ import {
   type OrchestrationV2ProjectedTurnItem,
   type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as RpcClientError from "effect/rpc/RpcClientError";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { v2Now, v2Projection } from "./orchestrationV2TestFixtures.ts";
@@ -324,10 +327,125 @@ describe("waitForRevertedMessage", () => {
     const state = Atom.make({ ...EMPTY_ENVIRONMENT_THREAD_STATE, data: Option.some(projection) });
     const set = (next: OrchestrationV2ThreadProjection) =>
       registry.set(state, { ...EMPTY_ENVIRONMENT_THREAD_STATE, data: Option.some(next) });
-    const wait = (turnCount: number, revert: () => Promise<void> = async () => {}) =>
-      waitForRevertedMessage({ registry, threadAtom: state, turnCount, requestId, revert });
-    return { projection, set, wait };
+    const wait = (
+      turnCount: number,
+      options: Partial<Parameters<typeof waitForRevertedMessage>[0]> = {},
+    ) =>
+      waitForRevertedMessage({
+        registry,
+        threadAtom: state,
+        turnCount,
+        messageId,
+        requestId,
+        revert: async () => AsyncResult.success(undefined),
+        onDelay: () => {},
+        ...options,
+      });
+    /** The thread after the server rewound it to turn 1 for `request`. */
+    const rewound = (request: CommandId = requestId): OrchestrationV2ThreadProjection => ({
+      ...projection,
+      thread: { ...projection.thread, rollbackRequestId: request, rollbackFailure: null },
+      providerThreads: projection.providerThreads.map((thread) => ({
+        ...thread,
+        lastRunOrdinal: 1,
+      })),
+      runs: projection.runs.map((run) =>
+        run.ordinal > 1 ? { ...run, status: "rolled_back" as const } : run,
+      ),
+    });
+    return { projection, set, wait, rewound };
   }
+
+  const lostAnswer = AsyncResult.failure(
+    Cause.fail(
+      new RpcClientError.RpcClientError({
+        reason: new RpcClientError.RpcClientDefect({ message: "socket closed", cause: "test" }),
+      }),
+    ),
+  );
+
+  it.each([
+    ["a lost connection", 0, lostAnswer, "has not answered yet"],
+    ["a closed session", 0, AsyncResult.failure(Cause.interrupt()), "has not answered yet"],
+    ["two minutes", 120_000, AsyncResult.success(undefined), "is still going back"],
+  ] as const)("says so and still sees the rewind land after %s", async (_, ms, answer, text) => {
+    vi.useFakeTimers();
+    try {
+      const { set, wait, rewound } = projectionAtom();
+      const onDelay = vi.fn();
+      const waiting = wait(1, { revert: async () => answer, onDelay });
+      await vi.advanceTimersByTimeAsync(ms);
+      expect(onDelay.mock.calls).toEqual([[expect.stringContaining(text)]]);
+
+      await vi.advanceTimersByTimeAsync(600_000);
+      const landed = rewound();
+      set({
+        ...landed,
+        thread: {
+          ...landed.thread,
+          rollbackUnrestored: { requestId, repositories: ["docs"] },
+        },
+      });
+
+      expect(await waiting).toEqual(["docs"]);
+      expect(onDelay).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects at once with the reason when the server refuses the rewind", async () => {
+    const onDelay = vi.fn();
+    const refusal = new OrchestrationDispatchCommandError({ message: "Nothing to go back to." });
+
+    await expect(
+      projectionAtom().wait(1, {
+        revert: async () => AsyncResult.failure(Cause.fail(refusal)),
+        onDelay,
+      }),
+    ).rejects.toThrow("Nothing to go back to.");
+    expect(onDelay).not.toHaveBeenCalled();
+  });
+
+  it("gives the message back once when a second try lands together with the first", async () => {
+    const { set, wait, rewound } = projectionAtom();
+    const second = CommandId.make("rollback-2");
+    const answers = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+    const waits = [requestId, second].map((request, index) =>
+      wait(1, {
+        requestId: request,
+        revert: async () => {
+          await answers[index]!.promise;
+          return AsyncResult.success(undefined);
+        },
+      }),
+    );
+    set(rewound(second));
+    for (const answer of answers) answer.resolve();
+
+    expect((await Promise.all(waits)).filter((repositories) => repositories !== null)).toEqual([
+      [],
+    ]);
+  });
+
+  it.each([
+    ["gives the message back when a new turn already followed the rewind", requestId, []],
+    ["keeps the message out when the chat went on without the rewind", undefined, null],
+  ] as const)("after a lost answer, %s", async (_, rollbackRequestId, result) => {
+    const { projection, set, wait, rewound } = projectionAtom();
+    const lost = Promise.withResolvers<string>();
+    const waiting = wait(1, { revert: async () => lostAnswer, onDelay: lost.resolve });
+    await lost.promise;
+
+    const base = rollbackRequestId === undefined ? projection : rewound(rollbackRequestId);
+    set({
+      ...base,
+      providerThreads: base.providerThreads.map((thread) => ({ ...thread, lastRunOrdinal: 5 })),
+      runs: [...base.runs, { ...projection.runs[3]!, id: runId(5), ordinal: 5 }],
+    });
+
+    expect(await waiting).toEqual(result);
+  });
 
   it("rejects with the projected reason when the rollback fails for good", async () => {
     const { projection, set, wait } = projectionAtom();
@@ -496,9 +614,9 @@ describe("waitForRevertedMessage", () => {
         run.ordinal > 1 ? { ...run, status: "rolled_back" as const } : run,
       ),
     });
-    const revert = vi.fn(async () => {});
+    const revert = vi.fn(async () => AsyncResult.success(undefined));
     let outcome = "pending";
-    const waiting = wait(1, revert).then(
+    const waiting = wait(1, { revert }).then(
       () => {
         outcome = "reverted";
       },

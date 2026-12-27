@@ -4,17 +4,19 @@ import {
   CheckpointScopeId,
   CommandId,
   EnvironmentId,
+  GuestMessageId,
   MessageId,
   NodeId,
   ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2Command,
   ProjectId,
   ProviderInstanceId,
   ProviderDriverKind,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
   WS_METHODS,
-  type OrchestrationV2Command,
   type OrchestrationV2ThreadLaunchInput,
   type OrchestrationV2ThreadProjection,
   type ProjectMutation,
@@ -46,8 +48,13 @@ import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
 import { v2Now, v2Projection, v2ThreadId } from "../state/orchestrationV2TestFixtures.ts";
 import {
   archiveThread,
+  cancelQueuedRun,
+  deleteThread,
+  dismissThreadUserInput,
+  editQueuedRun,
   interruptThreadTurn,
   promoteQueuedRun,
+  resolveGuestMessage,
   revertThreadCheckpoint,
   resumeThreadQueue,
   startThreadTurn,
@@ -771,9 +778,114 @@ describe("V2 environment commands", () => {
     },
   ] as const;
 
+  const checkpointId = CheckpointId.make("checkpoint-1");
+  const scopeId = CheckpointScopeId.make("scope-1");
+  /** Commands that take the user's text or chat away; the client keeps no copy to send again. */
+  const contentRemovals = [
+    {
+      name: "rewind",
+      type: "checkpoint.rollback",
+      send: (commandId: CommandId) =>
+        revertThreadCheckpoint({ commandId, threadId: v2ThreadId, checkpointId, scopeId }),
+    },
+    {
+      name: "rewind to a turn",
+      type: "checkpoint.rollback",
+      send: (commandId: CommandId) =>
+        revertThreadCheckpoint({
+          commandId,
+          threadId: v2ThreadId,
+          turnCount: 1,
+          restoreFiles: false,
+        }),
+    },
+    {
+      name: "queued message removal",
+      type: "queued-run.cancel",
+      send: (commandId: CommandId) =>
+        cancelQueuedRun({ commandId, threadId: v2ThreadId, runId: RunId.make("queued") }),
+    },
+    {
+      name: "queued message edit",
+      type: "queued-run.edit",
+      send: (commandId: CommandId) =>
+        editQueuedRun({
+          commandId,
+          threadId: v2ThreadId,
+          runId: RunId.make("queued"),
+          text: "changed",
+        }),
+    },
+    {
+      name: "chat deletion",
+      type: "thread.delete",
+      send: (commandId: CommandId) => deleteThread({ commandId, threadId: v2ThreadId }),
+    },
+    {
+      name: "guest message dismissal",
+      type: "thread.guest-message.dismiss",
+      send: (commandId: CommandId) =>
+        resolveGuestMessage({
+          commandId,
+          threadId: v2ThreadId,
+          guestMessageId: GuestMessageId.make("guest-message"),
+          decision: "dismiss",
+        }),
+    },
+    {
+      name: "question dismissal",
+      type: "thread.user-input.dismiss",
+      send: (commandId: CommandId) =>
+        dismissThreadUserInput({
+          commandId,
+          threadId: v2ThreadId,
+          requestId: RuntimeRequestId.make("question"),
+        }),
+    },
+  ] as const;
+
+  const resentCommands = [
+    ...turnSends,
+    ...contentRemovals.map((removal) => ({
+      ...removal,
+      method: ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+    })),
+  ];
+
+  type Sent = ReturnType<(typeof resentCommands)[number]["send"]>;
+  interface ResentCommand {
+    readonly method: (typeof resentCommands)[number]["method"];
+    readonly send: (
+      commandId: CommandId,
+    ) => Effect.Effect<unknown, Effect.Error<Sent>, Effect.Services<Sent>>;
+  }
+
   const sendFailingFirstAttempt = Effect.fn("TestEnvironmentCommands.sendFailingFirstAttempt")(
-    function* (turnSend: (typeof turnSends)[number], failure: Effect.Effect<never, Refused>) {
-      const supervisor = yield* makeSupervisor({ commands: [], projects: [], launches: [] });
+    function* (command: ResentCommand, failure: Effect.Effect<never, Refused>) {
+      const supervisor = yield* makeSupervisor({
+        commands: [],
+        projects: [],
+        launches: [],
+        projection: {
+          ...v2Projection,
+          checkpoints: [
+            {
+              id: checkpointId,
+              threadId: v2ThreadId,
+              scopeId,
+              runId: RunId.make("run-1"),
+              nodeId: NodeId.make("node-1"),
+              parentCheckpointId: null,
+              appRunOrdinal: 1,
+              ordinalWithinScope: 1,
+              ref: CheckpointRef.make("refs/checkpoint-1"),
+              status: "ready",
+              files: [],
+              capturedAt: v2Now,
+            },
+          ],
+        },
+      });
       const healthySession = Option.getOrThrow(yield* SubscriptionRef.get(supervisor.session));
       const attempts: string[] = [];
       const firstAttemptFailed = yield* Deferred.make<void>();
@@ -782,10 +894,10 @@ describe("V2 environment commands", () => {
           string,
           (input: unknown) => Effect.Effect<unknown>
         >
-      )[turnSend.method]!;
+      )[command.method]!;
       const failingClient = {
         ...healthySession.client,
-        [turnSend.method]: (input: { readonly commandId: CommandId }) =>
+        [command.method]: (input: { readonly commandId: CommandId }) =>
           Effect.gen(function* () {
             attempts.push(input.commandId);
             if (attempts.length > 1) return yield* healthyMethod(input);
@@ -798,8 +910,8 @@ describe("V2 environment commands", () => {
         supervisor.session,
         Option.some({ ...healthySession, client: failingClient }),
       );
-      const sendFiber = yield* turnSend
-        .send(CommandId.make("command-turn-send"))
+      const sendFiber = yield* command
+        .send(CommandId.make("command-lost"))
         .pipe(
           Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
           Effect.forkChild,
@@ -813,14 +925,24 @@ describe("V2 environment commands", () => {
     },
   );
 
-  it.effect.each(turnSends)("resends a $name lost to a session close", (turnSend) =>
+  it("sends every command that takes the user's content away again after a lost connection", () => {
+    const removals = OrchestrationV2Command.members
+      .map((member) => member.fields.type.literal)
+      .filter((type) =>
+        /\.(?:rollback|delete|cancel|edit|dismiss|remove|clear|discard)$/.test(type),
+      );
+
+    expect(new Set(contentRemovals.map(({ type }) => type))).toEqual(new Set(removals));
+  });
+
+  it.effect.each(resentCommands)("resends a $name lost to a session close", (command) =>
     Effect.gen(function* () {
       const { exit, attempts } = yield* sendFailingFirstAttempt(
-        turnSend,
+        command,
         Effect.failCause(Cause.interrupt()),
       );
 
-      expect(attempts).toEqual(["command-turn-send", "command-turn-send"]);
+      expect(attempts).toEqual(["command-lost", "command-lost"]);
       expect(Exit.isSuccess(exit)).toBe(true);
     }).pipe(Effect.provide(authorizedCommandLayer)),
   );
@@ -832,7 +954,7 @@ describe("V2 environment commands", () => {
         Effect.fail(new Refused()),
       );
 
-      expect(attempts).toEqual(["command-turn-send"]);
+      expect(attempts).toEqual(["command-lost"]);
       expect(Exit.isFailure(exit)).toBe(true);
     }).pipe(Effect.provide(authorizedCommandLayer)),
   );

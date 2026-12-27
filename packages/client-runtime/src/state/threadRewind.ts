@@ -13,7 +13,13 @@ import * as Option from "effect/Option";
 import type { Atom, AtomRegistry } from "effect/reactivity";
 
 import type { ThreadStructure, ThreadStructureVisibleTurnItem } from "./models.ts";
+import {
+  type AtomCommandResult,
+  isAtomCommandInterrupted,
+  squashAtomCommandFailure,
+} from "./runtime.ts";
 import type { ThreadCheckpointSummary } from "./threadCheckpoints.ts";
+import { shouldRetryThreadOutboxDelivery } from "./threadOutbox.ts";
 import type { EnvironmentThreadState } from "./threadState.ts";
 
 // A missing or failed snapshot (no git, a side chat, a capture error) still pins a
@@ -205,19 +211,28 @@ export function deriveRetryTarget(
   return { assistantMessageId: lastMessage.id, userMessageId: lastUser.id, turnCount };
 }
 
+const SLOW_REWIND_MS = 120_000;
+
+// A second try of a slow rewind lands together with the first, and its message returns only once.
+const openRewindWaits = new Set<{ readonly messageId: MessageId; readonly end: () => void }>();
+
 /**
  * Runs `revert` and resolves once the thread shows the rewind to `turnCount` committed for the
- * active provider conversation, or rejects with the server's rollback failure.
+ * active provider conversation, with the repositories it left unchanged. Rejects with the server's
+ * reason when it refuses or fails the rewind. Resolves null when `messageId` must not be put back:
+ * another try already did that, or the chat went on without this rewind.
  */
 export function waitForRevertedMessage(input: {
   readonly registry: AtomRegistry.AtomRegistry;
   readonly threadAtom: Atom.Atom<EnvironmentThreadState>;
   readonly turnCount: number;
+  readonly messageId: MessageId;
   readonly requestId: CommandId;
-  readonly revert: () => Promise<void>;
-  readonly timeoutMs?: number;
-}): Promise<void> {
-  const { registry, threadAtom, turnCount, requestId } = input;
+  readonly revert: () => Promise<AtomCommandResult<unknown, unknown>>;
+  /** Gets the text to show, once, when the rewind is slow or its answer was lost. */
+  readonly onDelay: (notice: string) => void;
+}): Promise<ReadonlyArray<string> | null> {
+  const { registry, threadAtom, turnCount, messageId, requestId } = input;
   const readProjection = () => Option.getOrNull(registry.get(threadAtom).data);
   const initial = readProjection();
   const providerThreadId = initial?.thread.activeProviderThreadId;
@@ -225,6 +240,7 @@ export function waitForRevertedMessage(input: {
     (providerThread) => providerThread.id === providerThreadId,
   );
   const initialProviderThreadIds = new Set(initial?.providerThreads.map((thread) => thread.id));
+  const lastOrdinal = Math.max(0, ...(initial?.runs ?? []).map((run) => run.ordinal));
   // Paging can omit the source run. Rollback commits the entire ended suffix atomically.
   const witness = initial?.runs.reduce<(typeof initial.runs)[number] | undefined>((latest, run) => {
     if (run.ordinal <= turnCount || !orchestrationV2RunTurnEnded(run.status)) return latest;
@@ -235,53 +251,96 @@ export function waitForRevertedMessage(input: {
       new Error(t("The thread has changed. Select a message to rewind again.")),
     );
   }
-  return new Promise<void>((resolve, reject) => {
-    let settled = false;
+  return new Promise((resolve, reject) => {
     let accepted = false;
-    let unsubscribe = () => {};
-    let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
-    const finish = (error?: unknown) => {
-      if (settled) return;
-      settled = true;
-      if (timeout !== undefined) globalThis.clearTimeout(timeout);
+    let unanswered = false;
+    let delayReported = false;
+    const stop = () => {
+      globalThis.clearTimeout(slowTimer);
       unsubscribe();
-      if (error !== undefined) reject(error);
-      else resolve();
+      openRewindWaits.delete(self);
+    };
+    const self = {
+      messageId,
+      end: () => {
+        stop();
+        resolve(null);
+      },
+    };
+    const fail = (error: unknown) => {
+      stop();
+      reject(error);
+    };
+    const reportDelay = () => {
+      if (delayReported) return;
+      delayReported = true;
+      input.onDelay(
+        accepted
+          ? t(
+              "The chat is still going back. Your message returns to the message box when it is done.",
+            )
+          : t(
+              "The server has not answered yet. If the chat goes back, your message returns to the message box.",
+            ),
+      );
     };
     const inspect = () => {
       const thread = readProjection();
       if (!thread) return;
-      const failure = thread.thread.rollbackFailure;
-      if (failure?.requestId === requestId) {
-        finish(new Error(failure.message));
+      const { rollbackFailure, rollbackRequestId, rollbackUnrestored } = thread.thread;
+      if (rollbackFailure?.requestId === requestId) {
+        fail(new Error(rollbackFailure.message));
         return;
       }
+      const isCurrentRewind = rollbackRequestId === requestId;
+      accepted ||= isCurrentRewind;
+      const wentOn = thread.runs.some((run) => run.ordinal > lastOrdinal);
+      if (!accepted) {
+        if (unanswered && wentOn) self.end();
+        return;
+      }
+      const atTarget = thread.providerThreads.some(
+        (providerThread) =>
+          (providerThread.id === providerThreadId ||
+            // Claude resets to a fresh root session when rewinding to thread start.
+            (turnCount === 0 &&
+              providerThread.ownerNodeId === null &&
+              providerThread.appThreadId === initial?.thread.id &&
+              providerThread.providerInstanceId === initialProviderThread?.providerInstanceId &&
+              !initialProviderThreadIds.has(providerThread.id))) &&
+          providerThread.lastRunOrdinal === (turnCount === 0 ? null : turnCount),
+      );
       if (
-        accepted &&
-        thread.providerThreads.some(
-          (providerThread) =>
-            (providerThread.id === providerThreadId ||
-              // Claude resets to a fresh root session when rewinding to thread start.
-              (turnCount === 0 &&
-                providerThread.ownerNodeId === null &&
-                providerThread.appThreadId === initial?.thread.id &&
-                providerThread.providerInstanceId === initialProviderThread?.providerInstanceId &&
-                !initialProviderThreadIds.has(providerThread.id))) &&
-            providerThread.lastRunOrdinal === (turnCount === 0 ? null : turnCount),
-        ) &&
+        // After a reconnect the first state seen can already hold a turn that followed the rewind.
+        (atTarget || (isCurrentRewind && wentOn)) &&
         thread.runs.some((run) => run.id === witness.id && run.status === "rolled_back")
-      )
-        finish();
+      ) {
+        stop();
+        for (const wait of openRewindWaits) if (wait.messageId === messageId) wait.end();
+        resolve(rollbackUnrestored?.requestId === requestId ? rollbackUnrestored.repositories : []);
+      }
     };
-    unsubscribe = registry.subscribe(threadAtom, inspect);
-    timeout = globalThis.setTimeout(() => {
-      finish(new Error(t("Timed out waiting for the thread to rewind.")));
-    }, input.timeoutMs ?? 120_000);
+    openRewindWaits.add(self);
+    const unsubscribe = registry.subscribe(threadAtom, inspect);
+    const slowTimer = globalThis.setTimeout(reportDelay, SLOW_REWIND_MS);
     Promise.resolve()
       .then(input.revert)
-      .then(() => {
-        accepted = true;
+      .then((result) => {
+        if (!openRewindWaits.has(self)) return;
+        if (result._tag === "Success") {
+          accepted = true;
+        } else {
+          const error = squashAtomCommandFailure(result);
+          if (!isAtomCommandInterrupted(result) && !shouldRetryThreadOutboxDelivery(error)) {
+            fail(error);
+            return;
+          }
+          // The server may have taken the rewind before the connection dropped.
+          unanswered = true;
+        }
         inspect();
-      }, finish);
+        if (unanswered && openRewindWaits.has(self)) reportDelay();
+      })
+      .catch(fail);
   });
 }

@@ -184,6 +184,13 @@ export function useTimelineRewind(input: TimelineRewindInput) {
     useComposerDraftStore.setState((store) => ({
       rewindingThreadKeys: new Set(store.rewindingThreadKeys).add(routeThreadKey),
     }));
+    const releaseComposer = () =>
+      useComposerDraftStore.setState((store) => {
+        const remaining = new Set(store.rewindingThreadKeys);
+        remaining.delete(routeThreadKey);
+        return { rewindingThreadKeys: remaining };
+      });
+    let delayed = false;
     setThreadError(activeThread.id, null);
     const rewind = await rewindToMessage({
       message,
@@ -198,14 +205,21 @@ export function useTimelineRewind(input: TimelineRewindInput) {
       composerHasPendingAttachments: composerRef.current?.hasPendingAttachments() === true,
       createAssetUrl: createAttachmentAssetUrl,
       revertThreadCheckpoint,
+      onDelay: (notice) => {
+        delayed = true;
+        releaseComposer();
+        setThreadError(activeThread.id, notice);
+      },
     });
-    useComposerDraftStore.setState((store) => {
-      const remaining = new Set(store.rewindingThreadKeys);
-      remaining.delete(routeThreadKey);
-      return { rewindingThreadKeys: remaining };
-    });
+    // After a delay the composer is in use again, maybe by a rewind to another message.
+    if (!delayed) releaseComposer();
     if (rewind.error !== null) {
       setThreadError(activeThread.id, rewind.error);
+      return;
+    }
+    if (rewind.prompt === null) return;
+    if (delayed) {
+      setThreadError(activeThread.id, retry ? t("Message restored. Press send to retry.") : null);
       return;
     }
     if (currentRouteThreadKeyRef.current === routeThreadKey) {

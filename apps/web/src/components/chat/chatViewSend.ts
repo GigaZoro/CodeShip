@@ -46,9 +46,11 @@ import {
   type ComposerSendSnapshot,
   readFileAsDataUrl,
   prepareRevertedMessageAttachments,
-  waitForRevertedMessage,
 } from "../ChatView.logic";
+import { waitForRevertedMessage } from "@t3tools/client-runtime/state/thread-rewind";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readPreparedConnection } from "../../state/session";
+import { environmentThreadDetails } from "../../state/threads";
 import { createSendInFlight } from "./optimisticUserMessages";
 import { rewoundMessageDraft } from "./rewoundMessageDraft";
 
@@ -165,8 +167,9 @@ export async function startFanoutThread(input: {
 
 /**
  * Reverts the thread to before `message` and puts that message, with everything it
- * carried, back in the composer draft. Returns the restored prompt, or the error to
- * show; on error the draft is untouched.
+ * carried, back in the composer draft, however late the rewind lands. Returns the restored
+ * prompt, null when there is nothing to put back, or the error to show; on error the draft
+ * is untouched.
  */
 export async function rewindToMessage(input: {
   readonly message: ChatMessage;
@@ -192,9 +195,11 @@ export async function rewindToMessage(input: {
       scopeId?: string;
     };
   }) => Promise<AtomCommandResult<unknown, unknown>>;
+  /** Gets the text to show, once, when the rewind is slow or its answer was lost. */
+  readonly onDelay: (notice: string) => void;
 }): Promise<
   | { readonly error: string; readonly prompt?: never }
-  | { readonly error: null; readonly prompt: string }
+  | { readonly error: null; readonly prompt: string | null }
 > {
   const { message, environmentId, draftTarget } = input;
   try {
@@ -220,12 +225,14 @@ export async function rewindToMessage(input: {
       );
     }
     const commandId = CommandId.make(randomUUID());
-    const unrestored = await waitForRevertedMessage(
-      input.routeThreadRef,
-      input.turnCount,
-      commandId,
-      async () => {
-        const result = await input.revertThreadCheckpoint({
+    const unrestored = await waitForRevertedMessage({
+      registry: appAtomRegistry,
+      threadAtom: environmentThreadDetails.stateAtom(input.routeThreadRef),
+      turnCount: input.turnCount,
+      messageId: message.id,
+      requestId: commandId,
+      revert: () =>
+        input.revertThreadCheckpoint({
           environmentId,
           input: {
             commandId,
@@ -236,10 +243,10 @@ export async function rewindToMessage(input: {
               ? {}
               : { checkpointId: input.checkpoint.id, scopeId: input.checkpoint.scopeId }),
           },
-        });
-        if (result._tag === "Failure") throw squashAtomCommandFailure(result);
-      },
-    );
+        }),
+      onDelay: input.onDelay,
+    });
+    if (unrestored === null) return { error: null, prompt: null };
     if (unrestored.length > 0) {
       toastManager.add({
         type: "warning",

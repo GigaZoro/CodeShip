@@ -22,7 +22,6 @@ import {
   deriveThreadPendingBackgroundTasks,
   deriveThreadUndeliveredResults,
   resolveProactiveTurnDiffAction,
-  waitForRevertedMessage,
 } from "./ChatView.logic";
 import {
   isThreadEnvironmentLocked,
@@ -44,7 +43,6 @@ import {
 } from "../lib/composerContextRecords";
 import {
   CheckpointScopeId,
-  CommandId,
   EnvironmentId,
   MessageId,
   NodeId,
@@ -56,11 +54,14 @@ import {
   ThreadId,
   RunId,
   TurnItemId,
+  OrchestrationDispatchCommandError,
   type OrchestrationV2ProjectedTurnItem,
   type WorktreeSetupSnapshot,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
+import * as RpcClientError from "effect/rpc/RpcClientError";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { AsyncResult, Atom } from "effect/reactivity";
 import { appAtomRegistry } from "../rpc/atomRegistry";
@@ -865,10 +866,9 @@ describe("worktree setup visibility", () => {
   });
 });
 
-describe("waitForRevertedMessage", () => {
+describe("rewindToMessage", () => {
   const threadRef = { environmentId: EnvironmentId.make("env-1"), threadId: ThreadId.make("t") };
   const messageId = MessageId.make("message-2");
-  const requestId = CommandId.make("rollback-1");
 
   function projectionAtom() {
     const base = makeThreadProjectionFixture();
@@ -934,8 +934,19 @@ describe("waitForRevertedMessage", () => {
 
   afterEach(() => vi.restoreAllMocks());
 
-  /** Rewinds to before the given message on a server that completes the rollback at once. */
-  function rewindTo(message: Pick<ChatMessage, "text" | "context" | "attachments">) {
+  /** Rewinds to before the given message; the server completes the rollback at once unless `revert` answers for it. */
+  function rewindTo(
+    message: Pick<ChatMessage, "text" | "context" | "attachments">,
+    revert: (
+      showRollback: () => void,
+    ) => ReturnType<Parameters<typeof rewindToMessage>[0]["revertThreadCheckpoint"]> = async (
+      showRollback,
+    ) => {
+      showRollback();
+      return AsyncResult.success(undefined);
+    },
+    onDelay: (notice: string) => void = () => {},
+  ) {
     const { state, projection } = projectionAtom();
     vi.spyOn(session, "readPreparedConnection").mockReturnValue({
       httpBaseUrl: "http://localhost",
@@ -960,21 +971,23 @@ describe("waitForRevertedMessage", () => {
       composerHasPendingAttachments: false,
       createAssetUrl: async () =>
         AsyncResult.success({ relativeUrl: "/attachment/restored", expiresAt: 0 }),
-      revertThreadCheckpoint: async () => {
-        appAtomRegistry.set(state, {
-          data: Option.some({
-            ...projection,
-            providerThreads: projection.providerThreads.map((providerThread) => ({
-              ...providerThread,
-              lastRunOrdinal: 1,
-            })),
-            runs: projection.runs.map((run) =>
-              run.ordinal > 1 ? { ...run, status: "rolled_back" as const } : run,
-            ),
+      onDelay,
+      revertThreadCheckpoint: ({ input: { commandId } }) =>
+        revert(() =>
+          appAtomRegistry.set(state, {
+            data: Option.some({
+              ...projection,
+              thread: { ...projection.thread, rollbackRequestId: commandId },
+              providerThreads: projection.providerThreads.map((providerThread) => ({
+                ...providerThread,
+                lastRunOrdinal: 1,
+              })),
+              runs: projection.runs.map((run) =>
+                run.ordinal > 1 ? { ...run, status: "rolled_back" as const } : run,
+              ),
+            }),
           }),
-        });
-        return AsyncResult.success(undefined);
-      },
+        ),
     });
   }
 
@@ -1105,201 +1118,62 @@ describe("waitForRevertedMessage", () => {
     ).toEqual(context);
   });
 
-  it("rejects with the projected reason when the rollback fails for good", async () => {
-    const { state, projection } = projectionAtom();
-    const waiting = waitForRevertedMessage(threadRef, 1, requestId, async () => {});
-    await Promise.resolve();
-    appAtomRegistry.set(state, {
-      data: Option.some({
-        ...projection,
-        thread: {
-          ...projection.thread,
-          rollbackFailure: { requestId, message: "The provider could not roll back." },
-        },
-      }),
-    });
-
-    await expect(waiting).rejects.toThrow("The provider could not roll back.");
-  });
-
   it.each([
-    ["same", "streamed"],
-    ["replacement", "streamed"],
-    ["replacement", "refetched"],
-  ] as const)(
-    "waits for the retained rollback suffix when the edited message and run are paged out (%s provider, %s)",
-    async (providerIdentity, projectionSource) => {
-      vi.useFakeTimers();
-      const { state, projection } = projectionAtom();
-      const latestRunId = RunId.make("latest-run-9");
-      const latestRun = {
-        ...projection.runs[3]!,
-        id: latestRunId,
-        ordinal: 9,
-        userMessageId: MessageId.make("latest-message-9"),
-        status: "cancelled" as const,
-      };
-      const bounded = {
-        ...projection,
-        messages: [],
-        providerThreads: projection.providerThreads.map((thread) => ({
-          ...thread,
-          lastRunOrdinal: 9,
-        })),
-        runs: [
-          {
-            ...latestRun,
-            id: RunId.make("old-rewound-run-3"),
-            userMessageId: MessageId.make("old-rewound-message-3"),
-            ordinal: 3,
-            status: "rolled_back" as const,
-          },
-          latestRun,
-        ],
-      };
-      const oldProviderThread = bounded.providerThreads[0]!;
-      const completedProviderThread = {
-        ...oldProviderThread,
-        ...(providerIdentity === "replacement"
-          ? { id: ProviderThreadId.make("replacement-provider-thread"), firstRunOrdinal: null }
-          : {}),
-        lastRunOrdinal: null,
-      };
-      appAtomRegistry.set(state, { data: Option.some(bounded) });
-      let outcome = "pending";
-      const waiting = waitForRevertedMessage(threadRef, 0, requestId, async () => {}).then(
-        () => {
-          outcome = "reverted";
-        },
-        (error: Error) => {
-          outcome = error.message;
-        },
-      );
-
-      try {
-        await vi.advanceTimersByTimeAsync(0);
-        expect(outcome).toBe("pending");
-
-        appAtomRegistry.set(state, {
-          data: Option.some({
-            ...bounded,
-            thread: {
-              ...bounded.thread,
-              activeProviderThreadId:
-                projectionSource === "refetched"
-                  ? completedProviderThread.id
-                  : oldProviderThread.id,
-            },
-            providerThreads:
-              providerIdentity === "replacement"
-                ? [oldProviderThread, completedProviderThread]
-                : [completedProviderThread],
-            runs: bounded.runs.map((run) =>
-              run.id === latestRunId ? { ...run, status: "rolled_back" as const } : run,
-            ),
+    [
+      "its answer was lost with the connection",
+      0,
+      AsyncResult.failure(
+        Cause.fail(
+          new RpcClientError.RpcClientError({
+            reason: new RpcClientError.RpcClientDefect({ message: "socket closed", cause: "test" }),
           }),
-        });
-        await vi.advanceTimersByTimeAsync(0);
-        expect(outcome).toBe("reverted");
-        await waiting;
-      } finally {
-        vi.clearAllTimers();
-        vi.useRealTimers();
-      }
-    },
-  );
-
-  it("waits for the requested target when another client finishes a shallower rewind", async () => {
-    vi.useFakeTimers();
-    const { state, projection } = projectionAtom();
-    let outcome = "pending";
-    const waiting = waitForRevertedMessage(threadRef, 1, requestId, async () => {}).then(
-      () => {
-        outcome = "reverted";
-      },
-      (error: Error) => {
-        outcome = error.message;
-      },
-    );
-
-    try {
-      await vi.advanceTimersByTimeAsync(0);
-      expect(outcome).toBe("pending");
-
-      // Our command is accepted while the earlier target-3 effect is still running.
-      const shallowerRewind = {
-        ...projection,
-        thread: { ...projection.thread, rollbackRequestId: requestId, rollbackFailure: null },
-        providerThreads: projection.providerThreads.map((thread) => ({
-          ...thread,
-          lastRunOrdinal: 3,
-        })),
-        runs: projection.runs.map((run) =>
-          run.ordinal > 3 ? { ...run, status: "rolled_back" as const } : run,
         ),
-      };
-      appAtomRegistry.set(state, { data: Option.some(shallowerRewind) });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(outcome).toBe("pending");
+      ),
+    ],
+    ["it took longer than two minutes", 120_000, AsyncResult.success(undefined)],
+  ] as const)("brings the message back when a rewind lands after %s", async (_, wait, answer) => {
+    vi.useFakeTimers();
+    try {
+      useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+      let showRollback = () => {};
+      const onDelay = vi.fn();
+      const rewinding = rewindTo(
+        { text: "second" },
+        async (show) => {
+          showRollback = show;
+          return answer;
+        },
+        onDelay,
+      );
+      await vi.advanceTimersByTimeAsync(wait);
+      expect(onDelay).toHaveBeenCalledOnce();
+      useComposerDraftStore.getState().setPrompt(threadRef, "typed meanwhile");
 
-      appAtomRegistry.set(state, {
-        data: Option.some({
-          ...shallowerRewind,
-          providerThreads: shallowerRewind.providerThreads.map((thread) => ({
-            ...thread,
-            lastRunOrdinal: 1,
-          })),
-          runs: shallowerRewind.runs.map((run) =>
-            run.ordinal > 1 ? { ...run, status: "rolled_back" as const } : run,
-          ),
-        }),
-      });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(outcome).toBe("reverted");
-      await waiting;
+      showRollback();
+      await rewinding;
+
+      expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe(
+        "typed meanwhile\n\nsecond",
+      );
     } finally {
-      vi.clearAllTimers();
       vi.useRealTimers();
     }
   });
 
-  it("rejects a stale edit already rewound by another client during attachment preparation", async () => {
-    vi.useFakeTimers();
-    const { state, projection } = projectionAtom();
-    appAtomRegistry.set(state, {
-      data: Option.some({
-        ...projection,
-        thread: { ...projection.thread, rollbackRequestId: CommandId.make("other-client-rewind") },
-        messages: [],
-        providerThreads: projection.providerThreads.map((thread) => ({
-          ...thread,
-          lastRunOrdinal: 1,
-        })),
-        runs: projection.runs.map((run) =>
-          run.ordinal > 1 ? { ...run, status: "rolled_back" as const } : run,
+  it("leaves the draft as it is and gives the reason when the server refuses the rewind", async () => {
+    useComposerDraftStore.setState({ draftsByThreadKey: {}, draftThreadsByThreadKey: {} });
+    useComposerDraftStore.getState().setPrompt(threadRef, "my draft");
+
+    const result = await rewindTo({ text: "second" }, async () =>
+      AsyncResult.failure(
+        Cause.fail(
+          new OrchestrationDispatchCommandError({ message: "The provider cannot go back." }),
         ),
-      }),
-    });
-    const revert = vi.fn(async () => {});
-    let outcome = "pending";
-    const waiting = waitForRevertedMessage(threadRef, 1, requestId, revert).then(
-      () => {
-        outcome = "reverted";
-      },
-      () => {
-        outcome = "rejected";
-      },
+      ),
     );
 
-    try {
-      await vi.advanceTimersByTimeAsync(0);
-      expect(outcome).toBe("rejected");
-      expect(revert).not.toHaveBeenCalled();
-      await waiting;
-    } finally {
-      vi.clearAllTimers();
-      vi.useRealTimers();
-    }
+    expect(result).toEqual({ error: "The provider cannot go back." });
+    expect(useComposerDraftStore.getState().getComposerDraft(threadRef)?.prompt).toBe("my draft");
   });
 });
 

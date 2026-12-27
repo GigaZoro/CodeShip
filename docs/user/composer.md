@@ -237,6 +237,11 @@ resending, with everything it was sent with: attachments, review comments, termi
 annotations, mentions and the answer it replies to. Any unsent draft stays above the restored
 prompt. If that draft already replies to an answer, it keeps its own reply.
 
+When going back takes longer than two minutes, or the server's answer is lost with the connection,
+a note above the composer says so and you can type again. The prompt still returns, below what you
+typed, as soon as the conversation has gone back. **Retry** then leaves sending it to you. Keep the
+app open until the prompt is back.
+
 This removes the selected message and later conversation from the active thread
 and provider history. It does not undo external actions or separate provider
 memory. The action is available only when the provider supports rewind.

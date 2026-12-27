@@ -549,12 +549,14 @@ function simpleThreadCommand(
 export const deleteThread = Effect.fn("EnvironmentCommands.deleteThread")(function* (
   input: DeleteThreadInput,
 ) {
-  return yield* dispatch({
-    type: "thread.delete",
-    commandId: yield* allocateCommandId(input),
-    threadId: input.threadId,
-    ...(input.onlyIfUnused === undefined ? {} : { onlyIfUnused: input.onlyIfUnused }),
-  });
+  return yield* resendAfterSocketLoss(
+    dispatch({
+      type: "thread.delete",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      ...(input.onlyIfUnused === undefined ? {} : { onlyIfUnused: input.onlyIfUnused }),
+    }),
+  );
 });
 
 export type CloseGuestShareInput = ThreadCommandInput;
@@ -575,12 +577,14 @@ export const resolveGuestMessage = Effect.fn("EnvironmentCommands.resolveGuestMe
 ) {
   const commandId = yield* allocateCommandId(input);
   if (input.decision === "dismiss") {
-    return yield* dispatch({
-      type: "thread.guest-message.dismiss",
-      commandId,
-      threadId: input.threadId,
-      guestMessageId: input.guestMessageId,
-    });
+    return yield* resendAfterSocketLoss(
+      dispatch({
+        type: "thread.guest-message.dismiss",
+        commandId,
+        threadId: input.threadId,
+        guestMessageId: input.guestMessageId,
+      }),
+    );
   }
   return yield* dispatch({
     type: "message.dispatch",
@@ -1113,28 +1117,38 @@ export const respondToThreadUserInput = Effect.fn("EnvironmentCommands.respondTo
 
 export const dismissThreadUserInput = Effect.fn("EnvironmentCommands.dismissThreadUserInput")(
   function* (input: DismissThreadUserInputInput) {
-    return yield* dispatch({
-      type: "thread.user-input.dismiss",
-      commandId: yield* allocateCommandId(input),
-      threadId: input.threadId,
-      requestId: input.requestId,
-    });
+    return yield* resendAfterSocketLoss(
+      dispatch({
+        type: "thread.user-input.dismiss",
+        commandId: yield* allocateCommandId(input),
+        threadId: input.threadId,
+        requestId: input.requestId,
+      }),
+    );
   },
 );
 
 export const revertThreadCheckpoint = Effect.fn("EnvironmentCommands.revertThreadCheckpoint")(
   function* (input: RevertThreadCheckpointInput) {
+    const commandId = yield* allocateCommandId(input);
+    const rollBackTo = (scopeId: CheckpointScopeId, checkpointId: CheckpointId) =>
+      resendAfterSocketLoss(
+        dispatch({
+          type: "checkpoint.rollback",
+          ...(input.restoreFiles === undefined ? {} : { restoreFiles: input.restoreFiles }),
+          commandId,
+          threadId: input.threadId,
+          scopeId,
+          checkpointId,
+        }),
+      );
     if (input.checkpointId !== undefined && input.scopeId !== undefined) {
-      return yield* dispatch({
-        type: "checkpoint.rollback",
-        ...(input.restoreFiles === undefined ? {} : { restoreFiles: input.restoreFiles }),
-        commandId: yield* allocateCommandId(input),
-        threadId: input.threadId,
-        scopeId: CheckpointScopeId.make(input.scopeId),
-        checkpointId: CheckpointId.make(input.checkpointId),
-      });
+      return yield* rollBackTo(
+        CheckpointScopeId.make(input.scopeId),
+        CheckpointId.make(input.checkpointId),
+      );
     }
-    const projection = yield* getProjection(input.threadId);
+    const projection = yield* resendAfterSocketLoss(getProjection(input.threadId));
     // A tracked repository's baseline also sits at ordinal zero; it follows the thread's rewind.
     const repositoryScopeIds = repositoryCheckpointScopeIds(projection.checkpointScopes);
     const checkpoint =
@@ -1163,14 +1177,7 @@ export const revertThreadCheckpoint = Effect.fn("EnvironmentCommands.revertThrea
         target,
       });
     }
-    return yield* dispatch({
-      type: "checkpoint.rollback",
-      ...(input.restoreFiles === undefined ? {} : { restoreFiles: input.restoreFiles }),
-      commandId: yield* allocateCommandId(input),
-      threadId: input.threadId,
-      scopeId: checkpoint.scopeId,
-      checkpointId: checkpoint.id,
-    });
+    return yield* rollBackTo(checkpoint.scopeId, checkpoint.id);
   },
 );
 
@@ -1269,12 +1276,14 @@ export const promoteQueuedRun = Effect.fn("EnvironmentCommands.promoteQueuedRun"
 export const cancelQueuedRun = Effect.fn("EnvironmentCommands.cancelQueuedRun")(function* (
   input: CancelQueuedRunInput,
 ) {
-  return yield* dispatch({
-    type: "queued-run.cancel",
-    commandId: yield* allocateCommandId(input),
-    threadId: input.threadId,
-    runId: input.runId,
-  });
+  return yield* resendAfterSocketLoss(
+    dispatch({
+      type: "queued-run.cancel",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      runId: input.runId,
+    }),
+  );
 });
 
 export const retryWorkspacePreparation = Effect.fn("EnvironmentCommands.retryWorkspacePreparation")(
@@ -1295,24 +1304,26 @@ export const editQueuedRun = Effect.fn("EnvironmentCommands.editQueuedRun")(func
     input.edit === undefined
       ? undefined
       : yield* persistAttachments(input.threadId, input.edit.messageId, input.edit.attachments);
-  return yield* dispatch({
-    type: "queued-run.edit",
-    commandId: yield* allocateCommandId(input),
-    threadId: input.threadId,
-    runId: input.runId,
-    text: input.text,
-    ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
-    ...(attachments === undefined ? {} : { attachments }),
-    ...(input.edit?.context && attachments
-      ? {
-          context: remapComposerContextAttachments(
-            input.edit.context,
-            input.edit.attachments,
-            attachments,
-          ),
-        }
-      : {}),
-  });
+  return yield* resendAfterSocketLoss(
+    dispatch({
+      type: "queued-run.edit",
+      commandId: yield* allocateCommandId(input),
+      threadId: input.threadId,
+      runId: input.runId,
+      text: input.text,
+      ...(input.modelSelection ? { modelSelection: input.modelSelection } : {}),
+      ...(attachments === undefined ? {} : { attachments }),
+      ...(input.edit?.context && attachments
+        ? {
+            context: remapComposerContextAttachments(
+              input.edit.context,
+              input.edit.attachments,
+              attachments,
+            ),
+          }
+        : {}),
+    }),
+  );
 });
 
 export type LinkThreadPullRequestInput = Omit<

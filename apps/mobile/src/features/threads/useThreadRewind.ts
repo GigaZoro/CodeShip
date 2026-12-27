@@ -3,7 +3,7 @@ import {
   turnsAfterChangedFiles,
   waitForRevertedMessage,
 } from "@t3tools/client-runtime/state/thread-rewind";
-import { runAtomCommand, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import {
   CommandId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
@@ -55,14 +55,16 @@ export interface ThreadRewindRequest {
 }
 
 /**
- * Rewinds the thread to before the message and puts the message back in the thread's draft.
- * Resolves true once it is there; any failure is shown above the composer and leaves the draft
- * as it was.
+ * Rewinds the thread to before the message and puts the message back in the thread's draft,
+ * however late the rewind lands. Resolves true once it is there, unless `onDelay` gave the
+ * composer back before that. Any failure is shown above the composer and leaves the draft as it
+ * was.
  */
 async function rewindToMessage(input: {
   readonly ref: ScopedThreadRef;
   readonly request: ThreadRewindRequest;
   readonly restoreFiles: boolean;
+  readonly onDelay: () => void;
 }): Promise<boolean> {
   const { ref, request } = input;
   const threadKey = scopedThreadKey(ref.environmentId, ref.threadId);
@@ -99,6 +101,8 @@ async function rewindToMessage(input: {
       ),
     );
   const signal = new AbortController().signal;
+  let rewound = false;
+  let delayed = false;
   const prepared = await Promise.resolve()
     .then(async () => {
       for (const attachment of message.attachments) {
@@ -121,13 +125,14 @@ async function rewindToMessage(input: {
       }
       const checkpoint = findRevertCheckpoint(structure.projection.checkpoints, request.turnCount);
       const commandId = CommandId.make(uuidv4());
-      await waitForRevertedMessage({
+      const unrestored = await waitForRevertedMessage({
         registry: appAtomRegistry,
         threadAtom: environmentThreadDetails.stateAtom(ref),
         turnCount: request.turnCount,
+        messageId: request.messageId,
         requestId: commandId,
-        revert: async () => {
-          const result = await runAtomCommand(
+        revert: () =>
+          runAtomCommand(
             appAtomRegistry,
             threadEnvironment.revertCheckpoint,
             {
@@ -143,18 +148,22 @@ async function rewindToMessage(input: {
               },
             },
             { reportFailure: false },
-          );
-          if (result._tag === "Failure") throw squashAtomCommandFailure(result);
+          ),
+        onDelay: (notice) => {
+          delayed = true;
+          input.onDelay();
+          setThreadComposerError(threadKey, notice);
         },
       });
+      rewound = unrestored !== null;
       return null;
     })
     .catch((error: unknown) =>
       error instanceof Error ? error.message : t("Failed to revert thread state."),
     );
-  if (prepared !== null) {
+  if (prepared !== null || !rewound) {
     await releaseRestored();
-    return fail(prepared);
+    return prepared === null ? false : fail(prepared);
   }
   const { content, unreferencedFiles } = restoredRewindDraftContent({
     message,
@@ -163,6 +172,11 @@ async function rewindToMessage(input: {
   });
   await mergeComposerDraftContent(threadKey, content);
   appendComposerDraftAttachments(threadKey, unreferencedFiles, { appendReference: true });
+  if (delayed) {
+    if (request.retry) return fail(t("Message restored. Press send to retry."));
+    clearThreadComposerError(threadKey);
+    return false;
+  }
   return true;
 }
 
@@ -203,13 +217,16 @@ export function useThreadRewind(input: {
     const ref = input.detailRef;
     if (ref === null) return;
     setRewindingMessageId(request.messageId);
-    void rewindToMessage({ ref, request, restoreFiles }).then(
+    // After a delay the composer is in use again, maybe by a rewind to another message.
+    const releaseComposer = () =>
+      setRewindingMessageId((current) => (current === request.messageId ? null : current));
+    void rewindToMessage({ ref, request, restoreFiles, onDelay: releaseComposer }).then(
       (restored) => {
-        setRewindingMessageId(null);
+        releaseComposer();
         if (restored) input.onRestored(request.retry);
       },
       (error: unknown) => {
-        setRewindingMessageId(null);
+        releaseComposer();
         setThreadComposerError(
           threadKey,
           error instanceof Error ? error.message : t("Failed to revert thread state."),

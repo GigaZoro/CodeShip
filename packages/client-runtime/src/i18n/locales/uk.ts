@@ -17167,6 +17167,8 @@ const catalog: MessageCatalog = {
     "Чат повернеться до стану перед цим повідомленням, а саме повідомлення повернеться в поле повідомлення, щоб ви могли його змінити. Файли можуть залишитися такими, як зараз, або повернутися до стану перед цим повідомленням. Повернення також скасує зміни, які ви внесли в них самі відтоді.",
   "The chat goes back to before this response, and your message is sent again. Your files can stay as they are now, or go back to how they were before this response. Going back also undoes any changes you made to them yourself since then.":
     "Чат повернеться до стану перед цією відповіддю, і ваше повідомлення буде надіслано знову. Файли можуть залишитися такими, як зараз, або повернутися до стану перед цією відповіддю. Повернення також скасує зміни, які ви внесли в них самі відтоді.",
+  "The chat is still going back. Your message returns to the message box when it is done.":
+    "Чат усе ще повертається назад. Коли це завершиться, ваше повідомлення з’явиться в полі повідомлення.",
   "The chat isn't ready to accept input right now.": "Чат зараз не готовий приймати введення.",
   "The chat sat idle while delegates or background commands ran.":
     "Чат простоював, поки працювали делегати чи фонові команди.",
@@ -17680,6 +17682,8 @@ const catalog: MessageCatalog = {
   "The server could not prepare it.": "Сервер не зміг це підготувати.",
   "The server could not prepare triage.": "Сервер не зміг підготувати тріаж.",
   "The server could not start ({reason}).": "Не вдалося запустити сервер ({reason}).",
+  "The server has not answered yet. If the chat goes back, your message returns to the message box.":
+    "Сервер ще не відповів. Якщо чат повернеться назад, ваше повідомлення з’явиться в полі повідомлення.",
   "The server did not report whether this project is at the repository root, so this worktree cannot be reused safely. Update the server or choose another branch.":
     "Сервер не повідомив, чи цей проєкт розташований у корені репозиторію, тому безпечно повторно використати цей worktree неможливо. Оновіть сервер або виберіть іншу гілку.",
   "The server did not return a PDF. Check the connection and try again.":
@@ -18904,7 +18908,6 @@ const catalog: MessageCatalog = {
     "Час очікування оновлення облікових даних середовища вичерпано.",
   "Timed out waiting for authenticated session after bootstrap.":
     "Час очікування автентифікованого сеансу після початкового налаштування вичерпано.",
-  "Timed out waiting for the thread to rewind.": "Час очікування перемотування чату вичерпано.",
   Timeline: "Хронологія",
   "Timeline of runs and helpers, {duration} in total":
     "Хронологія запусків і помічників, разом {duration}",
