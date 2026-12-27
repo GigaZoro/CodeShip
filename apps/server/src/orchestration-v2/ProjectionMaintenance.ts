@@ -1595,7 +1595,6 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
     }
 
     const isUnparsedMemberWarm = (member: UnparsedThreadMember, idleBefore: string): boolean =>
-      member.forceWarm ||
       member.updatedAt >= idleBefore ||
       member.pinnedAt != null ||
       (member.relationshipToParent !== "subagent" &&
@@ -1858,7 +1857,12 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           ),
         );
 
-    // Verifies whether any SQLite-unreadable retained representation of a deleted thread still holds
+    // json_set silently leaves arrays and scalars unchanged. Only objects can be redacted in
+    // SQL. Use the same boundary when finding work and when applying the bounded fallback.
+    const isThreadEventObject = sql`CASE WHEN json_valid(payload_json)
+      THEN json_type(payload_json) = 'object' ELSE 0 END`;
+
+    // Verifies whether any retained representation that needs JavaScript handling still holds
     // unredacted conversation content or failed-outbox metadata.
     const hasUnredactedUnparsedRepresentations = Effect.fnUntraced(function* (
       threadId: string,
@@ -1894,7 +1898,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
             AND stream_id = ${threadId}
             AND event_type IN ('thread.created', 'thread.deleted')
             AND sequence > ${seqCursor}
-            AND NOT json_valid(payload_json)
+            AND NOT ${isThreadEventObject}
           ORDER BY sequence ASC
           LIMIT ${PAGE_SIZE}
         `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
@@ -2048,7 +2052,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                     AND aggregate_kind = 'thread'
                     AND stream_id = thread.thread_id
                     AND event_type IN ('thread.created', 'thread.deleted')
-                    AND CASE WHEN json_valid(payload_json)
+                    AND CASE WHEN ${isThreadEventObject}
                       THEN json_extract(payload_json, '$.title') IS NOT ${DELETED_THREAD_TITLE}
                         OR json_type(payload_json, '$.guestShare') IS NOT NULL
                       ELSE 0 END
@@ -2107,7 +2111,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                   AND aggregate_kind = 'thread'
                   AND stream_id = thread.thread_id
                   AND event_type IN ('thread.created', 'thread.deleted')
-                  AND NOT json_valid(payload_json)
+                  AND NOT ${isThreadEventObject}
               )
               OR EXISTS (
                 SELECT 1 FROM orchestration_v2_effect_outbox AS effect
@@ -2338,7 +2342,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
                 AND aggregate_kind = 'thread'
                 AND stream_id = ${threadId}
                 AND event_type IN ('thread.created', 'thread.deleted')
-                AND json_valid(payload_json)
+                AND ${isThreadEventObject}
             `;
             // The head row only holds the stream's position, so any other head becomes the tombstone.
             // First, so the head never borrows a prompt from an anchor already deleted below.
@@ -2383,7 +2387,7 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
               AND stream_id = ${threadId}
               AND event_type IN ('thread.created', 'thread.deleted')
               AND sequence > ${unparsedEventCursor}
-              AND NOT json_valid(payload_json)
+              AND NOT ${isThreadEventObject}
             ORDER BY sequence ASC
             LIMIT ${PAGE_SIZE}
           `.pipe(NodeSqliteClient.readOnly, NodeSqliteClient.inBackground);
@@ -2752,16 +2756,18 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       `;
       if (row?.cold !== 1) return false;
       const dep = yield* readUnparsedThreadDependencyState();
-      if (dep.hasUnreadableAnyThread || dep.hasUnknownFamilyThread) {
+      const unparsedMembers = dep.membersByRoot.get(rootThreadId);
+      // A creation event proves family membership but cannot establish current activity.
+      if (
+        dep.hasUnreadableAnyThread ||
+        dep.hasUnknownFamilyThread ||
+        unparsedMembers?.some((member) => member.forceWarm)
+      ) {
         const holds = yield* DependencyHolds;
         holds.family++;
         return false;
       }
-      const unparsedMembers = dep.membersByRoot.get(rootThreadId);
-      if (
-        unparsedMembers !== undefined &&
-        unparsedMembers.some((member) => isUnparsedMemberWarm(member, idleBefore))
-      ) {
+      if (unparsedMembers?.some((member) => isUnparsedMemberWarm(member, idleBefore))) {
         return false;
       }
       const refs = yield* resolveReferencedSources(dep);

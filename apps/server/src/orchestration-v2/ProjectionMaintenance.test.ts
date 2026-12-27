@@ -552,6 +552,48 @@ it.effect("purge keeps a recovered thread deleted when only its creation event s
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  { shape: "array", payload: '["private title"]' },
+  { shape: "string", payload: '"private title"' },
+  { shape: "number", payload: "3" },
+  { shape: "boolean", payload: "true" },
+  { shape: "null", payload: "null" },
+  { shape: "truncated", payload: '{"title":"private title' },
+])("a sweep replaces $shape creation and deletion events once", ({ payload }) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const now = yield* DateTime.now;
+    const thread = makeThread(ThreadId.make("thread:damaged-events"), now);
+    yield* writeThread(thread, now);
+    yield* deleteThread(thread, now);
+    yield* maintenance.purgeDeletedThread(thread.id);
+    // Nothing else remains to put this thread back on the sweep's candidate list.
+    yield* sql`
+        UPDATE orchestration_events SET payload_json = ${payload}
+        WHERE stream_id = ${thread.id} AND event_type IN ('thread.created', 'thread.deleted')
+      `;
+    yield* maintenance.pruneEventStore();
+    const events = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_events WHERE stream_id = ${thread.id}
+      `;
+    assert.lengthOf(events, 2);
+    for (const event of events) {
+      assert.notInclude(event.payload_json, "private title");
+      assert.include(JSON.parse(event.payload_json), {
+        title: ProjectionMaintenance.DELETED_THREAD_TITLE,
+        deletedAt: DateTime.formatIso(now),
+      });
+    }
+    // purgedRowCount counts deletions, so it cannot detect redundant updates.
+    yield* sql`
+        CREATE TEMP TRIGGER reject_repeat_purge BEFORE UPDATE OF payload_json ON orchestration_events
+        BEGIN SELECT RAISE(ABORT, 'already redacted'); END
+      `;
+    assert.equal((yield* maintenance.pruneEventStore()).purgedRowCount, 0);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("purge clears unreadable failed requests but retains their worktree markers", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
@@ -591,6 +633,54 @@ it.effect("purge clears unreadable failed requests but retains their worktree ma
   }).pipe(Effect.provide(layerTest)),
 );
 
+function captureMaintenanceWarnings() {
+  const warnings: unknown[] = [];
+  const logger = Logger.make(({ logLevel, message }) => {
+    if (logLevel === "Warn") warnings.push(message);
+  });
+  return { warnings, capture: Logger.layer([logger], { mergeWithExisting: false }) };
+}
+
+const holdWarning = (
+  operation: string,
+  counts: { prompt: number; fork: number; family: number },
+) => ["Skipped cleanup due to unreadable history references", { operation, ...counts }];
+
+it.effect("a damaged sibling recovered from creation blocks cleanup with a family warning", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const now = yield* DateTime.now;
+    const idleBefore = DateTime.add(now, { days: 1 });
+    const root = { ...makeThread(ThreadId.make("thread:hold-root"), now), archivedAt: now };
+    const child = makeThread(ThreadId.make("thread:hold-child"), now);
+    yield* writeThread(root, now);
+    yield* writeThread(
+      {
+        ...child,
+        archivedAt: now,
+        lineage: { rootThreadId: root.id, parentThreadId: root.id, relationshipToParent: "fork" },
+      },
+      now,
+    );
+    assert.equal((yield* maintenance.compactColdThreadHistory({ idleBefore })).threadCount, 2);
+    // Only the root needs work again. The child's immutable family can still be recovered.
+    yield* sql`DELETE FROM orchestration_v2_thread_history_compaction WHERE thread_id = ${root.id}`;
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads SET payload_json = '{private payload'
+      WHERE thread_id = ${child.id}
+    `;
+    const { warnings, capture } = captureMaintenanceWarnings();
+    const result = yield* maintenance
+      .compactColdThreadHistory({ idleBefore })
+      .pipe(Effect.provide(capture));
+    assert.equal(result.threadCount, 0);
+    assert.deepEqual(warnings, [
+      holdWarning("compact cold thread history", { prompt: 0, fork: 0, family: 1 }),
+    ]);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect(
   "an unreadable live dependency warns once per maintenance pass without leaking text",
   () =>
@@ -613,11 +703,7 @@ it.effect(
       UPDATE orchestration_events SET payload_json = '{private payload'
       WHERE stream_id = ${live.id} AND event_type = 'thread.created'
     `;
-      const warnings: string[] = [];
-      const logger = Logger.make(({ logLevel, message }) => {
-        if (logLevel === "Warn") warnings.push(JSON.stringify(message));
-      });
-      const capture = Logger.layer([logger], { mergeWithExisting: false });
+      const { warnings, capture } = captureMaintenanceWarnings();
       for (let pass = 1; pass <= 2; pass++) {
         const result = yield* maintenance.pruneEventStore().pipe(Effect.provide(capture));
         assert.equal(result.purgedRowCount, 0);
@@ -628,13 +714,12 @@ it.effect(
         .compactColdThreadHistory({ idleBefore })
         .pipe(Effect.provide(capture));
       assert.equal(cold.threadCount, 0);
-      assert.lengthOf(warnings, 3);
-      assert.include(warnings[0]!, "fork");
-      assert.include(warnings[2]!, "family");
-      for (const warning of warnings) {
-        assert.include(warning, "unreadable");
-        assert.notInclude(warning, "private payload");
-      }
+      const forkHold = holdWarning("prune event store", { prompt: 0, fork: 1, family: 0 });
+      assert.deepEqual(warnings, [
+        forkHold,
+        forkHold,
+        holdWarning("compact cold thread history", { prompt: 0, fork: 0, family: 3 }),
+      ]);
     }).pipe(Effect.provide(layerTest)),
 );
 
@@ -3826,14 +3911,20 @@ it.effect(
         WHERE thread_id = ${childId}
       `;
 
-      const retained = yield* maintenance.pruneColdThreadToolOutput({ idleBefore });
+      const { warnings, capture } = captureMaintenanceWarnings();
+      const retained = yield* maintenance
+        .pruneColdThreadToolOutput({ idleBefore })
+        .pipe(Effect.provide(capture));
       assert.equal(retained.threadCount, 0);
       assert.equal(retained.itemCount, 0);
-      const compacted = yield* maintenance.compactColdThreadHistory({ idleBefore });
+      const compacted = yield* maintenance
+        .compactColdThreadHistory({ idleBefore })
+        .pipe(Effect.provide(capture));
       assert.equal(compacted.threadCount, 0);
       assert.equal(compacted.deletedEventCount, 0);
+      assert.deepEqual(warnings, []);
 
-      // Even after archiving the deep child, a malformed thread elsewhere still fails closed.
+      // Activity can no longer be verified once only the child's creation event is readable.
       yield* sql`
         UPDATE orchestration_v2_projection_threads
         SET archived_at = ${DateTime.formatIso(oldAt)}, payload_json = '{broken-thread'
@@ -4012,8 +4103,12 @@ it.effect(
           last_sequence = excluded.last_sequence,
           updated_at = excluded.updated_at
       `;
-      const blocked = yield* maintenance.pruneEventStore();
+      const { warnings, capture } = captureMaintenanceWarnings();
+      const blocked = yield* maintenance.pruneEventStore().pipe(Effect.provide(capture));
       assert.equal(blocked.deletedEventCount, 0);
+      assert.deepEqual(warnings, [
+        holdWarning("prune event store", { prompt: 1, fork: 0, family: 0 }),
+      ]);
     }).pipe(Effect.provide(layerTest)),
 );
 
