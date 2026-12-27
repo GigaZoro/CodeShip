@@ -50,6 +50,8 @@ The issue is on the client device's network:
 
 ## Sign-in, account, or link problems
 
+If **Retry T3 Connect** appears, the sign-in service failed to load on this device. A saved machine can still be running and reachable. The desktop or web app waits for a connection and tries one automatic reload before you start using the window. If the button remains, save your work and select it to reload the window yourself.
+
 - **Different account**: Sign in to the same T3 Connect account on both sides (on host: `t3 connect logout && t3 connect`).
 - **T3 Connect disabled on host**: Turn on **Settings → Machines & access → T3 Connect** or run `t3 connect`.
 - **Link not yet applied**: Restart T3.CodeShip on the host (`t3 service restart` or restart desktop app).
