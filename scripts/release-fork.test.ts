@@ -1,4 +1,4 @@
-// @test-input ../.github/workflows/*.yml
+// @test-input ../.github/workflows/release-*.yml
 // @effect-diagnostics nodeBuiltinImport:off - Reads the workflow files as plain text, like GitHub does.
 import * as NodeFS from "node:fs";
 
@@ -50,13 +50,8 @@ const WorkflowJob = Schema.Struct({
 type WorkflowJob = typeof WorkflowJob.Type;
 type Step = (typeof Steps.Type)[number];
 const Workflow = Schema.Struct({
-  name: Schema.optional(Schema.String),
   on: Schema.optional(
     Schema.Struct({
-      push: Schema.optional(
-        Schema.NullOr(Schema.Struct({ branches: Schema.optional(Schema.Array(Schema.String)) })),
-      ),
-      workflow_run: Schema.optional(Schema.Struct({ workflows: Schema.Array(Schema.String) })),
       workflow_dispatch: Schema.optional(
         Schema.NullOr(
           Schema.Struct({
@@ -90,8 +85,6 @@ const runnersOf = (job: WorkflowJob) =>
     (runner) => typeof runner === "string",
   );
 const isMacosRunner = (runner: string) => runner.includes("macos") || runner.includes("xcode");
-// Upstream's workflows ask for its Blacksmith Macs, which the fork does not have.
-const isHostedMac = (runner: string) => isMacosRunner(runner) && !runner.startsWith("blacksmith-");
 
 function jobsNeededBy(jobs: Readonly<Record<string, WorkflowJob>>, name: string) {
   const needed = new Set<string>();
@@ -343,21 +336,6 @@ describe("fork release", () => {
       expect(listing).toContain('--branch "$DEFAULT_BRANCH"');
     }
     expect(retry).toContain("activity?ref=refs/heads/$DEFAULT_BRANCH");
-  });
-
-  it("restarts every push run on main that can end without a hosted Mac", () => {
-    const needMac = NodeFS.readdirSync(new URL("../.github/workflows/", import.meta.url))
-      .filter((file) => file.endsWith(".yml"))
-      .map(readWorkflow)
-      .filter(({ on }) => on?.push?.branches?.includes("main"))
-      .filter(({ jobs }) => Object.values(jobs).flatMap(runnersOf).some(isHostedMac))
-      .map(({ name }) => name);
-    expect(needMac).toContain("Cache fork Codex for macOS");
-
-    const { on, jobs } = readWorkflow("release-fork-retry.yml");
-    expect(on!.workflow_run!.workflows).toEqual(expect.arrayContaining(needMac));
-    // A name in the job's own condition would leave a watched workflow without its restart.
-    expect(jobs.retry!.if).not.toContain("workflow_run.name");
   });
 
   it("sends every GitHub request of a release through the script that repeats it", () => {

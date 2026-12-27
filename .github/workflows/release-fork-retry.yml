@@ -23,7 +23,7 @@ name: Release (fork) retry
 
 on:
   workflow_run:
-    # The only list of watched workflows; scripts/release-fork.test.ts keeps it complete.
+    # The only list of watched workflows; scripts/release-fork-retry.test.ts keeps it complete.
     workflows: [Release (fork), Cache fork Codex for macOS]
     types: [completed]
   schedule:
