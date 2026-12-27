@@ -66,6 +66,7 @@ const makeScope = (
 });
 
 interface ThreadFixture {
+  readonly runtimeMode?: OrchestrationV2ThreadProjection["thread"]["runtimeMode"];
   readonly branch?: string | null;
   readonly worktreePath?: string | null;
   readonly archivedAt?: string | null;
@@ -101,6 +102,8 @@ const project: Project = {
 
 interface HarnessOptions {
   readonly git?: Partial<GitWorkflowService.GitWorkflowService["Service"]>;
+  readonly taskFolders?: Partial<TaskFolders.TaskFolders["Service"]>;
+  readonly vcsStatusBroadcaster?: Partial<VcsStatusBroadcaster.VcsStatusBroadcaster["Service"]>;
   readonly thread?: ThreadFixture | null;
   readonly threadReadError?: "projection" | "dispatch";
   readonly capabilities?: ReadonlySet<McpInvocationContext.McpCapability>;
@@ -330,9 +333,11 @@ const makeHarness = (options: HarnessOptions = {}) => {
         Layer.mock(TaskFolders.TaskFolders)({
           plan: () => Effect.succeed(null),
           find: () => Effect.succeed(null),
+          ...options.taskFolders,
         }),
         Layer.mock(VcsStatusBroadcaster.VcsStatusBroadcaster)({
           refreshStatus,
+          ...options.vcsStatusBroadcaster,
         } satisfies Partial<VcsStatusBroadcaster.VcsStatusBroadcaster["Service"]>),
         NodeServices.layer,
         NodeCrypto.layer,
@@ -703,9 +708,197 @@ describe("t3_worktree_handoff", () => {
       expect(harness.dispatch).toHaveBeenCalled();
     });
   });
+
+  const createHookPolicyRecorder = () => {
+    const observed: Array<{
+      readonly op: string;
+      readonly policy: GitVcsDriver.RepositoryHooksPolicy;
+    }> = [];
+    const recordPolicy = (op: string) =>
+      Effect.gen(function* () {
+        const policy = yield* GitVcsDriver.RepositoryHooks;
+        observed.push({ op, policy });
+      });
+    return { observed, recordPolicy };
+  };
+
+  it.effect(
+    "disables repository hooks on fetch, create, and rollback when the thread is below Full access",
+    () => {
+      const { observed, recordPolicy } = createHookPolicyRecorder();
+      const harness = makeHarness({
+        thread: { runtimeMode: "approval-required" },
+        dispatchFails: true,
+        git: {
+          fetchWorktreeBaseCommit: () =>
+            recordPolicy("fetch").pipe(
+              Effect.as({ commitSha: "abc123", remoteRefName: "origin/dev" }),
+            ),
+          createWorktree: (input) =>
+            recordPolicy("create").pipe(
+              Effect.as({
+                worktree: {
+                  path: input.path ?? `/worktrees/project/${input.newRefName}`,
+                  refName: input.newRefName ?? "detached",
+                },
+              }),
+            ),
+          removeWorktree: () => recordPolicy("remove"),
+          deleteLocalBranch: () => recordPolicy("deleteBranch"),
+        },
+      });
+      return Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          runHandoff(harness, { branch: "feature/no-hooks", startFromOrigin: true }),
+        );
+        expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
+        expect(observed).toEqual([
+          { op: "fetch", policy: { _tag: "none" } },
+          { op: "create", policy: { _tag: "none" } },
+          { op: "remove", policy: { _tag: "none" } },
+          { op: "deleteBranch", policy: { _tag: "none" } },
+        ]);
+      });
+    },
+  );
+
+  it.effect(
+    "allows repository hooks on fetch, create, and post-handoff status refresh when the thread has Full access",
+    () => {
+      const { observed, recordPolicy } = createHookPolicyRecorder();
+      return Effect.gen(function* () {
+        const refreshed = yield* Deferred.make<GitVcsDriver.RepositoryHooksPolicy>();
+        const harness = makeHarness({
+          thread: { runtimeMode: "full-access" },
+          git: {
+            fetchWorktreeBaseCommit: () =>
+              recordPolicy("fetch").pipe(
+                Effect.as({ commitSha: "abc123", remoteRefName: "origin/dev" }),
+              ),
+            createWorktree: (input) =>
+              recordPolicy("create").pipe(
+                Effect.as({
+                  worktree: {
+                    path: input.path ?? `/worktrees/project/${input.newRefName}`,
+                    refName: input.newRefName ?? "detached",
+                  },
+                }),
+              ),
+          },
+          vcsStatusBroadcaster: {
+            refreshStatus: () =>
+              Effect.gen(function* () {
+                const policy = yield* GitVcsDriver.RepositoryHooks;
+                yield* Deferred.succeed(refreshed, policy);
+                return {} as never;
+              }),
+          },
+        });
+        yield* runHandoff(harness, { branch: "feature/with-hooks", startFromOrigin: true });
+        const refreshPolicy = yield* Deferred.await(refreshed);
+        expect(observed).toEqual([
+          { op: "fetch", policy: { _tag: "all" } },
+          { op: "create", policy: { _tag: "all" } },
+        ]);
+        expect(refreshPolicy).toEqual({ _tag: "all" });
+      });
+    },
+  );
+
+  it.effect(
+    "disables repository hooks on post-handoff status refresh when a handoff succeeds below Full access",
+    () =>
+      Effect.gen(function* () {
+        const refreshed = yield* Deferred.make<GitVcsDriver.RepositoryHooksPolicy>();
+        const harness = makeHarness({
+          thread: { runtimeMode: "approval-required" },
+          vcsStatusBroadcaster: {
+            refreshStatus: () =>
+              Effect.gen(function* () {
+                const policy = yield* GitVcsDriver.RepositoryHooks;
+                yield* Deferred.succeed(refreshed, policy);
+                return {} as never;
+              }),
+          },
+        });
+        yield* runHandoff(harness, { branch: "feature/refresh-no-hooks" });
+        expect(yield* Deferred.await(refreshed)).toEqual({ _tag: "none" });
+      }),
+  );
+
+  it.effect(
+    "disables repository hooks across task-folder plan, create, and rollback below Full access",
+    () => {
+      const { observed, recordPolicy } = createHookPolicyRecorder();
+      const fakePlan = { projectIsRepository: false } as unknown as TaskFolders.TaskFolderPlan;
+      const harness = makeHarness({
+        thread: { runtimeMode: "approval-required" },
+        dispatchFails: true,
+        taskFolders: {
+          plan: () => recordPolicy("plan").pipe(Effect.as(fakePlan)),
+          create: () =>
+            recordPolicy("taskFolderCreate").pipe(
+              Effect.as({
+                taskFolder: {
+                  root: "/task-folders/no-hooks",
+                  projectPath: "/task-folders/no-hooks/project",
+                },
+                branch: "feature/task-folder-no-hooks",
+                laidOutByProject: false,
+                repositoriesStartedFromOrigin: false,
+              } as never),
+            ),
+          remove: () => recordPolicy("taskFolderRemove").pipe(Effect.as({} as never)),
+        },
+      });
+      return Effect.gen(function* () {
+        const exit = yield* Effect.exit(
+          runHandoff(harness, { branch: "feature/task-folder-no-hooks" }),
+        );
+        expectTypedFailure(exit, { _tag: "WorktreeMcpFailure", code: "operation_failed" });
+        expect(observed).toEqual([
+          { op: "plan", policy: { _tag: "none" } },
+          { op: "taskFolderCreate", policy: { _tag: "none" } },
+          { op: "taskFolderRemove", policy: { _tag: "none" } },
+        ]);
+      });
+    },
+  );
 });
 
 describe("t3_worktree_status", () => {
+  it.effect(
+    "disables repository hooks during status unmergedWork below Full access and allows them at Full access",
+    () => {
+      const observed: Array<GitVcsDriver.RepositoryHooksPolicy> = [];
+      const unmergedWork = () =>
+        Effect.gen(function* () {
+          observed.push(yield* GitVcsDriver.RepositoryHooks);
+          return { refName: "feature/existing", changedFileCount: 0, unmergedCommitCount: 1 };
+        });
+      const restricted = makeHarness({
+        thread: {
+          runtimeMode: "approval-required",
+          worktreePath: "/worktrees/project/existing",
+          branch: "feature/existing",
+        },
+        git: { unmergedWork },
+      });
+      const fullAccess = makeHarness({
+        thread: {
+          runtimeMode: "full-access",
+          worktreePath: "/worktrees/project/existing",
+          branch: "feature/existing",
+        },
+        git: { unmergedWork },
+      });
+      return Effect.gen(function* () {
+        yield* runStatus(restricted);
+        yield* runStatus(fullAccess);
+        expect(observed).toEqual([{ _tag: "none" }, { _tag: "all" }]);
+      });
+    },
+  );
   it.effect("reports an attached thread's worktree, branch and work not yet on main", () => {
     const unmergedWork = vi.fn((_: { readonly cwd: string }) =>
       Effect.succeed({ refName: "feature/existing", changedFileCount: 1, unmergedCommitCount: 24 }),
