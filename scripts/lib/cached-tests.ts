@@ -40,6 +40,7 @@ export const darwinNativeProcessTests = [
   "apps/server/src/commandRunner/CommandRunner.test.ts",
   "apps/server/src/git/GitManager.test.ts",
   "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts",
+  "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts",
   "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts",
   "apps/server/src/preview/PortScanner.test.ts",
   "apps/server/src/process/WorkerProcessSpawner.test.ts",
