@@ -285,16 +285,6 @@ const makeDebuggee = (
     emit,
     /** Each answer to a dialog that Chromium received. */
     dialogAnswers,
-    startNavigation: (
-      url: string,
-      details: { isMainFrame?: boolean; isSameDocument?: boolean } = {},
-    ) =>
-      webContents.emit("did-start-navigation", {
-        url,
-        isMainFrame: true,
-        isSameDocument: false,
-        ...details,
-      }),
     navigate: () => webContents.emit("did-navigate"),
     domReady: () => webContents.emit("dom-ready"),
     destroy: () => {
@@ -2185,10 +2175,10 @@ describe("DesktopBrowserHost", () => {
 
       // The press left the page, which never answers it; the page it opened follows from it.
       debuggee.navigate();
-      later(1_000);
+      later(60_000);
       expect(host.agentLedPage(source)).toBe(true);
       expect(host.personLedPage(source)).toBe(false);
-      later(60_000);
+      host.windowInput(source);
       expect(host.agentLedPage(source)).toBe(false);
       expect(host.personLedPage(source)).toBe(true);
     }).pipe(Effect.scoped),
@@ -2279,29 +2269,21 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect(
-    "returns the file requests of a person's page to them as others' last act expires",
-    () =>
+  it.effect.each(["agent", "viewer"] as const)(
+    "keeps the file requests of a person's page from them since the %s used it, until they do",
+    (user) =>
       Effect.gen(function* () {
-        const { host, asks, later } = yield* uploadPage("person");
+        const { host, source, asks, later } = yield* uploadPage("person");
         expect(asks()).toBe("person");
 
-        yield* agentStep(host, true);
-        expect(asks()).toBe("server");
+        yield* user === "agent"
+          ? agentActs(host)
+          : host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
         yield* later(60_000);
         expect(asks()).toBe("server");
-        yield* agentStep(host, false);
-        yield* later(3_000);
-        yield* agentActs(host);
-        yield* later(5_000);
-        expect(asks()).toBe("server");
-        yield* later(1);
-        expect(asks()).toBe("person");
 
-        yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
-        yield* later(5_000);
-        expect(asks()).toBe("server");
-        yield* later(1);
+        host.windowInput(source);
+        yield* later(60_000);
         expect(asks()).toBe("person");
       }).pipe(Effect.scoped),
   );
@@ -2309,7 +2291,7 @@ describe("DesktopBrowserHost", () => {
   it.effect("holds relayed input until the page heard where its file requests go", () =>
     Effect.gen(function* () {
       let slow = false;
-      const { host, debuggee, source, asks, later } = yield* uploadPage("person", {
+      const { host, debuggee, source, asks } = yield* uploadPage("person", {
         holdFileRequests: () => slow,
       });
       slow = true;
@@ -2323,7 +2305,7 @@ describe("DesktopBrowserHost", () => {
 
       // The next press waits its turn while the person takes the page over.
       yield* command(host, 2, "Input.dispatchMouseEvent");
-      yield* later(6_000);
+      yield* settle;
       host.windowInput(source);
       expect(asks()).toBe("person");
       debuggee.release();
@@ -2332,7 +2314,6 @@ describe("DesktopBrowserHost", () => {
       expect(debuggee.sent).toEqual([1]);
 
       // They act again before the page heard of the last change.
-      yield* later(6_000);
       host.windowInput(source);
       expect(asks()).toBe("person");
       debuggee.settleFileRequests();
@@ -2346,7 +2327,7 @@ describe("DesktopBrowserHost", () => {
       yield* settle;
 
       // Input of a server that left meanwhile has nobody to answer to.
-      yield* later(11_000);
+      host.windowInput(source);
       expect(asks()).toBe("person");
       debuggee.settleFileRequests();
       yield* settle;
@@ -2426,9 +2407,9 @@ describe("DesktopBrowserHost", () => {
       yield* agentStep(host, true);
       yield* overflowRelay(debuggee);
       // The page can still ask for the file that the agent's last click leads to.
-      yield* later(5_000);
+      yield* later(60_000);
       expect(asks()).toBe("server");
-      yield* later(1);
+      host.windowInput(source);
       expect(asks()).toBe("person");
 
       // Nothing reaches the page over the old connection, and a new one goes on from there.
@@ -2437,7 +2418,6 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       yield* agentStep(host, true);
       expect(asks()).toBe("server");
-      yield* later(1);
       host.windowInput(source);
       expect(asks()).toBe("person");
     }).pipe(Effect.scoped),
@@ -2454,12 +2434,12 @@ describe("DesktopBrowserHost", () => {
       expect(host.agentLedPage(source)).toBe(true);
       expect(asks()).toBe("server");
 
-      // What the page it led to does follows from it, and only that.
+      // What the page it led to does follows from it, but a press that page tells of does not.
       debuggee.navigate();
-      yield* later(5_000);
+      yield* later(60_000);
       expect(host.agentLedPage(source)).toBe(true);
       expect(asks()).toBe("server");
-      yield* later(1);
+      host.pageInput(source);
       expect(host.agentLedPage(source)).toBe(false);
       expect(host.personLedPage(source)).toBe(true);
       expect(asks()).toBe("person");
@@ -2468,7 +2448,7 @@ describe("DesktopBrowserHost", () => {
 
   it.effect("tells a frame nothing once the page's lost server let go of it", () =>
     Effect.gen(function* () {
-      const { host, debuggee, asks, openFrame, later } = yield* uploadPage("person");
+      const { host, debuggee, source, asks, openFrame } = yield* uploadPage("person");
       yield* attachToPage(host);
       yield* openFrame("FRAME");
       yield* agentStep(host, true);
@@ -2477,7 +2457,8 @@ describe("DesktopBrowserHost", () => {
       debuggee.emit("Target.detachedFromTarget", { sessionId: "FRAME" });
       const told = () => debuggee.fileRequests.filter(([session]) => session === "FRAME");
       const before = told().length;
-      yield* later(5_001);
+      host.windowInput(source);
+      yield* settle;
       expect(asks()).toBe("person");
       expect(told()).toHaveLength(before);
     }).pipe(Effect.scoped),
@@ -2495,12 +2476,10 @@ describe("DesktopBrowserHost", () => {
 
       // A debugger that is gone is told nothing, though its page goes to the person.
       host.attach(key, debuggee.tab);
-      yield* later(1);
       yield* agentStep(host, true);
       expect(asks()).toBe("server");
       const told = debuggee.fileRequests.length;
       host.detach(key);
-      yield* later(6_000);
       host.windowInput(source);
       expect(host.personLedPage(source)).toBe(true);
       expect(debuggee.fileRequests).toHaveLength(told);
@@ -2546,8 +2525,9 @@ describe("DesktopBrowserHost", () => {
       yield* settle;
       expect(debuggee.sent).toEqual([1]);
 
-      // The press that never left the queue makes nobody the page's leader.
+      // The press that never left the queue cannot be the one that the page tells of.
       yield* later(60_000);
+      host.pageInput(source);
       expect(host.agentLedPage(source)).toBe(false);
       expect(host.personLedPage(source)).toBe(true);
       yield* command(host, 3, "Input.dispatchMouseEvent");
@@ -2609,7 +2589,6 @@ describe("DesktopBrowserHost", () => {
 
         yield* later(1_000);
         yield* agentStep(host, true);
-        debuggee.startNavigation("https://example.com/agents");
         yield* later(1_000);
         if (ending === "new page") debuggee.navigate();
         else debuggee.release();
@@ -2655,14 +2634,9 @@ describe("DesktopBrowserHost", () => {
       host.personActed(source);
       yield* later(1_000);
       yield* agentActs(host);
-      // The press they took over from holds their page for the agent no longer.
-      yield* later(5_001);
-      expect(host.agentLedPage(source)).toBe(false);
-      expect(host.personLedPage(source)).toBe(true);
 
       // The page tells of the press only as it answers it, once the agent leads again.
-      yield* agentStep(host, true);
-      yield* later(1_000);
+      yield* later(60_000);
       debuggee.release();
       yield* settle;
       host.pageInput(source);
@@ -2952,7 +2926,7 @@ describe("DesktopBrowserHost", () => {
       }).pipe(Effect.scoped),
   );
 
-  it.effect("credits the agent with a person's page for as long as its step runs", () =>
+  it.effect("credits the agent with a person's page until someone else uses it", () =>
     Effect.gen(function* () {
       const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
       yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
@@ -2968,10 +2942,8 @@ describe("DesktopBrowserHost", () => {
       later(60_000);
       expect(agents()).toEqual([true, true]);
       yield* agentStep(host, false);
-      later(1_000);
-      expect(agents()).toEqual([true, true]);
       later(60_000);
-      expect(agents()).toEqual([false, false]);
+      expect(agents()).toEqual([true, true]);
 
       // A script gives the page no input, so a press while one runs is the person's.
       yield* agentStep(host, true);
@@ -2981,12 +2953,11 @@ describe("DesktopBrowserHost", () => {
       yield* agentStep(host, false);
       expect(agents()).toEqual([false, false]);
 
-      // A server that goes never says that its step ended.
-      later(1_000);
+      // What the agent started goes on without its server.
       yield* agentStep(host, true);
       yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
       later(60_000);
-      expect(agents()).toEqual([false, false]);
+      expect(agents()).toEqual([true, true]);
     }).pipe(Effect.scoped),
   );
 
@@ -3044,32 +3015,75 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect("tells a relayed thumb button from the person's once, until the page answers it", () =>
-    Effect.gen(function* () {
-      const host = yield* makeDrawnHost;
-      const debuggee = makeDebuggee();
-      const source = debuggee.tab.webContents;
-      host.attach(key, debuggee.tab);
-      const thumb = (type: string) =>
-        sendInput(host, "Input.dispatchMouseEvent", { type, button: "back" });
-      const answered = Effect.andThen(
-        Effect.sync(() => debuggee.release()),
-        settle,
-      );
-      expect(host.takeRelayedButton(source, "back")).toBe(false);
+  it.effect(
+    "tells a relayed press or release from the person's once, until the page answers it",
+    () =>
+      Effect.gen(function* () {
+        const host = yield* makeDrawnHost;
+        const debuggee = makeDebuggee();
+        const source = debuggee.tab.webContents;
+        host.attach(key, debuggee.tab);
+        const mouse = (params: Record<string, unknown>) =>
+          sendInput(host, "Input.dispatchMouseEvent", params);
+        const touch = (...fingers: ReadonlyArray<number>) =>
+          sendInput(host, "Input.dispatchTouchEvent", {
+            type: "touchStart",
+            touchPoints: fingers.map((x) => ({ x, y: 1 })),
+          });
+        const answered = Effect.andThen(
+          Effect.sync(() => debuggee.release()),
+          settle,
+        );
+        const relayed = (type: DesktopBrowserHost.HeardInput["type"], button?: string) =>
+          host.takeRelayedInput(source, { type, button });
+        expect(relayed("mouseDown", "back")).toBe(false);
 
-      yield* thumb("mousePressed");
-      expect(host.takeRelayedButton(source, "back")).toBe(false);
-      yield* answered;
-      yield* thumb("mouseReleased");
-      expect(host.takeRelayedButton(source, "forward")).toBe(false);
-      expect(host.takeRelayedButton(source, "back")).toBe(true);
-      // The person goes back too, while the page is still busy with the agent's button.
-      expect(host.takeRelayedButton(source, "back")).toBe(false);
-      yield* answered;
-      yield* thumb("mouseReleased");
-      yield* answered;
-      expect(host.takeRelayedButton(source, "back")).toBe(false);
+        yield* mouse({ type: "mousePressed", button: "back" });
+        expect(relayed("mouseUp", "back")).toBe(false);
+        expect(relayed("mouseDown", "left")).toBe(false);
+        expect(relayed("mouseDown", "back")).toBe(true);
+        // The person presses it too, while the page is still busy with the agent's press.
+        expect(relayed("mouseDown", "back")).toBe(false);
+        yield* answered;
+        yield* mouse({ type: "mouseReleased", button: "back" });
+        expect(relayed("mouseDown", "back")).toBe(false);
+        expect(relayed("mouseUp", "back")).toBe(true);
+        yield* answered;
+        yield* mouse({ type: "mousePressed", button: "left" });
+        yield* answered;
+        expect(relayed("mouseDown", "left")).toBe(false);
+
+        // Chromium takes a press that names no button for one of none.
+        yield* mouse({ type: "mousePressed" });
+        expect(relayed("mouseDown", "none")).toBe(true);
+        yield* answered;
+
+        // The window hears of each finger.
+        yield* touch(1, 2);
+        expect([1, 2, 3].map(() => relayed("touchStart"))).toEqual([true, true, false]);
+        yield* answered;
+        yield* touch(1);
+        yield* answered;
+        expect(relayed("touchStart")).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("hands a page to the person who presses in it right after the agent did", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, asks } = yield* uploadPage("person");
+      yield* command(host, 1, "Input.dispatchMouseEvent");
+      yield* settle;
+      expect(debuggee.sent).toEqual([1]);
+      expect(host.agentLedPage(source)).toBe(true);
+
+      host.windowInput(source);
+      expect(host.personLedPage(source)).toBe(true);
+      expect(asks()).toBe("person");
+      // The page answers the agent's press only now, which changes nothing.
+      debuggee.release();
+      yield* settle;
+      expect(host.personLedPage(source)).toBe(true);
+      expect(asks()).toBe("person");
     }).pipe(Effect.scoped),
   );
 
@@ -3140,11 +3154,8 @@ describe("DesktopBrowserHost", () => {
       host.personActed(source);
       expect(answered).toEqual([]);
 
-      // The person presses in the page the dialog holds, but the agent's own press shows nothing.
+      // The person presses in the page that the dialog holds.
       const pressed = yield* open;
-      host.windowInput(source);
-      expect(pressed).toEqual([]);
-      now.mockReturnValue(performance.now() + 60_000);
       host.windowInput(source);
       expect(pressed).toEqual(["shown"]);
       debuggee.emit("Page.javascriptDialogClosed", { result: true });
@@ -3300,9 +3311,8 @@ describe("DesktopBrowserHost", () => {
       const agents = () => [host.agentLedPage(source), !host.personLedPage(source)];
       yield* agentStep(host, true);
       const agent = yield* open;
-      yield* agentStep(host, false);
-      later(60_000);
-      expect(agents()).toEqual([false, false]);
+      yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+      expect(host.agentLedPage(source)).toBe(false);
       expect(yield* answer({ dialogId: agent.id, viewer: false })).toBeUndefined();
       expect(agents()).toEqual([true, true]);
 
@@ -3440,134 +3450,59 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
-  it.effect(
-    "credits the agent with what its navigation brings, however late, and nothing else",
-    () =>
+  it.effect.each(["agent", "person"] as const)(
+    "tells of a new page of the agent's in the %s's tab, however late it comes, and not of others",
+    (opener) =>
       Effect.gen(function* () {
-        const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
-        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-        const host = yield* makeDrawnHost;
-        const debuggee = makeDebuggee();
-        const source = debuggee.tab.webContents;
-        const later = (ms: number) => now.mockReturnValue(performance.now() + ms);
-        const agents = () => [host.agentLedPage(source), !host.personLedPage(source)];
-        host.claimGuest(source, "person");
-        host.attach(key, debuggee.tab);
-        const SLOW = "https://example.com/slow";
-        /** A download begins that these addresses led to. */
-        const download = (...urls: ReadonlyArray<string>) =>
-          host.downloadBegan(source, { getURLChain: () => urls } as Electron.DownloadItem);
-        /** The agent's step ends long before the server answers what it navigated to. */
-        const navigate = (details?: { isMainFrame?: boolean; isSameDocument?: boolean }) =>
-          Effect.gen(function* () {
-            yield* agentStep(host, true);
-            debuggee.startNavigation(SLOW, details);
-            yield* agentStep(host, false);
-            later(60_000);
-          });
-
-        const newPages: Array<boolean> = [];
+        const { host, debuggee, source, later } = yield* uploadPage(opener);
+        const acts: Array<string> = [];
         yield* host.acts.pipe(
-          Stream.runForEach(({ newPage }) => Effect.sync(() => void newPages.push(newPage))),
+          Stream.runForEach(({ by, newPage }) =>
+            Effect.sync(() => void acts.push(newPage ? `${by}'s new page` : by)),
+          ),
           Effect.forkScoped,
         );
         yield* settle;
-        const arrivals = [
-          { arrive: () => download(SLOW, "https://cdn.example.com/file"), newPage: false },
-          { arrive: debuggee.navigate, newPage: true },
-        ];
-        for (const { arrive, newPage } of arrivals) {
-          yield* navigate();
-          // A server can answer with neither, and a frame that loads forever then hides the end.
-          expect(agents()).toEqual([false, false]);
-          // DevTools can take the debugger while it waits.
-          host.detach(key);
-          arrive();
-          yield* settle;
-          // The person can still listen to a page that a download left there.
-          expect(newPages.at(-1)).toBe(newPage);
-          later(1_000);
-          expect(agents()).toEqual([true, true]);
-          host.attach(key, debuggee.tab);
-          later(60_000);
-          expect(agents()).toEqual([false, false]);
-          // It arrived, so the next of that address is not the agent's.
-          arrive();
-          expect(agents()).toEqual([false, false]);
-        }
-
-        yield* navigate();
-        download("https://example.com/other");
-        expect(agents()).toEqual([false, false]);
-
-        // Neither a frame's address nor one within the document brings the page anything.
-        for (const details of [{ isMainFrame: false }, { isSameDocument: true }]) {
-          debuggee.navigate();
-          later(60_000);
-          yield* navigate(details);
-          download(SLOW);
-          expect(agents()).toEqual([false, false]);
-        }
-
-        // A navigation of the person's replaces it, as does the person who acts in the page.
-        yield* navigate();
-        debuggee.startNavigation(SLOW);
+        yield* agentActs(host);
+        yield* later(60_000);
+        acts.length = 0;
+        // DevTools can take the debugger while the page is on its way.
+        host.detach(key);
         debuggee.navigate();
-        expect(agents()).toEqual([false, false]);
-        yield* navigate();
+        yield* settle;
+        expect(acts).toEqual(["agent's new page"]);
+        expect(host.agentLedPage(source)).toBe(true);
+
         host.personActed(source);
-        later(1_000);
-        download(SLOW);
-        expect(agents()).toEqual([false, false]);
+        debuggee.navigate();
+        yield* settle;
+        expect(acts).toEqual(["agent's new page", "person"]);
+        expect(host.personLedPage(source)).toBe(true);
       }).pipe(Effect.scoped),
   );
 
-  it.effect("ends the agent's step when the page's debugger goes", () =>
-    Effect.gen(function* () {
-      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
-      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-      const host = yield* makeDrawnHost;
-      const debuggee = makeDebuggee();
-      const source = debuggee.tab.webContents;
-      const agents = () => [host.agentLedPage(source), !host.personLedPage(source)];
-      host.claimGuest(source, "person");
-      host.attach(key, debuggee.tab);
-      yield* agentStep(host, true);
-      host.detach(key);
-      // Its end finds no tab to tell.
-      yield* agentStep(host, false);
-      now.mockReturnValue(1_001_000);
-      expect(agents()).toEqual([true, true]);
-      now.mockReturnValue(1_060_000);
-      expect(agents()).toEqual([false, false]);
-      host.attach(key, debuggee.tab);
-      expect(agents()).toEqual([false, false]);
-    }).pipe(Effect.scoped),
-  );
+  it.effect.each(["agent", "person"] as const)(
+    "remembers who used the %s's guest while its debugger is away",
+    (opener) =>
+      Effect.gen(function* () {
+        const { host, debuggee, source, later } = yield* uploadPage(opener);
+        yield* agentStep(host, true);
 
-  it.effect("remembers who acted in a guest while its debugger is away", () =>
-    Effect.gen(function* () {
-      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
-      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-      const host = yield* makeDrawnHost;
-      const debuggee = makeDebuggee();
-      const source = debuggee.tab.webContents;
-      host.claimGuest(source, "agent");
-      host.attach(key, debuggee.tab);
-      yield* agentActs(host);
-      now.mockReturnValue(1_060_000);
+        // DevTools takes the debugger, so the step's end finds no tab, and the person presses in the
+        // page meanwhile.
+        host.detach(key);
+        yield* agentStep(host, false);
+        yield* later(60_000);
+        expect(host.agentLedPage(source)).toBe(true);
+        expect(host.personLedPage(source)).toBe(false);
+        host.pageInput(source);
+        expect(host.personLedPage(source)).toBe(true);
 
-      // DevTools takes the debugger, and the person presses in the page meanwhile.
-      host.detach(key);
-      expect(host.personLedPage(source)).toBe(false);
-      host.pageInput(source);
-      expect(host.personLedPage(source)).toBe(true);
-
-      host.attach(key, debuggee.tab);
-      expect(host.personLedPage(source)).toBe(true);
-      yield* agentActs(host);
-      expect(host.personLedPage(source)).toBe(false);
-    }).pipe(Effect.scoped),
+        host.attach(key, debuggee.tab);
+        expect(host.personLedPage(source)).toBe(true);
+        yield* agentActs(host);
+        expect(host.personLedPage(source)).toBe(false);
+      }).pipe(Effect.scoped),
   );
 
   it.effect("credits the agent with what its own tab does until a person acts there", () =>

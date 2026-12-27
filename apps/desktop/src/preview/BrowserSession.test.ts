@@ -682,6 +682,63 @@ describe("BrowserSession", () => {
     );
   });
 
+  it.effect("asks nothing in a person's tab the agent used last, however long ago", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const browserSessions = yield* BrowserSession.BrowserSession;
+      const host = yield* DesktopBrowserHost.DesktopBrowserHost;
+      const partition = yield* browserSessions.getPartition("scope-a");
+      yield* browserSessions.getSession("scope-a");
+      const browserSession = sessions.get(partition);
+      const requestHandler = browserSession?.setPermissionRequestHandler.mock.calls[0]?.[0];
+      assert.isFunction(requestHandler);
+      const guest = Object.assign(makeGuest(browserSession), { isLoadingMainFrame: () => false });
+      const page = guest as unknown as Electron.WebContents;
+      const guestDebugger = Object.assign(new NodeEvents.EventEmitter(), { sendCommand: vi.fn() });
+      const key = { threadId: "thread-1", tabId: "tab-1" };
+      host.claimGuest(page, "person", key);
+      host.attach(key, {
+        webContents: page,
+        debugger: guestDebugger as unknown as Electron.Debugger,
+      });
+      const url = "https://localhost:18443/";
+      const ask = (permission: string, details: object) =>
+        Effect.callback<boolean>((resume) => {
+          requestHandler(page, permission, (granted: boolean) => resume(Effect.succeed(granted)), {
+            requestingUrl: "https://page.test/",
+            isMainFrame: true,
+            ...details,
+          });
+        });
+      const answers = Effect.all({
+        certificate: Effect.suspend(() => certificateError(browserSession, { url, guest }).trusted),
+        location: ask("geolocation", {}),
+        app: ask("openExternal", { externalURL: "slack://open?team=T1" }),
+      });
+      showMessageBox.mockReset();
+      showMessageBox.mockImplementation((options) =>
+        options.buttons?.some((label) => label.startsWith("Trust"))
+          ? trustCertificateButton(options)
+          : 0,
+      );
+
+      host.personActed(page);
+      for (const active of [true, false]) {
+        yield* host.handleCommandLine(JSON.stringify({ type: "agentStep", ...key, active }));
+      }
+      now.mockReturnValue(1_060_000);
+      const no = { certificate: false, location: false, app: false };
+      assert.deepStrictEqual(yield* answers, no);
+      assert.strictEqual(showMessageBox.mock.calls.length, 0);
+
+      host.personActed(page);
+      const yes = { certificate: true, location: true, app: true };
+      assert.deepStrictEqual(yield* answers, yes);
+      assert.strictEqual(showMessageBox.mock.calls.length, 3);
+    }).pipe(Effect.provide(layer), Effect.scoped),
+  );
+
   it.effect("names both devices when macOS blocks both", () =>
     Effect.gen(function* () {
       const browserSessions = yield* BrowserSession.BrowserSession;

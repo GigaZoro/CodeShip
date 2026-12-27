@@ -1594,17 +1594,19 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
     // preload does not. So does `beforeInput` of keys.
     // Chromium navigates the outermost WebContents (the host app) on thumb buttons, even from guest iframes.
     const beforeMouse = (event: Electron.Event, mouse: Electron.MouseInputEvent): void => {
+      const { type } = mouse;
+      if (type !== "mouseDown" && type !== "mouseUp") return;
       // Electron reports thumb buttons as "back" and "forward", which its typings omit.
       const button: string | undefined = mouse.button;
+      const relayed = browserHost.takeRelayedInput(wc, { type, button });
       if (button !== "back" && button !== "forward") {
-        if (mouse.type === "mouseDown") browserHost.windowInput(wc);
+        if (type === "mouseDown" && !relayed) browserHost.windowInput(wc);
         return;
       }
-      if (mouse.type !== "mouseDown" && mouse.type !== "mouseUp") return;
       event.preventDefault();
       // The page never sees the press, so the guest replays it; these coordinates are DIPs, not CSS px.
       const zoom = wc.getZoomFactor();
-      const phase = mouse.type === "mouseDown" ? "down" : "up";
+      const phase = type === "mouseDown" ? "down" : "up";
       wc.send(
         THUMB_PRESS_CHANNEL,
         phase,
@@ -1613,9 +1615,13 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         button === "back" ? 3 : 4,
       );
       if (phase !== "up") return;
-      const relayed = browserHost.takeRelayedButton(wc, button);
       if (canGo(wc, button)) leaveByPress("mouseNavigate", relayed, goIn(button));
-      else browserHost.windowInput(wc);
+      else if (!relayed) browserHost.windowInput(wc);
+    };
+    // Touches are told of nowhere else.
+    const inputSent = (_event: Electron.Event, { type }: Electron.InputEvent): void => {
+      if (type !== "touchStart" || browserHost.takeRelayedInput(wc, { type })) return;
+      browserHost.windowInput(wc);
     };
     // Every guest of a focused window reports focus; GuestInput handles guests without a focused frame.
     const holdsKeyboardFocus = (contents: Electron.WebContents) =>
@@ -1724,7 +1730,9 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         }
         return;
       }
-      if (input.type === "keyDown" && !MODIFIER_KEYS.has(input.key)) browserHost.windowInput(wc);
+      if (input.type === "keyDown" && !relayed && !MODIFIER_KEYS.has(input.key)) {
+        browserHost.windowInput(wc);
+      }
     };
     const pageUnhandledShortcut = (_event: unknown, rawKeys?: unknown): void => {
       const host = wc.hostWebContents;
@@ -1755,6 +1763,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         wc.off("did-create-window", windowCreated);
         wc.off("before-input-event", beforeInput);
         wc.off("before-mouse-event", beforeMouse);
+        wc.off("input-event", inputSent);
         wc.ipc.off(HUMAN_INPUT_CHANNEL, humanInput);
         wc.ipc.off(RECORDING_INPUT_CHANNEL, recordingInput);
         wc.ipc.off(PAGE_UNHANDLED_SHORTCUT_CHANNEL, pageUnhandledShortcut);
@@ -1824,6 +1833,7 @@ const makeNativeOperations = Effect.fn("PreviewManager.makeOperations")(function
         wc.on("did-create-window", windowCreated);
         wc.on("before-input-event", beforeInput);
         wc.on("before-mouse-event", beforeMouse);
+        wc.on("input-event", inputSent);
       });
       yield* Ref.update(attachedRef, (attached) =>
         replaceMap(attached, (copy) => {
@@ -4326,7 +4336,6 @@ export const make = Effect.gen(function* PreviewManagerMake() {
     if (downloadSessions.has(session)) return;
     downloadSessions.add(session);
     session.on("will-download", (event, item, source) => {
-      browserHost.downloadBegan(source, item);
       const human = browserHost.personLedPage(source);
       if (!browserHost.placeDownload(source, item)) {
         // Electron then asks the person where to save it, which only a download of theirs may do.

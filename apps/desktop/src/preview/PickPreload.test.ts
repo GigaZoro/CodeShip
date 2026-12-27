@@ -1,12 +1,17 @@
 import type { PreviewAnnotationPayload } from "@t3tools/contracts";
 import { expect, it, vi } from "vite-plus/test";
 
-import { ELEMENT_PICKED_CHANNEL, START_PICK_CHANNEL } from "./GuestProtocol.ts";
+import {
+  ELEMENT_PICKED_CHANNEL,
+  HUMAN_INPUT_CHANNEL,
+  START_PICK_CHANNEL,
+} from "./GuestProtocol.ts";
 import "./PickPreload.ts";
 
 const ipcListeners = vi.hoisted(() => new Map<string, Array<(...args: unknown[]) => void>>());
 const ipcSend = vi.hoisted(() => ({ calls: [] as unknown[][] }));
 const pageElementContext = vi.hoisted(() => vi.fn(async (): Promise<unknown> => null));
+const windowListeners = vi.hoisted(() => vi.spyOn(window, "addEventListener").mock.calls);
 
 vi.mock("electron", () => ({
   ipcRenderer: {
@@ -17,6 +22,7 @@ vi.mock("electron", () => ({
     send: (...args: unknown[]) => {
       ipcSend.calls.push(args);
     },
+    sendToHost: () => {},
     invoke: async () => undefined,
   },
 }));
@@ -194,6 +200,20 @@ it.each([
     expect((annotation as { elements: Array<{ rect: unknown }> }).elements[0]?.rect).toEqual(rect);
   },
 );
+
+it("tells of a file that the person drops on the page, which comes without a press", () => {
+  ipcSend.calls.length = 0;
+  const dropped = windowListeners.find(([type]) => type === "drop")?.[1];
+  if (typeof dropped !== "function") throw new Error("Drop listener not found");
+  const drop = { clientX: 3, clientY: 4, button: 0 };
+  dropped.call(window, { ...drop, isTrusted: false } as DragEvent);
+  expect(ipcSend.calls).toEqual([]);
+  // The DOM test environment has no native input source.
+  dropped.call(window, { ...drop, isTrusted: true } as DragEvent);
+  expect(ipcSend.calls).toEqual([
+    [HUMAN_INPUT_CHANNEL, { kind: "pointer", x: 3, y: 4, button: 0 }],
+  ]);
+});
 
 it("keeps only the well-typed fields of what the page reports about an element", async () => {
   pageElementContext.mockResolvedValueOnce({
