@@ -12,6 +12,7 @@ import {
   BrowserSettingsReadError,
   openFileInPreview,
   openUrlInPreview,
+  type OpenPreviewMutation,
 } from "~/browser/openFileInPreview";
 import * as previewRuntime from "~/browser/previewRuntime";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -218,6 +219,24 @@ describe("openUrlInPreview from a link", () => {
       expect(
         selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, threadRef)?.kind,
       ).toBe("preview");
+    },
+  );
+
+  it.each([true, false])(
+    "tells the server whether the agent led to a link's tab (%s)",
+    async (agentOpened) => {
+      const openPreview = vi.fn<OpenPreviewMutation>(async () => AsyncResult.success(snapshot));
+
+      await openUrlInPreview({
+        openPreview,
+        threadRef,
+        url: "https://t3.chat/",
+        openerTabId: "tab-agent",
+        background: agentOpened,
+        agentOpened,
+      });
+
+      expect(openPreview.mock.calls[0]![0].input.agentOpened).toBe(agentOpened);
     },
   );
 

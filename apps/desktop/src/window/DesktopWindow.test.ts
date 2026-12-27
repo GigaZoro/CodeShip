@@ -265,6 +265,7 @@ function layerTest(input: {
   readonly onCopyText?: (text: string) => Effect.Effect<void>;
   readonly onPopupTemplate?: (input: ElectronMenu.ElectronMenuTemplateInput) => Effect.Effect<void>;
   readonly previewZoomReapplies?: number[];
+  readonly reloadedGuests?: Array<Electron.WebContents>;
   readonly preparedWebviews?: Array<{
     readonly webContents: Electron.WebContents;
     readonly firstUrl: string | undefined;
@@ -398,6 +399,9 @@ function layerTest(input: {
             Effect.sync(() => {
               input.preparedWebviews?.push({ webContents, firstUrl });
             }),
+          // Only this counts the page as the person's from then on.
+          reloadGuest: (webContents) =>
+            Effect.sync(() => void input.reloadedGuests?.push(webContents)),
           isBrowserPartition: (partition) => partition.startsWith("persist:t3code-preview-"),
           getBrowserPartition: () => Effect.succeed("persist:t3code-preview-test"),
           reapplyZoom: () =>
@@ -924,6 +928,7 @@ describe("DesktopWindow", () => {
       const createCount = yield* Ref.make(0);
       const mainWindow = yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none());
       const menus = yield* Queue.unbounded<ElectronMenu.ElectronMenuTemplateInput>();
+      const reloadedGuests: Array<Electron.WebContents> = [];
 
       yield* Effect.gen(function* () {
         const desktopWindow = yield* DesktopWindow.DesktopWindow;
@@ -968,14 +973,10 @@ describe("DesktopWindow", () => {
           if (!reload?.click) return yield* Effect.die("browser context menu has no Reload action");
           assert.isUndefined(reload.accelerator);
           reload.click({} as Electron.MenuItem, main.window, {} as KeyboardEvent);
-          assert.equal(page.reload.mock.calls.length, 1);
-          for (const otherPage of pages) {
-            if (otherPage !== page) assert.equal(otherPage.reload.mock.calls.length, 0);
-          }
+          assert.deepEqual(reloadedGuests.splice(0), [page.window.webContents]);
           vi.mocked(page.window.webContents.isDestroyed).mockReturnValue(true);
           reload.click({} as Electron.MenuItem, main.window, {} as KeyboardEvent);
-          assert.equal(page.reload.mock.calls.length, 1);
-          page.reload.mockClear();
+          assert.deepEqual(reloadedGuests, []);
         }
       }).pipe(
         Effect.provide(
@@ -983,6 +984,7 @@ describe("DesktopWindow", () => {
             window: main.window,
             createCount,
             mainWindow,
+            reloadedGuests,
             onPopupTemplate: (menu) => Queue.offer(menus, menu).pipe(Effect.asVoid),
           }),
         ),

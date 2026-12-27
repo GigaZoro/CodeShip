@@ -187,13 +187,20 @@ describe("ElectronBrowserHost", () => {
           runtime: "server",
           agentOpened: true,
         },
+        // The person followed a link in the agent's page, whose owner the new tab takes.
+        {
+          ...snapshot("tab_followed", "2026-01-01T00:00:04.000Z"),
+          runtime: "server",
+          automationOwner: "agent-1",
+          agentOpened: false,
+        },
       ],
       serverEpoch: "server-a",
       revision: 1,
     });
     await using _screen = await renderHost();
 
-    await vi.waitFor(() => expect(mocks.createTab).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(mocks.createTab).toHaveBeenCalledTimes(4));
     expect(mocks.createTab).toHaveBeenCalledWith(
       expect.stringContaining("tab_agent"),
       expect.objectContaining({
@@ -205,9 +212,43 @@ describe("ElectronBrowserHost", () => {
       expect.stringContaining("tab_link"),
       expect.objectContaining({ agentOpened: true }),
     );
-    const [, person] = mocks.createTab.mock.calls.find(([id]) => id.includes("tab_person"))!;
-    expect(person?.serverTab).toEqual({ threadId: threadRef.threadId, tabId: "tab_person" });
-    expect(person?.agentOpened).toBeUndefined();
+    for (const tabId of ["tab_person", "tab_followed"]) {
+      const [, person] = mocks.createTab.mock.calls.find(([id]) => id.includes(tabId))!;
+      expect(person?.serverTab).toEqual({ threadId: threadRef.threadId, tabId });
+      expect(person?.agentOpened).toBeUndefined();
+    }
+  });
+
+  it.each([
+    ["keeps", "registers on its second try", []],
+    ["replaces", "crashed before its second try", ["render-process-gone"]],
+  ])("%s a webview that %s", async (outcome, _guest, before) => {
+    using _state = setup();
+    using _error = vi.spyOn(console, "error").mockImplementation(() => {});
+    mocks.registerWebview.mockRejectedValueOnce(new Error("The tab is gone."));
+    reconcilePreviewServerSessions(threadRef, {
+      sessions: [snapshot("tab_1", "2026-01-01T00:00:01.000Z")],
+      serverEpoch: "server-a",
+      revision: 1,
+    });
+    await using screen = await renderHost();
+    const webview = () => screen.container.querySelector("webview")!;
+    const guest = Object.assign(webview(), { getWebContentsId: () => 5 });
+    // The retry waits on a timer, which must not run out before the guest registers.
+    using _timers = fakeTimers();
+    const fire = (type: string) =>
+      act(async () => {
+        guest.dispatchEvent(new Event(type));
+        await vi.advanceTimersByTimeAsync(0);
+      });
+
+    await fire("did-attach");
+    for (const type of before) await fire(type);
+    await fire("dom-ready");
+    expect(mocks.registerWebview).toHaveBeenCalledTimes(2);
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+
+    expect(webview().isSameNode(guest)).toBe(outcome === "keeps");
   });
 
   it.each(["registered", "created"])(

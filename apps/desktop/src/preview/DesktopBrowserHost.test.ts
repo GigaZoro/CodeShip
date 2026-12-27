@@ -65,6 +65,12 @@ const listenToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
       message: encodeJson({ id: 0, method: "Target.setAutoAttach", params: {} }),
     }),
   );
+/** The server's word that an agent's step starts or ends. */
+const agentStep = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], active: boolean) =>
+  host.handleCommandLine(encodeJson({ type: "agentStep", ...key, active }));
+/** An agent's step that sends the page no input, such as a script. */
+const agentActs = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
+  Effect.andThen(agentStep(host, true), agentStep(host, false));
 /** A dialog that records how it was answered. */
 const pageDialog = () => {
   const answers: Array<"shown" | "cancelled"> = [];
@@ -1991,7 +1997,10 @@ describe("DesktopBrowserHost", () => {
       expect(host.humanStartedDownload(source)).toBe(false);
 
       // The page echoes the agent's own click as input.
-      yield* command(host, 1, "Runtime.evaluate");
+      yield* command(host, 1, "Input.dispatchMouseEvent");
+      yield* settle;
+      debuggee.release();
+      yield* settle;
       later(100);
       host.pageInput(source);
       expect(host.humanStartedDownload(source)).toBe(false);
@@ -2004,7 +2013,7 @@ describe("DesktopBrowserHost", () => {
       later(60_000);
       expect(host.humanStartedDownload(source)).toBe(true);
 
-      yield* command(host, 2, "Runtime.evaluate");
+      yield* agentActs(host);
       later(10 * 60_000);
       expect(host.humanStartedDownload(source)).toBe(false);
     }).pipe(Effect.scoped),
@@ -2176,12 +2185,12 @@ describe("DesktopBrowserHost", () => {
       yield* settle;
       expect(host.agentLedPage(source)).toBe(true);
 
-      // The person takes the page over, and the agent then only reads it.
+      // The person takes the page over, and the agent then runs a script behind them.
       now.mockReturnValue(1_060_000);
       host.pageInput(source);
       expect(host.agentLedPage(source)).toBe(false);
       now.mockReturnValue(1_061_000);
-      yield* command(host, 2, "Runtime.evaluate");
+      yield* agentActs(host);
       expect(host.agentLedPage(source)).toBe(false);
       focus(null);
       expect(host.agentLedPage(source)).toBe(true);
@@ -2195,12 +2204,149 @@ describe("DesktopBrowserHost", () => {
       const source = debuggee.tab.webContents;
       host.claimGuest(source, "agent");
       host.attach(key, debuggee.tab);
-      yield* command(host, 1, "Runtime.evaluate");
+      yield* agentActs(host);
       expect(host.agentLedPage(source)).toBe(true);
 
       host.personActed(source);
       expect(host.agentLedPage(source)).toBe(false);
       expect(host.humanStartedDownload(source)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["agent", "person"] as const)(
+    "leaves the %s's page with the person who took it over while the server uses it",
+    (opener) =>
+      Effect.gen(function* () {
+        const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+        const host = yield* makeDrawnHost;
+        const debuggee = makeDebuggee();
+        const source = debuggee.tab.webContents;
+        host.claimGuest(source, opener);
+        host.attach(key, debuggee.tab);
+        yield* agentStep(host, true);
+        expect(host.agentLedPage(source)).toBe(true);
+
+        now.mockReturnValue(1_001_000);
+        host.personActed(source);
+        // The server reads titles and sizes and loads pages with these, whoever uses the page.
+        for (const method of ["Runtime.evaluate", "Runtime.callFunctionOn", "Page.navigate"]) {
+          now.mockReturnValue(performance.now() + 1_000);
+          yield* command(host, 1, method);
+          expect(host.agentLedPage(source), method).toBe(false);
+          expect(host.humanStartedDownload(source), method).toBe(true);
+        }
+        // The step they interrupted ends only now.
+        yield* agentStep(host, false);
+        expect(host.agentLedPage(source)).toBe(false);
+        expect(host.humanStartedDownload(source)).toBe(true);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("credits the agent with a person's page for as long as its step runs", () =>
+    Effect.gen(function* () {
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      const host = yield* makeDrawnHost;
+      const debuggee = makeDebuggee();
+      const source = debuggee.tab.webContents;
+      const later = (ms: number) => now.mockReturnValue(performance.now() + ms);
+      const agents = () => [host.agentLedPage(source), !host.humanStartedDownload(source)];
+      host.claimGuest(source, "person");
+      host.attach(key, debuggee.tab);
+
+      yield* agentStep(host, true);
+      later(60_000);
+      expect(agents()).toEqual([true, true]);
+      yield* agentStep(host, false);
+      later(1_000);
+      expect(agents()).toEqual([true, true]);
+      later(60_000);
+      expect(agents()).toEqual([false, false]);
+
+      // A script gives the page no input, so a press while one runs is the person's.
+      yield* agentStep(host, true);
+      later(100);
+      host.pageInput(source);
+      expect(agents()).toEqual([false, false]);
+      yield* agentStep(host, false);
+      expect(agents()).toEqual([false, false]);
+
+      // A server that goes never says that its step ended.
+      later(1_000);
+      yield* agentStep(host, true);
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      later(60_000);
+      expect(agents()).toEqual([false, false]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["agent", "person"] as const)(
+    "credits the viewer who leaves the %s's page, whatever the agent still waits for",
+    (opener) =>
+      Effect.gen(function* () {
+        const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+        yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+        const host = yield* makeDrawnHost;
+        const debuggee = makeDebuggee();
+        const source = debuggee.tab.webContents;
+        host.claimGuest(source, opener);
+        host.attach(key, debuggee.tab);
+        yield* agentStep(host, true);
+        yield* command(host, 1, "Input.dispatchMouseEvent");
+        yield* settle;
+        expect(host.agentLedPage(source)).toBe(true);
+
+        now.mockReturnValue(1_010_000);
+        yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+        expect(host.agentLedPage(source)).toBe(false);
+        // The viewer is no person at this window, who could choose where to save it.
+        expect(host.humanStartedDownload(source)).toBe(false);
+        debuggee.release();
+        yield* settle;
+        yield* agentStep(host, false);
+        expect(host.agentLedPage(source)).toBe(false);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("tells a relayed key or button from the person's until the page answers it", () =>
+    Effect.gen(function* () {
+      const host = yield* makeDrawnHost;
+      const debuggee = makeDebuggee();
+      const source = debuggee.tab.webContents;
+      host.attach(key, debuggee.tab);
+      const relayed = () => [
+        host.pressRelayed(source, { key: "r" }),
+        host.pressRelayed(source, { key: "F5" }),
+        host.pressRelayed(source, { button: "back" }),
+        host.pressRelayed(source, { button: "forward" }),
+      ];
+      const send = (id: number, method: string, params: Record<string, unknown>) =>
+        Effect.andThen(
+          host.handleCommandLine(
+            encodeJson({
+              type: "cdp",
+              ...key,
+              message: encodeJson({
+                id,
+                method,
+                params: { id, ...params },
+                sessionId: "t3-preview-page",
+              }),
+            }),
+          ),
+          settle,
+        );
+      expect(relayed()).toEqual([false, false, false, false]);
+
+      yield* send(1, "Input.dispatchKeyEvent", { type: "rawKeyDown", key: "R" });
+      expect(relayed()).toEqual([true, false, false, false]);
+      debuggee.release();
+      yield* settle;
+      expect(relayed()).toEqual([false, false, false, false]);
+
+      yield* send(2, "Input.dispatchMouseEvent", { type: "mouseReleased", button: "back" });
+      expect(relayed()).toEqual([false, false, true, false]);
     }).pipe(Effect.scoped),
   );
 
@@ -2254,7 +2400,7 @@ describe("DesktopBrowserHost", () => {
       yield* listenToPage(host);
       const open = Effect.gen(function* () {
         now.mockReturnValue(performance.now() + 60_000);
-        yield* command(host, 1, "Runtime.evaluate");
+        yield* command(host, 1, "Input.dispatchMouseEvent");
         debuggee.emit("Page.javascriptDialogOpening", { type: "confirm" });
         const held = pageDialog();
         host.pageDialogOpened(source, held.dialog);
@@ -2310,7 +2456,7 @@ describe("DesktopBrowserHost", () => {
       const source = debuggee.tab.webContents;
       host.claimGuest(source, "agent");
       host.attach(key, debuggee.tab);
-      yield* command(host, 1, "Runtime.evaluate");
+      yield* agentActs(host);
       now.mockReturnValue(1_060_000);
 
       // DevTools takes the debugger, and the person presses in the page meanwhile.
@@ -2321,7 +2467,7 @@ describe("DesktopBrowserHost", () => {
 
       host.attach(key, debuggee.tab);
       expect(host.humanStartedDownload(source)).toBe(true);
-      yield* command(host, 2, "Runtime.evaluate");
+      yield* agentActs(host);
       expect(host.humanStartedDownload(source)).toBe(false);
     }).pipe(Effect.scoped),
   );
@@ -2340,7 +2486,7 @@ describe("DesktopBrowserHost", () => {
 
       expect(host.agentLedPage(agents.tab.webContents)).toBe(true);
       expect(host.agentLedPage(persons.tab.webContents)).toBe(false);
-      yield* command(host, 1, "Runtime.evaluate");
+      yield* agentActs(host);
       now.mockReturnValue(1_600_000);
       expect(host.agentLedPage(agents.tab.webContents)).toBe(true);
       host.pageInput(agents.tab.webContents);
@@ -2367,7 +2513,7 @@ describe("DesktopBrowserHost", () => {
         ["Input.dispatchTouchEvent", "touchStart"],
       ] as const) {
         now.mockReturnValue(performance.now() + 1_000);
-        yield* command(host, 4, "Runtime.evaluate");
+        yield* agentActs(host);
         expect(led()).toBe(true);
         // The viewer's pointer only passes over the page the agent drives.
         yield* viewer(5, "Input.dispatchMouseEvent", "mouseMoved");

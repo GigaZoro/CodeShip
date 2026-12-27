@@ -109,6 +109,23 @@ describe("DesktopBrowserChannel", () => {
     }),
   );
 
+  it.effect("tells the desktop who acts on a tab's page, in order", () =>
+    Effect.gen(function* () {
+      const { channel, takeWrites } = yield* connect();
+      const key = tab("tab-1");
+
+      yield* channel.agentStep(key, true);
+      yield* channel.viewerActed(key);
+      yield* channel.agentStep(key, false);
+
+      expect(yield* takeWrites(3)).toEqual([
+        { type: "agentStep", ...key, active: true },
+        { type: "viewerActed", ...key },
+        { type: "agentStep", ...key, active: false },
+      ]);
+    }),
+  );
+
   it.effect("a closed event pipe declines waits and detaches its tabs", () =>
     Effect.gen(function* () {
       const { channel, startWait, send, closePipe, takeWrites, written } = yield* connect();
