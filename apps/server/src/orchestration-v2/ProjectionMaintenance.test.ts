@@ -510,6 +510,7 @@ it.effect("a deleted thread keeps only its tombstone", () =>
 
 it.effect("a deleted run-fork source stays until its last live fork is deleted", () =>
   Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
     const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
     const now = yield* DateTime.now;
     const source = makeThread(ThreadId.make("thread:purge-source"), now);
@@ -527,6 +528,30 @@ it.effect("a deleted run-fork source stays until its last live fork is deleted",
     assert.equal(cold.threadCount, 0);
     assert.equal(yield* maintenance.purgeDeletedThread(source.id), 0);
     assert.isAbove(yield* contentRowCount(source.id), 0);
+
+    // Damaged references can still be valid SQLite JSON. The source must survive until repair.
+    const before = yield* contentRowCount(source.id);
+    for (const damaged of [
+      { type: "run" },
+      { type: "run", threadId: "" },
+      { type: "run", threadId: " \t" },
+      { type: "run", threadId: ` ${source.id}` },
+      { type: "run", threadId: 17 },
+      { threadId: source.id },
+    ]) {
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.forkedFrom', json(${JSON.stringify(damaged)}))
+        WHERE thread_id = ${fork.id}
+      `;
+      yield* maintenance.purgeDeletedThread(source.id);
+      assert.equal(yield* contentRowCount(source.id), before, JSON.stringify(damaged));
+    }
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.forkedFrom', json(${JSON.stringify(fork.forkedFrom)}))
+      WHERE thread_id = ${fork.id}
+    `;
 
     yield* deleteThread(fork, now);
     yield* maintenance.purgeDeletedThread(fork.id);
@@ -556,6 +581,17 @@ it.effect("cold compaction preserves a pending merge-back source and its run-for
       context_transfer_id, source_thread_id, target_thread_id, type, status, updated_at, payload_json
     ) VALUES ('merge-back', ${source.id}, ${target.id}, 'merge_back', 'pending', ${DateTime.formatIso(now)}, '{}')`;
     assert.equal((yield* maintenance.compactColdThreadHistory({ idleBefore })).threadCount, 0);
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_remove(payload_json, '$.forkedFrom.threadId')
+      WHERE thread_id = ${source.id}
+    `;
+    assert.equal((yield* maintenance.compactColdThreadHistory({ idleBefore })).threadCount, 0);
+    yield* sql`
+      UPDATE orchestration_v2_projection_threads
+      SET payload_json = json_set(payload_json, '$.forkedFrom.threadId', ${ancestor.id})
+      WHERE thread_id = ${source.id}
+    `;
     yield* sql`DELETE FROM orchestration_v2_projection_context_transfers WHERE context_transfer_id = 'merge-back'`;
     assert.equal((yield* maintenance.compactColdThreadHistory({ idleBefore })).threadCount, 2);
   }).pipe(Effect.provide(layerTest)),
@@ -3533,7 +3569,31 @@ it.effect(
         3,
       );
 
-      // 3. Unrelated malformed live thread whose thread.created is also unreadable fails closed.
+      // 3. A deep fork without its discriminator still protects its deleted source.
+      const [deepRow] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = ${deepLiveForkId}
+      `;
+      const damagedFork = {
+        ...(JSON.parse(deepRow!.payload_json) as Record<string, unknown>),
+        forkedFrom: { threadId: directSourceId, runId },
+      };
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = ${JSON.stringify(damagedFork)}
+        WHERE thread_id = ${deepLiveForkId}
+      `;
+      assert.equal(yield* maintenance.purgeDeletedThread(directSourceId), 0);
+      assert.lengthOf(
+        yield* sql`SELECT turn_item_id FROM orchestration_v2_projection_turn_items WHERE thread_id = ${directSourceId}`,
+        1,
+      );
+      yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = ${deepRow!.payload_json}
+        WHERE thread_id = ${deepLiveForkId}
+      `;
+
+      // 4. Unrelated malformed live thread whose thread.created is also unreadable fails closed.
       yield* sink.write({
         events: [
           {
@@ -4027,6 +4087,7 @@ it.effect(
       const deepThreadJson = JSON.stringify({
         ...(JSON.parse(threadRow!.payload_json) as Record<string, unknown>),
         guestShare: { token: "secret-guest-token" },
+        ["__proto__"]: "thread field",
         extra: deepField,
       });
       yield* sql`
@@ -4049,6 +4110,7 @@ it.effect(
             title: "Secret deep conversation",
             feedback: "secret user feedback",
             answers: { q1: "secret answer" },
+            ["__proto__"]: "effect field",
             extra: deepField,
           })},
           'failed', 1, ${DateTime.formatIso(now)}, 'sensitive error', ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}
@@ -4067,6 +4129,7 @@ it.effect(
       assert.equal(redactedThread?.title, ProjectionMaintenance.DELETED_THREAD_TITLE);
       assert.isFalse(redactedThread!.payload_json.includes("Secret deep conversation"));
       assert.isFalse(redactedThread!.payload_json.includes("secret-guest-token"));
+      assert.propertyVal(JSON.parse(redactedThread!.payload_json), "__proto__", "thread field");
       assert.equal(
         (JSON.parse(redactedThread!.payload_json) as { readonly title: string }).title,
         ProjectionMaintenance.DELETED_THREAD_TITLE,
@@ -4096,6 +4159,7 @@ it.effect(
       assert.isFalse(redactedEffect!.payload_json.includes("Secret deep conversation"));
       assert.isFalse(redactedEffect!.payload_json.includes("secret user feedback"));
       assert.isFalse(redactedEffect!.payload_json.includes("secret answer"));
+      assert.propertyVal(JSON.parse(redactedEffect!.payload_json), "__proto__", "effect field");
 
       // Second sweep verifies every retained deep representation is already redacted and does 0 work.
       const second = yield* maintenance.pruneEventStore();

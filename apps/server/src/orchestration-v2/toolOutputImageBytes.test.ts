@@ -375,6 +375,7 @@ describe("stripUnservedToolOutputImageBytes", () => {
   it("does not mutate the provider's item and shares untouched siblings", () => {
     const untouched = { type: "text", text: "captured" };
     const output = {
+      ["__proto__"]: "ordinary JSON field",
       error: "partial result",
       result: [untouched, { type: "image", data: PNG_BASE64, mimeType: "image/png" }],
     };
@@ -385,6 +386,8 @@ describe("stripUnservedToolOutputImageBytes", () => {
 
     expect(outputOf(item)).toEqual(snapshot);
     expect(stripped.result[0]).toBe(untouched);
+    expect(Object.hasOwn(stripped, "__proto__")).toBe(true);
+    expect(stripped).toHaveProperty("__proto__", "ordinary JSON field");
   });
 
   it("preserves surviving structuredContent thumbnail in partially bounded MCP App results while stripping omitted primary image", () => {

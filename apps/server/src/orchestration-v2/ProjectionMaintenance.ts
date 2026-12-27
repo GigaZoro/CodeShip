@@ -476,25 +476,11 @@ function isThreadPayloadRedacted(payloadJson: string): boolean {
 }
 
 function redactThreadPayloadJson(payloadJson: string): string | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(payloadJson);
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-  const source = parsed as Record<string, unknown>;
-  const next: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (key === "guestShare") continue;
-    next[key] = key === "title" ? DELETED_THREAD_TITLE : value;
-  }
+  const source = parseJsonObjectSafe(payloadJson);
+  if (source === null) return null;
+  const { guestShare: _guestShare, ...next } = source;
   next.title = DELETED_THREAD_TITLE;
-  try {
-    return stringifyJsonSafe(next);
-  } catch {
-    return null;
-  }
+  return tryStringifyJsonSafe(next);
 }
 
 interface ThreadTombstoneColumns {
@@ -563,24 +549,11 @@ function isFailedOutboxPayloadRedacted(payloadJson: string): boolean {
 }
 
 function redactFailedOutboxPayloadJson(payloadJson: string): string | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(payloadJson);
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
-  const source = parsed as Record<string, unknown>;
-  const next: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (key === "feedback" || key === "answers") continue;
-    next[key] = key === "title" && typeof value === "string" ? DELETED_THREAD_TITLE : value;
-  }
-  try {
-    return stringifyJsonSafe(next);
-  } catch {
-    return null;
-  }
+  const source = parseJsonObjectSafe(payloadJson);
+  if (source === null) return null;
+  const { feedback: _feedback, answers: _answers, ...next } = source;
+  if (typeof next.title === "string") next.title = DELETED_THREAD_TITLE;
+  return tryStringifyJsonSafe(next);
 }
 
 // Conservative RFC 8259 candidate filter: accepts whitespace before `:`, JSON `\u` escapes,
@@ -1588,6 +1561,10 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         member.deletedAt === null &&
         !(member.settledOverride === "settled" && member.settledAt != null));
 
+    // A raw ID must already match its decoded form before we look it up by primary key.
+    const isSourceId = (id: unknown): id is string =>
+      typeof id === "string" && id.length > 0 && id.trim() === id;
+
     // Decodes threads whose payload_json exceeds SQLite's 1,000-level JSON limit or is malformed,
     // so fork ancestry and family membership never silently disappear under NOT json_valid.
     const readUnparsedThreadDependencyState = Effect.fnUntraced(function* () {
@@ -1650,21 +1627,17 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
 
           // Extract run-fork parent (fail closed if forkedFrom is malformed).
           const forkedFrom = record.forkedFrom;
-          if (forkedFrom !== undefined && forkedFrom !== null) {
-            if (typeof forkedFrom !== "object" || Array.isArray(forkedFrom)) {
+          if (forkedFrom !== null) {
+            const fork =
+              typeof forkedFrom === "object" && !Array.isArray(forkedFrom)
+                ? (forkedFrom as Record<string, unknown>)
+                : undefined;
+            if (fork?.type === "run" && isSourceId(fork.threadId)) {
+              forkParentByThreadId.set(row.thread_id, fork.threadId);
+              if (row.deleted_at === null) liveForkParents.add(fork.threadId);
+            } else if (fork?.type !== "node" && fork?.type !== "provider_thread") {
               unreadableForkThreadIds.add(row.thread_id);
               if (row.deleted_at === null) hasUnreadableLiveThread = true;
-            } else {
-              const forkRecord = forkedFrom as Record<string, unknown>;
-              if (forkRecord.type === "run") {
-                if (typeof forkRecord.threadId === "string" && forkRecord.threadId.length > 0) {
-                  forkParentByThreadId.set(row.thread_id, forkRecord.threadId);
-                  if (row.deleted_at === null) liveForkParents.add(forkRecord.threadId);
-                } else {
-                  unreadableForkThreadIds.add(row.thread_id);
-                  if (row.deleted_at === null) hasUnreadableLiveThread = true;
-                }
-              }
             }
           }
 
@@ -1721,6 +1694,18 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
       ReturnType<typeof readUnparsedThreadDependencyState>
     >;
 
+    // Reserve SQL NULL for a known non-run fork. A missing JSON path also yields SQL NULL,
+    // so map incomplete references to an invalid ID instead of losing the dependency.
+    const runForkSource = sql`CASE
+      WHEN NOT json_valid(payload_json) THEN ''
+      WHEN json_type(payload_json, '$.forkedFrom') = 'null'
+        OR json_extract(payload_json, '$.forkedFrom.type') IN ('node', 'provider_thread') THEN NULL
+      WHEN json_extract(payload_json, '$.forkedFrom.type') = 'run'
+        AND json_type(payload_json, '$.forkedFrom.threadId') = 'text'
+        THEN json_extract(payload_json, '$.forkedFrom.threadId')
+      ELSE ''
+    END`;
+
     // Sources read by live run forks or pending merge-backs, expanded transitively across both
     // SQLite-valid and deep JSON threads; fails closed when any live or referenced fork is unreadable.
     const resolveReferencedSources = Effect.fnUntraced(function* (
@@ -1730,26 +1715,11 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
         return { blocked: true, referenced: new Set<string>() };
       }
 
-      const [invalidLiveFork] = yield* sql<{ readonly bad: number }>`
-        SELECT 1 AS bad
+      const directRows = yield* sql<{ readonly thread_id: string | null }>`
+        SELECT ${runForkSource} AS thread_id
         FROM orchestration_v2_projection_threads AS fork
         WHERE fork.deleted_at IS NULL
           AND json_valid(fork.payload_json)
-          AND json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
-          AND json_type(fork.payload_json, '$.forkedFrom.threadId') <> 'text'
-        LIMIT 1
-      `;
-      if (invalidLiveFork !== undefined) {
-        return { blocked: true, referenced: new Set<string>() };
-      }
-
-      const directRows = yield* sql<{ readonly thread_id: string }>`
-        SELECT json_extract(fork.payload_json, '$.forkedFrom.threadId') AS thread_id
-        FROM orchestration_v2_projection_threads AS fork
-        WHERE fork.deleted_at IS NULL
-          AND json_valid(fork.payload_json)
-          AND json_extract(fork.payload_json, '$.forkedFrom.type') = 'run'
-          AND json_type(fork.payload_json, '$.forkedFrom.threadId') = 'text'
         UNION
         SELECT transfer.source_thread_id AS thread_id
         FROM orchestration_v2_projection_context_transfers AS transfer
@@ -1762,12 +1732,16 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
 
       const referenced = new Set<string>();
       const frontier: Array<string> = [];
-      const enqueue = (threadId: string) => {
-        if (threadId.length === 0 || referenced.has(threadId)) return;
+      const enqueue = (threadId: string | null) => {
+        if (threadId === null || referenced.has(threadId)) return true;
+        if (!isSourceId(threadId)) return false;
         referenced.add(threadId);
         frontier.push(threadId);
+        return true;
       };
-      for (const row of directRows) enqueue(row.thread_id);
+      for (const row of directRows) {
+        if (!enqueue(row.thread_id)) return { blocked: true, referenced };
+      }
       for (const parentId of dep.liveForkParents) enqueue(parentId);
 
       let index = 0;
@@ -1787,30 +1761,13 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           }
         }
         if (sqlBatch.length === 0) continue;
-        const parentRows = yield* sql<{
-          readonly parent_id: string | null;
-          readonly unreadable: number;
-        }>`
-          SELECT
-            CASE
-              WHEN json_valid(payload_json)
-                AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
-                AND json_type(payload_json, '$.forkedFrom.threadId') = 'text'
-              THEN json_extract(payload_json, '$.forkedFrom.threadId')
-            END AS parent_id,
-            CASE
-              WHEN NOT json_valid(payload_json) THEN 1
-              WHEN json_extract(payload_json, '$.forkedFrom.type') = 'run'
-                AND json_type(payload_json, '$.forkedFrom.threadId') <> 'text'
-              THEN 1
-              ELSE 0
-            END AS unreadable
+        const parentRows = yield* sql<{ readonly parent_id: string | null }>`
+          SELECT ${runForkSource} AS parent_id
           FROM orchestration_v2_projection_threads
           WHERE thread_id IN ${sql.in(sqlBatch)}
         `;
         for (const row of parentRows) {
-          if (row.unreadable === 1) return { blocked: true, referenced };
-          if (row.parent_id !== null) enqueue(row.parent_id);
+          if (!enqueue(row.parent_id)) return { blocked: true, referenced };
         }
       }
 
@@ -1979,17 +1936,12 @@ export const layer: Layer.Layer<ProjectionMaintenanceV2, never, SqlClient.SqlCli
           }
           if (sqlBatch.length === 0) continue;
           const parentRows = yield* sql<{ readonly parent_id: string | null }>`
-            SELECT CASE
-              WHEN json_valid(payload_json)
-                AND json_extract(payload_json, '$.forkedFrom.type') = 'run'
-                AND json_type(payload_json, '$.forkedFrom.threadId') = 'text'
-              THEN json_extract(payload_json, '$.forkedFrom.threadId')
-            END AS parent_id
+            SELECT ${runForkSource} AS parent_id
             FROM orchestration_v2_projection_threads
             WHERE thread_id IN ${sql.in(sqlBatch)}
           `.pipe(NodeSqliteClient.readOnly);
           for (const row of parentRows) {
-            if (row.parent_id !== null && !candidateIds.has(row.parent_id)) {
+            if (isSourceId(row.parent_id) && !candidateIds.has(row.parent_id)) {
               candidateIds.add(row.parent_id);
               queue.push(row.parent_id);
             }

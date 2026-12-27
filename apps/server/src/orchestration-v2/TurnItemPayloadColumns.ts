@@ -197,12 +197,9 @@ export function hydrateTurnItemPayloadObject(
 export function stripTurnItemPayloadColumns(payload: Record<string, unknown> | string): string {
   const source =
     typeof payload === "string" ? (JSON.parse(payload) as Record<string, unknown>) : payload;
-  const rest: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (!TURN_ITEM_PAYLOAD_COLUMN_KEY_SET.has(key)) {
-      rest[key] = value;
-    }
-  }
+  const rest = Object.fromEntries(
+    Object.entries(source).filter(([key]) => !TURN_ITEM_PAYLOAD_COLUMN_KEY_SET.has(key)),
+  );
   return stringifyJsonSafe(rest);
 }
 

@@ -173,14 +173,18 @@ function strip(root: unknown, context: StripContext): unknown {
     stack.pop();
     let result: UnknownRecord = frame.source;
     if (frame.changed) {
-      // Construct a fresh record without `delete` so V8 keeps fast properties for JSON serialization.
-      const next: UnknownRecord = {};
-      for (const entryKey of frame.keys) {
-        if (frame.removedKeys?.has(entryKey)) continue;
-        next[entryKey] = frame.overrides?.has(entryKey)
-          ? frame.overrides.get(entryKey)
-          : frame.source[entryKey];
-      }
+      // Define own JSON fields (including "__proto__") without deleting keys from a copy.
+      const next = Object.fromEntries(
+        frame.keys
+          .filter((key) => !frame.removedKeys?.has(key))
+          .map(
+            (key) =>
+              [
+                key,
+                frame.overrides?.has(key) ? frame.overrides.get(key) : frame.source[key],
+              ] as const,
+          ),
+      );
       if (frame.removedBody !== undefined) {
         next.sizeBytes = base64DecodedLength(frame.removedBody);
       }
