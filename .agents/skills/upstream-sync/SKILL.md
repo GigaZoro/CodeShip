@@ -73,20 +73,7 @@ repair that touches it.
    `node scripts/i18n-catalog.ts check` passes. Then `node scripts/upstream-sync.ts notes` writes
    the sync's release note fragment from upstream's pull request titles and moves the base's
    fragments into `docs/release-notes.md`; commit both.
-2. `node scripts/upstream-sync.ts check` (check:changed against the run's own base), then run every touched package's full suite in one command,
-   `vp run check:changed --suites <package dir> [--suites <package dir>...]`: it runs each
-   package's own script (packages/* use the root config, and a bare `vp test run` there uses a
-   5 s timeout and reports false timeouts) on the machine-wide slot budget, so suites started
-   side by side never oversubscribe the cores. Rerun each failing file
-   alone and compare it in a base worktree, as
-   [automations/upstream-sync.md](../../../automations/upstream-sync.md) step 7 requires. Fix
-   tests one side broke against the other side's code. For a large sync, split repairs by area
-   across worktrees and merge them back. Lint packages/client-runtime too once its
-   untranslated-text coverage lands. `node scripts/upstream-sync.ts check` scans every scenario
-   for upstream-only UI labels and missing settings routes; then list changed scenarios with
-   `node scripts/upstream-sync.ts scenarios` and run `vp run scenarios --target web <files>`
-   without `--pass-with-no-tests` (step 7d, bounded to ~30 min) and port label, route, or
-   language failures to the fork's UI.
+2. Run step 7d before 7a until AB#18564 lands so scenario failures surface in minutes instead of after the long test step: `node scripts/upstream-sync.ts check` (step 7a) scans every scenario for upstream-only UI labels and missing settings routes; list changed scenarios with `node scripts/upstream-sync.ts scenarios` and run `vp run scenarios --target web <files>` without `--pass-with-no-tests` (step 7d, bounded to ~30 min) and port label, route, or language failures to the fork's UI. Then run `node scripts/upstream-sync.ts check` (check:changed against the run's own base; a pass records HEAD, the run's base, and every passed or host-skipped test file), followed by step 7b in one command, `node scripts/upstream-sync.ts suites <package dir> [<package dir>...]`: it skips any package 7a already covered in full at the same commit and base (reporting host-skipped and config-excluded files separately) and runs `vp run check:changed --suites` on the machine-wide slot budget only for uncovered packages (with a 7200 s default timeout for `apps/server`, while renewing the sync lease). Rerun each failing file alone and compare it in a base worktree, as [automations/upstream-sync.md](../../../automations/upstream-sync.md) step 7 requires. Fix tests one side broke against the other side's code. For a large sync, split repairs by area across worktrees and merge them back. Lint packages/client-runtime too once its untranslated-text coverage lands.
 3. Spot-check the app in Ukrainian and in the development pseudo-language
    (Settings → General → Language → Pseudo, dev builds only): untranslated text shows up
    without the `⟦…⟧` brackets.

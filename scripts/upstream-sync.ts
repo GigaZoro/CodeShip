@@ -6,6 +6,7 @@
 import * as NodeChildProcess from "node:child_process";
 import * as NodeUtil from "node:util";
 
+import { vitePlusCommand } from "./check-changed-command.ts";
 import { parseRollbackAllowance } from "./lib/lockfile-accounting.ts";
 import {
   begin,
@@ -60,11 +61,12 @@ if (command === "lockfile") {
     `upstream-sync suites: running ${plan.toRun.join(", ")} (timeout ${plan.env.CHECK_CHANGED_TIMEOUT}s)` +
       (plan.invalidReason ? `: ${plan.invalidReason}` : ""),
   );
+  const [vpBin, vpArgs] = vitePlusCommand(plan.args);
   const exitStatus = await keepingLease(
     process.cwd(),
     () =>
       new Promise<number | null>((resolve, reject) => {
-        const child = NodeChildProcess.spawn("vp", plan.args, {
+        const child = NodeChildProcess.spawn(vpBin, vpArgs, {
           stdio: "inherit",
           env: plan.env,
         });
@@ -94,13 +96,14 @@ if (command === "lockfile") {
       console.error(drift.output);
       process.exit(1);
     }
+    const [vpBin, vpArgs] = vitePlusCommand(checkArgs);
     const coverage = createCheckCoverageCollector(process.cwd());
     // Not spawnSync, which would hold back the lease's heartbeat until the check ends.
     const exitStatus = await keepingLease(
       process.cwd(),
       () =>
         new Promise<number | null>((resolve, reject) => {
-          const child = NodeChildProcess.spawn("vp", checkArgs, {
+          const child = NodeChildProcess.spawn(vpBin, vpArgs, {
             stdio: ["inherit", "pipe", "inherit"],
             env,
           });

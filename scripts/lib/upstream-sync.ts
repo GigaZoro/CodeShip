@@ -719,7 +719,9 @@ export async function planSuites(
   if (directories.length === 0) {
     throw new Error("suites requires at least one package directory.");
   }
-  const uniqueDirs = [...new Set(directories.map(normalizePackageDirectory))];
+  const uniqueDirs = [
+    ...new Set(directories.map((dir) => normalizePackageDirectory(dir, worktree))),
+  ];
   const state = readState(worktree);
   const commit = cleanHead(worktree);
 

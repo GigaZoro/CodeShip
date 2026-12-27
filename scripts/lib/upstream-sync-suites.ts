@@ -8,11 +8,12 @@ import {
   gitPaths,
   isChangedTestScript,
   isReferenceRepoPath,
-  missingVitePlusTestEnv,
   relativeTestPath,
+  testPathResolver,
 } from "./cached-tests.ts";
 import { validateNestedVitestOptions } from "./cached-vitest-options.ts";
 import { runGit } from "./scenario-labels.ts";
+import { withVitestDiscoveryEnv } from "./vitest-discovery-env.ts";
 
 /** A single-worker `apps/server` suite takes ~103 minutes; give it 120 minutes by default. */
 export const SERVER_SUITE_TIMEOUT_SECONDS = "7200";
@@ -32,6 +33,8 @@ export interface PackageSuiteCoverage {
   readonly skipped: ReadonlyArray<string>;
   readonly excluded: ReadonlyArray<string>;
   readonly uncovered: ReadonlyArray<string>;
+  /** True when the package discovered 0 tests and its script lacks `--passWithNoTests`. */
+  readonly emptySuiteFails?: true;
 }
 
 // Strip ANSI CSI and OSC escape sequences so piped and TTY Vitest logs parse identically.
@@ -42,6 +45,7 @@ const SUMMARY_BOUNDARY =
   /^(?:check:changed summary|Checks passed with the previous run's summary\.)$/;
 const GROUP_LAUNCH =
   /^(?:~(?:[/\\]([^\s$]+))?)?\$\s+.*run-cached-test-group\.ts['"]?\s+(?:--allow-excluded\s+)?(.+?)\s+--(?:\s|$)/;
+const CACHE_HIT_REPLAY = /\bcache hit,\s*replaying\b/i;
 const VITEST_RUN_HEADER = /^\s*RUN\s+v\d+\S*\s+(.+?)\s*$/;
 const VITEST_RUN_END = /^\s*(?:Test Files\s+|No test files found\b)/;
 // Matches Vitest's `getModuleLog` (` ${getEntityPrefix} ${task.name} (${counts})...`), which always
@@ -60,8 +64,10 @@ function stripAnsi(text: string): string {
 }
 
 function normalizePosixDir(input: string): string {
-  const cleaned = input.trim().replaceAll("\\", "/").replace(/^\.\//, "").replace(/\/+$/, "");
-  return cleaned === "." ? "" : cleaned;
+  const raw = input.trim().replaceAll("\\", "/");
+  if (raw === "" || raw === ".") return "";
+  const normalized = NodePath.posix.normalize(raw).replace(/\/+$/, "");
+  return normalized === "." ? "" : normalized;
 }
 
 function parseShellTokens(segment: string): Array<string> {
@@ -130,19 +136,23 @@ function worktreeRoots(worktree: string): ReadonlyArray<string> {
   return real !== resolved ? [resolved, real] : [resolved];
 }
 
+function comparablePath(value: string): string {
+  // oxlint-disable-next-line t3code/no-global-process-runtime -- maintainer script outside Effect.
+  return process.platform === "win32" || process.platform === "darwin"
+    ? value.toLowerCase()
+    : value;
+}
+
 function relativeToWorktree(roots: ReadonlyArray<string>, runDir: string): string | null {
   const cleaned = runDir.trim();
-  const comparable = (value: string) =>
-    // oxlint-disable-next-line t3code/no-global-process-runtime -- maintainer script outside Effect.
-    process.platform === "win32" || process.platform === "darwin" ? value.toLowerCase() : value;
   for (const root of roots) {
     const rel = NodePath.relative(root, cleaned);
     if (rel === "") return "";
     if (!rel.startsWith("..") && !NodePath.isAbsolute(rel)) {
       return rel.split(NodePath.sep).join("/");
     }
-    const normRoot = comparable(root.replaceAll("\\", "/").replace(/\/+$/, ""));
-    const normRun = comparable(cleaned.replaceAll("\\", "/").replace(/\/+$/, ""));
+    const normRoot = comparablePath(root.replaceAll("\\", "/").replace(/\/+$/, ""));
+    const normRun = comparablePath(cleaned.replaceAll("\\", "/").replace(/\/+$/, ""));
     if (normRun === normRoot) return "";
     if (normRun.startsWith(`${normRoot}/`)) {
       return cleaned
@@ -152,6 +162,18 @@ function relativeToWorktree(roots: ReadonlyArray<string>, runDir: string): strin
     }
   }
   return null;
+}
+
+/**
+ * Matches a replayed Vitest `RUN` directory from another checkout against a workspace package dir.
+ * Requires an absolute path so relative fixture noise never matches, and checks the trailing
+ * `/<pkgDir>` segment for non-root packages.
+ */
+function replayedRunMatchesDir(runDir: string, pkgDir: string): boolean {
+  const normalized = runDir.trim().replaceAll("\\", "/").replace(/\/+$/, "");
+  if (!normalized.startsWith("/") && !/^[A-Za-z]:\//.test(normalized)) return false;
+  if (pkgDir === "") return true;
+  return comparablePath(normalized).endsWith(`/${comparablePath(pkgDir)}`);
 }
 
 function stripVitestModuleBadges(middle: string): {
@@ -189,25 +211,71 @@ function resolveReportedModulePath(
 }
 
 /**
- * Streams step 7a (`vp run check:changed`) output line by line and extracts every test file
- * that passed or was skipped on this host, scoped strictly to files launched under this worktree's
- * `run-cached-test-group.ts` tasks so fixture output from nested tests can never spoof coverage.
+ * Streams step 7a output and extracts passed/skipped test files scoped strictly to this run's
+ * `run-cached-test-group.ts` tasks, supporting cross-worktree cache replays while rejecting nested fixtures.
  */
 export function createCheckCoverageCollector(worktree: string) {
   const roots = worktreeRoots(worktree);
   const requestedByDir = new Map<string, Set<string>>();
-  const pendingPassed: Array<{ readonly dir: string; readonly path: string }> = [];
-  const pendingSkipped: Array<{ readonly dir: string; readonly path: string }> = [];
+  const replayedFilesByDir = new Map<string, Set<string>>();
+  const pendingReplayedCountByDir = new Map<string, number>();
+  const passed = new Set<string>();
+  const skipped = new Set<string>();
   let sawStepHeader = false;
   let inTestStep = false;
-  let currentDir: string | null = null;
+  let lastLaunch: {
+    readonly dir: string;
+    readonly files: ReadonlySet<string>;
+    replayed: boolean;
+  } | null = null;
+  let currentBlock: { readonly dir: string; readonly allowedFiles: ReadonlySet<string> } | null =
+    null;
+  let inForeignRun = false;
   let remainder = "";
+
+  function recordReplayedLaunch(dir: string, files: ReadonlySet<string>): void {
+    const target = replayedFilesByDir.get(dir) ?? new Set<string>();
+    for (const file of files) target.add(file);
+    replayedFilesByDir.set(dir, target);
+    pendingReplayedCountByDir.set(dir, (pendingReplayedCountByDir.get(dir) ?? 0) + 1);
+  }
+
+  function consumeReplayedRun(runDir: string): {
+    readonly dir: string;
+    readonly allowedFiles: ReadonlySet<string>;
+  } | null {
+    if (
+      lastLaunch !== null &&
+      lastLaunch.replayed &&
+      (pendingReplayedCountByDir.get(lastLaunch.dir) ?? 0) > 0 &&
+      replayedRunMatchesDir(runDir, lastLaunch.dir)
+    ) {
+      pendingReplayedCountByDir.set(
+        lastLaunch.dir,
+        (pendingReplayedCountByDir.get(lastLaunch.dir) ?? 1) - 1,
+      );
+      return { dir: lastLaunch.dir, allowedFiles: replayedFilesByDir.get(lastLaunch.dir)! };
+    }
+    const candidates = [...pendingReplayedCountByDir.entries()]
+      .filter(([, count]) => count > 0)
+      .map(([dir]) => dir)
+      .toSorted((a, b) => b.length - a.length);
+    for (const dir of candidates) {
+      if (replayedRunMatchesDir(runDir, dir)) {
+        pendingReplayedCountByDir.set(dir, (pendingReplayedCountByDir.get(dir) ?? 1) - 1);
+        return { dir, allowedFiles: replayedFilesByDir.get(dir)! };
+      }
+    }
+    return null;
+  }
 
   function processLine(rawLine: string): void {
     const line = stripAnsi(rawLine).replace(/\r$/, "");
     if (SUMMARY_BOUNDARY.test(line)) {
       inTestStep = false;
-      currentDir = null;
+      currentBlock = null;
+      lastLaunch = null;
+      inForeignRun = false;
       return;
     }
     const stepMatch = STEP_HEADER.exec(line);
@@ -216,11 +284,15 @@ export function createCheckCoverageCollector(worktree: string) {
         // Drop anything parsed before the first `> vp ` step header (e.g. non-test preflight logs).
         sawStepHeader = true;
         requestedByDir.clear();
-        pendingPassed.length = 0;
-        pendingSkipped.length = 0;
+        replayedFilesByDir.clear();
+        pendingReplayedCountByDir.clear();
+        passed.clear();
+        skipped.clear();
       }
       inTestStep = TEST_STEP_PASS.test(line);
-      currentDir = null;
+      currentBlock = null;
+      lastLaunch = null;
+      inForeignRun = false;
       return;
     }
     if (sawStepHeader && !inTestStep) return;
@@ -228,25 +300,76 @@ export function createCheckCoverageCollector(worktree: string) {
     const launchMatch = GROUP_LAUNCH.exec(line);
     if (launchMatch) {
       const dir = normalizePosixDir(launchMatch[1] ?? "");
-      const files = requestedByDir.get(dir) ?? new Set<string>();
+      const taskFiles = new Set<string>();
+      const dirFiles = requestedByDir.get(dir) ?? new Set<string>();
       for (const token of parseShellTokens(launchMatch[2] ?? "")) {
         const resolved = resolveInsideWorktree(dir, token);
-        if (resolved !== null) files.add(resolved);
+        if (resolved !== null) {
+          taskFiles.add(resolved);
+          dirFiles.add(resolved);
+        }
       }
-      requestedByDir.set(dir, files);
+      requestedByDir.set(dir, dirFiles);
+      const replayed = CACHE_HIT_REPLAY.test(line);
+      if (replayed) recordReplayedLaunch(dir, taskFiles);
+      lastLaunch = { dir, files: taskFiles, replayed };
+      currentBlock = null;
+      inForeignRun = false;
+      return;
+    }
+
+    if (
+      currentBlock === null &&
+      lastLaunch !== null &&
+      !lastLaunch.replayed &&
+      CACHE_HIT_REPLAY.test(line)
+    ) {
+      lastLaunch.replayed = true;
+      recordReplayedLaunch(lastLaunch.dir, lastLaunch.files);
       return;
     }
 
     const runMatch = VITEST_RUN_HEADER.exec(line);
     if (runMatch) {
-      currentDir = relativeToWorktree(roots, runMatch[1]!);
+      const runDir = runMatch[1]!;
+      const inWorktree = relativeToWorktree(roots, runDir);
+      if (inWorktree !== null) {
+        const allowedFiles = requestedByDir.get(inWorktree);
+        if (allowedFiles !== undefined) {
+          if (
+            lastLaunch !== null &&
+            lastLaunch.replayed &&
+            lastLaunch.dir === inWorktree &&
+            (pendingReplayedCountByDir.get(inWorktree) ?? 0) > 0
+          ) {
+            pendingReplayedCountByDir.set(
+              inWorktree,
+              (pendingReplayedCountByDir.get(inWorktree) ?? 1) - 1,
+            );
+          }
+          currentBlock = { dir: inWorktree, allowedFiles };
+          inForeignRun = false;
+        } else {
+          inForeignRun = true;
+        }
+        return;
+      }
+      const replayedBlock = consumeReplayedRun(runDir);
+      if (replayedBlock !== null) {
+        currentBlock = replayedBlock;
+        inForeignRun = false;
+      } else {
+        inForeignRun = true;
+      }
       return;
     }
+
     if (VITEST_RUN_END.test(line)) {
-      currentDir = null;
+      if (inForeignRun) inForeignRun = false;
+      else currentBlock = null;
       return;
     }
-    if (currentDir === null) return;
+    if (inForeignRun || currentBlock === null) return;
 
     const moduleMatch = VITEST_MODULE_LINE.exec(line);
     if (!moduleMatch) return;
@@ -257,13 +380,17 @@ export function createCheckCoverageCollector(worktree: string) {
     if (failedTests > 0) return;
 
     const { filePath, hasProjectBadge } = stripVitestModuleBadges(moduleMatch[2]!);
-    const resolved = resolveReportedModulePath(currentDir, filePath, hasProjectBadge);
-    if (resolved === null) return;
+    const resolved = resolveReportedModulePath(currentBlock.dir, filePath, hasProjectBadge);
+    if (resolved === null || !currentBlock.allowedFiles.has(resolved)) return;
 
     const isSkipped =
       symbol === "↓" || symbol === "-" || totalTests === 0 || skippedTests === totalTests;
-    if (isSkipped) pendingSkipped.push({ dir: currentDir, path: resolved });
-    else pendingPassed.push({ dir: currentDir, path: resolved });
+    if (isSkipped) {
+      if (!passed.has(resolved)) skipped.add(resolved);
+    } else {
+      skipped.delete(resolved);
+      passed.add(resolved);
+    }
   }
 
   return {
@@ -277,16 +404,6 @@ export function createCheckCoverageCollector(worktree: string) {
       if (remainder !== "") {
         processLine(remainder);
         remainder = "";
-      }
-      const passed = new Set<string>();
-      const skipped = new Set<string>();
-      for (const entry of pendingPassed) {
-        if (requestedByDir.get(entry.dir)?.has(entry.path)) passed.add(entry.path);
-      }
-      for (const entry of pendingSkipped) {
-        if (!passed.has(entry.path) && requestedByDir.get(entry.dir)?.has(entry.path)) {
-          skipped.add(entry.path);
-        }
       }
       return {
         passed: [...passed].toSorted(),
@@ -302,18 +419,22 @@ export function parseCheckTestCoverage(worktree: string, output: string): Checke
   return collector.finish();
 }
 
-export function normalizePackageDirectory(directory: string): string {
-  const normalized = normalizePosixDir(directory);
+export function normalizePackageDirectory(directory: string, worktree?: string): string {
+  const raw = directory.trim().replaceAll("\\", "/");
+  if (raw === "" || raw.startsWith("/") || /^[A-Za-z]:\//.test(raw)) {
+    throw new Error(`Invalid package directory: ${directory}`);
+  }
+  const normalized = NodePath.posix.normalize(raw).replace(/\/+$/, "");
   if (
     normalized === "" ||
-    normalized.startsWith("/") ||
+    normalized === "." ||
     normalized === ".." ||
-    normalized.startsWith("../") ||
-    normalized.includes("/../")
+    normalized.startsWith("../")
   ) {
     throw new Error(`Invalid package directory: ${directory}`);
   }
-  return normalized;
+  if (worktree === undefined) return normalized;
+  return testPathResolver(worktree)(normalized) ?? normalized;
 }
 
 export function readPackageTestScript(worktree: string, directory: string): string {
@@ -337,8 +458,9 @@ export function readPackageTestScript(worktree: string, directory: string): stri
 export async function discoverPackageConfiguredTests(
   worktree: string,
   directory: string,
+  validatedScript?: string,
 ): Promise<ReadonlyArray<string>> {
-  const script = readPackageTestScript(worktree, directory);
+  const script = validatedScript ?? readPackageTestScript(worktree, directory);
   const packageArgs = script.slice("vp test run".length).trim().split(/\s+/).filter(Boolean);
   const cli = createCLI();
   validateNestedVitestOptions(packageArgs, cli);
@@ -356,38 +478,28 @@ export async function discoverPackageConfiguredTests(
   const canonicalRoot = canonicalPath(worktree);
   const packageRoot = NodePath.resolve(canonicalRoot, directory);
   const previousCwd = process.cwd();
-  const discoveryEnv: Record<string, string> = {
-    ...Object.fromEntries(missingVitePlusTestEnv()),
-    TEST: "true",
-    VITEST: "true",
-    NODE_ENV: process.env.NODE_ENV ?? "test",
-  };
-  const previousEnv = Object.keys(discoveryEnv).map((name) => [name, process.env[name]] as const);
-  Object.assign(process.env, discoveryEnv);
-  process.chdir(packageRoot);
-  try {
-    const context = await createVitest("test", {
-      ...options,
-      watch: false,
-    });
+  return await withVitestDiscoveryEnv(async () => {
+    process.chdir(packageRoot);
     try {
-      const specs = await context.globTestSpecifications();
-      const files = new Set<string>();
-      for (const spec of specs) {
-        const rel = relativeTestPath(canonicalRoot, canonicalPath(spec.moduleId));
-        if (!rel.startsWith("..") && !NodePath.isAbsolute(rel)) files.add(rel);
+      const context = await createVitest("test", {
+        ...options,
+        watch: false,
+      });
+      try {
+        const specs = await context.globTestSpecifications();
+        const files = new Set<string>();
+        for (const spec of specs) {
+          const rel = relativeTestPath(canonicalRoot, canonicalPath(spec.moduleId));
+          if (!rel.startsWith("..") && !NodePath.isAbsolute(rel)) files.add(rel);
+        }
+        return [...files].toSorted();
+      } finally {
+        await context.close();
       }
-      return [...files].toSorted();
     } finally {
-      await context.close();
+      process.chdir(previousCwd);
     }
-  } finally {
-    process.chdir(previousCwd);
-    for (const [name, value] of previousEnv) {
-      if (value === undefined) delete process.env[name];
-      else process.env[name] = value;
-    }
-  }
+  });
 }
 
 export function trackedPackageTestFiles(
@@ -417,6 +529,7 @@ export async function evaluatePackageSuiteCoverage(input: {
   readonly discoverConfiguredTests?: (
     worktree: string,
     directory: string,
+    validatedScript: string,
   ) => Promise<ReadonlyArray<string>> | ReadonlyArray<string>;
 }): Promise<ReadonlyArray<PackageSuiteCoverage>> {
   const discover = input.discoverConfiguredTests ?? discoverPackageConfiguredTests;
@@ -425,11 +538,13 @@ export async function evaluatePackageSuiteCoverage(input: {
   const results: Array<PackageSuiteCoverage> = [];
 
   for (const rawDirectory of input.directories) {
-    const directory = normalizePackageDirectory(rawDirectory);
-    readPackageTestScript(input.worktree, directory);
+    const directory = normalizePackageDirectory(rawDirectory, input.worktree);
+    const script = readPackageTestScript(input.worktree, directory);
+    const passWithNoTests = script.split(/\s+/).includes("--passWithNoTests");
     const tracked = trackedPackageTestFiles(input.worktree, directory);
     const trackedSet = new Set(tracked);
-    const configured = new Set(await discover(input.worktree, directory));
+    const configured = new Set(await discover(input.worktree, directory, script));
+    const emptySuiteFails = configured.size === 0 && !passWithNoTests;
 
     const excluded: Array<string> = [];
     const passed: Array<string> = [];
@@ -458,11 +573,12 @@ export async function evaluatePackageSuiteCoverage(input: {
 
     results.push({
       directory,
-      covered: input.recordValid && uncovered.length === 0,
+      covered: input.recordValid && uncovered.length === 0 && !emptySuiteFails,
       passedCount: passed.length,
       skipped,
       excluded,
       uncovered,
+      ...(emptySuiteFails ? { emptySuiteFails: true } : {}),
     });
   }
   return results;

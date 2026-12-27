@@ -1213,11 +1213,25 @@ it("runs the scenarios the upstream merge added or changed before it lands", () 
   expect(verify).toContain("`node scripts/upstream-sync.ts suites <package dir>");
   expect(verify).toContain("run 7d before 7a until AB#18564 lands");
   expect(land).toContain("7a to 7d pass");
+
+  const skill = NodeFS.readFileSync(
+    new URL("../../.agents/skills/upstream-sync/SKILL.md", import.meta.url),
+    "utf8",
+  );
+  const skillVerify = skill.slice(skill.indexOf("\n## 4. Translate and verify"));
+  expect(skillVerify).toContain("`node scripts/upstream-sync.ts scenarios`");
+  expect(skillVerify).toContain(
+    "`vp run scenarios --target web <files>` without `--pass-with-no-tests`",
+  );
+  expect(skillVerify).toContain("`node scripts/upstream-sync.ts suites <package dir>");
+  expect(skillVerify).toContain("Run step 7d before 7a until AB#18564 lands");
+  expect(skillVerify).not.toContain("`vp run check:changed --suites <package dir>");
 });
 
 describe("upstream sync suites (AB#18874)", () => {
-  it("parses passed and host-skipped tests across fresh, cached, multi-project, and root-delegated output while rejecting spoofed fixture lines", () => {
-    const worktree = "/work/CodeShip-sync";
+  it("parses passed and host-skipped tests across fresh, cached, cross-worktree replay, multi-project, and root-delegated output while rejecting spoofed fixture lines", () => {
+    const worktree = "/work/CodeShip-sync-current";
+    const otherWorktree = "/work/CodeShip-sync-previous";
     const output = [
       "> vp lint  pass  1.2s",
       // Unrelated step output before `> vp test` must be ignored.
@@ -1225,14 +1239,10 @@ describe("upstream sync suites (AB#18874)", () => {
       ` RUN  v5.1.1 ${worktree}/apps/server`,
       " ✓ src/spoofed-in-lint.test.ts (1 test) 2ms",
       "",
-      "> vp test (6 files)  pass  42.0s",
-      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/a.test.ts' './src/host-only.test.ts' -- --passWithNoTests",
-      "~\\apps\\web$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/unit.test.tsx' './src/modal.browser.test.tsx' -- --passWithNoTests --project unit --project browser",
-      "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './native/kde-snap-shot/src/activate.test.ts' -- --passWithNoTests",
-      "~/scripts$ VITE_CACHE_PATH= node '../scripts/lib/run-cached-test-group.ts' --allow-excluded './lib/demo.test.ts' -- --passWithNoTests",
-      "",
-      "◉ cache hit, replaying",
-      ` RUN  v5.1.1 ${worktree}/apps/server`,
+      "> vp test (8 files)  pass  42.0s",
+      // Cross-worktree cache replay with inline `◉ cache hit, replaying` on the launch line.
+      "~/apps/server$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/a.test.ts' './src/host-only.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
+      ` RUN  v5.1.1 ${otherWorktree}/apps/server`,
       " \u001b[32m✓\u001b[39m src/a.test.ts (4 tests) 18ms",
       // All-skipped file (symbol ↓ or all tests skipped).
       " ↓ src/host-only.test.ts (2 tests | 2 skipped)",
@@ -1242,24 +1252,30 @@ describe("upstream sync suites (AB#18874)", () => {
       " ✓ src/broken.test.ts (2 tests | 1 failed) 1ms",
       " Test Files  1 passed | 1 skipped (2)",
       "",
-      ` RUN  v5.1.1 ${worktree}/apps/web`,
+      // Cross-worktree cache replay with standalone `◉ cache hit, replaying` line and Windows path.
+      "~\\apps\\web$ VITE_CACHE_PATH= node '../../scripts/lib/run-cached-test-group.ts' --allow-excluded './src/unit.test.tsx' './src/modal.browser.test.tsx' -- --passWithNoTests --project unit --project browser",
+      "◉ cache hit, replaying",
+      ` RUN  v5.1.1 ${otherWorktree}/apps/web`,
       " ✓ |unit| src/unit.test.tsx (3 tests) 11ms",
       " \u001b[32m✓\u001b[39m  \u001b[46m browser (chromium) \u001b[49m  src/modal.browser.test.tsx (2 tests) 412ms",
       " Test Files  2 passed (2)",
       "",
-      ` RUN  v5.1.1 ${worktree}`,
+      // Cross-worktree cache replay for a root-delegated nested project test.
+      "$ VITE_CACHE_PATH= node 'scripts/lib/run-cached-test-group.ts' --allow-excluded './native/kde-snap-shot/src/activate.test.ts' -- --passWithNoTests ◉ cache hit, replaying",
+      ` RUN  v5.1.1 ${otherWorktree}`,
       " ✓ |@t3tools/desktop (unit)| ../../native/kde-snap-shot/src/activate.test.ts (2 tests) 5ms",
       " Test Files  1 passed (1)",
       "",
-      // Nested fixture inside scripts printing a path from another package or an external temp dir must be ignored.
+      // Fresh scripts task whose nested fixture emits a foreign RUN block mid-run: the fixture must
+      // be ignored while the outer scripts test still counts.
+      "~/scripts$ VITE_CACHE_PATH= node '../scripts/lib/run-cached-test-group.ts' --allow-excluded './lib/demo.test.ts' -- --passWithNoTests",
       ` RUN  v5.1.1 ${worktree}/scripts`,
+      ` RUN  v5.1.1 /tmp/nested-fixture/apps/server`,
+      " ✓ src/unrun.test.ts (1 test) 1ms",
+      " Test Files  1 passed (1)",
       " ✓ lib/demo.test.ts (1 test) 4ms",
       " ✓ ../apps/server/src/unrun.test.ts (1 test) 1ms",
       " Test Files  1 passed (1)",
-      ` RUN  v5.1.1 /tmp/nested-fixture/apps/server`,
-      " ✓ src/a.test.ts (1 test) 1ms",
-      " ✓ src/unrun.test.ts (1 test) 1ms",
-      " Test Files  2 passed (2)",
       "",
       "Checks passed with the previous run's summary.",
       ` RUN  v5.1.1 ${worktree}/apps/server`,
@@ -1276,6 +1292,77 @@ describe("upstream sync suites (AB#18874)", () => {
       ],
       skipped: ["apps/server/src/host-only.test.ts"],
     });
+  });
+
+  it("canonicalizes package directory aliases before deduplication and server timeout selection", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/server/package.json": JSON.stringify({
+          name: "t3",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/server/src/a.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+
+    const plan = await planSuites(
+      repo.sync,
+      ["apps/server/.", "./apps/server/", "apps/web/../server", "apps/server"],
+      {},
+      { discoverConfiguredTests: () => ["apps/server/src/a.test.ts"] },
+    );
+    expect(plan.packages.map((entry) => entry.directory)).toEqual(["apps/server"]);
+    expect(plan.toRun).toEqual(["apps/server"]);
+    expect(plan.args).toEqual(["run", "check:changed", "--suites", "apps/server"]);
+    expect(plan.env.CHECK_CHANGED_TIMEOUT).toBe("7200");
+  });
+
+  it("preserves empty-suite failure semantics when discovery finds zero tests", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/strict-empty/package.json": JSON.stringify({
+          name: "@t3tools/strict-empty",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/strict-empty/integration/excluded.test.ts": "export {};\n",
+        "apps/allow-empty/package.json": JSON.stringify({
+          name: "@t3tools/allow-empty",
+          scripts: { test: "vp test run --passWithNoTests" },
+        }),
+        "apps/allow-empty/integration/excluded.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, { passed: [], skipped: [] });
+
+    const plan = await planSuites(
+      repo.sync,
+      ["apps/strict-empty", "apps/allow-empty"],
+      {},
+      { discoverConfiguredTests: () => [] },
+    );
+    expect(plan.packages).toEqual([
+      {
+        directory: "apps/strict-empty",
+        covered: false,
+        passedCount: 0,
+        skipped: [],
+        excluded: ["apps/strict-empty/integration/excluded.test.ts"],
+        uncovered: [],
+        emptySuiteFails: true,
+      },
+      {
+        directory: "apps/allow-empty",
+        covered: true,
+        passedCount: 0,
+        skipped: [],
+        excluded: ["apps/allow-empty/integration/excluded.test.ts"],
+        uncovered: [],
+      },
+    ]);
+    expect(plan.toRun).toEqual(["apps/strict-empty"]);
+    expect(plan.args).toEqual(["run", "check:changed", "--suites", "apps/strict-empty"]);
   });
 
   it("skips fully covered packages while separating host-skipped and config-excluded files, and runs uncovered packages with server timeout and lease priority", async () => {
@@ -1445,6 +1532,72 @@ describe("upstream sync suites (AB#18874)", () => {
           uncovered: [],
         },
       ],
+    });
+  });
+
+  it("spawns check:changed --suites through the CLI for uncovered packages and propagates child exit codes", () => {
+    const markerDir = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "t3-suites-cli-"));
+    onTestFinished(() => NodeFS.rmSync(markerDir, { recursive: true, force: true }));
+    const captureFile = NodePath.join(markerDir, "capture.json");
+    const vpCacheDir = NodePath.join(markerDir, "vp-cache");
+    const repo = fixture({
+      seed: {
+        ".gitignore": "node_modules/\n",
+        "package.json": JSON.stringify({
+          name: "suites-fixture",
+          private: true,
+          scripts: {
+            "check:changed": "node check-stub.mjs",
+          },
+        }),
+        "check-stub.mjs": [
+          'import fs from "node:fs";',
+          `fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.argv.slice(2), timeout: process.env.CHECK_CHANGED_TIMEOUT }));`,
+          'process.exit(Number(process.env.STUB_EXIT_CODE ?? "0"));',
+          "",
+        ].join("\n"),
+        "apps/pkg/package.json": JSON.stringify({
+          name: "@t3tools/pkg",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/pkg/vite.config.ts": 'export default { test: { include: ["src/**/*.test.ts"] } };\n',
+        "apps/pkg/src/ok.test.ts": "export {};\n",
+        "apps/pkg/src/uncovered.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    passCheck(repo.sync, { passed: ["apps/pkg/src/ok.test.ts"], skipped: [] });
+
+    const cli = NodePath.resolve(import.meta.dirname, "../upstream-sync.ts");
+    const passed = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: { ...process.env, VITE_CACHE_PATH: vpCacheDir, STUB_EXIT_CODE: "0" },
+    });
+    expect(passed.status, passed.stdout + passed.stderr).toBe(0);
+    const passedLines = passed.stdout.trim().split(/\r?\n/);
+    expect(JSON.parse(passedLines.at(-1)!)).toMatchObject({
+      recordValid: true,
+      toRun: ["apps/pkg"],
+      ran: ["apps/pkg"],
+      exitCode: 0,
+    });
+    expect(JSON.parse(NodeFS.readFileSync(captureFile, "utf8"))).toEqual({
+      argv: ["--suites", "apps/pkg"],
+      timeout: "3600",
+    });
+
+    const failed = NodeChildProcess.spawnSync(process.execPath, [cli, "suites", "apps/pkg"], {
+      cwd: repo.sync,
+      encoding: "utf8",
+      env: { ...process.env, VITE_CACHE_PATH: vpCacheDir, STUB_EXIT_CODE: "7" },
+    });
+    expect(failed.status, failed.stdout + failed.stderr).toBe(7);
+    const failedLines = failed.stdout.trim().split(/\r?\n/);
+    expect(JSON.parse(failedLines.at(-1)!)).toMatchObject({
+      toRun: ["apps/pkg"],
+      ran: ["apps/pkg"],
+      exitCode: 7,
     });
   });
 
