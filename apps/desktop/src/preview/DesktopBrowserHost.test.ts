@@ -121,8 +121,11 @@ const RELAY_RESETS: ReadonlyArray<readonly [string, Record<string, unknown>]> = 
 const SCREENCAST_RESET = ["Page.stopScreencast", {}] as const;
 
 let nextFrame = 1;
-/** One frame of a page, which runs what it is told only once it is done with its input. */
-const makeFrame = () => {
+/**
+ * One frame of a page, which runs what it is told only once it is done with its input. It has a
+ * process of its own, as another site's does, unless it is given one to share.
+ */
+const makeFrame = (processId = nextFrame) => {
   let token: string | null = `FRAME-${nextFrame++}`;
   const { promise: idle, resolve: finish } = Promise.withResolvers<unknown>();
   return {
@@ -132,6 +135,7 @@ const makeFrame = () => {
         if (token === null) throw new Error("Render frame was disposed");
         return token;
       },
+      processId,
       executeJavaScript: () => idle,
     } as unknown as Electron.WebFrameMain,
     finish: () => finish(0),
@@ -2734,6 +2738,10 @@ describe("DesktopBrowserHost", () => {
         expect(host.mayBeRelayed(source, busy.frame)).toBe(true);
         // Electron names no frame for a menu whose frame left since.
         expect(host.mayBeRelayed(source, null)).toBe(true);
+        // What handles the press can add a frame that takes the rest of it, on the same thread.
+        const added = makeFrame(busy.frame.processId);
+        expect(host.mayBeRelayed(source, added.frame)).toBe(true);
+        expect(host.mayBeRelayed(source, makeFrame().frame)).toBe(false);
         expect(host.personLedPage(source)).toBe(false);
         host.pageInput(source);
         expect(host.personLedPage(source)).toBe(true);
@@ -2741,7 +2749,10 @@ describe("DesktopBrowserHost", () => {
         busy.finish();
         if (state === "still awaits its answer") debuggee.release();
         yield* settle;
-        yield* later(5_001);
+        yield* later(5_000);
+        expect(host.mayBeRelayed(source, added.frame)).toBe(true);
+        yield* later(1);
+        expect(host.mayBeRelayed(source, added.frame)).toBe(false);
         expect(host.mayBeRelayed(source, busy.frame)).toBe(false);
         expect(host.mayBeRelayed(source, null)).toBe(false);
       }).pipe(Effect.scoped),
