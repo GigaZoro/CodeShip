@@ -24,6 +24,7 @@ import {
   withLegacyThinkingLevelOption,
 } from "@t3tools/shared/model";
 import {
+  quotaAwareAutoModelVersion,
   quotaAwareAutoTierDistance,
   resolveQuotaAwareAutoProfiles,
   supportsNativeAutoOptions,
@@ -59,6 +60,7 @@ import {
   canStartNow,
   prepareAutoQuotaCandidates,
   quotaPoolSignature,
+  type AutoModelStanding,
   type AutoQuotaCandidate,
   type AutoQuotaPoolFacts,
 } from "./autoQuotaPolicy.ts";
@@ -679,15 +681,16 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
     .flatMap((p) => p.rounds.flatMap((r) => r.participants.filter((s) => !p.assignments.has(s.id))))
     .slice(0, 128);
   const { capabilityTier, minTier } = options.routingConstraints ?? {};
+  const catalogModel = (selection: ModelSelection) =>
+    context.providers
+      .find((p) => p.instanceId === selection.instanceId)
+      ?.models.find((m) => m.slug === selection.model) ?? { slug: selection.model };
   const tierDistance = (selection: ModelSelection) =>
-    quotaAwareAutoTierDistance(
-      context.providers
-        .find((p) => p.instanceId === selection.instanceId)
-        ?.models.find((m) => m.slug === selection.model) ?? { slug: selection.model },
-      options.routingConstraints,
-    );
-  const candidateTierDistance = (candidate: AutoQuotaCandidate) =>
-    tierDistance(candidate.route.selection) ?? Infinity;
+    quotaAwareAutoTierDistance(catalogModel(selection), options.routingConstraints);
+  const modelStanding = ({ route }: AutoQuotaCandidate): AutoModelStanding => ({
+    tierDistance: tierDistance(route.selection) ?? Infinity,
+    version: quotaAwareAutoModelVersion(catalogModel(route.selection)),
+  });
   const currentSelections = selectionsForSeat(
     context,
     seat,
@@ -970,7 +973,7 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
       flexibleArrivalsPerHour: arrivals || null,
     },
     context.providers.find((p) => p.instanceId === options.reviewOfInstanceId)?.driver,
-    candidateTierDistance,
+    modelStanding,
     options.requestId,
   );
   const eligibleAccounts = accounts.map((a) => ({

@@ -28,6 +28,17 @@ export function antigravityModelFamily(value: string): string | undefined {
   return /^(?:gemini|claude|gpt)(?:-|$)/.test(family) ? family : undefined;
 }
 
+/**
+ * Cloud backends decorate first-party ids: Bedrock adds a region prefix and a version
+ * ("us.anthropic.claude-opus-4-6-v1"), Vertex adds "@<date>".
+ */
+export function stripClaudeBackendDecoration(wireModel: string): string {
+  return wireModel
+    .replace(/^(?:[a-z-]+\.)?anthropic\./, "")
+    .replace(/-v\d+(?::\d+)?$/, "")
+    .replace(/@[^@]*$/, "");
+}
+
 export function modelSelectionCommandType(
   currentInstanceId: ProviderInstanceId,
   selection: ModelSelection,

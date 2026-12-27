@@ -197,6 +197,16 @@ jobs must read both. Date a refusal only by its own `refusedAt`: a running job c
 decision hours later, so no other time on the run says when an account refused. A rollback replaces
 the run's status and end with its own, so take both from the run's last attempt.
 
+Each account offers its newest model per family, so two providers can offer different versions of
+one model. Allowance is never a reason to run the older one: compare versions across accounts after
+the capability tier and before any reset. The older version stays in only while every newer one is
+at its limit or less reliable: ready comes before draining, and draining before just failed. Paid
+use, a sign-in, a seat promised to a workflow and an independent reviewer still come first, since a
+newer version is not worth any of those. A workspace funding proof covers every model of one
+allowance, so ask for it on the newest version first, in the place the first version of that model
+has. Read a version only through `quotaAwareAutoModelVersion`, so that the choice inside an account
+and the choice between accounts cannot disagree.
+
 Save the provider's original measurement in quota history. Repeated events for a different meter
 must never extend a reset or hold.
 

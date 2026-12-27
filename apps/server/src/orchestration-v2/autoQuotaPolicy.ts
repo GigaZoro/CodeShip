@@ -1,5 +1,7 @@
 import { usageAccountKey } from "@t3tools/provider-core/server/usageLimits";
+import type { AutoModelVersion } from "@t3tools/shared/serverSettings";
 import { ACTIVE_RUN_HEADROOM_PENALTY } from "@t3tools/shared/usageLimits";
+import { versionStandings } from "./autoModelVersions.ts";
 import {
   rankQuota,
   type QuotaRanking,
@@ -44,6 +46,12 @@ export interface AutoQuotaCandidate {
   readonly route: AutoQuotaRoute;
   readonly facts: AutoQuotaRouteFacts;
   readonly budgets: readonly PoolBudget[] | null;
+}
+
+/** What a candidate's model is worth to this request, whatever allowance it has. */
+export interface AutoModelStanding {
+  readonly tierDistance: number;
+  readonly version: AutoModelVersion | null;
 }
 
 const nonnegative = (n: number | null): n is number => n !== null && Number.isFinite(n) && n >= 0;
@@ -164,12 +172,17 @@ export function quotaRanking(
   candidates: readonly AutoQuotaCandidate[],
   time: AutoQuotaPolicyTime,
   reviewOfDriver?: AutoQuotaEntitlement["driver"],
-  tierDistance?: (candidate: AutoQuotaCandidate) => number,
+  standingOf?: (candidate: AutoQuotaCandidate) => AutoModelStanding,
   requestId?: string,
 ): QuotaRanking {
   const pools = new Map<string, number>();
   const providers = new Map<string, number>();
+  const standings = candidates.map(
+    (candidate) => standingOf?.(candidate) ?? { tierDistance: 0, version: null },
+  );
+  const versions = versionStandings(standings.map(({ version }) => version));
   const rows = candidates.map((candidate, index) => {
+    const { tierDistance } = standings[index]!;
     const { entitlement, route, facts, budgets } = candidate;
     const signature = quotaPoolSignature(candidate);
     const pool = pools.get(signature) ?? pools.size;
@@ -185,7 +198,8 @@ export function quotaRanking(
       paid: route.onCredits,
       signIn: facts.needsSignIn,
       sameDriver: entitlement.driver === reviewOfDriver,
-      tierDistance: tierDistance?.(candidate) ?? 0,
+      tierDistance,
+      ...versions[index]!,
       usedUp: !canStartNow(candidate),
       planResetMs: route.planResetMs ?? null,
       unreadWeek: route.unreadWeek === true,
@@ -213,10 +227,10 @@ export function chooseAutoQuotaRoute(
   candidates: readonly AutoQuotaCandidate[],
   time: AutoQuotaPolicyTime,
   reviewOfDriver?: AutoQuotaEntitlement["driver"],
-  tierDistance?: (candidate: AutoQuotaCandidate) => number,
+  standingOf?: (candidate: AutoQuotaCandidate) => AutoModelStanding,
   requestId?: string,
 ) {
-  const replay = quotaRanking(candidates, time, reviewOfDriver, tierDistance, requestId);
+  const replay = quotaRanking(candidates, time, reviewOfDriver, standingOf, requestId);
   const result = rankQuota(replay);
   if (!result) return null;
   return {

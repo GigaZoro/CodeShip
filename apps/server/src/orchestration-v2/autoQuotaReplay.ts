@@ -29,6 +29,8 @@ const row = Schema.Struct({
   signIn: Schema.Boolean,
   sameDriver: Schema.Boolean,
   tierDistance: amount,
+  family: Schema.NullOr(Schema.Natural),
+  versionsBehind: Schema.Natural,
   usedUp: Schema.Boolean,
   planResetMs: optionalAmount,
   unreadWeek: Schema.Boolean,
@@ -47,7 +49,7 @@ const row = Schema.Struct({
 });
 const snapshot = Schema.fromJsonString(
   Schema.Struct({
-    version: Schema.Literal(2),
+    version: Schema.Literal(3),
     ranking: Schema.Struct({
       nowMs: amount,
       epochStartMs: amount,
@@ -63,7 +65,7 @@ const decodeSnapshot = Schema.decodeOption(snapshot, { onExcessProperty: "error"
 export function encodeQuotaReplay(ranking: QuotaRanking): string | null {
   // Dropping individual routes could make a bad choice look unavoidable.
   if (ranking.rows.length > MAX_ROUTES) return null;
-  const detail = encodeSnapshot({ version: 2, ranking });
+  const detail = encodeSnapshot({ version: 3, ranking });
   return Option.isSome(detail) && Buffer.byteLength(detail.value) <= MAX_QUOTA_REPLAY_BYTES
     ? detail.value
     : null;

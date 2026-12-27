@@ -11,6 +11,7 @@ import {
   getProviderOptionCurrentValue,
   getProviderOptionDescriptors,
   readCustomModelEntries,
+  stripClaudeBackendDecoration,
 } from "@t3tools/shared/model";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 
@@ -233,15 +234,6 @@ export function resolveClaudeCatalogModel(
       entry.model.aliases?.some((alias) => alias.toLowerCase() === value.toLowerCase()),
     )
   );
-}
-
-// Cloud backends decorate first-party ids: Bedrock adds a region prefix and a
-// version ("us.anthropic.claude-opus-4-6-v1"), Vertex adds "@<date>".
-function stripClaudeBackendDecoration(wireModel: string): string {
-  return wireModel
-    .replace(/^(?:[a-z-]+\.)?anthropic\./, "")
-    .replace(/-v\d+(?::\d+)?$/, "")
-    .replace(/@[^@]*$/, "");
 }
 
 /**

@@ -49,6 +49,7 @@ import {
   readCustomModelEntries,
   resolveSelectableModel,
   type SelectableModelOption,
+  stripClaudeBackendDecoration,
   withLegacyOptionSelections,
 } from "./model.ts";
 import {
@@ -257,8 +258,38 @@ export function canAccountRun(
 }
 
 // Both `claude-opus-5-5` and the older `claude-4.6-opus` naming.
-const CLAUDE_OPUS_FAMILY =
-  /^(?:claude[ -])?(?:(\d+(?:[.-]\d+)*)[ -])?opus\b(?:[ .-]+(\d+(?:[.-]\d+)*))?/i;
+const CLAUDE_OPUS_FAMILY = /^claude-(?:\d+(?:[.-]\d+)*-)?opus\b/;
+
+const BARE_CLAUDE_NAME = /^(?=(?:\d+(?:[.-]\d+)*[ -])?(?:opus|sonnet|haiku)\b)/i;
+
+/**
+ * How Auto reads a model, however its provider or cloud backend writes it: `Opus 5.5` and
+ * `us.anthropic.claude-opus-5-5-v1:0` both name a `claude-opus`.
+ */
+function autoModelName(identity: string): string {
+  const name = stripClaudeBackendDecoration(identity.split("/").at(-1)!)
+    .replace(/^openai\./i, "")
+    .replace(BARE_CLAUDE_NAME, "claude-");
+  return antigravityModelFamily(name) ?? name;
+}
+
+const RELEASE_DATE = /[ .-]\d{4}-?\d{2}-?\d{2}(?!\d)/;
+
+// Before or after the family name.
+const MODEL_VERSION = /(?:^|[ .-])(\d{1,3}(?:[.-]\d{1,3}){0,3})(?![a-z\d])/i;
+
+/** The version in a model's name, without its release date. `5` and `5.0` are one version. */
+function modelVersion(name: string): string | undefined {
+  const version = MODEL_VERSION.exec(name.replace(RELEASE_DATE, ""))?.[1];
+  return version
+    ?.split(/[.-]/)
+    .map(Number)
+    .join(".")
+    .replace(/(?:\.0)+$/, "");
+}
+
+export const compareModelVersions = (left: string, right: string) =>
+  left.localeCompare(right, "en", { numeric: true });
 
 interface NativeAutoProfile {
   readonly family: RegExp;
@@ -276,7 +307,7 @@ const NATIVE_AUTO_PROFILES = new Map<string, ReadonlyArray<NativeAutoProfile>>([
     "antigravity",
     [
       {
-        family: /^gemini-(?:(\d+(?:[.-]\d+)*)-)?neon\b(?:[.-]+(\d+(?:[.-]\d+)*))?/i,
+        family: /^gemini-(?:\d+(?:[.-]\d+)*-)?neon\b/,
         optionIds: ANTIGRAVITY_THINKING_OPTION_IDS,
         xhigh: "required",
       },
@@ -289,7 +320,7 @@ const NATIVE_AUTO_PROFILES = new Map<string, ReadonlyArray<NativeAutoProfile>>([
     "codex",
     [
       {
-        family: /^(?:openai\.)?gpt[ -](\d+(?:\.\d+)*)[ -]astra\b/i,
+        family: /^gpt-\d+(?:\.\d+)*-astra\b/,
         optionIds: ["reasoningEffort"],
         xhigh: "required",
       },
@@ -306,10 +337,10 @@ type AutoProfileModel = Pick<ServerProviderModel, "slug"> & {
 };
 
 const QUOTA_AUTO_TIERS: ReadonlyArray<readonly [AutoCapabilityTier, RegExp]> = [
-  ["frontier", /^(?:gpt-.*astra|gemini-.*neon)\b/i],
-  ["fast", /^(?:claude-.*haiku|gpt-.*(?:luna|sol|mini)|gemini-.*(?:flash|hydrogen))\b/i],
-  ["standard", /^(?:claude-.*sonnet|gpt-.*terra|gemini-.*carbon)\b/i],
-  ["deep", /^(?:gpt-.*codex|gemini-.*(?:argon|pro))\b/i],
+  ["frontier", /^(?:claude-.*opus|gpt-.*astra|gemini-.*neon)\b/],
+  ["fast", /^(?:claude-.*haiku|gpt-.*(?:luna|sol|mini)|gemini-.*(?:flash(?:-lite)?|hydrogen))\b/],
+  ["standard", /^(?:claude-.*sonnet|gpt-.*terra|gemini-.*carbon)\b/],
+  ["deep", /^(?:gpt-.*codex|gemini-.*(?:argon|pro))\b/],
 ];
 
 const ORCHESTRATOR_NAME = /(?:^|[^a-z0-9])orchestrator(?:[^a-z0-9]|$)/i;
@@ -326,12 +357,31 @@ export const isMetaOrchestratorModel = (
       typeof identity === "string" && ORCHESTRATOR_NAME.test(identity.split("/").at(-1)!),
   );
 
-export function quotaAwareAutoModelTier(model: AutoProfileModel): AutoCapabilityTier | null {
+/** Its tier, its model family without a version, and that version when its name has one. */
+function classifyAutoModel(model: AutoProfileModel) {
   if (model.isCustom || isMetaOrchestratorModel(model)) return null;
-  const slug = (model.nativeModelFamily ?? model.slug).split("/").at(-1)!;
-  const family = (antigravityModelFamily(slug) ?? slug).replace(/^openai\./i, "");
-  if (CLAUDE_OPUS_FAMILY.test(family)) return "frontier";
-  return QUOTA_AUTO_TIERS.find(([, pattern]) => pattern.test(family))?.[0] ?? null;
+  const name = autoModelName(model.nativeModelFamily ?? model.slug);
+  for (const [tier, pattern] of QUOTA_AUTO_TIERS) {
+    const family = pattern.exec(name)?.[0].replace(MODEL_VERSION, "");
+    if (family !== undefined) return { tier, family, version: modelVersion(name) };
+  }
+  return null;
+}
+
+export function quotaAwareAutoModelTier(model: AutoProfileModel): AutoCapabilityTier | null {
+  return classifyAutoModel(model)?.tier ?? null;
+}
+
+/** What Auto needs to tell an older model from a newer one that replaces it. */
+export interface AutoModelVersion {
+  readonly family: string;
+  readonly version: string;
+}
+
+/** Null for a model without a tier or a readable version: Auto cannot tell what replaces it. */
+export function quotaAwareAutoModelVersion(model: AutoProfileModel): AutoModelVersion | null {
+  const { family, version } = classifyAutoModel(model) ?? {};
+  return family === undefined || version === undefined ? null : { family, version };
 }
 
 /**
@@ -428,9 +478,10 @@ function nativeAutoProfile(
       account.driver === "antigravity"
         ? (antigravityModelFamily(model.slug) ?? model.nativeModelFamily)
         : model.slug;
-    const match = identity === undefined ? null : profile.family.exec(identity);
-    if (match === null || !supportsNativeAutoOptions(model, required)) return [];
-    const version = (match[1] ?? match[2] ?? "").replaceAll("-", ".");
+    if (identity === undefined) return [];
+    const name = autoModelName(identity);
+    if (!profile.family.test(name) || !supportsNativeAutoOptions(model, required)) return [];
+    const version = modelVersion(name) ?? "";
     if (requested !== undefined) {
       return [{ model, optionId: undefined, xhigh: false, version }];
     }
@@ -448,7 +499,7 @@ function nativeAutoProfile(
   });
   const [preferred] = eligible.sort(
     (left, right) =>
-      right.version.localeCompare(left.version, "en", { numeric: true }) ||
+      compareModelVersions(right.version, left.version) ||
       Number(right.xhigh) - Number(left.xhigh) ||
       Number(right.model.isDefault === true) - Number(left.model.isDefault === true),
   );
