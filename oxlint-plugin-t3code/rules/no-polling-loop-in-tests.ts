@@ -7,7 +7,14 @@ const TEST_FILE_PATTERN = /\.(?:test|spec)\.[cm]?[jt]sx?$/u;
 const FUNCTIONS = new Set(["ArrowFunctionExpression", "FunctionExpression", "FunctionDeclaration"]);
 const COUNTER_OPERATORS = new Set(["<", "<=", ">", ">="]);
 const TIMERS = new Set(["setImmediate", "setTimeout"]);
-const GROWING_COUNTS = ["length", "size"];
+const BREAKABLE = new Set([
+  "DoWhileStatement",
+  "ForInStatement",
+  "ForOfStatement",
+  "ForStatement",
+  "SwitchStatement",
+  "WhileStatement",
+]);
 const MESSAGE =
   "Polling loop in a test. Spinning on `yieldNow`/`sleep`/`TestClock.adjust` is scheduler- and load-dependent. Await the `Deferred`, `Queue.take`, `Stream` element, `drain()`, or `expect.poll` that marks the milestone.";
 
@@ -115,22 +122,39 @@ const isClockMove = (sourceCode: SourceCode, node: unknown): boolean => {
   );
 };
 
+const leavesLoop = (branch: ESTree.Statement | null, nested: boolean): boolean => {
+  const last = branch?.type === "BlockStatement" ? branch.body.at(-1) : branch;
+  return (
+    last?.type === "ReturnStatement" ||
+    last?.type === "ThrowStatement" ||
+    (last?.type === "BreakStatement" && !nested)
+  );
+};
+
 // Virtual time outruns real I/O, so a loop that only moves the test clock is a poll. One that also
-// awaits work each round, such as a drain, is paced by it. Awaits in a condition read the predicate.
+// awaits work each round, such as a drain, is paced by it. An await in a condition reads the
+// predicate, and one in a branch that leaves the loop paces no further round.
 const onlyMovesClock = (sourceCode: SourceCode, body: ESTree.Node): boolean => {
   let moves = false;
-  const awaitsWork = (node: unknown): boolean => {
-    if (Array.isArray(node)) return node.some(awaitsWork);
+  const awaitsWork = (node: unknown, nested: boolean): boolean => {
+    if (Array.isArray(node)) return node.some((child) => awaitsWork(child, nested));
     if (!isNode(node) || FUNCTIONS.has(node.type)) return false;
-    if (node.type === "IfStatement") return awaitsWork([node.consequent, node.alternate]);
+    if (node.type === "IfStatement") {
+      return [node.consequent, node.alternate].some(
+        (branch) => !leavesLoop(branch, nested) && awaitsWork(branch, nested),
+      );
+    }
     if (node.type === "YieldExpression" || node.type === "AwaitExpression") {
       if (!isClockMove(sourceCode, node.argument)) return true;
       moves = true;
       return false;
     }
-    return Object.entries(node).some(([key, value]) => key !== "parent" && awaitsWork(value));
+    const inner = nested || BREAKABLE.has(node.type);
+    return Object.entries(node).some(
+      ([key, value]) => key !== "parent" && awaitsWork(value, inner),
+    );
   };
-  return !awaitsWork(body) && moves;
+  return !awaitsWork(body, false) && moves;
 };
 
 const hasConditionalExit = (body: ESTree.Node): boolean =>
@@ -147,18 +171,10 @@ const hasConditionalExit = (body: ESTree.Node): boolean =>
       ),
   );
 
-// A number, a name, a field such as `input.minutes`, or arithmetic on them. `events.length` and
-// `seen.size` grow with the system under test, so they are no bound.
-const isFixedBound = (node: unknown): boolean => {
+const isNumericBound = (node: unknown): boolean => {
   const expression = unwrapExpression(node);
   if (Option.isNone(expression)) return false;
   const value = expression.value;
-  if (value.type === "BinaryExpression")
-    return isFixedBound(value.left) && isFixedBound(value.right);
-  if (value.type === "MemberExpression") {
-    const property = Option.some(value.property);
-    return !value.computed && !GROWING_COUNTS.some((name) => isIdentifier(property, name));
-  }
   return (
     value.type === "Identifier" || (value.type === "Literal" && typeof value.value === "number")
   );
@@ -174,7 +190,7 @@ const updatesCounter = (node: unknown, name: string): boolean =>
         isIdentifier(unwrapExpression(child.left), name)),
   );
 
-// A bare counter (`i < 3`, `second < minutes * 60`) that the loop itself advances
+// A bare counter (`i < 3`, `attempt < max`) that the loop itself advances
 // bounds the loop without asking anything about the system under test.
 // `events.length < 1` or a counter nobody increments is a predicate.
 const isCounterTest = (loop: LoopNode): boolean => {
@@ -192,7 +208,7 @@ const isCounterTest = (loop: LoopNode): boolean => {
     return (
       Option.isSome(name) &&
       name.value.type === "Identifier" &&
-      isFixedBound(bound) &&
+      isNumericBound(bound) &&
       updatesCounter(advances, name.value.name)
     );
   });

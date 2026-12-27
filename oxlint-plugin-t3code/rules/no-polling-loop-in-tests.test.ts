@@ -201,13 +201,10 @@ describe("t3code/no-polling-loop-in-tests", () => {
       import * as Effect from "effect/Effect";
       import * as TestClock from "effect/testing/TestClock";
 
-      export const watch = (input: { readonly minutes: number }) =>
+      export const watch = (minutes: number) =>
         Effect.gen(function* () {
-          for (let second = 0; second < input.minutes * 60; second += 1) {
-            yield* TestClock.adjust("1 second");
-          }
           let minute = 0;
-          while (minute < input.minutes) {
+          while (minute < minutes) {
             minute += 1;
             yield* TestClock.adjust("1 minute");
           }
@@ -269,26 +266,67 @@ describe("t3code/no-polling-loop-in-tests", () => {
   );
 
   rule.invalid(
-    "reports a clock poll whose counter runs up to a growing length",
+    "reports a clock poll whose counter runs up to a status it reads each round",
     `
       import * as Effect from "effect/Effect";
       import * as TestClock from "effect/testing/TestClock";
 
-      export const drainAll = (events: Array<number>) =>
+      export const drainAll = (status: () => Effect.Effect<{ readonly pending: number }>) =>
         Effect.gen(function* () {
-          for (let seen = 0; seen < events.length; seen++) yield* TestClock.adjust("1 second");
+          for (let tick = 0; tick < (yield* status()).pending; tick++) {
+            yield* TestClock.adjust("1 second");
+          }
         });
     `,
   );
 
   rule.invalid(
-    "reports a yieldNow poll whose counter runs up to a growing size",
+    "reports a yieldNow poll whose counter runs up to a status it reads each round",
     `
       import * as Effect from "effect/Effect";
 
-      export const drainAll = (seen: Set<string>) =>
+      export const drainAll = (status: () => Effect.Effect<{ readonly pending: number }>) =>
         Effect.gen(function* () {
-          for (let index = 0; index < seen.size; index++) yield* Effect.yieldNow;
+          for (let tick = 0; tick < (yield* status()).pending; tick++) yield* Effect.yieldNow;
+        });
+    `,
+  );
+
+  rule.invalid(
+    "reports a clock poll that only awaits other work on its way out",
+    `
+      import * as Effect from "effect/Effect";
+      import type * as FileSystem from "effect/FileSystem";
+      import * as TestClock from "effect/testing/TestClock";
+
+      export const readOnceWritten = (fs: FileSystem.FileSystem, file: string) =>
+        Effect.gen(function* () {
+          while (true) {
+            if (yield* fs.exists(file)) return yield* fs.readFileString(file);
+            yield* TestClock.adjust("1 minute");
+          }
+        });
+    `,
+  );
+
+  rule.valid(
+    "allows a clock loop paced by work an inner loop awaits before it breaks",
+    `
+      import * as Effect from "effect/Effect";
+      import * as Queue from "effect/Queue";
+      import * as TestClock from "effect/testing/TestClock";
+
+      export const untilSettled = (reads: ReadonlyArray<Queue.Queue<number>>, settled: () => boolean) =>
+        Effect.gen(function* () {
+          while (!settled()) {
+            yield* TestClock.adjust("1 minute");
+            for (const read of reads) {
+              if (settled()) {
+                yield* Queue.take(read);
+                break;
+              }
+            }
+          }
         });
     `,
   );

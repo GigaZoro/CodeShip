@@ -1397,14 +1397,16 @@ it.layer(layerTest)("AntigravityDriver", (it) => {
       /** Leaves a database as a killed runtime does, last written at the test clock's start. */
       const leaveOpen = Effect.fnUntraced(function* (sessionId: string) {
         const database = path.join(conversations, `${sessionId}.db`);
-        const live = new NodeSqlite.DatabaseSync(`${database}.live`);
+        const live = yield* Effect.acquireRelease(
+          Effect.sync(() => new NodeSqlite.DatabaseSync(`${database}.live`)),
+          (open) => Effect.sync(() => open.close()),
+        );
         live.exec("PRAGMA journal_mode = WAL; CREATE TABLE steps (text TEXT)");
         yield* fs.copyFile(`${database}.live`, database);
         yield* fs.copyFile(`${database}.live-wal`, `${database}-wal`);
-        live.close();
         yield* fs.utimes(`${database}-wal`, 0, 0);
         return `${database}-wal`;
-      });
+      }, Effect.scoped);
       // A sweep runs on real files and a real SQLite worker, so only its own report says it is done.
       const reports = yield* Queue.unbounded<unknown>();
       const closedOne = [

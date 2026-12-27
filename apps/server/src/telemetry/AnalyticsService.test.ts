@@ -181,7 +181,8 @@ const sendFor = (
 
     yield* Effect.gen(function* () {
       yield* record;
-      for (let second = 0; second < minutes * 60; second += 1) {
+      const seconds = minutes * 60;
+      for (let second = 0; second < seconds; second += 1) {
         yield* TestClock.adjust("1 second");
       }
     }).pipe(Effect.provide(runtimeLayer));
