@@ -1388,10 +1388,10 @@ describe("PreviewManager", () => {
             const ipcOn = (preview.webContents as Electron.WebContents).ipc.on as ReturnType<
               typeof vi.fn
             >;
-            const pageUnhandledShortcut = ipcOn.mock.calls.find(
-              ([channel]) => channel === "preview:page-unhandled-shortcut",
+            const pageShortcut = ipcOn.mock.calls.find(
+              ([channel]) => channel === "preview:page-shortcut",
             )![1];
-            pageUnhandledShortcut(
+            pageShortcut(
               {},
               {
                 key: "f",
@@ -1400,6 +1400,7 @@ describe("PreviewManager", () => {
                 ctrlKey: !usesMeta,
                 shiftKey: false,
                 altKey: false,
+                handled: false,
               },
             );
             expect(send).toHaveBeenCalledExactlyOnceWith(
@@ -1408,7 +1409,9 @@ describe("PreviewManager", () => {
               "shortcut",
             );
 
-            Object.assign(preview.webContents, { focusedFrame: { processId: 1, routingId: 2 } });
+            Object.assign(preview.webContents, {
+              focusedFrame: { processId: 1, routingId: 2, parent: mainFrame },
+            });
             beforeInput(
               { preventDefault } as never,
               { ...findKey, shift: false, alt: false } as never,
@@ -1420,7 +1423,19 @@ describe("PreviewManager", () => {
             yield* manager.setForwardedShortcuts([
               { command: "preview.find", shortcut: parseKeybindingShortcut("ctrl+alt+8")! },
             ]);
-            pageUnhandledShortcut(
+            beforeInput(
+              { preventDefault } as never,
+              {
+                type: "keyDown",
+                key: "[",
+                code: "Digit8",
+                meta: false,
+                control: true,
+                shift: false,
+                alt: true,
+              } as never,
+            );
+            pageShortcut(
               {},
               {
                 key: "[",
@@ -1429,6 +1444,7 @@ describe("PreviewManager", () => {
                 ctrlKey: true,
                 shiftKey: false,
                 altKey: true,
+                handled: false,
               },
             );
             expect(send).toHaveBeenCalledTimes(usesMeta ? 2 : 1);
@@ -2406,6 +2422,7 @@ describe("PreviewManager", () => {
       yield* manager.setForwardedShortcuts([
         { command: "preview.focusUrl", shortcut: parseKeybindingShortcut("mod+l")! },
         { command: "preview.find", shortcut: parseKeybindingShortcut("mod+f")! },
+        { command: "preview.zoomIn", shortcut: parseKeybindingShortcut("mod+i")! },
       ]);
       // The page answers a key only once it handled it, after the window heard of it.
       let answer: (() => void) | undefined;
@@ -2416,7 +2433,7 @@ describe("PreviewManager", () => {
             })
           : answerPlaywright(method),
       );
-      const press = (key: string) => {
+      const press = (key: string, more: Partial<Electron.Input> = {}) => {
         const preventDefault = vi.fn();
         guest.events.emit(
           "before-input-event",
@@ -2429,6 +2446,7 @@ describe("PreviewManager", () => {
             control: false,
             shift: false,
             alt: false,
+            ...more,
           },
         );
         return preventDefault.mock.calls.length === 0 ? "the page's" : "the app's";
@@ -2449,21 +2467,23 @@ describe("PreviewManager", () => {
           yield* settle;
           return whose;
         });
-      const leavesUnhandled = vi
+      const report = vi
         .mocked(guest.wc.ipc.on)
-        .mock.calls.find(([channel]) => channel === "preview:page-unhandled-shortcut")![1];
-      const findKeys = {
-        key: "f",
-        code: "KeyF",
-        metaKey: true,
-        ctrlKey: false,
-        shiftKey: false,
-        altKey: false,
-      };
+        .mock.calls.find(([channel]) => channel === "preview:page-shortcut")![1];
+      const pageReports = (outcome: "handled" | "unhandled", key = "f") =>
+        report({} as never, {
+          key,
+          code: `Key${key.toUpperCase()}`,
+          metaKey: true,
+          ctrlKey: false,
+          shiftKey: false,
+          altKey: false,
+          handled: outcome === "handled",
+        });
 
       expect(yield* agentPresses("l")).toBe("the page's");
       expect(yield* agentPresses("f")).toBe("the page's");
-      leavesUnhandled({} as never, findKeys);
+      pageReports("unhandled");
       // A reload is the page's own, but the person did not use its shortcut.
       expect(yield* agentPresses("r")).toBe("the app's");
       expect(reload).toHaveBeenCalledOnce();
@@ -2473,17 +2493,60 @@ describe("PreviewManager", () => {
       expect(press("l")).toBe("the app's");
       expect(app.focus).toHaveBeenCalledOnce();
       expect(press("f")).toBe("the page's");
-      leavesUnhandled({} as never, findKeys);
-      const forwarded = [
+      pageReports("unhandled");
+      expect(app.send.mock.calls).toEqual([
         ["desktop:menu-action", "preview.focusUrl", "shortcut"],
         ["desktop:menu-action", "preview.find", "shortcut"],
-      ];
-      expect(app.send.mock.calls).toEqual(forwarded);
+      ]);
 
-      // The page took that one for itself, and leaves the agent's next one unhandled.
+      /** How often the app takes a press while the page reports these, one for each press. */
+      const taken = (...outcomes: ReadonlyArray<"handled" | "unhandled">) => {
+        app.send.mockClear();
+        return outcomes.map((outcome) => {
+          pageReports(outcome);
+          return app.send.mock.calls.length;
+        });
+      };
+      // Both press it before the page reports either press, in one order and then the other.
+      press("f");
       yield* agentPresses("f");
-      leavesUnhandled({} as never, findKeys);
-      expect(app.send.mock.calls).toEqual(forwarded);
+      expect(taken("unhandled", "handled")).toEqual([1, 1]);
+      yield* agentPresses("f");
+      press("f");
+      expect(taken("unhandled", "handled")).toEqual([0, 0]);
+      yield* agentPresses("f");
+      press("f");
+      expect(taken("handled", "unhandled")).toEqual([0, 1]);
+
+      // A press the page never reports leaves its place to nobody else's: one that a frame of it
+      // took, one that a new page replaced, and one that got lost.
+      const frame = { parent: {} };
+      Object.assign(guest.wc, { focusedFrame: frame });
+      press("f");
+      Object.assign(guest.wc, { focusedFrame: {} });
+      yield* agentPresses("f");
+      expect(taken("unhandled")).toEqual([0]);
+      press("f");
+      guest.events.emit("did-navigate", {});
+      yield* agentPresses("f");
+      expect(taken("unhandled")).toEqual([0]);
+      const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
+      yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
+      press("f");
+      now.mockReturnValue(1_005_001);
+      yield* agentPresses("f");
+      expect(taken("unhandled")).toEqual([0]);
+      // It reports presses in their order, so this one says that the older one got lost.
+      press("f");
+      press("i");
+      pageReports("unhandled", "i");
+      expect(app.send.mock.calls).toEqual([["desktop:menu-action", "preview.zoomIn", "shortcut"]]);
+      yield* agentPresses("f");
+      expect(taken("unhandled")).toEqual([0]);
+      // The page reports nothing of a key that is held down.
+      press("f", { isAutoRepeat: true });
+      yield* agentPresses("f");
+      expect(taken("unhandled")).toEqual([0]);
     }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
 
@@ -3584,7 +3647,8 @@ describe("PreviewManager", () => {
             {
               isDevToolsOpened: () => false,
               getUserAgent: () => "Electron",
-              focusedFrame: null as object | null,
+              // The person last clicked into both pages, whoever works there now.
+              focusedFrame: {},
               ipc: { on: ipcOn, off: vi.fn() },
             },
           );
@@ -3613,7 +3677,7 @@ describe("PreviewManager", () => {
         JSON.stringify({ type: "agentStep", ...persons.serverTab, active: true }),
       );
       expect(asks(persons.contents)).toBe(false);
-      persons.contents.focusedFrame = {} as Electron.WebFrameMain;
+      persons.press();
       expect(asks(persons.contents)).toBe(true);
 
       // A page that is no browser tab's keeps Electron's own behavior.
@@ -3985,12 +4049,15 @@ describe("PreviewManager", () => {
           expect(yield* openBlankLink).toBe(true);
         }
 
-        // A person clicking in the guest itself gives it a focused frame.
+        // A person clicks in the page, which has the keyboard focus from then on.
         Object.assign(contents, { focusedFrame: {} });
+        const personClicks = vi
+          .mocked(contents.on)
+          .mock.calls.find(([event]) => String(event) === "before-mouse-event")![1];
+        personClicks({} as never, { type: "mouseDown", button: "left" } as never);
         expect(yield* openBlankLink).toBe(false);
 
-        // So does the agent's own press, before the page opens the link it presses.
-        Object.assign(contents, { focusedFrame: null });
+        // The agent's own press comes later, and the focus stays where it is.
         yield* agentSends(2, "Input.dispatchMouseEvent", {
           type: "mousePressed",
           x: 1,
@@ -4008,7 +4075,6 @@ describe("PreviewManager", () => {
             ),
           ),
         );
-        Object.assign(contents, { focusedFrame: {} });
         expect(yield* openBlankLink).toBe(true);
       }).pipe(Effect.provide(managerLayer()), Effect.scoped),
   );
