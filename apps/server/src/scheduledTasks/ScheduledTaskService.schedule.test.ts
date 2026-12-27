@@ -4563,9 +4563,8 @@ it.effect.each([
         ),
       );
       const boundSelection = yield* Ref.make<ModelSelection>(autoSelection);
-      /** The route a silent compaction proved, behind the run the thread still presents. */
+      /** Where a silent compaction moved the thread, behind the run it still presents. */
       const compactionRoute = yield* Ref.make<ModelSelection | null>(null);
-      const compactionRunId = RunId.make("run:bound-auto:silent-compaction");
       const pickedRoutes = yield* Ref.make<ReadonlyArray<ModelSelection>>([]);
       const weeklyReading = yield* Ref.make<ServerProvider["usageLimits"]>(undefined);
       const snapshots = yield* PubSub.unbounded<ReadonlyArray<ServerProvider>>();
@@ -4673,15 +4672,16 @@ it.effect.each([
       const threadsLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
         getThreadShell: (id) =>
           Effect.all([Ref.get(boundSelection), Ref.get(compactionRoute)]).pipe(
-            Effect.map(([selection, proven]) =>
+            Effect.map(([selection, compactedOn]) =>
               id === boundThreadId
                 ? ({
                     id: boundThreadId,
                     projectId,
-                    providerInstanceId: (proven ?? selection).instanceId,
-                    modelSelection: proven ? { ...proven, quotaAwareAuto: true } : selection,
+                    providerInstanceId: (compactedOn ?? selection).instanceId,
+                    modelSelection: compactedOn
+                      ? { ...compactedOn, quotaAwareAuto: true }
+                      : selection,
                     latestRunModelSelection: selection,
-                    ...(proven && { autoRouteOwnerRunId: compactionRunId }),
                     activeProviderThreadId: "provider-thread:bound-auto" as never,
                     latestRunId: RunId.make("run:bound-auto:1"),
                     runtimeMode: "full-access",
@@ -4693,17 +4693,12 @@ it.effect.each([
             ),
           ),
         getThreadRecords: () =>
-          Ref.get(compactionRoute).pipe(
-            Effect.map(
-              (selection) =>
-                ({
-                  thread: { deletedAt: null },
-                  runs: selection ? [{ id: compactionRunId, autoRoute: { selection } }] : [],
-                  subagents: [],
-                  providerThreads: [],
-                }) as never,
-            ),
-          ),
+          Effect.succeed({
+            thread: { deletedAt: null },
+            runs: [],
+            subagents: [],
+            providerThreads: [],
+          } as never),
         sendToThread: (input) =>
           Ref.update(boundSends, (sent) => [...sent, input]).pipe(
             Effect.as({ commandId: "cmd", threadId: boundThreadId } as never),
@@ -5099,8 +5094,8 @@ it.effect.each([
         );
 
         // 2b. claudeA has run out, and a silent compaction moved the thread to claudeB, which has
-        // room but no frontier model. The task runs on the thread's own route instead of waiting
-        // for claudeA, which the thread still presents (AB#20440).
+        // room but no model a new Auto route would pick. The task runs where the thread is instead
+        // of waiting for claudeA, which the thread still presents (AB#20440).
         yield* Ref.set(providersRef, [
           makeClaude(claudeA),
           {
@@ -5119,7 +5114,6 @@ it.effect.each([
             threadId: boundThreadId,
             threadMode: "continue",
             modelSelection: autoSelection,
-            routingConstraints: { minTier: "frontier" },
           }),
           ScheduledTaskService.CHANGED_IN_APP,
         );

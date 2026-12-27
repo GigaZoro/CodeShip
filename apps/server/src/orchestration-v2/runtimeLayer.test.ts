@@ -55,6 +55,7 @@ import * as WorkflowForge from "../workflows/WorkflowForge.ts";
 import * as ProviderSkillsTestkit from "../provider/ProviderSkills.testkit.ts";
 import { evidenceKey, makeDispatchRecorder } from "./StopDecisionEvidence.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
+import { matchingAutoRoute } from "./autoRouteProof.ts";
 import type { DispatchCommand } from "./CommandPolicy.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { AccountRouting, layer as accountRoutingLayer, runLiftsScope } from "./AccountRouting.ts";
@@ -22903,13 +22904,6 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
   let codexPaysPerUse: boolean;
   // Accounts whose workspace funding the registry has a recent reading for.
   let fundingRead: boolean;
-  beforeEach(() => {
-    codexHasRoom = false;
-    codexAlternateHasRoom = false;
-    claudeHasRoom = true;
-    codexPaysPerUse = false;
-    fundingRead = true;
-  });
   const fundingProbes: Array<ProviderInstanceId> = [];
   const routingLayer = accountRoutingLayer.pipe(
     Layer.provide(
@@ -22967,6 +22961,13 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
   it.layer(layerTest.pipe(Layer.provide(routingLayer)))(
     "usage-limit failover, queued wake-ups, Auto routing with queued runs, and limitRecovery lifecycle (AB#14880)",
     (it) => {
+      beforeEach(() => {
+        codexHasRoom = false;
+        codexAlternateHasRoom = false;
+        claudeHasRoom = true;
+        codexPaysPerUse = false;
+        fundingRead = true;
+      });
       const setupLimitedThread = Effect.fnUntraced(function* (
         threadId: ThreadId,
         options: {
@@ -23233,15 +23234,17 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               routingLayer,
               Layer.mock(AutoQuotaRouting.AutoQuotaRouting)({
                 withAdmission: (effect) => effect,
-                select: () =>
-                  Effect.sync(() =>
-                    claudeHasRoom
-                      ? { ...autoDecision, driver: claudeDriver, selection: claudeSelection }
-                      : {
-                          ...autoDecision,
-                          selection: { ...modelSelection, instanceId: alternateInstanceId },
-                        },
-                  ),
+                select: ({ requiredOptions }) =>
+                  Effect.sync(() => ({
+                    ...autoDecision,
+                    ...(claudeHasRoom ? { driver: claudeDriver } : {}),
+                    selection: {
+                      ...(claudeHasRoom
+                        ? claudeSelection
+                        : { ...modelSelection, instanceId: alternateInstanceId }),
+                      ...(requiredOptions && { options: requiredOptions }),
+                    },
+                  })),
               }),
             ]),
           ),
@@ -23388,9 +23391,15 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
           }),
       );
 
-      it.effect.each(["while it runs", "after it ends"] as const)(
-        "keeps an Auto message on the account a silent /compact switched to, sent %s (AB#20440)",
-        (sent) =>
+      it.effect.each([
+        { sent: "while it runs", running: true },
+        { sent: "after it ends" },
+        { sent: "while it runs and its agent changed mode", running: true, changesMode: true },
+        { sent: "after it ends and its agent changed mode", changesMode: true },
+        { sent: "after its account ran out", runsOut: true },
+      ])(
+        "starts an Auto message a silent /compact switched accounts before, sent $sent (AB#20440)",
+        ({ sent, running = false, changesMode = false, runsOut = false }) =>
           Effect.gen(function* () {
             codexHasRoom = true;
             codexAlternateHasRoom = true;
@@ -23401,7 +23410,11 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             const settings = yield* ServerSettings.ServerSettingsService;
             const threadId = ThreadId.make(`silent-compact-owner:${sent.replaceAll(" ", "-")}`);
             const projectId = ProjectId.make(`${threadId}:project`);
-            const auto = { ...modelSelection, quotaAwareAuto: true };
+            const shown = {
+              ...modelSelection,
+              options: [{ id: "reasoningEffort", value: "xhigh" }],
+            };
+            const auto = { ...shown, quotaAwareAuto: true };
             const byPerson = { createdBy: "user", creationSource: "web" } as const;
             const now = yield* DateTime.now;
             const runs = orchestrator
@@ -23472,9 +23485,9 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
               text: "First turn",
               attachments: [],
               ...byPerson,
-              modelSelection,
+              modelSelection: shown,
               requestedModelSelection: auto,
-              autoRoute: autoDecision,
+              autoRoute: { ...autoDecision, selection: shown },
               dispatchMode: { type: "start_immediately" },
             });
             const firstRun = (yield* runs)[0]!;
@@ -23493,25 +23506,53 @@ it.layer(layerProductionBrowserAccessTest)("production agent browser access", (i
             });
             const compaction = (yield* runs)[1]!;
             assert.equal(compaction.providerInstanceId, alternateInstanceId);
-            if (sent === "after it ends") yield* complete(compaction);
-            const shell = yield* orchestrator.getThreadShell(threadId);
-            assert.equal(shell?.latestRunId, firstRun.id);
-            assert.equal(shell?.autoRouteOwnerRunId, compaction.id);
+            if (!running) yield* complete(compaction);
+            const { thread } = yield* orchestrator.getThreadProjection(threadId);
+            assert.equal(thread.autoRouteOwnerRunId, compaction.id);
+            assert.equal((yield* orchestrator.getThreadShell(threadId))?.latestRunId, firstRun.id);
 
-            codexHasRoom = true;
+            const expected: ModelSelection = runsOut
+              ? claudeSelection
+              : {
+                  ...modelSelection,
+                  instanceId: alternateInstanceId,
+                  ...(changesMode && { options: [{ id: "mode", value: "default" }] }),
+                };
+            if (changesMode)
+              yield* eventSink.write({
+                events: [
+                  {
+                    id: EventId.make(`${threadId}:mode-changed`),
+                    type: "thread.model-selection-updated",
+                    threadId,
+                    occurredAt: now,
+                    payload: { ...thread, modelSelection: { ...expected, quotaAwareAuto: true } },
+                  },
+                ],
+              });
+            codexHasRoom = !runsOut;
+            codexAlternateHasRoom = !runsOut;
+            claudeHasRoom = runsOut;
             const messageId = MessageId.make(`${threadId}:next`);
             yield* sendToChat(threadId, {
               messageId,
               text: "Continue",
               modelSelection: auto,
-              dispatchMode: {
-                type: sent === "after it ends" ? "start_immediately" : "queue_after_active",
-              },
+              dispatchMode: { type: running ? "queue_after_active" : "start_immediately" },
               ...byPerson,
             });
-            assert.equal(
-              (yield* runs).find((run) => run.userMessageId === messageId)?.providerInstanceId,
-              alternateInstanceId,
+            if (running) {
+              yield* complete(compaction);
+              yield* orchestrator.resumeQueuedRuns;
+            }
+            const after = yield* orchestrator.getThreadProjection(threadId);
+            const next = after.runs.find((run) => run.userMessageId === messageId)!;
+            assert.equal(next.status, "starting");
+            assert.deepEqual(next.modelSelection, expected);
+            // The rule the provider start refuses a turn by.
+            assert.deepEqual(
+              matchingAutoRoute(after.thread.autoRouteOwnerRunId, next, after.runs)?.selection,
+              expected,
             );
           }),
       );

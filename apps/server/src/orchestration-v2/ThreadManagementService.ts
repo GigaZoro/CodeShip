@@ -94,7 +94,7 @@ import * as Stream from "effect/Stream";
 
 import { boundedCandidates, type DispatchRecorder, evidenceKey } from "./StopDecisionEvidence.ts";
 import * as AccountRouting from "./AccountRouting.ts";
-import { readAutoRouteOwnerSelection } from "./autoRouteProof.ts";
+import { holdsProvenAutoRoute } from "./autoRouteProof.ts";
 import * as AutoQuotaRouting from "./AutoQuotaRouting.ts";
 import {
   abortRecoveryAdmission,
@@ -1685,17 +1685,17 @@ const make = Effect.gen(function* () {
       if (selection.quotaAwareAuto === true) {
         if (yield* hasReceipt(command.commandId)) return command;
         if (started && !restricted) {
-          const proven = yield* readAutoRouteOwnerSelection(orchestrator, thread);
-          const owner = proven ?? pinnedModelSelection(thread.modelSelection);
+          // Not the run the thread shows: a silent compaction can have moved the thread since.
+          const owner = pinnedModelSelection(thread.modelSelection);
+          const proven = yield* holdsProvenAutoRoute(orchestrator, thread);
           const autoRequest: ModelSelection = { ...selection, quotaAwareAuto: true };
           const stayOn = (kept: ModelSelection) => ({
             ...command,
             modelSelection: pinnedModelSelection(kept),
             requestedModelSelection: autoRequest,
           });
-          // Admission refuses an Auto message with neither a route owner nor a new decision.
-          if (proven !== undefined && (yield* waitsForLimitedTurn(command, thread)))
-            return stayOn(owner);
+          // Admission refuses an Auto message with neither a matching route nor a new decision.
+          if (proven && (yield* waitsForLimitedTurn(command, thread))) return stayOn(owner);
           const recoveryTarget =
             command.type === "message.dispatch" &&
             command.automaticContinuationOfRunId !== undefined &&
@@ -1721,7 +1721,7 @@ const make = Effect.gen(function* () {
                 })
               : ({ kind: "reroute" } as const);
           if (checked.kind === "unavailable") return yield* routingUnavailable(command.commandId);
-          if (checked.kind === "stay" && proven !== undefined) return stayOn(checked.selection);
+          if (checked.kind === "stay" && proven) return stayOn(checked.selection);
           if (quotaRouting) {
             // Re-routing a started Auto thread must not carry the previous provider's option IDs
             // (such as Claude `effort`) as cross-provider requirements, unless the caller asked
@@ -1741,13 +1741,21 @@ const make = Effect.gen(function* () {
                       thread.latestRunId ??
                       undefined,
                   ));
-            const rerouteOptions =
+            const requestedOptions =
               command.requestedModelSelection !== undefined
                 ? command.requestedModelSelection.options
-                : input.selection !== undefined &&
-                    !modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
-                  ? input.selection.options
-                  : undefined;
+                : input.selection === undefined ||
+                    // Auto offers a person no options: a composer sends those of the run it shows.
+                    (command.type === "message.dispatch" && typedByPersonInClient(command)) ||
+                    modelSelectionsEqual(pinnedModelSelection(input.selection), owner)
+                  ? undefined
+                  : input.selection.options;
+            // A new route for the account and model the thread stays on keeps its saved options.
+            const rerouteOptions =
+              requestedOptions ??
+              (checked.kind === "stay" && thread.autoRouteOwnerRunId !== undefined
+                ? checked.selection.options
+                : undefined);
             const proposed =
               recoveryTarget ?? (checked.kind === "reroute" ? undefined : checked.selection);
             const rerouted = yield* quotaRouting
