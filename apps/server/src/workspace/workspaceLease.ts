@@ -5,6 +5,9 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Schema from "effect/Schema";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import type * as FileSystem from "effect/FileSystem";
 import type * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
@@ -315,6 +318,20 @@ export const withWorkspaceProcessStart = <A, E, R>(
   paths: StartPaths,
   options?: WorkspaceStartOptions,
 ) => Effect.scoped(admitWorkspaceProcess(paths, options).pipe(Effect.andThen(effect)));
+
+// A terminal attach starts on subscription. After the first snapshot the
+// live session owns the checkout, including when the viewer stays connected.
+export const withWorkspaceStreamStart = <A, E, R>(
+  stream: Stream.Stream<A, E, R>,
+  paths: StartPaths,
+) =>
+  Stream.unwrap(
+    Effect.gen(function* () {
+      const admission = yield* Scope.fork(yield* Effect.scope);
+      yield* admitWorkspaceProcess(paths).pipe(Scope.provide(admission));
+      return stream.pipe(Stream.onFirst(() => Scope.close(admission, Exit.void)));
+    }),
+  );
 
 const rootsOverlap = (left: CheckoutObserver, right: CheckoutObserver, isWindows: boolean) =>
   overlapsRoot(left.root, [right.root], isWindows) ||
