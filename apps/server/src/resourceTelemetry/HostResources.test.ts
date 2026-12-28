@@ -1,7 +1,13 @@
+// @effect-diagnostics nodeBuiltinImport:off - Holds the claims' own lock file from outside.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import type * as NodeOS from "node:os";
+import * as NodeSqlite from "node:sqlite";
+import type * as FileLocks from "@t3tools/shared/fileLocks";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { landingCheckoutsRoot } from "@t3tools/shared/machineCheckPolicy";
+import { claimWorkspaceCapacity } from "@t3tools/shared/workspaceCapacity";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -13,6 +19,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
+import { recordSyncDiskCalls } from "../testUtils/syncDiskCalls.ts";
 import * as HostResources from "./HostResources.ts";
 
 // An 8-CPU host; every cpus() call advances each CPU by 100 ms at `host.busy` utilization.
@@ -32,6 +39,17 @@ vi.mock("node:os", async (importOriginal) => {
         irq: 0,
       };
       return Array.from({ length: 8 }, () => ({ model: "test", speed: 1, times }));
+    },
+  };
+});
+const fileLocks = vi.hoisted(() => ({ asked: (_file: string) => {} }));
+vi.mock("@t3tools/shared/fileLocks", async (importOriginal) => {
+  const actual = await importOriginal<typeof FileLocks>();
+  return {
+    ...actual,
+    tryLockFile: (file: string, timeoutMs?: number) => {
+      fileLocks.asked(file);
+      return actual.tryLockFile(file, timeoutMs);
     },
   };
 });
@@ -285,6 +303,40 @@ describe("parseLinuxMeminfo", () => {
 });
 
 describe("workspace space policy", () => {
+  it.effect("admits a small operation, holds unknown writes and charges a nested increase", () =>
+    Effect.gen(function* () {
+      let free = 11;
+      const check = yield* HostResources.makeWorkspaceDiskCheck.pipe(
+        Effect.provideService(HostResources.WorkspaceStatFs, async (target) => {
+          if (target === "/unknown") throw new Error("unavailable");
+          return {
+            blocks: 100_000,
+            bsize: MiB,
+            bavail: free,
+            volumeId: "disk",
+            reservationBytes: 4 * MiB,
+            rollbackBytes: 2 * MiB,
+          };
+        }),
+      );
+      assert.isNotNull(yield* check("/unknown", "/other"));
+      assert.isNull(yield* check("/unknown", undefined, "existing"));
+      yield* HostResources.withWorkspaceDiskReservation(
+        Effect.gen(function* () {
+          assert.isNull(yield* check("/common", "/one"));
+          assert.isNotNull(yield* check("/common", "/one", 2));
+          free = 12;
+          assert.isNull(yield* check("/common", "/one", 2));
+          assert.isNull(yield* check("/common", "/one"));
+          assert.isNotNull(yield* HostResources.withNewWorkspaceDiskReservation(check("/other")));
+        }),
+      );
+      assert.isNull(yield* check("/other"));
+      free = 60_000;
+      assert.isNotNull(yield* check("/common", "/one", 10_001));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("uses p90 of completed installs and charges a nested restore only once", () =>
     Effect.gen(function* () {
       let free = 100;
@@ -293,7 +345,7 @@ describe("workspace space policy", () => {
           blocks: 100,
           bsize: GiB,
           bavail: free,
-          floorBytes: 10 * GiB,
+          rollbackBytes: 10 * GiB,
           volumeId: "disk",
         })),
       );
@@ -318,7 +370,7 @@ describe("workspace space policy", () => {
           const other = yield* HostResources.withNewWorkspaceDiskReservation(
             check("/common", "/other"),
           );
-          assert.equal(other?.reservedBytes, 8 * GiB);
+          assert.equal(other?.reservedBytes, 18 * GiB);
         }),
       );
       assert.isNull(yield* check("/common", "/other"));
@@ -335,7 +387,7 @@ describe("workspace space policy", () => {
             blocks: 100,
             bsize: GiB,
             bavail: free,
-            floorBytes: 50 * GiB,
+            rollbackBytes: 50 * GiB,
             volumeId: "noisy-disk",
           })),
         );
@@ -347,7 +399,7 @@ describe("workspace space policy", () => {
             yield* HostResources.recordWorkspaceInstall;
           }),
         );
-        // With 55 GiB free above a 50 GiB floor, a capped 4 GiB sample still admits new setups.
+        // With 55 GiB free above a 50 GiB rollback margin, a capped 4 GiB sample still admits new setups.
         free = 55;
         assert.isNull(yield* check("/common", "/worktrees"));
         free = 53;
@@ -355,44 +407,173 @@ describe("workspace space policy", () => {
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.effect("gives a test without a disk of its own the same space on every host", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const { bavail, bsize } = yield* Effect.flatMap(HostResources.WorkspaceStatFs, (read) =>
+        Effect.promise(() => read(path.resolve("."))),
+      );
+      assert.equal(bavail * bsize, 1024 * GiB);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("uses live volume measurements without importing the cleanup threshold", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const folder = path.join(home, "cleanup");
+      yield* fs.makeDirectory(folder);
+      const read = Effect.gen(function* () {
+        const probe = yield* HostResources.WorkspaceStatFs;
+        return yield* Effect.promise(() => probe(home));
+      }).pipe(
+        Effect.provide(HostResources.layerWorkspaceStatFs),
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Environment, { XDG_STATE_HOME: home }),
+      );
+      const before = yield* read;
+      assert.isFalse("floorBytes" in before);
+      const publish = (total: number) =>
+        fs.writeFileString(
+          path.join(folder, "disk-reclaim.json"),
+          JSON.stringify({
+            after: { limit_bytes: 12 * GiB, total_bytes: total, free_bytes: -1 },
+          }),
+        );
+      yield* publish(before.blocks * before.bsize);
+      const matching = yield* read;
+      assert.isFalse("floorBytes" in matching);
+      assert.isAtLeast(matching.bavail, 0);
+      yield* publish(before.blocks * before.bsize + 1);
+      assert.isFalse("floorBytes" in (yield* read));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
-    "reads the published machine limit only for a matching volume and probes free space live",
+    "ignores stray non-ticket files in the capacity folder and lets existing operations pass when the ledger fails",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
         const home = yield* fs.makeTempDirectoryScoped();
-        const folder = path.join(home, "cleanup");
-        yield* fs.makeDirectory(folder);
-        const read = Effect.gen(function* () {
-          const probe = yield* HostResources.WorkspaceStatFs;
-          return yield* Effect.promise(() => probe(home));
-        }).pipe(
+        const cacheHome = path.join(home, "cache");
+        const env = { XDG_CACHE_HOME: cacheHome };
+        const capacityDir = path.join(landingCheckoutsRoot(home, env, "linux"), "capacity");
+        yield* fs.makeDirectory(capacityDir, { recursive: true });
+        yield* fs.writeFileString(path.join(capacityDir, ".DS_Store"), "finder metadata");
+        yield* fs.makeDirectory(path.join(capacityDir, "stray-dir"));
+
+        const check = yield* HostResources.makeWorkspaceDiskCheck.pipe(
           Effect.provide(HostResources.layerWorkspaceStatFs),
           Effect.provideService(HostProcess.Platform, "linux"),
           Effect.provideService(HostProcess.HomeDirectory, home),
-          Effect.provideService(HostProcess.Environment, { XDG_STATE_HOME: home }),
+          Effect.provideService(HostProcess.Environment, env),
         );
-        const before = yield* read;
-        assert.equal(before.floorBytes, 10 * GiB);
-        const publish = (total: number) =>
-          fs.writeFileString(
-            path.join(folder, "disk-reclaim.json"),
-            JSON.stringify({
-              after: { limit_bytes: 12 * GiB, total_bytes: total, free_bytes: -1 },
-            }),
-          );
-        yield* publish(before.blocks * before.bsize);
-        const matching = yield* read;
-        assert.equal(matching.floorBytes, 12 * GiB);
-        assert.isAtLeast(matching.bavail, 0);
-        yield* publish(before.blocks * before.bsize + 1);
-        assert.equal((yield* read).floorBytes, 10 * GiB);
+        // Stray non-ticket entries must not block work.
+        assert.isNull(yield* check(home, home));
+
+        // Corrupt the capacity ledger path into a regular file so claimWorkspaceCapacity throws.
+        yield* fs.remove(capacityDir, { recursive: true });
+        yield* fs.writeFileString(capacityDir, "not a directory");
+        assert.isNull(yield* check(home, home, "existing"));
+        const blocked = yield* check(home, home);
+        assert.equal(blocked?.unavailable, true);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  const sharedLedger = Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const home = yield* fs.makeTempDirectoryScoped();
+    const env = { XDG_CACHE_HOME: path.join(home, "cache") };
+    const folder = path.join(landingCheckoutsRoot(home, env, "linux"), "capacity");
+    const provideHost = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+      effect.pipe(
+        Effect.provideService(HostProcess.Platform, "linux"),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.Environment, env),
+      );
+    const statfs = yield* provideHost(
+      HostResources.WorkspaceStatFs.pipe(Effect.provide(HostResources.layerWorkspaceStatFs)),
+    );
+    const check = yield* HostResources.makeWorkspaceDiskCheck.pipe(
+      Effect.provideService(HostResources.WorkspaceStatFs, statfs),
+    );
+    const { volumeId } = yield* Effect.promise(() => statfs(home));
+    // What others hold on the volume, read as a claim that can never fit.
+    const claimedBytes = Effect.promise(() =>
+      claimWorkspaceCapacity(
+        [{ id: volumeId!, freeBytes: 0, peakBytes: 1, rollbackBytes: 1 }],
+        undefined,
+        folder,
+        new Map(),
+      ),
+    ).pipe(Effect.map((refusal) => refusal!.reservedBytes - 1));
+    return { home, folder, check, claimedBytes };
+  });
+
+  it.effect("claims and releases shared space without disk work on the server's thread", () =>
+    Effect.gen(function* () {
+      const { home, check, claimedBytes } = yield* sharedLedger;
+      const calls = yield* recordSyncDiskCalls(home);
+      yield* HostResources.withWorkspaceDiskReservation(
+        Effect.gen(function* () {
+          assert.isNull(yield* check(home, home, { operation: "restore" }));
+          assert.equal(yield* claimedBytes, 320 * MiB);
+        }),
+      );
+      assert.equal(yield* claimedBytes, 0);
+      assert.deepEqual(calls, []);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("leaves no claim behind when a reservation ends during a background check", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const { home, folder, check, claimedBytes } = yield* sharedLedger;
+      yield* fs.makeDirectory(folder, { recursive: true });
+      const gate = new NodeSqlite.DatabaseSync(path.join(folder, "gate"));
+      gate.exec("PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE");
+      const atGate = yield* Deferred.make<void>();
+      fileLocks.asked = () => Deferred.doneUnsafe(atGate, Effect.void);
+      const background = yield* HostResources.withWorkspaceDiskReservation(
+        check(home, home, { operation: "restore" }).pipe(
+          Effect.forkDetach({ startImmediately: true }),
+          Effect.tap(() => Deferred.await(atGate)),
+        ),
+      );
+      gate.close();
+      assert.isNull(yield* Fiber.join(background));
+      assert.equal(yield* claimedBytes, 0);
+    }).pipe(
+      Effect.ensuring(Effect.sync(() => (fileLocks.asked = () => {}))),
+      Effect.provide(NodeServices.layer),
+    ),
   );
 });
 
 describe("makeDiskSpaceReader", () => {
+  it.effect("keeps local measurements available behind two stalled mounts", () =>
+    Effect.gen(function* () {
+      const read = HostResources.makeDiskSpaceReader((target) =>
+        target === "/local"
+          ? Promise.resolve({ blocks: 2, bsize: 1024, bavail: 1 })
+          : new Promise(() => {}),
+      );
+      const mounts = yield* Effect.all([read("/a"), read("/b")], {
+        concurrency: "unbounded",
+      }).pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.deepEqual(yield* Fiber.join(mounts), [null, null]);
+      const local = yield* read("/local").pipe(Effect.forkChild({ startImmediately: true }));
+      yield* TestClock.adjust("1 second");
+      assert.equal((yield* Fiber.join(local))?.availableBytes, 1024);
+    }),
+  );
+
   it.effect("bounds stalled native probes across paths and readers until they really finish", () =>
     Effect.gen(function* () {
       const stalled = Promise.withResolvers<{ blocks: number; bsize: number; bavail: number }>();
@@ -411,10 +592,10 @@ describe("makeDiskSpaceReader", () => {
       const later = yield* other("/four").pipe(Effect.forkChild({ startImmediately: true }));
       yield* TestClock.adjust("1 second");
       assert.isNull(yield* Fiber.join(later));
-      assert.lengthOf(calls, 2);
+      assert.lengthOf(calls, 3);
       stalled.resolve({ blocks: 2, bsize: 1024, bavail: 1 });
       assert.equal((yield* first("/healthy"))?.availableBytes, 1024);
-      assert.lengthOf(calls, 3);
+      assert.lengthOf(calls, 4);
     }),
   );
 
