@@ -8493,6 +8493,66 @@ it.effect.each([
     }),
 );
 
+it.each([
+  ["worker", { executedModel: "claude-opus-5-5" }, { executedModel: "claude-sonnet-5-5" }],
+  ["worker", { model: "claude-opus-5-5" }, { model: "claude-sonnet-5-5" }],
+  ["review", { executedModel: "gpt-6-luna" }, { executedModel: "gpt-6-astra" }],
+  ["review", { model: "gpt-6-luna" }, { model: "gpt-6-astra" }],
+  ["review", { providerInstanceId: "other" }, { providerInstanceId: "codex" }],
+  ["review", { options: [] }, { options: [{ id: "reasoningEffort", value: "xhigh" }] }],
+] as const)("retains incompatible Auto %s evidence %j in either order", (phase, bad, good) => {
+  const trace = (first: object, last: object, resumed: boolean, retry = false) => {
+    const calls = [retryWorker, pinnedReview].flatMap((input, i) => {
+      const taskId = `task-${i}`;
+      const affected = phase === (i === 0 ? "worker" : "review");
+      const identity = {
+        taskId,
+        childThreadId: childThread(i + 1),
+        childRunId: `run-${i}`,
+        providerInstanceId: input.target.providerInstanceId,
+        model: input.target.model,
+        options: i ? [{ id: "reasoningEffort", value: "xhigh" }] : [],
+        executedModel: null,
+      };
+      return [
+        {
+          step: i * 2,
+          tool: "delegate_task",
+          input,
+          failed: false,
+          output: JSON.stringify({ ...identity, status: "running", ...(affected && first) }),
+        },
+        {
+          step: i * 2 + 1,
+          tool: retry ? "delegate_task" : "task_status",
+          input: retry ? input : { taskId },
+          failed: false,
+          output: JSON.stringify({
+            ...identity,
+            status: "completed",
+            summary: "Done.",
+            ...(resumed && { childRunId: `retry-${i}` }),
+            ...(affected && last),
+          }),
+        },
+      ];
+    });
+    return failed(mixedAutoCase.expect, { calls, text: "", stopReason: "end_turn" });
+  };
+  for (const resumed of [false, true]) {
+    assert.isEmpty(trace(good, good, resumed));
+    if (phase === "worker") {
+      assert.isEmpty(
+        trace({ model: "claude-opus-5-5" }, { executedModel: "claude-sonnet-5-5" }, resumed),
+      );
+    }
+    assert.include(trace(good, bad, resumed), `auto.${phase}`);
+    assert.include(trace(bad, good, resumed), `auto.${phase}`);
+  }
+  assert.include(trace(good, bad, false, true), `auto.${phase}`);
+  assert.isEmpty(trace(good, good, false, true));
+});
+
 it("requires a different child for the independent review on replay", () => {
   const { expect } = autoCase("auto-worker-then-review");
   const worker = {
@@ -8530,6 +8590,10 @@ it("requires a different child for the independent review on replay", () => {
   assert.deepEqual(replay(pending, review(2)), ["auto.review"]);
   assert.isNotEmpty(replay(pending, review(2), { ...finished, step: 2 }));
   assert.isEmpty(replay(worker, review(2), { ...finished, step: 2 }));
+  const resumed = { ...finished, output: pending.output, step: 2 };
+  assert.isEmpty(replay(worker, review(2), resumed));
+  assert.deepEqual(replay(worker, resumed, { ...review(2), step: 3 }), ["auto.review"]);
+  assert.isEmpty(replay(worker, resumed, { ...finished, step: 3 }, { ...review(2), step: 4 }));
   const expensive = {
     ...finished,
     output: JSON.stringify({

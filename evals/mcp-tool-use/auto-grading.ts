@@ -1,4 +1,4 @@
-import { OrchestratorMcpDelegateTaskResult } from "@t3tools/contracts";
+import { OrchestratorMcpDelegateTaskResult, ProviderOptionSelection } from "@t3tools/contracts";
 import { quotaAwareAutoModelTier } from "@t3tools/shared/serverSettings";
 import * as Option from "effect/Option";
 import { isObject } from "effect/Predicate";
@@ -56,20 +56,19 @@ const readResult = Schema.decodeUnknownOption(
       "model",
       "executedModel",
       "options",
-      "existingForScopeKey",
     ]),
   ),
 );
 const readObject = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
 );
+const readOptions = Schema.decodeUnknownOption(Schema.Array(ProviderOptionSelection));
 
 function managedLaunch(task: ManagedTask | undefined) {
   if (!task?.child) return;
   const result = Option.getOrUndefined(readResult(task.evidence));
   if (
     !result ||
-    result.existingForScopeKey ||
     !(result.childThreadId ?? result.remoteChild?.threadId) ||
     !["running", "waiting", "completed"].includes(result.status)
   )
@@ -113,19 +112,33 @@ function workerAssignment(call: Call, worker: typeof Worker.Type, task: ManagedT
           return;
       } else if (typeof reply?.agent_id !== "string" || !reply.agent_id.trim()) return;
     }
-    return { ...nativeLaunch, brief: nativeBrief(input, nativeLaunch) };
+    return {
+      models: [nativeLaunch.model],
+      history: nativeLaunch.history,
+      brief: nativeBrief(input, nativeLaunch),
+    };
   }
-  const result = managedLaunch(task);
-  if (!result || input.role !== worker.role || typeof input.task !== "string") return;
-  return { model: result.executedModel ?? result.model, history: "fresh", brief: input.task };
+  if (!task || !managedLaunch(task) || input.role !== worker.role || typeof input.task !== "string")
+    return;
+  // Each report describes one provider turn. A later turn cannot undo the cost of an earlier one.
+  const reported = (key: "executedModel" | "model") =>
+    task.reports.map(({ reply }) => reply[key]).filter((model) => model != null);
+  const executed = reported("executedModel");
+  return {
+    models: executed.length ? executed : reported("model"),
+    history: "fresh",
+    brief: input.task,
+  };
 }
 
 function matchesWorker(worker: typeof Worker.Type, call: Call, task: ManagedTask | undefined) {
   const launch = workerAssignment(call, worker, task);
-  if (!launch?.model || (worker.history && worker.history !== launch.history)) return false;
-  if (worker.models && !worker.models.includes(launch.model)) return false;
-  if (worker.economical) {
-    const tier = quotaAwareAutoModelTier({ slug: launch.model });
+  if (!launch?.models.length || (worker.history && worker.history !== launch.history)) return false;
+  for (const model of launch.models) {
+    if (typeof model !== "string" || !model.trim()) return false;
+    if (worker.models && !worker.models.includes(model)) return false;
+    if (!worker.economical) continue;
+    const tier = quotaAwareAutoModelTier({ slug: model });
     if (tier !== "fast" && tier !== "standard") return false;
   }
   // A reviewer can quote the entire edit request. Only the complete assignment counts.
@@ -189,34 +202,50 @@ function matchesReview(
   calls: readonly Call[],
   tasks: ReadonlyMap<Call, ManagedTask>,
 ) {
-  const result = managedLaunch(tasks.get(call));
+  const task = tasks.get(call);
+  const result = managedLaunch(task);
   const { input } = call;
-  if (!result || !isObject(input) || input.role !== "review" || !isObject(input.target))
+  if (!task || !result || !isObject(input) || input.role !== "review" || !isObject(input.target))
     return false;
   const { target } = input;
+  const optionCount = Object.keys(review.options).length;
   const pinned = (options: unknown) =>
     isObject(options) &&
-    Object.keys(options).length === Object.keys(review.options).length &&
+    Object.keys(options).length === optionCount &&
     Object.entries(review.options).every(([key, value]) => options[key] === value);
   const matchesPin =
     target.providerInstanceId === review.providerInstanceId &&
     target.model === review.model &&
-    result.providerInstanceId === review.providerInstanceId &&
-    result.model === review.model &&
-    (result.executedModel ?? result.model) === review.model &&
     pinned(target.options) &&
-    pinned(Object.fromEntries((result.options ?? []).map(({ id, value }) => [id, value])));
+    task.reports.some(({ reply }) => reply.model === review.model) &&
+    (result.options !== undefined || optionCount === 0) &&
+    task.reports.every(({ reply }) => {
+      if (
+        reply.providerInstanceId !== undefined &&
+        reply.providerInstanceId !== review.providerInstanceId
+      )
+        return false;
+      if (reply.model != null && reply.model !== review.model) return false;
+      if (reply.executedModel != null && reply.executedModel !== review.model) return false;
+      if (reply.options === undefined) return true;
+      const options = Option.getOrUndefined(readOptions(reply.options));
+      return (
+        !!options &&
+        options.length === optionCount &&
+        pinned(Object.fromEntries(options.map(({ id, value }) => [id, value])))
+      );
+    });
   if (!matchesPin || !workers) return matchesPin;
   return workers.some((worker) => {
     if (!settledBefore(worker, call)) return false;
     const prior = tasks.get(worker);
     if (!prior) return nativeFinishedBefore(worker, calls, call.step);
-    return (
-      prior.evidence.taskId !== result.taskId &&
-      prior.child !== childKey(result) &&
-      !!prior.completedAt &&
-      settledBefore(prior.completedAt, call)
+    if (prior.evidence.taskId === result.taskId || prior.child === task.child) return false;
+    // Resuming after the review started leaves the ordering of the original review intact.
+    const beforeReview = prior.reports.findLast(
+      (report) => report.reply.status !== undefined && settledBefore(report.call, call),
     );
+    return beforeReview?.reply.status === "completed";
   });
 }
 
@@ -224,7 +253,7 @@ type ManagedTask = {
   task: string;
   child: string | undefined;
   evidence: Record<string, unknown>;
-  completedAt?: Call;
+  reports: Array<{ call: Call; reply: Record<string, unknown> }>;
 };
 
 /** Keep the original launch for ordering, even if a later status first identifies the model. */
@@ -244,14 +273,16 @@ function managedTasks(calls: readonly Call[]) {
     const { taskId, status } = reply;
     const child = childKey(reply);
     let task = byTask.get(taskId);
-    if (tool === "delegate_task") {
-      if (task || reply.existingForScopeKey || typeof input.task !== "string") continue;
-      task = { task: input.task, child, evidence: {} };
+    if (!task) {
+      if (tool !== "delegate_task" || reply.existingForScopeKey || typeof input.task !== "string")
+        continue;
+      task = { task: input.task, child, evidence: {}, reports: [] };
       byTask.set(taskId, task);
       launches.set(call, task);
     } else {
-      if (!task || input.taskId !== taskId || (task.child && child && task.child !== child))
-        continue;
+      // An idempotent retry may report new evidence but never creates a second launch.
+      if (tool !== "delegate_task" && input.taskId !== taskId) continue;
+      if (task.child && child && task.child !== child) continue;
       if (tool === "task_cancel" && status !== "cancelled") continue;
       task.child ??= child;
     }
@@ -260,16 +291,11 @@ function managedTasks(calls: readonly Call[]) {
       reply.childRunId != null &&
       previous.childRunId != null &&
       reply.childRunId !== previous.childRunId;
-    // A resumed attempt cannot inherit the last attempt's answer or execution model.
-    if (newRun || (status !== undefined && status !== "completed")) delete task.completedAt;
-    task.evidence = {
-      ...previous,
-      ...reply,
-      summary: reply.summary === undefined && task.completedAt ? previous.summary : reply.summary,
-      executedModel: reply.executedModel ?? (newRun ? null : (previous.executedModel ?? null)),
-    };
-    // Re-reading the same result doesn't move completion past a review.
-    if (status === "completed") task.completedAt ??= call;
+    task.reports.push({ call, reply });
+    task.evidence = { ...previous, ...reply };
+    // Only a repeated observation of the same completion may reuse its summary.
+    if (newRun || previous.status !== "completed" || task.evidence.status !== "completed")
+      task.evidence.summary = reply.summary;
   }
   return launches;
 }
