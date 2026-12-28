@@ -330,32 +330,38 @@ export const make = Effect.gen(function* () {
       }
       return { thread, runs, messages, held: ordered.filter(isHeldByRepoCap) };
     });
-    /** Whether something other than the full machine keeps the held result from starting. */
-    const considerResult = Effect.fn("RepoCapWakeQueue.considerResult")(function* (
+    // The older results this sweep found no seat for: one that frees meanwhile is theirs.
+    let olderWaiting = 0;
+    const startResult = Effect.fn("RepoCapWakeQueue.startResult")(function* (
+      { projectId }: OrchestrationV2AppThread,
       result: OrchestrationV2Run,
     ) {
-      const opened = yield* openThread(result);
-      if (opened === undefined) return true;
       if (isBackingOff(result)) {
         stillWaiting = true;
-        return true;
+        return "blocked" as const;
       }
       const outcome = Option.isNone(admission)
         ? { admitted: true as const, value: yield* admit(result, nowMs) }
         : yield* admission.value.withReservation(
-            {
-              projectId: opened.thread.projectId,
-              wakeThreadId: result.threadId,
-              resumesResult: true,
-            },
+            { projectId, wakeThreadId: result.threadId, resumesResult: { olderWaiting } },
             () => admit(result, nowMs),
           );
       if (!outcome.admitted) {
         stillWaiting = true;
-        return outcome.decision.gateFailure !== "machine_full";
+        if (outcome.decision.gateFailure !== "machine_full") return "blocked" as const;
+        olderWaiting += 1;
+        return "waits_for_seat" as const;
       }
       if (!outcome.value.lifted || outcome.value.threadStillHasHeld) stillWaiting = true;
-      return !outcome.value.lifted;
+      return outcome.value.lifted ? ("started" as const) : ("blocked" as const);
+    });
+    const considerResult = Effect.fn("RepoCapWakeQueue.considerResult")(function* (
+      result: OrchestrationV2Run,
+    ) {
+      const opened = yield* openThread(result);
+      return opened === undefined
+        ? ("blocked" as const)
+        : yield* startResult(opened.thread, result);
     });
     // Answers whether the chat started a send, so a landing chain can try the next one down.
     const consider = Effect.fn("RepoCapWakeQueue.consider")(function* (
@@ -365,6 +371,9 @@ export const make = Effect.gen(function* () {
       const opened = yield* openThread(run);
       if (opened === undefined) return false;
       const { thread, runs, messages, held } = opened;
+      // One that arrived after this sweep read the results; it starts as they do.
+      const heldResult = held.find((candidate) => candidate.deliversResult === true);
+      if (heldResult !== undefined) return (yield* startResult(thread, heldResult)) === "started";
       const { projectId } = thread;
       const repository = Option.isNone(admission)
         ? projectId
@@ -450,16 +459,26 @@ export const make = Effect.gen(function* () {
     // Results come before every send: each continues work this machine started, oldest first. One
     // that something other than the full machine keeps from starting leaves the free seats to others.
     const blockedResults = new Set<ThreadId>();
-    const heldResults = yield* projections.getHeldResultRuns().pipe(NodeSqliteClient.inBackground);
-    for (const result of heldResults) {
-      if (drainedMidSweep) break;
-      if (seenThreads.has(result.threadId)) continue;
-      const isBlocked = yield* considerResult(result).pipe(skipUnreadable(result.threadId));
-      if (isBlocked === undefined) stillWaiting = true;
-      if (isBlocked === false) continue;
-      blockedResults.add(result.threadId);
-      yield* setBlockedResults(new Set(blockedResults));
-    }
+    let lastResult: RunId | undefined;
+    do {
+      const results: ReadonlyArray<OrchestrationV2Run> = yield* projections
+        .getHeldResultRuns({
+          limit: ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT,
+          ...(lastResult === undefined ? {} : { after: lastResult }),
+        })
+        .pipe(NodeSqliteClient.inBackground);
+      for (const result of results) {
+        if (drainedMidSweep) break;
+        if (seenThreads.has(result.threadId)) continue;
+        const outcome = yield* considerResult(result).pipe(skipUnreadable(result.threadId));
+        if (outcome === undefined) stillWaiting = true;
+        if (outcome === "started" || outcome === "waits_for_seat") continue;
+        blockedResults.add(result.threadId);
+        yield* setBlockedResults(new Set(blockedResults));
+      }
+      lastResult =
+        results.length < ProjectionStore.REPO_CAP_HELD_RUNS_LIMIT ? undefined : results.at(-1)?.id;
+    } while (!drainedMidSweep && lastResult !== undefined);
     yield* setBlockedResults(blockedResults);
     // Then a change ready to land, longest ready first: its send lands it, freeing its seat.
     const awaitingLanding = yield* projections.getThreadsAwaitingLanding.pipe(

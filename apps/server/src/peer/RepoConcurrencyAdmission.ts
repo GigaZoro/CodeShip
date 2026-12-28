@@ -247,9 +247,10 @@ export type RepoConcurrencyCheckInput = {
   readonly requiresSlot?: "held" | "running" | undefined;
   /**
    * The wake delivers a command's or delegate's result to the chat that waits for it. It continues
-   * work admitted before, so it needs only a machine seat, and older results get theirs first.
+   * work admitted before, so it needs only a machine seat, beside the ones the older results still
+   * waiting for a full machine get first.
    */
-  readonly resumesResult?: boolean;
+  readonly resumesResult?: { readonly olderWaiting: number };
   /** The start waits for memory in a queue of its own, so a shortage does not refuse it here. */
   readonly waitsForMemory?: boolean;
   /** The woken thread is leaving a passive intent, so it takes the slot an implementation would. */
@@ -821,8 +822,6 @@ export const withRepoSlotOrHold = <A, E, R>(input: {
    * and re-enter admission once if the thread became idle before dispatch.
    */
   readonly retryAdmissionIfBecameIdle?: boolean;
-  /** The wake delivers a command's or delegate's result, see `RepoConcurrencyCheckInput`. */
-  readonly resumesResult?: boolean;
   readonly projectId: ProjectId;
   readonly wakeThreadId: ThreadId;
   readonly senderThreadId?: ThreadId | undefined;
@@ -850,7 +849,6 @@ export const withRepoSlotOrHold = <A, E, R>(input: {
             ? {}
             : { senderThreadIds: [input.senderThreadId] }),
           ...(input.linkedSender?.drains === true ? { linkedSenderDrains: true } : {}),
-          ...(input.resumesResult === true ? { resumesResult: true } : {}),
         },
         () => input.use(false),
       )
@@ -1691,27 +1689,22 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     };
   });
 
-  /** The seats left for held results: those older than this one, or all of them for new work. */
-  const readResultsAhead = Effect.fnUntraced(function* (
-    wakeThreadId: ThreadId | undefined,
-    resumesResult: boolean,
-  ) {
+  /** The seats new work leaves for held results, counted under the machine lock. */
+  const readResultsAhead = Effect.fnUntraced(function* (wakeThreadId: ThreadId | undefined) {
     if (Option.isNone(projections)) return 0;
-    const held = yield* fallbackOnNonInterrupt(
+    return yield* fallbackOnNonInterrupt(
       projections.value
-        .getHeldResultRuns()
+        .countThreadsWithHeldResults({
+          excluding: [...blockedResults, ...(wakeThreadId === undefined ? [] : [wakeThreadId])],
+          limit: budget.limit,
+        })
         .pipe(
           Effect.tapError((cause) =>
             Effect.logWarning("repo-capacity.held-results-read-failed", { cause }),
           ),
         ),
-      () => [],
+      () => 0,
     );
-    const threads = [...new Set(held.map((run) => run.threadId))];
-    const own = wakeThreadId === undefined ? -1 : threads.indexOf(wakeThreadId);
-    const ahead = resumesResult && own !== -1 ? threads.slice(0, own) : threads;
-    return ahead.filter((threadId) => threadId !== wakeThreadId && !blockedResults.has(threadId))
-      .length;
   });
 
   const evaluateForKeys = Effect.fn("RepoConcurrencyAdmission.evaluateForKeys")(function* (
@@ -1738,7 +1731,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     onlyCheckMainRed = false,
   ) {
     const { scheduledPurpose } = input;
-    const resumesResult = input.resumesResult === true;
+    const resumesResult = input.resumesResult !== undefined;
     const startedAtNanos = yield* Clock.monotonicTimeNanos;
     // Read once a decision: were main to turn green between a waiting launch's place and the gate,
     // the start would pass the gate without leaving that launch its seat.
@@ -1890,6 +1883,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           occupied:
             (capacity.occupiedImplementationSeats ?? 0) + pendingSeats + machineUnitOverflow,
           occupiedByReason: capacity.occupiedSeatsByReason,
+          pendingSeats: pendingSeats + machineUnitOverflow,
           finished: read.targetFinished,
           submittedReleased: read.submittedReleased,
           unitHasRoom,
@@ -1902,6 +1896,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           joinsUnitOf,
           joinsOwnChildren,
           seat: wake === undefined ? child : wakeMember,
+          wakesPassiveChat: wake !== undefined && wakeMember === undefined,
           // Whether the landing unit it joins works in this repository, so it starts as one of its
           // members there: idle or running, the next child must see it joining.
           viaUnit:
@@ -1927,6 +1922,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           } satisfies RepoConcurrencyMachineCount,
           occupied: budget.limit,
           occupiedByReason: undefined,
+          pendingSeats: undefined,
           finished: 0,
           submittedReleased: 0,
           unitHasRoom: false,
@@ -1937,6 +1933,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
           joinsUnitOf: undefined,
           joinsOwnChildren: false,
           seat: undefined,
+          wakesPassiveChat: false,
           viaUnit: false,
           freeCheckSlots: 0,
           availableMemoryBytes: null,
@@ -2032,6 +2029,7 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
         purpose: scheduledPurpose,
         occupied: local.occupied,
         occupiedByReason: local.occupiedByReason,
+        pendingSeats: local.pendingSeats,
         budget,
         availableMemoryBytes: local.availableMemoryBytes,
         memoryShort: local.memoryShort,
@@ -2058,12 +2056,14 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
       seat: local.seat,
     });
     // Memory is judged last: a full machine keeps a blocker's place, and red main is repaired first.
+    // A review or answer chat starts on short memory, as a message a person sends it does.
     const conclude = Effect.fnUntraced(function* (
       local: Local,
       decision: RepoConcurrencyDecision,
       record: object,
     ) {
-      const memoryShortage = decision.allowed ? yield* memoryShortageOf : null;
+      const memoryShortage =
+        decision.allowed && !local.wakesPassiveChat ? yield* memoryShortageOf : null;
       if (memoryShortage === null) {
         yield* journalDecision(local, record);
         return evaluation(decision, local);
@@ -2124,10 +2124,15 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
             mainHealthOf,
           );
     const placeSeats = local.needed.seats > 0 ? (placesAhead?.seats ?? 0) : 0;
+    // A full machine refuses new work whatever waits, so only a free seat is worth the read.
     const resultSeats =
-      isImplementation && local.needed.seats > 0
-        ? yield* readResultsAhead(wake?.threadId, resumesResult)
-        : 0;
+      !isImplementation || local.needed.seats === 0
+        ? 0
+        : input.resumesResult !== undefined
+          ? input.resumesResult.olderWaiting
+          : local.occupied + placeSeats < budget.limit
+            ? yield* readResultsAhead(wake?.threadId)
+            : 0;
     const heldSeats = placeSeats + resultSeats;
     const reserveForDrain =
       scheduledPurpose !== "drain" &&

@@ -1368,6 +1368,11 @@ export const OrchestrationV2Run = Schema.Struct({
    */
   repoCapStartedByPerson: Schema.optional(Schema.Literal(true)),
   /**
+   * Delivers the result of a command or delegate its chat gave its machine seat back for. Only
+   * the repo-cap queue starts it, once a seat is free, or a person does.
+   */
+  deliversResult: Schema.optional(Schema.Literal(true)),
+  /**
    * True while this run's current `cancelled` state came from server-restart recovery and has not
    * yet been consumed by requeue or revival; false once requeued or revived so a later explicit
    * cancellation cannot be mistaken for a restart cut even at equal clock times.
@@ -4802,16 +4807,15 @@ export const OrchestrationV2Command = Schema.Union([
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
     /**
-     * An agent's send, or a command or delegate result, that woke an idle implementation thread on
-     * a full machine or at its repository's cap: the run is queued held instead of started, and
-     * starts when the repo-cap queue admits it. Ignored when the thread already has a run, which
-     * the message then queues behind.
+     * An agent's send that woke an idle implementation thread at its repository's cap: the run is
+     * queued held instead of started, and starts when the repo-cap queue admits it. Ignored when
+     * the thread already has a run, whose slot the message then queues behind.
      */
     holdForRepoCap: Schema.optional(Schema.Boolean),
     /**
-     * Set when an agent send or a result skipped repo-cap admission because the target looked
-     * active on its first read. If the thread is idle when dispatch runs, refuse without a receipt
-     * so the caller re-enters repo-cap admission before starting.
+     * Set when an agent send skipped repo-cap admission because the target looked active on its
+     * first read. If the thread is idle when dispatch runs, refuse without a receipt so the caller
+     * re-enters repo-cap admission before starting.
      */
     requireActiveRunForRepoCap: Schema.optional(Schema.Boolean),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
@@ -5475,6 +5479,8 @@ type LaunchCommand =
       /** Only the server can wake the chat which launched a stopped run. */
       readonly abortWake?: true;
       readonly expectedHeldAttemptId?: RunAttemptId;
+      /** Server-only: see `deliversResult` on the run. */
+      readonly deliversResult?: true;
       /**
        * Server-only: a task's own occurrence, which may leave a limited account for another of its
        * provider, else for these saved fallbacks.
