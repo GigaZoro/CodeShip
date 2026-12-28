@@ -230,6 +230,10 @@ const hasLargeBinding = (params: ReadonlyArray<unknown>): boolean => {
 // A reader refuses a database outside WAL mode with this code; retrying cannot change that.
 const NOT_WAL = "ERR_SQLITE_NOT_WAL";
 
+// `run` steps once, but a PRAGMA without columns can still have a step for each unit of work:
+// incremental_vacuum(100) would free one page. `exec` steps to the end.
+const PRAGMA_STATEMENT = /^\s*PRAGMA\b/i;
+
 // Inline worker source also runs in bundles and single-executable builds without module files.
 const workerSource = `
 const { parentPort, workerData } = require("node:worker_threads");
@@ -324,6 +328,9 @@ parentPort.on("message", (request) => {
       }
       if (pendingBatch) Atomics.wait(received, 0, 0);
       parentPort.postMessage({ id, rows });
+    } else if (!raw && ${PRAGMA_STATEMENT}.test(sql)) {
+      db.exec(sql);
+      parentPort.postMessage({ id, rows: [] });
     } else {
       // A discarded result is read as BigInt: see the same line in the in-process client.
       if (!raw) statement.setReadBigInts(true);
@@ -991,6 +998,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
       hasLargeBinding(params) ? prepare(sql) : Cache.get(prepareCache, sql);
 
     const runStatement = (
+      sql: string,
       statement: NodeSqlite.StatementSync,
       params: ReadonlyArray<unknown>,
       mode: "rows" | "raw" | "values" = "rows",
@@ -1004,6 +1012,9 @@ const make = Effect.fn("makeWithDatabase")(function* (
             arrays = mode === "values";
             if (arrays) statement.setReturnArrays(true);
             result = Exit.succeed(statement.all(...(params as any)));
+          } else if (mode !== "raw" && PRAGMA_STATEMENT.test(sql)) {
+            db.exec(sql);
+            result = Exit.succeed([]);
           } else {
             // `run` reports the connection's last insert rowid even for BEGIN. One above 2^53
             // throws on conversion after the statement already took effect, so a discarded
@@ -1041,11 +1052,11 @@ const make = Effect.fn("makeWithDatabase")(function* (
 
     const run = (sql: string, params: ReadonlyArray<unknown>, raw = false) =>
       Effect.flatMap(statementFor(sql, params), (statement) =>
-        runStatement(statement, params, raw ? "raw" : "rows"),
+        runStatement(sql, statement, params, raw ? "raw" : "rows"),
       );
     const runValues = (sql: string, params: ReadonlyArray<unknown>) =>
       Effect.flatMap(statementFor(sql, params), (statement) =>
-        runStatement(statement, params, "values"),
+        runStatement(sql, statement, params, "values"),
       );
 
     return identity<Connection>({
@@ -1060,12 +1071,12 @@ const make = Effect.fn("makeWithDatabase")(function* (
       },
       executeValuesUnprepared(sql, params) {
         return Effect.flatMap(prepare(sql), (statement) =>
-          runStatement(statement, params ?? [], "values"),
+          runStatement(sql, statement, params ?? [], "values"),
         );
       },
       executeUnprepared(sql, params, rowTransform) {
         const effect = prepare(sql).pipe(
-          Effect.flatMap((statement) => runStatement(statement, params ?? [])),
+          Effect.flatMap((statement) => runStatement(sql, statement, params ?? [])),
         );
         return rowTransform ? Effect.map(effect, rowTransform) : effect;
       },
