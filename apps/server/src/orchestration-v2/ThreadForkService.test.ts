@@ -211,6 +211,12 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
       linkOrigin,
       tags: ["private"],
       starredMessageIds: [MessageId.make("message:fork-source-starred")],
+      autoRouteOwnerRunId: sourceRunId,
+      limitRecovery: {
+        runId: sourceRunId,
+        resetAt: "2026-07-24T12:00:00.000Z",
+        autoResume: true,
+      },
     };
     const sourceRun = makeSourceRun("completed");
     const result = yield* planFork(sourceRun, {
@@ -228,12 +234,18 @@ it.effect("resets a fork's pin, snooze, settle and delegation state but keeps it
     assert.isUndefined(result.targetThread.delegatedFrom);
     assert.isUndefined(result.targetThread.launchedFrom);
     assert.isUndefined(result.targetThread.starredMessageIds);
+    assert.notProperty(result.targetThread, "autoRouteOwnerRunId");
+    assert.notProperty(result.targetThread, "limitRecovery");
     assert.equal(result.targetThread.historyOrigin, "v1_import");
     assert.deepEqual(result.targetThread.linkOrigin, linkOrigin);
     assert.deepEqual(result.targetThread.tags, ["private"]);
     assert.equal(result.targetThread.projectId, sourceThread.projectId);
     assert.equal(result.targetThread.providerInstanceId, sourceThread.providerInstanceId);
-    assert.deepEqual(result.targetThread.modelSelection, sourceThread.modelSelection);
+    // The source chat was on Auto, so its fork is too, and gets a route of its own.
+    assert.deepEqual(result.targetThread.modelSelection, {
+      ...sourceThread.modelSelection,
+      quotaAwareAuto: true,
+    });
     assert.equal(result.targetThread.runtimeMode, sourceThread.runtimeMode);
     assert.equal(result.targetThread.interactionMode, sourceThread.interactionMode);
     assert.equal(result.targetThread.branch, sourceThread.branch);

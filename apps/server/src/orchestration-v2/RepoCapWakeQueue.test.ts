@@ -15,7 +15,9 @@ import {
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import {
+  type AutoRouteDecision,
   ORCHESTRATION_V2_PROMPT_NOT_SENT_FAILURE_CODE,
   type OrchestrationV2LinkedSender,
   type OrchestrationV2Run,
@@ -283,6 +285,10 @@ const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
     readonly workspace?: typeof worktreeSetup;
     /** The checkout of a reviewing parent, which its child shares and holds no slot for. */
     readonly reviewerCheckout?: string;
+    /** Starts the parent on Auto, with this decision. */
+    readonly parentAutoRoute?: AutoRouteDecision;
+    readonly childSelection?: ModelSelection;
+    readonly childAutoRoute?: AutoRouteDecision;
   },
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -301,6 +307,12 @@ const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
     createdBy: "user",
     creationSource: "web",
     modelSelection,
+    ...(options.parentAutoRoute === undefined
+      ? {}
+      : {
+          requestedModelSelection: { ...modelSelection, quotaAwareAuto: true as const },
+          autoRoute: options.parentAutoRoute,
+        }),
   });
   const parentRun = (yield* runsOf(parentThreadId))[0]!;
   const task = `Fix it ${name}`;
@@ -311,7 +323,8 @@ const delegateHeld = Effect.fn("test.repoCapWakeQueue.delegateHeld")(function* (
     parentRunId: parentRun.id,
     parentNodeId: parentRun.rootNodeId!,
     task,
-    modelSelection,
+    modelSelection: options.childSelection ?? modelSelection,
+    ...(options.childAutoRoute === undefined ? {} : { autoRoute: options.childAutoRoute }),
     runtimeMode: "full-access",
     interactionMode: "default",
     completionWake: "always",
@@ -2814,6 +2827,71 @@ it.effect(
       assert.isFalse(yield* queue.isWaiting);
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       assert.deepEqual(yield* projections.getRepoCapHeldRuns(), []);
+    }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
+  },
+);
+
+const autoDecisionFor = (selection: ModelSelection): AutoRouteDecision => ({
+  version: 1,
+  selection,
+  driver,
+  entitlement: "codex-plan",
+  decidedAt: "2026-12-28T12:00:00Z",
+  workClass: "delegated",
+  reason: "only_available",
+  alternative: null,
+  observedAt: null,
+  resetsAt: null,
+  inventory: "measured",
+});
+
+it.effect.each([
+  {
+    name: "its parent's own model, named",
+    selection: modelSelection,
+    autoRoute: undefined,
+  },
+  {
+    name: "another named model",
+    selection: { ...modelSelection, model: "gpt-5.5" },
+    autoRoute: undefined,
+  },
+  {
+    name: "an Auto decision of its own",
+    selection: { ...modelSelection, model: "gpt-5.5" },
+    autoRoute: autoDecisionFor({ ...modelSelection, model: "gpt-5.5" }),
+  },
+])(
+  "a free slot starts a task an Auto chat delegated on $name, and leaves the parent's route behind",
+  ({ name, selection, autoRoute }) => {
+    const slots = { free: 0 };
+    const attempts: Array<ThreadId | undefined> = [];
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { childThreadId, held } = yield* delegateHeld(`auto-parent: ${name}`, {
+        memory: false,
+        parentAutoRoute: autoDecisionFor(modelSelection),
+        childSelection: selection,
+        ...(autoRoute === undefined ? {} : { childAutoRoute: autoRoute }),
+      });
+      assert.equal(held.queueHeldByRepoCap, true);
+      const queue = yield* RepoCapWakeQueue.make;
+      yield* queue.queueChanged;
+      assert.deepEqual(yield* startedRuns(childThreadId), []);
+
+      slots.free = 1;
+      yield* queue.queueChanged;
+      yield* queue.queueChanged;
+
+      const { thread, runs } = yield* orchestrator.getThreadProjection(childThreadId);
+      assert.equal(runs.length, 1);
+      const [run] = runs;
+      assert.notEqual(run?.status, "queued");
+      assert.isUndefined(run?.queueNeedsAutoRoute);
+      assert.deepEqual(run?.modelSelection, selection);
+      assert.deepEqual(run?.autoRoute, autoRoute);
+      assert.equal(thread.autoRouteOwnerRunId, autoRoute === undefined ? undefined : held.id);
+      assert.equal(slots.free, 0);
     }).pipe(Effect.provide(Layer.merge(layerTest, layerAdmission(slots, attempts))));
   },
 );
