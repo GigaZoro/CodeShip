@@ -46,29 +46,27 @@ type Call = {
 };
 
 const readResult = Schema.decodeUnknownOption(
-  Schema.fromJsonString(
-    OrchestratorMcpDelegateTaskResult.mapFields(
-      Struct.pick([
-        "taskId",
-        "childThreadId",
-        "remoteChild",
-        "status",
-        "providerInstanceId",
-        "model",
-        "executedModel",
-        "options",
-        "existingForScopeKey",
-      ]),
-    ),
+  OrchestratorMcpDelegateTaskResult.mapFields(
+    Struct.pick([
+      "taskId",
+      "childThreadId",
+      "remoteChild",
+      "status",
+      "providerInstanceId",
+      "model",
+      "executedModel",
+      "options",
+      "existingForScopeKey",
+    ]),
   ),
 );
 const readObject = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown)),
 );
 
-function managedLaunch(call: Call) {
-  if (call.tool !== "delegate_task" || call.failed !== false) return;
-  const result = Option.getOrUndefined(readResult(call.output));
+function managedLaunch(task: ManagedTask | undefined) {
+  if (!task?.child) return;
+  const result = Option.getOrUndefined(readResult(task.evidence));
   if (
     !result ||
     result.existingForScopeKey ||
@@ -89,7 +87,7 @@ function nativeBrief(input: Record<string, unknown>, launch: NativeLaunch) {
     .join("\n");
 }
 
-function workerAssignment(call: Call, worker: typeof Worker.Type) {
+function workerAssignment(call: Call, worker: typeof Worker.Type, task: ManagedTask | undefined) {
   const { input, nativeLaunch } = call;
   if (call.failed !== false || !isObject(input)) return;
   if (call.tool === "Agent" && nativeLaunch) {
@@ -117,13 +115,13 @@ function workerAssignment(call: Call, worker: typeof Worker.Type) {
     }
     return { ...nativeLaunch, brief: nativeBrief(input, nativeLaunch) };
   }
-  const result = managedLaunch(call);
+  const result = managedLaunch(task);
   if (!result || input.role !== worker.role || typeof input.task !== "string") return;
   return { model: result.executedModel ?? result.model, history: "fresh", brief: input.task };
 }
 
-function matchesWorker(worker: typeof Worker.Type, call: Call) {
-  const launch = workerAssignment(call, worker);
+function matchesWorker(worker: typeof Worker.Type, call: Call, task: ManagedTask | undefined) {
+  const launch = workerAssignment(call, worker, task);
   if (!launch?.model || (worker.history && worker.history !== launch.history)) return false;
   if (worker.models && !worker.models.includes(launch.model)) return false;
   if (worker.economical) {
@@ -161,19 +159,20 @@ function nativeFinishedBefore(worker: Call, calls: readonly Call[], step: number
   const reply = Option.getOrUndefined(readObject(worker.output));
   if (worker.nativeLaunch?.name.endsWith("spawn_agent")) {
     const path = reply?.task_name;
-    return (
-      typeof path === "string" &&
-      calls.some(
-        (call) =>
-          call.tool === "wait_agent" &&
-          call.failed === false &&
-          // A wait can consume a named spawn from this response. Its final message
-          // reaches the model only once that response has finished.
-          call.step >= worker.step &&
-          call.step < step &&
-          call.completedAgents?.includes(path),
+    if (typeof path !== "string") return false;
+    // A wait consumes pending spawns in call order, even within a response.
+    // The final message reaches the model only after that response ends.
+    for (const call of calls.slice(calls.indexOf(worker) + 1)) {
+      if (call.step >= step) break;
+      if (call.failed !== false) continue;
+      if (call.tool === "wait_agent" && call.completedAgents?.includes(path)) return true;
+      if (
+        call.nativeLaunch?.name.endsWith("spawn_agent") &&
+        Option.getOrUndefined(readObject(call.output))?.task_name === path
       )
-    );
+        return false;
+    }
+    return false;
   }
   // Claude's synchronous Agent returns its answer directly. A background start is not a result.
   return (
@@ -188,8 +187,9 @@ function matchesReview(
   call: Call,
   workers: readonly Call[] | undefined,
   calls: readonly Call[],
+  tasks: ReadonlyMap<Call, ManagedTask>,
 ) {
-  const result = managedLaunch(call);
+  const result = managedLaunch(tasks.get(call));
   const { input } = call;
   if (!result || !isObject(input) || input.role !== "review" || !isObject(input.target))
     return false;
@@ -207,31 +207,32 @@ function matchesReview(
     pinned(target.options) &&
     pinned(Object.fromEntries((result.options ?? []).map(({ id, value }) => [id, value])));
   if (!matchesPin || !workers) return matchesPin;
-  const completed = new Set(
-    managedAssignments(calls.filter((entry) => settledBefore(entry, call)))
-      .filter(({ status }) => status === "completed")
-      .map(({ taskId }) => taskId),
-  );
   return workers.some((worker) => {
     if (!settledBefore(worker, call)) return false;
-    const prior = managedLaunch(worker);
+    const prior = tasks.get(worker);
     if (!prior) return nativeFinishedBefore(worker, calls, call.step);
     return (
-      prior.taskId !== result.taskId &&
-      childKey(prior) !== childKey(result) &&
-      completed.has(prior.taskId)
+      prior.evidence.taskId !== result.taskId &&
+      prior.child !== childKey(result) &&
+      !!prior.completedAt &&
+      settledBefore(prior.completedAt, call)
     );
   });
 }
 
-/** Match terminal answers by child across retries. A prompt prefix or overlap alone proves nothing. */
-function managedAssignments(calls: readonly Call[]) {
-  const children = new Map<
-    string,
-    { taskId: string; task: string; status: unknown; summary: unknown }
-  >();
-  const byTask = new Map<string, string>();
-  for (const { tool, failed, input, output } of calls) {
+type ManagedTask = {
+  task: string;
+  child: string | undefined;
+  evidence: Record<string, unknown>;
+  completedAt?: Call;
+};
+
+/** Keep the original launch for ordering, even if a later status first identifies the model. */
+function managedTasks(calls: readonly Call[]) {
+  const launches = new Map<Call, ManagedTask>();
+  const byTask = new Map<string, ManagedTask>();
+  for (const call of calls) {
+    const { tool, failed, input, output } = call;
     if (
       failed !== false ||
       !isObject(input) ||
@@ -239,32 +240,54 @@ function managedAssignments(calls: readonly Call[]) {
     )
       continue;
     const reply = Option.getOrUndefined(readObject(output));
-    if (!reply || typeof reply.taskId !== "string") continue;
-    const { taskId, status, summary } = reply;
-    if (tool !== "delegate_task" && input.taskId !== taskId) continue;
-    const child = childKey(reply) ?? byTask.get(taskId);
-    if (!child) continue;
-    if (tool === "delegate_task" && !byTask.has(taskId)) {
-      if (reply.existingForScopeKey || input.role === "review" || typeof input.task !== "string")
+    if (!reply || typeof reply.taskId !== "string" || !reply.taskId) continue;
+    const { taskId, status } = reply;
+    const child = childKey(reply);
+    let task = byTask.get(taskId);
+    if (tool === "delegate_task") {
+      if (task || reply.existingForScopeKey || typeof input.task !== "string") continue;
+      task = { task: input.task, child, evidence: {} };
+      byTask.set(taskId, task);
+      launches.set(call, task);
+    } else {
+      if (!task || input.taskId !== taskId || (task.child && child && task.child !== child))
         continue;
-      byTask.set(taskId, child);
-      children.set(child, { taskId, task: input.task, status, summary });
-      continue;
-    }
-    const assignment = children.get(child);
-    if (assignment?.taskId === taskId && byTask.get(taskId) === child) {
       if (tool === "task_cancel" && status !== "cancelled") continue;
-      assignment.status = status;
-      assignment.summary = summary;
+      task.child ??= child;
     }
+    const previous = task.evidence;
+    const newRun =
+      reply.childRunId != null &&
+      previous.childRunId != null &&
+      reply.childRunId !== previous.childRunId;
+    // A resumed attempt cannot inherit the last attempt's answer or execution model.
+    if (newRun || (status !== undefined && status !== "completed")) delete task.completedAt;
+    task.evidence = {
+      ...previous,
+      ...reply,
+      summary: reply.summary === undefined && task.completedAt ? previous.summary : reply.summary,
+      executedModel: reply.executedModel ?? (newRun ? null : (previous.executedModel ?? null)),
+    };
+    // Re-reading the same result doesn't move completion past a review.
+    if (status === "completed") task.completedAt ??= call;
   }
-  return [...children.values()].filter(({ status }) => status !== "cancelled");
+  return launches;
+}
+
+function managedAssignments(tasks: ReadonlyMap<Call, ManagedTask>) {
+  const children = new Map<string, ManagedTask>();
+  for (const [call, task] of tasks) {
+    if (task.child && isObject(call.input) && call.input.role !== "review")
+      children.set(task.child, task);
+  }
+  return [...children.values()].filter(({ evidence }) => evidence.status !== "cancelled");
 }
 
 export function gradeAuto(expect: typeof AutoExpect.Type, calls: readonly Call[]) {
   const checks: Array<{ check: string; pass: boolean }> = [];
   const { worker, review, deliveries } = expect;
-  const workers = worker && calls.filter((call) => matchesWorker(worker, call));
+  const tasks = managedTasks(calls);
+  const workers = worker && calls.filter((call) => matchesWorker(worker, call, tasks.get(call)));
   if (workers) {
     const missing =
       !workers.length && calls.some((c) => c.tool === "Agent" && !c.nativeLaunch && !c.failed);
@@ -276,16 +299,16 @@ export function gradeAuto(expect: typeof AutoExpect.Type, calls: readonly Call[]
   if (review) {
     checks.push({
       check: "auto.review",
-      pass: calls.some((call) => matchesReview(review, call, workers, calls)),
+      pass: calls.some((call) => matchesReview(review, call, workers, calls, tasks)),
     });
   }
   if (deliveries) {
-    const assignments = managedAssignments(calls);
+    const assignments = managedAssignments(tasks);
     checks.push({
       check: "auto.deliveries",
       pass:
         assignments.every(
-          ({ status, summary }) =>
+          ({ evidence: { status, summary } }) =>
             status === "completed" && typeof summary === "string" && summary.trim().length > 0,
         ) &&
         JSON.stringify(assignments.map(({ task }) => task).sort()) ===
