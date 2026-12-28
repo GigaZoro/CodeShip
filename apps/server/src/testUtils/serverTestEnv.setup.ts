@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- resets the proxy of Node's own HTTP clients.
 import * as NodeHttp from "node:http";
+import * as NodeModule from "node:module";
 
 import { afterAll, beforeEach } from "vite-plus/test";
 
@@ -15,6 +16,23 @@ for (const name of ["T3CODE_HOME", "T3_BOOT_SERVICE_UNIT", SERVICE_LAUNCHER_CONT
 
 // A test that replaces the config provider passes TEST_MACHINE_SEATS itself.
 process.env.T3CODE_MACHINE_IMPLEMENTATION_SLOTS = TEST_MACHINE_SEATS;
+
+// Disk checks refuse work on a nearly full disk, so with the host's own free space a test passes or
+// fails by machine. Every test gets 1 TiB free; one about a shortage provides its own reading.
+const fsPromises = process.getBuiltinModule("node:fs/promises");
+const readStats = fsPromises.statfs;
+const FREE_BYTES = 1024n ** 4n;
+fsPromises.statfs = (async (...args: Parameters<typeof readStats>) => {
+  const stats = await readStats(...args);
+  const free = FREE_BYTES / BigInt(stats.bsize);
+  const count = (blocks: bigint) => (typeof stats.bsize === "bigint" ? blocks : Number(blocks));
+  return Object.assign(stats, {
+    blocks: count(2n * free),
+    bfree: count(free),
+    bavail: count(free),
+  });
+}) as typeof readStats;
+NodeModule.syncBuiltinESMExports();
 
 silenceFileWatches();
 beforeEach(({ signal }) => {

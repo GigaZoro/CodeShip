@@ -1,10 +1,12 @@
 import {
   AuthOrchestrationOperateScope,
   AuthSourceControlWriteScope,
+  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   ProjectId,
   ThreadId,
   type ScopedThreadRef,
+  type ServerSettings,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
@@ -24,7 +26,12 @@ function deferred<T>() {
 }
 
 const state = vi.hoisted(() => ({
-  serverConfig: { shellThreadFamilies: false },
+  serverConfig: {
+    shellThreadFamilies: false,
+    environment: undefined as { capabilities?: { automaticWorktrees?: boolean } } | undefined,
+    managedWorktreesRoots: undefined as string[] | undefined,
+    settings: undefined as ServerSettings | undefined,
+  },
   familyLookupFails: false,
   scopes: new Map<string, Set<string>>(),
   threads: [] as {
@@ -267,6 +274,9 @@ const operations = [
 
 beforeEach(() => {
   state.serverConfig.shellThreadFamilies = false;
+  state.serverConfig.environment = undefined;
+  state.serverConfig.managedWorktreesRoots = undefined;
+  state.serverConfig.settings = undefined;
   state.familyLookupFails = false;
   state.familyThreads = [];
   state.scopes = new Map([
@@ -516,5 +526,62 @@ describe("thread action permissions", () => {
     } finally {
       consoleError.mockRestore();
     }
+  });
+
+  it("explains managed worktree retention and skips direct removal when automaticWorktrees is supported", async () => {
+    state.serverConfig.environment = { capabilities: { automaticWorktrees: true } };
+    state.serverConfig.managedWorktreesRoots = ["/worktrees"];
+    state.scopes
+      .get(secondary)!
+      .add(AuthOrchestrationOperateScope)
+      .add(AuthSourceControlWriteScope);
+    state.threads[0]!.worktreePath = "/worktrees/project/thread";
+
+    // Declining the retention notice aborts deletion without mutating the thread or worktree.
+    state.confirm.mockResolvedValueOnce(false);
+    expect((await useThreadActions().deleteThread(target))._tag).toBe("Success");
+    expect(state.confirm).toHaveBeenCalledOnce();
+    expect(state.confirm.mock.calls[0]?.[0].split("\n")).toEqual([
+      "This thread is the only one linked to this worktree:",
+      expect.any(String),
+      "",
+      "The worktree is kept because deleting worktrees with their threads is off in Settings.",
+      "Delete thread?",
+    ]);
+    expect(state.requests).toEqual([]);
+
+    // Confirming deletes the thread without calling the rejected direct removeWorktree RPC.
+    state.confirm.mockResolvedValueOnce(true);
+    expect((await useThreadActions().deleteThread(target))._tag).toBe("Success");
+    expect(state.requests.map((request) => request.action)).toEqual(["stopSession", "delete"]);
+    expect(state.toasts).toEqual([]);
+  });
+
+  // Cleanup never touches a folder outside its own roots, whatever its setting says.
+  it.each([
+    ["off", false],
+    ["on", true],
+  ])("offers direct removal for external worktrees with cleanup %s", async (_state, enabled) => {
+    state.serverConfig.environment = { capabilities: { automaticWorktrees: true } };
+    state.serverConfig.managedWorktreesRoots = ["/managed-worktrees"];
+    state.serverConfig.settings = {
+      ...DEFAULT_SERVER_SETTINGS,
+      storageCleanup: { ...DEFAULT_SERVER_SETTINGS.storageCleanup, worktreeOnDelete: enabled },
+    };
+    state.scopes
+      .get(secondary)!
+      .add(AuthOrchestrationOperateScope)
+      .add(AuthSourceControlWriteScope);
+    state.threads[0]!.worktreePath = "/external/custom-worktree";
+
+    expect((await useThreadActions().deleteThread(target))._tag).toBe("Success");
+    expect(state.confirm).toHaveBeenCalledOnce();
+    expect(state.confirm.mock.calls[0]?.[0]).toContain("Delete the worktree too?");
+    expect(state.requests.map((request) => request.action)).toEqual([
+      "stopSession",
+      "delete",
+      "removeWorktree",
+      "refreshStatus",
+    ]);
   });
 });

@@ -59,7 +59,10 @@ import {
 } from "@t3tools/provider-core/server/textGenerationOperations";
 import * as WorkerProcessSpawner from "../process/WorkerProcessSpawner.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { awaitIndexRefreshesBeforeRemoval } from "../vcs/GitVcsDriverCore.testkit.ts";
+import {
+  awaitIndexRefreshesBeforeRemoval,
+  executeTestGit,
+} from "../vcs/GitVcsDriverCore.testkit.ts";
 import * as CheckoutCloner from "../vcs/CheckoutCloner.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -225,7 +228,7 @@ function runGit(
 > {
   return Effect.gen(function* () {
     const git = yield* GitVcsDriver.GitVcsDriver;
-    const result = yield* git.execute({
+    const result = yield* executeTestGit(git, {
       operation: "GitManager.test.runGit",
       cwd,
       args,
@@ -4738,6 +4741,42 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
           ),
         ).toBe(true);
       }),
+  );
+
+  it.effect("rechecks saved work after the settlement commit and before its push", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(cwd);
+      yield* runGit(cwd, ["checkout", "-b", "feature"]);
+      const remote = yield* createBareRemote();
+      yield* runGit(cwd, ["remote", "add", "origin", remote]);
+      NodeFS.writeFileSync(NodePath.join(cwd, "feature.txt"), "feature\n");
+      const { manager } = yield* makeManager();
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const automatic = yield* Effect.result(
+        runStackedAction(
+          manager,
+          { cwd, action: "commit_push", commitMessage: "Private change" },
+          {
+            automaticBranch: "feature",
+            progressReporter: {
+              publish: (event) =>
+                event.kind === "phase_started" && event.phase === "push"
+                  ? runGit(cwd, ["update-ref", "refs/t3/saved-origin/private/test", "HEAD"]).pipe(
+                      Effect.provideService(GitVcsDriver.GitVcsDriver, driver),
+                      Effect.asVoid,
+                      Effect.orDie,
+                    )
+                  : Effect.void,
+            },
+          },
+        ),
+      );
+      expect((yield* runGit(remote, ["--git-dir=.", "for-each-ref"])).stdout).toBe("");
+      expect(automatic._tag).toBe("Failure");
+      const explicit = yield* runStackedAction(manager, { cwd, action: "push" });
+      expect(explicit.push.status).toBe("pushed");
+    }),
   );
 
   it.effect("pushes existing commits without committing dirty worktree changes", () =>
