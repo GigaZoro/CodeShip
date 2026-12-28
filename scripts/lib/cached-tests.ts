@@ -45,7 +45,7 @@ const darwinNativeProcessTests = [
 
 // On macOS Vite+'s tracker replaces /bin/ls with coreutils, which refuses the BSD
 // flags used to verify a released worktree's backup. A new caller needs native tools too.
-export const referencesWorktreeRelease = (text: string) =>
+const referencesWorktreeRelease = (text: string) =>
   /\/(?:worktreeRelease|storageCleanup)\.ts["'`]/.test(text);
 
 // On Linux Vite+'s fspy file tracker intercepts execvp and stops with ENOENT on a missing
