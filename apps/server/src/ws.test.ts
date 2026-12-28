@@ -2096,6 +2096,8 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const browser = yield* ServerBrowser.ServerBrowser;
+      const path = yield* Path.Path;
+      const worktreePath = path.resolve("/repo-worktrees/feature");
       const requested = Effect.fnUntraced(function* (scopes: ReadonlyArray<AuthEnvironmentScope>) {
         const seen: TaskFolders.ProjectCommandsNow[] = [];
         const exits = yield* Queue.unbounded<string>();
@@ -2104,7 +2106,7 @@ it.effect(
           Layer.mock(TaskFolders.TaskFolders)({
             createForProjectFolder: (_input, options) =>
               Effect.sync(() => seen.push(options.projectCommands)).pipe(
-                Effect.as({ worktree: { path: "/repo-worktrees/feature", refName: "feature" } }),
+                Effect.as({ worktree: { path: worktreePath, refName: "feature" } }),
               ),
             removeIfTaskFolder: (input) =>
               Effect.sync(() => seen.push(input.projectCommands)).pipe(Effect.as(true)),
@@ -2156,11 +2158,26 @@ it.effect(
           _tag: "Request",
           id: RpcMessage.RequestId("remove"),
           tag: WS_METHODS.vcsRemoveWorktree,
-          payload: { cwd: "/repo", path: "/repo-worktrees/feature" },
+          payload: { cwd: "/repo", path: worktreePath },
           headers: Headers.empty,
         });
         assert.equal(yield* Queue.take(exits), "Success");
         assert.equal(yield* park, "a workspace process started during inspection");
+        const config = yield* ServerConfigModule.ServerConfig;
+        for (const suffix of ["feature", path.join("task", "child")]) {
+          yield* server.write(0, {
+            _tag: "Request",
+            id: RpcMessage.RequestId("managed-" + suffix),
+            tag: WS_METHODS.vcsRemoveWorktree,
+            payload: {
+              cwd: "/repo",
+              path: path.join(config.worktreesDir, "project", suffix),
+              force: true,
+            },
+            headers: Headers.empty,
+          });
+          assert.equal(yield* Queue.take(exits), "Failure");
+        }
         return seen;
       }, Effect.scoped);
 

@@ -25,6 +25,8 @@ const STALE_TEMP_PREFIXES = [
   "t3-patch-check-",
   "t3-cct-",
   "t3-ccs-",
+  // One killed web test run leaves two of about 100 MB (apps/web/vite/browserTestCache.ts).
+  "codeship-browser-",
 ];
 
 function sweepStaleTempDirs(options = {}) {
