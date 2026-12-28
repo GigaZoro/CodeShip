@@ -44,7 +44,7 @@ const row = Schema.Struct({
   starts: Schema.Natural,
   lastJobFailed: Schema.Boolean,
   last: optionalAmount,
-  tie: amount,
+  tie: optionalAmount,
   budgets: Schema.NullOr(Schema.Array(budget).check(Schema.isMinLength(1))),
 });
 const snapshot = Schema.fromJsonString(

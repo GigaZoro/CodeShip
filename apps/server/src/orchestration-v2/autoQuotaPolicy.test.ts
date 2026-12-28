@@ -351,6 +351,57 @@ describe("Auto quota routing", () => {
     expect(chooseAutoQuotaRoute([worse, best, other], time)?.winner).toBe(best);
   });
 
+  it("names the same other account as before when no two versions compete (AB#20557)", () => {
+    const login = (instance: string, account: string, jobs: number, resetHours?: number) => {
+      const base = candidate("codex", [{ jobs }], { account, instance, known: false });
+      if (resetHours === undefined) return base;
+      return { ...base, route: { ...base.route, planResetMs: now + resetHours * hour } };
+    };
+    const unread = login("one", "same", 50);
+    const read = login("two", "same", 50, 96);
+    const due = login("three", "other", 20, 48);
+    const choice = (requestId?: string) =>
+      chooseAutoQuotaRoute([unread, read, due], time, undefined, undefined, requestId);
+    // Without a request the login listed first answers for its allowance.
+    expect(choice()).toMatchObject({
+      winner: due,
+      alternative: unread,
+      reason: "upcoming_reset",
+      alternativeResetAtMs: null,
+    });
+    expect(choice("request")).toMatchObject({
+      winner: due,
+      alternative: read,
+      reason: "upcoming_reset",
+      alternativeResetAtMs: now + 96 * hour,
+    });
+  });
+
+  it("without a request counts an allowance by the login listed first, used up or not", () => {
+    // Its running jobs leave no headroom, though most of the allowance is unspent.
+    const login = (instance: string, usedUp: boolean): AutoQuotaCandidate => {
+      const base = candidate("codex", [{ jobs: 90 }], { account: "busy", instance });
+      const pools = [...base.facts.pools].map(
+        ([key, pool]) => [key, { ...pool, activeRuns: 100 }] as const,
+      );
+      return {
+        ...base,
+        route: {
+          ...base.route,
+          softDraining: true,
+          ...(usedUp ? { recovery: { kind: "unknown" as const } } : {}),
+        },
+        facts: { ...base.facts, pools: new Map(pools) },
+      };
+    };
+    const codex = candidate("codex", [{ jobs: 40 }], { account: "free" });
+    const claude = candidate("claude", [{ jobs: 50 }]);
+    const winner = (...busy: AutoQuotaCandidate[]) =>
+      chooseAutoQuotaRoute([codex, claude, ...busy], time)?.winner;
+    expect(winner(login("one", false), login("two", true))).toBe(codex);
+    expect(winner(login("one", true), login("two", false))).toBe(claude);
+  });
+
   it("keeps healthy, unread and draining candidates in separate ranks even if a prospective seat is unknown", () => {
     const healthy = candidate("c", [{ jobs: 50 }]);
     const unread = candidate("b");

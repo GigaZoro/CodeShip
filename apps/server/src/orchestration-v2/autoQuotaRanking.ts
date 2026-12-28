@@ -39,8 +39,8 @@ export interface QuotaRow extends VersionStanding {
   /** The newest result of Auto's jobs here in the last hour, a refused start included, is a failure. */
   readonly lastJobFailed: boolean;
   readonly last: number | null;
-  /** Settles what nothing else does, lowest first. Rows that share it go in their order. */
-  readonly tie: number;
+  /** The request's lot, which settles what nothing else does. Without a request, order does. */
+  readonly tie: number | null;
   readonly budgets: readonly PoolBudget[] | null;
 }
 
@@ -226,7 +226,12 @@ function balanced(
 }
 
 /** Rows of one group take a single turn between them. */
-function leastRecent(rows: QuotaRow[], pools: QuotaRow[], groupOf: (row: QuotaRow) => number) {
+function leastRecent(
+  rows: QuotaRow[],
+  pools: QuotaRow[],
+  groupOf: (row: QuotaRow) => number,
+  tie: (row: QuotaRow) => number,
+) {
   // A route with no verifiable payer cannot claim to be the least recently used.
   const recent = minimum(rows, (row) => {
     const known = pools.flatMap((p) =>
@@ -234,13 +239,13 @@ function leastRecent(rows: QuotaRow[], pools: QuotaRow[], groupOf: (row: QuotaRo
     );
     return known.length ? Math.max(...known) : Infinity;
   });
-  return minimum(recent, (r) => r.tie)[0]!;
+  return minimum(recent, tie)[0]!;
 }
 
 /** One route for each allowance, so its aliases answer once. */
-function onePerPool(rows: QuotaRow[]) {
+function onePerPool(rows: QuotaRow[], tie: (row: QuotaRow) => number) {
   return [...Map.groupBy(rows, (r) => r.pool).values()].map(
-    (group) => minimum(byRoom(group), (r) => r.tie)[0]!,
+    (group) => minimum(byRoom(group), tie)[0]!,
   );
 }
 
@@ -290,7 +295,11 @@ export function rankQuota(input: QuotaRanking) {
   const risk = (r: QuotaRow) => (r.lastJobFailed ? 2 : Number(r.draining));
   const current = routes;
   const outdated = (r: QuotaRow) => current.some((other) => supersedes(other, r, risk));
-  routes = newestInPlace(current, risk).filter((r) => !outdated(r));
+  const newestFirst = newestInPlace(current, risk);
+  // Every row keeps its place in the input, except that a newer version has the one it took.
+  const places = new Map(newestFirst.map((r, i) => [r, input.rows.indexOf(current[i]!)]));
+  const tie = (r: QuotaRow) => r.tie ?? places.get(r) ?? input.rows.indexOf(r);
+  routes = newestFirst.filter((r) => !outdated(r));
   const eligible = routes;
   const expiry = new Map<QuotaRow, number | null>();
   const leastProspective = Math.min(...routes.map((r) => r.prospective ?? Infinity));
@@ -346,7 +355,7 @@ export function rankQuota(input: QuotaRanking) {
       "workflow_headroom",
     );
   }
-  routes = onePerPool(routes);
+  routes = onePerPool(routes, tie);
   let comparisonFailure: "accepted_workflow" | "missing_budget" | undefined;
   /** Keep the routes of the best group. `pools` is everything that counts toward a group. */
   const choose = (groupOf: (row: QuotaRow) => number, pools: QuotaRow[]) => {
@@ -354,9 +363,7 @@ export function rankQuota(input: QuotaRanking) {
     if (uncertain) comparisonFailure = "accepted_workflow";
     else if (routes.every((r) => r.room === null)) comparisonFailure = "missing_budget";
     const best = comparisonFailure ? routes : balanced(routes, pools, groupOf, input);
-    // A shared tie goes by order, and an allowance stands where its best route does.
-    const inOrder = eligible.filter((r) => best.includes(r));
-    const group = groupOf(leastRecent(inOrder, pools, groupOf));
+    const group = groupOf(leastRecent(best, pools, groupOf, tie));
     keep(
       routes.filter((r) => groupOf(r) === group),
       comparisonFailure ? "provider_rotation" : "depletion_balance",
@@ -372,19 +379,26 @@ export function rankQuota(input: QuotaRanking) {
     r.signIn === signIn &&
     r.tierDistance === tierDistance &&
     !outdated(r)
-      ? [{ ...r, room: 0, budgets: r.budgets?.map((b) => ({ ...b, remaining: 0 })) ?? null }]
+      ? [
+          {
+            ...r,
+            tie: tie(r),
+            room: 0,
+            budgets: r.budgets?.map((b) => ({ ...b, remaining: 0 })) ?? null,
+          },
+        ]
       : [],
   );
   const siblings = [...eligible, ...spent].filter(
     (r) => r.room !== null && !routes.some((route) => route.pool === r.pool),
   );
-  choose((r) => r.provider, [...routes, ...onePerPool(siblings)]);
+  choose((r) => r.provider, [...routes, ...onePerPool(siblings, tie)]);
   if (!weekDecided) {
     const { provider } = routes[0]!;
     const due = eligible.filter((r) => r.provider === provider && weekEnd(r) < Infinity);
-    const first = onePerPool(due.filter(nextInLine));
+    const first = onePerPool(due.filter(nextInLine), tie);
     const isFirst = (r: QuotaRow) => first.some((next) => next.pool === r.pool);
-    const later = onePerPool([...due, ...routes]).filter((r) => !isFirst(r));
+    const later = onePerPool([...due, ...routes], tie).filter((r) => !isFirst(r));
     // Weeks that end together leave the choice made above in place.
     const kept = routes.filter(isFirst);
     const explained = kept.length === routes.length && isRival(decision.alternative);
