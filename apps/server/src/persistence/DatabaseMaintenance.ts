@@ -365,12 +365,8 @@ const make = Effect.gen(function* () {
           // in place without rewriting the whole database file.
           for (;;) {
             const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-            const available = free[0]?.freelist_count ?? 0;
-            if (available === 0) break;
-            const batch = Math.min(256, available);
-            for (let index = 0; index < batch; index++) {
-              yield* sql`PRAGMA incremental_vacuum(1)`;
-            }
+            if ((free[0]?.freelist_count ?? 0) === 0) break;
+            yield* sql`PRAGMA incremental_vacuum(256)`;
           }
         }
         yield* onStep("checkpoint");
@@ -509,7 +505,7 @@ const sqliteTempDirectory = Effect.gen(function* () {
   return ".";
 });
 
-export const freeDiskBytes = (directory: string) =>
+const freeDiskBytes = (directory: string) =>
   Effect.tryPromise({
     try: () => NodeFSP.statfs(directory),
     catch: (cause) => new DiskSpaceCheckError({ path: directory, cause }),

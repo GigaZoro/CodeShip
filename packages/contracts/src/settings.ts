@@ -1721,6 +1721,15 @@ export const DatabaseStorageStatus = Schema.Struct({
   dailyGrowthBytes: Schema.NullOr(Schema.Number).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  /** Present while growth at `dailyGrowthBytes` would soon fill the disk. */
+  growthWarning: Schema.optionalKey(
+    Schema.Struct({
+      /** Epoch milliseconds; identifies the episode, so a client tells of each one once. */
+      startedAt: Schema.Number,
+      /** Whole days until the disk is full at the current pace; zero means less than one. */
+      daysLeft: Schema.Number,
+    }),
+  ),
 });
 export type DatabaseStorageStatus = typeof DatabaseStorageStatus.Type;
 
