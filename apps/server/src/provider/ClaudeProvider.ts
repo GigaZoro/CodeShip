@@ -969,10 +969,10 @@ export const checkClaudeProviderStatus = Effect.fn("checkClaudeProviderStatus")(
       [
         ...resolveClaudeModelsForVersion(liveCatalog, parsedVersion),
         ...claudeReportedModels(
+          modelCatalog,
           liveCatalog,
           claudeSettings.customModels,
           capabilities?.models,
-          parsedVersion,
         ),
       ],
       claudeSettings.customModels,

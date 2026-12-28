@@ -32,8 +32,6 @@ export interface ClaudeCatalogModel {
   readonly compatibility: ClaudeCodeCompatibility;
   /** What to send Claude Code instead of the slug, from its own model list. */
   readonly apiModel?: string;
-  /** The backend model `apiModel` runs, which tells one region of a model from another. */
-  readonly servedModel?: string;
 }
 
 export interface ClaudeModelCatalog {
@@ -206,9 +204,9 @@ function reportedModel(slug: string, info: ReportedModel): ServerProviderModel {
 
 export function claudeReportedModels(
   catalog: ClaudeModelCatalog,
+  routed: ClaudeModelCatalog,
   customModels: ReadonlyArray<CustomModelSetting>,
   reported: ReadonlyArray<ClaudeModelInfo> | undefined,
-  version: string | null | undefined,
 ): ReadonlyArray<ServerProviderModel> {
   if (!reported?.length) return [];
   const known = new Set(
@@ -226,16 +224,12 @@ export function claudeReportedModels(
       .map((id) => stripClaudeContextWindowSuffix(id).toLowerCase())
       .filter((id) => id.length > 0);
     if (ids.some((id) => known.has(id))) continue;
-    const served = servedClaudeModel(info);
-    const release = claudeRelease(served);
-    const listed = release && resolveClaudeCatalogModel(catalog, release.slug);
-    // The catalog entry runs one backend model; another region of it stays a choice of its own.
-    if (listed) {
-      if (!listed.servedModel || listed.servedModel === served) continue;
-      if (!isVersionSupported(listed.compatibility, version)) continue;
-    }
+    const model = reportedModel(slug, info);
+    // Clients match names before aliases, so a model named "Opus" would capture `opus`.
+    const name = known.has(model.name.toLowerCase()) ? slug : model.name;
     for (const id of ids) known.add(id);
-    models.push(reportedModel(slug, info));
+    // The routed catalog can already list it, as the release a family alias runs.
+    if (!resolveClaudeCatalogModel(routed, slug)) models.push({ ...model, name });
   }
   return models;
 }
@@ -264,59 +258,51 @@ function stripClaudeBackendDecoration(wireModel: string): string {
 }
 
 const CLAUDE_RELEASE_ID =
-  /^(?:(?:[a-z-]+\.)?anthropic\.)?claude-([a-z]+)-(\d{1,3}(?:[.-]\d{1,3})*)(?:-\d{8})?(?:-v\d+(?::\d+)?|@(?:\d{8}|default|latest))?$/;
+  /^(?:(?:[a-z-]+\.)?anthropic\.)?claude-([a-z]+)-(\d{1,3}(?:[.-]\d{1,3})*)(?:-\d{8})?(?:-v\d+(?::\d+)?|@(?:\d{8}|default|latest))?(?:\[1m\])?$/;
 
-/** The versioned family model a first-party, Bedrock or Vertex id names, when it is well formed. */
-function claudeRelease(modelId: string) {
-  const [, family, version] = CLAUDE_RELEASE_ID.exec(modelId) ?? [];
-  if (!family || !version || !CLAUDE_CODE_FAMILY_ALIASES.has(family)) return undefined;
-  return {
-    slug: `claude-${family}-${version.replaceAll(".", "-")}`,
-    family,
-    name: `Claude ${family[0]!.toUpperCase()}${family.slice(1)} ${version.replaceAll("-", ".")}`,
-  };
-}
-
-function servedClaudeModel(reported: Pick<ReportedModel, "value" | "resolvedModel">): string {
-  return stripClaudeContextWindowSuffix(reported.resolvedModel ?? reported.value);
-}
-
-/** Claude Code's reported rows, each with the release it can launch, if any. */
-function readReportedRoutes(
+/**
+ * The releases Claude Code's family aliases run that the catalog does not list yet, at most one a
+ * family. Ids Claude Code reports directly stay choices of their own.
+ */
+function readAliasReleases(
+  catalog: ClaudeModelCatalog,
   reportedModels: ReadonlyArray<ReportedModel>,
   customModels: ReadonlyArray<CustomModelSetting>,
-) {
-  const customIds = new Set(
-    readCustomModelEntries(customModels).map(({ slug }) =>
-      stripClaudeContextWindowSuffix(slug).toLowerCase(),
-    ),
+): ReadonlyArray<ClaudeCatalogModel> {
+  const custom = new Map(
+    readCustomModelEntries(customModels).map((entry) => [entry.slug.toLowerCase(), entry]),
   );
-  const rows = reportedModels.flatMap((info) => {
-    const raw = info.value.trim();
-    const value = stripClaudeContextWindowSuffix(raw);
-    if (!value || value === "default") return [];
-    const served = servedClaudeModel(info);
-    const release = claudeRelease(served);
-    const isAlias = CLAUDE_CODE_FAMILY_ALIASES.has(value);
+  const byFamily = new Map<string, ReportedModel>();
+  for (const info of reportedModels) {
+    const family = info.value.replace(/\[1m\]$/, "");
     // A family alias the user defined as a custom model is theirs.
-    const launches =
-      (raw === value || raw === `${value}${CLAUDE_1M_SUFFIX}`) &&
-      (isAlias
-        ? release?.family === value && !customIds.has(value)
-        : release !== undefined && claudeRelease(value)?.slug === release.slug);
-    return [{ info, raw, value, served, isAlias, release: launches ? release : undefined }];
-  });
-  // `opus` and `opus[1m]` can name different versions; the plain report owns the alias.
-  const aliasOwners = new Map<string, (typeof rows)[number]>();
-  for (const row of rows) {
-    if (row.isAlias && (row.raw === row.value || !aliasOwners.has(row.value))) {
-      aliasOwners.set(row.value, row);
-    }
+    if (!CLAUDE_CODE_FAMILY_ALIASES.has(family) || custom.has(family)) continue;
+    // `opus` and `opus[1m]` can run different versions; `opus` is what the alias means.
+    if (info.value === family || !byFamily.has(family)) byFamily.set(family, info);
   }
-  return rows.map((row) => ({
-    ...row,
-    ownsAlias: row.release !== undefined && aliasOwners.get(row.value) === row,
-  }));
+  return [...byFamily].flatMap(([family, info]) => {
+    const [, resolvedFamily, version] = CLAUDE_RELEASE_ID.exec(info.resolvedModel ?? "") ?? [];
+    if (!version || resolvedFamily !== family) return [];
+    const slug = `claude-${family}-${version.replaceAll(".", "-")}`;
+    const listed = resolveClaudeCatalogModel(catalog, slug);
+    if (listed && !listed.model.isCustom) return [];
+    const customCapabilities = custom.get(slug)?.capabilities;
+    const familyName = `${family[0]!.toUpperCase()}${family.slice(1)}`;
+    return [
+      {
+        model: {
+          ...reportedModel(slug, info),
+          name: `Claude ${familyName} ${version.replaceAll("-", ".")}`,
+          aliases: [family],
+          // A turn verifies its options against the user's own entry, so offer those options.
+          ...(customCapabilities ? { capabilities: withUltracodeToggle(customCapabilities) } : {}),
+        },
+        apiModel: info.value,
+        runtime: { effortMap: { [CLAUDE_CODE_DEFAULT_EFFORT]: null } },
+        compatibility: {},
+      },
+    ];
+  });
 }
 
 /**
@@ -330,77 +316,37 @@ export function withClaudeCodeModelRoutes(
   reportedModels: ReadonlyArray<ReportedModel>,
   customModels: ReadonlyArray<CustomModelSetting> = [],
 ): ClaudeModelCatalog {
-  const rows = readReportedRoutes(reportedModels, customModels);
-  const customEntries = new Map(
-    readCustomModelEntries(customModels).map((entry) => [entry.slug, entry]),
-  );
-  const builtIn = { models: catalog.models.filter(({ model }) => !model.isCustom) };
-  const routes = new Map<string, { readonly apiModel: string; readonly servedModel: string }>();
-  const pins = new Map<string, Array<string>>();
-  const releases = new Map<string, Array<(typeof rows)[number]>>();
-  for (const row of rows) {
-    const { release, served, value } = row;
-    const firstPartyModel = stripClaudeBackendDecoration(served);
-    const versioned = claudeRelease(served);
-    // Only the catalog a turn uses holds custom entries, so one must not hide a release there.
-    const candidates = release ? builtIn : catalog;
-    const entry =
-      resolveClaudeCatalogModel(candidates, firstPartyModel) ??
-      (versioned && resolveClaudeCatalogModel(candidates, versioned.slug));
-    if (entry) {
-      const { slug } = entry.model;
-      if (firstPartyModel !== served && !routes.has(slug)) {
-        routes.set(slug, { apiModel: value, servedModel: served });
-      }
-      // Clients replace a stored id they cannot resolve, so an id this entry runs names it.
-      const sameModel = firstPartyModel === served || routes.get(slug)?.servedModel === served;
-      if (release && !row.isAlias && value !== slug && sameModel && !customEntries.has(row.raw)) {
-        pins.set(slug, [...(pins.get(slug) ?? []), row.raw]);
-      }
-      continue;
-    }
-    // The CLI can serve a release before the manifest lists it.
-    if (release) releases.set(release.slug, [...(releases.get(release.slug) ?? []), row]);
+  const servedModel = (info: ReportedModel) =>
+    stripClaudeContextWindowSuffix(info.resolvedModel ?? info.value);
+  const apiModels = new Map<string, string>();
+  for (const reported of reportedModels) {
+    if (reported.value === "default") continue;
+    const wireModel = servedModel(reported);
+    const firstPartyModel = stripClaudeBackendDecoration(wireModel);
+    if (firstPartyModel === wireModel) continue;
+    const entry = resolveClaudeCatalogModel(catalog, firstPartyModel);
+    if (!entry || apiModels.has(entry.model.slug)) continue;
+    const apiModel = stripClaudeContextWindowSuffix(reported.value);
+    // `opus[1m]` can run this model while plain `opus` runs another.
+    const plain = reportedModels.find(({ value }) => value === apiModel);
+    if (plain && servedModel(plain) !== wireModel) continue;
+    apiModels.set(entry.model.slug, apiModel);
   }
-  if (routes.size === 0 && pins.size === 0 && releases.size === 0) return catalog;
-
-  const released = [...releases.values()].map((reports): ClaudeCatalogModel => {
-    const launch = reports.find(({ raw, value }) => raw === value) ?? reports[0]!;
-    const { slug, name } = launch.release!;
-    const aliases = reports.flatMap((row) => {
-      if (row.isAlias) return row.ownsAlias ? [row.value] : [];
-      const names = row.value === slug || row.served === launch.served;
-      return names && row.raw !== slug && !customEntries.has(row.raw) ? [row.raw] : [];
+  const releases = readAliasReleases(catalog, reportedModels, customModels);
+  if (apiModels.size === 0 && releases.length === 0) return catalog;
+  const releaseSlugs = new Set(releases.map(({ model }) => model.slug));
+  const movedAliases = new Set(releases.flatMap(({ model }) => model.aliases ?? []));
+  const models = catalog.models
+    .filter(({ model }) => !releaseSlugs.has(model.slug))
+    .map((entry) => {
+      const apiModel = apiModels.get(entry.model.slug);
+      const { aliases } = entry.model;
+      const model = aliases?.some((alias) => movedAliases.has(alias))
+        ? { ...entry.model, aliases: aliases.filter((alias) => !movedAliases.has(alias)) }
+        : entry.model;
+      return { ...entry, model, ...(apiModel ? { apiModel } : {}) };
     });
-    const custom = customEntries.get(slug)?.capabilities;
-    return {
-      model: {
-        ...reportedModel(slug, launch.info),
-        name,
-        aliases: [...new Set(aliases)],
-        // A turn verifies its options against the user's own entry, so offer those options.
-        ...(custom ? { capabilities: withUltracodeToggle(custom) } : {}),
-      },
-      apiModel: launch.raw,
-      servedModel: launch.served,
-      runtime: { effortMap: { [CLAUDE_CODE_DEFAULT_EFFORT]: null } },
-      compatibility: {},
-    };
-  });
-  const movedAliases = new Set(
-    [...releases.values()].flat().flatMap((row) => (row.ownsAlias ? [row.value] : [])),
-  );
-  const models = catalog.models.flatMap((entry) => {
-    const { model } = entry;
-    if (releases.has(model.slug)) return [];
-    const kept = model.aliases?.filter((alias) => !movedAliases.has(alias));
-    const added = pins.get(model.slug);
-    const route = routes.get(model.slug);
-    if (!route && !added && kept?.length === model.aliases?.length) return [entry];
-    const aliases = added ? [...new Set([...(kept ?? []), ...added])] : kept;
-    return [{ ...entry, ...route, model: { ...model, ...(aliases ? { aliases } : {}) } }];
-  });
-  return { models: [...models, ...released] };
+  return { models: [...models, ...releases] };
 }
 
 export function resolveClaudeModelSlug(catalog: ClaudeModelCatalog, slugOrAlias: string): string {
