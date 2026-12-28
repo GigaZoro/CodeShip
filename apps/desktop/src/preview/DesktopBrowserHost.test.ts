@@ -102,6 +102,9 @@ const runScript = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], sessi
   Testing.runScript(host, key, ANSWERED_SCRIPT, sessionId);
 const agentStep = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], active: boolean) =>
   Testing.agentStep(host, key, active, ANSWERED_SCRIPT);
+/** The server's word that it does something on the page for the agent or for a viewer. */
+const acted = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], by: "agent" | "viewer") =>
+  host.handleCommandLine(encodeJson({ type: "acted", ...key, by }));
 /** An agent's step that sends the page no input. */
 const agentActs = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
   Effect.andThen(agentStep(host, true), agentStep(host, false));
@@ -315,7 +318,7 @@ const makeDebuggee = (
     /** Sessions of the same commands, in order; undefined for the page. */
     sessionIds,
     /** Refuses the pending command the debugger received with this id. */
-    refuse: (id: number) => rejects[sent.indexOf(id)]?.(),
+    refuse: (id: unknown) => rejects[sent.indexOf(id)]?.(),
     focusEmulation,
     /** The physical screencast's start and stop commands, in order. */
     screencastCommands,
@@ -1574,7 +1577,7 @@ describe("DesktopBrowserHost", () => {
       yield* settle;
       expect(debuggee.methods.at(-1)).toBe("Page.getLayoutMetrics");
       // A lookup that fails leaves the event on the page.
-      debuggee.releaseFirst();
+      debuggee.refuse(debuggee.sent.at(-1));
       yield* settle;
       expect(debuggee.methods.at(-1)).toBe("Input.dispatchMouseEvent");
       debuggee.release();
@@ -2291,7 +2294,7 @@ describe("DesktopBrowserHost", () => {
       yield* later(1);
       host.personActed(source);
       expect(asks()).toBe("person");
-      yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+      yield* acted(host, "viewer");
       expect(asks()).toBe("server");
     }).pipe(Effect.scoped),
   );
@@ -2303,9 +2306,7 @@ describe("DesktopBrowserHost", () => {
         const { host, source, asks, later } = yield* uploadPage("person");
         expect(asks()).toBe("person");
 
-        yield* user === "agent"
-          ? agentActs(host)
-          : host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+        yield* user === "agent" ? agentActs(host) : acted(host, "viewer");
         yield* later(60_000);
         expect(asks()).toBe("server");
 
@@ -2678,6 +2679,31 @@ describe("DesktopBrowserHost", () => {
       }).pipe(Effect.scoped),
   );
 
+  it.effect("leaves a page to the person when the frame of a press leaves", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, asks, openFrame, later } = yield* uploadPage("person", {
+        answer: (method, sessionId) =>
+          method === "DOM.describeNode"
+            ? { node: { frameId: "FRAME-target" } }
+            : sessionId === undefined
+              ? FRAME_LOOKUP[method]
+              : undefined,
+      });
+      yield* openFrame("FRAME");
+      yield* command(host, 3, "Input.dispatchMouseEvent");
+      yield* settle;
+      expect(debuggee.methods).toEqual(["Page.getLayoutMetrics"]);
+      expect(debuggee.sessionIds).toEqual(["FRAME"]);
+
+      debuggee.emit("Target.detachedFromTarget", { sessionId: "FRAME" });
+      debuggee.refuse(debuggee.sent[0]);
+      yield* later(60_000);
+      expect(debuggee.sent).not.toContain(3);
+      expect(host.personLedPage(source)).toBe(true);
+      expect(asks()).toBe("person");
+    }).pipe(Effect.scoped),
+  );
+
   it.effect.each([
     {
       what: "a dead key",
@@ -2747,15 +2773,95 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect.each([
+    { opener: "agent", meanwhile: "the page it led there opens and the person uses it" },
+    { opener: "person", meanwhile: "the step runs out of time" },
+    { opener: "person", meanwhile: "the step runs out of time and the person uses the page" },
+    { opener: "person", meanwhile: "a viewer acts" },
+  ] as const)(
+    "credits the agent with a step's script the page gets only after $meanwhile",
+    ({ opener, meanwhile }) =>
+      Effect.gen(function* () {
+        const { host, debuggee, source, asks } = yield* uploadPage(opener, { deferFocus: true });
+        yield* sayAgentStep(host, true);
+        // It waits until the page counts as focused.
+        yield* command(host, 3, "Runtime.evaluate");
+        yield* settle;
+        expect(debuggee.sent).toEqual([]);
+
+        if (meanwhile.startsWith("the page")) debuggee.navigate();
+        if (meanwhile.startsWith("the step")) yield* sayAgentStep(host, false);
+        if (meanwhile === "a viewer acts") yield* acted(host, "viewer");
+        if (meanwhile.includes("person")) host.windowInput(source);
+        debuggee.settleFocus();
+        yield* settle;
+
+        expect(debuggee.sent).toEqual([3]);
+        expect(host.agentLedPage(source)).toBe(true);
+        expect(asks()).toBe("server");
+        const { answers, dialog } = pageDialog();
+        host.pageDialogOpened(source, dialog);
+        expect(answers).not.toContain("shown");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("leaves a page to the person who takes it over during an agent's step", () =>
+    Effect.gen(function* () {
+      const { host, source } = yield* uploadPage("person");
+      yield* agentStep(host, true);
+      host.windowInput(source);
+      // Such as Playwright asking again whether a button can be clicked.
+      yield* runScript(host);
+      yield* agentStep(host, false);
+      expect(host.personLedPage(source)).toBe(true);
+
+      yield* agentActs(host);
+      expect(host.agentLedPage(source)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("credits the agent before its step has the page run anything", () =>
+    Effect.gen(function* () {
+      const ledAtFocus: Array<boolean> = [];
+      const { host, source } = yield* uploadPage("person", {
+        refuse: (method) => {
+          // A page's own focus handler runs during this, ahead of the command it is for.
+          if (method === "Emulation.setFocusEmulationEnabled") {
+            ledAtFocus.push(host.agentLedPage(source));
+          }
+          return false;
+        },
+      });
+      // The colour scheme runs the page's own listeners too, and is no script.
+      const darken = sendInput(host, "Emulation.setEmulatedMedia", { features: [] });
+      yield* sayAgentStep(host, true);
+      yield* darken;
+      expect(ledAtFocus).toEqual([true]);
+      yield* sayAgentStep(host, false);
+
+      host.personActed(source);
+      yield* darken;
+      expect(host.personLedPage(source)).toBe(true);
+      yield* sayAgentStep(host, true);
+      yield* darken;
+      expect(host.agentLedPage(source)).toBe(true);
+
+      // A new size runs them as well, and reaches the page through the window.
+      host.personActed(source);
+      yield* acted(host, "agent");
+      expect(host.agentLedPage(source)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect.each(["its server leaves", "a viewer acts"] as const)(
     "credits the agent with nothing of a step that sent the page nothing before %s",
     (end) =>
       Effect.gen(function* () {
         const { host, source } = yield* uploadPage("person");
         yield* sayAgentStep(host, true);
-        yield* host.handleCommandLine(
-          encodeJson({ type: end === "a viewer acts" ? "viewerActed" : "release", ...key }),
-        );
+        yield* end === "a viewer acts"
+          ? acted(host, "viewer")
+          : host.handleCommandLine(encodeJson({ type: "release", ...key }));
         yield* runScript(host);
         expect(host.agentLedPage(source)).toBe(false);
       }).pipe(Effect.scoped),
@@ -2802,7 +2908,7 @@ describe("DesktopBrowserHost", () => {
         const { host, debuggee, source, later } = yield* uploadPage(opener);
         if (last === "agent") yield* agentActs(host);
         else if (last === "person") host.personActed(source);
-        else yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+        else yield* acted(host, "viewer");
         debuggee.destroy();
 
         yield* later(60_000);
@@ -3221,7 +3327,7 @@ describe("DesktopBrowserHost", () => {
         expect(host.agentLedPage(source)).toBe(true);
 
         now.mockReturnValue(1_010_000);
-        yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+        yield* acted(host, "viewer");
         expect(host.agentLedPage(source)).toBe(false);
         // The viewer is no person at this window, who could choose where to save it.
         expect(host.personLedPage(source)).toBe(false);
@@ -3507,7 +3613,7 @@ describe("DesktopBrowserHost", () => {
 
       // Neither a viewer who came and went nor a press in the held page leaves it to the agent.
       later(1_000);
-      yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+      yield* acted(host, "viewer");
       host.windowInput(source);
       host.personActed(source);
       for (const agent of [{ dialogId: id, viewer: false }, {}]) {
@@ -3558,7 +3664,7 @@ describe("DesktopBrowserHost", () => {
       const agents = () => [host.agentLedPage(source), !host.personLedPage(source)];
       yield* agentStep(host, true);
       const agent = yield* open;
-      yield* host.handleCommandLine(encodeJson({ type: "viewerActed", ...key }));
+      yield* acted(host, "viewer");
       expect(host.agentLedPage(source)).toBe(false);
       expect(yield* answer({ dialogId: agent.id, viewer: false })).toBeUndefined();
       expect(agents()).toEqual([true, true]);

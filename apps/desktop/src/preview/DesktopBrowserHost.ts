@@ -36,7 +36,7 @@ import {
 const encodeEvent = Schema.encodeSync(Schema.fromJsonString(DesktopBrowserEvent));
 const decodeCommand = Schema.decodeUnknownOption(Schema.fromJsonString(DesktopBrowserCommand));
 const lineEncoder = new TextEncoder();
-/** Relayed commands that use the page, if only to read it. */
+/** Relayed commands that keep the page focused while the agent's turn lasts. */
 const PAGE_USE_METHOD =
   /^(?:Input\.|Page\.navigate$|DOM\.setFileInputFiles$|Runtime\.(?:evaluate|callFunctionOn)$)/;
 /** The page can tell of a press this long after a relay sent it, or after it was done with it. */
@@ -155,6 +155,15 @@ interface GuestActivity {
   dialog: { readonly page: PageDialog; readonly personAsked: boolean } | null;
   /** When a relay last gave the page input, for the agent or a viewer, or the page was done with it. */
   relayedAt: number;
+}
+
+/**
+ * One step of the agent's. It is one use of the page, from the first command the page gets: later
+ * ones, such as asking again whether a button can be clicked, take nothing back from a person who
+ * acts there meanwhile. Its input does, as each press is a use of its own.
+ */
+interface AgentStep {
+  used: boolean;
 }
 
 /** Who just acted in a guest: the agent, or the person at this window. */
@@ -287,8 +296,8 @@ interface AttachedTab {
    * turn's start can reach us after its first command, so this holds focus once it does.
    */
   agentUsed: boolean;
-  /** Whether a step of the agent's runs that sent the page nothing yet, so it is no use of it yet. */
-  agentStepStarts: boolean;
+  /** The agent's step that sends now. What it sent stays its own, however late the page gets it. */
+  agentStep: AgentStep | null;
   focusReleasing: boolean;
   /** Each session sharing the guest's one Chromium screencast; it stops with the last of them. */
   readonly screencasts: Map<
@@ -483,9 +492,6 @@ export const make = Effect.gen(function* () {
   /** Every use is told here: who used the page last decides where file requests go and what is heard. */
   const used = (activity: GuestActivity, by: GuestUser, newPage = false) => {
     activity.usedBy = by;
-    const tab = tabOf(activity.source);
-    // A step counts once, from the first thing it sends the page; a viewer takes over from it.
-    if (tab && by !== "person") tab.agentStepStarts = false;
     // What is still on its way asks again before it gets there.
     activity.arriving.clear();
     syncFileRequests(activity);
@@ -984,7 +990,7 @@ export const make = Effect.gen(function* () {
     tab.downloadDirectory = null;
     tab.pendingDownloadGuid = null;
     tab.agentUsed = false;
-    tab.agentStepStarts = false;
+    tab.agentStep = null;
     cancelHeldDialog(tab.debuggee.webContents);
     dropFocusHolds(tab);
   };
@@ -1071,9 +1077,21 @@ export const make = Effect.gen(function* () {
       method: string,
       params: Record<string, unknown>,
       sessionId: string | undefined,
-      { owner, by }: Pick<RelayedInput, "by"> & { readonly owner: string | undefined },
+      {
+        owner,
+        by,
+        step,
+      }: Pick<RelayedInput, "by"> & {
+        readonly owner: string | undefined;
+        readonly step: AgentStep | null;
+      },
     ) => {
       const arrival = Symbol(method);
+      /** Only now is it someone's act: until here something could still stop it. */
+      const reachesPage = () => {
+        if (step !== null) step.used = true;
+        if (by !== null) used(activity, by);
+      };
       /** Runs `act` once nothing stops the input, and at once then, so that nothing still can. */
       const whenReady = async <A>(act: () => A, frame = sessionId) => {
         for (;;) {
@@ -1089,9 +1107,8 @@ export const make = Effect.gen(function* () {
         }
       };
       const handedOver = async (dispatch: () => Promise<unknown>) => {
-        // Only now is it someone's act: until here something could still stop it.
         activity.relayedAt = performance.now();
-        if (by !== null) used(activity, by);
+        reachesPage();
         if (method === "Input.dispatchKeyEvent" && KEY_PRESS.has(params["type"])) {
           activity.personShortcuts.delete(chordOf(params["key"], params["modifiers"]));
         }
@@ -1136,14 +1153,9 @@ export const make = Effect.gen(function* () {
         if (method.startsWith("Input.")) {
           // The page's focus decides how typed input goes there, so it is read after this wait.
           await whenReady(constVoid);
-        } else if (
+        } else if (step?.used === false && sessionStands(tab, sessionId)) {
           // The server runs scripts and navigates for itself too: only a step's are the agent's.
-          by === "agent" &&
-          tab.agentStepStarts &&
-          PAGE_USE_METHOD.test(method) &&
-          sessionStands(tab, sessionId)
-        ) {
-          used(activity, by);
+          reachesPage();
         }
         const result = await sendPageCommand(
           webContents,
@@ -1198,6 +1210,11 @@ export const make = Effect.gen(function* () {
           const fromAgent = owner === undefined || !streamingOwners.has(owner);
           const by = fromAgent ? "agent" : POINTER_TRAVEL.has(params["type"]) ? null : "viewer";
           if (fromAgent && PAGE_USE_METHOD.test(method)) tab.agentUsed = true;
+          // The step can end, or another take the page over, while its command waits.
+          const step = fromAgent ? tab.agentStep : null;
+          // Taking the focus runs the page's own handlers ahead of the command it is for, which
+          // counts again once the page gets it: a person can act there while it waits.
+          if (step?.used === false && !tab.driven) used(activity, "agent");
           // Waits for focus emulation; insertText and other non-CDP input would not queue behind it.
           const forward = (current?: () => boolean) => {
             const change = tab.focusChange;
@@ -1205,7 +1222,7 @@ export const make = Effect.gen(function* () {
             const sendUnlessStale = () =>
               stale()
                 ? Promise.reject(new Error("The page this screenshot was for has moved on."))
-                : send(method, params, sessionId, { owner, by });
+                : send(method, params, sessionId, { owner, by, step });
             const run = () =>
               current === undefined || stale()
                 ? sendUnlessStale()
@@ -1363,7 +1380,7 @@ export const make = Effect.gen(function* () {
       frameStalled: false,
       painting: false,
       agentUsed: false,
-      agentStepStarts: false,
+      agentStep: null,
       focusReleasing: false,
       screencasts: new Map(),
       onMessage: (_event, method, params, sessionId) => {
@@ -1530,12 +1547,15 @@ export const make = Effect.gen(function* () {
       }
       if (command.value.type === "agentStep") {
         // The server can still refuse the step: it is a use once it sends the page something.
-        tab.agentStepStarts = command.value.active;
+        tab.agentStep = command.value.active ? { used: false } : null;
         if (!command.value.active) agentGoesOn(activityOf(tab.debuggee.webContents));
         return;
       }
-      if (command.value.type === "viewerActed") {
-        used(activityOf(tab.debuggee.webContents), "viewer");
+      if (command.value.type === "acted") {
+        const { by } = command.value;
+        // What the server sends from now on is the viewer's, even before the step it stops ends.
+        tab.agentStep = by === "viewer" || tab.agentStep === null ? null : { used: true };
+        used(activityOf(tab.debuggee.webContents), by);
         return;
       }
       relayFor(tab).receive(command.value.message);

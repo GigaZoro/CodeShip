@@ -9,7 +9,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { it } from "@effect/vitest";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { DesktopDialogAnswer } from "@t3tools/contracts/desktopBrowser";
-import { PreviewTabId } from "@t3tools/contracts/preview";
+import { type PreviewEvent, PreviewTabId } from "@t3tools/contracts/preview";
 import {
   PREVIEW_HEADLESS_NOTE,
   type PreviewAutomationLoadError,
@@ -557,10 +557,10 @@ const fakeDesktopChannel = Layer.succeed(DesktopChannel.DesktopBrowserChannel, {
   turn: (threadId, active) => Effect.sync(() => desktopTurns.emit("turn", threadId, active)),
   agentStep: (_key, active) =>
     Effect.sync(() => void desktopActs.push(active ? "agent starts" : "agent ends")),
-  viewerActed: () =>
+  acted: (_key, by) =>
     Effect.suspend(() => {
-      desktopActs.push("viewer acts");
-      return onViewerActed;
+      desktopActs.push(`${by} acts`);
+      return by === "viewer" ? onViewerActed : Effect.void;
     }),
   personAnswers: (key) => personTabs.has(key.tabId),
 });
@@ -676,6 +676,14 @@ const desktopDialogs = (tabId: string, { page, sessions }: ReturnType<typeof mak
   });
   return dialogs;
 };
+/** Returns once the window is asked to give the tab another size or look. */
+const resizeAsked = Effect.fn(function* (
+  events: PubSub.Subscription<PreviewEvent>,
+  tabId: PreviewTabId,
+) {
+  let event = yield* PubSub.take(events);
+  while (event.type !== "resized" || event.tabId !== tabId) event = yield* PubSub.take(events);
+});
 const openDesktopViewer = Effect.gen(function* () {
   const browser = yield* ServerBrowser.ServerBrowser;
   const manager = yield* Manager.PreviewManager;
@@ -828,6 +836,61 @@ it.effect("tells the desktop which of its uses of a page are an agent's step", (
         input: { url: "http://localhost:5173/c" },
       });
       expect(desktopActs).toEqual([]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
+  { operation: "resize", input: { mode: "freeform", width: 900, height: 600 } },
+  { operation: "setColorScheme", input: { colorScheme: "dark" } },
+] as const)(
+  "tells the desktop that the agent acts before the window changes the page: $operation",
+  ({ operation, input }) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { broker } = yield* ready;
+        const manager = yield* Manager.PreviewManager;
+        desktopRendersNext = true;
+        const opened = yield* broker.invoke<PreviewAutomationStatus>({
+          scope,
+          operation: "open",
+          input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+        });
+        const tabId = PreviewTabId.make(opened.tabId!);
+        const { context } = desktopConnections.at(-1)!;
+        const cdp = context.sessions[0]!;
+        const events = yield* manager.subscribeEvents;
+
+        desktopActs.length = 0;
+        const step = yield* broker
+          .invoke<void>({ scope, tabId, operation, input })
+          .pipe(Effect.forkScoped);
+        yield* resizeAsked(events, tabId);
+        // The window learns of it now, and the page's own handlers can run at once.
+        const toldBefore = [...desktopActs];
+        if (operation === "resize") {
+          yield* Effect.promise(() => cdp.emitAsync("Page.frameResized"));
+        }
+        yield* Fiber.join(step);
+        expect(toldBefore).toEqual(["agent starts", "agent acts"]);
+        expect(desktopActs).toEqual([...toldBefore, "agent ends"]);
+      }),
+    ).pipe(Effect.provide(layer)),
+);
+
+it.effect("tells the desktop that a viewer gives the page another size", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const manager = yield* Manager.PreviewManager;
+      const { tabId, viewer } = yield* openDesktopViewer;
+      yield* viewer.input({ type: "takeControl" });
+      const events = yield* manager.subscribeEvents;
+      desktopActs.length = 0;
+      yield* viewer
+        .input({ type: "viewport", setting: { _tag: "freeform", width: 900, height: 600 } })
+        .pipe(Effect.forkScoped);
+      yield* resizeAsked(events, tabId);
+      expect(desktopActs).toEqual(["viewer acts"]);
     }),
   ).pipe(Effect.provide(layer)),
 );
@@ -4686,10 +4749,7 @@ it.effect("a desktop tab reports the size the desktop draws after a resize", () 
           const result = yield* broker
             .invoke<PreviewAutomationResizeResult>({ scope, tabId, operation: "resize", input })
             .pipe(Effect.forkScoped);
-          let event = yield* PubSub.take(events);
-          while (event.type !== "resized" || event.tabId !== tabId) {
-            event = yield* PubSub.take(events);
-          }
+          yield* resizeAsked(events, tabId);
           Object.assign(context.cssViewport, { width, height });
           yield* Effect.promise(() => cdp.emitAsync("Page.frameResized"));
           return (yield* Fiber.join(result)).viewport;

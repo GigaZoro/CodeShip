@@ -159,7 +159,7 @@ export const FRAME_GONE_MESSAGE = msg(
 );
 
 const MAX_FRAME_DEPTH = 8;
-const ROUTE_DEADLINE = "1 second";
+const LOOKUP_DEADLINE = "1 second";
 
 /**
  * Chromium picks a pointer event's frame by hit-testing what the window composites, so on a
@@ -175,14 +175,13 @@ export const routeMouseToFrame =
   async (params) => {
     // A wheel over a frame that cannot scroll would no longer reach the page behind it.
     if (params["type"] === "mouseWheel" || frameSessions.size === 0) return null;
-    // Chromium never answers a lookup on a frame that detaches mid-navigation; the page takes it.
-    const routed = await Effect.runPromise(
-      Effect.promise(() => locateFrame(debuggee, frameSessions, params)).pipe(
-        Effect.timeoutOption(ROUTE_DEADLINE),
-        Effect.map(Option.getOrNull),
-      ),
-    );
-    if (!routed || ![...frameSessions.values()].includes(routed.sessionId)) return null;
+    // A frame that was there as the event came is known as one, even if it leaves meanwhile.
+    const routed = await locateFrame(debuggee, new Map(frameSessions), params);
+    if (routed === null) return null;
+    // The page that showed the frame has nothing to do with an event meant for it.
+    if (![...frameSessions.values()].includes(routed.sessionId)) {
+      throw new Error(t(FRAME_GONE_MESSAGE));
+    }
     return { ...routed, onDetach };
   };
 
@@ -193,6 +192,30 @@ const sendToFrame = (debuggee: Electron.Debugger, method: string, route: FrameRo
     debuggee.sendCommand(method, route.params, route.sessionId).then(resolve, reject).finally(stop);
   });
 
+/**
+ * What the page or a frame says of itself; null if it cannot, or takes too long. Chromium never
+ * answers for a frame that detaches mid-navigation.
+ */
+const lookUp = <A>(
+  debuggee: Electron.Debugger,
+  method: string,
+  params: Record<string, unknown>,
+  sessionId: string | undefined,
+) =>
+  Effect.runPromise(
+    Effect.promise(async (): Promise<A | null> => {
+      try {
+        return await debuggee.sendCommand(method, params, sessionId);
+      } catch {
+        return null;
+      }
+    }).pipe(Effect.timeoutOption(LOOKUP_DEADLINE), Effect.map(Option.getOrNull)),
+  );
+
+/**
+ * The innermost cross-site frame under a page point, with the point in its viewport; null for the
+ * page itself. A frame that does not say what it has there takes the event itself.
+ */
 const locateFrame = async (
   debuggee: Electron.Debugger,
   frameSessions: ReadonlyMap<string, string>,
@@ -202,48 +225,47 @@ const locateFrame = async (
   if (typeof x !== "number" || typeof y !== "number") return null;
   let sessionId: string | undefined;
   for (let depth = 0; depth < MAX_FRAME_DEPTH; depth++) {
-    try {
-      const { cssLayoutViewport: scroll } = (await debuggee.sendCommand(
-        "Page.getLayoutMetrics",
-        {},
-        sessionId,
-      )) as { readonly cssLayoutViewport: { readonly pageX: number; readonly pageY: number } };
-      // The lookup takes whole document pixels; the event and box model use the viewport.
-      const { backendNodeId } = (await debuggee.sendCommand(
-        "DOM.getNodeForLocation",
-        {
-          x: Math.round(x + scroll.pageX),
-          y: Math.round(y + scroll.pageY),
-          includeUserAgentShadowDOM: true,
-        },
-        sessionId,
-      )) as { readonly backendNodeId: number };
-      const { node } = (await debuggee.sendCommand(
-        "DOM.describeNode",
-        { backendNodeId },
-        sessionId,
-      )) as { readonly node: { readonly frameId?: string } };
-      // A cross-site frame's target id is its frame id; a same-site frame has no session,
-      // and a document's own root element names the frame it is already in.
-      const frameSession = node.frameId === undefined ? undefined : frameSessions.get(node.frameId);
-      if (frameSession === undefined || frameSession === sessionId) break;
-      const { model } = (await debuggee.sendCommand(
-        "DOM.getBoxModel",
-        { backendNodeId },
-        sessionId,
-      )) as { readonly model: { readonly content: ReadonlyArray<number> } };
-      const xs = model.content.filter((_, index) => index % 2 === 0);
-      const ys = model.content.filter((_, index) => index % 2 === 1);
-      const left = Math.min(...xs);
-      const top = Math.min(...ys);
-      // The frame owner's border and padding belong to the page.
-      if (x < left || x >= Math.max(...xs) || y < top || y >= Math.max(...ys)) break;
-      x -= left;
-      y -= top;
-      sessionId = frameSession;
-    } catch {
-      break;
-    }
+    const metrics = await lookUp<{
+      readonly cssLayoutViewport: { readonly pageX: number; readonly pageY: number };
+    }>(debuggee, "Page.getLayoutMetrics", {}, sessionId);
+    if (metrics === null) break;
+    const { pageX, pageY } = metrics.cssLayoutViewport;
+    // The lookup takes whole document pixels; the event and box model use the viewport.
+    const hit = await lookUp<{ readonly backendNodeId: number }>(
+      debuggee,
+      "DOM.getNodeForLocation",
+      { x: Math.round(x + pageX), y: Math.round(y + pageY), includeUserAgentShadowDOM: true },
+      sessionId,
+    );
+    if (hit === null) break;
+    const { backendNodeId } = hit;
+    const described = await lookUp<{ readonly node: { readonly frameId?: string } }>(
+      debuggee,
+      "DOM.describeNode",
+      { backendNodeId },
+      sessionId,
+    );
+    // A cross-site frame's target id is its frame id; a same-site frame has no session,
+    // and a document's own root element names the frame it is already in.
+    const frameSession = frameSessions.get(described?.node.frameId ?? "");
+    if (frameSession === undefined || frameSession === sessionId) break;
+    const box = await lookUp<{ readonly model: { readonly content: ReadonlyArray<number> } }>(
+      debuggee,
+      "DOM.getBoxModel",
+      { backendNodeId },
+      sessionId,
+    );
+    // Its element left the page that still named it.
+    if (box === null) throw new Error(t(FRAME_GONE_MESSAGE));
+    const xs = box.model.content.filter((_, index) => index % 2 === 0);
+    const ys = box.model.content.filter((_, index) => index % 2 === 1);
+    const left = Math.min(...xs);
+    const top = Math.min(...ys);
+    // The frame owner's border and padding belong to the page.
+    if (x < left || x >= Math.max(...xs) || y < top || y >= Math.max(...ys)) break;
+    x -= left;
+    y -= top;
+    sessionId = frameSession;
   }
   return sessionId === undefined ? null : { params: { ...params, x, y }, sessionId };
 };

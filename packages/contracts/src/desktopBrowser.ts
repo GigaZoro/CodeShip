@@ -81,11 +81,18 @@ export const DesktopBrowserCommand = Schema.Union([
   /**
    * Whether an agent's step that can change the page runs. The relayed commands do not say: the
    * server reads the page's title and size with the same ones, whoever uses the page. The page
-   * follows the agent from the first command of the step that uses it: the server can still refuse
-   * a step before it sends one.
+   * follows the agent from the first command of the step it gets, even after the step ended: the
+   * server can still refuse a step before it sends one.
    */
   Schema.Struct({ type: Schema.Literal("agentStep"), ...TabKey, active: Schema.Boolean }),
-  /** A person at a viewer acts on the page, other than by input: the server does it for them. */
-  Schema.Struct({ type: Schema.Literal("viewerActed"), ...TabKey }),
+  /**
+   * Whose the next thing on the page is. Comes before what the relayed commands do not show, such
+   * as another size, or show without saying whose it is, such as a viewer's navigation.
+   */
+  Schema.Struct({
+    type: Schema.Literal("acted"),
+    ...TabKey,
+    by: Schema.Literals(["agent", "viewer"]),
+  }),
 ]);
 export type DesktopBrowserCommand = typeof DesktopBrowserCommand.Type;

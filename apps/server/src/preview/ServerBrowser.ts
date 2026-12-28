@@ -1826,7 +1826,7 @@ const make = Effect.gen(function* () {
       // The page hears of the files at once, and what it does with them is the viewer's. Both go to
       // the desktop in this order, with no wait between them in which the picker could close.
       await Promise.all([
-        viewerActed(tab),
+        acts(tab, "viewer"),
         open.chooser.setFiles(
           open.chooser.isMultiple() ? [...input.files] : input.files.slice(0, 1),
         ),
@@ -2316,12 +2316,13 @@ const make = Effect.gen(function* () {
   };
 
   /**
-   * Tells the desktop, which only sees the input it relays, that the server does something else on
-   * the page for a person at a viewer. Comes right before that, once nothing can stop it any more:
-   * until it happens, the page still follows whoever used it last.
+   * Tells the desktop, which only sees what it relays, whose the next thing on the page is: it
+   * reaches the page another way, such as a new size, or it is a viewer's and looks like an
+   * agent's. Comes right before that, once nothing can stop it any more: until it happens, the
+   * page still follows whoever used it last.
    */
-  const viewerActed = async (tab: ServerTab) => {
-    if (tab.desktop) await runPromise(desktopChannel.viewerActed(desktopKey(tab)));
+  const acts = async (tab: ServerTab, by: "agent" | "viewer") => {
+    if (tab.desktop) await runPromise(desktopChannel.acted(desktopKey(tab), by));
   };
 
   /** A pending dialog also leaves the probe unanswered, but its script is waiting, not stuck. */
@@ -2996,6 +2997,8 @@ const make = Effect.gen(function* () {
         const from = fixedViewportSize(tab.setting);
         const to = fixedViewportSize(setting);
         const drawn = tab.desktopResize.promise;
+        // The window resizes the page, whose own resize handler then runs.
+        await acts(tab, "agent");
         await runPromise(
           manager.resize({ threadId: tab.threadId, tabId: tab.tabId, viewport: setting }),
         );
@@ -3063,6 +3066,8 @@ const make = Effect.gen(function* () {
       }
       case "setColorScheme": {
         const { colorScheme } = input as PreviewAutomationSetColorSchemeInput;
+        // The window can apply it to the page before the server does.
+        await acts(tab, "agent");
         const snapshot = await runPromise(
           manager.adjust({ threadId: tab.threadId, tabId: tab.tabId, colorScheme }),
         );
@@ -3235,7 +3240,7 @@ const make = Effect.gen(function* () {
             if (request?.hardReload) {
               tab.pendingInitialRequestUrl = null;
               await leaveBusyPage(tab, tab.cdp);
-              await viewerActed(tab);
+              await acts(tab, "viewer");
               await tab.cdp.send("Page.reload", { ignoreCache: true });
             }
           })
@@ -3449,6 +3454,7 @@ const make = Effect.gen(function* () {
       }
       case "viewport": {
         const setting = decodeViewportSetting(message.setting);
+        await acts(tab, "viewer");
         await runPromise(
           manager.resize({ threadId: tab.threadId, tabId: tab.tabId, viewport: setting }),
         );
@@ -3462,7 +3468,7 @@ const make = Effect.gen(function* () {
           const url = normalizePreviewUrl(message.url);
           tab.pendingInitialRequestUrl = null;
           await leaveBusyPage(tab, session);
-          await viewerActed(tab);
+          await acts(tab, "viewer");
           tab.control.trackUntilHandoff(tab.page.goto(url, VIEWER_NAVIGATION_OPTIONS));
         }
         return;
@@ -3473,7 +3479,7 @@ const make = Effect.gen(function* () {
         if (entries[currentIndex + (back ? -1 : 1)] === undefined) return;
         tab.pendingInitialRequestUrl = null;
         await leaveBusyPage(tab, session);
-        await viewerActed(tab);
+        await acts(tab, "viewer");
         tab.control.trackUntilHandoff(
           back
             ? tab.page.goBack(VIEWER_NAVIGATION_OPTIONS)
@@ -3493,12 +3499,12 @@ const make = Effect.gen(function* () {
         tab.pendingInitialRequestUrl = null;
         if (tab.crash) {
           const url = tab.crashedUrl ?? tab.crash.url;
-          await viewerActed(tab);
+          await acts(tab, "viewer");
           tab.control.trackUntilHandoff(tab.page.goto(url, VIEWER_NAVIGATION_OPTIONS));
           return;
         }
         await leaveBusyPage(tab, session);
-        await viewerActed(tab);
+        await acts(tab, "viewer");
         if (message.ignoreCache === true) {
           await session.send("Page.reload", { ignoreCache: true });
           return;
@@ -3509,7 +3515,7 @@ const make = Effect.gen(function* () {
         const offer = viewer.selectMenu;
         if (!offer || message.id !== offer.id || typeof message.index !== "number") return;
         viewer.selectMenu = null;
-        await viewerActed(tab);
+        await acts(tab, "viewer");
         await session
           .send("Runtime.callFunctionOn", {
             objectId: offer.objectId,
