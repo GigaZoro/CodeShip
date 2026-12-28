@@ -92,7 +92,6 @@
   "apps/server/src/usage/UsageService.ts": 8,
   "apps/server/src/vcs/checkpointCaptureIndex.ts": 1,
   "apps/server/src/vcs/GitVcsDriverCore.ts": 9,
-  "apps/server/src/vcs/worktreeCheckoutCache.ts": 2,
   "apps/server/src/visualStudio/VisualStudioDebugger.ts": 1,
   "apps/server/src/workflows/workflowAgent.ts": 1,
   "apps/server/src/workspace/WorkspaceEntries.ts": 1,

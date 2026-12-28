@@ -623,7 +623,7 @@ for (const file of ["cache", "chosen", ".git"]) {
         force: true,
         forget: true,
         projectCommands: "permitted",
-        inspect: () => Effect.succeed({ keep: null, force: true }),
+        inspect: () => Effect.succeed({ keep: null }),
       });
       assert.isTrue(yield* fileSystem.exists(path.join(shop, "torn-down")));
       // What the teardown left is removed as usual.
@@ -689,7 +689,6 @@ fs.rmSync(path.join(checkout, "api", "draft.txt"), { force: true });
               Effect.orElseSucceed(() => true),
               Effect.map((hasDraft) => ({
                 keep: hasDraft ? "has a draft" : null,
-                force: false,
               })),
               Effect.tap(() => Deferred.succeed(inspected, undefined)),
             ),
