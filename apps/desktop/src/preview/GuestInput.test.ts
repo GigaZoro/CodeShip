@@ -301,19 +301,26 @@ describe("preview guest input", () => {
         ["CROSS", "session-cross"],
         ["NESTED", "session-nested"],
       ]),
-      unansweredLookup?: string,
+      /** What becomes of a lookup in one frame, or of the page's for where that frame is. */
+      stop?: {
+        readonly sessionId: string | undefined;
+        readonly method: string;
+        readonly how: "refused" | "unanswered";
+        readonly leaves?: string;
+      },
     ) => {
+      const standing = new Map(frameSessions);
       const input: Array<{ sessionId: string | undefined; x: unknown; y: unknown }> = [];
       const lookups: Array<{ sessionId: string | undefined; x: unknown; y: unknown }> = [];
       const sendCommand = vi.fn(
         async (method: string, params: Record<string, unknown>, sessionId?: string) => {
           const document = documents[sessionId ?? "page"]!;
-          if (method === "Page.getLayoutMetrics") {
-            if (sessionId !== undefined && sessionId === unansweredLookup) {
-              return new Promise(() => {});
-            }
-            return { cssLayoutViewport: document.scroll };
+          if (stop !== undefined && method === stop.method && sessionId === stop.sessionId) {
+            if (stop.leaves !== undefined) standing.delete(stop.leaves);
+            if (stop.how === "unanswered") return new Promise(() => {});
+            throw new Error("Session with given id not found.");
           }
+          if (method === "Page.getLayoutMetrics") return { cssLayoutViewport: document.scroll };
           if (method === "DOM.getNodeForLocation") {
             lookups.push({ sessionId, x: params["x"], y: params["y"] });
             // Chromium hit-tests in document coordinates.
@@ -343,7 +350,7 @@ describe("preview guest input", () => {
           "Input.dispatchMouseEvent",
           params,
           undefined,
-          routed ? routeMouseToFrame(debuggee, frameSessions, () => () => {}) : undefined,
+          routed ? routeMouseToFrame(debuggee, standing, () => () => {}) : undefined,
         );
       const click = async (x: number, y: number, routed = true) => {
         for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
@@ -380,19 +387,54 @@ describe("preview guest input", () => {
       expect(guest.input.map(({ sessionId }) => sessionId)).toEqual(Array(9).fill(undefined));
     });
 
-    it("gives the page an event whose frame never answers its lookup", async () => {
+    /** Presses the nested frame while a lookup stops; what the press came to, and what got it. */
+    const pressDuring = async (stop: Parameters<typeof makeFramedGuest>[1]) => {
       vi.useFakeTimers();
       try {
-        const guest = makeFramedGuest(undefined, "session-cross");
-        const stalled = guest.click(75, 116);
-        await vi.advanceTimersByTimeAsync(3_000);
-        await stalled;
-        await guest.click(650, 50);
-        expect(guest.input.map(({ sessionId }) => sessionId)).toEqual(Array(6).fill(undefined));
+        const guest = makeFramedGuest(undefined, stop);
+        const outcome = guest.send({ type: "mousePressed", x: 160, y: 250 }, true).then(
+          () => "taken",
+          (cause: Error) => cause.message,
+        );
+        await vi.advanceTimersByTimeAsync(1_000);
+        return { outcome: await outcome, input: guest.input };
       } finally {
         vi.useRealTimers();
       }
-    });
+    };
+
+    it.each(["refused", "unanswered"] as const)(
+      "gives nobody an event for a frame that leaves while its lookup is %s",
+      async (how) => {
+        for (const stop of [
+          { sessionId: undefined, method: "DOM.getBoxModel" },
+          { sessionId: "session-cross", method: "Page.getLayoutMetrics", leaves: "CROSS" },
+          { sessionId: "session-cross", method: "DOM.getNodeForLocation", leaves: "CROSS" },
+          { sessionId: "session-cross", method: "DOM.getBoxModel" },
+          { sessionId: "session-nested", method: "Page.getLayoutMetrics", leaves: "NESTED" },
+        ]) {
+          expect(await pressDuring({ ...stop, how }), `${stop.sessionId} ${stop.method}`).toEqual({
+            outcome: expect.stringContaining("went away"),
+            input: [],
+          });
+        }
+      },
+    );
+
+    it.each(["refused", "unanswered"] as const)(
+      "gives an event to the innermost frame known when a lookup in it is %s",
+      async (how) => {
+        const method = "Page.getLayoutMetrics";
+        expect(await pressDuring({ sessionId: undefined, method, how })).toEqual({
+          outcome: "taken",
+          input: [{ sessionId: undefined, x: 160, y: 250 }],
+        });
+        expect(await pressDuring({ sessionId: "session-cross", method, how })).toEqual({
+          outcome: "taken",
+          input: [{ sessionId: "session-cross", x: 150, y: 151 }],
+        });
+      },
+    );
 
     it("leaves wheels, pages without cross-site frames, and shown guests to Chromium", async () => {
       const guest = makeFramedGuest();

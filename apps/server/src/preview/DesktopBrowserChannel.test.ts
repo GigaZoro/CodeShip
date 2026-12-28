@@ -115,12 +115,12 @@ describe("DesktopBrowserChannel", () => {
       const key = tab("tab-1");
 
       yield* channel.agentStep(key, true);
-      yield* channel.viewerActed(key);
+      yield* channel.acted(key, "viewer");
       yield* channel.agentStep(key, false);
 
       expect(yield* takeWrites(3)).toEqual([
         { type: "agentStep", ...key, active: true },
-        { type: "viewerActed", ...key },
+        { type: "acted", ...key, by: "viewer" },
         { type: "agentStep", ...key, active: false },
       ]);
     }),
