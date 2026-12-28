@@ -3,7 +3,6 @@ import { msg, t } from "@t3tools/shared/i18n";
 /** The manager owns the single debugger attachment; the relay shares it. */
 import {
   DESKTOP_BROWSER_ATTACH_WAIT_MS,
-  DESKTOP_VIEWER_METHOD,
   DesktopBrowserCommand,
   DesktopBrowserEvent,
   type DesktopBrowserEvent as DesktopBrowserEventType,
@@ -1075,10 +1074,9 @@ export const make = Effect.gen(function* () {
     // person's at this window, so relayed input waits until they finish.
     const annotated = (method: string) =>
       method.startsWith("Input.") && tab.debuggee.annotating?.() === true;
-    const detachedOwners = new Set<string>();
     /** Whether the session that sent something still stands, and the connection it came over. */
     const connected = (owner: string | undefined) =>
-      tab.relay === relay && (owner === undefined || !detachedOwners.has(owner));
+      tab.relay === relay && (owner === undefined || relay.sessionKind(owner) !== undefined);
     const send = async (
       method: string,
       params: Record<string, unknown>,
@@ -1178,15 +1176,9 @@ export const make = Effect.gen(function* () {
         if (activity.arriving.delete(arrival)) syncFileRequests(activity);
       }
     };
-    /** The sessions that said they are a viewer's. */
-    const viewers = new Set<string>();
     const relay: CdpRelayConnection = createCdpRelayConnection(
       {
         send: (method, params, sessionId, owner) => {
-          if (method === DESKTOP_VIEWER_METHOD && owner !== undefined) {
-            viewers.add(owner);
-            return Promise.resolve({});
-          }
           // A child session's screencast is not the page's, such as a late one on a detached session.
           const stream =
             sessionId === undefined && method === "Page.startScreencast"
@@ -1216,7 +1208,7 @@ export const make = Effect.gen(function* () {
           if (method === FILE_REQUESTS_METHOD) {
             return listenForFileRequests(tab.fileRequests, sessionId, params["enabled"] === true);
           }
-          const fromAgent = owner === undefined || !viewers.has(owner);
+          const fromAgent = owner === undefined || relay.sessionKind(owner) === "page";
           const by = fromAgent ? "agent" : POINTER_TRAVEL.has(params["type"]) ? null : "viewer";
           if (fromAgent && PAGE_USE_METHOD.test(method)) tab.agentUsed = true;
           // The step can end, or another take the page over, while its command waits.
@@ -1277,10 +1269,7 @@ export const make = Effect.gen(function* () {
                 )
               : holdFocus(tab, owner, forward);
         },
-        sessionDetached: (owner) => {
-          detachedOwners.add(owner);
-          dropSessionHolds(tab, owner);
-        },
+        sessionDetached: (owner) => dropSessionHolds(tab, owner),
         receivesScreencast: (owner) => tab.screencasts.has(owner),
         ackScreencastFrame: (frameId) =>
           void debuggee
