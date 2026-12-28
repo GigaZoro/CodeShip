@@ -833,6 +833,64 @@ it.effect("tells the desktop which of its uses of a page are an agent's step", (
 );
 
 it.effect.each([
+  {
+    refusal: "Invalid preview URL",
+    operation: "navigate",
+    input: { url: "mailto:a@example.com" },
+  },
+  {
+    refusal: "This element ref is stale",
+    operation: "click",
+    input: { locator: "aria-ref=e99" },
+  },
+  {
+    refusal: "Upload paths must be absolute",
+    operation: "upload",
+    input: { paths: ["report.csv"] },
+  },
+  { refusal: "No file picker is open", operation: "upload", input: { paths: ["/a.csv"] } },
+  {
+    refusal: "This file picker accepts one file",
+    operation: "upload",
+    input: { paths: ["/a.csv", "/b.csv"] },
+    picker: true,
+  },
+] as const)("sends the page nothing of an agent's step it refuses: $refusal", (step) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { broker } = yield* ready;
+      desktopRendersNext = true;
+      const opened = yield* broker.invoke<PreviewAutomationStatus>({
+        scope,
+        operation: "open",
+        input: { url: "http://localhost:5173/", reuseExistingTab: false, show: false },
+      });
+      const tabId = PreviewTabId.make(opened.tabId!);
+      const { page, sessions } = desktopConnections.at(-1)!.context;
+      if ("picker" in step) page.openFileChooser();
+      page.goto.mockImplementation(async () => void desktopActs.push("goto"));
+      page.setChooserFiles.mockImplementation(async () => void desktopActs.push("files"));
+      for (const cdp of sessions) {
+        const send = cdp.send.getMockImplementation()!;
+        cdp.send.mockImplementation((method, input) => {
+          desktopActs.push(method);
+          return send(method, input);
+        });
+      }
+
+      desktopActs.length = 0;
+      const { operation, input, refusal } = step;
+      const error = yield* broker
+        .invoke<void>({ scope, tabId, operation, input })
+        .pipe(Effect.flip);
+      expect(error.message).toContain(refusal);
+      // The desktop leaves the page to whoever used it last: it counts only what the step sends.
+      expect(desktopActs).toEqual(["agent starts", "agent ends"]);
+    }),
+  ).pipe(Effect.provide(layer)),
+);
+
+it.effect.each([
   { message: { type: "navigate", url: "http://localhost:5173/next" }, act: "goto" },
   { message: { type: "history", delta: -1 }, act: "goBack" },
   { message: { type: "history", delta: 1 }, act: "goForward" },
