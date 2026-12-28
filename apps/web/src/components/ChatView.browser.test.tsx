@@ -27,7 +27,7 @@ import type * as Context from "effect/Context";
 import * as Schema from "effect/Schema";
 import * as Effect from "effect/Effect";
 import { expect, it, vi } from "vite-plus/test";
-import { cdp, page, userEvent } from "vite-plus/test/browser";
+import { cdp, page, userEvent, type Locator } from "vite-plus/test/browser";
 
 import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
@@ -104,7 +104,9 @@ function acceptAttachmentUploads(ready: Promise<void> = Promise.resolve()): Disp
 const insertText = (text: string) => cdp().send("Input.insertText", { text });
 
 /** Holds every call to `method` until `release`, then ends it with `end`, until disposed. */
-class LaunchRefused extends Schema.TaggedError<LaunchRefused>()("LaunchRefused", {}) {}
+class LaunchRefused extends Schema.TaggedError<LaunchRefused>()("LaunchRefused", {
+  message: Schema.String,
+}) {}
 
 function holdRpc<Input>(method: string, end: Effect.Effect<never, Error>) {
   let release = () => {};
@@ -499,7 +501,7 @@ it("a failed image-only first send of a new thread keeps the new draft", async (
   // A refusal fails at once; an interrupted launch would wait for a reconnect and be resent.
   using launch = holdRpc(
     ORCHESTRATION_V2_WS_METHODS.launchThread,
-    Effect.fail(new LaunchRefused()),
+    Effect.fail(new LaunchRefused({ message: "Refused" })),
   );
   const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
   await router.load();
@@ -1095,69 +1097,73 @@ it("keeps the reason of every failed image-only message (AB#20442)", async () =>
   await expect.element(notices.getByText(/First reason/)).toBeVisible();
 });
 
-it("keeps every failed background prompt restorable (AB#20442)", async () => {
-  using _environment = installFakeEnvironment([], {
-    vcsSnapshot: {
-      _tag: "snapshot",
-      local: {
-        isRepo: true,
-        hasPrimaryRemote: false,
-        isDefaultRef: true,
-        refName: "main",
-        hasWorkingTreeChanges: false,
-        workingTree: { files: [], insertions: 0, deletions: 0 },
-      },
-      remote: null,
-    },
-  });
+const GIT_SNAPSHOT = {
+  _tag: "snapshot",
+  local: {
+    isRepo: true,
+    hasPrimaryRemote: false,
+    isDefaultRef: true,
+    refName: "main",
+    hasWorkingTreeChanges: false,
+    workingTree: { files: [], insertions: 0, deletions: 0 },
+  },
+  remote: null,
+} as const;
+
+/** Saves a draft that starts a background thread on one selected model. */
+function addBackgroundDraft(name: string, prompt: string) {
+  const draftId = DraftId.make(`draft-background-${name}`);
+  const threadId = ThreadId.make(`thread-background-${name}`);
+  const store = useComposerDraftStore.getState();
+  // One logical project keeps one draft, so each draft gets its own.
+  store.setLogicalProjectDraftThreadId(
+    `background-${draftId}`,
+    scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID),
+    draftId,
+    { threadId, branch: "main" },
+  );
+  store.setPrompt(draftId, prompt);
+  appAtomRegistry.set(
+    draftFanoutSelectionsAtom(scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, threadId))),
+    [{ instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" }],
+  );
+  return { draftId, prompt };
+}
+
+async function openBackgroundDraft(draftId: DraftId) {
   __setClientSettingsForTests({
     ...DEFAULT_CLIENT_SETTINGS,
     onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
   });
-  const drafts = ["first", "second"].map((name) => ({
-    draftId: DraftId.make(`draft-background-${name}`),
-    threadId: ThreadId.make(`thread-background-${name}`),
-    prompt: `The ${name} prompt`,
-  }));
-  for (const { draftId, threadId, prompt } of drafts) {
-    const store = useComposerDraftStore.getState();
-    // One logical project keeps one draft, so each draft gets its own.
-    store.setLogicalProjectDraftThreadId(
-      `background-${draftId}`,
-      scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID),
-      draftId,
-      { threadId, branch: "main" },
-    );
-    store.setPrompt(draftId, prompt);
-    appAtomRegistry.set(
-      draftFanoutSelectionsAtom(scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, threadId))),
-      [{ instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" }],
-    );
-  }
+  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
+  await router.load();
+  const app = await render(<AppRoot router={router} />, { router: false });
+  // A send needs the project, which arrives with the shell snapshot.
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+  return { router, [Symbol.asyncDispose]: () => app[Symbol.asyncDispose]() };
+}
+
+it("keeps every failed background prompt restorable (AB#20442)", async () => {
+  using _environment = installFakeEnvironment([], { vcsSnapshot: GIT_SNAPSHOT });
   using _layout = answerRpc(WS_METHODS.workspaceLayoutCommands, () =>
     Effect.succeed({ commands: [] }),
   );
   using launch = holdRpc(
     ORCHESTRATION_V2_WS_METHODS.launchThread,
-    Effect.fail(new LaunchRefused()),
+    Effect.fail(new LaunchRefused({ message: "Refused" })),
   );
-  const router = getRouter(
-    createMemoryHistory({ initialEntries: [`/draft/${drafts[0]!.draftId}`] }),
-  );
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const drafts = ["first", "second"].map((name) => addBackgroundDraft(name, `The ${name} prompt`));
+  await using app = await openBackgroundDraft(drafts[0]!.draftId);
   const editor = page.getByTestId("composer-editor");
-  // A send needs the project, which arrives with the shell snapshot.
-  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
 
   for (const [index, { draftId, prompt }] of drafts.entries()) {
-    await act(() => router.navigate({ to: "/draft/$draftId", params: { draftId } }));
+    await act(() => app.router.navigate({ to: "/draft/$draftId", params: { draftId } }));
     await expect.element(editor).toHaveTextContent(prompt);
     await userEvent.click(editor);
     await userEvent.keyboard("{Enter}");
     await vi.waitFor(() => expect(launch.calls).toHaveLength(index + 1));
   }
-  await act(() => router.navigate({ to: "/settings/general" }));
+  await act(() => app.router.navigate({ to: "/settings/general" }));
   await expect
     .element(page.getByRole("heading", { name: "Time format", exact: true }))
     .toBeVisible();
@@ -1167,6 +1173,74 @@ it("keeps every failed background prompt restorable (AB#20442)", async () => {
     .getByRole("region", { name: "Notifications" })
     .getByRole("button", { name: "Restore prompt" });
   await vi.waitFor(() => expect(restoreButtons.elements()).toHaveLength(2));
+});
+
+it("keeps the reason, thread and retry of each overlapping background send (AB#20442)", async () => {
+  using _environment = installFakeEnvironment([], { vcsSnapshot: GIT_SNAPSHOT });
+  using _layout = answerRpc(WS_METHODS.workspaceLayoutCommands, () =>
+    Effect.succeed({ commands: [] }),
+  );
+  const held = Promise.withResolvers<void>();
+  const launches: Array<{ threadId: ThreadId; initialMessage: { text: string } }> = [];
+  using _launch = answerRpc(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    (input: (typeof launches)[number]) => {
+      launches.push(input);
+      return Effect.promise(() => held.promise).pipe(
+        Effect.andThen(
+          Effect.fail(
+            new LaunchRefused({ message: `No worktree for ${input.initialMessage.text}` }),
+          ),
+        ),
+      );
+    },
+  );
+  const { draftId } = addBackgroundDraft("overlapping", "Alpha");
+  await using app = await openBackgroundDraft(draftId);
+  const editor = page.getByTestId("composer-editor");
+  await expect.element(editor).toHaveTextContent("Alpha");
+  await userEvent.click(editor);
+  await userEvent.keyboard("{Enter}");
+  await vi.waitFor(() => expect(launches).toHaveLength(1));
+  await expect.element(editor).not.toHaveTextContent("Alpha");
+  await userEvent.keyboard("Beta{Enter}");
+  await vi.waitFor(() => expect(launches).toHaveLength(2));
+  held.resolve();
+
+  const notice = (text: string) =>
+    page
+      .getByRole("region", { name: "Notifications" })
+      .getByRole("dialog")
+      .filter({ hasText: text });
+  // Without the stylesheet, stacked notices and the dialog's backdrop cover the buttons.
+  const press = async (surface: Locator, name: string) =>
+    ((await surface.getByRole("button", { name }).findElement()) as HTMLElement).click();
+  const allowRetry = async (text: string) => {
+    await press(notice(text), "Allow retry");
+    await press(page.getByRole("alertdialog"), "Confirm");
+    await expect.element(notice(text)).not.toBeInTheDocument();
+  };
+  const opened: string[] = [];
+  app.router.subscribe("onBeforeNavigate", (event) => opened.push(event.toLocation.pathname));
+  for (const [index, prompt] of ["Alpha", "Beta"].entries()) {
+    await press(notice(`No worktree for ${prompt}`), "Open thread");
+    await vi.waitFor(() => expect(opened.at(-1)).toContain(launches[index]!.threadId));
+  }
+  await act(() => app.router.navigate({ to: "/draft/$draftId", params: { draftId } }));
+
+  const resend = async () => {
+    await expect.element(editor).toHaveTextContent("Beta");
+    await userEvent.click(editor);
+    await userEvent.keyboard("{Enter}");
+  };
+  await allowRetry("No worktree for Alpha");
+  await resend();
+  const blocked = "No worktree for Beta. The previous request may have started";
+  await expect.element(notice(blocked)).toBeInTheDocument();
+  expect(launches).toHaveLength(2);
+  await allowRetry(blocked);
+  await resend();
+  await vi.waitFor(() => expect(launches).toHaveLength(3));
 });
 
 it("does not restore a delivered message if the dispatch reply fails after the server echo", async () => {

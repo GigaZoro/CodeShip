@@ -86,8 +86,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
   });
   const clearComposerDraftContent = useComposerDraftStore((store) => store.clearComposerContent);
   const fanoutSelectionsAtom = draftFanoutSelectionsAtom(routeThreadKey);
-  const { sendInFlight: sendInFlightRef, uncertainSubmissions: uncertainSubmissionsRef } =
-    draftSendState(routeThreadKey);
+  const { sendInFlight: sendInFlightRef, uncertainLaunches } = draftSendState(routeThreadKey);
 
   return async ({
     threadId,
@@ -167,7 +166,7 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
               target.selection.model,
             ]),
             model: target.selection.model,
-            uncertainSubmissions: uncertainSubmissionsRef.current,
+            uncertainLaunches,
             start: (targetThreadId) => {
               return startThreadTurn({
                 environmentId,
