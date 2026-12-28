@@ -1363,6 +1363,8 @@ it.layer(NodeServices.layer)("commands that Git recorded", (it) => {
         [clone, ["--no-pager", "log", "-1"]],
         [clone, ["fetch", "--prune", "origin", refspec]],
         [folder, ["-C", clone, "ls-remote", "origin"]],
+        // The login profile of Git Bash asks this whenever such a shell starts.
+        [folder, ["--exec-path"]],
         [linked, ["fetch", "origin", refspec]],
         [separated, ["fetch", "origin", refspec]],
       ] satisfies ReadonlyArray<readonly [string, ReadonlyArray<string>]>) {
@@ -1408,7 +1410,6 @@ it("parses positional Git global options without misclassifying subcommand args"
     globalTargetPaths: ["/repo"],
     configKeys: [],
     canaryRunKey: null,
-    hasExecPathOption: false,
     invalidGlobalOption: false,
   });
   expect(parseGitGlobalArgv(["git", "grep", "-n", "askpass"])).toEqual({
@@ -1417,7 +1418,6 @@ it("parses positional Git global options without misclassifying subcommand args"
     globalTargetPaths: [],
     configKeys: [],
     canaryRunKey: null,
-    hasExecPathOption: false,
     invalidGlobalOption: false,
   });
   expect(parseGitGlobalArgv(["git", "--version"])).toEqual({
@@ -1426,7 +1426,6 @@ it("parses positional Git global options without misclassifying subcommand args"
     globalTargetPaths: [],
     configKeys: [],
     canaryRunKey: null,
-    hasExecPathOption: false,
     invalidGlobalOption: false,
   });
   const gpgOverride = parseGitGlobalArgv([
@@ -1443,5 +1442,8 @@ it("parses positional Git global options without misclassifying subcommand args"
   expect(isSafeGitConfigOverrideKey("fetch.pruneTags")).toBe(false);
   expect(isSafeGitConfigOverrideKey("color.ui")).toBe(true);
   expect(isSafeGitConfigOverrideKey("core.quotepath")).toBe(true);
-  expect(parseGitGlobalArgv(["git", "--exec-path=/tmp/x", "status"]).hasExecPathOption).toBe(true);
+  expect(parseGitGlobalArgv(["git", "--exec-path=/tmp/x", "status"]).invalidGlobalOption).toBe(
+    true,
+  );
+  expect(parseGitGlobalArgv(["git", "--exec-path"]).invalidGlobalOption).toBe(false);
 });

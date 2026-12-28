@@ -196,6 +196,8 @@ const GLOBAL_GIT_OPTIONS_WITH_VALUE = new Set([
 
 const GLOBAL_GIT_FLAGS = new Set([
   "--bare",
+  // Prints a folder; with "=" it would name one for Git's own programs, which is refused.
+  "--exec-path",
   "--glob-pathspecs",
   "--html-path",
   "--icase-pathspecs",
@@ -332,7 +334,6 @@ export interface ParsedGitGlobalArgv {
   readonly globalTargetPaths: ReadonlyArray<string>;
   readonly configKeys: ReadonlyArray<string>;
   readonly canaryRunKey: string | null;
-  readonly hasExecPathOption: boolean;
   readonly invalidGlobalOption: boolean;
 }
 
@@ -340,7 +341,6 @@ export function parseGitGlobalArgv(argv: ReadonlyArray<string>): ParsedGitGlobal
   const globalTargetPaths: Array<string> = [];
   const configKeys: Array<string> = [];
   let canaryRunKey: string | null = null;
-  let hasExecPathOption = false;
   const parsed = (
     subcommand: string | null,
     subcommandArgs: ReadonlyArray<string> = [],
@@ -351,7 +351,6 @@ export function parseGitGlobalArgv(argv: ReadonlyArray<string>): ParsedGitGlobal
     globalTargetPaths,
     configKeys,
     canaryRunKey,
-    hasExecPathOption,
     invalidGlobalOption,
   });
   const invalid = () => parsed(null, [], true);
@@ -410,11 +409,6 @@ export function parseGitGlobalArgv(argv: ReadonlyArray<string>): ParsedGitGlobal
     if (token.startsWith("--git-dir=")) {
       const value = token.slice("--git-dir=".length);
       if (value !== "") globalTargetPaths.push(value);
-      index += 1;
-      continue;
-    }
-    if (token === "--exec-path" || token.startsWith("--exec-path=")) {
-      hasExecPathOption = true;
       index += 1;
       continue;
     }
@@ -902,7 +896,7 @@ function inspectReadOnlyGitCommand(
 ): ReadOnlyGitCommandInspection {
   if (argv === undefined) return READ_ONLY_COMMAND_DENIED;
   const parsed = parseGitGlobalArgv(argv);
-  if (parsed.hasExecPathOption || parsed.invalidGlobalOption) return READ_ONLY_COMMAND_DENIED;
+  if (parsed.invalidGlobalOption) return READ_ONLY_COMMAND_DENIED;
 
   // Global query flags such as `git --html-path` emit `_query_` with no subcommand.
   if (name === "_query_" && hierarchy === "_query_" && parsed.subcommand === null) {
@@ -1081,7 +1075,6 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
         summary.argv = record.argv;
         const parsedArgv = parseGitGlobalArgv(record.argv);
         if (
-          parsedArgv.hasExecPathOption ||
           parsedArgv.invalidGlobalOption ||
           !parsedArgv.configKeys.every(isSafeGitConfigOverrideKey)
         ) {
