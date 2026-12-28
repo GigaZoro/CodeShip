@@ -39,6 +39,9 @@ const decodeCdpMessage = Schema.decodeUnknownSync(
   ),
 );
 const key = { threadId: "thread-1", tabId: "tab-1" };
+const firstPage = Testing.firstPage(key);
+/** The one that comes when the tab attaches again. */
+const secondPage = { ...key, attachment: 2 };
 const { settle } = Testing;
 
 /** A host whose client already draws `key` at full detail, so its screenshots go out at once. */
@@ -50,6 +53,7 @@ const command = (
   host: DesktopBrowserHost.DesktopBrowserHost["Service"],
   id: number,
   method: string,
+  page = firstPage,
 ) => {
   const press =
     method === "Input.dispatchMouseEvent"
@@ -58,7 +62,7 @@ const command = (
   return host.handleCommandLine(
     encodeJson({
       type: "cdp",
-      ...key,
+      ...page,
       message: encodeJson({ id, method, params: { id, ...press }, sessionId: "t3-preview-page" }),
     }),
   );
@@ -74,43 +78,46 @@ const sendInput = (
     .handleCommandLine(
       encodeJson({
         type: "cdp",
-        ...key,
+        ...firstPage,
         message: encodeJson({ id: 1, method, params, sessionId }),
       }),
     )
     .pipe(Effect.andThen(settle));
 /** Tells the server's client which page it has. */
-const attachToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
+const attachToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], page = firstPage) =>
   host
     .handleCommandLine(
       encodeJson({
         type: "cdp",
-        ...key,
+        ...page,
         message: encodeJson({ id: 0, method: "Target.setAutoAttach", params: {} }),
       }),
     )
     .pipe(Effect.andThen(settle));
 /** As Playwright does: the server's client then hears the page's dialogs. */
-const listenToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
-  attachToPage(host).pipe(
-    Effect.andThen(command(host, 0, "Page.getFrameTree")),
+const listenToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], page = firstPage) =>
+  attachToPage(host, page).pipe(
+    Effect.andThen(command(host, 0, "Page.getFrameTree", page)),
     Effect.andThen(settle),
   );
 const sayAgentStep = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], active: boolean) =>
-  Testing.sayAgentStep(host, key, active);
+  Testing.sayAgentStep(host, firstPage, active);
 const runScript = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], sessionId?: string) =>
-  Testing.runScript(host, key, ANSWERED_SCRIPT, sessionId);
-const agentStep = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], active: boolean) =>
-  Testing.agentStep(host, key, active, ANSWERED_SCRIPT);
+  Testing.runScript(host, firstPage, ANSWERED_SCRIPT, sessionId);
+const agentStep = (
+  host: DesktopBrowserHost.DesktopBrowserHost["Service"],
+  active: boolean,
+  page = firstPage,
+) => Testing.agentStep(host, page, active, ANSWERED_SCRIPT);
 /** The server's word that it does something on the page for the agent or for a viewer. */
 const acted = (
   host: DesktopBrowserHost.DesktopBrowserHost["Service"],
   by: "agent" | "viewer",
   id = 1,
-) => host.handleCommandLine(encodeJson({ type: "acted", ...key, by, id }));
+) => host.handleCommandLine(encodeJson({ type: "acted", ...firstPage, by, id }));
 /** An agent's step that sends the page no input. */
-const agentActs = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
-  Effect.andThen(agentStep(host, true), agentStep(host, false));
+const agentActs = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], page = firstPage) =>
+  Effect.andThen(agentStep(host, true, page), agentStep(host, false, page));
 /** A dialog that records what became of it. */
 const pageDialog = () => {
   const answers: Array<"shown" | "cancelled" | "withdrawn"> = [];
@@ -343,7 +350,7 @@ const viewerLeaves = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
   host.handleCommandLine(
     encodeJson({
       type: "cdp",
-      ...key,
+      ...firstPage,
       message: encodeJson({
         id: 1_001,
         method: "Target.detachFromTarget",
@@ -357,7 +364,9 @@ const connectViewer = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =
   Effect.gen(function* () {
     const sessionId = "t3-preview-page-1";
     const raw = (message: Record<string, unknown>) =>
-      host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+      host.handleCommandLine(
+        encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+      );
     const replies = yield* watchReplies(host);
     yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
     expect(yield* Queue.take(replies)).toBe(1);
@@ -578,8 +587,8 @@ describe("DesktopBrowserHost", () => {
       const host = yield* makeDrawnHost;
       host.attach(key, makeDebuggee().tab);
 
-      expect(yield* takeEvents(host, 1)).toEqual([{ type: "attached", ...key }]);
-      expect(yield* takeEvents(host, 1)).toEqual([{ type: "attached", ...key }]);
+      expect(yield* takeEvents(host, 1)).toEqual([{ type: "attached", ...firstPage }]);
+      expect(yield* takeEvents(host, 1)).toEqual([{ type: "attached", ...firstPage }]);
     }),
   );
 
@@ -597,8 +606,8 @@ describe("DesktopBrowserHost", () => {
       loading.domReady();
 
       expect(yield* Fiber.join(reader)).toEqual([
-        { type: "attached", ...other },
-        { type: "attached", ...key },
+        { type: "attached", ...other, attachment: 2 },
+        { type: "attached", ...firstPage },
         { type: "shown", ...key, shown: true },
       ]);
     }),
@@ -620,8 +629,8 @@ describe("DesktopBrowserHost", () => {
         loading.domReady();
 
         expect(yield* Fiber.join(reader)).toEqual([
-          { type: "attached", ...other },
-          { type: "attached", ...key },
+          { type: "attached", ...other, attachment: 2 },
+          { type: "attached", ...firstPage },
         ]);
       }),
   );
@@ -644,7 +653,7 @@ describe("DesktopBrowserHost", () => {
         host.attach(key, makeDebuggee({ loading: true }).tab);
         yield* TestClock.adjust("5 seconds");
 
-        expect(yield* Fiber.join(reader)).toEqual([{ type: "attached", ...key }]);
+        expect(yield* Fiber.join(reader)).toEqual([{ type: "attached", ...key, attachment: 3 }]);
       }),
   );
 
@@ -660,10 +669,10 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, makeDebuggee().tab);
 
       expect(yield* Fiber.join(reader)).toEqual([
-        { type: "attached", ...key },
+        { type: "attached", ...firstPage },
         { type: "shown", ...key, shown: true },
         { type: "detached", ...key },
-        { type: "attached", ...key },
+        { type: "attached", ...key, attachment: 2 },
         { type: "shown", ...key, shown: true },
       ]);
     }),
@@ -679,9 +688,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(other, makeDebuggee().tab);
 
       expect(yield* takeEvents(host, 3)).toEqual([
-        { type: "attached", ...key },
+        { type: "attached", ...firstPage },
         { type: "shown", ...key, shown: false },
-        { type: "attached", ...other },
+        { type: "attached", ...other, attachment: 2 },
       ]);
     }),
   );
@@ -698,12 +707,12 @@ describe("DesktopBrowserHost", () => {
         host.handleCommandLine(
           encodeJson({
             type: "cdp",
-            ...key,
+            ...firstPage,
             message: encodeJson({ id, method, sessionId: "t3-preview-page" }),
           }),
         );
       yield* command(1, "Page.captureScreenshot");
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       yield* command(2, "DOM.enable");
       yield* settle;
       debuggee.release();
@@ -838,7 +847,7 @@ describe("DesktopBrowserHost", () => {
       host.detach(key);
       host.attach(key, debuggee.tab);
       const reattached = yield* watchReplies(host);
-      yield* command(host, 7, "Runtime.evaluate");
+      yield* command(host, 7, "Runtime.evaluate", secondPage);
       yield* settle;
       yield* TestClock.adjust("10 seconds");
       expect(debuggee.nativeCaptures()).toBe(9);
@@ -883,10 +892,10 @@ describe("DesktopBrowserHost", () => {
       yield* command(host, 1, "Page.startScreencast");
       yield* settle;
 
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       // With no relay left, nothing is undone twice.
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...unusedKey }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...unusedKey, attachment: 2 }));
 
       expect(debuggee.resets).toEqual([...RELAY_RESETS, SCREENCAST_RESET]);
       expect(unused.resets).toEqual([]);
@@ -902,7 +911,7 @@ describe("DesktopBrowserHost", () => {
       yield* command(host, 1, "Page.captureScreenshot");
       yield* command(host, 2, "Page.captureScreenshot");
       yield* settle;
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       yield* command(host, 3, "Page.captureScreenshot");
       expect(debuggee.sent).toEqual([1]);
 
@@ -976,7 +985,7 @@ describe("DesktopBrowserHost", () => {
 
       yield* command(host, 1, "Runtime.evaluate");
       yield* settle;
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       yield* TestClock.adjust("1 minute");
       expect(debuggee.focusEmulation).toEqual([true, false]);
 
@@ -1166,7 +1175,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const replies = yield* watchReplies(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
       const turn = (active: boolean) =>
         host.handleCommandLine(encodeJson({ type: "turn", threadId: key.threadId, active }));
 
@@ -1200,7 +1211,9 @@ describe("DesktopBrowserHost", () => {
       const replies = yield* watchReplies(host);
       const painting = yield* watchPainting(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
       expect(yield* Queue.take(replies)).toBe(1);
@@ -1238,7 +1251,9 @@ describe("DesktopBrowserHost", () => {
       const replies = yield* watchReplies(host);
       const painting = yield* watchPainting(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
       const turn = (active: boolean) =>
         host.handleCommandLine(encodeJson({ type: "turn", threadId: key.threadId, active }));
 
@@ -1276,7 +1291,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const replies = yield* watchReplies(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
       expect(yield* Queue.take(replies)).toBe(1);
@@ -1331,7 +1348,9 @@ describe("DesktopBrowserHost", () => {
       const replies = yield* watchReplies(host);
       const painting = yield* watchPainting(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
       expect(yield* Queue.take(replies)).toBe(1);
@@ -1353,7 +1372,9 @@ describe("DesktopBrowserHost", () => {
         host.attach(key, debuggee.tab);
         const replies = yield* watchReplies(host);
         const raw = (message: Record<string, unknown>) =>
-          host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+          host.handleCommandLine(
+            encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+          );
 
         yield* host.handleCommandLine(
           encodeJson({ type: "turn", threadId: key.threadId, active: true }),
@@ -1386,7 +1407,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const replies = yield* watchReplies(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       yield* command(host, 1, "Page.startScreencast");
       yield* settle;
@@ -1406,7 +1429,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const replies = yield* watchReplies(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
       expect(yield* Queue.take(replies)).toBe(1);
@@ -1432,7 +1457,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const replies = yield* watchReplies(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       // A viewer's own CDP session, closed while its still of a hidden guest is pending.
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
@@ -1459,7 +1486,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const replies = yield* watchReplies(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
       expect(yield* Queue.take(replies)).toBe(1);
@@ -1506,7 +1535,7 @@ describe("DesktopBrowserHost", () => {
       debuggee.release();
       yield* settle;
       yield* TestClock.adjust("1 minute");
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       yield* TestClock.adjust("1 minute");
       expect(debuggee.focusEmulation).toEqual([true, false, true, false]);
     }),
@@ -1519,7 +1548,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const replies = yield* watchReplies(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       // Two viewers, or a viewer and a recording, each on its own session.
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
@@ -1556,7 +1587,7 @@ describe("DesktopBrowserHost", () => {
         host.handleCommandLine(
           encodeJson({
             type: "cdp",
-            ...key,
+            ...firstPage,
             message: encodeJson({
               id,
               method: "Input.dispatchMouseEvent",
@@ -1625,7 +1656,7 @@ describe("DesktopBrowserHost", () => {
         host.handleCommandLine(
           encodeJson({
             type: "cdp",
-            ...key,
+            ...firstPage,
             message: encodeJson({
               id,
               method: "Input.dispatchMouseEvent",
@@ -1674,7 +1705,9 @@ describe("DesktopBrowserHost", () => {
         );
         yield* Effect.yieldNow;
         const raw = (message: Record<string, unknown>) =>
-          host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+          host.handleCommandLine(
+            encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+          );
         const viewer = {
           format: "jpeg",
           quality: 40,
@@ -1784,7 +1817,7 @@ describe("DesktopBrowserHost", () => {
       // The server releases the relay; Chromium still holds the capture.
       yield* command(host, 3, "Page.captureScreenshot");
       yield* settle;
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       yield* settle;
       expect(painting).toEqual([true, false, true, false, true]);
 
@@ -1792,7 +1825,7 @@ describe("DesktopBrowserHost", () => {
       const replacement = makeDebuggee();
       host.attach(key, replacement.tab);
       expect(painting).toEqual([true, false, true, false, true, false]);
-      yield* command(host, 4, "Page.captureScreenshot");
+      yield* command(host, 4, "Page.captureScreenshot", secondPage);
       yield* settle;
       host.detach(key);
       yield* settle;
@@ -1808,7 +1841,9 @@ describe("DesktopBrowserHost", () => {
       const replies = yield* watchReplies(host);
       const painting = yield* watchPainting(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
       yield* raw({ id: 2, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
@@ -1839,7 +1874,9 @@ describe("DesktopBrowserHost", () => {
       const frames: Array<string | undefined> = [];
       const replies = yield* watchReplies(host, frames);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
       const nativeStops = () =>
         debuggee.screencastCommands.filter((command) => command.method === "Page.stopScreencast")
           .length;
@@ -1877,7 +1914,9 @@ describe("DesktopBrowserHost", () => {
       const frames: Array<string | undefined> = [];
       const replies = yield* watchReplies(host, frames);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       yield* raw({ id: 0, method: "Target.setAutoAttach", params: { autoAttach: true } });
       expect(yield* Queue.take(replies)).toBe(0);
@@ -1946,7 +1985,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const replies = yield* watchReplies(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
       const nativeStops = () =>
         debuggee.screencastCommands.filter((command) => command.method === "Page.stopScreencast")
           .length;
@@ -1986,7 +2027,9 @@ describe("DesktopBrowserHost", () => {
       host.attach(key, debuggee.tab);
       const replies = yield* watchReplies(host);
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
 
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
       expect(yield* Queue.take(replies)).toBe(1);
@@ -2025,7 +2068,7 @@ describe("DesktopBrowserHost", () => {
       yield* host.handleCommandLine(
         encodeJson({
           type: "cdp",
-          ...key,
+          ...firstPage,
           message: encodeJson({
             id: 1,
             method: "Browser.setDownloadBehavior",
@@ -2058,7 +2101,7 @@ describe("DesktopBrowserHost", () => {
         host.handleCommandLine(
           encodeJson({
             type: "cdp",
-            ...key,
+            ...firstPage,
             message: encodeJson({
               id,
               method: "Browser.setDownloadBehavior",
@@ -2066,7 +2109,7 @@ describe("DesktopBrowserHost", () => {
             }),
           }),
         );
-      const release = host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      const release = host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
 
       let sent = debuggee.nextSend();
       yield* askForDownloads(1);
@@ -2234,7 +2277,7 @@ describe("DesktopBrowserHost", () => {
           .handleCommandLine(
             encodeJson({
               type: "cdp",
-              ...key,
+              ...firstPage,
               message: encodeJson({
                 id: 1_000,
                 method: "Page.setInterceptFileChooserDialog",
@@ -2366,7 +2409,7 @@ describe("DesktopBrowserHost", () => {
       yield* settle;
       expect(asks()).toBe("server");
       expect(debuggee.sent).toEqual([1, 2]);
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       debuggee.settleFileRequests();
       yield* settle;
       expect(debuggee.sent).toEqual([1, 2]);
@@ -2415,7 +2458,7 @@ describe("DesktopBrowserHost", () => {
   it.effect("keeps an agent's page from asking in this window after its server left", () =>
     Effect.gen(function* () {
       const { host, source, asks, later } = yield* uploadPage("agent");
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       yield* later(1_000);
       expect(asks()).toBe("server");
       host.windowInput(source);
@@ -2447,7 +2490,7 @@ describe("DesktopBrowserHost", () => {
       yield* agentStep(host, true);
       expect(asks()).toBe("person");
       host.attach(key, debuggee.tab);
-      yield* agentStep(host, true);
+      yield* agentStep(host, true, secondPage);
       expect(asks()).toBe("server");
       host.windowInput(source);
       expect(asks()).toBe("person");
@@ -2507,7 +2550,7 @@ describe("DesktopBrowserHost", () => {
 
       // A debugger that is gone is told nothing, though its page goes to the person.
       host.attach(key, debuggee.tab);
-      yield* agentStep(host, true);
+      yield* agentStep(host, true, secondPage);
       expect(asks()).toBe("server");
       const told = debuggee.fileRequests.length;
       host.detach(key);
@@ -2550,7 +2593,7 @@ describe("DesktopBrowserHost", () => {
       yield* command(host, 1, "Input.dispatchMouseEvent");
       yield* command(host, 2, "Input.dispatchMouseEvent");
       yield* settle;
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       yield* later(1_000);
       debuggee.navigate();
       yield* settle;
@@ -2627,7 +2670,7 @@ describe("DesktopBrowserHost", () => {
         yield* settle;
         if (stop === "the person annotates") annotating = true;
         else if (presses === "viewer") yield* viewerLeaves(host);
-        else yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+        else yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
         debuggee.release();
         yield* later(60_000);
 
@@ -2870,6 +2913,47 @@ describe("DesktopBrowserHost", () => {
     }).pipe(Effect.scoped),
   );
 
+  it.effect("does nothing that the server sent the page before this one", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source } = yield* uploadPage("person");
+      host.detach(key);
+      host.attach(key, debuggee.tab);
+      debuggee.sent.length = 0;
+      debuggee.resets.length = 0;
+      const heard: Array<string> = [];
+      yield* host.events.pipe(
+        Stream.map((line) => decodeEvent(new TextDecoder().decode(line)).type),
+        Stream.filter((type) => type === "heard"),
+        Stream.runForEach((type) => Effect.sync(() => heard.push(type))),
+        Effect.forkScoped,
+      );
+      const pointed: Array<unknown> = [];
+      yield* host.pointers.pipe(
+        Stream.runForEach((pointer) => Effect.sync(() => pointed.push(pointer))),
+        Effect.forkScoped,
+      );
+      yield* settle;
+
+      // Said of the page before, a step begins on none.
+      yield* agentStep(host, true);
+      expect(host.agentLedPage(source)).toBe(false);
+      expect(debuggee.sent).toEqual([]);
+
+      // Nor does what was said of that page end the step that waits to begin on this one.
+      yield* attachToPage(host, secondPage);
+      yield* Testing.sayAgentStep(host, secondPage, true);
+      yield* acted(host, "viewer");
+      const pointer = { type: "pointer", ...firstPage, phase: "click", x: 1, y: 1 };
+      yield* host.handleCommandLine(encodeJson(pointer));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
+      yield* agentStep(host, false);
+      expect([heard, pointed, debuggee.resets]).toEqual([[], [], []]);
+      expect(host.agentLedPage(source)).toBe(false);
+      yield* Testing.runScript(host, secondPage, ANSWERED_SCRIPT);
+      expect(host.agentLedPage(source)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("credits the agent before its step has the page run anything", () =>
     Effect.gen(function* () {
       const ledAtFocus: Array<boolean> = [];
@@ -2911,7 +2995,7 @@ describe("DesktopBrowserHost", () => {
         yield* sayAgentStep(host, true);
         yield* end === "a viewer acts"
           ? acted(host, "viewer")
-          : host.handleCommandLine(encodeJson({ type: "release", ...key }));
+          : host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
         yield* runScript(host);
         expect(host.agentLedPage(source)).toBe(false);
       }).pipe(Effect.scoped),
@@ -2984,7 +3068,7 @@ describe("DesktopBrowserHost", () => {
         yield* viewer(3, "Input.dispatchKeyEvent", "keyDown");
         yield* settle;
         expect(debuggee.sent).toContain(3);
-        yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+        yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
 
         yield* later(1_000);
         yield* agentStep(host, true);
@@ -3154,7 +3238,7 @@ describe("DesktopBrowserHost", () => {
         expect(debuggee.sessionIds.at(-1)).toBe("FRAME-SESSION");
 
         if (lost === "its connection") {
-          yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+          yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
           debuggee.emit("Target.detachedFromTarget", { sessionId: "FRAME-SESSION" });
         } else {
           debuggee.refuse(3);
@@ -3354,7 +3438,7 @@ describe("DesktopBrowserHost", () => {
 
       // What the agent started goes on without its server.
       yield* agentStep(host, true);
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       later(60_000);
       expect(agents()).toEqual([true, true]);
     }).pipe(Effect.scoped),
@@ -3570,7 +3654,7 @@ describe("DesktopBrowserHost", () => {
       debuggee.emit("Page.javascriptDialogClosed", { result: false });
 
       const released = yield* open;
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       expect(released).toEqual(["cancelled"]);
       debuggee.emit("Page.javascriptDialogClosed", { result: false });
 
@@ -3631,12 +3715,12 @@ describe("DesktopBrowserHost", () => {
           return { answers, id: reported.at(-1)! };
         }),
         /** Answers as the server does; returns why it was refused, if it was. */
-        answer: (params: Partial<DesktopDialogAnswer>) =>
+        answer: (params: Partial<DesktopDialogAnswer>, page = firstPage) =>
           Effect.andThen(
             host.handleCommandLine(
               encodeJson({
                 type: "cdp",
-                ...key,
+                ...page,
                 message: encodeJson({
                   id: ANSWER_ID,
                   method: "Page.handleJavaScriptDialog",
@@ -3734,14 +3818,14 @@ describe("DesktopBrowserHost", () => {
       const { host, debuggee, source, open } = yield* dialogsPage("person");
       const { answers } = yield* open;
       expect(answers).toEqual(["shown"]);
-      yield* host.handleCommandLine(encodeJson({ type: "release", ...key }));
+      yield* host.handleCommandLine(encodeJson({ type: "release", ...firstPage }));
       host.detach(key);
       expect(answers).toEqual(["shown"]);
 
       // DevTools held the debugger meanwhile, so only the page itself says that it closed.
       host.pageDialogClosed(source);
       host.attach(key, debuggee.tab);
-      yield* listenToPage(host);
+      yield* listenToPage(host, secondPage);
       host.windowInput(source);
       expect(answers).toEqual(["shown"]);
     }).pipe(Effect.scoped),
@@ -3783,15 +3867,15 @@ describe("DesktopBrowserHost", () => {
       // A click in the box ends it for a viewer before the debugger says that it closed, and what
       // the page does next follows the person, whatever the agent does meanwhile.
       host.attach(key, debuggee.tab);
-      yield* listenToPage(host);
+      yield* listenToPage(host, secondPage);
       const boxed = yield* open;
       expect(boxed.id).not.toBe(id);
       later(1_000);
-      yield* agentStep(host, true);
+      yield* agentStep(host, true, secondPage);
       expect(host.agentLedPage(source)).toBe(true);
       host.pageDialogAnswered(source, true);
       expect(host.agentLedPage(source)).toBe(false);
-      expect(yield* answer({ dialogId: boxed.id, viewer: true })).toBe(
+      expect(yield* answer({ dialogId: boxed.id, viewer: true }, secondPage)).toBe(
         "This dialog is no longer open.",
       );
       expect(debuggee.dialogAnswers).toEqual([]);
@@ -3903,7 +3987,7 @@ describe("DesktopBrowserHost", () => {
 
         host.attach(key, debuggee.tab);
         expect(host.personLedPage(source)).toBe(true);
-        yield* agentActs(host);
+        yield* agentActs(host, secondPage);
         expect(host.personLedPage(source)).toBe(false);
       }).pipe(Effect.scoped),
   );
@@ -4021,7 +4105,9 @@ describe("DesktopBrowserHost", () => {
       );
       yield* Effect.yieldNow;
       const raw = (message: Record<string, unknown>) =>
-        host.handleCommandLine(encodeJson({ type: "cdp", ...key, message: encodeJson(message) }));
+        host.handleCommandLine(
+          encodeJson({ type: "cdp", ...firstPage, message: encodeJson(message) }),
+        );
       yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
       yield* settle;
 
@@ -4100,7 +4186,7 @@ describe("DesktopBrowserHost", () => {
       const host = yield* makeDrawnHost;
       const tabs = [makeDebuggee({ deferFocus: true }), makeDebuggee()];
       const send = vi.spyOn(tabs[0]!.tab.debugger, "sendCommand");
-      const keys = [key, { threadId: "thread-2", tabId: "tab-2" }];
+      const pages = [firstPage, { threadId: "thread-2", tabId: "tab-2", attachment: 2 }];
       const events = yield* Queue.unbounded<DesktopBrowserEvent>();
       yield* host.events.pipe(
         Stream.runForEach((line) =>
@@ -4108,13 +4194,13 @@ describe("DesktopBrowserHost", () => {
         ),
         Effect.forkScoped,
       );
-      for (const [index, tabKey] of keys.entries()) {
-        host.attach(tabKey, tabs[index]!.tab);
-        expect(yield* Queue.take(events)).toEqual({ type: "attached", ...tabKey });
+      for (const [index, page] of pages.entries()) {
+        host.attach(page, tabs[index]!.tab);
+        expect(yield* Queue.take(events)).toEqual({ type: "attached", ...page });
         yield* host.handleCommandLine(
           encodeJson({
             type: "cdp",
-            ...tabKey,
+            ...page,
             message: encodeJson({ id: 1, method: "Target.setAutoAttach" }),
           }),
         );
@@ -4125,7 +4211,7 @@ describe("DesktopBrowserHost", () => {
       yield* host.handleCommandLine(
         encodeJson({
           type: "cdp",
-          ...key,
+          ...firstPage,
           message: encodeJson({
             id: 2,
             method: "Target.setAutoAttach",
@@ -4138,7 +4224,7 @@ describe("DesktopBrowserHost", () => {
       yield* host.handleCommandLine(
         encodeJson({
           type: "cdp",
-          ...key,
+          ...firstPage,
           message: encodeJson({
             id: 4,
             method: "Page.setInterceptFileChooserDialog",
@@ -4170,7 +4256,7 @@ describe("DesktopBrowserHost", () => {
         flatten: true,
       });
       expect(tabs[0]!.focusEmulation).toEqual([true, false]);
-      expect(next).toMatchObject({ type: "cdp", ...keys[1] });
+      expect(next).toMatchObject({ type: "cdp", tabId: "tab-2" });
       expect(JSON.parse((next as { message: string }).message)).toMatchObject({
         method: "Page.loadEventFired",
       });

@@ -257,6 +257,8 @@ interface FileRequests {
 
 interface AttachedTab {
   readonly key: DesktopBrowserTabKey;
+  /** Tells this page of the tab from the ones before and after it, to the server too. */
+  readonly attachment: number;
   readonly debuggee: DesktopBrowserTabDebugger;
   relay: CdpRelayConnection | null;
   screenshotTurn: object | null;
@@ -430,6 +432,7 @@ export const make = Effect.gen(function* () {
   const acts = yield* PubSub.unbounded<GuestAct>();
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
   const tabs = new Map<string, AttachedTab>();
+  let attachments = 0;
   /** By tab key, and kept past the tab when only its server is gone. */
   const fileRequests = new Map<string, FileRequests>();
   /** Counts the dialogs the debuggers reported, for their ids. */
@@ -1347,6 +1350,9 @@ export const make = Effect.gen(function* () {
     loseServer(key);
   };
 
+  const attachedEvent = ({ key: { threadId, tabId }, attachment }: AttachedTab) =>
+    ({ type: "attached", threadId, tabId, attachment }) as const;
+
   const attach = (key: DesktopBrowserTabKey, debuggee: DesktopBrowserTabDebugger) => {
     const id = keyOf(key);
     if (tabs.get(id)?.debuggee.webContents === debuggee.webContents) return;
@@ -1359,6 +1365,7 @@ export const make = Effect.gen(function* () {
     fileRequests.set(id, requests);
     const tab: AttachedTab = {
       key,
+      attachment: ++attachments,
       debuggee,
       relay: null,
       screenshotTurn: null,
@@ -1414,7 +1421,7 @@ export const make = Effect.gen(function* () {
     debuggee.debugger.on("message", tab.onMessage);
     debuggee.webContents.on("did-navigate", tab.onNewDocument);
     const announce = () => {
-      emit({ type: "attached", ...key });
+      emit(attachedEvent(tab));
       const shown = shownTabs.get(id);
       if (shown !== undefined) emit({ type: "shown", ...key, shown });
       if (endWait(id)) syncAwaitedRendering();
@@ -1535,7 +1542,8 @@ export const make = Effect.gen(function* () {
         return;
       }
       const tab = tabs.get(keyOf(command.value));
-      if (!tab) return;
+      // The server can still write for a page before it hears of the one that replaced it.
+      if (tab?.attachment !== command.value.attachment) return;
       if (command.value.type === "pointer") {
         const { threadId, tabId, phase, x, y } = command.value;
         runFork(PubSub.publish(pointers, { key: { threadId, tabId }, phase, x, y }));
@@ -1721,7 +1729,7 @@ export const make = Effect.gen(function* () {
         // Announced once its first page is up.
         if (tab.stopWaiting !== null) return Effect.void;
         const shown = shownTabs.get(keyOf(tab.key));
-        return PubSub.publish(outbox, { type: "attached", ...tab.key }).pipe(
+        return PubSub.publish(outbox, attachedEvent(tab)).pipe(
           Effect.andThen(
             shown !== undefined
               ? PubSub.publish(outbox, { type: "shown", ...tab.key, shown })

@@ -476,7 +476,10 @@ interface ServerTab {
 
   readonly isolatedContext: boolean;
 
-  readonly desktop: { readonly close: () => Promise<void> } | null;
+  readonly desktop: {
+    readonly key: DesktopBrowserChannel.DesktopPageKey;
+    readonly close: () => Promise<void>;
+  } | null;
   readonly profileId: string | undefined;
   readonly openerTabId: string | undefined;
 
@@ -1265,9 +1268,10 @@ const make = Effect.gen(function* () {
           .endpoint({ threadId: snapshot.threadId, tabId: snapshot.tabId })
           .pipe(Scope.provide(scope)),
       );
-      const connected = await contexts.connectDesktopPage(endpoint);
+      const connected = await contexts.connectDesktopPage(endpoint.url);
       return {
         page: connected.page,
+        key: endpoint.page,
         close: async () => {
           await connected.browser.close().catch(constVoid);
           await runPromise(Scope.close(scope, Exit.void));
@@ -1335,7 +1339,7 @@ const make = Effect.gen(function* () {
       actionTimeline: [],
       control,
       isolatedContext,
-      desktop: desktop === null ? null : { close: desktop.close },
+      desktop: desktop === null ? null : { key: desktop.key, close: desktop.close },
       profileId: snapshot.profileId,
       openerTabId: adopted?.openerTabId,
       downloads: [],
@@ -1844,8 +1848,10 @@ const make = Effect.gen(function* () {
         try {
           await acts(tab, "viewer");
         } catch (cause) {
-          // Nothing was sent. The viewer's client put the picker away as it answered.
-          pushFileChooser(tab);
+          // Nothing was sent. The viewer's client put the picker away as it answered. A new picker,
+          // or a new viewer in control, has its own offer.
+          if (tab.fileChooser === open && tab.control.controller === open.offeredTo)
+            pushFileChooser(tab);
           throw cause;
         }
         if (tab.fileChooser !== open) return false;
@@ -2322,7 +2328,11 @@ const make = Effect.gen(function* () {
     return `${target.protocol ?? "http"}://localhost:${target.port}${path.startsWith("/") || path === "" ? path : `/${path}`}`;
   };
 
-  const desktopKey = ({ threadId, tabId }: ServerTab) => ({ threadId, tabId });
+  const desktopSilent = () =>
+    new ServerBrowserPage.ServerBrowserOperationError({
+      tag: "PreviewAutomationExecutionError",
+      message: "The desktop app did not answer. Check the page before trying again.",
+    });
 
   /**
    * Tells the desktop, which keeps a page quiet while the agent leads it, that what this step sends
@@ -2331,12 +2341,15 @@ const make = Effect.gen(function* () {
    */
   const asAgentStep = async <A>(tab: ServerTab, deadlineMs: number, run: () => Promise<A>) => {
     if (!tab.desktop) return run();
-    try {
-      await runPromise(desktopChannel.agentStep(desktopKey(tab), true));
+    const { key } = tab.desktop;
+    if (!(await runPromise(desktopChannel.agentStep(key, true, deadlineMs)))) {
       refuseExpired(deadlineMs);
+      throw desktopSilent();
+    }
+    try {
       return await run();
     } finally {
-      await runPromise(desktopChannel.agentStep(desktopKey(tab), false));
+      await runPromise(desktopChannel.agentStep(key, false));
     }
   };
 
@@ -2350,12 +2363,8 @@ const make = Effect.gen(function* () {
     tab: ServerTab,
     ...[by, untilMs]: readonly ["viewer", untilMs?: undefined] | readonly ["agent", untilMs: number]
   ) => {
-    if (!tab.desktop || (await runPromise(desktopChannel.acted(desktopKey(tab), by, untilMs))))
-      return;
-    throw new ServerBrowserPage.ServerBrowserOperationError({
-      tag: "PreviewAutomationExecutionError",
-      message: "The desktop app did not answer. Check the page before trying again.",
-    });
+    if (tab.desktop && !(await runPromise(desktopChannel.acted(tab.desktop.key, by, untilMs))))
+      throw desktopSilent();
   };
 
   /** A pending dialog also leaves the probe unanswered, but its script is waiting, not stuck. */
@@ -2624,13 +2633,7 @@ const make = Effect.gen(function* () {
         const sequence = ++pointerSequence;
         for (const viewer of tab.viewers)
           viewer.push({ _tag: "pointer", phase: next, x, y, sequence });
-        if (tab.desktop)
-          runFork(
-            desktopChannel.pointer(
-              { threadId: tab.threadId, tabId: tab.tabId },
-              { phase: next, x, y },
-            ),
-          );
+        if (tab.desktop) runFork(desktopChannel.pointer(tab.desktop.key, { phase: next, x, y }));
         void encoder
           ?.evaluate(
             ([px, py, click]) =>
