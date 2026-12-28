@@ -341,14 +341,11 @@ function windowLimitEnd(provider: ServerProvider, input: LimitInput, model: stri
     : usedUpWindowEnd(provider, input, model);
 }
 
-/**
- * Like `windowLimitEnd`, but also holds back when the account has entered the soft-drain usage
- * reserve (`softDrainingUsageWindow`) so ordinary scheduled runs leave the last slice for repair.
- */
-function softDrainingWindowEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
-  if (runsOnCredits(provider, input, model) || hasUsableApiCredit(provider, input.nowMs)) {
-    return null;
-  }
+function usedUpOrReserveWindowEnd(
+  provider: ServerProvider,
+  input: LimitInput,
+  model: string | null,
+) {
   const exhausted = usedUpWindowEnd(provider, input, model);
   if (exhausted !== null) return exhausted;
   const draining = usageReserveWindow(provider, input.nowMs, model);
@@ -361,8 +358,21 @@ function softDrainingWindowEnd(provider: ServerProvider, input: LimitInput, mode
   };
 }
 
+/**
+ * Like `windowLimitEnd`, but also holds back when the account has entered the usage reserve
+ * (`usageReserveWindow`) so ordinary scheduled runs leave the last slice for repair.
+ */
+function softDrainingWindowEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
+  return runsOnCredits(provider, input, model) || hasUsableApiCredit(provider, input.nowMs)
+    ? null
+    : usedUpOrReserveWindowEnd(provider, input, model);
+}
+
 const defaultWindowEndFor = (input: LimitInput) =>
   input.allowUsageReserve === false ? softDrainingWindowEnd : windowLimitEnd;
+
+const defaultPlanWindowEndFor = (input: LimitInput) =>
+  input.allowUsageReserve === false ? usedUpOrReserveWindowEnd : usedUpWindowEnd;
 
 /**
  * Providers that meter models strictly by quota pools (e.g. Antigravity's Gemini and third-party
@@ -1371,6 +1381,8 @@ interface LaunchInput {
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
   readonly scheduled?: boolean | undefined;
   readonly background?: boolean | undefined;
+  /** False holds ordinary scheduled work out of the repair usage reserve. */
+  readonly allowUsageReserve?: boolean | undefined;
   readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
 }
 
@@ -2352,7 +2364,8 @@ function selectionAccounts(
       {
         instanceId: provider.instanceId,
         end,
-        planEnd: accountLimitDetail(provider, input, model, usedUpWindowEnd)?.end ?? null,
+        planEnd:
+          accountLimitDetail(provider, input, model, defaultPlanWindowEndFor(input))?.end ?? null,
       },
     ];
   });
@@ -2821,6 +2834,7 @@ export class AccountRouting extends Context.Service<
         readonly currentHoldsThinking?: boolean | undefined;
         readonly scheduled?: boolean;
         readonly background?: boolean | undefined;
+        readonly allowUsageReserve?: boolean | undefined;
         readonly observe?: ObserveAccount;
         readonly scheduledContinuation?: ScheduledContinuation;
       } & CreditRequest,
@@ -4478,7 +4492,15 @@ export const layer = Layer.effect(
           );
           if (input.probeFunding) {
             // Most messages go to an account with room, and those must not wait for a check.
-            const limits = { settings, recordedLimits, nowMs, creditAccess };
+            const limits = {
+              settings,
+              recordedLimits,
+              nowMs,
+              creditAccess,
+              ...(input.allowUsageReserve === undefined
+                ? {}
+                : { allowUsageReserve: input.allowUsageReserve }),
+            };
             const end = accountLimitEnd(namedAccount, limits, named.model);
             if (end === null || end <= nowMs + MIN_FAILOVER_WAIT_MS) return stay;
           }

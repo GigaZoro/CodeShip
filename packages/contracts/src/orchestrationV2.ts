@@ -5481,6 +5481,8 @@ type LaunchCommand =
       readonly scheduledContinuation?: {
         readonly fallbackModelSelections?: ReadonlyArray<ModelSelection>;
       };
+      /** Server-only: false holds ordinary scheduled turns out of the repair usage reserve. */
+      readonly allowUsageReserve?: boolean;
     })
   | (Extract<OrchestrationV2Command, { readonly type: "delegated_task.request" }> & {
       /** Server-only: the repository was at its cap, so the child's first run waits held for a slot. */
@@ -5581,6 +5583,8 @@ export type OrchestrationV2ServerCommand =
             readonly demandId?: string | null;
             readonly crossProviderFailoverFrom?: ProviderInstanceId;
             readonly launchAlreadyRouted?: true;
+            /** Server-only: false holds ordinary scheduled launches out of the repair usage reserve. */
+            readonly allowUsageReserve?: boolean;
             readonly routingConstraints?: AutoRoutingConstraints;
             readonly autoRoute?: AutoRouteDecision;
             readonly degradedReason?: AutoRoutingDegradationReason;

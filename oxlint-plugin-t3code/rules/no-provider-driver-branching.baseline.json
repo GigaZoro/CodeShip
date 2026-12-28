@@ -80,5 +80,5 @@
   "packages/shared/src/commandOutput.ts": 1,
   "packages/shared/src/serverSettings.ts": 1,
   "packages/shared/src/usageFormat.ts": 1,
-  "packages/shared/src/usageLimits.ts": 19
+  "packages/shared/src/usageLimits.ts": 18
 }

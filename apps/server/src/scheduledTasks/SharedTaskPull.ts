@@ -78,8 +78,12 @@ const make = Effect.gen(function* () {
       .call({
         environmentId: link.environmentId,
         tool: "t3_shared_scheduled_tasks",
-        arguments: { forEnvironmentId: hereId, supportsDrainCapExemption: true },
-        ignorableArguments: ["supportsDrainCapExemption"],
+        arguments: {
+          forEnvironmentId: hereId,
+          supportsDrainCapExemption: true,
+          supportsNoModel: true,
+        },
+        ignorableArguments: ["supportsDrainCapExemption", "supportsNoModel"],
         limits: PeerMcpClient.READ_ONLY_PEER_LIMITS,
         success: OrchestratorMcpSharedScheduledTasksResult,
       })

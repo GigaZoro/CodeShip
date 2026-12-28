@@ -889,6 +889,7 @@ export type ScheduledTaskListInput = typeof ScheduledTaskListInput.Type;
 export const ScheduledTaskListResult = Schema.Struct({
   tasks: ForwardCompatibleArray(ScheduledTask),
   supportsDrainCapExemption: Schema.optional(Schema.Boolean),
+  supportsNoModel: Schema.optional(Schema.Boolean),
   /** Shared tasks this machine deleted or unshared. Absent from servers without sharing. */
   sharedDeletions: Schema.optional(Schema.Array(ScheduledTaskSharedDeletion)),
   projectMachineOrders: Schema.optional(Schema.Array(ScheduledTaskProjectMachineOrder)),

@@ -926,7 +926,11 @@ export class ScheduledTaskService extends Context.Service<
      */
     readonly sharedCopies: (
       forEnvironmentId: EnvironmentId,
-      options: { readonly recordPuller: boolean; readonly supportsDrainCapExemption?: boolean },
+      options: {
+        readonly recordPuller: boolean;
+        readonly supportsDrainCapExemption?: boolean;
+        readonly supportsNoModel?: boolean;
+      },
     ) => Effect.Effect<OrchestratorMcpSharedScheduledTasksResult, ScheduledTaskError>;
     readonly sharedActivity: (
       id: ScheduledTaskId,
@@ -3077,6 +3081,7 @@ export const layer = Layer.effect(
     // Settings decide the launch model, and a limited account can hand the launch to another.
     const launchSelectionFor = Effect.fn("ScheduledTaskService.launchSelectionFor")(function* (
       task: ScheduledTask,
+      allowUsageReserve?: boolean,
     ) {
       const own: ModelSelection = launchModelSelection(yield* readSettings, task);
       const route: AccountRouting.LaunchRoute = Option.isNone(accountRouting)
@@ -3085,6 +3090,7 @@ export const layer = Layer.effect(
             selection: own,
             projectId: task.projectId,
             scheduled: true,
+            ...(allowUsageReserve === undefined ? {} : { allowUsageReserve }),
             ...(task.fallbackModelSelections === undefined
               ? {}
               : { fallbackModelSelections: task.fallbackModelSelections }),
@@ -3713,9 +3719,16 @@ export const layer = Layer.effect(
           return { task: active, threadId: null, dispatchFailed: false, held: true } as const;
         });
         if (trigger !== "manual" && (yield* isUpdateDraining())) return yield* holdAutomaticStart;
+        const allowUsageReserve =
+          trigger === "scheduled"
+            ? isRepairExemption(active.capExemption) && !(yield* hasOtherBusyRepair(active.id))
+            : undefined;
         const selectTarget = Effect.gen(function* () {
           return active.threadId === null
-            ? { type: "launch" as const, ...(yield* launchSelectionFor(active)) }
+            ? {
+                type: "launch" as const,
+                ...(yield* launchSelectionFor(active, allowUsageReserve)),
+              }
             : { type: "bound" as const, threadId: ThreadId.make(active.threadId) };
         });
         // A prompt fetch or account lookup can outlast the initial admission check.
@@ -3910,6 +3923,7 @@ export const layer = Layer.effect(
                       active.fallbackModelSelections === undefined
                         ? {}
                         : { fallbackModelSelections: active.fallbackModelSelections },
+                    ...(allowUsageReserve === undefined ? {} : { allowUsageReserve }),
                   }
                 : {}),
               ...demand,
@@ -3988,6 +4002,7 @@ export const layer = Layer.effect(
                     initialMessage: {
                       messageId,
                       scheduledTaskId: active.id,
+                      ...(allowUsageReserve === undefined ? {} : { allowUsageReserve }),
                       ...demand,
                       ...(target.crossProviderFailoverFrom === undefined
                         ? {}
@@ -4611,6 +4626,8 @@ export const layer = Layer.effect(
     });
 
     const repoAdmissionInput = Effect.fnUntraced(function* (task: ScheduledTask) {
+      if (task.interactionMode === "plan" || passiveIntentOf(task.intent) !== undefined)
+        return null;
       const exemption = yield* resolveExemption(task);
       if (isRepairExemption(exemption)) {
         const otherBusy = yield* hasOtherBusyRepair(task.id);
@@ -4620,8 +4637,6 @@ export const layer = Layer.effect(
           allowOverMachineSeats: !otherBusy,
         } satisfies RepoConcurrencyAdmission.RepoConcurrencyCheckInput;
       }
-      if (task.interactionMode === "plan" || passiveIntentOf(task.intent) !== undefined)
-        return null;
       return {
         ...workspaceOf(task),
         scheduledPurpose: exemption === "drain" ? "drain" : "implementation",
@@ -4923,6 +4938,9 @@ export const layer = Layer.effect(
                   projectId: boundAutoThread.projectId,
                   scheduled: true,
                   background: true,
+                  ...(options.allowUsageReserve === undefined
+                    ? {}
+                    : { allowUsageReserve: options.allowUsageReserve }),
                   requesterThreadId: boundAutoThread.id,
                 })
               : ({ kind: "stay", selection: owner } as const);
@@ -5260,7 +5278,10 @@ export const layer = Layer.effect(
         NodeSqliteClient.readOnly,
         Effect.orElseSucceed(() => []),
       );
+      const inBackground = yield* Ref.get(backgroundRuns);
+      const inActive = yield* Ref.get(activeRuns);
       for (const { task_id: otherId } of rows) {
+        if (inBackground.has(otherId) || inActive.has(otherId)) return true;
         const working = yield* workingRunsHere(otherId).pipe(Effect.orElseSucceed(() => []));
         if (working.length > 0) return true;
       }
@@ -5612,6 +5633,9 @@ export const layer = Layer.effect(
             : ([true, new Set(runs).add(task.id)] as const),
         );
         if (!claimed) return;
+        // `backgroundRuns` is already claimed before the outer `withSerializedRepairStart`
+        // releases `repairStartLock`, so `hasOtherBusyRepair` blocks concurrent repairs without
+        // holding `repairStartLock` across a slow `promptFile` network read.
         yield* run.pipe(
           Effect.catchCause((cause) =>
             Effect.logWarning("Scheduled task run failed", { taskId: task.id, cause }),
@@ -6957,6 +6981,7 @@ export const layer = Layer.effect(
       Effect.all({
         tasks: listRows(options?.resolveModels),
         supportsDrainCapExemption: Effect.succeed(true),
+        supportsNoModel: Effect.succeed(true),
         sharedDeletions: readSharedDeletions,
         peerLinks: peerCheck.linkStatus,
         projectMachineOrders: readMachineOrders,
@@ -6989,7 +7014,7 @@ export const layer = Layer.effect(
     const sharedCopies: ScheduledTaskService["Service"]["sharedCopies"] = Effect.fn(
       "ScheduledTaskService.sharedCopies",
     )(
-      function* (forEnvironmentId, { recordPuller, supportsDrainCapExemption }) {
+      function* (forEnvironmentId, { recordPuller, supportsDrainCapExemption, supportsNoModel }) {
         if (!(yield* serverSettings.getSettings).followSharedScheduledTasks) {
           return { tasks: [], deletions: [], projectMachineOrders: [] };
         }
@@ -7015,7 +7040,8 @@ export const layer = Layer.effect(
         const copies = tasks.flatMap((task) =>
           task.shared == null ||
           task.schedule.type === "webhook" ||
-          task.shared.excludedEnvironmentIds.includes(forEnvironmentId)
+          task.shared.excludedEnvironmentIds.includes(forEnvironmentId) ||
+          (task.noModel === true && supportsNoModel !== true)
             ? []
             : [
                 {
@@ -7041,7 +7067,7 @@ export const layer = Layer.effect(
                     : { delegateProviders: task.delegateProviders }),
                   ...(task.maxLiveRuns === undefined ? {} : { maxLiveRuns: task.maxLiveRuns }),
                   ...scheduledTaskCapExemptionForPeer(task.capExemption, supportsDrainCapExemption),
-                  noModel: task.noModel === true,
+                  ...(supportsNoModel === true ? { noModel: task.noModel === true } : {}),
                   ...(task.routingConstraints === undefined
                     ? {}
                     : { routingConstraints: task.routingConstraints }),
@@ -7851,8 +7877,8 @@ export const layer = Layer.effect(
               task.capExemption !== undefined &&
               task.capExemption !== localCapExemption &&
               localCapExemption !== "drain";
-            const noModelDiffers =
-              task.noModel !== undefined && task.noModel !== (yield* noModelOf(taskId));
+            // Monotonic at the same revision so an upgraded peer without `noModel` cannot erase it.
+            const noModelDiffers = task.noModel === true && !(yield* noModelOf(taskId));
             const routingConstraintsDiffers =
               task.routingConstraints !== undefined &&
               (task.routingConstraints === null || !hasRoutingConstraints(task.routingConstraints)
@@ -7962,6 +7988,12 @@ export const layer = Layer.effect(
           { taskId: id },
         );
       }
+      if (task.noModel === true && task.runCondition == null) {
+        return yield* taskError(
+          "A no-model scheduled task needs a runCondition command to execute.",
+          { taskId: id },
+        );
+      }
       const modeDenial = task.enabled
         ? managedRuntimeModeDenial(managedPolicy.summary, task.runtimeMode)
         : undefined;
@@ -7975,8 +8007,9 @@ export const layer = Layer.effect(
           ? { type: "once", runAt: iso(DateTime.makeUnsafe(task.schedule.runAt)) }
           : task.schedule;
       const workspaceStrategy: ScheduledTask["workspaceStrategy"] =
-        task.workspaceStrategy.type === "worktree" &&
-        (yield* managedFolders.isScratchProject(projectId))
+        task.noModel === true ||
+        (task.workspaceStrategy.type === "worktree" &&
+          (yield* managedFolders.isScratchProject(projectId)))
           ? { type: "root" }
           : task.workspaceStrategy;
       const scheduleUnchanged =

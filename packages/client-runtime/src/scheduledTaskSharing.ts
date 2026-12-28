@@ -29,6 +29,7 @@ export interface SharedScheduledTaskSnapshot {
   readonly environmentId: EnvironmentId;
   readonly tasks: ReadonlyArray<ScheduledTask>;
   readonly supportsDrainCapExemption?: boolean;
+  readonly supportsNoModel?: boolean;
   readonly sharedDeletions: ReadonlyArray<ScheduledTaskSharedDeletion>;
   readonly projectMachineOrders?: ReadonlyArray<ScheduledTaskProjectMachineOrder>;
   readonly peerLinks?: {
@@ -48,6 +49,7 @@ export function sharedScheduledTaskSnapshot(
     environmentId,
     tasks: list.tasks,
     ...(list.supportsDrainCapExemption === true ? { supportsDrainCapExemption: true } : {}),
+    ...(list.supportsNoModel === true ? { supportsNoModel: true } : {}),
     sharedDeletions: list.sharedDeletions ?? [],
     projectMachineOrders: list.projectMachineOrders ?? [],
     ...(list.peerLinks ? { peerLinks: list.peerLinks } : {}),
@@ -224,6 +226,10 @@ export function planSharedScheduledTaskSync(
         if (behind) input = { type: "delete", deletion: winner.deletion };
       } else {
         const excluded = winner.copy.shared.excludedEnvironmentIds.includes(snapshot.environmentId);
+        // Never ship a no-model task to an older peer that would drop `noModel` and spawn a chat.
+        if (!excluded && winner.copy.noModel === true && snapshot.supportsNoModel !== true) {
+          continue;
+        }
         completesFallbacks =
           !excluded &&
           revisionOrder === 0 &&
@@ -236,11 +242,13 @@ export function planSharedScheduledTaskSync(
           local !== undefined &&
           local.intent === undefined &&
           winner.copy.intent !== undefined;
-        const { capExemption, ...copy } = winner.copy;
+        const { capExemption, noModel, ...copy } = winner.copy;
         const exemption = scheduledTaskCapExemptionForPeer(
           capExemption,
           snapshot.supportsDrainCapExemption,
         );
+        const noModelForPeer =
+          snapshot.supportsNoModel === true && noModel !== undefined ? { noModel } : {};
         completesDrainExemption =
           !excluded &&
           revisionOrder === 0 &&
@@ -252,7 +260,7 @@ export function planSharedScheduledTaskSync(
           revisionOrder === 0 &&
           local !== undefined &&
           local.noModel !== true &&
-          winner.copy.noModel === true;
+          noModelForPeer.noModel === true;
         if (
           excluded
             ? local !== undefined
@@ -262,7 +270,7 @@ export function planSharedScheduledTaskSync(
               completesDrainExemption ||
               completesNoModel
         ) {
-          input = { type: "upsert", task: { ...copy, ...exemption } };
+          input = { type: "upsert", task: { ...copy, ...exemption, ...noModelForPeer } };
         }
       }
       if (input === null) continue;

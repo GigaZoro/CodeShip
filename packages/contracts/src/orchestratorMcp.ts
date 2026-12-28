@@ -1844,6 +1844,7 @@ export type OrchestratorMcpSharedTaskActivityResult =
 export const OrchestratorMcpSharedScheduledTasksInput = Schema.Struct({
   forEnvironmentId: EnvironmentId,
   supportsDrainCapExemption: Schema.optional(Schema.Boolean),
+  supportsNoModel: Schema.optional(Schema.Boolean),
 });
 export type OrchestratorMcpSharedScheduledTasksInput =
   typeof OrchestratorMcpSharedScheduledTasksInput.Type;

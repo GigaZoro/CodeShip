@@ -1,9 +1,16 @@
-import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EnvironmentId,
+  ProjectId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
 import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2Run,
+  OrchestrationV2ThreadShell,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { PeerLinkSummary } from "@t3tools/contracts/peerLink";
@@ -22,6 +29,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
@@ -55,6 +63,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import * as PromptFileReader from "./PromptFileReader.ts";
 import * as RunConditionCheck from "./RunConditionCheck.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
 import * as SharedTaskPeerCheck from "./SharedTaskPeerCheck.ts";
@@ -73,6 +82,7 @@ const PROJECT_ROOT = "/projects/repair-limits";
 const BASE_TIME = "2026-11-10T12:00:00.000Z";
 const CODEX_A = ProviderInstanceId.make("codex-a");
 const CODEX_B = ProviderInstanceId.make("codex-b");
+const CLAUDE_A = ProviderInstanceId.make("claude-a");
 
 const MEMORY_BELOW_RESERVE_ABOVE_FLOOR: MemoryShortage = {
   kind: "available",
@@ -228,6 +238,76 @@ const makeCodexProvider = (
     },
   }) as unknown as ServerProvider;
 
+const makeClaudeProvider = (
+  instanceId: ProviderInstanceId,
+  options: {
+    readonly checkedAt: string;
+    readonly sessionPercent?: number;
+    readonly weeklyPercent?: number;
+  },
+): ServerProvider =>
+  ({
+    driver: ProviderDriverKind.make("claudeAgent"),
+    instanceId,
+    label: instanceId,
+    enabled: true,
+    installed: true,
+    version: null,
+    status: "ready",
+    checkedAt: options.checkedAt,
+    auth: {
+      status: "authenticated",
+      type: "claude",
+      funding: "included",
+      fundingScope: "account",
+      email: `${instanceId}@example.com`,
+    },
+    models: [
+      {
+        slug: "claude-sonnet-4-6",
+        name: "Claude Sonnet 4.6",
+        aliases: [],
+        isCustom: false,
+        funding: "included",
+        capabilities: { optionDescriptors: [] },
+      },
+    ],
+    slashCommands: [],
+    skills: [],
+    supportedRuntimeModes: ["full-access", "approval-required"],
+    usageLimits: {
+      checkedAt: options.checkedAt,
+      accountReadAt: options.checkedAt,
+      usageAllowed: true,
+      windows: [
+        ...(options.sessionPercent === undefined
+          ? []
+          : [
+              {
+                id: "five_hour",
+                kind: "session" as const,
+                label: "5h",
+                usedPercent: options.sessionPercent,
+                resetsAt: "2026-11-10T15:00:00.000Z",
+                windowDurationMins: 300,
+              },
+            ]),
+        ...(options.weeklyPercent === undefined
+          ? []
+          : [
+              {
+                id: "seven_day",
+                kind: "weekly" as const,
+                label: "Weekly",
+                usedPercent: options.weeklyPercent,
+                resetsAt: "2026-11-16T12:00:00.000Z",
+                windowDurationMins: 10_080,
+              },
+            ]),
+      ],
+    },
+  }) as unknown as ServerProvider;
+
 const activeThreadRecords = (threadId: ThreadId, nowIso: string) => ({
   thread: {
     id: threadId,
@@ -283,9 +363,11 @@ const makeHarness = (options?: {
   readonly memory?: Ref.Ref<MemoryShortage | null>;
   readonly providers?: Ref.Ref<ReadonlyArray<ServerProvider>>;
   readonly activeThreads?: Ref.Ref<ReadonlySet<ThreadId>>;
+  readonly boundThreads?: Ref.Ref<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>>;
   readonly checkResult?: Ref.Ref<ScheduledTaskRunCheck>;
   readonly repoAdmission?: Layer.Layer<RepoConcurrencyAdmission.RepoConcurrencyAdmission>;
   readonly peerCheck?: Layer.Layer<SharedTaskPeerCheck.SharedTaskPeerCheck>;
+  readonly promptFiles?: Layer.Layer<PromptFileReader.PromptFileReader>;
   readonly withAutoQuota?: boolean;
 }) =>
   Effect.gen(function* () {
@@ -297,9 +379,26 @@ const makeHarness = (options?: {
       ]));
     const activeThreadsRef =
       options?.activeThreads ?? (yield* Ref.make<ReadonlySet<ThreadId>>(new Set()));
+    const boundThreadsRef =
+      options?.boundThreads ??
+      (yield* Ref.make<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>>(new Map()));
     const checkResultRef = options?.checkResult ?? (yield* Ref.make(FOUND_WORK));
     const launchedRef = yield* Ref.make<
-      Array<{ readonly title: string; readonly threadId: ThreadId; readonly worktree: boolean }>
+      Array<{
+        readonly title: string;
+        readonly threadId: ThreadId;
+        readonly worktree: boolean;
+        readonly instanceId: ProviderInstanceId;
+        readonly model: string;
+        readonly allowUsageReserve: boolean | undefined;
+      }>
+    >([]);
+    const sentRef = yield* Ref.make<
+      Array<{
+        readonly threadId: ThreadId;
+        readonly allowUsageReserve: boolean | undefined;
+        readonly scheduledContinuation: ThreadManagementService.ThreadManagementSendInput["scheduledContinuation"];
+      }>
     >([]);
     const checkCallsRef = yield* Ref.make<
       Array<{ readonly command: string; readonly cwd: string }>
@@ -342,6 +441,9 @@ const makeHarness = (options?: {
               title: input.title,
               threadId,
               worktree: input.workspaceStrategy.type === "worktree",
+              instanceId: input.modelSelection.instanceId,
+              model: input.modelSelection.model,
+              allowUsageReserve: input.initialMessage?.allowUsageReserve,
             },
           ]);
           return { threadId } as never;
@@ -349,6 +451,8 @@ const makeHarness = (options?: {
     });
 
     const threadManagementLayer = Layer.mock(ThreadManagementService.ThreadManagementService)({
+      getThreadShell: (threadId) =>
+        Effect.map(Ref.get(boundThreadsRef), (map) => map.get(threadId) ?? null),
       getThreadRecords: (threadId) =>
         Effect.gen(function* () {
           const nowIso = DateTime.formatIso(yield* DateTime.now);
@@ -357,6 +461,15 @@ const makeHarness = (options?: {
             active ? activeThreadRecords(threadId, nowIso) : idleThreadRecords(threadId, nowIso)
           ) as never;
         }),
+      sendToThread: (input) =>
+        Ref.update(sentRef, (items) => [
+          ...items,
+          {
+            threadId: input.threadId,
+            allowUsageReserve: input.allowUsageReserve,
+            scheduledContinuation: input.scheduledContinuation,
+          },
+        ]).pipe(Effect.as({} as never)),
       dispatch: () => Effect.void as never,
     });
 
@@ -389,6 +502,7 @@ const makeHarness = (options?: {
       providerInstances: {
         [CODEX_A]: { driver: ProviderDriverKind.make("codex"), enabled: true },
         [CODEX_B]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+        [CLAUDE_A]: { driver: ProviderDriverKind.make("claudeAgent"), enabled: true },
       },
     });
 
@@ -404,7 +518,12 @@ const makeHarness = (options?: {
         isScratchProject: () => Effect.succeed(false),
       }),
       threadManagementLayer,
-      layerSharedTaskDependencies(projects, options?.peerCheck, runConditionLayer),
+      layerSharedTaskDependencies(
+        projects,
+        options?.peerCheck,
+        runConditionLayer,
+        options?.promptFiles,
+      ),
       Layer.mock(SecretRequests.SecretRequests)({}),
       providerRegistryLayer,
       instanceRegistryLayer,
@@ -435,8 +554,10 @@ const makeHarness = (options?: {
       memoryRef,
       providersRef,
       activeThreadsRef,
+      boundThreadsRef,
       checkResultRef,
       launchedRef,
+      sentRef,
       checkCallsRef,
     };
   });
@@ -889,9 +1010,9 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
           totalMemoryBytes: 16 * GIB,
         };
 
-        const buildRealRepoAdmission = (localLimit: number) => {
+        const buildRealRepoAdmission = () => {
           const fourActiveThreads: ReadonlyArray<OrchestrationV2AppThread> = Array.from(
-            { length: Math.max(localLimit, 4) },
+            { length: 4 },
             (_, i) =>
               ({
                 id: ThreadId.make(`occupied-thread-${i}`),
@@ -1007,12 +1128,12 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
               read: () => Effect.succeed(null),
             }),
           );
-          return RepoConcurrencyAdmission.layerLive({ limit: localLimit }).pipe(
+          return RepoConcurrencyAdmission.layerLive({ limit: 4 }).pipe(
             Layer.provide(repoDeps),
             Layer.provide(
               ConfigProvider.layer(
                 ConfigProvider.fromEnv({
-                  env: { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: String(localLimit) },
+                  env: { T3CODE_MACHINE_IMPLEMENTATION_SLOTS: "4" },
                 }),
               ),
             ),
@@ -1025,7 +1146,7 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
           memory: memoryRef,
           providers: providersRef,
           activeThreads: activeThreadsRef,
-          repoAdmission: buildRealRepoAdmission(4),
+          repoAdmission: buildRealRepoAdmission(),
         });
         yield* Effect.gen(function* () {
           const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -1094,14 +1215,33 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
             }),
             ScheduledTaskService.CHANGED_IN_APP,
           );
+          const { task: passiveExempt } = yield* service.upsert(
+            yield* makeTaskInput("Passive exempt research", {
+              schedule: { type: "once", runAt: "2026-11-10T12:01:00.000Z" },
+              capExemption: "incident",
+              intent: "research",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const { task: planExempt } = yield* service.upsert(
+            yield* makeTaskInput("Plan exempt diagnosis", {
+              schedule: { type: "once", runAt: "2026-11-10T12:01:00.000Z" },
+              capExemption: "incident",
+              interactionMode: "plan",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
           const busyTick = yield* Effect.forkChild(
             Effect.all([
               finishedRuns(service, secondMasquerade.id, 1),
               finishedRuns(service, secondRepair.id, 1),
+              finishedRuns(service, passiveExempt.id, 1),
+              finishedRuns(service, planExempt.id, 1),
             ]),
           );
           yield* TestClock.adjust("35 seconds");
-          const [secondMasqueradeRuns, secondRepairRuns] = yield* Fiber.join(busyTick);
+          const [secondMasqueradeRuns, secondRepairRuns, passiveExemptRuns, planExemptRuns] =
+            yield* Fiber.join(busyTick);
           expect(secondMasqueradeRuns[0]).toMatchObject({
             outcome: "skipped",
             skipReason: "machine_full",
@@ -1110,6 +1250,9 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
             outcome: "skipped",
             skipReason: "machine_full",
           });
+          // Passive and plan-mode exempt tasks take zero implementation seats and never hit machine_full.
+          expect(passiveExemptRuns[0]).toMatchObject({ outcome: "succeeded" });
+          expect(planExemptRuns[0]).toMatchObject({ outcome: "succeeded" });
 
           // Part 3: Unsafe/exhausted hard floors (memory below floor, 0% usage) are NEVER overridden.
           yield* Ref.set(activeThreadsRef, new Set());
@@ -1512,39 +1655,151 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
           },
           missed: {
             repairPath: "run_scheduled_task_now (runNow) recovers a missed occurrence directly",
-            verify: verifyManualRecovery("missed"),
+            verify: verifyFixedTimeSkipRecovery("missed"),
           },
           next_run_sooner: {
             repairPath:
               "run_scheduled_task_now (runNow) runs immediately without waiting for the next slot",
-            verify: verifyManualRecovery("next_run_sooner"),
+            verify: verifyFixedTimeSkipRecovery("next_run_sooner"),
           },
           ran_elsewhere: {
             repairPath: "run_scheduled_task_now (runNow) runs locally on demand",
-            verify: verifyManualRecovery("ran_elsewhere"),
+            verify: verifyOneMachineSkipRecovery("ran_elsewhere"),
           },
           unconfirmed: {
             repairPath: "run_scheduled_task_now (runNow) runs locally without peer confirmation",
-            verify: verifyManualRecovery("unconfirmed"),
+            verify: verifyOneMachineSkipRecovery("unconfirmed"),
           },
           other_version: {
             repairPath: "run_scheduled_task_now (runNow) runs locally across protocol skew",
-            verify: verifyManualRecovery("other_version"),
+            verify: verifyOneMachineSkipRecovery("other_version"),
           },
         };
 
-        function verifyManualRecovery(label: SkipReason) {
+        function verifyFixedTimeSkipRecovery(reason: "missed" | "next_run_sooner") {
+          return Effect.gen(function* () {
+            const atLocal = (day: number, hour: number, minute = 0) =>
+              DateTime.toEpochMillis(
+                DateTime.toUtc(
+                  DateTime.makeZonedUnsafe(
+                    { year: 2026, month: 7, day, hour, minute, second: 0, millisecond: 0 },
+                    { timeZone: DateTime.zoneMakeLocal(), adjustForTimeZone: true },
+                  ),
+                ),
+              );
+            yield* TestClock.setTime(atLocal(1, 6, 0));
+            const harness = yield* makeHarness();
+            const task = yield* Effect.gen(function* () {
+              const service = yield* ScheduledTaskService.ScheduledTaskService;
+              return (yield* service.upsert(
+                yield* makeTaskInput(`FixedTime-${reason}`, {
+                  schedule: { type: "fixed_time", timeOfDay: "07:00" },
+                  catchUpMissedRun: reason === "next_run_sooner",
+                }),
+                ScheduledTaskService.CHANGED_IN_APP,
+              )).task;
+            }).pipe(Effect.provide(harness.layer));
+
+            // Move the clock while the service is stopped (simulating app downtime across 07:00).
+            // At 21:00 (14h late, 10h until next 07:00): catchUp=false records `missed`,
+            // catchUp=true records `next_run_sooner`.
+            yield* TestClock.setTime(atLocal(1, 21, 0));
+            yield* Effect.gen(function* () {
+              const service = yield* ScheduledTaskService.ScheduledTaskService;
+              const skipped = yield* Effect.forkChild(finishedRuns(service, task.id, 1));
+              yield* TestClock.adjust("6 seconds");
+              const runs = yield* Fiber.join(skipped);
+              expect(runs[0]).toMatchObject({ outcome: "skipped", skipReason: reason });
+
+              const manual = yield* service.runNow({ id: task.id });
+              expect(manual.task.lastRunStatus).toBe("succeeded");
+            }).pipe(Effect.provide(harness.layer));
+          }).pipe(Effect.provide(SqlitePersistence.layerMemory), Effect.orDie);
+        }
+
+        function verifyOneMachineSkipRecovery(
+          reason: "ran_elsewhere" | "unconfirmed" | "other_version",
+        ) {
           return Effect.gen(function* () {
             yield* TestClock.setTime(Date.parse(BASE_TIME));
-            const harness = yield* makeHarness();
+            const otherPeer = EnvironmentId.make("environment-other");
+            const thirdPeer = EnvironmentId.make("environment-third");
+            const peerOrder =
+              reason === "unconfirmed"
+                ? [HERE_ENVIRONMENT_ID, otherPeer, thirdPeer]
+                : [HERE_ENVIRONMENT_ID, otherPeer];
+            const peerCheck = Layer.mock(SharedTaskPeerCheck.SharedTaskPeerCheck)({
+              linkedEnvironmentIds: Effect.succeed(
+                reason === "unconfirmed" ? [otherPeer, thirdPeer] : [otherPeer],
+              ),
+              linkStatus: Effect.succeed({ enabled: true, links: [] }),
+              check: () =>
+                Effect.succeed(
+                  reason === "ran_elsewhere"
+                    ? {
+                        ranOn: otherPeer,
+                        working: false,
+                        noWork: null,
+                        liveRunsElsewhere: [],
+                        unchecked: [],
+                        otherVersion: [],
+                      }
+                    : reason === "other_version"
+                      ? {
+                          ranOn: null,
+                          working: false,
+                          noWork: null,
+                          liveRunsElsewhere: [],
+                          unchecked: [],
+                          otherVersion: [otherPeer],
+                        }
+                      : {
+                          ranOn: null,
+                          working: false,
+                          noWork: null,
+                          liveRunsElsewhere: [],
+                          unchecked: [
+                            { environmentId: otherPeer, reason: "offline" as const },
+                            { environmentId: thirdPeer, reason: "offline" as const },
+                          ],
+                          otherVersion: [],
+                        },
+                ),
+              claim: () =>
+                Effect.succeed(
+                  reason === "unconfirmed"
+                    ? {
+                        answered: [],
+                        unchecked: [
+                          { environmentId: otherPeer, reason: "offline" as const },
+                          { environmentId: thirdPeer, reason: "offline" as const },
+                        ],
+                      }
+                    : { answered: [], unchecked: [] },
+                ),
+              unconfirmedWitnessSupport: () => Effect.succeed([]),
+            });
+            const harness = yield* makeHarness({ peerCheck });
             yield* Effect.gen(function* () {
               const service = yield* ScheduledTaskService.ScheduledTaskService;
               const { task } = yield* service.upsert(
-                yield* makeTaskInput(`Manual-${label}`, {
+                yield* makeTaskInput(`OneMachine-${reason}`, {
                   schedule: { type: "interval", everyMs: 600_000 },
+                  shared: {
+                    project: { type: "none" },
+                    runOn: "one",
+                    machineOrder: peerOrder,
+                    excludedEnvironmentIds: [],
+                  },
                 }),
                 ScheduledTaskService.CHANGED_IN_APP,
               );
+              const skipped = yield* Effect.forkChild(finishedRuns(service, task.id, 1));
+              yield* TestClock.adjust("10 minutes");
+              yield* TestClock.adjust("5 seconds");
+              const runs = yield* Fiber.join(skipped);
+              expect(runs[0]).toMatchObject({ outcome: "skipped", skipReason: reason });
+
               const manual = yield* service.runNow({ id: task.id });
               expect(manual.task.lastRunStatus).toBe("succeeded");
             }).pipe(Effect.provide(harness.layer));
@@ -1559,5 +1814,287 @@ describe("AB#14952 repair work under memory, usage, and seat limits", () => {
           yield* REPAIR_PATH_BY_SKIP_REASON[reason].verify;
         }
       }),
+  );
+
+  it.effect(
+    "threads allowUsageReserve through multi-account pinned, cross-provider fallback, Auto, and started bound-Auto scheduled routing",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        // codex-a is at 90% 5h usage (inside >=88% reserve, with earlier weekly reset) while codex-b is at 20%.
+        const providersRef = yield* Ref.make<ReadonlyArray<ServerProvider>>([
+          makeCodexProvider(CODEX_A, {
+            checkedAt: BASE_TIME,
+            sessionPercent: 90,
+            weeklyPercent: 20,
+            weeklyResetsAt: "2026-11-12T12:00:00.000Z",
+            usageAllowed: true,
+          }),
+          makeCodexProvider(CODEX_B, {
+            checkedAt: BASE_TIME,
+            sessionPercent: 20,
+            weeklyPercent: 20,
+            weeklyResetsAt: "2026-11-16T12:00:00.000Z",
+            usageAllowed: true,
+          }),
+          makeClaudeProvider(CLAUDE_A, {
+            checkedAt: BASE_TIME,
+            sessionPercent: 20,
+            weeklyPercent: 20,
+          }),
+        ]);
+        const boundAutoId = ThreadId.make("thread:bound-started-auto");
+        const boundPinnedId = ThreadId.make("thread:bound-started-pinned");
+        const boundThreadsRef = yield* Ref.make<ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>>(
+          new Map([
+            [
+              boundAutoId,
+              {
+                id: boundAutoId,
+                projectId: PROJECT_ID,
+                modelSelection: { instanceId: CODEX_A, model: "gpt-5.4", quotaAwareAuto: true },
+                autoRouteOwnerRunId: RunId.make("run:bound-auto-1"),
+                latestRunId: RunId.make("run:bound-auto-1"),
+                activeProviderThreadId: "provider-thread-auto",
+                providerInstanceId: CODEX_A,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                worktreePath: null,
+                archivedAt: null,
+                deletedAt: null,
+                tags: [],
+              } as unknown as OrchestrationV2ThreadShell,
+            ],
+            [
+              boundPinnedId,
+              {
+                id: boundPinnedId,
+                projectId: PROJECT_ID,
+                modelSelection: { instanceId: CODEX_A, model: "gpt-5.4" },
+                latestRunId: RunId.make("run:bound-pinned-1"),
+                activeProviderThreadId: "provider-thread-pinned",
+                providerInstanceId: CODEX_A,
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                worktreePath: null,
+                archivedAt: null,
+                deletedAt: null,
+                tags: [],
+              } as unknown as OrchestrationV2ThreadShell,
+            ],
+          ]),
+        );
+
+        const harness = yield* makeHarness({
+          providers: providersRef,
+          boundThreads: boundThreadsRef,
+          withAutoQuota: true,
+        });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const accountRouting = yield* AccountRouting.AccountRouting;
+          const quotaRouting = yield* AutoQuotaRoutingModule.AutoQuotaRouting;
+
+          // 1. Pinned multi-account: ordinary task pinned to codex-a (90%) fails over to codex-b (20%).
+          const { task: pinnedTask } = yield* service.upsert(
+            yield* makeTaskInput("Ordinary pinned multi-account", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          // 2. Auto multi-account: ordinary task launches with allowUsageReserve: false and selects codex-b.
+          const { task: autoTask } = yield* service.upsert(
+            yield* makeTaskInput("Ordinary Auto multi-account", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+              modelSelection: { instanceId: CODEX_A, model: "gpt-5.4", quotaAwareAuto: true },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          // 3. Bound started pinned thread: sends allowUsageReserve: false so continuation routes to codex-b.
+          const { task: boundPinnedTask } = yield* service.upsert(
+            yield* makeTaskInput("Ordinary bound pinned", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+              threadId: boundPinnedId,
+              threadMode: "continue",
+              workspaceStrategy: { type: "root" },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+
+          const tick1 = yield* Effect.forkChild(
+            Effect.all([
+              finishedRuns(service, pinnedTask.id, 1),
+              finishedRuns(service, autoTask.id, 1),
+              finishedRuns(service, boundPinnedTask.id, 1),
+            ]),
+          );
+          yield* TestClock.adjust("35 seconds");
+          const [pinnedRuns, autoRuns, boundPinnedRuns] = yield* Fiber.join(tick1);
+          expect(pinnedRuns[0]).toMatchObject({ outcome: "succeeded" });
+          expect(autoRuns[0]).toMatchObject({ outcome: "succeeded" });
+          expect(boundPinnedRuns[0]).toMatchObject({ outcome: "succeeded" });
+
+          const launches = yield* Ref.get(harness.launchedRef);
+          const pinnedLaunch = launches.find((l) => l.title === "Ordinary pinned multi-account");
+          expect(pinnedLaunch).toMatchObject({ instanceId: CODEX_B, allowUsageReserve: false });
+          const autoLaunch = launches.find((l) => l.title === "Ordinary Auto multi-account");
+          expect(autoLaunch?.allowUsageReserve).toBe(false);
+
+          // Real AutoQuotaRouting.select with workClass:"scheduled" and allowUsageReserve:false
+          // avoids codex-a (90% reserve, earlier weekly reset) and selects codex-b (20%).
+          const autoDecision = yield* quotaRouting.select({
+            requestId: CommandId.make("cmd:auto-reserve-select"),
+            requestedAtMs: Date.parse(BASE_TIME),
+            projectId: PROJECT_ID,
+            requesterThreadId: ThreadId.make("thread:auto-select"),
+            runtimeMode: "full-access",
+            background: true,
+            workClass: "scheduled",
+            allowUsageReserve: false,
+            accepts: () => true,
+          });
+          expect(autoDecision.selection.instanceId).toBe(CODEX_B);
+
+          // Real AccountRouting.route with the sent allowUsageReserve:false moves bound pinned off codex-a to codex-b.
+          const [sentBound] = yield* Ref.get(harness.sentRef);
+          expect(sentBound).toMatchObject({ threadId: boundPinnedId, allowUsageReserve: false });
+          const routedContinuation = yield* accountRouting.route({
+            selection: { instanceId: CODEX_A, model: "gpt-5.4" },
+            projectId: PROJECT_ID,
+            currentInstanceId: CODEX_A,
+            scheduled: true,
+            allowUsageReserve: sentBound!.allowUsageReserve,
+            scheduledContinuation: {
+              ...sentBound!.scheduledContinuation,
+              runtimeMode: "full-access",
+            },
+          });
+          expect(routedContinuation.instanceId).toBe(CODEX_B);
+
+          // 4. Cross-provider fallbackModelSelections when all Codex accounts are in reserve: moves to claude-a.
+          yield* Ref.set(providersRef, [
+            makeCodexProvider(CODEX_A, {
+              checkedAt: DateTime.formatIso(yield* DateTime.now),
+              sessionPercent: 90,
+              weeklyPercent: 20,
+              usageAllowed: true,
+            }),
+            makeClaudeProvider(CLAUDE_A, {
+              checkedAt: DateTime.formatIso(yield* DateTime.now),
+              sessionPercent: 20,
+              weeklyPercent: 20,
+            }),
+          ]);
+          const { task: crossFallbackTask } = yield* service.upsert(
+            yield* makeTaskInput("Ordinary cross-provider fallback", {
+              schedule: { type: "once", runAt: "2026-11-10T12:01:00.000Z" },
+              fallbackModelSelections: [{ instanceId: CLAUDE_A, model: "claude-sonnet-4-6" }],
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const tick2 = yield* Effect.forkChild(finishedRuns(service, crossFallbackTask.id, 1));
+          yield* TestClock.adjust("35 seconds");
+          expect((yield* Fiber.join(tick2))[0]).toMatchObject({ outcome: "succeeded" });
+          const crossLaunch = (yield* Ref.get(harness.launchedRef)).find(
+            (l) => l.title === "Ordinary cross-provider fallback",
+          );
+          expect(crossLaunch).toMatchObject({ instanceId: CLAUDE_A, allowUsageReserve: false });
+
+          // 5. Started bound Auto thread on a single account in reserve: ordinary scheduled task is held back.
+          yield* Ref.set(providersRef, [
+            makeCodexProvider(CODEX_A, {
+              checkedAt: DateTime.formatIso(yield* DateTime.now),
+              sessionPercent: 90,
+              weeklyPercent: 20,
+              usageAllowed: true,
+            }),
+          ]);
+          const { task: boundAutoTask } = yield* service.upsert(
+            yield* makeTaskInput("Ordinary bound started Auto", {
+              schedule: { type: "once", runAt: "2026-11-10T12:01:40.000Z" },
+              threadId: boundAutoId,
+              threadMode: "continue",
+              workspaceStrategy: { type: "root" },
+              modelSelection: { instanceId: CODEX_A, model: "gpt-5.4", quotaAwareAuto: true },
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const tick3 = yield* Effect.forkChild(finishedRuns(service, boundAutoTask.id, 1));
+          yield* TestClock.adjust("40 seconds");
+          expect((yield* Fiber.join(tick3))[0]).toMatchObject({
+            outcome: "skipped",
+            skipReason: "usage_limited",
+          });
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+  );
+
+  it.effect(
+    "serializes concurrent promptFile repair launches under memory reserve so at most one starts at a time",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(BASE_TIME));
+        const memoryRef = yield* Ref.make<MemoryShortage | null>(MEMORY_BELOW_RESERVE_ABOVE_FLOOR);
+        const gateReadsRef = yield* Ref.make(false);
+        const firstReadStarted = yield* Deferred.make<string>();
+        const releaseFirstRead = yield* Deferred.make<void>();
+        const readCalls = yield* Ref.make<ReadonlyArray<string>>([]);
+        const promptFiles = Layer.mock(PromptFileReader.PromptFileReader)({
+          read: ({ path }) =>
+            Effect.gen(function* () {
+              if (yield* Ref.get(gateReadsRef)) {
+                const count = yield* Ref.modify(readCalls, (list) => {
+                  const next = [...list, path];
+                  return [next.length, next] as const;
+                });
+                if (count === 1) {
+                  yield* Deferred.succeed(firstReadStarted, path);
+                  yield* Deferred.await(releaseFirstRead);
+                }
+              }
+              return { text: `Prompt from ${path}`, ref: "HEAD", commit: "a".repeat(40) };
+            }),
+        });
+        const harness = yield* makeHarness({ memory: memoryRef, promptFiles });
+
+        yield* Effect.gen(function* () {
+          const service = yield* ScheduledTaskService.ScheduledTaskService;
+          const { task: repairA } = yield* service.upsert(
+            yield* makeTaskInput("PromptFile Repair A", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+              capExemption: "incident",
+              promptFile: "automations/repair-a.md",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          const { task: repairB } = yield* service.upsert(
+            yield* makeTaskInput("PromptFile Repair B", {
+              schedule: { type: "once", runAt: "2026-11-10T12:00:30.000Z" },
+              capExemption: "broken_main",
+              promptFile: "automations/repair-b.md",
+            }),
+            ScheduledTaskService.CHANGED_IN_APP,
+          );
+          yield* Ref.set(gateReadsRef, true);
+
+          const bDone = yield* Effect.forkChild(finishedRuns(service, repairB.id, 1));
+          const aDone = yield* Effect.forkChild(finishedRuns(service, repairA.id, 1));
+          yield* TestClock.adjust("35 seconds");
+          // Whichever repair won the tie is mid-promptFile-fetch; the other on the same poll must
+          // be skipped with memory rather than forked concurrently.
+          const startedPath = yield* Deferred.await(firstReadStarted);
+          const [firstDone, secondDone] =
+            startedPath === "automations/repair-a.md" ? [aDone, bDone] : [bDone, aDone];
+          const secondRuns = yield* Fiber.join(secondDone);
+          expect(secondRuns[0]).toMatchObject({ outcome: "skipped", skipReason: "memory" });
+          expect(yield* Ref.get(readCalls)).toEqual([startedPath]);
+
+          yield* Deferred.succeed(releaseFirstRead, undefined);
+          const firstRuns = yield* Fiber.join(firstDone);
+          expect(firstRuns[0]).toMatchObject({ outcome: "succeeded" });
+          expect(yield* Ref.get(harness.launchedRef)).toHaveLength(1);
+        }).pipe(Effect.provide(harness.layer));
+      }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
   );
 });

@@ -1083,223 +1083,239 @@ const launchThread =
           modelSelection.quotaAwareAuto ? context.threads.previewQuotaRoute : undefined,
         );
       // Another machine's delegate_task child: judged by this machine's memory, which runs it.
-      if (!replaying && delegatedFrom !== undefined)
-        yield* OrchestrationMcp.requireMemoryForDelegation(
-          yield* MemoryAdmission.MemoryAdmission,
-          input.capExemption,
-        );
-      const nonImplementationDelegatedRole =
-        delegatedFrom !== undefined && isNonImplementationDelegatedRole(input.delegatedRole)
-          ? delegatedRoleTag(input.delegatedRole)
-          : undefined;
-      const passiveIntent = passiveIntentOf(input.intent);
-      const tags = [
-        ...new Set(
-          [nonImplementationDelegatedRole, passiveIntent].filter((tag) => tag !== undefined),
-        ),
-      ];
-      const needsRepoSlot =
-        !replaying && input.scratch !== true && interactionMode !== "plan" && tags.length === 0;
-      const performLaunch = Effect.fn("mcp.performThreadLaunch")(function* (
-        repoCapBypass: RepoCapBypass | undefined,
-        holdForRepoCap = false,
-      ) {
-        let startedRuntimeMode = launchRuntimeMode;
-        if (!replaying) {
-          const providers = modelSelection.quotaAwareAuto
-            ? []
-            : yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
-          if (input.modelSelection === undefined) {
-            const cwd =
-              workspaceStrategy?.type === "existing_worktree"
-                ? workspaceStrategy.worktreePath
-                : project?.workspaceRoot;
-            yield* refuseAgentModePick({
-              callerRuntimeMode: context.limits.runtimeMode,
-              picked: modelSelection.options,
-              descriptors: providerOptionDescriptors(
-                OrchestrationMcp.withWorkspaceModels(providers, cwd).find(
-                  (candidate) => candidate.instanceId === modelSelection.instanceId,
+      const repairMemoryClaim =
+        !replaying && delegatedFrom !== undefined
+          ? yield* OrchestrationMcp.requireMemoryForDelegation(
+              yield* MemoryAdmission.MemoryAdmission,
+              input.capExemption,
+              (id) =>
+                OrchestrationMcp.isActiveRepairThread(
+                  context.threads.getThreadShell,
+                  ThreadId.make(id),
                 ),
-              ),
-              held:
-                caller?.modelSelection.instanceId === modelSelection.instanceId
-                  ? caller.modelSelection.options
-                  : undefined,
+            )
+          : null;
+      return yield* Effect.gen(function* () {
+        const nonImplementationDelegatedRole =
+          delegatedFrom !== undefined && isNonImplementationDelegatedRole(input.delegatedRole)
+            ? delegatedRoleTag(input.delegatedRole)
+            : undefined;
+        const passiveIntent = passiveIntentOf(input.intent);
+        const tags = [
+          ...new Set(
+            [nonImplementationDelegatedRole, passiveIntent].filter((tag) => tag !== undefined),
+          ),
+        ];
+        const needsRepoSlot =
+          !replaying && input.scratch !== true && interactionMode !== "plan" && tags.length === 0;
+        const performLaunch = Effect.fn("mcp.performThreadLaunch")(function* (
+          repoCapBypass: RepoCapBypass | undefined,
+          holdForRepoCap = false,
+        ) {
+          let startedRuntimeMode = launchRuntimeMode;
+          if (!replaying) {
+            const providers = modelSelection.quotaAwareAuto
+              ? []
+              : yield* (yield* ProviderRegistry.ProviderRegistry).getProviders;
+            if (input.modelSelection === undefined) {
+              const cwd =
+                workspaceStrategy?.type === "existing_worktree"
+                  ? workspaceStrategy.worktreePath
+                  : project?.workspaceRoot;
+              yield* refuseAgentModePick({
+                callerRuntimeMode: context.limits.runtimeMode,
+                picked: modelSelection.options,
+                descriptors: providerOptionDescriptors(
+                  OrchestrationMcp.withWorkspaceModels(providers, cwd).find(
+                    (candidate) => candidate.instanceId === modelSelection.instanceId,
+                  ),
+                ),
+                held:
+                  caller?.modelSelection.instanceId === modelSelection.instanceId
+                    ? caller.modelSelection.options
+                    : undefined,
+              });
+            }
+            startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
+              modelSelection,
+              supportedRuntimeModes: providers.find(
+                (provider) => provider.instanceId === modelSelection.instanceId,
+              )?.supportedRuntimeModes,
             });
           }
-          startedRuntimeMode = yield* resolveRuntimeMode(startedRuntimeMode, input.runtimeMode, {
-            modelSelection,
-            supportedRuntimeModes: providers.find(
-              (provider) => provider.instanceId === modelSelection.instanceId,
-            )?.supportedRuntimeModes,
-          });
-        }
-        // A new thread owns no attachments yet, even on a replay: a replay claims again and
-        // keeps the copies its first launch accepted.
-        return yield* withResolvedAttachments(
-          { requested: attachments, owned: [], context },
-          (attachments) =>
-            ThreadMessageIntake.launchThread({
-              commandId,
-              threadId,
-              projectId,
-              title: input.title,
-              ...(input.generateTitle === undefined ? {} : { generateTitle: input.generateTitle }),
-              ...(input.generateTitle === true ? {} : { titleRenamed: true }),
-              modelSelection,
-              runtimeMode: startedRuntimeMode,
-              interactionMode,
-              workspaceStrategy: strategy ?? { type: "root" },
-              ...(input.message === undefined && attachments.length === 0
-                ? {}
-                : {
-                    initialMessage: {
-                      messageId,
-                      ...(caller === undefined
-                        ? {
-                            demandId: McpInvocationContext.demandWithoutCaller(
-                              scope,
-                              "thread-launch",
-                              threadId,
-                              messageId,
-                            ),
-                          }
-                        : { senderThreadId: caller.id }),
-                      text:
-                        claim === undefined
-                          ? (input.message ?? "")
-                          : `${input.message ?? ""}\n\n${IncidentFixes.incidentWorkerInstructions(claim)}`,
-                      attachments,
-                      ...(input.outputSchema === undefined
-                        ? {}
-                        : { outputSchema: input.outputSchema }),
-                      ...(holdForRepoCap ? { holdForRepoCap: true as const } : {}),
-                    },
-                  }),
-              createdBy: "agent",
-              creationSource: "mcp",
-              ...(linkOrigin === undefined ? {} : { linkOrigin }),
-              ...(delegatedFrom === undefined
-                ? {}
-                : {
-                    delegatedFrom:
-                      input.reviewHead === undefined
-                        ? delegatedFrom
-                        : { ...delegatedFrom, reviewHead: input.reviewHead },
-                  }),
-              ...(caller === undefined || delegatedFrom !== undefined
-                ? {}
-                : { launchedFrom: { threadId: caller.id } }),
-              ...(caller !== undefined ||
-              linkOrigin === undefined ||
-              input.workflowRun === undefined
-                ? {}
-                : { workflowRun: input.workflowRun }),
-              ...(tags.length === 0 ? {} : { tags }),
-              ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
-              ...threadWork(input, caller),
-              ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
-            }).pipe(
-              Effect.mapError((error) => {
-                if (error._tag === "AttachmentClaimError") {
-                  return new OrchestratorMcpFailure({
-                    code: "orchestration_error",
-                    message: error.message,
-                  });
-                }
-                if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
-                  return new OrchestratorMcpFailure({
-                    code: "invalid_request",
-                    message: error.message,
-                  });
-                }
-                if (error._tag === "ThreadLaunchError" && isAutoRouteUnavailable(error.cause)) {
-                  return new OrchestratorMcpFailure({
-                    code: "auto_mode_unavailable",
-                    message: error.cause.detail,
-                  });
-                }
-                // The administrator's ceiling refuses the mode; say so rather than "unavailable".
-                if (error._tag === "ThreadLaunchError" && isAboveCeilingError(error.cause)) {
-                  return new OrchestratorMcpFailure({
-                    code: "invalid_request",
-                    message: error.cause.message,
-                  });
-                }
-                return unavailable();
-              }),
-            ),
-        );
-      });
-      // Linked machines can place refused work elsewhere. A launch without a message has no run to hold.
-      const holdsAtCap =
-        !(caller === undefined && linkOrigin !== undefined) &&
-        (input.message !== undefined || attachments.length > 0);
-      let queuedReason: string | undefined;
-      const result = !needsRepoSlot
-        ? yield* performLaunch(undefined)
-        : input.capExemption !== undefined
-          ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
-              admission: yield* Effect.serviceOption(
-                RepoConcurrencyAdmission.RepoConcurrencyAdmission,
-              ),
-              projectId,
-              exempt: true,
-              ...(caller === undefined ? {} : { requesterThreadId: caller.id }),
-              ...priorityFields,
-              use: () => performLaunch(input.capExemption),
-            })
-          : yield* withRepoSlotOrUserRequest({
-              admission: yield* Effect.serviceOption(
-                RepoConcurrencyAdmission.RepoConcurrencyAdmission,
-              ),
-              projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
-              projectId,
-              ...(strategy?.type === "worktree" ? { createsWorktree: true } : {}),
-              ...(workspaceStrategy?.type === "existing_worktree"
-                ? { checkoutPath: workspaceStrategy.worktreePath }
-                : {}),
-              ...priorityFields,
-              caller,
-              runId: caller?.activeRunId ?? null,
-              use: (bypass) => performLaunch(bypass),
-              ...(holdsAtCap
-                ? {
-                    hold: (reason: string) => {
-                      queuedReason = reason;
-                      return performLaunch(undefined, true);
-                    },
+          // A new thread owns no attachments yet, even on a replay: a replay claims again and
+          // keeps the copies its first launch accepted.
+          return yield* withResolvedAttachments(
+            { requested: attachments, owned: [], context },
+            (attachments) =>
+              ThreadMessageIntake.launchThread({
+                commandId,
+                threadId,
+                projectId,
+                title: input.title,
+                ...(input.generateTitle === undefined
+                  ? {}
+                  : { generateTitle: input.generateTitle }),
+                ...(input.generateTitle === true ? {} : { titleRenamed: true }),
+                modelSelection,
+                runtimeMode: startedRuntimeMode,
+                interactionMode,
+                workspaceStrategy: strategy ?? { type: "root" },
+                ...(input.message === undefined && attachments.length === 0
+                  ? {}
+                  : {
+                      initialMessage: {
+                        messageId,
+                        ...(caller === undefined
+                          ? {
+                              demandId: McpInvocationContext.demandWithoutCaller(
+                                scope,
+                                "thread-launch",
+                                threadId,
+                                messageId,
+                              ),
+                            }
+                          : { senderThreadId: caller.id }),
+                        text:
+                          claim === undefined
+                            ? (input.message ?? "")
+                            : `${input.message ?? ""}\n\n${IncidentFixes.incidentWorkerInstructions(claim)}`,
+                        attachments,
+                        ...(input.outputSchema === undefined
+                          ? {}
+                          : { outputSchema: input.outputSchema }),
+                        ...(holdForRepoCap ? { holdForRepoCap: true as const } : {}),
+                      },
+                    }),
+                createdBy: "agent",
+                creationSource: "mcp",
+                ...(linkOrigin === undefined ? {} : { linkOrigin }),
+                ...(delegatedFrom === undefined
+                  ? {}
+                  : {
+                      delegatedFrom:
+                        input.reviewHead === undefined
+                          ? delegatedFrom
+                          : { ...delegatedFrom, reviewHead: input.reviewHead },
+                    }),
+                ...(caller === undefined || delegatedFrom !== undefined
+                  ? {}
+                  : { launchedFrom: { threadId: caller.id } }),
+                ...(caller !== undefined ||
+                linkOrigin === undefined ||
+                input.workflowRun === undefined
+                  ? {}
+                  : { workflowRun: input.workflowRun }),
+                ...(tags.length === 0 ? {} : { tags }),
+                ...(repoCapBypass === undefined ? {} : { repoCapBypass }),
+                ...threadWork(input, caller),
+                ...(input.scopeKey === undefined ? {} : { scopeKey: input.scopeKey }),
+              }).pipe(
+                Effect.mapError((error) => {
+                  if (error._tag === "AttachmentClaimError") {
+                    return new OrchestratorMcpFailure({
+                      code: "orchestration_error",
+                      message: error.message,
+                    });
                   }
-                : {}),
-            });
-      const thread = result.projection.thread;
-      // A concurrent request can accept the key after the shell lookup.
-      if (claim !== undefined || input.clientRequestId !== undefined)
-        yield* checkKeyedLaunchTarget(context, limits, projectId, thread);
-      const run = result.projection.runs.find((run) => run.userMessageId === messageId);
-      if (caller !== undefined && thread.launchedFrom?.threadId === caller.id)
-        yield* recordLaunchedThread(context, caller, {
-          commandId,
-          targetThreadId: thread.id,
-          targetProjectId: thread.projectId,
-          targetRunId: run?.id ?? null,
+                  if (error._tag === "ThreadManagementProviderInstanceDisabledError") {
+                    return new OrchestratorMcpFailure({
+                      code: "invalid_request",
+                      message: error.message,
+                    });
+                  }
+                  if (error._tag === "ThreadLaunchError" && isAutoRouteUnavailable(error.cause)) {
+                    return new OrchestratorMcpFailure({
+                      code: "auto_mode_unavailable",
+                      message: error.cause.detail,
+                    });
+                  }
+                  // The administrator's ceiling refuses the mode; say so rather than "unavailable".
+                  if (error._tag === "ThreadLaunchError" && isAboveCeilingError(error.cause)) {
+                    return new OrchestratorMcpFailure({
+                      code: "invalid_request",
+                      message: error.cause.message,
+                    });
+                  }
+                  return unavailable();
+                }),
+              ),
+          );
         });
-      return {
-        threadId: thread.id,
-        link: McpInvocationContext.threadLinkFor(scope, thread.id, thread.title),
-        projectId: thread.projectId,
-        modelSelection: run?.modelSelection ?? thread.modelSelection,
-        runId: run?.id ?? null,
-        status: run?.status ?? null,
-        ...(run?.status === "queued" && run.queueHeldByRepoCap === true
-          ? { queuedReason: queuedReason ?? RepoConcurrencyAdmission.REPO_CAP_HELD_START_REASON }
-          : {}),
-        ...(claim === undefined ? {} : { fencingRevision: claim.fencingRevision }),
-        ...(claim?.revertAuthorized === undefined
-          ? {}
-          : { revertAuthorized: claim.revertAuthorized }),
-      };
+        // Linked machines can place refused work elsewhere. A launch without a message has no run to hold.
+        const holdsAtCap =
+          !(caller === undefined && linkOrigin !== undefined) &&
+          (input.message !== undefined || attachments.length > 0);
+        let queuedReason: string | undefined;
+        const result = !needsRepoSlot
+          ? yield* performLaunch(undefined)
+          : input.capExemption !== undefined
+            ? yield* RepoConcurrencyAdmission.withRepoConcurrencySlot({
+                admission: yield* Effect.serviceOption(
+                  RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+                ),
+                projectId,
+                exempt: true,
+                ...(caller === undefined ? {} : { requesterThreadId: caller.id }),
+                ...priorityFields,
+                use: () => performLaunch(input.capExemption),
+              })
+            : yield* withRepoSlotOrUserRequest({
+                admission: yield* Effect.serviceOption(
+                  RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+                ),
+                projections: yield* Effect.serviceOption(ProjectionStore.ProjectionStoreV2),
+                projectId,
+                ...(strategy?.type === "worktree" ? { createsWorktree: true } : {}),
+                ...(workspaceStrategy?.type === "existing_worktree"
+                  ? { checkoutPath: workspaceStrategy.worktreePath }
+                  : {}),
+                ...priorityFields,
+                caller,
+                runId: caller?.activeRunId ?? null,
+                use: (bypass) => performLaunch(bypass),
+                ...(holdsAtCap
+                  ? {
+                      hold: (reason: string) => {
+                        queuedReason = reason;
+                        return performLaunch(undefined, true);
+                      },
+                    }
+                  : {}),
+              });
+        const thread = result.projection.thread;
+        if (repairMemoryClaim?.admitted) {
+          yield* repairMemoryClaim.bind(thread.id);
+        }
+        // A concurrent request can accept the key after the shell lookup.
+        if (claim !== undefined || input.clientRequestId !== undefined)
+          yield* checkKeyedLaunchTarget(context, limits, projectId, thread);
+        const run = result.projection.runs.find((run) => run.userMessageId === messageId);
+        if (caller !== undefined && thread.launchedFrom?.threadId === caller.id)
+          yield* recordLaunchedThread(context, caller, {
+            commandId,
+            targetThreadId: thread.id,
+            targetProjectId: thread.projectId,
+            targetRunId: run?.id ?? null,
+          });
+        return {
+          threadId: thread.id,
+          link: McpInvocationContext.threadLinkFor(scope, thread.id, thread.title),
+          projectId: thread.projectId,
+          modelSelection: run?.modelSelection ?? thread.modelSelection,
+          runId: run?.id ?? null,
+          status: run?.status ?? null,
+          ...(run?.status === "queued" && run.queueHeldByRepoCap === true
+            ? { queuedReason: queuedReason ?? RepoConcurrencyAdmission.REPO_CAP_HELD_START_REASON }
+            : {}),
+          ...(claim === undefined ? {} : { fencingRevision: claim.fencingRevision }),
+          ...(claim?.revertAuthorized === undefined
+            ? {}
+            : { revertAuthorized: claim.revertAuthorized }),
+        };
+      }).pipe(
+        Effect.ensuring(repairMemoryClaim?.admitted ? repairMemoryClaim.release : Effect.void),
+      );
     });
     return Effect.gen(function* () {
       const scope = yield* McpInvocationContext.McpInvocationContext;

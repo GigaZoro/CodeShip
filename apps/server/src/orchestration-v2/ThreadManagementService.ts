@@ -269,6 +269,7 @@ export interface ThreadManagementSendInput {
   readonly messageId: MessageId;
   readonly scheduledTaskId?: ScheduledTaskId;
   readonly scheduledContinuation?: DispatchCommand["scheduledContinuation"];
+  readonly allowUsageReserve?: boolean;
   readonly senderThreadId?: ThreadId;
   readonly linkedSender?: OrchestrationV2LinkedSender;
   readonly text: string;
@@ -1407,6 +1408,9 @@ const make = Effect.gen(function* () {
           : binding || command.delegatedFrom !== undefined
             ? "delegated"
             : "interactive",
+        ...(message.allowUsageReserve === undefined
+          ? {}
+          : { allowUsageReserve: message.allowUsageReserve }),
         ...autoProfileRequirements(selection, command.runtimeMode),
       };
       const autoRoute = yield* selectAutoRoute(destination, command.threadId, selection);
@@ -1442,6 +1446,9 @@ const make = Effect.gen(function* () {
       selection: command.modelSelection,
       projectId: command.projectId,
       scheduled,
+      ...(message.allowUsageReserve === undefined
+        ? {}
+        : { allowUsageReserve: message.allowUsageReserve }),
       discoverMcpSignIns: false,
       requesterThreadId: command.threadId,
     });
@@ -1460,6 +1467,9 @@ const make = Effect.gen(function* () {
       projectId: command.projectId,
       currentInstanceId: null,
       scheduled,
+      ...(message.allowUsageReserve === undefined
+        ? {}
+        : { allowUsageReserve: message.allowUsageReserve }),
       requesterThreadId: command.threadId,
     });
     return routed === command.modelSelection ? command : { ...command, modelSelection: routed };
@@ -1614,6 +1624,7 @@ const make = Effect.gen(function* () {
       readonly projectId?: ProjectId | undefined;
       readonly scheduled: boolean;
       readonly background: boolean;
+      readonly allowUsageReserve?: boolean | undefined;
       readonly routingConstraints?: AutoRoutingConstraints | undefined;
     }) {
       const thread = yield* orchestrator.getThreadShell(input.threadId);
@@ -1685,6 +1696,9 @@ const make = Effect.gen(function* () {
           : binding || input.newThread
             ? "delegated"
             : "interactive",
+        ...(input.allowUsageReserve === undefined
+          ? {}
+          : { allowUsageReserve: input.allowUsageReserve }),
         ...autoProfileRequirements(
           selection,
           runtimeMode,
@@ -1727,6 +1741,9 @@ const make = Effect.gen(function* () {
                   ...(cwd === null ? {} : { cwd }),
                   scheduled: input.scheduled,
                   background,
+                  ...(input.allowUsageReserve === undefined
+                    ? {}
+                    : { allowUsageReserve: input.allowUsageReserve }),
                   requesterThreadId: input.threadId,
                   ...(acceptsRecovery && { acceptsRecovery }),
                 })
@@ -1847,6 +1864,9 @@ const make = Effect.gen(function* () {
           projectId,
           scheduled: input.scheduled,
           ...(background && !input.scheduled ? { background: true } : {}),
+          ...(input.allowUsageReserve === undefined
+            ? {}
+            : { allowUsageReserve: input.allowUsageReserve }),
           discoverMcpSignIns: false,
           // The thread itself, or the parent a delegated task is for.
           requesterThreadId: input.threadId,
@@ -1919,6 +1939,9 @@ const make = Effect.gen(function* () {
           : {}),
         scheduled: input.scheduled,
         ...(background && !input.scheduled ? { background: true } : {}),
+        ...(input.allowUsageReserve === undefined
+          ? {}
+          : { allowUsageReserve: input.allowUsageReserve }),
         requesterThreadId: input.threadId,
         ...(command.type === "message.dispatch" && command.scheduledContinuation && !fresh
           ? { scheduledContinuation: { ...command.scheduledContinuation, runtimeMode } }
@@ -1950,6 +1973,9 @@ const make = Effect.gen(function* () {
             command.scheduledTaskId !== undefined ||
             command.demandSourceRunId !== undefined ||
             command.createdBy === "agent",
+          ...(command.allowUsageReserve === undefined
+            ? {}
+            : { allowUsageReserve: command.allowUsageReserve }),
           ...(command.routingConstraints === undefined
             ? {}
             : { routingConstraints: command.routingConstraints }),
@@ -2374,6 +2400,9 @@ const make = Effect.gen(function* () {
           ...(input.scheduledContinuation === undefined
             ? {}
             : { scheduledContinuation: input.scheduledContinuation }),
+          ...(input.allowUsageReserve === undefined
+            ? {}
+            : { allowUsageReserve: input.allowUsageReserve }),
           ...(input.demandId === undefined ? {} : { demandId: input.demandId }),
           ...(input.demandSourceRunId === undefined
             ? {}

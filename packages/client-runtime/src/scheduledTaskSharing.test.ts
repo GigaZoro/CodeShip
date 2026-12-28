@@ -194,6 +194,27 @@ describe("planSharedScheduledTaskSync", () => {
     ]);
   });
 
+  it("gates noModel: true shared copies on supportsNoModel and restores noModel at the same revision", () => {
+    const source = { ...shared("1"), noModel: true };
+    // Older peer lacking supportsNoModel never receives a noModel: true task (never falls open to LLM chat).
+    expect(planSharedScheduledTaskSync([snap(A, [source]), snap(B)])).toEqual([]);
+    // Capable peer receives noModel: true.
+    expect(
+      planSharedScheduledTaskSync([
+        { ...snap(A, [source]), supportsNoModel: true },
+        { ...snap(B), supportsNoModel: true },
+      ]),
+    ).toMatchObject([{ environmentId: B, input: { type: "upsert", task: { noModel: true } } }]);
+    // Same-revision completion restores noModel: true on an upgraded peer without erasing it on A.
+    const legacy = { ...source, noModel: false };
+    expect(
+      planSharedScheduledTaskSync([
+        { ...snap(B, [legacy]), supportsNoModel: true },
+        { ...snap(A, [source]), supportsNoModel: true },
+      ]),
+    ).toMatchObject([{ environmentId: B, input: { type: "upsert", task: { noModel: true } } }]);
+  });
+
   it.each([
     {
       name: "a source that lists optional fields sends them, including cleared values",
@@ -217,15 +238,13 @@ describe("planSharedScheduledTaskSync", () => {
       },
     },
     {
-      name: "a source with an active capExemption, noModel, and routingConstraints preserves them in the shared copy",
+      name: "a source with an active capExemption and routingConstraints preserves them in the shared copy",
       fields: {
         capExemption: "broken_main" as const,
-        noModel: true,
         routingConstraints: { minTier: "deep" as const, excludeVendorFamily: "anthropic" },
       },
       expected: {
         capExemption: "broken_main",
-        noModel: true,
         routingConstraints: { minTier: "deep", excludeVendorFamily: "anthropic" },
       },
     },

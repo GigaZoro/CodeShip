@@ -308,6 +308,8 @@ it.effect("keeps previously published tool inputs available", () =>
           description:
             "Post here, else new thread per run. Unset: true in own project, else false; updates keep it.",
         };
+      } else if (name === "t3_shared_scheduled_tasks") {
+        publishedSchema = withoutOptionalFields(inputSchema, ["supportsNoModel"]);
       } else if (name === "orchestrator_capabilities") {
         publishedSchema = withoutOptionalFields(inputSchema, ["view"]);
       } else if (name === "preview_evaluate") {

@@ -5067,6 +5067,67 @@ describe("OrchestratorMcpService provider resolution", () => {
     }).pipe(Effect.provide(MemoryAdmission.layerTest(memoryShortage))),
   );
 
+  it.effect(
+    "bounds remote repair delegations under memory reserve to one active at a time and blocks below hard floor",
+    () =>
+      Effect.gen(function* () {
+        const hardFloorShortage = {
+          kind: "available",
+          totalBytes: 8 * 1024 ** 3,
+          availableBytes: 256 * 1024 ** 2,
+          reserveBytes: 2 * 1024 ** 3,
+        } as const;
+        yield* Effect.gen(function* () {
+          const admission = yield* MemoryAdmission.MemoryAdmission;
+          const active = yield* Ref.make(true);
+          const isStillActive = () => Ref.get(active);
+          // First repair delegation passes between reserve and hard floor.
+          const claim1 = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            admission,
+            "incident",
+            isStillActive,
+          );
+          assert.isNotNull(claim1);
+          assert.isTrue(claim1!.admitted);
+          // Second concurrent repair delegation while first is starting is refused.
+          const refusedWhileStarting = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            admission,
+            "incident",
+            isStillActive,
+          ).pipe(Effect.flip);
+          assert.equal(refusedWhileStarting.code, "memory_short");
+          // Bound to an active thread: still refuses a second repair delegation.
+          yield* claim1!.bind("thread:repair-1");
+          const refusedWhileRunning = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            admission,
+            "broken_main",
+            isStillActive,
+          ).pipe(Effect.flip);
+          assert.equal(refusedWhileRunning.code, "memory_short");
+          // Once the first repair finishes, a subsequent repair delegation is admitted again.
+          yield* Ref.set(active, false);
+          const claim2 = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            admission,
+            "incident",
+            isStillActive,
+          );
+          assert.isNotNull(claim2);
+          assert.isTrue(claim2!.admitted);
+          yield* claim2!.release;
+        }).pipe(Effect.provide(MemoryAdmission.layerTest(memoryShortage)));
+
+        // Below the memory hard floor, even the first repair delegation is refused.
+        yield* Effect.gen(function* () {
+          const admission = yield* MemoryAdmission.MemoryAdmission;
+          const refused = yield* OrchestratorMcpService.requireMemoryForDelegation(
+            admission,
+            "incident",
+          ).pipe(Effect.flip);
+          assert.equal(refused.code, "memory_short");
+        }).pipe(Effect.provide(MemoryAdmission.layerTest(hardFloorShortage)));
+      }),
+  );
+
   it.effect.each([
     { name: "project-disabled", disabled: true },
     { name: "account exhausted", window: "5h" },
@@ -5735,6 +5796,7 @@ describe("OrchestratorMcpService provider resolution", () => {
     /** Completes when the first dispatch starts, before its delay. */
     readonly dispatchStarted?: Deferred.Deferred<void>;
     readonly childRuns?: ReadonlyArray<Record<string, unknown>>;
+    readonly activeChild?: Ref.Ref<boolean>;
     /** The orchestrator's refusal of a sent command, if it refuses one. */
     readonly refuse?: (
       command: OrchestrationV2ServerCommand,
@@ -5760,7 +5822,22 @@ describe("OrchestratorMcpService provider resolution", () => {
                   ? childProjection
                   : ({ ...childProjection, runs: input.childRuns } as never),
               ),
-        getThreadShell: (id) => Effect.succeed(liveThreadShell(id)),
+        getThreadShell: (id) =>
+          input.activeChild !== undefined && id === childThreadId
+            ? Effect.map(Ref.get(input.activeChild), (active) =>
+                active
+                  ? ({
+                      ...liveThreadShell(id),
+                      activeRunId: RunId.make("run:mcp-repair-mem-child"),
+                      status: "running",
+                    } as never)
+                  : ({
+                      ...liveThreadShell(id),
+                      activeRunId: null,
+                      status: "idle",
+                    } as never),
+              )
+            : Effect.succeed(liveThreadShell(id)),
         hasReceipt: () => Effect.succeed(false),
         isProviderInstanceEnabledForProject: () => Effect.succeed(true),
         assertProviderInstanceEnabled: () => Effect.void,
@@ -5887,6 +5964,106 @@ describe("OrchestratorMcpService provider resolution", () => {
         assert.equal(result.status, status);
         if (reason === undefined) assert.isUndefined(result.queuedReason);
         else assert.include(result.queuedReason, reason);
+      }),
+  );
+
+  it.effect(
+    "bounds local capExemption delegate_task calls under memory reserve to one active child and holds below hard floor",
+    () =>
+      Effect.gen(function* () {
+        const tasks = yield* Ref.make<ReadonlyArray<Record<string, unknown>>>([]);
+        const dispatched = yield* Ref.make<ReadonlyArray<OrchestrationV2ServerCommand>>([]);
+        const activeChild = yield* Ref.make(true);
+        const childRun = {
+          id: RunId.make("run:mcp-repair-mem-child"),
+          threadId: childThreadId,
+          ordinal: 1,
+          status: "running",
+          providerInstanceId: codexInstanceId,
+          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+          rootNodeId: NodeId.make("node:mcp-repair-mem-child-root"),
+          activeAttemptId: null,
+          startedAt: null,
+          completedAt: null,
+        };
+        const repairDeps = spawnDependencies({
+          tasks,
+          dispatched,
+          childRuns: [childRun],
+          activeChild,
+        });
+
+        // Between reserve and hard floor: first repair starts immediately, second queues.
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Repair 1",
+            target: { providerInstanceId: codexInstanceId },
+            capExemption: "incident",
+            mode: "async",
+            clientRequestId: "delegate-repair-mem-1",
+          });
+          yield* service.delegateTask(scope, {
+            task: "Repair 2",
+            target: { providerInstanceId: codexInstanceId },
+            capExemption: "incident",
+            mode: "async",
+            clientRequestId: "delegate-repair-mem-2",
+          });
+          // Once Repair 1 finishes, Repair 3 can bypass the memory reserve again.
+          yield* Ref.set(activeChild, false);
+          yield* service.delegateTask(scope, {
+            task: "Repair 3",
+            target: { providerInstanceId: codexInstanceId },
+            capExemption: "broken_main",
+            mode: "async",
+            clientRequestId: "delegate-repair-mem-3",
+          });
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorServiceWithGit({}, MemoryAdmission.layerTest(memoryShortage)).pipe(
+              Layer.provide(repairDeps),
+            ),
+          ),
+        );
+        const reserveCommands = (yield* Ref.get(dispatched)).filter(
+          (cmd) => cmd.type === "delegated_task.request",
+        );
+        assert.deepEqual(
+          reserveCommands.map((cmd) => cmd.waitForMemory),
+          [undefined, true, undefined],
+        );
+
+        // Below the memory hard floor: even the first capExemption delegation queues.
+        yield* Ref.set(dispatched, []);
+        yield* Ref.set(tasks, []);
+        const hardFloorShortage = {
+          kind: "available",
+          totalBytes: 8 * 1024 ** 3,
+          availableBytes: 256 * 1024 ** 2,
+          reserveBytes: 2 * 1024 ** 3,
+        } as const;
+        yield* Effect.gen(function* () {
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          yield* service.delegateTask(scope, {
+            task: "Repair below hard floor",
+            target: { providerInstanceId: codexInstanceId },
+            capExemption: "incident",
+            mode: "async",
+            clientRequestId: "delegate-repair-hard-floor",
+          });
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorServiceWithGit({}, MemoryAdmission.layerTest(hardFloorShortage)).pipe(
+              Layer.provide(repairDeps),
+            ),
+          ),
+        );
+        const [hardFloorCommand] = yield* Ref.get(dispatched);
+        assert.equal(hardFloorCommand?.type, "delegated_task.request");
+        if (hardFloorCommand?.type === "delegated_task.request") {
+          assert.equal(hardFloorCommand.waitForMemory, true);
+        }
       }),
   );
 
@@ -16675,6 +16852,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
         // saveScheduledTask forwards capExemption and routingConstraints and listScheduledTasks exposes them.
         const savedCapExemptions: Array<string | null | undefined> = [];
         const savedNoModels: Array<boolean | undefined> = [];
+        const savedWorkspaceStrategies: Array<ScheduledTaskUpsertInput["workspaceStrategy"]> = [];
         const savedRoutingConstraints: Array<ScheduledTaskUpsertInput["routingConstraints"]> = [];
         const savedRouting = {
           minTier: "deep" as const,
@@ -16739,6 +16917,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
               savedCapExemptions.push(upsertInput.capExemption);
               savedRoutingConstraints.push(upsertInput.routingConstraints);
               savedNoModels.push(upsertInput.noModel);
+              savedWorkspaceStrategies.push(upsertInput.workspaceStrategy);
               return Effect.succeed({ task: savedTask, created: true });
             },
             list: () => Effect.succeed({ tasks: [savedTask, ordinaryTask] }),
@@ -16768,9 +16947,22 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             routingConstraints: null,
           });
           return yield* service.listScheduledTasks(scope, {});
-        }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(scheduleDeps))));
+        }).pipe(
+          Effect.provide(
+            layerOrchestratorServiceWithGit({
+              resolvePrimaryRemoteName: () => Effect.succeed("origin"),
+              resolveDefaultBranchName: () => Effect.succeed("main"),
+              resolveCommit: () => Effect.succeed({ commitSha: "a".repeat(40) }),
+            }).pipe(Layer.provide(scheduleDeps)),
+          ),
+        );
         assert.deepEqual(savedCapExemptions, ["broken_main", undefined, undefined]);
         assert.deepEqual(savedNoModels, [true, undefined, false]);
+        assert.deepEqual(savedWorkspaceStrategies, [
+          { type: "root" },
+          { type: "root" },
+          { type: "worktree", baseRef: "origin/main", startFromOrigin: true },
+        ]);
         assert.deepEqual(savedRoutingConstraints, [savedRouting, undefined, null]);
         assert.deepEqual(
           listedScheduled.tasks.map((task) => ({

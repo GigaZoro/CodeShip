@@ -13,7 +13,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as ServerSettings from "../serverSettings.ts";
@@ -220,6 +222,57 @@ export function parseProcessListLargestHolder(
   );
 }
 
+export interface RepairMemoryStartClaim {
+  readonly admitted: boolean;
+  /** Binds the active repair slot to the launched thread once created. */
+  readonly bind: (threadId: string) => Effect.Effect<void>;
+  /** Releases an unbound reservation on launch failure or abort (no-op after `bind`). */
+  readonly release: Effect.Effect<void>;
+}
+
+type RepairMemoryHolder =
+  | { readonly kind: "starting"; readonly token: symbol }
+  | { readonly kind: "thread"; readonly threadId: string };
+
+const makeRepairStartGate = Effect.gen(function* () {
+  const lock = yield* Semaphore.make(1);
+  const holderRef = yield* Ref.make<RepairMemoryHolder | null>(null);
+  return Effect.fn("MemoryAdmission.claimRepairStart")(function* (input: {
+    readonly isStillActive: (threadId: string) => Effect.Effect<boolean>;
+  }) {
+    return yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        const current = yield* Ref.get(holderRef);
+        if (current !== null) {
+          if (current.kind === "starting") {
+            return { admitted: false, bind: () => Effect.void, release: Effect.void };
+          }
+          const stillActive = yield* input
+            .isStillActive(current.threadId)
+            .pipe(Effect.orElseSucceed(() => false));
+          if (stillActive) {
+            return { admitted: false, bind: () => Effect.void, release: Effect.void };
+          }
+        }
+        const token = Symbol("repair-memory-start");
+        yield* Ref.set(holderRef, { kind: "starting", token });
+        return {
+          admitted: true,
+          bind: (threadId: string) =>
+            Ref.update(holderRef, (entry) =>
+              entry !== null && entry.kind === "starting" && entry.token === token
+                ? ({ kind: "thread", threadId } as const)
+                : entry,
+            ),
+          release: Ref.update(holderRef, (entry) =>
+            entry !== null && entry.kind === "starting" && entry.token === token ? null : entry,
+          ),
+        };
+      }),
+    );
+  });
+});
+
 export class MemoryAdmission extends Context.Service<
   MemoryAdmission,
   {
@@ -236,6 +289,13 @@ export class MemoryAdmission extends Context.Service<
      * be read. Reading it starts a process that takes a second or more on macOS.
      */
     readonly largestHolder: Effect.Effect<MemoryHolder | null>;
+    /**
+     * Claims the single concurrent repair-delegation slot permitted between the memory reserve and
+     * the hard floor, so parallel `capExemption` launches cannot starve a low-memory machine.
+     */
+    readonly claimRepairStart?: (input: {
+      readonly isStillActive: (threadId: string) => Effect.Effect<boolean>;
+    }) => Effect.Effect<RepairMemoryStartClaim>;
   }
 >()("t3/resourceTelemetry/MemoryAdmission") {}
 
@@ -258,6 +318,7 @@ const make = Effect.fn("makeMemoryAdmission")(function* (
     const taken = yield* sample;
     return taken === null ? null : memoryShortage(taken, current.value);
   });
+  const claimRepairStart = yield* makeRepairStartGate;
   return MemoryAdmission.of({
     shortage: judge(sampleHere).pipe(Effect.withSpan("MemoryAdmission.shortage")),
     shortageOn: Effect.fn("MemoryAdmission.shortageOn")(function* (runNode) {
@@ -275,6 +336,7 @@ const make = Effect.fn("makeMemoryAdmission")(function* (
       );
     }),
     largestHolder: largestHolderHere.pipe(Effect.withSpan("MemoryAdmission.largestHolder")),
+    claimRepairStart,
   });
 });
 
@@ -380,13 +442,17 @@ export const layerTest = (
   shortage: MemoryShortage | null = null,
   holder: MemoryHolder | null = null,
 ) =>
-  Layer.succeed(
+  Layer.effect(
     MemoryAdmission,
-    MemoryAdmission.of({
-      shortage: Effect.succeed(shortage),
-      shortageOn: Effect.fn("MemoryAdmission.shortageOn")(function* () {
-        return shortage;
-      }),
-      largestHolder: Effect.succeed(holder),
+    Effect.gen(function* () {
+      const claimRepairStart = yield* makeRepairStartGate;
+      return MemoryAdmission.of({
+        shortage: Effect.succeed(shortage),
+        shortageOn: Effect.fn("MemoryAdmission.shortageOn")(function* () {
+          return shortage;
+        }),
+        largestHolder: Effect.succeed(holder),
+        claimRepairStart,
+      });
     }),
   );

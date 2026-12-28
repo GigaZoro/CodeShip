@@ -98,6 +98,8 @@ export interface ThreadLaunchInitialMessage {
   readonly demandId?: string | null;
   readonly messageId?: MessageId;
   readonly scheduledTaskId?: ScheduledTaskId;
+  /** False holds ordinary scheduled launches out of the repair usage reserve. */
+  readonly allowUsageReserve?: boolean;
   readonly crossProviderFailoverFrom?: ProviderInstanceId;
   readonly routingConstraints?: AutoRoutingConstraints;
   readonly senderThreadId?: ThreadId;
@@ -1908,6 +1910,9 @@ const make = Effect.gen(function* () {
                       scheduledTaskId: input.initialMessage.scheduledTaskId,
                       launchAlreadyRouted: true as const,
                     }),
+                ...(input.initialMessage.allowUsageReserve === undefined
+                  ? {}
+                  : { allowUsageReserve: input.initialMessage.allowUsageReserve }),
                 ...(input.initialMessage.crossProviderFailoverFrom === undefined
                   ? {}
                   : { crossProviderFailoverFrom: input.initialMessage.crossProviderFailoverFrom }),

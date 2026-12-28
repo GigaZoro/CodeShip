@@ -124,6 +124,7 @@ it.effect("pulls each live link with this machine's id and applies what it retur
     expect(made[0]?.arguments).toEqual({
       forEnvironmentId: HERE_ENVIRONMENT_ID,
       supportsDrainCapExemption: true,
+      supportsNoModel: true,
     });
     expect(yield* Ref.get(applied)).toEqual(["Good"]);
   }),

@@ -3848,6 +3848,65 @@ it.effect("a linked machine gets this machine's stored copies, minus those that 
         });
         expect(pulled.deletions.map((deletion) => deletion.id)).toEqual(["scheduled-task:gone"]);
         expect(pulled.projectMachineOrders.map((order) => order.project.type)).toEqual(["none"]);
+
+        // AB#14952: noModel: true tasks are withheld from older peers without supportsNoModel,
+        // preserved monotonically on same-revision pulls, and validated in applyShared.
+        yield* service.upsert(
+          upsertInput({
+            id: "scheduled-task:no-model-cleanup",
+            noModel: true,
+            runCondition: { command: "node ~/cleanup.mjs", timeoutSeconds: 60 },
+            workspaceStrategy: { type: "root" },
+          }),
+          ScheduledTaskService.CHANGED_IN_APP,
+        );
+        const legacyPull = yield* service.sharedCopies(OTHER as never, { recordPuller: false });
+        expect(legacyPull.tasks.map((task) => task.id)).not.toContain(
+          "scheduled-task:no-model-cleanup",
+        );
+        const noModelCapablePull = yield* service.sharedCopies(OTHER as never, {
+          recordPuller: false,
+          supportsNoModel: true,
+        });
+        const sharedCleanup = noModelCapablePull.tasks.find(
+          (task) => task.id === "scheduled-task:no-model-cleanup",
+        );
+        expect(sharedCleanup?.noModel).toBe(true);
+        // Same-revision pull with noModel: false must not erase local noModel: true.
+        yield* service.applyShared({
+          type: "upsert",
+          task: { ...sharedCleanup!, noModel: false },
+        });
+        expect(
+          (yield* service.list()).tasks.find(
+            (task) => task.id === "scheduled-task:no-model-cleanup",
+          ),
+        ).toMatchObject({ noModel: true });
+        // applyShared rejects noModel: true without runCondition and forces workspaceStrategy root.
+        const missingCondition = yield* service
+          .applyShared({
+            type: "upsert",
+            task: {
+              ...sharedCleanup!,
+              id: "scheduled-task:no-model-invalid" as ScheduledTaskId,
+              runCondition: null,
+              noModel: true,
+            },
+          })
+          .pipe(Effect.flip);
+        expect(missingCondition.message).toContain("runCondition");
+        yield* service.applyShared({
+          type: "upsert",
+          task: {
+            ...sharedCleanup!,
+            id: "scheduled-task:no-model-root" as ScheduledTaskId,
+            noModel: true,
+            workspaceStrategy: { type: "worktree", baseRef: "origin/main" },
+          },
+        });
+        expect(
+          (yield* service.list()).tasks.find((task) => task.id === "scheduled-task:no-model-root"),
+        ).toMatchObject({ noModel: true, workspaceStrategy: { type: "root" } });
       }),
     [repoProject, plainProject],
     { settings: { scheduledTaskModelSelection: { instanceId: "codex", model: "gpt-5.5" } } },

@@ -435,30 +435,7 @@ export function exhaustedUsageWindow(
 ) {
   const used = usedUpWindows(provider, now);
   if (provider === undefined || used === null) return undefined;
-  const { end } = used;
-  const windows = used.windows;
-  if (model === undefined) return latestEnding(windows, end);
-  if (provider.driver === "cursor") {
-    const api = windows.find((window) => window.id === "apiPercentUsed");
-    // Auto and Cursor's own models fall back to the other pool, so the first one back frees them.
-    const auto = windows.find((window) => window.id === "autoPercentUsed");
-    const pooled =
-      model !== null && !usesCursorAutoPool(model)
-        ? api
-        : auto && api && (end(auto) < end(api) ? auto : api);
-    return latestEnding(
-      windows.filter((window) =>
-        window === auto || window === api
-          ? window === pooled
-          : usageWindowAppliesToModel(provider, window, model),
-      ),
-      end,
-    );
-  }
-  return latestEnding(
-    windows.filter((window) => usageWindowAppliesToModel(provider, window, model)),
-    end,
-  );
+  return pickApplicableWindow(provider, used.windows, used.end, model);
 }
 
 /** Default soft-drain threshold (%) for non-weekly / short session windows (e.g. 5-hour). */

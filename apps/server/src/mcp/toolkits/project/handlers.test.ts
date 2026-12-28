@@ -132,6 +132,7 @@ const clientLaunchHarness = (input: {
   readonly defaultThreadEnvMode?: "local" | "worktree";
   readonly fallbackModel?: ModelSelection;
   readonly providers?: readonly ServerProvider[];
+  readonly memoryAdmission?: Layer.Layer<MemoryAdmission.MemoryAdmission>;
   /** Where Settings saves a project's model; the legacy project field stays null. */
   readonly overrideModel?: ModelSelection;
   readonly overrideScripts?: readonly ProjectScript[];
@@ -239,7 +240,7 @@ const clientLaunchHarness = (input: {
           }),
     }),
     NodeCrypto.layer,
-    MemoryAdmission.layerTest(),
+    input.memoryAdmission ?? MemoryAdmission.layerTest(),
     Layer.succeed(McpInvocationContext.McpInvocationContext, {
       environmentId: EnvironmentId.make("environment"),
       requestNamespace: "client:session-1",
@@ -3925,5 +3926,114 @@ it.effect(
         expect(firstResult).toMatchObject({ projectId: raceHarness.projectId });
         expect(raceLaunched).toHaveLength(1);
       }).pipe(Effect.provide(raceLayer));
+    }),
+);
+
+it.effect(
+  "t3_thread_launch bounds remote capExemption delegations to one concurrent start below memory reserve and blocks below hard floor",
+  () =>
+    Effect.gen(function* () {
+      const GIB = 1024 ** 3;
+      const MIB = 1024 ** 2;
+      const reserveShortage = {
+        kind: "available",
+        totalBytes: 8 * GIB,
+        availableBytes: 1 * GIB,
+        reserveBytes: 2 * GIB,
+      } as const;
+      const hardFloorShortage = {
+        kind: "available",
+        totalBytes: 8 * GIB,
+        availableBytes: 256 * MIB,
+        reserveBytes: 2 * GIB,
+      } as const;
+      const delegatedFrom = {
+        environmentId: EnvironmentId.make("env:peer-mem"),
+        threadId: ThreadId.make("thread:peer-parent"),
+        title: "Peer parent",
+      };
+
+      const launched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const firstEntered = yield* Deferred.make<void>();
+      const releaseFirst = yield* Deferred.make<void>();
+      const reserveHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        client: { linked: true },
+        launched,
+        memoryAdmission: MemoryAdmission.layerTest(reserveShortage),
+        onLaunch: () =>
+          launched.length === 1
+            ? Deferred.succeed(firstEntered, undefined).pipe(
+                Effect.andThen(Deferred.await(releaseFirst)),
+              )
+            : Effect.void,
+      });
+      const reserveLayer = McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(reserveHarness.dependencies),
+      );
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ProjectToolkit;
+        const invoke = (extra: Record<string, unknown>) =>
+          toolkit
+            .handle("t3_thread_launch", {
+              projectId: reserveHarness.projectId,
+              delegatedFrom,
+              ...extra,
+            } as never)
+            .pipe(
+              Stream.unwrap,
+              Stream.runCollect,
+              Effect.map((chunks) => chunks.at(-1)?.result),
+            );
+
+        // Ordinary remote delegation is refused below memory reserve.
+        const ordinary = yield* invoke({ title: "Ordinary remote" });
+        expect(ordinary).toMatchObject({ code: "memory_short" });
+
+        // First capExemption remote delegation starts; a concurrent second is refused with memory_short.
+        const firstFiber = yield* invoke({
+          title: "Remote repair 1",
+          capExemption: "incident",
+        }).pipe(Effect.forkChild);
+        yield* Deferred.await(firstEntered);
+        const second = yield* invoke({
+          title: "Remote repair 2",
+          capExemption: "incident",
+        });
+        expect(second).toMatchObject({ code: "memory_short" });
+        yield* Deferred.succeed(releaseFirst, undefined);
+        const first = yield* Fiber.join(firstFiber);
+        expect(first).toMatchObject({ projectId: reserveHarness.projectId });
+        expect(launched).toHaveLength(1);
+      }).pipe(Effect.provide(reserveLayer));
+
+      // Below the hard floor, even the first capExemption remote delegation is refused.
+      const hardFloorLaunched: Array<ThreadLaunch.ThreadLaunchInput> = [];
+      const hardFloorHarness = clientLaunchHarness({
+        runtimeModeCeiling: "full-access",
+        client: { linked: true },
+        launched: hardFloorLaunched,
+        memoryAdmission: MemoryAdmission.layerTest(hardFloorShortage),
+      });
+      const hardFloorLayer = McpToolAccess.HandlersLayer.layer(ProjectHandlers.layer).pipe(
+        Layer.provideMerge(hardFloorHarness.dependencies),
+      );
+      yield* Effect.gen(function* () {
+        const toolkit = yield* ProjectToolkit;
+        const result = yield* toolkit
+          .handle("t3_thread_launch", {
+            projectId: hardFloorHarness.projectId,
+            title: "Remote repair below hard floor",
+            delegatedFrom,
+            capExemption: "incident",
+          } as never)
+          .pipe(
+            Stream.unwrap,
+            Stream.runCollect,
+            Effect.map((chunks) => chunks.at(-1)?.result),
+          );
+        expect(result).toMatchObject({ code: "memory_short" });
+        expect(hardFloorLaunched).toHaveLength(0);
+      }).pipe(Effect.provide(hardFloorLayer));
     }),
 );
