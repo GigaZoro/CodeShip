@@ -138,15 +138,16 @@ Traps that have broken multiple adapters:
   not say which repository and settings it used, because variables can choose them, so Git records
   those variables too. One that can start a program, write a file or lead Git elsewhere has to keep
   the value the chat was launched with (`LAUNCH_VALUE_ONLY` in `gitTraceReader.ts`), and a test
-  fails for any variable of the installed Git that nobody has judged. Two inputs from the adapter
-  record a false proof when they are wrong, and nothing fails. One is the provider's
-  `ThreadGitTraceShellLaunch` profile, which names the shells it could start: recheck it against the
-  CLI's source when its shell handling changes. The other is the environment, which must be every
-  variable the agent process starts with, since the canaries run in it as it is. An ACP flavor that
-  reports none is not recorded. Claude also sources files its hooks write at any time, after the
-  canaries, from one folder per native session, so a run stops counting when that folder fills or
-  the chat moves to another session. Cursor, OpenCode and Muse Code do not record Git activity, so
-  their runs never count as recorded.
+  fails for any variable of the installed Git that nobody has judged. A Git process that ended before
+  it reported them, such as `git status` outside a repository, can already have written a file or
+  started a pager, so it never counts as harmless. Two inputs from the adapter record a false proof
+  when they are wrong, and nothing fails. One is the provider's `ThreadGitTraceShellLaunch` profile,
+  which names the shells it could start: recheck it against the CLI's source when its shell handling
+  changes. The other is the environment, which must be every variable the agent process starts with,
+  since the canaries run in it as it is. An ACP flavor that reports none is not recorded. Claude also
+  sources files its hooks write at any time, after the canaries, from one folder per native session,
+  so a run stops counting when that folder fills or the chat moves to another session. Cursor,
+  OpenCode and Muse Code do not record Git activity, so their runs never count as recorded.
 
 ## Auto funding
 
