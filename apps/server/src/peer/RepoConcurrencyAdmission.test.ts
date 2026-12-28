@@ -10,9 +10,11 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { RepositoryIdentity } from "@t3tools/contracts/environment";
+import type { MemoryShortage } from "@t3tools/contracts/hostMemory";
 import type {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
+  OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import { PeerLinkError, type PeerLinkSummary } from "@t3tools/contracts/peerLink";
@@ -183,6 +185,9 @@ function makeAdmissionDependencies(input: {
   /** Threads whose turn only waits on another thread. */
   readonly blocked?: ReadonlySet<ThreadId>;
   readonly drainSenders?: ReadonlyArray<ThreadId>;
+  /** Chats whose command or delegate result waits for a seat, oldest first. */
+  readonly heldResults?: ReadonlyArray<ThreadId>;
+  readonly memoryShortage?: MemoryShortage;
   /** Chats that work for a schedule the cap exempts. */
   readonly capExemptions?: ReadonlyMap<ThreadId, ScheduledTaskCapExemption>;
   readonly peerLinks?: ReadonlyArray<PeerLinkSummary>;
@@ -211,7 +216,7 @@ function makeAdmissionDependencies(input: {
           ConfigProvider.fromEnv({ env: { T3CODE_IMPLEMENTATION_ADMISSION: "shadow" } }),
         ),
     Layer.succeed(HostProcess.Platform, "linux" as NodeJS.Platform),
-    MemoryAdmission.layerTest(),
+    MemoryAdmission.layerTest(input.memoryShortage ?? null),
     Layer.succeed(
       HostResources.WorkspaceStatFs,
       input.statfs ?? (async () => ({ blocks: 2 * GIB, bsize: 1, bavail: GIB })),
@@ -263,6 +268,10 @@ function makeAdmissionDependencies(input: {
         Effect.succeed(input.resumeCheckouts?.get(threadId) ?? []),
       getRepoCapacityWorktrees: () => Effect.succeed(input.worktrees ?? []),
       getThreadsAwaitingLanding: Effect.succeed(input.awaitingLanding ?? []),
+      getHeldResultRuns: () =>
+        Effect.succeed(
+          (input.heldResults ?? []).map((threadId) => ({ threadId }) as OrchestrationV2Run),
+        ),
       hasChangeInFlight: (threadId) =>
         Effect.succeed(
           [...(input.awaitingLanding ?? []), ...(input.inFlight ?? [])].includes(threadId),
@@ -697,6 +706,13 @@ const gateSettings = (mode: "enforce" | "shadow", seats: number) =>
     }),
   );
 
+const SHORT_MEMORY = {
+  kind: "available",
+  totalBytes: 32 * GIB,
+  availableBytes: GIB,
+  reserveBytes: 2 * GIB,
+} as const satisfies MemoryShortage;
+
 const recordingJournal = (records: Array<Record<string, unknown>>) =>
   Layer.succeed(AdmissionJournal.AdmissionJournal, {
     recent: Effect.succeed([]),
@@ -783,49 +799,46 @@ describe("RepoConcurrencyAdmission.check", () => {
     worktreePath: `/worktrees/${threadId}`,
   });
 
-  it.effect(
-    "hands a one-seat host from a parent to its reviewer and back without overbooking",
-    () =>
-      Effect.gen(function* () {
-        const parent = ThreadId.make("thread:parent");
-        const reviewer = ThreadId.make("thread:reviewer");
-        const activeWorkspaces = [turnIn(parent)];
-        const worktrees = [
-          {
-            threadId: parent,
-            projectId: TARGET_PROJECT_ID,
-            revision: "initial",
-            wakeReason: "active delegate" as const,
-          },
-        ];
-        const layer = makeAdmissionLayer({
-          activeWorkspaces,
-          worktrees,
-          threads: new Map([
-            [parent, gateThread],
-            [reviewer, { ...gateThread, tags: ["review"] }],
-          ]),
-        }).pipe(Layer.provide(gateSettings("enforce", 1)));
-        yield* Effect.gen(function* () {
-          const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
-          const competing = admission.check({ projectId: TARGET_PROJECT_ID });
-          // The parent waits on its reviewer, which runs beside it on no seat.
-          activeWorkspaces.push(turnIn(reviewer));
-          const during = yield* competing;
-          assert.equal(during.gateFailure, "machine_full");
-          assert.equal(during.activeCount, 1);
-          // The parent's turn ends; it keeps the seat it will be woken in.
-          activeWorkspaces.splice(0, 1);
-          assert.equal((yield* competing).activeCount, 1);
-          activeWorkspaces.splice(0, 1);
-          assert.isFalse((yield* competing).allowed);
-          const resumed = yield* admission.check({
-            projectId: TARGET_PROJECT_ID,
-            wakeThreadId: parent,
-          });
-          assert.isTrue(resumed.allowed);
-        }).pipe(Effect.provide(layer));
-      }),
+  it.effect("a parent waiting for its reviewer leaves a one-seat host free, then asks for it", () =>
+    Effect.gen(function* () {
+      const parent = ThreadId.make("thread:parent");
+      const reviewer = ThreadId.make("thread:reviewer");
+      const activeWorkspaces = [turnIn(parent)];
+      const worktrees = [
+        {
+          threadId: parent,
+          projectId: TARGET_PROJECT_ID,
+          revision: "initial",
+          wakeReason: "active delegate" as const,
+        },
+      ];
+      const layer = makeAdmissionLayer({
+        activeWorkspaces,
+        worktrees,
+        threads: new Map([
+          [parent, gateThread],
+          [reviewer, { ...gateThread, tags: ["review"] }],
+        ]),
+      }).pipe(Layer.provide(gateSettings("enforce", 1)));
+      yield* Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const newWork = { projectId: TARGET_PROJECT_ID };
+        const result = { ...newWork, wakeThreadId: parent, resumesResult: true };
+        // The parent's turn still runs beside its reviewer, which needs no seat.
+        activeWorkspaces.push(turnIn(reviewer));
+        const during = yield* admission.check(newWork);
+        assert.deepEqual([during.gateFailure, during.activeCount], ["machine_full", 1]);
+        activeWorkspaces.shift();
+        assert.equal((yield* admission.check(newWork)).activeCount, 0);
+
+        const taken = yield* admission.withReservation(newWork, () => admission.check(result));
+        assert.isTrue(taken.admitted);
+        if (taken.admitted) {
+          assert.deepEqual([taken.value.allowed, taken.value.gateFailure], [false, "machine_full"]);
+        }
+        assert.isTrue((yield* admission.check(result)).allowed);
+      }).pipe(Effect.provide(layer));
+    }),
   );
 
   it.effect("starts exempt work on a full host and holds its seats while it starts", () =>
@@ -1041,7 +1054,7 @@ describe("RepoConcurrencyAdmission.check", () => {
   );
 
   it.effect.each(["shadow", "enforce"] as const)(
-    "holds one seat through a command wait, delivery and automatic parent resume (%s)",
+    "a chat waiting for its command takes a seat only once its result's turn runs (%s)",
     (mode) =>
       Effect.gen(function* () {
         const parent = ThreadId.make("thread:command-parent");
@@ -1061,28 +1074,256 @@ describe("RepoConcurrencyAdmission.check", () => {
           activeWorkspaces: turns,
           openCommands: commands,
           threads: new Map([[parent, gateThread]]),
-        }).pipe(Layer.provide(gateSettings(mode, 2)));
+        }).pipe(Layer.provide(gateSettings(mode, 1)));
         yield* Effect.gen(function* () {
           const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
           const writer = { projectId: OTHER_PROJECT_ID };
-          const drain = { projectId: TARGET_PROJECT_ID, scheduledPurpose: "drain" } as const;
-          const second = yield* admission.withReservation(writer, () =>
+          const result = {
+            projectId: TARGET_PROJECT_ID,
+            wakeThreadId: parent,
+            resumesResult: true,
+          };
+          assert.isTrue((yield* admission.check(writer)).allowed);
+          commands[0] = { ...commands[0]!, processFinished: true };
+          assert.isTrue((yield* admission.check(writer)).allowed);
+
+          const other = yield* admission.withReservation(writer, () => admission.check(result));
+          assert.isTrue(other.admitted);
+          if (other.admitted) assert.equal(other.value.gateFailure, "machine_full");
+
+          const woken = yield* admission.withReservation(result, () =>
             Effect.gen(function* () {
-              const full = admission.check(drain);
-              assert.equal((yield* full).gateFailure, "machine_full");
-              commands[0] = { ...commands[0]!, processFinished: true };
-              assert.equal((yield* full).gateFailure, "machine_full");
+              assert.equal((yield* admission.check(writer)).gateFailure, "machine_full");
               commands.pop();
               turns.push(turnIn(parent));
-              assert.equal((yield* full).activeCount, 2);
-              turns.pop();
-              assert.isTrue((yield* admission.withReservation(drain, () => Effect.void)).admitted);
             }),
           );
-          assert.isTrue(second.admitted);
+          assert.isTrue(woken.admitted);
+          const running = yield* admission.check(writer);
+          assert.deepEqual([running.gateFailure, running.activeCount], ["machine_full", 1]);
         }).pipe(Effect.provide(layer));
       }),
   );
+
+  describe("command and delegate results", () => {
+    const named = (name: string) => ThreadId.make(`thread:${name}`);
+    const resultOf = (name: string) => ({
+      projectId: TARGET_PROJECT_ID,
+      wakeThreadId: named(name),
+      resumesResult: true,
+    });
+    const chats = (...names: ReadonlyArray<string>) =>
+      new Map(names.map((name) => [named(name), gateThread] as const));
+
+    it.effect("held results leave their seats in arrival order, before any new work", () => {
+      // One chat can have several results waiting; they start in one turn after another.
+      const heldResults = ["first", "first", "second"].map(named);
+      const layer = makeAdmissionLayer({
+        activeWorkspaces: [turnIn(named("running"))],
+        threads: chats("running", "first", "second", "idle"),
+        heldResults,
+      }).pipe(Layer.provide(gateSettings("enforce", 3)));
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const newWork = yield* admission.check({ projectId: OTHER_PROJECT_ID });
+        assert.deepEqual(
+          [newWork.allowed, newWork.gateFailure, newWork.activeCount, newWork.resultsAhead],
+          [false, "machine_full", 1, 2],
+        );
+        assert.include(
+          RepoConcurrencyAdmission.formatRepoCapQueuedReason(newWork),
+          "1 of 3 implementation seats, 2 more held for command and delegate results that came first",
+        );
+        const send = { projectId: TARGET_PROJECT_ID, wakeThreadId: named("idle") };
+        assert.equal((yield* admission.check(send)).resultsAhead, 2);
+
+        assert.isTrue((yield* admission.check(resultOf("first"))).allowed);
+        assert.isTrue((yield* admission.check(resultOf("second"))).allowed);
+        // A result that was just delivered is not in line yet, so it goes behind both.
+        const late = yield* admission.check(resultOf("idle"));
+        assert.deepEqual([late.gateFailure, late.resultsAhead], ["machine_full", 2]);
+
+        const first = yield* admission.withReservation(resultOf("first"), () => {
+          heldResults.splice(0, 2);
+          return admission.withReservation(resultOf("second"), () => admission.check(send));
+        });
+        assert.isTrue(first.admitted && first.value.admitted);
+      }).pipe(Effect.provide(layer));
+    });
+
+    it.effect("no seat is left for a result that something else keeps from starting", () => {
+      const layer = makeAdmissionLayer({
+        threads: chats("stuck", "next"),
+        heldResults: ["stuck", "next"].map(named),
+      }).pipe(Layer.provide(gateSettings("enforce", 1)));
+      return Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        assert.equal((yield* admission.check(resultOf("next"))).resultsAhead, 1);
+        yield* admission.setBlockedResults!(new Set([named("stuck")]));
+        assert.isTrue((yield* admission.check(resultOf("next"))).allowed);
+        const newWork = { projectId: OTHER_PROJECT_ID };
+        assert.equal((yield* admission.check(newWork)).resultsAhead, 1);
+        yield* admission.setBlockedResults!(new Set(["stuck", "next"].map(named)));
+        assert.isTrue((yield* admission.check(newWork)).allowed);
+        yield* admission.setBlockedResults!(new Set());
+        assert.equal((yield* admission.check(newWork)).resultsAhead, 2);
+      }).pipe(Effect.provide(layer));
+    });
+
+    it.effect(
+      "a result needs only a seat: red main, a full repository and memory let it pass",
+      () =>
+        Effect.gen(function* () {
+          for (const mode of ["enforce", "shadow"] as const) {
+            const records: Array<Record<string, unknown>> = [];
+            const layer = makeAdmissionLayer({
+              activeWorkspaces: [turnIn(named("running"))],
+              threads: chats("running", "waiting"),
+              memoryShortage: SHORT_MEMORY,
+              options: { limit: 1 },
+            }).pipe(
+              Layer.provide(gateSettings(mode, 2)),
+              Layer.provide(recordingJournal(records)),
+              Layer.provide(recordingMainChecks("FAILURE", [])),
+            );
+            yield* Effect.gen(function* () {
+              const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+              const send = { projectId: TARGET_PROJECT_ID, wakeThreadId: named("waiting") };
+              assert.isFalse((yield* admission.check(send)).allowed, mode);
+              const result = yield* admission.check(resultOf("waiting"));
+              assert.deepEqual([result.allowed, result.requestedCount], [true, 1], mode);
+            }).pipe(Effect.provide(layer));
+            assert.include(records.at(-1), {
+              resumesResult: true,
+              wouldAdmit: true,
+              requested: 1,
+              occupied: 1,
+            });
+            assert.deepEqual(records.at(-1)?.occupiedByReason, {
+              turn: 1,
+              command: 0,
+              delegate: 0,
+            });
+          }
+        }),
+    );
+  });
+
+  describe("short memory", () => {
+    const idle = ThreadId.make("thread:memory-idle");
+    const layerShort = (seats: number, checks = "SUCCESS") =>
+      makeAdmissionLayer({
+        memoryShortage: SHORT_MEMORY,
+        threads: new Map([[idle, gateThread]]),
+      }).pipe(
+        Layer.provide(gateSettings("enforce", seats)),
+        Layer.provide(recordingMainChecks(checks, [])),
+      );
+    const newWork = { projectId: TARGET_PROJECT_ID };
+
+    it.effect("holds new work and a send to an idle chat, and names the memory", () =>
+      Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        for (const input of [newWork, { ...newWork, wakeThreadId: idle }]) {
+          const refused = yield* admission.check(input);
+          assert.isFalse(refused.allowed);
+          assert.isUndefined(refused.gateFailure);
+          assert.deepEqual(refused.memoryShortage, SHORT_MEMORY);
+          assert.isTrue(RepoConcurrencyAdmission.holdsAgentStartAtCap(refused));
+          for (const reason of [
+            RepoConcurrencyAdmission.formatRepoCapQueuedReason(refused),
+            RepoConcurrencyAdmission.formatRepoCapHeldStartReason(refused),
+          ]) {
+            assert.match(reason, /^This machine is short of memory: .*when memory frees up/);
+          }
+        }
+        const reserved = yield* admission.withReservation(newWork, () => Effect.void);
+        assert.isFalse(reserved.admitted);
+      }).pipe(Effect.provide(layerShort(2))),
+    );
+
+    it.effect("passes a start with its own memory queue and a chat that only leaves a review", () =>
+      Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        for (const input of [
+          { ...newWork, waitsForMemory: true },
+          { ...newWork, wakeThreadId: idle, wakeLeavesPassiveIntent: true },
+        ]) {
+          assert.isTrue((yield* admission.check(input)).allowed);
+        }
+      }).pipe(Effect.provide(layerShort(2))),
+    );
+
+    it.effect.each([
+      ["a person's launch", "user", { priority: undefined }, "started as user_requested"],
+      ["an agent's launch", "agent", { priority: undefined }, "held"],
+      [
+        "an agent's blocker launch without a place",
+        "agent",
+        { priority: "blocker", scopeKey: "AB#1" },
+        "held",
+      ],
+    ] as const)("starts or holds %s", ([, createdBy, priority, expected]) =>
+      Effect.gen(function* () {
+        const launch = {
+          admission: yield* Effect.serviceOption(RepoConcurrencyAdmission.RepoConcurrencyAdmission),
+          projections: yield* Effect.serviceOption(ProjectionStoreV2),
+          projectId: TARGET_PROJECT_ID,
+          ...priority,
+          caller: {
+            id: idle,
+            createdBy,
+            lineage: { rootThreadId: idle, parentThreadId: null, relationshipToParent: null },
+          },
+          runId: RunId.make("run:launching"),
+          use: (bypass: string | undefined) => Effect.succeed(`started as ${bypass}`),
+        } as const;
+        assert.equal(
+          yield* withRepoSlotOrUserRequest({ ...launch, hold: () => Effect.succeed("held") }),
+          expected,
+        );
+        if (createdBy === "agent") {
+          const refused = yield* Effect.flip(withRepoSlotOrUserRequest(launch));
+          assert.equal(refused.code, "memory_short");
+        }
+        assert.equal(
+          yield* withRepoSlotOrUserRequest({ ...launch, waitsForMemory: true }),
+          "started as undefined",
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layerShort(2),
+            Layer.mock(ProjectionStoreV2)({
+              getRunUserMessages: () =>
+                Effect.succeed([
+                  {
+                    id: "message:launching",
+                    role: "user",
+                    createdBy,
+                    creationSource: createdBy === "user" ? "web" : "mcp",
+                  } as OrchestrationV2ConversationMessage,
+                ]),
+              runHasAgentAnswer: () => Effect.succeed(false),
+              getThreadOrigin: () =>
+                Effect.succeed({ startedByScheduledTask: false, launchedByThreadId: null }),
+            }),
+          ),
+        ),
+      ),
+    );
+
+    it.effect.each([
+      ["machine_full", 0, "SUCCESS"],
+      ["main_red", 2, "FAILURE"],
+    ] as const)("reports %s before it", ([gateFailure, seats, checks]) =>
+      Effect.gen(function* () {
+        const admission = yield* RepoConcurrencyAdmission.RepoConcurrencyAdmission;
+        const refused = yield* admission.check(newWork);
+        assert.deepEqual([refused.gateFailure, refused.memoryShortage], [gateFailure, undefined]);
+      }).pipe(Effect.provide(layerShort(seats, checks))),
+    );
+  });
 
   it.effect("reserves only the last seat and expires an abandoned drain retry", () =>
     Effect.gen(function* () {
@@ -6365,7 +6606,7 @@ describe("RepoConcurrencyAdmission landing units", () => {
     }),
   );
 
-  /** Its own background command is still open, which keeps its turn's place until it reports. */
+  /** Its own background command is still open, which keeps its repository slot until it reports. */
   const commandOf = (threadId: ThreadId, cwd: string): ProjectionOpenCommandTask => ({
     parentThreadId: threadId,
     taskId: NodeId.make(`cmd:${threadId}`),
@@ -6377,16 +6618,16 @@ describe("RepoConcurrencyAdmission landing units", () => {
   });
 
   it.effect.each([
-    // Seats: the waiting chat and the running one fill the machine, or more than fill it.
-    { mode: "enforce" as const, seats: 2, limit: 9, refusedBy: "machine_full" as const },
-    { mode: "enforce" as const, seats: 1, limit: 9, refusedBy: "machine_full" as const },
-    { mode: "shadow" as const, seats: 1, limit: 9, refusedBy: "machine_full" as const },
-    // Repository slots: the same, with seats to spare.
-    { mode: "shadow" as const, seats: 9, limit: 2, refusedBy: undefined },
-    { mode: "shadow" as const, seats: 9, limit: 1, refusedBy: undefined },
-  ])("a chat waiting for its own command wakes into the place it holds: %o", (scenario) =>
+    // Seats: the waiting chat keeps none, so it needs one beside the running chat.
+    { mode: "enforce", seats: 2, limit: 9, waits: [true, 1, undefined], idles: true },
+    { mode: "enforce", seats: 1, limit: 9, waits: [false, 1, "machine_full"], idles: false },
+    { mode: "shadow", seats: 1, limit: 9, waits: [false, 1, "machine_full"], idles: false },
+    // Repository slots: it keeps the one its command works in, also over the limit.
+    { mode: "shadow", seats: 9, limit: 2, waits: [true, 0, undefined], idles: false },
+    { mode: "shadow", seats: 9, limit: 1, waits: [true, 0, undefined], idles: false },
+  ] as const)("a chat waiting for its own command keeps its slot but no seat: %o", (scenario) =>
     Effect.gen(function* () {
-      const { mode, seats, limit, refusedBy } = scenario;
+      const { mode, seats, limit, waits, idles } = scenario;
       const fixture = makeUnitFixture();
       const worktrees = idleHolders(fixture, ["waiting", "idle"]);
       const [waiting, idle] = worktrees.map(({ threadId }) => threadId);
@@ -6402,10 +6643,9 @@ describe("RepoConcurrencyAdmission landing units", () => {
         const wake = (wakeThreadId: ThreadId) =>
           admission.check({ projectId: TARGET_PROJECT_ID, wakeThreadId });
         const woken = yield* wake(waiting!);
-        assert.deepEqual([woken.allowed, woken.requestedCount], [true, 0]);
-        // An idle chat keeps only its worktree, so it still waits for a place.
-        const refused = yield* wake(idle!);
-        assert.deepEqual([refused.allowed, refused.gateFailure], [false, refusedBy]);
+        assert.deepEqual([woken.allowed, woken.requestedCount, woken.gateFailure], [...waits]);
+        // An idle chat keeps only its worktree, so it also waits for a running slot.
+        assert.equal((yield* wake(idle!)).allowed, idles);
       }).pipe(Effect.provide(layer));
     }),
   );
@@ -8403,7 +8643,7 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
       ]),
     );
 
-  it.effect("releases the submitted checkout but holds the seat until command delivery", () =>
+  it.effect("a submitted chat waiting for its command's delivery holds no slot and no seat", () =>
     Effect.gen(function* () {
       const fixture = makeFixture(["submitted"]);
       fixture.openCommands.push({
@@ -8417,9 +8657,9 @@ describe("RepoConcurrencyAdmission releases submitted work (AB#13616)", () => {
         processFinished: true,
       });
       yield* Effect.gen(function* () {
-        assert.deepEqual(yield* counted(), [0, 1]);
-        fixture.openCommands.pop();
         assert.deepEqual(yield* counted(), [0, 0]);
+        fixture.startTurn(fixture.ids[0]!);
+        assert.deepEqual(yield* counted(), [1, 1]);
       }).pipe(provideFixture(fixture.deps));
     }),
   );

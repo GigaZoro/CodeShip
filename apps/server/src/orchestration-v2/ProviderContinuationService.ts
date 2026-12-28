@@ -13,6 +13,8 @@ import * as Stream from "effect/Stream";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
+import { isLiveImplementationThread } from "../peer/MachinePlacement.ts";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import type * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
@@ -82,6 +84,10 @@ export const layer = Layer.effectDiscard(
     const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
     const threads = yield* ThreadManagementService.ThreadManagementService;
     const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+    // Optional like every other caller: without it nothing counts seats, so every result starts.
+    const admission = yield* Effect.serviceOption(
+      RepoConcurrencyAdmission.RepoConcurrencyAdmission,
+    );
     const retryAttempts = yield* Ref.make(new Map<string, RefusedCompletion>());
     const continuations = yield* KeyedLock.makeRunner<ThreadId>();
 
@@ -251,8 +257,12 @@ export const layer = Layer.effectDiscard(
             fixtureName: "delegated-completion",
             commandName: "dispatch",
           });
-          yield* threads
-            .dispatch({
+          const { parentRunId } = request.delegatedCompletion;
+          const deliver = (
+            holdForRepoCap: boolean,
+            options?: { readonly requireActive?: boolean },
+          ) =>
+            threads.dispatch({
               type: "message.dispatch",
               commandId,
               threadId: request.threadId,
@@ -263,54 +273,70 @@ export const layer = Layer.effectDiscard(
               createdBy: "agent",
               creationSource: "server",
               delegatedCompletion: {
-                parentRunId: request.delegatedCompletion.parentRunId,
+                parentRunId,
                 generation: delivery.generation,
                 taskIds: delivery.taskIds,
               },
-            })
-            .pipe(
-              Effect.catchTags({
-                ThreadManagementProviderInstanceDisabledError: (error) =>
-                  Effect.logInfo(
-                    "orchestration-v2.provider-continuation.delegated-completion-disabled",
-                    {
-                      threadId: request.threadId,
-                      projectId: error.projectId,
-                      instanceId: error.instanceId,
-                    },
-                  ).pipe(
-                    Effect.andThen(
-                      Effect.forEach(
-                        delivery.taskIds,
-                        (taskId) =>
-                          ids.allocate
-                            .command({
-                              fixtureName: "delegated-completion",
-                              commandName: "dispose-disabled",
-                            })
-                            .pipe(
-                              Effect.flatMap((disposeCommandId) =>
-                                threads.dispatch({
-                                  type: "delegated_task.completion-delivery.dispose",
-                                  commandId: disposeCommandId,
-                                  parentThreadId: request.threadId,
-                                  taskId,
-                                }),
-                              ),
+              ...(holdForRepoCap ? { holdForRepoCap: true } : {}),
+              ...(options?.requireActive === true ? { requireActiveRunForRepoCap: true } : {}),
+            });
+          // The chat gave its machine seat back while it waited, so its result asks for one again.
+          const takesSeat =
+            Option.isSome(admission) && isLiveImplementationThread(projection.thread);
+          yield* RepoConcurrencyAdmission.withRepoSlotOrHold({
+            admission,
+            resumesResult: true,
+            wakesIdleThread:
+              takesSeat && !projection.runs.some(ThreadManagementService.isActiveRun),
+            retryAdmissionIfBecameIdle: takesSeat,
+            projectId: projection.thread.projectId,
+            wakeThreadId: request.threadId,
+            use: deliver,
+            isAdmissionRequiredError: (error) =>
+              error._tag === "OrchestratorRepoCapAdmissionRequiredError",
+          }).pipe(
+            Effect.catchTags({
+              ThreadManagementProviderInstanceDisabledError: (error) =>
+                Effect.logInfo(
+                  "orchestration-v2.provider-continuation.delegated-completion-disabled",
+                  {
+                    threadId: request.threadId,
+                    projectId: error.projectId,
+                    instanceId: error.instanceId,
+                  },
+                ).pipe(
+                  Effect.andThen(
+                    Effect.forEach(
+                      delivery.taskIds,
+                      (taskId) =>
+                        ids.allocate
+                          .command({
+                            fixtureName: "delegated-completion",
+                            commandName: "dispose-disabled",
+                          })
+                          .pipe(
+                            Effect.flatMap((disposeCommandId) =>
+                              threads.dispatch({
+                                type: "delegated_task.completion-delivery.dispose",
+                                commandId: disposeCommandId,
+                                parentThreadId: request.threadId,
+                                taskId,
+                              }),
                             ),
-                        { discard: true },
-                      ),
-                    ),
-                    Effect.andThen(
-                      request.clearIfCurrent !== undefined
-                        ? request.clearIfCurrent()
-                        : request.dispatchIfCurrent !== undefined
-                          ? request.dispatchIfCurrent(Effect.void)
-                          : Effect.void,
+                          ),
+                      { discard: true },
                     ),
                   ),
-              }),
-            );
+                  Effect.andThen(
+                    request.clearIfCurrent !== undefined
+                      ? request.clearIfCurrent()
+                      : request.dispatchIfCurrent !== undefined
+                        ? request.dispatchIfCurrent(Effect.void)
+                        : Effect.void,
+                  ),
+                ),
+            }),
+          );
           yield* clearRetryAttempt(retryKey);
           return;
         }

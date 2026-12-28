@@ -4802,15 +4802,16 @@ export const OrchestrationV2Command = Schema.Union([
     steerFollowUpAfterRunOrdinal: Schema.optional(NonNegativeInt),
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
     /**
-     * An agent's send that woke an idle implementation thread at its repository's cap: the run is
-     * queued held instead of started, and starts when the repo-cap queue admits it. Ignored when
-     * the thread already has a run, whose slot the message then queues behind.
+     * An agent's send, or a command or delegate result, that woke an idle implementation thread on
+     * a full machine or at its repository's cap: the run is queued held instead of started, and
+     * starts when the repo-cap queue admits it. Ignored when the thread already has a run, which
+     * the message then queues behind.
      */
     holdForRepoCap: Schema.optional(Schema.Boolean),
     /**
-     * Set when an agent send skipped repo-cap admission because the target looked active on its
-     * first read. If the thread is idle when dispatch runs, refuse without a receipt so the caller
-     * re-enters repo-cap admission before starting.
+     * Set when an agent send or a result skipped repo-cap admission because the target looked
+     * active on its first read. If the thread is idle when dispatch runs, refuse without a receipt
+     * so the caller re-enters repo-cap admission before starting.
      */
     requireActiveRunForRepoCap: Schema.optional(Schema.Boolean),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),

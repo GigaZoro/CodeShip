@@ -27,6 +27,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as RepoConcurrencyAdmission from "../peer/RepoConcurrencyAdmission.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderContinuationService from "./ProviderContinuationService.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -358,6 +359,93 @@ describe("ProviderContinuationService", () => {
       );
     });
   });
+
+  it.effect.each([true, false])(
+    "asks for a seat when the turn it would join ends before the result is stored (seat free: %s)",
+    (seatIsFree) =>
+      Effect.gen(function* () {
+        const asked: Array<unknown> = [];
+        const dispatches = yield* Queue.unbounded<{
+          readonly requireActiveRunForRepoCap?: true;
+          readonly holdForRepoCap?: true;
+        }>();
+        const admission = RepoConcurrencyAdmission.layerTest({
+          withReservation: (input, use) =>
+            Effect.gen(function* () {
+              asked.push([input.wakeThreadId, input.resumesResult]);
+              const decision = {
+                allowed: seatIsFree,
+                activeCount: 1,
+                requestedCount: 1,
+                limit: 1,
+                repoKey: null,
+                breakdown: [],
+              };
+              return seatIsFree
+                ? { admitted: true as const, decision, value: yield* use(decision) }
+                : { admitted: false as const, decision };
+            }),
+        });
+        const layerThreads = Layer.mock(ThreadManagementService.ThreadManagementService)({
+          getThreadRecords: () =>
+            Effect.succeed({
+              ...delegatedProjection(),
+              runs: [
+                ...delegatedProjection().runs,
+                { id: RunId.make("run:joined"), status: "running" },
+              ],
+            } as unknown as OrchestrationV2ThreadProjection),
+          dispatch: (command) =>
+            Effect.gen(function* () {
+              yield* Queue.offer(dispatches, command as never);
+              if ("requireActiveRunForRepoCap" in command) {
+                return yield* new Orchestrator.OrchestratorRepoCapAdmissionRequiredError({
+                  commandId: command.commandId,
+                  threadId,
+                });
+              }
+              return {} as never;
+            }),
+        });
+        yield* Effect.gen(function* () {
+          const requests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
+          yield* requests.offer({
+            threadId,
+            providerThreadId,
+            driver,
+            detail: null,
+            delivery: "message_text",
+            delegatedCompletion: { parentRunId, generation: 1, messageId: delegatedMessageId },
+          });
+          const joining = yield* Queue.take(dispatches);
+          const admitted = yield* Queue.take(dispatches);
+          assert.deepEqual(asked, [[threadId, true]]);
+          assert.deepEqual(
+            [joining.requireActiveRunForRepoCap, admitted.requireActiveRunForRepoCap],
+            [true, undefined],
+          );
+          assert.equal(admitted.holdForRepoCap, seatIsFree ? undefined : true);
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              ProviderContinuationRequests.layer,
+              ProviderContinuationService.layer.pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    IdAllocator.layer,
+                    ProviderContinuationRequests.layer,
+                    layerThreads,
+                    layerSessions,
+                    admission,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Effect.scoped,
+        );
+      }),
+  );
 
   it.effect("reports a completion as an error once it has been refused for a minute", () =>
     Effect.gen(function* () {

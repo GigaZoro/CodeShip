@@ -3914,9 +3914,14 @@ it.effect("a shared task's group and its group pause travel with its copies", ()
   ),
 );
 
-it.effect.each(["no_work", "machine_full", "older_retry"] as const)(
-  "a shared check answers before capacity and hands off only real work (%s)",
-  (reason) =>
+it.effect.each([
+  ["no_work", { gateFailure: "machine_full" }],
+  ["machine_full", { gateFailure: "machine_full" }],
+  ["older_retry", { reservedAhead: 1 }],
+  ["older_retry", { resultsAhead: 1 }],
+] as const)(
+  "a shared check answers before capacity and hands off only real work (%s, %o)",
+  ([reason, refusal]) =>
     Effect.gen(function* () {
       const outcome = reason === "no_work" ? "skip" : "run";
       const checks = yield* Ref.make(0);
@@ -3966,10 +3971,9 @@ it.effect.each(["no_work", "machine_full", "older_retry"] as const)(
                 activeCount: reason === "older_retry" ? 0 : 1,
                 requestedCount: 1,
                 limit: reason === "older_retry" ? 2 : 1,
-                ...(reason === "older_retry" && { reservedAhead: 1 }),
                 repoKey: "repo",
                 breakdown: [],
-                ...(reason !== "older_retry" && { gateFailure: "machine_full" as const }),
+                ...refusal,
               };
             }),
           ),

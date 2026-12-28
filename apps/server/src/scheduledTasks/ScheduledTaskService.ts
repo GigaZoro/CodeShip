@@ -4476,7 +4476,8 @@ export const layer = Layer.effect(
           decision.limit -
           decision.activeCount -
           decision.requestedCount -
-          (decision.reservedAhead ?? 0);
+          (decision.reservedAhead ?? 0) -
+          (decision.resultsAhead ?? 0);
         const inProgress = [
           ...(yield* Ref.get(runChecks)).keys(),
           ...(yield* Ref.get(backgroundRuns)),

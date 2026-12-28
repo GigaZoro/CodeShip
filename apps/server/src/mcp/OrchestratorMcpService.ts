@@ -6116,6 +6116,8 @@ const make = Effect.gen(function* () {
                     projections,
                     projectId: input.target?.projectId ?? parent.thread.projectId,
                     delegatingThreadId: parent.thread.id,
+                    // dispatchDelegation queues the child for memory itself.
+                    waitsForMemory: true,
                     ...(input.isolation === "worktree" ? { createsWorktree: true } : {}),
                     // A local shared child of this project works in its parent's checkout; an
                     // isolated one gets a worktree of the project's own repository.
