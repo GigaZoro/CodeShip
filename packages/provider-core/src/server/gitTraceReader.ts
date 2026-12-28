@@ -594,7 +594,6 @@ function inspectReadOnlyConfigArgs(args: ReadonlyArray<string>): {
   readonly repoFree: boolean;
 } {
   let hasRead = false;
-  let seenPositional = false;
   let explicitGlobalOrSystem = false;
   let explicitRepoOrFile = false;
   let startIndex = 0;
@@ -626,10 +625,9 @@ function inspectReadOnlyConfigArgs(args: ReadonlyArray<string>): {
       if (!CONFIG_SAFE_FLAGS.has(arg)) return { ok: false, repoFree: false };
       if (arg === "--global" || arg === "--system") explicitGlobalOrSystem = true;
       if (arg === "--local" || arg === "--worktree") explicitRepoOrFile = true;
-      if (CONFIG_READ_FLAGS.has(arg) && !seenPositional) hasRead = true;
+      if (CONFIG_READ_FLAGS.has(arg)) hasRead = true;
       continue;
     }
-    seenPositional = true;
     if (hasRead) continue;
     // `git config <key>` alone reads the setting; a word after the key would write it. Every key has a
     // dot, unlike commands such as `git config edit`.
@@ -1126,7 +1124,7 @@ export function inspectTrace2File(contents: string): Trace2FileInspection {
     // Git reports its variables with the name of the command. One that ended before that, such as
     // `git status` outside a repository, can have started a pager or written a trace file already.
     const toConfirm = launchValuesToConfirm(summary.environment);
-    if (gitDir === undefined || toConfirm === null) return denied;
+    if (summary.commands.length === 0 || gitDir === undefined || toConfirm === null) return denied;
     launchValues.push(...toConfirm);
     if (gitDir !== null) referencedPaths.add(gitDir);
     let requiresRepoReference = false;

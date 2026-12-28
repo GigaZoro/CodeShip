@@ -555,6 +555,14 @@ describe("judgeTrace2Files", () => {
       false,
     ],
     [
+      "command without a name, though its variables are there",
+      traceLines([
+        { event: "start", argv: ["git", "push", "--force"] },
+        { event: "exit", code: 0 },
+      ]),
+      false,
+    ],
+    [
       "shell alias without cmd_name",
       traceLines([
         { event: "start", argv: ["git", "ship"] },
