@@ -1,5 +1,7 @@
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- lstat must inspect junctions without following them.
 import * as NodeFSP from "node:fs/promises";
+// @effect-diagnostics-next-line nodeBuiltinImport:off -- Opening a replaced metadata file must not follow links or block on a pipe.
+import * as NodeFS from "node:fs";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Hardlink aliases change ctime when unlinked.
 import * as NodeCrypto from "node:crypto";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Staging paths use the checkout's native spelling.
@@ -98,6 +100,133 @@ export const listWindowsRemovalStages = Effect.fn("WorktreeRemoval.listStages")(
   return matches;
 });
 
+export const maxWorktreeMetadataBytes = 4 * 1024 * 1024;
+
+const sameEntry = (left: NodeFS.BigIntStats, right: NodeFS.BigIntStats) =>
+  sameSetupFile(left, right) && left.mtimeNs === right.mtimeNs;
+
+// An open file can stay unchanged while Git replaces its directory or the path to it.
+export class WorktreeMetadata {
+  readonly #observed = new Map<string, NodeFS.BigIntStats>();
+
+  async observe(path: string, kind: "file" | "directory") {
+    const stat = await NodeFSP.lstat(path, { bigint: true });
+    if (stat.ino === 0n || !(kind === "file" ? stat.isFile() : stat.isDirectory())) return false;
+    const previous = this.#observed.get(path);
+    if (previous) return sameEntry(previous, stat);
+    this.#observed.set(path, stat);
+    return true;
+  }
+
+  async readRegularMetadataFile(file: string, maxBytes: number) {
+    const parent = NodePath.dirname(file);
+    if (!(await this.observe(parent, "directory")) || !(await this.observe(file, "file")))
+      return { kind: "not-regular" } as const;
+    const before = this.#observed.get(file)!;
+    if (before.size > BigInt(maxBytes)) return { kind: "too-large" } as const;
+    const expected = Number(before.size);
+    const handle = await NodeFSP.open(
+      file,
+      NodeFS.constants.O_RDONLY |
+        (NodeFS.constants.O_NOFOLLOW ?? 0) |
+        (NodeFS.constants.O_NONBLOCK ?? 0),
+    );
+    try {
+      if (!sameEntry(await handle.stat({ bigint: true }), before))
+        return { kind: "not-regular" } as const;
+      const buffer = Buffer.alloc(expected + 1);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, offset);
+        if (bytesRead === 0) break;
+        offset += bytesRead;
+      }
+      if (offset > maxBytes) return { kind: "too-large" } as const;
+      if (
+        offset !== expected ||
+        !sameEntry(await handle.stat({ bigint: true }), before) ||
+        !sameEntry(await NodeFSP.lstat(file, { bigint: true }), before) ||
+        !(await this.observe(parent, "directory"))
+      )
+        return { kind: "not-regular" } as const;
+      return { kind: "ok", bytes: buffer.subarray(0, expected) } as const;
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async unchanged() {
+    for (const [file, before] of this.#observed) {
+      if (!sameEntry(await NodeFSP.lstat(file, { bigint: true }), before)) return false;
+    }
+    return true;
+  }
+}
+
+export function readWorktreeTips(bytes: Buffer, name: string) {
+  const tips = new Set<string>();
+  for (const line of bytes.toString("utf8").split(/\r?\n/)) {
+    if (!line) continue;
+    const hashes = name === "logs" ? line.split(" ", 2) : line.split("\t", 1);
+    if (name === "logs" && hashes.length !== 2) return null;
+    for (const hash of hashes) {
+      if (!gitObjectIdPattern.test(hash)) return null;
+      if (!/^0+$/.test(hash)) tips.add(hash);
+    }
+  }
+  return tips;
+}
+
+// A name and a SHA can both be reused. The original Git pointer and reflog inode bind this
+// control to one app checkout, while later appends to that same reflog are expected.
+export const disposableBranchControl = Effect.fn("WorktreeRemoval.disposableBranchControl")(
+  function* (common: string, branch: string, owner: string, identity: string) {
+    if (branch.split(/[\\/]/).some((part) => !part || part === "." || part === "..")) return null;
+    const log = NodePath.join(common, "logs", "refs", "heads", branch);
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const metadata = new WorktreeMetadata();
+        let parent = common;
+        for (const part of ["logs", "refs", "heads", ...branch.split("/").slice(0, -1)]) {
+          parent = NodePath.join(parent, part);
+          if (!(await metadata.observe(parent, "directory").catch(missingSetupPath))) return null;
+        }
+        const before = await NodeFSP.lstat(log, { bigint: true }).catch(missingSetupPath);
+        if (!before?.isFile() || !before.birthtimeNs) return null;
+        const read = await metadata.readRegularMetadataFile(log, maxWorktreeMetadataBytes);
+        if (read.kind !== "ok" || !sameEntry(before, await NodeFSP.lstat(log, { bigint: true })))
+          return null;
+        const tips = readWorktreeTips(read.bytes, "logs");
+        const first = read.bytes.toString("utf8").split("\n", 1)[0]!;
+        const [old, created] = first.split(" ", 2);
+        if (!tips || !created || !tips.has(created) || old !== "0".repeat(created.length))
+          return null;
+        const id = NodeCrypto.createHash("sha256")
+          .update(
+            [owner, identity, String(before.ino), String(before.birthtimeNs), first].join("\0"),
+          )
+          .digest("hex");
+        return { ref: "refs/t3/disposable/" + id, created, tips, metadata };
+      },
+      catch: removalIoError("check disposable branch provenance", log),
+    });
+  },
+);
+
+export function savedGcLogPath(common: string, bytes: Buffer) {
+  const digest = NodeCrypto.createHash("sha256").update(bytes).digest("hex");
+  return NodePath.join(common, `t3-worktree-gc-${digest}.log`);
+}
+
+export async function preserveGcLog(common: string, bytes: Buffer) {
+  const copy = savedGcLogPath(common, bytes);
+  try {
+    await NodeFSP.writeFile(copy, bytes, { flag: "wx", mode: 0o600, flush: true });
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "EEXIST")) throw error;
+  }
+}
+
 // Git omits the registration id from worktree list and skips its normal clean-index
 // check if the checkout is gone. A basename alone never identifies the right index.
 export const missingWorktreeRegistration = (common: string, target: string) =>
@@ -108,18 +237,25 @@ export const missingWorktreeRegistration = (common: string, target: string) =>
       for (const entry of await NodeFSP.readdir(registrations, { withFileTypes: true })) {
         if (!entry.isDirectory()) continue;
         const admin = NodePath.join(registrations, entry.name);
+        const metadata = new WorktreeMetadata();
+        if (!(await metadata.observe(admin, "directory").catch(missingSetupPath))) continue;
         const file = NodePath.join(admin, "gitdir");
-        const stat = await NodeFSP.lstat(file).catch(missingSetupPath);
-        if (!stat?.isFile() || stat.size > 64 * 1024) continue;
-        const back = gitOutputLine(await NodeFSP.readFile(file, "utf8"));
+        const pointerFile = await metadata
+          .readRegularMetadataFile(file, 64 * 1024)
+          .catch(missingSetupPath);
+        if (pointerFile?.kind !== "ok") continue;
+        const back = gitOutputLine(pointerFile.bytes.toString("utf8"));
         if (NodePath.relative(NodePath.resolve(admin, back), pointer) !== "") continue;
         const names = await NodeFSP.readdir(admin, { withFileTypes: true });
         const regular = new Set(names.filter((item) => item.isFile()).map((item) => item.name));
         if (!["HEAD", "gitdir", "commondir", "index"].every((name) => regular.has(name)))
           return null;
-        const dir = gitOutputLine(
-          await NodeFSP.readFile(NodePath.join(admin, "commondir"), "utf8"),
+        const commonFile = await metadata.readRegularMetadataFile(
+          NodePath.join(admin, "commondir"),
+          64 * 1024,
         );
+        if (commonFile.kind !== "ok") return null;
+        const dir = gitOutputLine(commonFile.bytes.toString("utf8"));
         if (NodePath.relative(NodePath.resolve(admin, dir), common) !== "") return null;
         const tips = new Set<string>();
         let commitMessage: Buffer | undefined;
@@ -127,15 +263,22 @@ export const missingWorktreeRegistration = (common: string, target: string) =>
         for (const item of names) {
           const { name } = item;
           let path = NodePath.join(admin, name);
-          if (item.isDirectory() && name === "refs" && !(await NodeFSP.readdir(path)).length)
+          if (
+            item.isDirectory() &&
+            name === "refs" &&
+            (await metadata.observe(path, "directory")) &&
+            !(await NodeFSP.readdir(path)).length
+          )
             continue;
           if (item.isDirectory() && name === "logs") {
+            if (!(await metadata.observe(path, "directory"))) return null;
             if ((await NodeFSP.readdir(path)).some((log) => log !== "HEAD")) return null;
             path = NodePath.join(path, "HEAD");
           } else if (!item.isFile()) return null;
-          else if (["HEAD", "gitdir", "commondir", "index", setupProofName].includes(name))
+          else if (["HEAD", "gitdir", "commondir", "index", setupProofName].includes(name)) {
+            if (!(await metadata.observe(path, "file"))) return null;
             continue;
-          else if (
+          } else if (
             ![
               "ORIG_HEAD",
               "FETCH_HEAD",
@@ -143,42 +286,43 @@ export const missingWorktreeRegistration = (common: string, target: string) =>
               "AUTO_MERGE",
               "REBASE_HEAD",
               "MERGE_RR",
+              "gc.log",
             ].includes(name)
           )
             return null;
-          const info = await NodeFSP.lstat(path);
-          if (!info.isFile() || info.size > 4 * 1024 * 1024) return null;
+          const read = await metadata.readRegularMetadataFile(path, maxWorktreeMetadataBytes);
+          if (read.kind !== "ok") return null;
+          if (name === "gc.log") {
+            await preserveGcLog(common, read.bytes);
+            const saved = await metadata.readRegularMetadataFile(
+              savedGcLogPath(common, read.bytes),
+              maxWorktreeMetadataBytes,
+            );
+            if (saved.kind !== "ok" || !saved.bytes.equals(read.bytes)) return null;
+            continue;
+          }
           if (name === "MERGE_RR") {
-            if (info.size !== 0) return null;
+            if (read.bytes.length !== 0) return null;
             continue;
           }
           if (name === "AUTO_MERGE" || name === "REBASE_HEAD") {
-            const marker = await NodeFSP.readFile(path, "utf8");
+            const marker = read.bytes.toString("utf8");
             const hash = marker.slice(0, -1);
             if (!marker.endsWith("\n") || !gitObjectIdPattern.test(hash) || /^0+$/.test(hash))
               return null;
             if (name === "AUTO_MERGE") autoMergeTree = hash;
             else tips.add(hash);
-            if (tips.size > 256) return null;
             continue;
           }
           if (name === "COMMIT_EDITMSG") {
-            commitMessage = await NodeFSP.readFile(path);
+            commitMessage = read.bytes;
             continue;
           }
-          for (const line of (await NodeFSP.readFile(path, "utf8"))
-            .split(/\r?\n/)
-            .filter(Boolean)) {
-            const hashes = name === "logs" ? line.split(" ", 2) : line.split("\t", 1);
-            if (name === "logs" && hashes.length !== 2) return null;
-            for (const hash of hashes) {
-              if (!gitObjectIdPattern.test(hash)) return null;
-              if (!/^0+$/.test(hash)) tips.add(hash);
-              if (tips.size > 256) return null;
-            }
-          }
+          const hashes = readWorktreeTips(read.bytes, name);
+          if (!hashes) return null;
+          for (const hash of hashes) tips.add(hash);
         }
-        return { admin, tips, commitMessage, autoMergeTree };
+        return { admin, tips, commitMessage, autoMergeTree, metadata };
       }
       return null;
     },
@@ -1014,7 +1158,8 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
     )
       return false;
     const back = gitOutputLine(yield* fileSystem.readFileString(path.join(adminDir, "gitdir")));
-    const branchRef = "refs/heads/" + approved.branch;
+    const detached = approved.branch === "";
+    const branchRef = detached ? "HEAD" : "refs/heads/" + approved.branch;
     const binding = gitOutputLine(
       yield* gitOutput(stage, ["rev-parse", "HEAD", "--symbolic-full-name", "HEAD"], stagedEnv),
     ).split(/\r?\n/);
@@ -1023,9 +1168,10 @@ const prepareStandardLinkedWorktreeRemoval = Effect.fn(
       binding.length === 2 &&
       binding[0] === approved.head &&
       binding[1] === branchRef &&
-      gitOutputLine(
-        yield* gitOutput(stage, ["symbolic-ref", "--no-recurse", "HEAD"], stagedEnv),
-      ) === branchRef
+      (detached ||
+        gitOutputLine(
+          yield* gitOutput(stage, ["symbolic-ref", "--no-recurse", "HEAD"], stagedEnv),
+        ) === branchRef)
     );
   });
   const verifyAdmin = Effect.gen(function* () {
