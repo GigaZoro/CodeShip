@@ -23,6 +23,7 @@ import { resolveWindowTitleThreadStatus } from "./components/Sidebar.logic";
 import { startBackgroundThreadAnnouncements } from "./components/BackgroundThreadAnnouncer";
 import { startStatusMoments } from "./components/sidebar/statusMomentStore";
 import { startSshPasswordPromptQueue } from "./components/desktop/SshPasswordPromptDialog";
+import { startDatabaseGrowthToasts } from "./components/DatabaseGrowthToastCoordinator";
 import { startHostFreezeToasts } from "./components/HostFreezeToastCoordinator";
 import { startSecurityKillToasts } from "./components/SecurityKillToastCoordinator";
 import { startKeybindingsUpdateToasts } from "./components/KeybindingsUpdateToast";
@@ -350,6 +351,7 @@ export function startAppServices(): AppRouter {
   startSlowRpcRequestToasts();
   startHostFreezeToasts();
   startSecurityKillToasts();
+  startDatabaseGrowthToasts(router);
   startLegacyThreadMigrationToast();
   startPermissionUpdateNotices(router);
   startThreadNotifications(appAtomRegistry, router);

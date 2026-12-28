@@ -3,6 +3,7 @@ import { useIsFocused } from "@react-navigation/native";
 import { machineAvailability, machineAvailabilityLabel } from "@t3tools/client-runtime/connection";
 import {
   describeCpu,
+  describeDatabaseWarning,
   describeFreeSpace,
   describeUptime,
   describeUsedSpace,
@@ -130,6 +131,11 @@ function MachineCard(props: {
           </Text>
         </View>
       </View>
+      {live &&
+      props.visible &&
+      presentation?.serverConfig?.environment.capabilities.databaseStorage === true ? (
+        <DatabaseWarning environmentId={environment.environmentId} />
+      ) : null}
       {live && props.visible ? (
         <MachineResources environmentId={environment.environmentId} />
       ) : null}
@@ -157,6 +163,16 @@ function MachineLastSeen(props: { readonly lastSeenAt: number }) {
   const nowMs = useNowMinuteMs();
   const time = formatTimeAgo(new Date(props.lastSeenAt).toISOString(), nowMs);
   return ` · ${t("last seen {time}", { time })}`;
+}
+
+function DatabaseWarning(props: { readonly environmentId: EnvironmentId }) {
+  const [database] = useAtomValue(
+    serverEnvironment.databaseStorageStatuses(JSON.stringify([props.environmentId])),
+  );
+  const warning = database ? describeDatabaseWarning(database.status) : null;
+  return warning === null ? null : (
+    <Text className="text-sm text-warning-foreground">{warning}</Text>
+  );
 }
 
 // Mounted only while the machine is connected and the screen is on view, so the 5 s poll runs only then.

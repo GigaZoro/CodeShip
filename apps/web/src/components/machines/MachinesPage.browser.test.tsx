@@ -18,6 +18,7 @@ import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { axeViolations } from "../../../test/axe";
+import { GROWING_DATABASE_WARNING, growingDatabase } from "../../../test/growingDatabase";
 import { codexLimitPresentations } from "../../../test/limitPresentations";
 import { render } from "../../../test/render";
 import type { SidebarMachine } from "../sidebar/SidebarFolderHeader";
@@ -25,6 +26,7 @@ import { SidebarProvider } from "../ui/sidebar";
 import { MachinesPage } from "./MachinesPage";
 
 const state = vi.hoisted(() => ({
+  databases: [] as ReadonlyArray<ReturnType<typeof growingDatabase>>,
   machines: [] as readonly SidebarMachine[],
   snapshots: new Map<string, HostResourcesSnapshot>(),
   presentations: new Map() as LimitPresentations,
@@ -48,6 +50,10 @@ vi.mock("../../state/server", async (importOriginal) => {
       liveHostResources: ({ environmentId }: { environmentId: string }) => load(environmentId),
     },
   };
+});
+vi.mock("../../state/databaseStorage", async () => {
+  const { Atom } = await import("effect/reactivity");
+  return { databaseStatusesAtom: Atom.make(() => state.databases) };
 });
 vi.mock("../../state/presentation", async (importOriginal) => {
   const { Atom } = await import("effect/reactivity");
@@ -116,6 +122,7 @@ function snapshot(cpu: number, diskUsed: number): HostResourcesSnapshot {
 /** A desktop window, so no column is clipped by the table's scroller while axe judges contrast. */
 async function seed() {
   await page.viewport(1440, 900);
+  state.databases = [];
   state.machines = [
     machine("Desk"),
     machine("Server"),
@@ -389,6 +396,18 @@ it("fills the Tightest limit meter with the quota left, so bar, value and text a
   await expect.element(meter).toHaveAccessibleName("Codex Weekly 5% left, critical level");
   expect(Number(meter.element().getAttribute("aria-valuenow"))).toBeCloseTo(5, 5);
   expect(meter.element().getAttribute("aria-valuetext")).toBe("5% left");
+});
+
+it("says in the State column that the database could soon fill the disk", async () => {
+  await seed();
+  state.databases = [growingDatabase("desk", { startedAt: 1, daysLeft: 4 })];
+  using store = atoms();
+  await using screen = await render(store.wrap(<MachinesPage />), { router: "/machines" });
+
+  const desk = screen.getByRole("row", { name: /Desk/ });
+  await expect.element(desk.getByText("Needs attention")).toBeVisible();
+  await expect.element(desk.getByText(GROWING_DATABASE_WARNING)).toBeVisible();
+  expect(await axeViolations(screen.container)).toEqual([]);
 });
 
 it("explains when local Tailscale is stopped in the State column", async () => {

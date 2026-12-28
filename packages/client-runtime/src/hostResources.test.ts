@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vite-plus/test";
 
-import { machineExceptions, RESOURCE_THRESHOLDS, resourceTone } from "./hostResources.ts";
+import {
+  describeDatabaseChange,
+  describeDatabaseWarning,
+  machineExceptions,
+  RESOURCE_THRESHOLDS,
+  resourceTone,
+} from "./hostResources.ts";
 
 function used(fraction: number) {
   return { fraction, usedBytes: fraction * 100, totalBytes: 100 };
@@ -53,5 +59,38 @@ describe("machineExceptions", () => {
     expect(machineExceptions({ cpuFraction: null, memory: null, swap: null, disk: null })).toEqual(
       [],
     );
+  });
+});
+
+describe("database growth", () => {
+  const status = {
+    databaseBytes: 36 * 1024 ** 3,
+    reclaimableBytes: 1024 ** 3,
+    fragmentedBytes: 0,
+    incrementalVacuumEnabled: true,
+    compactCommand: "t3 doctor",
+    dailyGrowthBytes: 5 * 1024 ** 3,
+  };
+  const warned = (daysLeft: number) => ({ ...status, growthWarning: { startedAt: 1, daysLeft } });
+
+  it("names the size, the daily growth and the days left", () => {
+    expect(describeDatabaseWarning(warned(4))).toBe(
+      "Database 36.0 GB · Grows 5.00 GB a day · Disk could be full in about 4 days",
+    );
+    expect(describeDatabaseWarning(warned(1))).toMatch(/Disk could be full in about 1 day$/);
+    expect(describeDatabaseWarning(warned(0))).toMatch(/Disk could be full within a day$/);
+  });
+
+  it("warns only while the server does", () => {
+    expect(describeDatabaseWarning(status)).toBeNull();
+    expect(describeDatabaseChange(status)).toEqual([
+      "Grows 5.00 GB a day",
+      "1.00 GB can be reclaimed",
+    ]);
+    expect(describeDatabaseChange(warned(4))).toEqual([
+      "Grows 5.00 GB a day",
+      "Disk could be full in about 4 days",
+      "1.00 GB can be reclaimed",
+    ]);
   });
 });

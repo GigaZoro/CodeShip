@@ -176,7 +176,7 @@ function SortHeader(props: {
 }
 
 function StateCell(props: { readonly data: MachineRowData }) {
-  const { machine, load, health } = props.data;
+  const { machine, load, health, databaseWarning } = props.data;
   const live = machine.availability === "live";
   const localTailscaleBlocked = !live && sidebarMachineLocalTailscaleReason(machine) !== null;
   return (
@@ -195,6 +195,11 @@ function StateCell(props: { readonly data: MachineRowData }) {
       {load?.failed ? (
         <span className="text-xs text-warning-foreground">{t("Couldn't read resources")}</span>
       ) : null}
+      {databaseWarning === null ? null : (
+        <span className="max-w-56 text-xs text-wrap text-warning-foreground">
+          {databaseWarning}
+        </span>
+      )}
     </div>
   );
 }
