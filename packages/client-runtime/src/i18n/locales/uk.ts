@@ -3276,7 +3276,6 @@ const catalog: MessageCatalog = {
   Any: "Будь-яка",
   "Any archived threads are deleted from T3.CodeShip. Provider sessions are kept.":
     "Усі архівовані чати буде видалено з T3.CodeShip. Сеанси провайдерів збережуться.",
-  "Any local files": "Будь-які локальні файли",
   "Any new activity un-settles a thread automatically.":
     "Будь-яка нова активність автоматично повертає чат зі стану завершеного.",
   "Any thread may spend them": "Витрачати їх може будь-який чат",
@@ -7034,8 +7033,6 @@ const catalog: MessageCatalog = {
     "Видаляє запис проєкту та його чати. Файли на диску не зачіпаються.",
   "Deletes the selected machine's checkout entries and their threads. Other machines and files on disk are not touched.":
     "Видаляє записи робочих копій вибраного комп’ютера та їхні чати. Інші комп’ютери та файли на диску не зачіпаються.",
-  "Deletes untracked and ignored files, including .env.":
-    "Видаляє невідстежувані та ігноровані файли, зокрема .env.",
   Deleting: "Видалення",
   "Deleting a project": "Видалення проєкту",
   "Deleting a scheduled task": "Видалення запланованого завдання",
@@ -7560,7 +7557,6 @@ const catalog: MessageCatalog = {
   },
   "Edited {file}": "Змінено {file}",
   "Edited a queued message": "Відредаговано повідомлення в черзі",
-  "Edited tracked files": "Змінені відстежувані файли",
   Editing: "Редагування",
   "Editing {label}": "Редагування: {label}",
   "Editing a queued message": "Редагування повідомлення в черзі",
@@ -9095,6 +9091,8 @@ const catalog: MessageCatalog = {
   "Idle minutes": "Хвилин бездіяльності",
   "Idle minutes must be smaller than session minutes.":
     "Хвилин бездіяльності має бути менше, ніж хвилин сеансу.",
+  "Idle worktrees unload automatically unless cleanup is off for their project.":
+    "Неактивні worktree вивантажуються автоматично, якщо очищення для їхнього проєкту не вимкнено.",
   "If access doesn't update after you allow it, quit and reopen T3.CodeShip, then retry the import.":
     "Якщо доступ не оновився після надання, закрийте й знову відкрийте T3.CodeShip, потім повторіть імпорт.",
   "If it asks you to sign in, choose Sign in on its row.":
@@ -9266,7 +9264,6 @@ const catalog: MessageCatalog = {
   "Includes a 1.2 MB silence detector.": "Містить детектор тиші на 1,2 МБ.",
   "Includes capture notes, routes, notices, usage counters and blocked time. Screenshots stay in the app.":
     "Містить примітки до знімків, маршрути, сповіщення, лічильники використання та час блокування. Знімки екрана лишаються в застосунку.",
-  "Includes ignored files, except node_modules.": "Включає ігноровані файли, крім node_modules.",
   Incompatible: "Несумісна",
   "Incomplete task": "Неповне завдання",
   Increase: "Збільшити",
@@ -9679,18 +9676,15 @@ const catalog: MessageCatalog = {
   "Keep the default branch current when there are no local changes.":
     "Підтримувати типову гілку актуальною, коли немає локальних змін.",
   "Keep the limits within the ranges shown.": "Дотримуйтеся показаних діапазонів лімітів.",
-  "Keep this project's worktrees until you delete them manually.":
-    "Зберігати worktree цього проєкту, доки ви не видалите їх уручну.",
+  "Keep this project's worktrees until you unload or delete them manually.":
+    "Зберігати worktree цього проєкту, доки ви не вивантажите або не видалите їх уручну.",
   "Keep threads with a PR": "Залишати чати з PR",
   "Keep titles to a few words. Lead with the main subject.":
     "Назви мають бути з кількох слів. Починайте з головної теми.",
   "Keep webhook requests for up to 24 hours while this environment is offline, then deliver them. Off: T3 Connect only forwards requests and stores nothing.":
     "Зберігати запити вебгуків до 24 годин, поки це середовище офлайн, а потім доставляти їх. Вимкнено: T3 Connect лише пересилає запити й нічого не зберігає.",
-  "Keep worktrees with local changes": "Зберігати worktree з локальними змінами",
   "Keeps a copy on each machine, in sync. Each machine runs it on its own schedule.":
     "Зберігає копію на кожному комп’ютері в синхронізованому стані. Кожен комп’ютер запускає її за власним розкладом.",
-  "Keeps edits and untracked files. Deletes ignored files, including .env.":
-    "Зберігає зміни та невідстежувані файли. Видаляє ігноровані файли, зокрема .env.",
   "Keeps the default branch current when the checkout has no local changes or commits. Projects can override it.":
     "Підтримує актуальність головної гілки, коли в робочій копії немає локальних змін чи комітів. Проєкти можуть це змінити.",
   "Keeps the full history": "Зберігає всю історію",
@@ -11158,8 +11152,6 @@ const catalog: MessageCatalog = {
   "No artifacts yet": "Артефактів ще немає",
   "No audio was recorded. Try again.": "Аудіо не записано. Спробуйте ще раз.",
   "No authors found": "Авторів не знайдено",
-  "No automatic deletion rules are on. Enable a rule above to choose what Delete now removes; worktrees with local changes are kept according to your rules.":
-    "Автоматичне видалення вимкнено. Увімкніть правило вище, щоб вибрати, що видалятиме кнопка «Видалити зараз»; робочі дерева з локальними змінами зберігаються відповідно до ваших правил.",
   "No available editor can open {targetPath} in environment {environmentId}.":
     "Жоден доступний редактор не може відкрити {targetPath} у середовищі {environmentId}.",
   "No available models": "Немає доступних моделей",
@@ -11178,6 +11170,8 @@ const catalog: MessageCatalog = {
   "No chats settled in this period.": "За цей період жоден чат не завершено.",
   "No checks reported": "Перевірок немає",
   "No checks reported.": "Перевірок немає.",
+  "No cleanup rules are on. Enable a rule above to choose what Delete now removes; worktrees with local changes are always kept.":
+    "Жодне правило очищення не ввімкнено. Увімкніть правило вище, щоб вибрати, що видаляє «Видалити зараз»; worktree з локальними змінами завжди зберігаються.",
   "No clicks yet": "Кліків ще немає",
   "No Codex CLI was found in this environment. T3.CodeShip can download its own copy.":
     "У цьому середовищі не знайдено Codex CLI. T3.CodeShip може завантажити власну копію.",
@@ -11760,8 +11754,8 @@ const catalog: MessageCatalog = {
   "On a device already connected to {host}, open Settings > Machines & access and approve this device.":
     "На пристрої, уже підключеному до {host}, відкрийте «Налаштування → Комп’ютери й доступ» і схваліть цей пристрій.",
   "On a draft thread": "У чернетці чату",
-  "On a Mac, clone new worktrees from a checkout cached in the T3 home folder instead of writing every file. Uses Git’s normal checkout when it can’t. Turning it off deletes the cache.":
-    "На Mac клонувати нові worktree із робочої копії, кешованої в домашній папці T3, замість запису кожного файлу. Якщо це неможливо, використовується звичайний checkout Git. Вимкнення видаляє кеш.",
+  "On a Mac, when several worktrees of a project are created at once, clone them from one temporary checkout instead of writing every file each time. Uses Git’s normal checkout when it can’t.":
+    "На Mac, коли водночас створюються кілька worktree одного проєкту, клонувати їх з однієї тимчасової робочої копії замість запису кожного файлу щоразу. Якщо це неможливо, використовується звичайний checkout Git.",
   "On a remote host, paste the final URL back when asked.":
     "На віддаленому хості вставте кінцевий URL, коли з’явиться запит.",
   "On all machines ({count})": "На всіх комп’ютерах ({count})",
@@ -13376,6 +13370,8 @@ const catalog: MessageCatalog = {
   "Reclaim {amount} on {environment}?": "Звільнити {amount} у {environment}?",
   "Reclaim database space": "Звільнити місце бази даних",
   "Reclaim freed database space": "Повернути звільнений простір бази даних",
+  "Reclaim idle worktrees automatically and use these rules for this project.":
+    "Автоматично звільняти невикористані worktree та застосовувати ці правила для цього проєкту.",
   "Reclaiming {amount} on {environment}": "Повернення {amount} у {environment}",
   Recommended: "Рекомендовано",
   "Recommended for {language}. Includes a 1.2 MB silence detector.":
@@ -13858,14 +13854,6 @@ const catalog: MessageCatalog = {
   "Remove token": "Видалити токен",
   "Remove unused worktrees when active or archived threads are deleted. Worktrees with local changes are kept.":
     "Видаляти невикористані worktree, коли видаляються активні або заархівовані чати. Worktree з локальними змінами зберігаються.",
-  "Remove worktrees after their threads have been inactive for this many days. Branches and thread history are kept.":
-    "Видаляти worktree після того, як їхні чати були неактивні вказану кількість днів. Гілки й історія чатів зберігаються.",
-  "Remove worktrees this many days after their thread settles. Set 0 days to remove them at the next cleanup. Branches and thread history are kept.":
-    "Видаляти worktree через вказану кількість днів після завершення їхнього чату. Вкажіть 0 днів, щоб видалити їх під час наступного очищення. Гілки й історія чатів зберігаються.",
-  "Remove worktrees whose pull request is merged and whose commits are included in the default branch.":
-    "Видаляти worktree, пул-реквест яких злито, а коміти включено до гілки за замовчуванням.",
-  "Remove worktrees with no commits beyond the default branch.":
-    "Видаляти worktree без комітів поза гілкою за замовчуванням.",
   Removed: "Вилучено",
   "Removed {server}": "{server} видалено",
   "removed a label": "вилучено мітку",
@@ -17804,6 +17792,8 @@ const catalog: MessageCatalog = {
   "The workspace folder could not be accessed.":
     "Не вдалося отримати доступ до папки робочого простору.",
   "The workspace is empty.": "Робочий простір порожній.",
+  "The worktree is kept because deleting worktrees with their threads is off in Settings.":
+    "Worktree буде збережено, бо видалення worktree разом із чатами вимкнено в налаштуваннях.",
   "The WSL backend will stop. Threads and projects opened against WSL stay safe inside the distro, but they'll be unavailable in T3.CodeShip until you re-enable WSL.":
     "Бекенд WSL зупиниться. Чати та проєкти, відкриті в WSL, залишаються в безпеці всередині дистрибутива, але будуть недоступні в T3.CodeShip, доки ви знову не ввімкнете WSL.",
   "The ZIP wasn't downloaded. Try again to list its files.":
@@ -19862,7 +19852,6 @@ const catalog: MessageCatalog = {
     "Незмінені рядки недоступні у файлі з обрізаними рядками.",
   Unclassified: "Без категорії",
   Uncommitted: "Незакомічені",
-  "Uncommitted changes": "Незакомічені зміни",
   "under pace": "відстає від темпу",
   "Under pace": "Нижче темпу",
   "Under pace: headroom left for the rest of the window": "Нижче темпу: до кінця вікна є запас",
@@ -20543,7 +20532,6 @@ const catalog: MessageCatalog = {
     "Однаковий вигляд і розташування на всіх моїх пристроях",
   "Use the text": "Використати текст",
   "Use the thread's model": "Використовувати модель чату",
-  "Use these rules for this project.": "Використовувати ці правила для цього проєкту.",
   "Use thinner grayscale text smoothing instead of the macOS default.":
     "Використовувати тонше сіре згладжування тексту замість типового для macOS.",
   "Use this link": "Використати цей зв’язок",
@@ -21073,6 +21061,14 @@ const catalog: MessageCatalog = {
   "When you ask, you see a short report and send it if you approve.":
     "За вашим запитом з’явиться короткий звіт. Ви зможете переглянути й надіслати його, якщо схвалите.",
   "When you return": "Коли ви повернетеся",
+  "When you run Delete now, remove worktrees after their threads have been inactive for this many days. Branches and thread history are kept.":
+    "Під час запуску «Видалити зараз» видаляти worktree після того, як їхні чати були неактивні вказану кількість днів. Гілки й історія чатів зберігаються.",
+  "When you run Delete now, remove worktrees this many days after their thread settles. Set 0 days to remove them on the next manual run. Branches and thread history are kept.":
+    "Під час запуску «Видалити зараз» видаляти worktree через вказану кількість днів після завершення їхнього чату. Вкажіть 0 днів, щоб видалити їх під час наступного ручного запуску. Гілки й історія чатів зберігаються.",
+  "When you run Delete now, remove worktrees whose pull request is merged and whose commits are included in the default branch.":
+    "Під час запуску «Видалити зараз» видаляти worktree, пул-реквест яких злито, а коміти включено до гілки за замовчуванням.",
+  "When you run Delete now, remove worktrees with no commits beyond the default branch.":
+    "Під час запуску «Видалити зараз» видаляти worktree без комітів поза гілкою за замовчуванням.",
   "Where {setting} applies": "Де діє «{setting}»",
   "Where a click opens a subagent, a side chat, or a thread on a linked environment. {modifier}-click or middle-click opens it in the main view instead.":
     "Де відкривати субагента, бічний чат або чат пов’язаного середовища після клацання. Клацніть із {modifier} або середньою кнопкою миші, щоб відкрити в основному поданні.",

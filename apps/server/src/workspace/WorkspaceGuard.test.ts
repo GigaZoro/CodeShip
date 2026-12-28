@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
-import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { GitCommandError } from "@t3tools/contracts/git";
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts/orchestrationV2";
 import type { Project } from "@t3tools/contracts/project";
@@ -24,6 +24,8 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import { releaseIdleInstall } from "../../../../scripts/lib/install-worktree-dependencies.ts";
+import * as SetupProof from "../../../../scripts/lib/worktree-setup-proof.ts";
 import * as ServerConfig from "../config.ts";
 import { WorkspaceStatFs } from "../resourceTelemetry/HostResources.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -45,6 +47,7 @@ import * as TaskFolders from "./TaskFolders.ts";
 import * as WorkspaceGuard from "./WorkspaceGuard.ts";
 import { MANAGED_WORKTREE_LOCK_REASON } from "./WorkspaceGuard.ts";
 import {
+  encodeRequest,
   makeWorktreeOwnershipStore,
   WorktreeOwnershipError,
   WorktreeOwnershipStore,
@@ -67,6 +70,40 @@ const makeRepo = () => {
   git(root, "commit", "-q", "-m", "init");
   projects.set(projectId, { id: projectId, workspaceRoot: root } as unknown as Project);
   return root;
+};
+
+const gitAdmin = (worktree: string) => git(worktree, "rev-parse", "--absolute-git-dir");
+
+/** Archives the dependencies of `worktree`, as CodeShip does once the worktree is idle. */
+const archiveDependencies = async (root: string, worktree: string) => {
+  for (const [name, body] of [
+    [".gitignore", "node_modules/\n.t3/\n"],
+    ["package.json", "{}"],
+    ["pnpm-lock.yaml", "lockfileVersion: '9.0'\n"],
+    ["pnpm-workspace.yaml", "packages:\n  - apps/*\n"],
+  ] as const)
+    NodeFS.writeFileSync(NodePath.join(worktree, name), body);
+  git(worktree, "add", ".");
+  git(worktree, "commit", "-q", "-m", "add install inputs");
+  const marker = "3fde450a-8182-405c-aab1-551634a00014\n";
+  NodeFS.mkdirSync(NodePath.join(worktree, ".t3"));
+  NodeFS.writeFileSync(NodePath.join(worktree, ".t3/setup-done"), marker);
+  NodeFS.mkdirSync(NodePath.join(worktree, "node_modules"));
+  NodeFS.writeFileSync(NodePath.join(worktree, "node_modules/dep.js"), "dep".repeat(16_384));
+  const admin = gitAdmin(worktree);
+  const signal = AbortSignal.timeout(30_000);
+  await SetupProof.writeSetupProof(admin, NodePath.join(admin, "temporary"), {
+    root,
+    head: git(worktree, "rev-parse", "HEAD"),
+    marker,
+    links: [],
+    checkout: SetupProof.setupFileStamp(
+      NodeFS.lstatSync(NodePath.join(worktree, ".git"), { bigint: true }),
+    ),
+    ...(await SetupProof.sealSetupTrees(worktree, ["node_modules"], signal)),
+    markerMetadataV1: await SetupProof.sealSetupMarkers(worktree, "setup-done", signal),
+  });
+  assert.isTrue(await releaseIdleInstall(root, worktree, async () => true));
 };
 
 const commit = (cwd: string, message: string) => {
@@ -678,6 +715,30 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
       }).pipe(Effect.provide(Layer.mergeAll(layerGuard, guardDependencies))),
     );
 
+    it.effect.each(["ordinary", "reserved"] as const)(
+      "terminal opens a present %s checkout it cannot verify only when no release holds it",
+      (kind) =>
+        Effect.gen(function* () {
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const worktreePath = NodePath.join(worktreesDir, "project", `unverified-${kind}`);
+          git(makeRepo(), "worktree", "add", "-q", "-b", `feat/${kind}`, worktreePath);
+          const thread = {
+            ...threadAt(worktreePath, `feat/${kind}`),
+            projectId: ProjectId.make("project-removed"),
+          };
+          if (kind === "reserved") yield* releaseRecord(worktreePath);
+          const prepare = yield* WorkspaceGuard.makePrepareTerminalLaunch(() =>
+            Effect.succeed(thread),
+          );
+
+          const exit = yield* Effect.exit(prepare({ threadId: thread.id, cwd: worktreePath }));
+
+          if (kind === "reserved")
+            assert.strictEqual(failureOf(exit)?._tag, "TerminalCwdStatError");
+          else assert.isTrue(Exit.isSuccess(exit));
+        }).pipe(Effect.provide(Layer.mergeAll(layerGuardWithStore, guardDependencies))),
+    );
+
     it.effect("session verify reports a broken checkout and never recreates it", () =>
       Effect.gen(function* () {
         const { worktreePath, thread } = yield* missingWorktree("feat/session");
@@ -750,6 +811,68 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
+    it.effect.each(["send", "turn-start", "fork", "rollback", "terminal"] as const)(
+      "wakes an offline saved checkout exactly once for concurrent %s requests",
+      (entryPoint) =>
+        Effect.gen(function* () {
+          const root = makeRepo();
+          const { worktreesDir } = yield* ServerConfig.ServerConfig;
+          const worktreePath = NodePath.join(worktreesDir, "project", "sleeping-" + entryPoint);
+          const branch = "feat/sleeping";
+          const thread = threadAt(worktreePath, branch);
+          git(root, "worktree", "add", "-q", "-b", branch, worktreePath);
+          const head = commit(worktreePath, "unfinished");
+          const generation = "a".repeat(64);
+          const durableRef = `refs/archive/t3-saved/${generation}/${head}`;
+          git(root, "update-ref", durableRef, head);
+          git(root, "worktree", "remove", worktreePath);
+          const store = yield* WorktreeOwnershipStore;
+          const request = {
+            worktreePath,
+            branch,
+            head,
+            durableRef,
+            threadId: thread.id,
+            runId: RunId.make("finished"),
+            identity: "v2/original",
+            directoryIdentity: "v2/directory",
+            savedWork: { generation, projectId, common: NodePath.join(root, ".git") },
+          };
+          const requestJson = yield* encodeRequest(request);
+          yield* store.queueRelease({ request, requestJson });
+          yield* store.setReleaseStage({
+            worktreePath,
+            state: "released",
+            releaseStage: "released",
+            expectedRequestJson: requestJson,
+          });
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+          assert.isTrue(
+            Exit.isFailure(
+              yield* Effect.exit(guard.ensure(thread, { entryPoint, readOnly: true })),
+            ),
+          );
+          assert.isFalse(NodeFS.existsSync(worktreePath));
+          yield* Effect.all(
+            [guard.ensure(thread, { entryPoint }), guard.ensure(thread, { entryPoint })],
+            { concurrency: 2 },
+          );
+          assert.strictEqual(git(worktreePath, "rev-parse", "HEAD"), head);
+          assert.strictEqual(git(worktreePath, "branch", "--show-current"), branch);
+          assert.strictEqual(git(root, "branch", "--show-current"), "main");
+          assert.strictEqual((yield* store.getWorkspace(worktreePath))?.releaseStage, "setup");
+          git(worktreePath, "switch", "-c", "replacement");
+          assert.isTrue(
+            Exit.isFailure(yield* Effect.exit(guard.ensure(thread, { entryPoint: "terminal" }))),
+          );
+          git(worktreePath, "switch", branch);
+          git(root, "update-ref", "-d", durableRef);
+          assert.isTrue(
+            Exit.isFailure(yield* Effect.exit(guard.ensure(thread, { entryPoint: "fork" }))),
+          );
+        }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
     it.effect.each(["fork", "terminal", "rollback"] as const)(
       "%s cannot enter locally saved work before setup completes",
       (entryPoint) =>
@@ -816,7 +939,26 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
           const { worktreePath, thread } = yield* missingWorktree(`feat/queued-${state}`);
           const store = yield* WorktreeOwnershipStore;
           yield* store.upsertWorkspace({ worktreePath });
-          yield* store.setReleaseStage({ worktreePath, state, releaseStage: "queued" });
+          yield* store.setReleaseStage({
+            worktreePath,
+            state: state === "releasing" ? "active" : state,
+            releaseStage: "queued",
+          });
+          if (state === "releasing") {
+            yield* store.queueRelease({
+              request: {
+                worktreePath,
+                branch: thread.branch!,
+                head: "a".repeat(40),
+                durableRef: "refs/heads/main",
+                identity: "v2/original",
+                threadId: thread.id,
+                runId: RunId.make("finished"),
+              },
+            });
+            const claim = yield* store.claimRelease({ worktreePath, stage: "releasing" });
+            assert.isTrue(claim.claimed);
+          }
           const guard = yield* WorkspaceGuard.WorkspaceGuard;
 
           const exit = yield* Effect.exit(
@@ -1377,11 +1519,14 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         const store = yield* WorktreeOwnershipStore;
 
         assert.deepEqual(reasons, ["human_locked", "circuit_open", "human_locked"]);
-        assert.strictEqual(yield* store.readRecoveryBreaker(worktreePath), "feat/breaker@unknown");
+        assert.match(
+          (yield* store.readRecoveryBreaker(worktreePath)) ?? "",
+          /^feat\/breaker@unknown:locked:/,
+        );
       }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
-    it.effect("clears the breaker once recovery succeeds", () =>
+    it.effect("automatically reopens recovery when a human worktree lock is released", () =>
       Effect.gen(function* () {
         const { root, worktreePath, thread } = yield* missingWorktree("feat/breaker-clears");
         git(root, "worktree", "lock", "--reason", "held", worktreePath);
@@ -1389,13 +1534,27 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
         yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
         git(root, "worktree", "unlock", worktreePath);
 
-        const blocked = yield* Effect.exit(guard.restore(thread, { explicitRetry: false }));
-        assert.strictEqual(reasonOf(blocked), "circuit_open");
-        yield* guard.restore(thread, { explicitRetry: true });
+        yield* guard.restore(thread, { explicitRetry: false });
 
         const store = yield* WorktreeOwnershipStore;
         assert.isNull(yield* store.readRecoveryBreaker(worktreePath));
       }).pipe(Effect.provide(layerGuardWithStore)),
+    );
+
+    it.effect(
+      "restore respects explicitRetry while the tripped breaker's underlying lock is still held",
+      () =>
+        Effect.gen(function* () {
+          const { root, worktreePath, thread } = yield* missingWorktree("feat/breaker-restore");
+          git(root, "worktree", "lock", "--reason", "held", worktreePath);
+          const guard = yield* WorkspaceGuard.WorkspaceGuard;
+          yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+
+          const blocked = yield* Effect.exit(guard.restore(thread, { explicitRetry: false }));
+          assert.strictEqual(reasonOf(blocked), "circuit_open");
+          const retried = yield* Effect.exit(guard.restore(thread, { explicitRetry: true }));
+          assert.strictEqual(reasonOf(retried), "human_locked");
+        }).pipe(Effect.provide(layerGuardWithStore)),
     );
 
     it.effect(
@@ -1534,10 +1693,9 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
 
           assert.strictEqual(first?._tag, "WorktreeRecreateError");
           assert.equal(WorkspaceGuard.isWorkspaceBreakerTripped(first), writeSucceeds);
-          assert.strictEqual(
-            yield* store.readRecoveryBreaker(worktreePath),
-            writeSucceeds ? "feat/breaker-flag@unknown" : null,
-          );
+          const breaker = yield* store.readRecoveryBreaker(worktreePath);
+          if (writeSucceeds) assert.match(breaker ?? "", /^feat\/breaker-flag@unknown:open:/);
+          else assert.isNull(breaker);
           const retry = yield* guard.ensure(thread, { entryPoint: "turn-start" }).pipe(Effect.flip);
           if (writeSucceeds) assert.propertyVal(retry, "reason", "circuit_open");
           else assert.equal(retry._tag, "WorktreeRecreateError");
@@ -1758,6 +1916,95 @@ describe.skipIf(isWindowsHost)("WorkspaceGuard", () => {
       assert.isNotNull(row);
       assert.strictEqual(row?.lastKnownHeadSha, head);
       assert.strictEqual(row?.headState, "branch");
+    }).pipe(Effect.provide(layerGuardWithStore)),
+  );
+
+  it.effect(
+    "lets terminals open when offline dependency restoration fails while still blocking turn-start",
+    () =>
+      Effect.gen(function* () {
+        const root = makeRepo();
+        const { worktreesDir } = yield* ServerConfig.ServerConfig;
+        const worktreePath = NodePath.join(worktreesDir, "project", "term-restore");
+        git(root, "worktree", "add", "-q", "-b", "feat/term-restore", worktreePath);
+        // Corrupt the offline install folder's permissions so idleInstallBytes throws.
+        const idleDir = NodePath.join(gitAdmin(worktreePath), "t3-idle-install-v1");
+        NodeFS.mkdirSync(idleDir, { mode: 0o755 });
+        NodeFS.chmodSync(idleDir, 0o755);
+
+        const guard = yield* WorkspaceGuard.WorkspaceGuard;
+        const thread = threadAt(worktreePath, "feat/term-restore");
+        const terminalOutcome = yield* guard.ensure(thread, { entryPoint: "terminal" });
+        assert.strictEqual(terminalOutcome._tag, "live");
+
+        const turnExit = yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+        assert.strictEqual(failureOf(turnExit)?._tag, "WorktreeRecreateError");
+      }).pipe(Effect.provide(layerGuardWithStore)),
+  );
+
+  it.effect("starts a turn whose lockfile changed while its dependencies were archived", () =>
+    Effect.gen(function* () {
+      const root = makeRepo();
+      const { worktreesDir } = yield* ServerConfig.ServerConfig;
+      const worktreePath = NodePath.join(worktreesDir, "project", "pulled-restore");
+      git(root, "worktree", "add", "-q", "-b", "feat/pulled-restore", worktreePath);
+      yield* Effect.promise(() => archiveDependencies(root, worktreePath));
+      NodeFS.appendFileSync(NodePath.join(worktreePath, "pnpm-lock.yaml"), "# upstream\n");
+      git(worktreePath, "commit", "-qam", "upstream changed the dependencies");
+      const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+      const outcome = yield* guard.ensure(threadAt(worktreePath, "feat/pulled-restore"), {
+        entryPoint: "turn-start",
+      });
+
+      assert.strictEqual(outcome._tag, "live");
+      assert.deepEqual(NodeFS.readdirSync(NodePath.join(worktreePath, "node_modules")), ["dep.js"]);
+    }).pipe(Effect.provide(layerGuardWithStore)),
+  );
+
+  it.effect("asks for setup, once, when the archived dependencies were damaged", () =>
+    Effect.gen(function* () {
+      const root = makeRepo();
+      const { worktreesDir } = yield* ServerConfig.ServerConfig;
+      const worktreePath = NodePath.join(worktreesDir, "project", "damaged-restore");
+      git(root, "worktree", "add", "-q", "-b", "feat/damaged-restore", worktreePath);
+      yield* Effect.promise(() => archiveDependencies(root, worktreePath));
+      const folder = NodePath.join(gitAdmin(worktreePath), "t3-idle-install-v1");
+      NodeFS.rmSync(NodePath.join(folder, "receipt.json"));
+      const guard = yield* WorkspaceGuard.WorkspaceGuard;
+
+      const thread = threadAt(worktreePath, "feat/damaged-restore");
+
+      const outcome = yield* guard.ensure(thread, { entryPoint: "turn-start" });
+
+      assert.isFalse(NodeFS.existsSync(folder));
+      // Turn start runs the project's setup for a recovered checkout.
+      assert.strictEqual(outcome._tag, "recovered");
+      assert.strictEqual(outcome._tag === "recovered" && outcome.notice, undefined);
+      const again = yield* guard.ensure(thread, { entryPoint: "turn-start" });
+      assert.strictEqual(again._tag, "live");
+    }).pipe(Effect.provide(layerGuardWithStore)),
+  );
+
+  it.effect("names the folder that keeps the archived dependencies from coming back", () =>
+    Effect.gen(function* () {
+      const root = makeRepo();
+      const { worktreesDir } = yield* ServerConfig.ServerConfig;
+      const worktreePath = NodePath.join(worktreesDir, "project", "blocked-restore");
+      git(root, "worktree", "add", "-q", "-b", "feat/blocked-restore", worktreePath);
+      yield* Effect.promise(() => archiveDependencies(root, worktreePath));
+      const modules = NodePath.join(worktreePath, "node_modules");
+      NodeFS.mkdirSync(modules);
+      NodeFS.writeFileSync(NodePath.join(modules, "own.js"), "mine");
+      const guard = yield* WorkspaceGuard.WorkspaceGuard;
+      const thread = threadAt(worktreePath, "feat/blocked-restore");
+
+      const exit = yield* Effect.exit(guard.ensure(thread, { entryPoint: "turn-start" }));
+
+      const failure = failureOf(exit);
+      assert.strictEqual(failure?._tag, "WorktreeRecreateError");
+      assert.include(failure?.message, `back at ${modules}. Move away what is there now`);
+      assert.strictEqual(NodeFS.readFileSync(NodePath.join(modules, "own.js"), "utf8"), "mine");
     }).pipe(Effect.provide(layerGuardWithStore)),
   );
 });
