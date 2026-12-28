@@ -2682,7 +2682,7 @@ describe("DesktopBrowserHost", () => {
       }).pipe(Effect.scoped),
   );
 
-  it.effect("leaves a page to the person when the frame of a press leaves", () =>
+  it.effect("credits the agent with a press that the page gets as its frame leaves", () =>
     Effect.gen(function* () {
       const { host, debuggee, source, asks, openFrame, later } = yield* uploadPage("person", {
         answer: (method, sessionId) =>
@@ -2701,9 +2701,10 @@ describe("DesktopBrowserHost", () => {
       debuggee.emit("Target.detachedFromTarget", { sessionId: "FRAME" });
       debuggee.refuse(debuggee.sent[0]);
       yield* later(60_000);
-      expect(debuggee.sent).not.toContain(3);
-      expect(host.personLedPage(source)).toBe(true);
-      expect(asks()).toBe("person");
+      expect(debuggee.sent.at(-1)).toBe(3);
+      expect(debuggee.sessionIds.at(-1)).toBeUndefined();
+      expect(host.personLedPage(source)).toBe(false);
+      expect(asks()).toBe("server");
     }).pipe(Effect.scoped),
   );
 

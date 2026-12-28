@@ -17,7 +17,8 @@ const tab = (tabId: string) => ({ threadId: "thread-1", tabId });
 
 const connect = (
   options: {
-    readonly writesWaitFor?: Deferred.Deferred<void>;
+    /** Runs as each write starts, which holds up the pipe. */
+    readonly beforeWrite?: (type: DesktopBrowserCommand["type"]) => Effect.Effect<void>;
     /** Commands that cannot be written. */
     readonly refuse?: DesktopBrowserCommand["type"];
   } = {},
@@ -31,7 +32,7 @@ const connect = (
         write: (line) =>
           Effect.gen(function* () {
             const command = JSON.parse(line) as DesktopBrowserCommand;
-            if (options.writesWaitFor) yield* Deferred.await(options.writesWaitFor);
+            if (options.beforeWrite) yield* options.beforeWrite(command.type);
             if (command.type === options.refuse) return yield* new Cause.UnknownError("EPIPE");
             yield* Queue.offer(written, command);
           }),
@@ -207,7 +208,7 @@ describe("DesktopBrowserChannel", () => {
       }),
     );
 
-    it.effect("fails when the desktop does not answer in time, even over a full pipe", () =>
+    it.effect("fails when the desktop does not answer in time", () =>
       Effect.gen(function* () {
         const { say, next, send } = yield* tell();
         const slow = yield* say;
@@ -222,15 +223,60 @@ describe("DesktopBrowserChannel", () => {
         expect(again.pollUnsafe()).toBeUndefined();
         yield* TestClock.adjust("1 second");
         expect(yield* Fiber.join(again)).toBe(false);
+      }),
+    );
 
+    it.effect.each(["runs out of time", "is given up", "loses its tab"] as const)(
+      "never reaches the desktop once its wait %s behind a full pipe",
+      (how) =>
+        Effect.gen(function* () {
+          const drains = yield* Deferred.make<void>();
+          const { channel, say, send, startWait, written } = yield* tell({
+            beforeWrite: () => Deferred.await(drains),
+          });
+          yield* Effect.forkChild(channel.agentStep(tab("tab-2"), true), {
+            startImmediately: true,
+          });
+          const waiting = yield* say;
+          if (how === "is given up") yield* Fiber.interrupt(waiting);
+          else {
+            if (how === "runs out of time") yield* TestClock.adjust("5 seconds");
+            else yield* send({ type: "detached", ...tab("tab-1") });
+            expect(yield* Fiber.join(waiting)).toBe(false);
+          }
+          // The desktop has the tab, still or again: it would credit the agent with its page.
+          const again = yield* startWait("tab-1");
+          yield* send({ type: "attached", ...tab("tab-1") });
+          yield* Fiber.join(again);
+
+          yield* Deferred.succeed(drains, undefined);
+          yield* channel.turn("thread-1", true);
+          let command = yield* Queue.take(written);
+          const types = [command.type];
+          while (command.type !== "turn") {
+            command = yield* Queue.take(written);
+            types.push(command.type);
+          }
+          expect(types).not.toContain("acted");
+        }),
+    );
+
+    it.effect("arrives whole when its wait ends while it is written", () =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
         const drains = yield* Deferred.make<void>();
-        const stalled = yield* tell({ writesWaitFor: drains });
-        const unwritten = yield* stalled.say;
+        const { say, next } = yield* tell({
+          beforeWrite: (type) =>
+            type === "acted"
+              ? Effect.andThen(Deferred.succeed(started, undefined), Deferred.await(drains))
+              : Effect.void,
+        });
+        const waiting = yield* say;
+        yield* Deferred.await(started);
         yield* TestClock.adjust("5 seconds");
-        expect(yield* Fiber.join(unwritten)).toBe(false);
-        // What was already on its way still arrives whole, and in order.
+        expect(yield* Fiber.join(waiting)).toBe(false);
         yield* Deferred.succeed(drains, undefined);
-        yield* stalled.next;
+        yield* next;
       }),
     );
   });
@@ -290,7 +336,9 @@ describe("DesktopBrowserChannel", () => {
   it.effect("a stalled control pipe neither delays a wait nor reorders its awaiting writes", () =>
     Effect.gen(function* () {
       const pipeDrains = yield* Deferred.make<void>();
-      const { startWait, send, takeWrites } = yield* connect({ writesWaitFor: pipeDrains });
+      const { startWait, send, takeWrites } = yield* connect({
+        beforeWrite: () => Deferred.await(pipeDrains),
+      });
 
       const unanswered = yield* startWait("unanswered");
       yield* TestClock.adjust("60 seconds");

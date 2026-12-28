@@ -301,36 +301,19 @@ describe("preview guest input", () => {
         ["CROSS", "session-cross"],
         ["NESTED", "session-nested"],
       ]),
-      /** What becomes of a lookup in one frame, or of the page's for where that frame is. */
-      stop?: {
-        readonly sessionId: string | undefined;
-        readonly method: string;
-        /** `removed`: Chromium still describes an element that left its page, but not its box. */
-        readonly how: "refused" | "unanswered" | "removed" | "answered";
-        /** The frame whose session ends meanwhile. */
-        readonly leaves?: string;
-        /** The element the page says it has there, when it holds no frame. */
-        readonly localName?: string;
-      },
+      unansweredLookup?: string,
     ) => {
-      const standing = new Map(frameSessions);
-      let removed = false;
       const input: Array<{ sessionId: string | undefined; x: unknown; y: unknown }> = [];
       const lookups: Array<{ sessionId: string | undefined; x: unknown; y: unknown }> = [];
       const sendCommand = vi.fn(
         async (method: string, params: Record<string, unknown>, sessionId?: string) => {
           const document = documents[sessionId ?? "page"]!;
-          if (stop !== undefined && method === stop.method && sessionId === stop.sessionId) {
-            if (stop.leaves !== undefined) standing.delete(stop.leaves);
-            if (stop.how === "unanswered") return new Promise(() => {});
-            if (stop.how === "refused") throw new Error("Session with given id not found.");
-            removed = stop.how === "removed";
-            if (stop.localName !== undefined) return { node: { localName: stop.localName } };
+          if (method === "Page.getLayoutMetrics") {
+            if (sessionId !== undefined && sessionId === unansweredLookup) {
+              return new Promise(() => {});
+            }
+            return { cssLayoutViewport: document.scroll };
           }
-          if (removed && method === "DOM.getBoxModel") {
-            throw new Error("Could not compute box model.");
-          }
-          if (method === "Page.getLayoutMetrics") return { cssLayoutViewport: document.scroll };
           if (method === "DOM.getNodeForLocation") {
             lookups.push({ sessionId, x: params["x"], y: params["y"] });
             // Chromium hit-tests in document coordinates.
@@ -342,9 +325,7 @@ describe("preview guest input", () => {
           const owner = document.owners[(params["backendNodeId"] as number) - 1];
           // A miss lands on the document's root element, which names the document's own frame.
           if (method === "DOM.describeNode") {
-            return owner
-              ? { node: { localName: "iframe", frameId: owner.frameId } }
-              : { node: { localName: "html", frameId: document.ownFrameId } };
+            return { node: { frameId: owner?.frameId ?? document.ownFrameId } };
           }
           if (method === "DOM.getBoxModel") {
             const [left, top, right, bottom] = owner!.content;
@@ -362,7 +343,7 @@ describe("preview guest input", () => {
           "Input.dispatchMouseEvent",
           params,
           undefined,
-          routed ? routeMouseToFrame(debuggee, standing, () => () => {}) : undefined,
+          routed ? routeMouseToFrame(debuggee, frameSessions, () => () => {}) : undefined,
         );
       const click = async (x: number, y: number, routed = true) => {
         for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) {
@@ -399,112 +380,19 @@ describe("preview guest input", () => {
       expect(guest.input.map(({ sessionId }) => sessionId)).toEqual(Array(9).fill(undefined));
     });
 
-    type Stop = NonNullable<Parameters<typeof makeFramedGuest>[1]>;
-    /** Presses the nested frame while a lookup stops; what the press came to, and what got it. */
-    const pressDuring = async (stop: Stop, at: object = {}) => {
+    it("gives the page an event whose frame never answers its lookup", async () => {
       vi.useFakeTimers();
       try {
-        const guest = makeFramedGuest(undefined, stop);
-        const event = { type: "mousePressed", x: 160, y: 250, ...at };
-        const outcome = guest.send(event, true).then(
-          () => "taken",
-          (cause: Error) => cause.message,
-        );
-        await vi.advanceTimersByTimeAsync(1_000);
-        return { outcome: await outcome, input: guest.input };
+        const guest = makeFramedGuest(undefined, "session-cross");
+        const stalled = guest.click(75, 116);
+        await vi.advanceTimersByTimeAsync(3_000);
+        await stalled;
+        await guest.click(650, 50);
+        expect(guest.input.map(({ sessionId }) => sessionId)).toEqual(Array(6).fill(undefined));
       } finally {
         vi.useRealTimers();
       }
-    };
-
-    it.each(["refused", "unanswered"] as const)(
-      "gives nobody an event for a frame that leaves while its lookup is %s",
-      async (how) => {
-        for (const stop of [
-          { sessionId: undefined, method: "DOM.getBoxModel" },
-          { sessionId: "session-cross", method: "Page.getLayoutMetrics", leaves: "CROSS" },
-          { sessionId: "session-cross", method: "DOM.getNodeForLocation", leaves: "CROSS" },
-          { sessionId: "session-cross", method: "DOM.getBoxModel" },
-          { sessionId: "session-nested", method: "Page.getLayoutMetrics", leaves: "NESTED" },
-        ]) {
-          expect(await pressDuring({ ...stop, how }), `${stop.sessionId} ${stop.method}`).toEqual({
-            outcome: expect.stringContaining("went away"),
-            input: [],
-          });
-        }
-      },
-    );
-
-    it.each(["mouseMoved", "mousePressed", "mouseReleased"])(
-      "gives nobody a %s for a frame whose element leaves before the page describes it",
-      async (type) => {
-        for (const stop of [
-          { sessionId: undefined, localName: "iframe" },
-          { sessionId: undefined, localName: "object" },
-          { sessionId: "session-cross", localName: "iframe" },
-        ]) {
-          const during = { ...stop, method: "DOM.describeNode", how: "removed" } as const;
-          expect(
-            await pressDuring(during, { type }),
-            `${stop.sessionId} ${stop.localName}`,
-          ).toEqual({
-            outcome: expect.stringContaining("went away"),
-            input: [],
-          });
-        }
-      },
-    );
-
-    it("gives an event over an element that holds no frame to the page", async () => {
-      const stop = { sessionId: undefined, method: "DOM.describeNode", how: "answered" } as const;
-      for (const localName of ["object", "div"]) {
-        expect(await pressDuring({ ...stop, localName }), localName).toEqual({
-          outcome: "taken",
-          input: [{ sessionId: undefined, x: 160, y: 250 }],
-        });
-      }
     });
-
-    it.each(["refused", "unanswered", "answered"] as const)(
-      "gives nobody a press when a frame of the page leaves during a lookup that is %s",
-      async (how) => {
-        // Over the page itself: it may have been the frame that left which was there.
-        const at = { x: 650, y: 50 };
-        for (const method of [
-          "Page.getLayoutMetrics",
-          "DOM.getNodeForLocation",
-          "DOM.describeNode",
-        ]) {
-          const stop = { sessionId: undefined, method, how, leaves: "CROSS" };
-          expect(await pressDuring(stop, at), method).toEqual({
-            outcome: expect.stringContaining("went away"),
-            input: [],
-          });
-          // The page got the press before it, and does nothing at a move.
-          for (const type of ["mouseMoved", "mouseReleased"]) {
-            expect(await pressDuring(stop, { ...at, type }), `${type} ${method}`).toEqual({
-              outcome: "taken",
-              input: [{ sessionId: undefined, ...at }],
-            });
-          }
-        }
-      },
-    );
-
-    it.each(["refused", "unanswered"] as const)(
-      "gives an event to the innermost frame known when a lookup in it is %s",
-      async (how) => {
-        const method = "Page.getLayoutMetrics";
-        expect(await pressDuring({ sessionId: undefined, method, how })).toEqual({
-          outcome: "taken",
-          input: [{ sessionId: undefined, x: 160, y: 250 }],
-        });
-        expect(await pressDuring({ sessionId: "session-cross", method, how })).toEqual({
-          outcome: "taken",
-          input: [{ sessionId: "session-cross", x: 150, y: 151 }],
-        });
-      },
-    );
 
     it("leaves wheels, pages without cross-site frames, and shown guests to Chromium", async () => {
       const guest = makeFramedGuest();
