@@ -7,7 +7,11 @@ import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { describe } from "vite-plus/test";
 
-import { fixtureRepository, servicesWithGitHub } from "./lib/upstream-sync-probe.testkit.ts";
+import {
+  fixtureRepository,
+  servicesWithGitHub,
+  type GitCall,
+} from "./lib/upstream-sync-probe.testkit.ts";
 import { census, hotFiles } from "./upstream-sync-census.ts";
 
 const PROCESS_TIMEOUT_MS = 60_000;
@@ -32,13 +36,15 @@ describe("hotFiles", () => {
 describe("census", () => {
   type Files = Parameters<ReturnType<typeof fixtureRepository>["commit"]>[0];
 
-  /** Upstream has 50 more commits after its change, a tranche of 50 and one commit. */
+  /** Upstream has `more` commits after its change: with 50, a tranche of 50 and one commit. */
   const measure = Effect.fn("test.measure")(function* (sides: {
     readonly base: Files;
     readonly upstream: Files;
     readonly fork: Files;
     /** Adds to the upstream branch, or around it. */
     readonly arrange?: (fixture: ReturnType<typeof fixtureRepository>) => void;
+    readonly more?: number;
+    readonly isUnchecked?: boolean;
   }) {
     const fixture = fixtureRepository();
     const { root, git, commit, fill, state } = fixture;
@@ -46,22 +52,24 @@ describe("census", () => {
     git("checkout", "-q", "-b", "theirs");
     commit(sides.upstream);
     sides.arrange?.(fixture);
-    fill("theirs", 50, 7);
+    fill("theirs", sides.more ?? 50, 7);
     git("update-ref", "refs/remotes/upstream/main", "theirs");
     git("checkout", "-q", "main");
     commit(sides.fork);
     git("update-ref", "refs/remotes/origin/main", "main");
     const before = state();
     const asked = new Set<string>();
+    const gitCalls: Array<GitCall> = [];
     const github = servicesWithGitHub((sha) => {
+      if (sides.isUnchecked) return null;
       // Another answer the second time, as when a check is run again during the census.
       const isFirst = !asked.has(sha);
       asked.add(sha);
       return isFirst ? "SUCCESS" : "FAILURE";
-    });
+    }, gitCalls);
     const result = yield* census(root).pipe(Effect.scoped, Effect.provide(github));
     assert.deepEqual(state(), before);
-    return { result, git };
+    return { result, git, gitCalls };
   });
 
   it.live("counts a file the fork deleted, and none that only moved with its folder", () =>
@@ -131,14 +139,56 @@ describe("census", () => {
     }),
   );
 
-  it.live.each([
-    ["counts a file as deleted that the fork deleted and upstream renamed", {}, 1],
-    ["leaves out one whose new name the fork gave to a file of its own", { "new.ts": "own\n" }, 0],
-  ] as const)("%s", ([, added, forkNowDeletedByFork]) =>
+  it.live("reads an upstream that has file names in another encoding", () =>
     Effect.gen(function* () {
       const { result } = yield* measure({
-        base: { "old.ts": "one\ntwo\nthree\n" },
-        upstream: { "old.ts": null, "new.ts": "one\ntwo\nthree\n" },
+        base: { "a.ts": "a\n" },
+        upstream: { "a.ts": "b\n" },
+        fork: { "a.ts": "c\n" },
+        arrange: ({ fill }) => fill("theirs", 1, 8, "caf\\351"),
+      });
+      assert.deepInclude(result, { pendingCommits: 52, pendingConflictFiles: 1 });
+    }),
+  );
+
+  it.live("measures nothing twice", () =>
+    Effect.gen(function* () {
+      const { result, git, gitCalls } = yield* measure({
+        base: { "a.ts": "a\n" },
+        upstream: { "a.ts": "b\n" },
+        fork: { "a.ts": "c\n" },
+        more: 49,
+        isUnchecked: true,
+      });
+      assert.deepInclude(result, { pendingCommits: 50, pendingConflictFiles: 1 });
+      assert.strictEqual(result.settledGreenAnchor.anchor?.checks, "none");
+      const merges = gitCalls.flatMap(({ args, stdin }) =>
+        args[0] === "merge-tree" ? stdin.trim().split("\n") : [],
+      );
+      assert.sameMembers(merges, [`${git("rev-parse", "main")} ${git("rev-parse", "theirs")}`]);
+      const reads = gitCalls.map(({ args, stdin }) => [...args, stdin].join(" "));
+      assert.deepEqual(
+        reads.filter((read, index) => reads.indexOf(read) !== index),
+        [],
+      );
+    }),
+  );
+
+  const TEXT = "one\ntwo\nthree\n";
+  it.live.each([
+    ["counts a file as deleted that the fork deleted and upstream renamed", TEXT, {}, 1],
+    ["counts one that upstream also changed as it renamed it", `${TEXT}four\n`, {}, 1],
+    [
+      "leaves out one whose new name the fork gave to a file of its own",
+      TEXT,
+      { "new.ts": "own\n" },
+      0,
+    ],
+  ] as const)("%s", ([, renamed, added, forkNowDeletedByFork]) =>
+    Effect.gen(function* () {
+      const { result } = yield* measure({
+        base: { "old.ts": TEXT },
+        upstream: { "old.ts": null, "new.ts": renamed },
         fork: { "old.ts": null, ...added },
       });
       assert.deepEqual(result.tranches[0]?.conflictFiles, {

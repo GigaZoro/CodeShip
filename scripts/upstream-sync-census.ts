@@ -18,19 +18,17 @@ import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
 import { Command } from "effect/cli";
 
-import { gitPaths } from "./lib/cached-tests.ts";
 import {
   furthestPointUnderBudget,
   openUpstreamProbe,
   pendingUpstreamCommits,
-  probeGit,
+  probeGitFields,
   probeGitLines,
   probeMerges,
   resolveCommits,
   settledGreenAnchor,
   structuralCommits,
   upstreamCommits,
-  type MergeProbe,
   type UpstreamCommit,
   type UpstreamProbe,
 } from "./lib/upstream-sync-probe.ts";
@@ -79,7 +77,6 @@ const trancheConflicts = Effect.fn("upstreamCensus.trancheConflicts")(function* 
   probe: UpstreamProbe,
   pending: ReadonlyArray<string>,
   forks: { readonly atMergeBase: string; readonly now: string },
-  mergeBase: string,
 ) {
   const tranches = TRANCHE_SIZES.filter((commits) => commits <= pending.length).map((commits) => ({
     commits,
@@ -92,34 +89,13 @@ const trancheConflicts = Effect.fn("upstreamCensus.trancheConflicts")(function* 
     );
   const atMergeBase = yield* mergesInto(forks.atMergeBase);
   const now = yield* mergesInto(forks.now);
-  const deletedByFork = new Set(
-    gitPaths(
-      yield* probeGit(probe, [
-        "diff",
-        "--name-only",
-        "-z",
-        // A file the fork renamed is not gone. The limit is the one a merge has.
-        "-M",
-        "-l7000",
-        "--diff-filter=D",
-        mergeBase,
-        forks.now,
-      ]),
-    ),
-  );
-  // Upstream keeps changing a file the fork deleted, maybe under a new name: a conflict in every merge, with nothing to
-  // read. A file of the fork's own at that new name brings a conflict of its own.
-  const countDeletedByFork = ({ conflicts, conflictPaths }: MergeProbe) =>
-    conflicts.filter((file) => {
-      const naming = conflictPaths.filter((paths) => paths.includes(file));
-      return naming.length > 0 && naming.every((paths) => paths.some((p) => deletedByFork.has(p)));
-    }).length;
   return tranches.map((tranche, index) => ({
     ...tranche,
     conflictFiles: {
       forkAtMergeBase: atMergeBase[index]!.conflicts.length,
       forkNow: now[index]!.conflicts.length,
-      forkNowDeletedByFork: countDeletedByFork(now[index]!),
+      // Upstream keeps changing them: a conflict in every merge, with nothing to read.
+      forkNowDeletedByFork: now[index]!.deletedByOurs.length,
     },
   }));
 });
@@ -159,17 +135,14 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
 
   const measured = yield* Effect.all(
     {
-      tranches: trancheConflicts(
-        probe,
-        pending,
-        { atMergeBase: forkAtMergeBase, now: fork },
-        mergeBase,
-      ),
-      underBudget: furthestPointUnderBudget(probe, fork, pending, TRANCHE_BUDGET_FILES),
-      // One after the other, so that the second finds the answers of the first.
-      github: Effect.all({
-        checked: upstreamCommits(probe, upstream, { limit: CHECKED_COMMITS }),
-        settled: settledGreenAnchor(probe, fork, upstream),
+      // One after the other, here and below, so that the second finds the answers of the first.
+      merges: Effect.all({
+        tranches: trancheConflicts(probe, pending, { atMergeBase: forkAtMergeBase, now: fork }),
+        underBudget: furthestPointUnderBudget(probe, fork, pending, TRANCHE_BUDGET_FILES),
+      }),
+      github: Effect.gen(function* () {
+        const checked = yield* upstreamCommits(probe, upstream, { limit: CHECKED_COMMITS });
+        return { checked, settled: yield* settledGreenAnchor(probe, fork, upstream, checked) };
       }),
       structural: structuralCommits(probe, `${fork}..${upstream}`),
       recent: probeGitLines(probe, [
@@ -179,7 +152,7 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
         RECENT_ONLY,
         upstream,
       ]),
-      forkChanges: probeGit(probe, [
+      forkChanges: probeGitFields(probe, [
         "diff",
         "--numstat",
         "-z",
@@ -188,7 +161,7 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
         mergeBase,
         fork,
       ]),
-      touched: probeGit(probe, [
+      touched: probeGitFields(probe, [
         "log",
         "--first-parent",
         "--diff-merges=first-parent",
@@ -203,7 +176,7 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
     { concurrency: 3 },
   );
   const now = yield* Clock.currentTimeMillis;
-  const { allConflicts, point } = measured.underBudget;
+  const { allConflicts, point } = measured.merges.underBudget;
   const { anchor, searched } = measured.github.settled;
   return {
     measuredAt: isoTime(now),
@@ -211,7 +184,7 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
     pendingCommits: pending.length,
     pendingConflictFiles: allConflicts.length,
     upstreamCommitsPerDay: Math.round(Number(measured.recent[0]) / RECENT_DAYS),
-    tranches: measured.tranches,
+    tranches: measured.merges.tranches,
     furthestUnderBudget: point && {
       budgetFiles: TRANCHE_BUDGET_FILES,
       commits: point.commits,
@@ -231,7 +204,7 @@ export const census = Effect.fn("upstreamCensus.census")(function* (cwd: string)
     structuralCommits: measured.structural
       .map((commit) => ({ pendingPosition: pending.indexOf(commit.sha) + 1, ...commit }))
       .toSorted((left, right) => left.pendingPosition - right.pendingPosition),
-    hotFiles: hotFiles(gitPaths(measured.forkChanges), gitPaths(measured.touched)),
+    hotFiles: hotFiles(measured.forkChanges, measured.touched),
   };
 });
 

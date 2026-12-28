@@ -47,15 +47,19 @@ const OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 export interface MergeProbe {
   readonly tree: string;
   readonly conflicts: ReadonlyArray<string>;
-  /** The paths each conflict names: a file above and what took part, such as its old name. */
-  readonly conflictPaths: ReadonlyArray<ReadonlyArray<string>>;
+  /** Those that theirs changed and ours has no version of, under any name: there is nothing of ours to merge. */
+  readonly deletedByOurs: ReadonlyArray<string>;
 }
 
+/** Makes a merge for each `<ours> <theirs>` line of its input, and prints what `parseMergeTrees` reads. */
+export const MERGE_TREES = ["merge-tree", "--stdin", "--messages"];
+
+const CONFLICTED_FILE = /^\d{6} [0-9a-f]+ ([123])\t([^]+)$/;
+
 /**
- * The output of `git merge-tree --stdin --messages --name-only` for `count` merges. Its exit status is 0 whatever they
- * do. Every field ends with a NUL: each merge's own status, where 1 is clean and 0 has conflicts (the reverse of an exit
- * status), its tree, its conflicted files and an empty field, then its messages and an empty field. A message is the
- * number of paths it names, those paths, its type and its text.
+ * The output of `MERGE_TREES` for `count` merges. Its exit status is 0 whatever they do. Every field ends with a NUL:
+ * each merge's own status (1 is clean, 0 has conflicts), its tree, the versions of its conflicted files (stage 1 is the
+ * base's, 2 ours, 3 theirs) and an empty field, then its messages (how many paths, those, a type, a text) and another.
  */
 export function parseMergeTrees(output: Uint8Array, count: number): ReadonlyArray<MergeProbe> {
   const fields = gitPaths(output);
@@ -72,16 +76,22 @@ export function parseMergeTrees(output: Uint8Array, count: number): ReadonlyArra
     if (status !== "0" && status !== "1") refuse(`has status "${status}", not 0 or 1`);
     const tree = next();
     if (!OBJECT_ID.test(tree)) refuse("has no tree");
-    const conflicts = new Set<string>();
-    const conflictPaths: Array<ReadonlyArray<string>> = [];
-    for (let file = next(); file !== ""; file = next()) conflicts.add(file);
+    const stages = new Map<string, string>();
+    for (let entry = next(); entry !== ""; entry = next()) {
+      const [, stage = "", file = ""] =
+        CONFLICTED_FILE.exec(entry) ?? refuse("lists a file without its stage");
+      stages.set(file, (stages.get(file) ?? "") + stage);
+    }
+    const conflicts = new Set(stages.keys());
+    const retyped = new Set<string>();
     for (let size = next(); size !== ""; size = next()) {
       if (!/^[1-9]\d{0,5}$/.test(size)) refuse("has a message without a number of paths");
       const paths = Array.from({ length: Number(size) }, filled);
       const type = filled();
       filled();
       if (!type.startsWith("CONFLICT")) continue;
-      conflictPaths.push(paths);
+      // Ours made the file a link, for one: Git lists the link, and the file of the other two under a name it makes up.
+      if (type === "CONFLICT (distinct modes)") paths.forEach((path) => retyped.add(path));
       // Git lists a conflicted file above. A conflict without one, such as a renamed folder whose files went to several
       // places, shows only in its message.
       if (!paths.some((path) => conflicts.has(path))) paths.forEach((path) => conflicts.add(path));
@@ -89,7 +99,10 @@ export function parseMergeTrees(output: Uint8Array, count: number): ReadonlyArra
     if (conflicts.size > 0 !== (status === "0")) {
       refuse(`has status ${status} with ${conflicts.size} conflicts`);
     }
-    merges.push({ tree, conflicts: [...conflicts], conflictPaths });
+    const deletedByOurs = [...stages].flatMap(([file, found]) =>
+      found === "13" && !retyped.has(file) ? [file] : [],
+    );
+    merges.push({ tree, conflicts: [...conflicts], deletedByOurs });
   }
   if (index !== fields.length - 1 || fields[index] !== "") {
     throw new Error(`more output follows the ${count} merges`);
@@ -104,10 +117,12 @@ interface GitFolder {
 
 /**
  * A repository's objects opened for probing. The probe knows commits by their hash alone, so a ref that moves during a
- * run changes nothing. `checks` keeps GitHub's answer on each commit, so one run never holds two.
+ * run changes nothing. `checks` keeps GitHub's answer on each commit, so one run never holds two, and `merges` keeps
+ * each merge by its line of input, so none is made twice.
  */
 export interface UpstreamProbe extends GitFolder {
   readonly checks: Map<string, UpstreamCommit["checks"]>;
+  readonly merges: Map<string, MergeProbe>;
 }
 
 const collectBytes = <E>(stream: Stream.Stream<Uint8Array, E>) =>
@@ -168,6 +183,13 @@ export const probeGit = (probe: GitFolder, args: ReadonlyArray<string>, stdin?: 
 export const probeGitLines = (probe: GitFolder, args: ReadonlyArray<string>) =>
   probeGit(probe, args).pipe(Effect.map((output) => output.toString().split("\n").filter(Boolean)));
 
+/**
+ * The fields of a `-z` report on commits. What a commit says or names can be in any encoding, and nobody can change it
+ * any more, so what is not UTF-8 is replaced. That is fine to count and to show, not to open a file by.
+ */
+export const probeGitFields = (probe: GitFolder, args: ReadonlyArray<string>) =>
+  probeGit(probe, args).pipe(Effect.map((output) => output.toString().split("\0").slice(0, -1)));
+
 /** The commits that `names`, such as `refs/remotes/origin/main`, stand for in `repository`. */
 export const resolveCommits = (repository: string, names: ReadonlyArray<string>) =>
   probeGitLines({ cwd: repository, env: {} }, [
@@ -175,16 +197,22 @@ export const resolveCommits = (repository: string, names: ReadonlyArray<string>)
     ...names.map((name) => `${name}^{commit}`),
   ]);
 
+/** `path` as a line of `objects/info/alternates`, where Git reads a C string in quotes. */
+const alternatesLine = (path: string) =>
+  `"${path.replace(/["\\]/g, "\\$&").replaceAll("\n", "\\n")}"\n`;
+
 export const openUpstreamProbe = Effect.fn("upstreamProbe.open")(function* (repository: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const [objects = "", objectFormat = ""] = yield* probeGitLines({ cwd: repository, env: {} }, [
+  const found = yield* probeGit({ cwd: repository, env: {} }, [
     "rev-parse",
     "--path-format=absolute",
     "--git-path",
     "objects",
     "--show-object-format",
   ]);
+  // The path can hold a line break, and the format cannot.
+  const [, objects = "", objectFormat = ""] = /^([^]*)\n(.+)\n$/.exec(found.toString()) ?? [];
   const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-upstream-probe-" });
   const gitDirectory = path.join(cwd, "probe.git");
   const env = {
@@ -208,8 +236,8 @@ export const openUpstreamProbe = Effect.fn("upstreamProbe.open")(function* (repo
   ]);
   const alternates = path.join(gitDirectory, "objects/info/alternates");
   yield* fs.makeDirectory(path.dirname(alternates), { recursive: true });
-  yield* fs.writeFileString(alternates, `${objects}\n`);
-  return { cwd, env, checks: new Map() } satisfies UpstreamProbe;
+  yield* fs.writeFileString(alternates, alternatesLine(objects));
+  return { cwd, env, checks: new Map(), merges: new Map() } satisfies UpstreamProbe;
 });
 
 /** What merging each `theirs` into its `ours` would make. */
@@ -217,15 +245,17 @@ export const probeMerges = Effect.fn("upstreamProbe.probeMerges")(function* (
   probe: UpstreamProbe,
   pairs: ReadonlyArray<{ readonly ours: string; readonly theirs: string }>,
 ) {
-  const output = yield* probeGit(
-    probe,
-    ["merge-tree", "--stdin", "--messages", "--name-only"],
-    pairs.map(({ ours, theirs }) => `${ours} ${theirs}\n`).join(""),
-  );
-  return yield* Effect.try({
-    try: () => parseMergeTrees(output, pairs.length),
-    catch: (cause) => new UpstreamProbeError({ step: "git merge-tree", exitCode: null, cause }),
-  });
+  const wanted = pairs.map(({ ours, theirs }) => `${ours} ${theirs}\n`);
+  const unknown = [...new Set(wanted)].filter((merge) => !probe.merges.has(merge));
+  if (unknown.length > 0) {
+    const output = yield* probeGit(probe, MERGE_TREES, unknown.join(""));
+    const made = yield* Effect.try({
+      try: () => parseMergeTrees(output, unknown.length),
+      catch: (cause) => new UpstreamProbeError({ step: "git merge-tree", exitCode: null, cause }),
+    });
+    unknown.forEach((merge, index) => probe.merges.set(merge, made[index]!));
+  }
+  return wanted.map((merge) => probe.merges.get(merge)!);
 });
 
 /** The files that conflict when `upstreamCommit` is merged into `base`. */
@@ -316,12 +346,13 @@ function splitFiles(changed: ReadonlyArray<string>, added: ReadonlyArray<string>
 const COMMIT_HEADER = /^((?:[0-9a-f]{40}|[0-9a-f]{64}))\x1f(.*)$/s;
 
 /**
- * `git log -z -M --name-status --format=%H%x1f%s`, kept to the commits that move or split files in bulk. Every field
- * ends with a NUL. A name can hold any other character, so only its place after a status tells it from a header.
+ * The fields of `git log -z -M --name-status --format=%H%x1f%s`, kept to the commits that move or split files in bulk.
+ * A name can hold any character but a NUL, so only its place after a status tells it from a header.
  */
-export function parseStructuralCommits(output: Uint8Array): ReadonlyArray<StructuralCommit> {
+export function parseStructuralCommits(
+  fields: ReadonlyArray<string>,
+): ReadonlyArray<StructuralCommit> {
   const found: Array<StructuralCommit> = [];
-  const fields = gitPaths(output).slice(0, -1);
   for (let index = 0; index < fields.length;) {
     const [, sha = "", subject = ""] = COMMIT_HEADER.exec(fields[index++]!) ?? [];
     const paths: Record<string, Array<string>> = { A: [], D: [], M: [], from: [], to: [] };
@@ -356,7 +387,7 @@ export function parseStructuralCommits(output: Uint8Array): ReadonlyArray<Struct
 
 /** The commits in `range` that rename, move or split files in bulk: each needs a tranche of its own. */
 export const structuralCommits = (probe: UpstreamProbe, range: string) =>
-  probeGit(probe, [
+  probeGitFields(probe, [
     "log",
     "--first-parent",
     "--diff-merges=first-parent",
@@ -442,7 +473,7 @@ export const upstreamCommits = Effect.fn("upstreamProbe.upstreamCommits")(functi
   range: string,
   { limit, skip = 0 }: { readonly limit: number; readonly skip?: number },
 ) {
-  const log = yield* probeGit(probe, [
+  const log = yield* probeGitFields(probe, [
     "log",
     "--first-parent",
     "-z",
@@ -451,14 +482,10 @@ export const upstreamCommits = Effect.fn("upstreamProbe.upstreamCommits")(functi
     "--format=%H%x1f%ct%x1f%B",
     range,
   ]);
-  const commits = log
-    .toString()
-    .split("\0")
-    .filter(Boolean)
-    .map((record) => {
-      const [sha = "", seconds = "", ...message] = record.split("\x1f");
-      return { sha, committedAt: Number(seconds) * 1000, message: message.join("\x1f") };
-    });
+  const commits = log.map((record) => {
+    const [sha = "", seconds = "", ...message] = record.split("\x1f");
+    return { sha, committedAt: Number(seconds) * 1000, message: message.join("\x1f") };
+  });
   const unknown = commits.flatMap(({ sha }) => (probe.checks.has(sha) ? [] : [sha]));
   const queries: Array<ReadonlyArray<string>> = [];
   for (let start = 0; start < unknown.length; start += CHECKS_PER_QUERY) {
@@ -480,7 +507,7 @@ const titleOf = (subject: string) => subject.replace(/\s*\(#\d+\)$/, "");
 /** A title without a prefix such as `feat(web): `, which a revert can leave out. */
 const withoutPrefix = (title: string) => title.replace(/^[a-z]+(?:\([^)]*\))?!?: /i, "");
 /** `Revert "<title>"`, `revert: <title>` or `revert(web): <title>`. */
-const REVERT_TITLE = /^revert\b(?:\([^)]*\))?!?:? "?(.+?)"?$/i;
+const REVERT_SUBJECT = /^revert\b(?:\([^)]*\))?!?:? (.+)$/i;
 
 /** How the subject of each upstream pull request that `text` names ends. */
 const pullRequestSuffixes = (text: string) =>
@@ -489,40 +516,58 @@ const pullRequestSuffixes = (text: string) =>
       repository.toLowerCase() === UPSTREAM_REPOSITORY ? [`(#${number})`] : [],
   );
 
+/** Whether `text`, with or without the quotes around it, is the subject or title of `commit`, maybe less its prefix. */
+const isQuotedBy = (text: string, commit: UpstreamCommit) => {
+  const subject = subjectOf(commit);
+  const spellings = [subject, titleOf(subject)].flatMap((title) => [title, withoutPrefix(title)]);
+  return spellings.includes(text) || spellings.includes(text.replace(/^"(.+)"$/, "$1"));
+};
+
+const withNumberIn = (text: string, commits: ReadonlyArray<UpstreamCommit>) => {
+  const suffixes = pullRequestSuffixes(text);
+  if (suffixes.length === 0) return [];
+  return commits.filter((commit) => suffixes.some((suffix) => subjectOf(commit).endsWith(suffix)));
+};
+
+/**
+ * Which of the `older` commits `commit` says it reverts. A text with two readings means the commits of both: one too
+ * many only costs the search a candidate, and one too few lets a sync stop at a reverted commit.
+ */
+function revertedBy(commit: UpstreamCommit, older: ReadonlyArray<UpstreamCommit>) {
+  const { message } = commit;
+  const shas = Array.from(
+    message.matchAll(/This reverts commit ([0-9a-f]{7,40})/g),
+    ([, sha = ""]) => sha,
+  );
+  const references = message.match(/^Reverts (?:[\w.-]+\/[\w.-]+)?#\d.*$/gm) ?? [];
+  const [, text = ""] = REVERT_SUBJECT.exec(subjectOf(commit)) ?? [];
+  // A number at the end belongs to the reverted commit when an older subject ends the same, and else to the revert.
+  const quoted = [text, titleOf(text)]
+    .filter(Boolean)
+    .map((quote) => older.filter((candidate) => isQuotedBy(quote, candidate)))
+    .find((candidates) => candidates.length > 0);
+  // Any other number in a title that is known is a part of it, not one more commit to revert.
+  const numbered = withNumberIn(text, quoted ?? older);
+  if (shas.length === 0 && references.length === 0) return quoted ?? numbered;
+  // Titles repeat, so a title alone adds nothing to a text that names its commit, also when `older` lacks that one.
+  return [
+    ...older.filter(({ sha }) => shas.some((start) => sha.startsWith(start))),
+    ...withNumberIn(references.join("\n"), older),
+    ...numbered,
+  ];
+}
+
 /**
  * The commits a later commit in `commits` (newest first) says it reverts. One that came back stays among them: which one
  * a revert of a revert brings back is not always clear, and the search has other commits to pick. Some of upstream's
  * reverts only describe what they undo, so the commits those revert are missing here.
  */
-function revertedCommits(commits: ReadonlyArray<UpstreamCommit>): ReadonlySet<string> {
-  const reverted = commits.flatMap((commit, position) => {
-    const { message } = commit;
-    const subject = subjectOf(commit);
-    const shas = Array.from(
-      message.matchAll(/This reverts commit ([0-9a-f]{7,40})/g),
-      ([, sha = ""]) => sha,
-    );
-    const references = message.match(/^Reverts (?:[\w.-]+\/[\w.-]+)?#\d.*$/gm) ?? [];
-    // Titles repeat, and one without a number does not say which commit it means: then none of them has settled. A
-    // revert whose text names its commit means that one alone, also when it is older than `commits`.
-    const isNamed = shas.length > 0 || references.length > 0;
-    const title = isNamed ? undefined : REVERT_TITLE.exec(titleOf(subject))?.[1];
-    // Its own number is among these, and no older commit has that one.
-    const suffixes = pullRequestSuffixes(
-      [/^revert\b/i.test(subject) ? subject : "", ...references].join("\n"),
-    );
-    if (shas.length === 0 && suffixes.length === 0 && title === undefined) return [];
-    return commits.slice(position + 1).filter((candidate) => {
-      const candidateSubject = subjectOf(candidate);
-      return (
-        shas.some((sha) => candidate.sha.startsWith(sha)) ||
-        suffixes.some((suffix) => candidateSubject.endsWith(suffix)) ||
-        (title !== undefined && withoutPrefix(titleOf(candidateSubject)) === withoutPrefix(title))
-      );
-    });
-  });
-  return new Set(reverted.map(({ sha }) => sha));
-}
+const revertedCommits = (commits: ReadonlyArray<UpstreamCommit>): ReadonlySet<string> =>
+  new Set(
+    commits.flatMap((commit, position) =>
+      revertedBy(commit, commits.slice(position + 1)).map(({ sha }) => sha),
+    ),
+  );
 
 /**
  * The newest of `commits` (newest first) that is at least 6 hours old, not reverted since, and green. When `isUnchecked`
@@ -542,12 +587,14 @@ export function anchorAmong(
 
 /**
  * The upstream commit a sync of `base` may merge up to, as `anchorAmong` picks it. `searched` is every candidate it
- * read, newest first: without an anchor, that is all `base` lacks.
+ * read, newest first: without an anchor, that is all `base` lacks. `newest` is a sample of `upstream`'s newest commits,
+ * whether `base` has them or not: it tells an upstream that has no checks from a few commits that lack them.
  */
 export const settledGreenAnchor = Effect.fn("upstreamProbe.settledGreenAnchor")(function* (
   probe: UpstreamProbe,
   base: string,
   upstream: string,
+  newest: ReadonlyArray<UpstreamCommit>,
 ) {
   const now = yield* Clock.currentTimeMillis;
   const searched: Array<UpstreamCommit> = [];
@@ -560,11 +607,7 @@ export const settledGreenAnchor = Effect.fn("upstreamProbe.settledGreenAnchor")(
     const isAll = page.length < ANCHOR_PAGE;
     const lacksChecks = (commits: ReadonlyArray<UpstreamCommit>) =>
       commits.every(({ checks }) => checks === "none");
-    // A few pending commits without checks can be a gap, so the ones before them have a say too.
-    const isUnchecked =
-      isAll &&
-      lacksChecks(searched) &&
-      lacksChecks(yield* upstreamCommits(probe, upstream, { limit: ANCHOR_PAGE }));
+    const isUnchecked = isAll && lacksChecks(searched) && lacksChecks(newest);
     const anchor = anchorAmong(searched, now, isUnchecked);
     if (anchor !== null || isAll) return { anchor, searched };
   }

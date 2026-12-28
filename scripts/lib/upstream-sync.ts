@@ -20,7 +20,7 @@ import {
   runGit,
   type UpstreamScenarioDrift,
 } from "./scenario-labels.ts";
-import { parseMergeTrees, UPSTREAM_URL } from "./upstream-sync-probe.ts";
+import { MERGE_TREES, parseMergeTrees, UPSTREAM_URL } from "./upstream-sync-probe.ts";
 
 // A busy main moves every few minutes while a sync's checks take an hour, so a sync that chased
 // it by re-merging never ended. These limits make a run land or hold within a working morning.
@@ -763,7 +763,7 @@ export function lockfileCheck(
 
 /** What merging `theirs` into `ours` would make, away from the checkout: the tree and the conflicts. */
 function mergeTree(worktree: string, ours: string, theirs: string) {
-  const merged = runGit(worktree, ["merge-tree", "--stdin", "--messages", "--name-only"], {
+  const merged = runGit(worktree, MERGE_TREES, {
     input: `${ours} ${theirs}\n`,
   });
   if (!merged.ok) throw new Error(`git merge-tree failed: ${merged.stderr}`);

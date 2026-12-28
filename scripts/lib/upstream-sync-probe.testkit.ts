@@ -51,8 +51,8 @@ export function fixtureRepository() {
     git("commit", "-q", "-m", message);
     return git("rev-parse", "HEAD");
   };
-  /** Puts `count` commits that each add a file to `filler/` on `branch`, dated `hoursAgo`. */
-  const fill = (branch: string, count: number, hoursAgo: number) => {
+  /** Puts `count` commits that each add a file to `folder`, a C string, on `branch`, dated `hoursAgo`. */
+  const fill = (branch: string, count: number, hoursAgo: number, folder = "filler") => {
     const seconds = Math.floor(Date.now() / 1000) - hoursAgo * 60 * 60;
     const commits = Array.from({ length: count }, (_, index) => [
       `commit refs/heads/${branch}`,
@@ -60,7 +60,7 @@ export function fixtureRepository() {
       "data 6",
       "filler",
       ...(index === 0 ? [`from refs/heads/${branch}^0`] : []),
-      `M 100644 inline filler/${count}-${index}.txt`,
+      `M 100644 inline "${folder}/${count}-${index}.txt"`,
       "data 0",
       "",
     ]);
@@ -93,18 +93,34 @@ const processHandle = (stdout: string) =>
     getOutputFd: () => Stream.empty,
   });
 
+export interface GitCall {
+  readonly args: ReadonlyArray<string>;
+  readonly stdin: string;
+}
+
 /**
  * Node's services with GitHub's answer from `checksOf`, which gets each commit GitHub is asked about in order. Without an
- * answer for a commit, undefined, GitHub's response leaves it out. Git stays real.
+ * answer for a commit, undefined, GitHub's response leaves it out. Git stays real, and `gitCalls` gets each call.
  */
-export const servicesWithGitHub = (checksOf: (sha: string) => CheckState | undefined) => {
+export const servicesWithGitHub = (
+  checksOf: (sha: string) => CheckState | undefined,
+  gitCalls: Array<GitCall> = [],
+) => {
   const spawner = Layer.effect(
     ChildProcessSpawner.ChildProcessSpawner,
     Effect.gen(function* () {
       const real = yield* ChildProcessSpawner.ChildProcessSpawner;
       return ChildProcessSpawner.make((command) => {
-        if (command._tag !== "StandardCommand" || command.command !== "gh") {
-          return real.spawn(command);
+        if (command._tag !== "StandardCommand") return real.spawn(command);
+        if (command.command !== "gh") {
+          const { stdin } = command.options;
+          const text = Stream.isStream(stdin)
+            ? Stream.mkString(Stream.decodeText(stdin))
+            : Effect.succeed("");
+          return Effect.flatMap(text, (read) => {
+            gitCalls.push({ args: command.args.map(String), stdin: read });
+            return real.spawn(command);
+          });
         }
         const asked = Array.from(
           command.args.join(" ").matchAll(/(c\d+): object\(oid: "(\w+)"\)/g),

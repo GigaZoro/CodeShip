@@ -321,7 +321,7 @@ describe("upstream sync", () => {
 
   it.each([
     { report: "a short conflict report", paths: [] },
-    // merge-tree names each conflict's path five times, so these take its report to 1.4 MB, past spawnSync's 1 MiB
+    // merge-tree names each conflict's path seven times, so these take its report to 2.1 MB, past spawnSync's 1 MiB
     // default.
     {
       report: "a conflict report past 1 MiB",

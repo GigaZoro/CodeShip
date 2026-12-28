@@ -5,6 +5,7 @@ import * as NodeURL from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import { isWindowsHost } from "@t3tools/shared/testing/hostPlatform";
 import * as Effect from "effect/Effect";
 import { describe, vi } from "vite-plus/test";
 
@@ -28,6 +29,9 @@ import { fixtureRepository, servicesWithGitHub } from "./upstream-sync-probe.tes
 
 const TREE = "a".repeat(40);
 const output = (...fields: ReadonlyArray<string>) => Buffer.from(fields.join("\0") + "\0");
+/** Stage 1 is the base's version of a file, 2 is ours and 3 is theirs. */
+const stages = (file: string, ...found: ReadonlyArray<1 | 2 | 3>) =>
+  found.map((stage) => `100644 ${"b".repeat(40)} ${stage}\t${file}`);
 const message = (type: string, ...paths: ReadonlyArray<string>) => [
   String(paths.length),
   ...paths,
@@ -37,28 +41,29 @@ const message = (type: string, ...paths: ReadonlyArray<string>) => [
 
 describe("parseMergeTrees", () => {
   const clean = ["1", TREE, "", ""];
-  const conflicted = ["0", TREE, "a.ts", "", ...message("CONFLICT (contents)", "a.ts"), ""];
+  const contents = [...stages("a.ts", 1, 2, 3), "", ...message("CONFLICT (contents)", "a.ts"), ""];
+  const conflicted = ["0", TREE, ...contents];
 
   it("reads clean and conflicted merges, where status 1 is clean and 0 has conflicts", () => {
     assert.deepEqual(parseMergeTrees(output(...clean, ...conflicted, ...clean), 3), [
-      { tree: TREE, conflicts: [], conflictPaths: [] },
-      { tree: TREE, conflicts: ["a.ts"], conflictPaths: [["a.ts"]] },
-      { tree: TREE, conflicts: [], conflictPaths: [] },
+      { tree: TREE, conflicts: [], deletedByOurs: [] },
+      { tree: TREE, conflicts: ["a.ts"], deletedByOurs: [] },
+      { tree: TREE, conflicts: [], deletedByOurs: [] },
     ]);
   });
 
   it("reads a clean merge with messages", () => {
     const merged = ["1", TREE, "", ...message("Auto-merging", "a.ts"), ""];
     assert.deepEqual(parseMergeTrees(output(...merged), 1), [
-      { tree: TREE, conflicts: [], conflictPaths: [] },
+      { tree: TREE, conflicts: [], deletedByOurs: [] },
     ]);
   });
 
   it("keeps paths that only took part in the conflict of a listed file out of the conflicts", () => {
-    const paths = ["after/a.ts", "before/a.ts"];
-    const moved = message("CONFLICT (directory rename suggested)", ...paths);
-    assert.deepEqual(parseMergeTrees(output("0", TREE, "after/a.ts", "", ...moved, ""), 1), [
-      { tree: TREE, conflicts: ["after/a.ts"], conflictPaths: [paths] },
+    const moved = message("CONFLICT (directory rename suggested)", "after/a.ts", "before/a.ts");
+    const fields = ["0", TREE, ...stages("after/a.ts", 3), "", ...moved, ""];
+    assert.deepEqual(parseMergeTrees(output(...fields), 1), [
+      { tree: TREE, conflicts: ["after/a.ts"], deletedByOurs: [] },
     ]);
   });
 
@@ -71,16 +76,21 @@ describe("parseMergeTrees", () => {
 
   it.each([
     ["an unknown status", ["2", TREE, "", ""], 'has status "2"'],
-    ["a clean status with conflicts", ["1", TREE, "a.ts", "", ""], "status 1 with 1 conflicts"],
+    [
+      "a clean status with conflicts",
+      ["1", TREE, ...stages("a.ts", 1, 2, 3), "", ""],
+      "status 1 with 1 conflicts",
+    ],
     ["a conflicted status without one", ["0", TREE, "", ""], "status 0 with 0 conflicts"],
     ["no tree", ["1", "", ""], "has no tree"],
-    ["a list of files without its end", ["0", TREE, "a.ts"], "is cut off"],
-    ["a message without its last path", ["0", TREE, "a.ts", "", "2", "a.ts"], "is cut off"],
-    ["a message without a count", ["0", TREE, "a.ts", "", "a.ts", ""], "without a number of paths"],
-    ["a message without paths", ["0", TREE, "a.ts", "", "0", "x", "x\n", ""], "number of paths"],
+    ["a file without its stage", ["0", TREE, "a.ts", "", ""], "lists a file without its stage"],
+    ["a list of files without its end", ["0", TREE, ...stages("a.ts", 1)], "is cut off"],
+    ["a message without its last path", ["0", TREE, "", "2", "a.ts"], "is cut off"],
+    ["a message without a count", ["0", TREE, "", "a.ts", ""], "without a number of paths"],
+    ["a message without paths", ["0", TREE, "", "0", "x", "x\n", ""], "number of paths"],
     ...["path", "type", "text"].map((name, empty): [string, Array<string>, string] => {
       const entry = ["a.ts", "CONFLICT (contents)", "text\n"].with(empty, "");
-      const fields = ["0", TREE, "a.ts", "", "1", ...entry, ""];
+      const fields = ["0", TREE, "", "1", ...entry, ""];
       return [`a message with an empty ${name}`, fields, "has a message with an empty field"];
     }),
     ["a missing merge", [], "merge 1 of 1 is cut off"],
@@ -173,6 +183,10 @@ describe("anchorAmong", () => {
     ["its pull request, with no number of its own", "revert(web): quicker lists (#12)"],
     ["its title after a conventional prefix", "revert(web): feat: new list (#13)"],
     ["its title without its own prefix", "revert: new list (#13)"],
+    [
+      "its number, whatever branch commit its text names",
+      "Revert it (#12) (#13)\n\nThis reverts commit 1234567.",
+    ],
   ])("skips a commit a later one reverts by %s", (_, text) => {
     const commits = [
       commit("fedcba9", 1, "green", text),
@@ -213,6 +227,58 @@ describe("anchorAmong", () => {
   it("skips every commit an unnumbered revert title could mean", () => {
     const commits = [commit("revert", 1, "green", 'Revert "Fix"'), ...twins];
     assert.strictEqual(anchorAmong(commits, now, false)?.sha, "before");
+  });
+
+  it.each([
+    ["the revert has none of its own", "revert: Fix (#1)"],
+    ["the revert has one of its own", "revert: Fix (#1) (#3)"],
+    ["the revert only quotes it", 'Revert "Fix (#1)"'],
+  ])("skips only the commit whose number ends the title when %s", (_, text) => {
+    const commits = [commit("revert", 1, "green", text), ...twins];
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "second");
+  });
+
+  it("keeps the commits that share a title with one that a revert names by an older number", () => {
+    const commits = [commit("revert", 1, "green", 'Revert "Fix (#9)" (#10)'), ...twins];
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "second");
+  });
+
+  it.each([
+    ["quotes at its end", 'feat: use "strict"', 'revert: use "strict" (#13)'],
+    ["quotes at its start", 'feat: "strict" mode', 'revert: "strict" mode (#13)'],
+    ["quotes at both ends", 'feat: "a" and "b"', 'revert: "a" and "b" (#13)'],
+    ["quotes within a quoted title", 'feat: use "strict"', 'Revert "feat: use "strict"" (#13)'],
+    ["an issue's number at its end", "fix: list (#77)", 'Revert "fix: list (#77)" (#13)'],
+    ["an issue's number within it", "fix: list of #77", 'Revert "fix: list of #77" (#13)'],
+  ])("skips a reverted commit whose title has %s", (_, title, text) => {
+    const commits = [
+      commit("revert", 1, "green", text),
+      commit("reverted", 7, "green", `${title} (#12)`),
+      commit("before", 8, "green"),
+    ];
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "before");
+  });
+
+  it.each([
+    ["its number", 'Revert "fix: finish #11 (#12)" (#13)'],
+    ["its title", 'Revert "fix: finish #11" (#13)'],
+    ["its hash", 'Revert "fix: finish #11 (#12)" (#13)\n\nThis reverts commit abcdef1.'],
+  ])("keeps a commit that only the title of the one reverted by %s mentions", (_, text) => {
+    const commits = [
+      commit("revert", 1, "green", text),
+      commit("abcdef1", 7, "green", "fix: finish #11 (#12)"),
+      commit("mentioned", 8, "green", "feat: list (#11)"),
+    ];
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "mentioned");
+  });
+
+  it("keeps a commit whose title differs from the reverted one in its prefix", () => {
+    const commits = [
+      commit("revert", 1, "green", 'Revert "feat: list" (#13)'),
+      commit("other", 7, "green", "fix: list (#12)"),
+      commit("reverted", 8, "green", "feat: list (#11)"),
+    ];
+    assert.strictEqual(anchorAmong(commits, now, false)?.sha, "other");
   });
 
   it("keeps a commit whose number only another repository's revert names", () => {
@@ -256,7 +322,7 @@ describe("parseStructuralCommits", () => {
     ...entries.flat(),
   ];
   const parse = (...records: ReadonlyArray<ReadonlyArray<string>>) =>
-    parseStructuralCommits(output(...records.flat()));
+    parseStructuralCommits(records.flat());
 
   it("keeps mass moves and splits, and drops ordinary commits", () => {
     const moves = Array.from({ length: 10 }, (_, i) => ["R100", `old/${i}.ts`, `new/${i}.ts`]);
@@ -442,6 +508,62 @@ describe("a fixture repository", () => {
     }).pipe(Effect.provide(servicesWithGitHub(() => null))),
   );
 
+  it.live("lists as deleted by ours only the files that ours has no version of", () =>
+    Effect.gen(function* () {
+      const { root, git, commit } = fixtureRepository();
+      const text = (last: string) => `${LINES.slice(0, 9).join("")}${last}\n`;
+      const names = ["gone", "gone-moved", "gone-replaced", "edited", "link", "moved"];
+      const base = commit(Object.fromEntries(names.map((name) => [`${name}.ts`, text(name)])));
+      git("checkout", "-q", "-b", "upstream");
+      const theirs = commit({
+        ...Object.fromEntries(names.map((name) => [`${name}.ts`, text(`their ${name}`)])),
+        "gone-moved.ts": null,
+        "after/gone-moved.ts": text("their gone-moved"),
+        "gone-replaced.ts": null,
+        "after/gone-replaced.ts": text("their gone-replaced"),
+      });
+      git("checkout", "-q", "main");
+      const target = git("rev-parse", `${base}:gone.ts`);
+      // Staged alone, for a file system without links.
+      git("update-index", "--cacheinfo", `120000,${target},link.ts`);
+      git("commit", "-q", "-m", "link");
+      git("checkout", "-q", "--detach");
+      const ours = git("rev-parse", "HEAD");
+      assert.include(git("ls-tree", ours, "link.ts"), "120000");
+      git("rm", "-q", "--cached", "gone.ts", "gone-moved.ts", "gone-replaced.ts", "moved.ts");
+      const add = (file: string, content: string) => {
+        NodeFS.mkdirSync(NodePath.dirname(NodePath.join(root, file)), { recursive: true });
+        NodeFS.writeFileSync(NodePath.join(root, file), content);
+        git("add", file);
+      };
+      add("edited.ts", text("our edited"));
+      add("ours/moved.ts", text("our moved"));
+      add("after/gone-replaced.ts", "a file of our own\n");
+      git("commit", "-q", "-m", "ours");
+
+      const [merge] = yield* openUpstreamProbe(root).pipe(
+        Effect.flatMap((probe) => probeMerges(probe, [{ ours: git("rev-parse", "HEAD"), theirs }])),
+        Effect.scoped,
+      );
+
+      assert.deepEqual(merge?.deletedByOurs, ["after/gone-moved.ts", "gone.ts"]);
+      assert.includeMembers(
+        [...merge!.conflicts],
+        ["after/gone-replaced.ts", "edited.ts", "link.ts", "ours/moved.ts"],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.live.skipIf(isWindowsHost)("borrows the objects of a repository with any folder name", () =>
+    Effect.gen(function* () {
+      const { home, root, ours, theirs } = conflictWith("text");
+      const odd = NodePath.join(home, 'line\nbreak "quoted" back\\slash');
+      NodeFS.renameSync(root, odd);
+
+      assert.deepEqual(yield* conflictsIn(odd, theirs, ours), ["a.txt"]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.live("reports a commit Git does not know as a failure, not as a clean merge", () =>
     Effect.gen(function* () {
       const { root, commit } = fixtureRepository();
@@ -557,6 +679,32 @@ describe("a fixture repository", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
+  it.live("reads a commit whose subject is not UTF-8", () =>
+    Effect.gen(function* () {
+      const { home, root, git, commit } = fixtureRepository();
+      const names = Array.from({ length: 10 }, (_, i) => `${i}.ts`);
+      const base = commit(Object.fromEntries(names.map((name) => [name, `${name}\n`])));
+      NodeFS.mkdirSync(NodePath.join(root, "moved"));
+      git("mv", ...names, "moved");
+      git("commit", "-q", "-m", "move cafe");
+      // `git commit` would turn the message into UTF-8 itself.
+      const raw = NodePath.join(home, "commit");
+      const text = git("cat-file", "commit", "HEAD").replace("move cafe", "move caf\xe9\n");
+      NodeFS.writeFileSync(raw, Buffer.from(text, "latin1"));
+      const moved = git("hash-object", "-t", "commit", "-w", raw);
+
+      const found = yield* openUpstreamProbe(root).pipe(
+        Effect.flatMap((probe) => structuralCommits(probe, `${base}..${moved}`)),
+        Effect.scoped,
+      );
+
+      assert.deepEqual(
+        found.map((move) => [move.subject, move.renamed]),
+        [["move caf\ufffd", 10]],
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   const PENDING = 301;
   const pendingRepository = (pending = PENDING) => {
     const { root, git, commit, fill } = fixtureRepository();
@@ -566,7 +714,11 @@ describe("a fixture repository", () => {
     const newest = git("rev-parse", "upstream");
     const oldest = git("rev-parse", `upstream~${pending - 1}`);
     const anchorSearch = openUpstreamProbe(root).pipe(
-      Effect.flatMap((probe) => settledGreenAnchor(probe, base, newest)),
+      Effect.flatMap((probe) =>
+        upstreamCommits(probe, newest, { limit: pending + 1 }).pipe(
+          Effect.flatMap((recent) => settledGreenAnchor(probe, base, newest, recent)),
+        ),
+      ),
       Effect.scoped,
     );
     return { anchorSearch, base, newest, oldest };
