@@ -15,6 +15,7 @@ import * as NodePath from "node:path";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
+import { constVoid } from "effect/Function";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
@@ -23,6 +24,7 @@ import * as Stream from "effect/Stream";
 
 import { createCdpRelayConnection, type CdpRelayConnection } from "./CdpRelay.ts";
 import {
+  FRAME_GONE_MESSAGE,
   type FrameDetachWatch,
   type InputDelivery,
   MODIFIER_BITS,
@@ -35,7 +37,8 @@ const encodeEvent = Schema.encodeSync(Schema.fromJsonString(DesktopBrowserEvent)
 const decodeCommand = Schema.decodeUnknownOption(Schema.fromJsonString(DesktopBrowserCommand));
 const lineEncoder = new TextEncoder();
 /** Relayed commands that use the page, if only to read it. */
-const PAGE_USE_METHOD = /^(?:Input\.|Page\.navigate$|Runtime\.(?:evaluate|callFunctionOn)$)/;
+const PAGE_USE_METHOD =
+  /^(?:Input\.|Page\.navigate$|DOM\.setFileInputFiles$|Runtime\.(?:evaluate|callFunctionOn)$)/;
 /** The page can tell of a press this long after a relay sent it, or after it was done with it. */
 const RELAYED_INPUT_WINDOW_MS = 5_000;
 const FILE_REQUESTS_METHOD = "Page.setInterceptFileChooserDialog";
@@ -209,16 +212,15 @@ const trackFrameSession = (
   }
 };
 
+/** Whether a session is the page's own or that of a frame that is still in it. */
+const sessionStands = (
+  { frameSessions }: { readonly frameSessions: ReadonlyMap<string, string> },
+  sessionId: string | undefined,
+) => sessionId === undefined || [...frameSessions.values()].includes(sessionId);
+
 const watchFrameDetach =
-  (tab: {
-    readonly frameSessions: Map<string, string>;
-    readonly frameDetachListeners: Map<string, Set<() => void>>;
-  }): FrameDetachWatch =>
+  (tab: { readonly frameDetachListeners: Map<string, Set<() => void>> }): FrameDetachWatch =>
   (sessionId, listener) => {
-    if (![...tab.frameSessions.values()].includes(sessionId)) {
-      listener();
-      return () => {};
-    }
     const listeners = tab.frameDetachListeners.get(sessionId) ?? new Set();
     tab.frameDetachListeners.set(sessionId, listeners);
     listeners.add(listener);
@@ -285,6 +287,8 @@ interface AttachedTab {
    * turn's start can reach us after its first command, so this holds focus once it does.
    */
   agentUsed: boolean;
+  /** Whether a step of the agent's runs that sent the page nothing yet, so it is no use of it yet. */
+  agentStepStarts: boolean;
   focusReleasing: boolean;
   /** Each session sharing the guest's one Chromium screencast; it stops with the last of them. */
   readonly screencasts: Map<
@@ -479,6 +483,9 @@ export const make = Effect.gen(function* () {
   /** Every use is told here: who used the page last decides where file requests go and what is heard. */
   const used = (activity: GuestActivity, by: GuestUser, newPage = false) => {
     activity.usedBy = by;
+    const tab = tabOf(activity.source);
+    // A step counts once, from the first thing it sends the page; a viewer takes over from it.
+    if (tab && by !== "person") tab.agentStepStarts = false;
     // What is still on its way asks again before it gets there.
     activity.arriving.clear();
     syncFileRequests(activity);
@@ -977,6 +984,7 @@ export const make = Effect.gen(function* () {
     tab.downloadDirectory = null;
     tab.pendingDownloadGuid = null;
     tab.agentUsed = false;
+    tab.agentStepStarts = false;
     cancelHeldDialog(tab.debuggee.webContents);
     dropFocusHolds(tab);
   };
@@ -1066,22 +1074,22 @@ export const make = Effect.gen(function* () {
       { owner, by }: Pick<RelayedInput, "by"> & { readonly owner: string | undefined },
     ) => {
       const arrival = Symbol(method);
-      const ready = async () => {
+      /** Runs `act` once nothing stops the input, and at once then, so that nothing still can. */
+      const whenReady = async <A>(act: () => A, frame = sessionId) => {
         for (;;) {
           if (!connected(owner)) throw new Error("The preview connection that sent this closed.");
+          if (!sessionStands(tab, frame)) throw new Error(t(FRAME_GONE_MESSAGE));
           if (annotated(method)) throw new Error(t(ANNOTATING_MESSAGE));
           if (by !== null) {
             activity.arriving.add(arrival);
             syncFileRequests(activity);
           }
-          if (tab.fileRequests.change === null) return;
+          if (tab.fileRequests.change === null) return act();
           await tab.fileRequests.change;
         }
       };
-      const deliver: InputDelivery = async (dispatch) => {
-        // Asked again: all of it can change while the input waits its turn.
-        await ready();
-        // Only now is it someone's act: until here a closed connection could still stop it.
+      const handedOver = async (dispatch: () => Promise<unknown>) => {
+        // Only now is it someone's act: until here something could still stop it.
         activity.relayedAt = performance.now();
         if (by !== null) used(activity, by);
         if (method === "Input.dispatchKeyEvent" && KEY_PRESS.has(params["type"])) {
@@ -1121,9 +1129,22 @@ export const make = Effect.gen(function* () {
           throw cause;
         }
       };
+      // Asked again: all of it can change while the input waits its turn.
+      const deliver: InputDelivery = (dispatch, frame) =>
+        whenReady(() => handedOver(dispatch), frame);
       try {
-        // The page's focus decides how typed input goes there, so it is read after this wait.
-        if (method.startsWith("Input.")) await ready();
+        if (method.startsWith("Input.")) {
+          // The page's focus decides how typed input goes there, so it is read after this wait.
+          await whenReady(constVoid);
+        } else if (
+          // The server runs scripts and navigates for itself too: only a step's are the agent's.
+          by === "agent" &&
+          tab.agentStepStarts &&
+          PAGE_USE_METHOD.test(method) &&
+          sessionStands(tab, sessionId)
+        ) {
+          used(activity, by);
+        }
         const result = await sendPageCommand(
           webContents,
           debuggee,
@@ -1174,7 +1195,6 @@ export const make = Effect.gen(function* () {
           if (method === FILE_REQUESTS_METHOD) {
             return listenForFileRequests(tab.fileRequests, sessionId, params["enabled"] === true);
           }
-          // Scripts and navigations are the server's own too: `agentStep` tells which are the agent's.
           const fromAgent = owner === undefined || !streamingOwners.has(owner);
           const by = fromAgent ? "agent" : POINTER_TRAVEL.has(params["type"]) ? null : "viewer";
           if (fromAgent && PAGE_USE_METHOD.test(method)) tab.agentUsed = true;
@@ -1343,6 +1363,7 @@ export const make = Effect.gen(function* () {
       frameStalled: false,
       painting: false,
       agentUsed: false,
+      agentStepStarts: false,
       focusReleasing: false,
       screencasts: new Map(),
       onMessage: (_event, method, params, sessionId) => {
@@ -1508,9 +1529,9 @@ export const make = Effect.gen(function* () {
         return;
       }
       if (command.value.type === "agentStep") {
-        const activity = activityOf(tab.debuggee.webContents);
-        if (command.value.active) used(activity, "agent");
-        else agentGoesOn(activity);
+        // The server can still refuse the step: it is a use once it sends the page something.
+        tab.agentStepStarts = command.value.active;
+        if (!command.value.active) agentGoesOn(activityOf(tab.debuggee.webContents));
         return;
       }
       if (command.value.type === "viewerActed") {

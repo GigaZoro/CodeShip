@@ -33,6 +33,7 @@ import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts"
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import * as BrowserSession from "./BrowserSession.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
+import { agentStep, settle } from "./DesktopBrowserHost.testing.ts";
 import * as PreviewManager from "./Manager.ts";
 import * as PreviewPasskeys from "./Passkeys.ts";
 
@@ -375,9 +376,6 @@ const makeTestPreviewWebContents = (
     capturePage,
   } as unknown as TestPreviewWebContents;
 };
-
-// oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
-const settle = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
 
 /** A debugger's answers that Playwright needs before it hears a page's dialogs. */
 const answerPlaywright = async (method: string) =>
@@ -2320,6 +2318,7 @@ describe("PreviewManager", () => {
     return {
       manager,
       guest,
+      agentStep: (active: boolean) => agentStep(host, serverTab, active),
       /** Sends one of the server's words about the tab. */
       say: (command: Record<string, unknown>) =>
         host
@@ -2332,7 +2331,7 @@ describe("PreviewManager", () => {
     Effect.gen(function* () {
       const now = vi.spyOn(performance, "now").mockReturnValue(1_000_000);
       yield* Effect.addFinalizer(() => Effect.sync(() => now.mockRestore()));
-      const { manager, guest, say } = yield* openSharedTab;
+      const { manager, guest, agentStep, say } = yield* openSharedTab;
       let shownMuted: boolean | undefined;
       yield* manager.subscribeStateChanges((_tabId, { audioMuted }) =>
         Effect.sync(() => {
@@ -2352,8 +2351,8 @@ describe("PreviewManager", () => {
       });
       const agentActs = Effect.gen(function* () {
         now.mockReturnValue(performance.now() + 1);
-        yield* say({ type: "agentStep", active: true });
-        yield* say({ type: "agentStep", active: false });
+        yield* agentStep(true);
+        yield* agentStep(false);
       });
       const personPresses = Effect.gen(function* () {
         now.mockReturnValue(performance.now() + 1);
@@ -2387,13 +2386,13 @@ describe("PreviewManager", () => {
 
       // They listen to this page, not to the one an agent opens over it, which can play at once.
       now.mockReturnValue(performance.now() + 1);
-      yield* say({ type: "agentStep", active: true });
+      yield* agentStep(true);
       const url = "https://example.com/clip";
       guest.events.emit("did-start-navigation", { url, isMainFrame: true, isSameDocument: false });
       expect(yield* muted).toBe(false);
       guest.events.emit("did-navigate", {}, url);
       expect(yield* muted).toBe(true);
-      yield* say({ type: "agentStep", active: false });
+      yield* agentStep(false);
       yield* personPresses;
       expect(yield* muted).toBe(false);
 
@@ -2724,13 +2723,9 @@ describe("PreviewManager", () => {
         const first = yield* openGuest(42);
         first.commit("https://example.com/");
         if (last === "agent") {
-          yield* host.handleCommandLine(
-            JSON.stringify({ type: "agentStep", ...serverTab, active: true }),
-          );
+          yield* agentStep(host, serverTab, true);
           first.commit("https://example.com/next");
-          yield* host.handleCommandLine(
-            JSON.stringify({ type: "agentStep", ...serverTab, active: false }),
-          );
+          yield* agentStep(host, serverTab, false);
         } else {
           first.events.emit(
             "before-mouse-event",
@@ -3012,9 +3007,7 @@ describe("PreviewManager", () => {
       expect(agents.ask().asked()).toBe(true);
       agents.guest.events.emit("-cancel-dialogs");
       now.mockReturnValue(1_120_000);
-      yield* host.handleCommandLine(
-        JSON.stringify({ type: "agentStep", ...agents.serverTab, active: true }),
-      );
+      yield* agentStep(host, agents.serverTab, true);
       const left = held();
       yield* manager.navigate("tab_43", "https://example.com/elsewhere");
       expect(left.answer.mock.calls).toEqual([[false, ""]]);
@@ -3768,9 +3761,7 @@ describe("PreviewManager", () => {
       expect(asks(agents.contents)).toBe(true);
 
       // The agent works in the person's own tab.
-      yield* host.handleCommandLine(
-        JSON.stringify({ type: "agentStep", ...persons.serverTab, active: true }),
-      );
+      yield* agentStep(host, persons.serverTab, true);
       expect(asks(persons.contents)).toBe(false);
       persons.press();
       expect(asks(persons.contents)).toBe(true);
@@ -3812,17 +3803,15 @@ describe("PreviewManager", () => {
           asks: !begin(false).cancelled,
           copies: begin(true).item.listenerCount("done") > 0,
         });
-        const step = (active: boolean) =>
-          host.handleCommandLine(JSON.stringify({ type: "agentStep", ...serverTab, active }));
         guest.events.emit("before-mouse-event", {}, { type: "mouseDown", button: "left" });
         expect(reachesPerson()).toEqual({ asks: true, copies: true });
 
-        yield* step(true);
+        yield* agentStep(host, serverTab, true);
         if (cause !== "download link") {
           const isMainFrame = cause === "page's navigation";
           guest.events.emit("did-start-navigation", { url, isMainFrame, isSameDocument: false });
         }
-        yield* step(false);
+        yield* agentStep(host, serverTab, false);
         now.mockReturnValue(1_060_000);
         expect(reachesPerson()).toEqual({ asks: false, copies: false });
 
@@ -4224,9 +4213,7 @@ describe("PreviewManager", () => {
         expect(yield* openBlankLink).toBe(false);
 
         for (const active of [true, false]) {
-          yield* host.handleCommandLine(
-            JSON.stringify({ type: "agentStep", ...serverTab, active }),
-          );
+          yield* agentStep(host, serverTab, active);
           expect(yield* openBlankLink).toBe(true);
         }
 

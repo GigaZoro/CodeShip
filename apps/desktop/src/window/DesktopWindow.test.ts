@@ -61,6 +61,7 @@ import {
   PRIMARY_PASTE_DISABLED_ARGUMENT,
 } from "../preview/GuestProtocol.ts";
 import * as DesktopBrowserHost from "../preview/DesktopBrowserHost.ts";
+import { settle } from "../preview/DesktopBrowserHost.testing.ts";
 import * as PreviewManager from "../preview/Manager.ts";
 import * as PreviewPasskeys from "../preview/Passkeys.ts";
 
@@ -1081,6 +1082,8 @@ describe("DesktopWindow", () => {
           if (sender !== "an agent") {
             sessionId = "t3-preview-page-1";
             yield* send({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
+            // A client knows the session, and the relay too, only once that is answered.
+            yield* settle;
             yield* send({ id: 2, method: "Page.startScreencast", sessionId });
           }
           yield* send({
@@ -1095,8 +1098,7 @@ describe("DesktopWindow", () => {
 
           // The page is still busy with that press when the person reloads it.
           if (ending === "loses its answer") answer.reject(new Error("target closed"));
-          // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
-          yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+          yield* settle;
           now.mockReturnValue(1_060_000);
           browserHost.personActed(page);
           rightClick(guest, { frame: busy });
@@ -1108,8 +1110,7 @@ describe("DesktopWindow", () => {
           assert.deepEqual(opened(), { menus: inIdleFrame, focused: [inIdleFrame, 0] });
           answer.resolve({});
           pageDone.resolve(0);
-          // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
-          yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
+          yield* settle;
           rightClick(guest, { frame: busy });
           assert.deepEqual(opened(), { menus: inIdleFrame, focused: [inIdleFrame, 0] });
 

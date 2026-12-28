@@ -77,7 +77,10 @@ export class DesktopBrowserChannel extends Context.Service<
     ) => Effect.Effect<void>;
     /** Never fails. A failed write means a broken channel; the next backend starts with no turns. */
     readonly turn: (threadId: string, active: boolean) => Effect.Effect<void>;
-    /** An agent's step on the page starts or ends; every other use of the page is the server's own. */
+    /**
+     * An agent's step on the page starts or ends: what goes to the page between the two is the
+     * agent's, and every other use of the page is the server's own.
+     */
     readonly agentStep: (key: DesktopTabKey, active: boolean) => Effect.Effect<void>;
     /** A person at a streamed viewer leaves the page or changes it without an input event. */
     readonly viewerActed: (key: DesktopTabKey) => Effect.Effect<void>;

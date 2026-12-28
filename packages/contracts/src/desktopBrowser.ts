@@ -80,7 +80,9 @@ export const DesktopBrowserCommand = Schema.Union([
   Schema.Struct({ type: Schema.Literal("awaiting"), ...TabKey, active: Schema.Boolean }),
   /**
    * Whether an agent's step that can change the page runs. The relayed commands do not say: the
-   * server reads the page's title and size with the same ones, whoever uses the page.
+   * server reads the page's title and size with the same ones, whoever uses the page. The page
+   * follows the agent from the first command of the step that uses it: the server can still refuse
+   * a step before it sends one.
    */
   Schema.Struct({ type: Schema.Literal("agentStep"), ...TabKey, active: Schema.Boolean }),
   /** A person at a viewer acts on the page, other than by input: the server does it for them. */

@@ -16,6 +16,7 @@ import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
 
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
+import * as Testing from "./DesktopBrowserHost.testing.ts";
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(DesktopBrowserEvent));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
@@ -38,6 +39,7 @@ const decodeCdpMessage = Schema.decodeUnknownSync(
   ),
 );
 const key = { threadId: "thread-1", tabId: "tab-1" };
+const { settle } = Testing;
 
 /** A host whose client already draws `key` at full detail, so its screenshots go out at once. */
 const makeDrawnHost = Effect.tap(DesktopBrowserHost.make, (host) =>
@@ -66,13 +68,14 @@ const sendInput = (
   host: DesktopBrowserHost.DesktopBrowserHost["Service"],
   method: string,
   params: Record<string, unknown>,
+  sessionId = "t3-preview-page",
 ) =>
   host
     .handleCommandLine(
       encodeJson({
         type: "cdp",
         ...key,
-        message: encodeJson({ id: 1, method, params, sessionId: "t3-preview-page" }),
+        message: encodeJson({ id: 1, method, params, sessionId }),
       }),
     )
     .pipe(Effect.andThen(settle));
@@ -93,10 +96,13 @@ const listenToPage = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
     Effect.andThen(command(host, 0, "Page.getFrameTree")),
     Effect.andThen(settle),
   );
-/** The server's word that an agent's step starts or ends. */
+const sayAgentStep = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], active: boolean) =>
+  Testing.sayAgentStep(host, key, active);
+const runScript = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], sessionId?: string) =>
+  Testing.runScript(host, key, ANSWERED_SCRIPT, sessionId);
 const agentStep = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], active: boolean) =>
-  host.handleCommandLine(encodeJson({ type: "agentStep", ...key, active }));
-/** An agent's step that sends the page no input, such as a script. */
+  Testing.agentStep(host, key, active, ANSWERED_SCRIPT);
+/** An agent's step that sends the page no input. */
 const agentActs = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
   Effect.andThen(agentStep(host, true), agentStep(host, false));
 /** A dialog that records what became of it. */
@@ -111,6 +117,9 @@ const pageDialog = () => {
   };
   return { answers, dialog };
 };
+
+/** A script the fake debugger answers at once and records nowhere. */
+const ANSWERED_SCRIPT = "answered at once";
 
 /** What a relay's end undoes on the page's debugger, as Chrome would for a client that left. */
 const RELAY_RESETS: ReadonlyArray<readonly [string, Record<string, unknown>]> = [
@@ -193,7 +202,7 @@ const makeDebuggee = (
   const debuggee = Object.assign(emitter, {
     sendCommand: (
       method: string,
-      params?: { id?: number; enabled?: boolean },
+      params?: { id?: number; enabled?: boolean; expression?: string },
       sessionId?: string,
     ) =>
       new Promise((resolve, reject) => {
@@ -203,6 +212,10 @@ const makeDebuggee = (
         }
         if (method === "Target.getTargetInfo") {
           resolve({ targetInfo: { targetId: "GUEST" } });
+          return;
+        }
+        if (params?.expression === ANSWERED_SCRIPT) {
+          resolve({ result: {} });
           return;
         }
         if (method === "Page.getFrameTree") {
@@ -319,10 +332,6 @@ const makeDebuggee = (
   };
 };
 
-/** Commands wait behind a focus emulation change; it settles within a macrotask. */
-// oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- a zero-delay macrotask boundary, not a wait for time
-const settle = Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)));
-
 /** Ends the session of the viewer below; the server and its other sessions stay. */
 const viewerLeaves = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =>
   host.handleCommandLine(
@@ -347,8 +356,8 @@ const connectViewer = (host: DesktopBrowserHost.DesktopBrowserHost["Service"]) =
     yield* raw({ id: 1, method: "Target.attachToTarget", params: { targetId: "GUEST" } });
     expect(yield* Queue.take(replies)).toBe(1);
     yield* raw({ id: 2, method: "Page.startScreencast", sessionId });
-    return (id: number, method: string, type: string) =>
-      raw({ id, method, params: { id, type }, sessionId });
+    return (id: number, method: string, type: string, params: Record<string, unknown> = {}) =>
+      raw({ id, method, params: { id, type, ...params }, sessionId });
   });
 
 const takeEvents = (host: DesktopBrowserHost.DesktopBrowserHost["Service"], count: number) =>
@@ -2625,6 +2634,130 @@ describe("DesktopBrowserHost", () => {
         const { answers, dialog } = pageDialog();
         host.pageDialogOpened(source, dialog);
         expect(answers.includes("shown")).toBe(last === "person");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    { last: "agent", presses: "viewer" },
+    { last: "person", presses: "viewer" },
+    { last: "person", presses: "agent" },
+  ] as const)(
+    "leaves a page to the $last when the frame a press of the $presses goes to is gone first",
+    ({ last, presses }) =>
+      Effect.gen(function* () {
+        const { host, debuggee, source, asks, openFrame, later } = yield* uploadPage(last, {
+          answer: (method) =>
+            method === "DOM.describeNode"
+              ? { node: { frameId: "FRAME-target" } }
+              : FRAME_LOOKUP[method],
+        });
+        const viewer = yield* connectViewer(host);
+        yield* settle;
+        debuggee.release();
+        yield* openFrame("FRAME");
+        // The press waits here for the app to save which of its own fields has the keyboard.
+        const { promise: focusSaved, resolve: saveFocus } = Promise.withResolvers<unknown>();
+        const executeJavaScript = vi.fn(() => focusSaved);
+        Object.assign(source, { hostWebContents: { isDestroyed: () => false, executeJavaScript } });
+        yield* presses === "viewer"
+          ? viewer(3, "Input.dispatchMouseEvent", "mousePressed", { x: 1, y: 1 })
+          : command(host, 3, "Input.dispatchMouseEvent");
+        yield* settle;
+        expect(executeJavaScript).toHaveBeenCalledOnce();
+
+        debuggee.emit("Target.detachedFromTarget", { sessionId: "FRAME" });
+        saveFocus(undefined);
+        yield* later(60_000);
+        expect(debuggee.sent).not.toContain(3);
+        expect(host.agentLedPage(source)).toBe(last === "agent");
+        expect(host.personLedPage(source)).toBe(last === "person");
+        expect(asks()).toBe(last === "person" ? "person" : "server");
+        const { answers, dialog } = pageDialog();
+        host.pageDialogOpened(source, dialog);
+        expect(answers.includes("shown")).toBe(last === "person");
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect.each([
+    {
+      what: "a dead key",
+      method: "Input.dispatchKeyEvent",
+      params: { type: "keyDown", key: "Dead" },
+    },
+    { what: "a composition", method: "Input.imeSetComposition", params: { text: "e" } },
+    {
+      what: "a press in a frame that is gone",
+      method: "Input.dispatchMouseEvent",
+      params: { type: "mousePressed" },
+      sessionId: "GONE-FRAME",
+    },
+  ])("leaves an unfocused page to the person when $what cannot go there", (input) =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, asks } = yield* uploadPage("person", {
+        answer: (method) =>
+          method === "Runtime.evaluate" ? { result: { value: true } } : undefined,
+      });
+      const sendInputEvent = vi.fn();
+      Object.assign(source, { sendInputEvent });
+      yield* sendInput(host, input.method, input.params, input.sessionId);
+      expect(sendInputEvent).not.toHaveBeenCalled();
+      expect(debuggee.methods).toEqual([]);
+      expect(host.personLedPage(source)).toBe(true);
+      expect(asks()).toBe("person");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("credits the agent with a step from the first thing it sends the page", () =>
+    Effect.gen(function* () {
+      const { host, debuggee, source, asks, openFrame, later } = yield* uploadPage("person");
+      const acts: Array<string> = [];
+      yield* host.acts.pipe(
+        Stream.runForEach(({ by }) => Effect.sync(() => acts.push(by))),
+        Effect.forkScoped,
+      );
+      yield* Effect.yieldNow;
+      const persons = () => {
+        const { answers, dialog } = pageDialog();
+        host.pageDialogOpened(source, dialog);
+        host.pageDialogClosed(source);
+        return [host.personLedPage(source), asks() === "person", answers.includes("shown")];
+      };
+
+      // The server refuses a wrong address, a stale element or a second file by itself.
+      yield* sayAgentStep(host, true);
+      yield* later(1_000);
+      expect(persons()).toEqual([true, true, true]);
+      yield* sayAgentStep(host, false);
+      expect(persons()).toEqual([true, true, true]);
+
+      // What the server then runs is its own, as is a script for a frame that is gone.
+      yield* runScript(host);
+      yield* openFrame("FRAME");
+      debuggee.emit("Target.detachedFromTarget", { sessionId: "FRAME" });
+      yield* sayAgentStep(host, true);
+      yield* runScript(host, "FRAME");
+      expect(persons()).toEqual([true, true, true]);
+      expect(acts).toEqual([]);
+
+      // The step still starts at its first script, after the person used the page meanwhile.
+      host.personActed(source);
+      yield* runScript(host);
+      expect(persons()).toEqual([false, false, false]);
+      expect(acts).toEqual(["person", "agent"]);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect.each(["its server leaves", "a viewer acts"] as const)(
+    "credits the agent with nothing of a step that sent the page nothing before %s",
+    (end) =>
+      Effect.gen(function* () {
+        const { host, source } = yield* uploadPage("person");
+        yield* sayAgentStep(host, true);
+        yield* host.handleCommandLine(
+          encodeJson({ type: end === "a viewer acts" ? "viewerActed" : "release", ...key }),
+        );
+        yield* runScript(host);
+        expect(host.agentLedPage(source)).toBe(false);
       }).pipe(Effect.scoped),
   );
 

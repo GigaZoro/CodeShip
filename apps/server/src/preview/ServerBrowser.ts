@@ -2301,7 +2301,8 @@ const make = Effect.gen(function* () {
   const desktopKey = ({ threadId, tabId }: ServerTab) => ({ threadId, tabId });
 
   /**
-   * Tells the desktop, which keeps a page quiet while the agent leads it, that the agent does.
+   * Tells the desktop, which keeps a page quiet while the agent leads it, that what this step sends
+   * the page is the agent's. A step refused before it sends anything leaves the page as it was.
    * `tab.control` runs one step at a time.
    */
   const asAgentStep = async <A>(tab: ServerTab, run: () => Promise<A>) => {

@@ -64,6 +64,7 @@ import * as ElectronApp from "../electron/ElectronApp.ts";
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import * as BrowserSession from "./BrowserSession.ts";
 import * as DesktopBrowserHost from "./DesktopBrowserHost.ts";
+import { agentStep } from "./DesktopBrowserHost.testing.ts";
 
 const { showMessageBox, showErrorBox } = vi.hoisted(() => ({
   showMessageBox: vi.fn<
@@ -695,7 +696,9 @@ describe("BrowserSession", () => {
       assert.isFunction(requestHandler);
       const guest = Object.assign(makeGuest(browserSession), { isLoadingMainFrame: () => false });
       const page = guest as unknown as Electron.WebContents;
-      const guestDebugger = Object.assign(new NodeEvents.EventEmitter(), { sendCommand: vi.fn() });
+      const guestDebugger = Object.assign(new NodeEvents.EventEmitter(), {
+        sendCommand: vi.fn(async () => ({})),
+      });
       const key = { threadId: "thread-1", tabId: "tab-1" };
       host.claimGuest(page, "person", key);
       host.attach(key, {
@@ -724,9 +727,7 @@ describe("BrowserSession", () => {
       );
 
       host.personActed(page);
-      for (const active of [true, false]) {
-        yield* host.handleCommandLine(JSON.stringify({ type: "agentStep", ...key, active }));
-      }
+      for (const active of [true, false]) yield* agentStep(host, key, active);
       now.mockReturnValue(1_060_000);
       const no = { certificate: false, location: false, app: false };
       assert.deepStrictEqual(yield* answers, no);
