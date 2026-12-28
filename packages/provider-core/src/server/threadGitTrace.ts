@@ -223,7 +223,7 @@ const CMD_CANARY = `set ${WINDOWS_PATH_ENV}=%PATH%&&if not defined ${GIT_EXEC_PA
  */
 export const POWERSHELL_CANARY = [
   "$ErrorActionPreference = 'Stop'",
-  `if ((Test-Path env:${GIT_EXEC_PATH_ENV}) -or (Get-ChildItem function:, alias: | Where-Object { $_.Name -match '^(.*[\\\\/])?(${WINDOWS_PROGRAM_NAMES})(\\.\\w+)?$' })) { exit 0 }`,
+  `if ((Test-Path env:${GIT_EXEC_PATH_ENV}) -or (Get-ChildItem function:, alias: | Where-Object { $_.Name -match '^(.*[\\\\/])?(${WINDOWS_PROGRAM_NAMES})(\\.[^.\\\\/]+)?$' })) { exit 0 }`,
   `$env:${WINDOWS_PATH_ENV} = $env:PATH`,
   `$env:${POWERSHELL_HOME_ENV} = $PSHOME`,
   `& git -c ('${TRACE2_CANARY_CONFIG_KEY}=' + $env:${CANARY_KEY_ENV}) --version | Out-Null`,
@@ -780,6 +780,7 @@ interface ShellProbeSpec {
   readonly args: ReadonlyArray<string>;
   /** Whether its canary starts and reports the shells a command can start. */
   readonly startsShells: boolean;
+  readonly isPowerShell?: true;
 }
 
 function buildPosixShellProbes(
@@ -952,6 +953,7 @@ const buildWindowsShellProbes = Effect.fnUntraced(function* (
       file: path,
       args: ["-NoLogo", "-NonInteractive", "-Command", POWERSHELL_CANARY],
       startsShells: false,
+      isPowerShell: true,
     });
   };
   addCmd(getProbeEnvValue(probeEnv, "COMSPEC", "win32") ?? "cmd.exe");
@@ -1026,6 +1028,7 @@ const changedWindowsProgramsVariable = Effect.fnUntraced(function* (
   canary: ReportedEnvironment,
   launchCanary: ReportedEnvironment,
   launchPath: string,
+  isPowerShell: boolean,
 ) {
   const extensionsOf = (environment: ReportedEnvironment) =>
     // PowerShell adds its own .CPL.
@@ -1051,7 +1054,7 @@ const changedWindowsProgramsVariable = Effect.fnUntraced(function* (
   const kept = keys.findIndex((_, start) =>
     launchKeys.every((key, index) => keys[start + index] === key),
   );
-  const powerShellHome = canary[POWERSHELL_HOME_ENV];
+  const powerShellHome = isPowerShell ? canary[POWERSHELL_HOME_ENV] : undefined;
   const trusted = new Set([
     gitRootKey,
     powerShellHome === undefined ? undefined : windowsPathKey(powerShellHome),
@@ -1228,6 +1231,7 @@ const verifyShellGitTraceProbes = Effect.fnUntraced(function* (input: {
         canary,
         input.launchCanary,
         launchPath,
+        spec.isPowerShell === true,
       );
       if (variable !== undefined) changed.add(variable);
     }
@@ -1292,9 +1296,9 @@ const isEmptyDirectory = (fileSystem: FileSystem.FileSystem, dir: string) =>
 
 /**
  * Verifies with a direct canary in `eventsDir` and bounded shell-invoked canaries in an isolated
- * temporary directory that `GIT_TRACE2_EVENT` and `GIT_TRACE2_MAX_FILES` survive the provider's
- * shell startup files and write readable Trace2 event files, and only then records the per-run
- * attribution marker. Returns `true` when tracing is proven live for `runId`.
+ * temporary directory that the variables of `threadGitTraceEnvironmentEntries` survive the
+ * provider's shell startup files and write readable Trace2 event files, and only then records the
+ * per-run attribution marker. Returns `true` when tracing is proven live for `runId`.
  */
 export const recordAttributedThreadGitTraceRun = Effect.fn("ThreadGitTrace.recordRun")(
   function* (input: {
