@@ -7,6 +7,8 @@ import type {
 import { describe, expect, it, vi } from "vite-plus/test";
 import { cdp, userEvent } from "vite-plus/test/browser";
 
+import "~/index.css";
+
 import { act, fakeTimers, render } from "../../test/render";
 
 const mocks = vi.hoisted(() => ({
@@ -196,14 +198,15 @@ describe("ServerBrowserSurface history", () => {
       mocks.painted?.();
       handlers.onViewport({ width: 400, height: 300 });
     });
-    const { left, top } = canvas.getBoundingClientRect();
+    // The picture keeps its shape, so the canvas has empty bands at its edges.
+    const { left, top, width, height } = canvas.getBoundingClientRect();
     const press = (type: "pointerdown" | "pointerup", button: number) =>
       canvas.dispatchEvent(
         new PointerEvent(type, {
           button,
           buttons: type === "pointerdown" ? 1 << button : 0,
-          clientX: left + 10,
-          clientY: top + 10,
+          clientX: left + width / 2,
+          clientY: top + height / 2,
           pointerType: "mouse",
           bubbles: true,
         }),
@@ -223,23 +226,31 @@ describe("ServerBrowserSurface history", () => {
 
 describe("ServerBrowserSurface dialogs", () => {
   // The page asks the same thing each time, so only the id tells its dialogs apart.
-  const ask = (id: string) =>
+  const ask = (id: string | null) =>
     act(() =>
       mocks.createClient.mock.calls.at(-1)![1].onControl?.({
         canOperate: true,
         controller: "you",
         generation: 1,
-        dialog: { id, type: "prompt", message: "Name?", defaultValue: "Guest" },
+        dialog:
+          id === null ? null : { id, type: "prompt", message: "Name?", defaultValue: "Guest" },
       }),
     );
   const answers = () => mocks.sent.filter((input) => input.type === "dialog");
 
   it("answers the dialog on screen, and starts a new one with its own text", async () => {
     setup();
-    const { screen } = await renderSurface("you");
+    const { screen, canvas } = await renderSurface("you");
     await using _screen = screen;
+    const pageSize = () => {
+      const { width, height } = canvas.parentElement!.getBoundingClientRect();
+      return { width, height };
+    };
+    const sizeBefore = pageSize();
 
     await ask("first");
+    // A page that grows reconnects its stream, which takes the dialog away.
+    expect(pageSize()).toEqual(sizeBefore);
     await screen.getByLabelText("Dialog response").fill("Alice");
     await ask("first");
     await screen.getByRole("button", { name: "Accept" }).click();
@@ -290,6 +301,8 @@ describe("ServerBrowserSurface dialogs", () => {
       { type: "dialog", accept: true, dialogId: "second", promptText: "Guest" },
     ]);
 
+    // The dialog would cover the file request.
+    await ask(null);
     const sendsFiles = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response());
     try {
       await chooseFiles("first");
