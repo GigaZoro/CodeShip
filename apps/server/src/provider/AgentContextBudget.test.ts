@@ -299,7 +299,7 @@ it.effect("keeps previously published tool inputs available", () =>
       if (name === "terminal_write" || name === "run_scheduled_task_now") {
         publishedSchema = withoutOptionalFields(inputSchema, ["clientRequestId"]);
       } else if (name === "schedule_task") {
-        publishedSchema = withoutOptionalFields(inputSchema, ["intent"]);
+        publishedSchema = withoutOptionalFields(inputSchema, ["intent", "noModel"]);
         // The binding input is unchanged. Earlier help predates passive schedules.
         const binding = publishedSchema.properties.bindToCurrentThread as Record<string, unknown>;
         expect(binding.description).toContain("unshared implementation");

@@ -512,6 +512,35 @@ function liveRateWindows(provider: ServerProvider, now: number) {
   return { limits, live, end, room };
 }
 
+function pickApplicableWindow(
+  provider: ServerProvider,
+  windows: ReadonlyArray<ServerProviderUsageWindow>,
+  end: (window: ServerProviderUsageWindow) => number,
+  model?: string | null,
+): ServerProviderUsageWindow | undefined {
+  if (model === undefined) return latestEnding(windows, end);
+  if (provider.driver === "cursor") {
+    const api = windows.find((window) => window.id === "apiPercentUsed");
+    const auto = windows.find((window) => window.id === "autoPercentUsed");
+    const pooled =
+      model !== null && !usesCursorAutoPool(model)
+        ? api
+        : auto && api && (end(auto) < end(api) ? auto : api);
+    return latestEnding(
+      windows.filter((window) =>
+        window === auto || window === api
+          ? window === pooled
+          : usageWindowAppliesToModel(provider, window, model),
+      ),
+      end,
+    );
+  }
+  return latestEnding(
+    windows.filter((window) => usageWindowAppliesToModel(provider, window, model)),
+    end,
+  );
+}
+
 /**
  * First applicable window at the soft-drain threshold, except usable final-day weekly quota.
  * Returns `undefined` while `usageAllowed === true` with no newer reading.
@@ -550,27 +579,60 @@ export function softDrainingUsageWindow(
   } else {
     windows = overThreshold;
   }
-  if (model === undefined) return latestEnding(windows, end);
-  if (provider.driver === "cursor") {
-    const api = windows.find((window) => window.id === "apiPercentUsed");
-    const auto = windows.find((window) => window.id === "autoPercentUsed");
-    const pooled =
-      model !== null && !usesCursorAutoPool(model)
-        ? api
-        : auto && api && (end(auto) < end(api) ? auto : api);
-    return latestEnding(
-      windows.filter((window) =>
-        window === auto || window === api
-          ? window === pooled
-          : usageWindowAppliesToModel(provider, window, model),
-      ),
-      end,
-    );
-  }
-  return latestEnding(
-    windows.filter((window) => usageWindowAppliesToModel(provider, window, model)),
-    end,
-  );
+  return pickApplicableWindow(provider, windows, end, model);
+}
+
+/**
+ * First applicable window inside the usage reserve held back from ordinary scheduled runs so
+ * repair work keeps room down to 0%. Unlike `softDrainingUsageWindow`, a provider's
+ * `usageAllowed === true` at 88–99% does not clear the reserve (it only lifts a stale 100% bar
+ * after a banked reset).
+ */
+export function usageReserveWindow(
+  provider: ServerProvider | undefined,
+  now: number,
+  model?: string | null,
+  thresholds?: {
+    readonly sessionPercent?: number;
+    readonly weeklyPercent?: number;
+  },
+): ServerProviderUsageWindow | undefined {
+  if (provider === undefined) return undefined;
+  const rated = liveRateWindows(provider, now);
+  if (rated === null) return undefined;
+  const { limits, live, end } = rated;
+  const sessionPercent = thresholds?.sessionPercent ?? DEFAULT_SOFT_DRAIN_5H_PERCENT;
+  const weeklyPercent = thresholds?.weeklyPercent ?? DEFAULT_SOFT_DRAIN_WEEKLY_PERCENT;
+  const allowedAt =
+    limits.usageAllowed === true ? Date.parse(limits.accountReadAt ?? limits.checkedAt) : NaN;
+  const overThreshold = live.filter((window) => {
+    if (
+      window.usedPercent < (window.kind === "weekly" ? weeklyPercent : sessionPercent) ||
+      finalDayWeeklyReset(provider, window, now) !== null
+    ) {
+      return false;
+    }
+    // A 100% reading that predates `usageAllowed === true` was lifted by a banked reset.
+    if (
+      window.usedPercent >= 100 &&
+      limits.usageAllowed === true &&
+      !(Date.parse(window.exhaustedSince ?? window.observedAt ?? "") > allowedAt)
+    ) {
+      return false;
+    }
+    return true;
+  });
+  const accountWide = (window: ServerProviderUsageWindow) =>
+    usageWindowAppliesToModel(provider, window, null);
+  const windows =
+    limits.usageAllowed === false && !overThreshold.some(accountWide)
+      ? (() => {
+          const held = live.filter(accountWide);
+          const fullest = Math.max(...held.map((window) => window.usedPercent));
+          return [...overThreshold, ...held.filter((window) => window.usedPercent === fullest)];
+        })()
+      : overThreshold;
+  return pickApplicableWindow(provider, windows, end, model);
 }
 
 /** Rank only known, usable weekly allowance. Admission and funding checks still apply. */

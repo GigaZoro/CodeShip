@@ -88,7 +88,7 @@ import {
 } from "@t3tools/contracts/model";
 import { explicitWorkflowTarget, workflowParticipant } from "@t3tools/contracts/providerWorkflow";
 import { isProviderAvailable, type ServerProviderModel } from "@t3tools/contracts/provider";
-import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   type ProviderInteractionMode,
   ProviderRequestKind,
@@ -113,6 +113,7 @@ import {
 import { SECRET_REQUEST_UNSAVED_NOTE } from "@t3tools/contracts/secretRequest";
 import {
   type RepoCapBypass,
+  type RepoCapExemption,
   delegatedRoleTag,
   isNonImplementationDelegatedRole,
   passiveIntentOf,
@@ -672,6 +673,7 @@ function scheduledTaskSummary(
       ? {}
       : { delegateProviders: task.delegateProviders }),
     ...(task.capExemption === undefined ? {} : { capExemption: task.capExemption }),
+    ...(task.noModel === true ? { noModel: true } : {}),
     ...(task.routingConstraints == null ? {} : { routingConstraints: task.routingConstraints }),
     ...(liveRuns === null
       ? {}
@@ -963,9 +965,18 @@ const isAdmissionRefusal = (error: OrchestratorMcpFailure) =>
  */
 export const requireMemoryForDelegation = Effect.fn(
   "OrchestratorMcpService.requireMemoryForDelegation",
-)(function* (admission: MemoryAdmission.MemoryAdmission["Service"]) {
+)(function* (
+  admission: MemoryAdmission.MemoryAdmission["Service"],
+  capExemption?: RepoCapExemption,
+) {
   const shortage = yield* admission.shortage;
   if (shortage === null) return;
+  if (
+    (capExemption === "broken_main" || capExemption === "incident") &&
+    !MemoryAdmission.isBelowMemoryHardFloor(shortage)
+  ) {
+    return;
+  }
   return yield* failure(
     "memory_short",
     `Memory is short on the machine that would run the task: ${MemoryAdmission.describeMemoryShortage(shortage)}. The task was not started; delegate it to another machine, or retry once memory frees up there.`,
@@ -3969,9 +3980,16 @@ const make = Effect.gen(function* () {
           "A shared task starts a new thread on each machine, so it can't be bound to this thread.",
         );
       }
+      if (input.noModel === true && input.bindToCurrentThread === true) {
+        return yield* failure(
+          "invalid_request",
+          "A no-model task runs no chat, so it can't be bound to this thread.",
+        );
+      }
       const bindToCurrentThread =
         input.bindToCurrentThread ??
         (input.shared !== true &&
+          input.noModel !== true &&
           passiveIntentOf(input.intent) === undefined &&
           parent !== undefined &&
           parent.thread.projectId === projectId);
@@ -3992,8 +4010,19 @@ const make = Effect.gen(function* () {
         input.modelSelection ??
         parent?.thread.modelSelection ??
         resolveScheduledTaskDefaultModelSelection(yield* readSettings, projectId, project) ??
-        (yield* projectDefaultModelSelection(project));
-      const derivedTitle = (input.prompt ?? input.promptFile ?? "").split("\n")[0]?.trim() ?? "";
+        (input.noModel === true
+          ? yield* projectDefaultModelSelection(project).pipe(
+              Effect.orElseSucceed(() => ({
+                instanceId: ProviderInstanceId.make("codex"),
+                model: "default",
+                quotaAwareAuto: true as const,
+              })),
+            )
+          : yield* projectDefaultModelSelection(project));
+      const derivedTitle =
+        (input.prompt ?? input.promptFile ?? input.runCondition?.command ?? "")
+          .split("\n")[0]
+          ?.trim() ?? "";
       const title =
         input.title ??
         (derivedTitle.length > 0
@@ -4047,7 +4076,10 @@ const make = Effect.gen(function* () {
           : bindToCurrentThread
             ? "continue"
             : "new_thread",
-        workspaceStrategy: yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
+        workspaceStrategy:
+          input.noModel === true
+            ? { type: "root" }
+            : yield* scheduledTaskWorkspaceStrategy(bindToCurrentThread, projectId),
         modelSelection,
         ...(fallbackModelSelections === undefined ? {} : { fallbackModelSelections }),
         followsDefaultModel: input.followsDefaultModel ?? input.modelSelection === undefined,
@@ -4066,6 +4098,7 @@ const make = Effect.gen(function* () {
         ...(input.maxLiveRuns === undefined ? {} : { maxLiveRuns: input.maxLiveRuns }),
         ...(input.intent === undefined ? {} : { intent: input.intent }),
         ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
+        ...(input.noModel === undefined ? {} : { noModel: input.noModel }),
         ...(input.routingConstraints === undefined
           ? {}
           : { routingConstraints: input.routingConstraints }),
@@ -4336,9 +4369,11 @@ const make = Effect.gen(function* () {
         );
         // Update workspace strategy on rebinding so unbound root tasks cannot run in the shared checkout.
         const workspaceStrategy =
-          (threadId === null) === (existing.threadId === null)
-            ? existing.workspaceStrategy
-            : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
+          input.noModel === true
+            ? ({ type: "root" } as const)
+            : (threadId === null) === (existing.threadId === null)
+              ? existing.workspaceStrategy
+              : yield* scheduledTaskWorkspaceStrategy(threadId !== null, existing.projectId);
         const upsertInput: ScheduledTaskUpsertInput = {
           id: existing.id,
           requireExisting: true,
@@ -4386,6 +4421,7 @@ const make = Effect.gen(function* () {
           ...(input.maxLiveRuns === undefined ? {} : { maxLiveRuns: input.maxLiveRuns }),
           ...(input.intent === undefined ? {} : { intent: input.intent }),
           ...(input.capExemption === undefined ? {} : { capExemption: input.capExemption }),
+          ...(input.noModel === undefined ? {} : { noModel: input.noModel }),
           ...(input.routingConstraints === undefined
             ? {}
             : { routingConstraints: input.routingConstraints }),
@@ -5775,9 +5811,15 @@ const make = Effect.gen(function* () {
                 accountRouting,
               );
             }
-            // Memory short here: the child waits its turn in the memory admission queue.
+            // Memory short here: the child waits its turn in the memory admission queue,
+            // except bounded repair work above the memory hard floor.
+            const memoryShortage = isRetryOfAcceptedDelegation
+              ? null
+              : yield* memoryAdmission.shortage;
             const waitForMemory =
-              !isRetryOfAcceptedDelegation && (yield* memoryAdmission.shortage) !== null;
+              memoryShortage !== null &&
+              ((input.capExemption !== "broken_main" && input.capExemption !== "incident") ||
+                MemoryAdmission.isBelowMemoryHardFloor(memoryShortage));
             const runtimeMode =
               reviewAssignment === undefined
                 ? yield* resolveRuntimeMode(parent.thread.runtimeMode, input.runtimeMode, target)

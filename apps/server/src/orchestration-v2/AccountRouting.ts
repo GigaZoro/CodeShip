@@ -87,6 +87,7 @@ import {
   refusalScopeCoversModel,
   usageHoldMs,
   usageObservationFresh,
+  usageReserveWindow,
   usageWindowLimitEnd,
   usageWindowAppliesToModel,
   usageWindowRefusalScope,
@@ -279,7 +280,13 @@ const CODEX_DRIVER = ProviderDriverKind.make("codex");
 type LimitInput = Pick<
   AccountRoutingContext,
   "settings" | "recordedLimits" | "nowMs" | "creditAccess"
->;
+> & {
+  /**
+   * False for ordinary scheduled work: holds back once every account enters the soft-drain usage
+   * reserve so repair and interactive work keep room down to 0%. Defaults to true.
+   */
+  readonly allowUsageReserve?: boolean | undefined;
+};
 
 const grantState = (provider: ServerProvider, input: LimitInput) =>
   PrepaidCreditSpend.creditGrantState(
@@ -333,6 +340,29 @@ function windowLimitEnd(provider: ServerProvider, input: LimitInput, model: stri
     ? null
     : usedUpWindowEnd(provider, input, model);
 }
+
+/**
+ * Like `windowLimitEnd`, but also holds back when the account has entered the soft-drain usage
+ * reserve (`softDrainingUsageWindow`) so ordinary scheduled runs leave the last slice for repair.
+ */
+function softDrainingWindowEnd(provider: ServerProvider, input: LimitInput, model: string | null) {
+  if (runsOnCredits(provider, input, model) || hasUsableApiCredit(provider, input.nowMs)) {
+    return null;
+  }
+  const exhausted = usedUpWindowEnd(provider, input, model);
+  if (exhausted !== null) return exhausted;
+  const draining = usageReserveWindow(provider, input.nowMs, model);
+  if (draining === undefined || provider.usageLimits === undefined) return null;
+  const modelScope = usageWindowRefusalScope(provider, draining, model);
+  return {
+    end: usageWindowLimitEnd(provider.usageLimits, draining),
+    estimated: !Number.isFinite(Date.parse(draining.resetsAt ?? "")),
+    ...(modelScope ? { refusal: { modelScope } } : {}),
+  };
+}
+
+const defaultWindowEndFor = (input: LimitInput) =>
+  input.allowUsageReserve === false ? softDrainingWindowEnd : windowLimitEnd;
 
 /**
  * Providers that meter models strictly by quota pools (e.g. Antigravity's Gemini and third-party
@@ -400,7 +430,7 @@ function accountLimitDetail(
   provider: ServerProvider,
   input: LimitInput,
   model?: string,
-  windowEndFor = windowLimitEnd,
+  windowEndFor = defaultWindowEndFor(input),
 ): LimitEnd | null {
   const refreshCooldown = authRefreshCooldownDetail(provider, input);
   if (isPayPerUseAccount(provider)) {
@@ -438,7 +468,7 @@ function usageLimitDetail(
   provider: ServerProvider,
   input: LimitInput,
   model?: string,
-  windowEndFor = windowLimitEnd,
+  windowEndFor = defaultWindowEndFor(input),
 ): LimitEnd | null {
   const canonical = model === undefined ? null : canonicalModel(provider, model);
   const allRefusals = input.recordedLimits.get(provider.instanceId) ?? [];
@@ -2617,6 +2647,8 @@ interface ScheduledUsageRequest {
     readonly currentInstanceId: ProviderInstanceId | null;
   };
   readonly cachedOnly?: boolean;
+  /** False for ordinary scheduled runs so the usage reserve stays open for repair work. */
+  readonly allowUsageReserve?: boolean;
 }
 
 /** Where a limited scheduled run goes: another account of its provider, else its saved fallbacks. */

@@ -395,12 +395,14 @@ older version reads only `lastRun`, so it runs an occurrence a newer machine
 ahead of it skipped: an extra run, never a missed one. The skip and its run
 record are one write, since the record is the evidence other machines read.
 
-A machine checks live runs before claiming, and critical memory pressure. Without a
-run condition it also checks any memory shortage, usage and capacity then. A
+A machine checks live runs before claiming, and the memory hard floor. Without a
+run condition it also checks any memory shortage, usage and capacity then (reading
+repair `capExemption` first so bounded repair work can pass the reserve one at a time). A
 condition needs neither a model nor a chat seat, so only the holder runs it, even on
 a full machine. Otherwise a full machine could keep reporting capacity refusals for
-an empty queue. It runs while memory is short too, because it may be the repair that
-frees the memory. A listed task's `heldRuns` are those of its `liveRuns` that only
+an empty queue. It runs while memory is short (above the hard floor) too, because it may
+be the repair that frees the memory; `noModel: true` tasks finish right after the check
+without launching a chat or worktree. A listed task's `heldRuns` are those of its `liveRuns` that only
 wait for that machine (its update, a repository slot, account usage); a peer subtracts
 them, so a held run leaves the occurrence to another machine. An older version lists
 none, and all its live runs count. A no-work result settles the occurrence. When the

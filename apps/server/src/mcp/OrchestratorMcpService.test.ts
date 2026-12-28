@@ -16674,6 +16674,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
 
         // saveScheduledTask forwards capExemption and routingConstraints and listScheduledTasks exposes them.
         const savedCapExemptions: Array<string | null | undefined> = [];
+        const savedNoModels: Array<boolean | undefined> = [];
         const savedRoutingConstraints: Array<ScheduledTaskUpsertInput["routingConstraints"]> = [];
         const savedRouting = {
           minTier: "deep" as const,
@@ -16692,6 +16693,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           runtimeMode: "full-access" as const,
           interactionMode: "default" as const,
           capExemption: "broken_main" as const,
+          noModel: true,
           routingConstraints: savedRouting,
           createdAt: "2026-11-28T00:00:00Z",
           updatedAt: "2026-11-28T00:00:00Z",
@@ -16707,6 +16709,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           id: ScheduledTaskId.make("task:ordinary"),
           title: "Ordinary",
           capExemption: null,
+          noModel: false,
           routingConstraints: null,
         } as unknown as ScheduledTask;
         const scheduleDeps = Layer.mergeAll(
@@ -16735,6 +16738,7 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             upsert: (upsertInput: ScheduledTaskUpsertInput) => {
               savedCapExemptions.push(upsertInput.capExemption);
               savedRoutingConstraints.push(upsertInput.routingConstraints);
+              savedNoModels.push(upsertInput.noModel);
               return Effect.succeed({ task: savedTask, created: true });
             },
             list: () => Effect.succeed({ tasks: [savedTask, ordinaryTask] }),
@@ -16750,6 +16754,8 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
             prompt: "Repair main",
             schedule: { type: "interval", everyMs: 60_000 },
             capExemption: "broken_main",
+            noModel: true,
+            runCondition: { command: "node scripts/repair.mjs" },
             routingConstraints: savedRouting,
           });
           yield* service.updateScheduledTask(scope, {
@@ -16758,27 +16764,32 @@ describe("OrchestratorMcpService capacity and automatic placement", () => {
           });
           yield* service.updateScheduledTask(scope, {
             scheduledTaskId: savedTask.id,
+            noModel: false,
             routingConstraints: null,
           });
           return yield* service.listScheduledTasks(scope, {});
         }).pipe(Effect.provide(layerOrchestratorService.pipe(Layer.provide(scheduleDeps))));
         assert.deepEqual(savedCapExemptions, ["broken_main", undefined, undefined]);
+        assert.deepEqual(savedNoModels, [true, undefined, false]);
         assert.deepEqual(savedRoutingConstraints, [savedRouting, undefined, null]);
         assert.deepEqual(
           listedScheduled.tasks.map((task) => ({
             scheduledTaskId: task.scheduledTaskId,
             capExemption: task.capExemption,
+            noModel: task.noModel,
             routingConstraints: task.routingConstraints,
           })),
           [
             {
               scheduledTaskId: savedTask.id,
               capExemption: "broken_main",
+              noModel: true,
               routingConstraints: savedRouting,
             },
             {
               scheduledTaskId: ordinaryTask.id,
               capExemption: null,
+              noModel: undefined,
               routingConstraints: undefined,
             },
           ],

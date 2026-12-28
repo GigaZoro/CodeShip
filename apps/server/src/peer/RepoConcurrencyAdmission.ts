@@ -267,6 +267,12 @@ export type RepoConcurrencyCheckInput = {
    * holders may be waiting on it, but it holds its seats while it starts so a drain counts them.
    */
   readonly exempt?: boolean;
+  /**
+   * When `exempt` is true, whether the start may exceed this machine's configured implementation
+   * seats. Defaults to true; false serializes repair starts to one at a time while the machine is
+   * full.
+   */
+  readonly allowOverMachineSeats?: boolean;
   /** Only a blocker retry from this chat in this project can claim its place. */
   readonly requesterThreadId?: ThreadId;
   /** Assumes this thread is running an active turn when checking whether waking it and launching both fit. */
@@ -2330,6 +2336,52 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     breakdown: [],
   });
 
+  const checkLocalExemptSeats = Effect.fnUntraced(function* (
+    input: RepoConcurrencyCheckInput,
+    requestedCount: number,
+  ) {
+    if (input.allowOverMachineSeats !== false) return null;
+    if (budget.limit === 0) {
+      return {
+        allowed: false,
+        activeCount: 0,
+        requestedCount,
+        limit: 0,
+        repoKey: null,
+        breakdown: [],
+        gateFailure: "machine_full" as const,
+      } satisfies RepoConcurrencyDecision;
+    }
+    const occupied = yield* MachinePlacement.readLocalCapacityWithUnits({
+      hostResources,
+      memoryAdmission,
+      projections,
+      projects,
+      readRepositoryIdentity,
+      worktreeCapacity,
+      repoCap: capFor,
+      targetRepoKeys: [],
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, platform),
+      Effect.map(
+        ({ capacity }) =>
+          (capacity.occupiedImplementationSeats ?? capacity.activeThreads) + machineReservations,
+      ),
+      // Unknown local capacity is never overridden when another repair is already running.
+      Effect.catchDefect(() => Effect.succeed(budget.limit)),
+    );
+    if (occupied + requestedCount <= budget.limit) return null;
+    return {
+      allowed: false,
+      activeCount: occupied,
+      requestedCount,
+      limit: budget.limit,
+      repoKey: null,
+      breakdown: [{ environmentId: "local", label: "local", count: occupied }],
+      gateFailure: "machine_full" as const,
+    } satisfies RepoConcurrencyDecision;
+  });
+
   // No repository lock, peer probe or main-health read: an urgent start waits for none of them.
   const withExemptSeats = <A, E, R>(
     requestedCount: number,
@@ -2449,6 +2501,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const input = yield* keepingExemption(request);
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
+      const seatRefusal = yield* checkLocalExemptSeats(input, requestedCount);
+      if (seatRefusal !== null) return seatRefusal;
       yield* journalStart(input, requestedCount);
       return exemptDecision(requestedCount);
     }
@@ -2605,6 +2659,8 @@ const make = Effect.fn("RepoConcurrencyAdmission.make")(function* (
     const input = yield* keepingExemption(request);
     const requestedCount = Math.max(1, Math.floor(input.requestedCount ?? 1));
     if (input.exempt === true) {
+      const seatRefusal = yield* checkLocalExemptSeats(input, requestedCount);
+      if (seatRefusal !== null) return { admitted: false, decision: seatRefusal };
       yield* journalStart(input, requestedCount);
       return yield* Effect.uninterruptibleMask((restore) => {
         let taken: RepoSlotReservations.SlotReservation | undefined;
@@ -2793,20 +2849,27 @@ export const layerTest = (
     | Partial<RepoConcurrencyAdmission["Service"]>
     | ((input: RepoConcurrencyCheckInput) => Effect.Effect<RepoConcurrencyDecision>),
 ): Layer.Layer<RepoConcurrencyAdmission> => {
-  // Every fake keeps the service's promise that an exempt start is never refused.
+  // Every fake keeps the service's promise that an exempt start is never refused, except when
+  // allowOverMachineSeats is false (a second repair while local machine seats are full).
   const honorExempt =
     (checkFn: RepoConcurrencyAdmission["Service"]["check"]) =>
-    (input: RepoConcurrencyCheckInput): Effect.Effect<RepoConcurrencyDecision> =>
-      input.exempt === true
-        ? Effect.succeed({
-            allowed: true,
-            activeCount: 0,
-            requestedCount: Math.max(1, Math.floor(input.requestedCount ?? 1)),
-            limit: RepoCapTuning.REPO_CAP_INITIAL,
-            repoKey: null,
-            breakdown: [],
-          })
-        : checkFn(input);
+    (input: RepoConcurrencyCheckInput): Effect.Effect<RepoConcurrencyDecision> => {
+      if (input.exempt !== true) return checkFn(input);
+      const exemptAllowed: RepoConcurrencyDecision = {
+        allowed: true,
+        activeCount: 0,
+        requestedCount: Math.max(1, Math.floor(input.requestedCount ?? 1)),
+        limit: RepoCapTuning.REPO_CAP_INITIAL,
+        repoKey: null,
+        breakdown: [],
+      };
+      if (input.allowOverMachineSeats !== false) return Effect.succeed(exemptAllowed);
+      return checkFn(input).pipe(
+        Effect.map((decision) =>
+          !decision.allowed && decision.gateFailure === "machine_full" ? decision : exemptAllowed,
+        ),
+      );
+    };
   const defaultWithReservation = (
     checkFn: RepoConcurrencyAdmission["Service"]["check"],
   ): RepoConcurrencyAdmission["Service"]["withReservation"] =>

@@ -97,6 +97,7 @@ interface DestinationOptions {
   readonly accepts?: (provider: ServerProvider, selection: ModelSelection) => boolean;
   readonly requiredOptions?: ModelSelection["options"];
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly allowUsageReserve?: boolean | undefined;
 }
 
 const workSeries = (workClass: string, role?: DelegatedTaskRole | null) =>
@@ -711,7 +712,18 @@ const chooseRoute = Effect.fn("AutoQuota.chooseRoute")(function* (
   for (const { profiles } of futureChoices)
     for (const s of profiles)
       if (!selections.some((p) => modelSelectionsEqual(p, s))) selections.push(s);
-  const accounts = autoQuotaCapacities({ ...context, selections });
+  const rawAccounts = autoQuotaCapacities({ ...context, selections });
+  const accounts =
+    workClass === "scheduled" && options.allowUsageReserve === false
+      ? rawAccounts.map((entitlement) => ({
+          ...entitlement,
+          routes: entitlement.routes.map((route) =>
+            route.usageReserveRecovery !== undefined && route.recovery.kind === "ready"
+              ? { ...route, recovery: route.usageReserveRecovery }
+              : route,
+          ),
+        }))
+      : rawAccounts;
   const now = context.nowMs;
   const since = now - usageHistoryForRoutingMs;
   // Use a sliding hour of committed starts. Crossing a wall-clock boundary

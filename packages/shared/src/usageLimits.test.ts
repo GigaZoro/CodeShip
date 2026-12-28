@@ -38,6 +38,7 @@ import {
   planCapacityExpiresBeforeApiCredit,
   shouldUseClaudeApiCredits,
   softDrainingUsageWindow,
+  usageReserveWindow,
   paceOf,
   paceRemainingPercent,
   poolResetSummary,
@@ -4328,7 +4329,18 @@ describe("accountHeadroomPercent", () => {
     });
     expect(exhaustedUsageWindow(allowedAfterReset, now, "gpt-5.4")).toBeUndefined();
     expect(softDrainingUsageWindow(allowedAfterReset, now, "gpt-5.4")).toBeUndefined();
+    expect(usageReserveWindow(allowedAfterReset, now, "gpt-5.4")).toBeUndefined();
     expect(accountHeadroomPercent(allowedAfterReset, now, "gpt-5.4")).toBe(65);
+
+    const allowedInReserve = provider({
+      usageLimits: {
+        checkedAt,
+        accountReadAt: checkedAt,
+        usageAllowed: true,
+        windows: [{ ...sessionWindow, usedPercent: 90 }],
+      },
+    });
+    expect(usageReserveWindow(allowedInReserve, now, "gpt-5.4")?.id).toBe("five_hour");
 
     const onlyStaleExhausted = provider({
       usageLimits: {

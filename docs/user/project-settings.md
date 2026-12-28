@@ -395,9 +395,14 @@ from a file** and give the file's path from the repository's root, such as
 
 ## Skip runs while accounts are out of usage
 
-A scheduled run does not start when every account it could use is out of usage:
+An ordinary scheduled run does not start once every account it could use has
+entered the usage reserve or reached 0% left:
 the account its model runs on, or, with **Switch to another account, else resume
-when the limit resets** on, every account of that provider. **Run history** lists
+when the limit resets** on, every account of that provider. Bounded repair tasks
+(`capExemption: "broken_main"` or `"incident"`) can still start one at a time
+while reserve usage remains, and stop once every account reaches 0%. Clean-up
+and health tasks marked `noModel: true` run their pre-run check directly without
+a model or worktree, even when every account is at 0%. **Run history** lists
 the time as skipped and says until when the accounts are limited; the task's run
 count and last run do not change. A **Once** task moves to that time instead.
 
@@ -436,12 +441,16 @@ regular timing.
 
 ## Wait while memory is short
 
-Automated work does not start while the machine that would run it is short of
-memory. A scheduled run is skipped, and **Run history** names the reading. The
+Ordinary automated work does not start while the machine that would run it is
+below the memory reserve. Bounded repair tasks (`capExemption: "broken_main"`
+or `"incident"`) can still start one at a time between the reserve and the
+memory hard floor; below the hard floor, nothing starts — not even repair tasks
+or pre-run checks. A skipped scheduled run names the reading in **Run history**. The
 task tries again 5 minutes later, or at its next time if that is sooner, until
 memory frees up, so a daily task still runs that day. A task with
-[Check before running](#check-before-running) still runs its check, unless macOS
-reports critical memory pressure, and only the chat waits. Memory is read again
+[Check before running](#check-before-running) still runs its check above the
+hard floor, and only the chat waits (a `noModel: true` task runs its check
+directly with no chat or worktree). Memory is read again
 after the check answers and after a prompt file is read.
 An emulator or simulator an agent asks to start stays off. A command an agent
 runs with `t3_command_run` is never refused: it waits its turn and starts once

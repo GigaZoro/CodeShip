@@ -19,7 +19,9 @@ import {
   remainingUsagePercent,
   shouldUseClaudeApiCredits,
   softDrainingUsageWindow,
+  usageReserveWindow,
   usageWindowAppliesToModel,
+  usageWindowLimitEnd,
   usageWindowScope,
 } from "@t3tools/shared/usageLimits";
 import {
@@ -42,6 +44,8 @@ export interface AutoQuotaRoute {
   /** The week reset after the last reading, and only a turn can read the new one. */
   readonly unreadWeek?: true;
   readonly softDraining?: boolean;
+  /** When the usage-reserve window resets, for ordinary scheduled runs that hold back in reserve. */
+  readonly usageReserveRecovery?: AutoQuotaRecovery;
   readonly recovery: AutoQuotaRecovery;
   readonly refusal?: LimitRefusal;
   readonly inventory: "measured" | "partial" | "unknown";
@@ -387,6 +391,26 @@ export function autoQuotaCapacities(
         const planReset = onPlan
           ? expiringPlanReset(observed, input.nowMs, admission.model, Infinity)
           : null;
+        const drainingWindow = !usingIncludedApiCredits
+          ? softDrainingUsageWindow(observed, input.nowMs, admission.model)
+          : undefined;
+        const reserveWindow = !usingIncludedApiCredits
+          ? usageReserveWindow(observed, input.nowMs, admission.model)
+          : undefined;
+        const usageReserveRecovery: AutoQuotaRecovery | undefined =
+          reserveWindow === undefined || observed.usageLimits === undefined
+            ? undefined
+            : (() => {
+                const endMs = usageWindowLimitEnd(observed.usageLimits, reserveWindow);
+                if (!Number.isFinite(endMs)) return { kind: "unknown" as const };
+                return {
+                  kind: Number.isFinite(Date.parse(reserveWindow.resetsAt ?? ""))
+                    ? ("measured" as const)
+                    : ("estimated" as const),
+                  atMs: endMs,
+                  waitMs: Math.max(0, endMs - input.nowMs),
+                };
+              })();
         routes.push({
           selection: { ...selection, model: admission.model },
           onCredits: admission.onCredits,
@@ -394,10 +418,8 @@ export function autoQuotaCapacities(
           ...(onPlan && hasUnreadWeek(observed, input.nowMs, admission.model)
             ? { unreadWeek: true as const }
             : {}),
-          ...(!usingIncludedApiCredits &&
-          softDrainingUsageWindow(observed, input.nowMs, admission.model)
-            ? { softDraining: true }
-            : {}),
+          ...(drainingWindow ? { softDraining: true } : {}),
+          ...(usageReserveRecovery ? { usageReserveRecovery } : {}),
           recovery: recoveryOf(admission, input.nowMs),
           ...(admission.refusal ? { refusal: admission.refusal } : {}),
           inventory,

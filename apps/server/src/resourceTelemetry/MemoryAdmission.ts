@@ -19,7 +19,12 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as ServerSettings from "../serverSettings.ts";
 import { parseVmStat } from "./HostResources.ts";
 
+const MIB = 1024 ** 2;
 const GIB = 1024 ** 3;
+const HARD_FLOOR_COMPRESSOR_MIN_SHARE = 0.5;
+const HARD_FLOOR_COMPRESSOR_HEADROOM = 0.15;
+const HARD_FLOOR_COMPRESSOR_MAX_SHARE = 0.95;
+const HARD_FLOOR_AVAILABLE_MAX_BYTES = 512 * MIB;
 
 /** One look at a machine's memory, as raw as its probes gave it; a failed probe leaves its part out. */
 export const MemorySample = Schema.Struct({
@@ -99,6 +104,33 @@ export function memoryShortage(
   const reserveBytes = Math.round(guard.reserveGiB * GIB);
   if (availableBytes >= reserveBytes) return null;
   return { kind: "available", totalBytes, availableBytes, reserveBytes };
+}
+
+/**
+ * True when memory has crossed the hard floor below which no automated start may run, not even
+ * repair tasks or run-condition checks. Between the reserve and this floor, bounded repair work
+ * may start while ordinary work waits.
+ */
+export function isBelowMemoryHardFloor(shortage: MemoryShortage): boolean {
+  if (shortage.kind === "pressure") return shortage.pressure === "critical";
+  if (shortage.kind === "compressor") {
+    if (shortage.pressure === "critical") return true;
+    if (!(shortage.totalBytes > 0)) return false;
+    const floorShare = Math.min(
+      HARD_FLOOR_COMPRESSOR_MAX_SHARE,
+      Math.max(
+        HARD_FLOOR_COMPRESSOR_MIN_SHARE,
+        shortage.compressorShareLimit + HARD_FLOOR_COMPRESSOR_HEADROOM,
+      ),
+    );
+    return shortage.compressorBytes / shortage.totalBytes >= floorShare;
+  }
+  if (!(shortage.reserveBytes > 0)) return false;
+  const floorBytes = Math.max(
+    1,
+    Math.min(HARD_FLOOR_AVAILABLE_MAX_BYTES, Math.floor(shortage.reserveBytes / 2)),
+  );
+  return shortage.availableBytes < floorBytes;
 }
 
 const gib = (bytes: number) => `${Number((bytes / GIB).toFixed(1))} GiB`;

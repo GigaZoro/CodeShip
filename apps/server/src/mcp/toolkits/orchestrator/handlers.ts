@@ -160,10 +160,16 @@ const handlers = {
       () => ({}),
       ({ schedule, ...input }) =>
         Effect.gen(function* () {
-          if ((input.prompt === undefined && input.promptFile == null) || schedule === undefined) {
+          if (
+            (input.prompt === undefined &&
+              input.promptFile == null &&
+              !(input.noModel === true && input.runCondition != null)) ||
+            schedule === undefined
+          ) {
             return yield* new OrchestratorMcpFailure({
               code: "invalid_request",
-              message: "A new scheduled task needs `prompt` or `promptFile`, and `schedule`.",
+              message:
+                "A new scheduled task needs `prompt` or `promptFile` (or `noModel: true` with `runCondition`), and `schedule`.",
             });
           }
           const scope = yield* McpInvocationContext.McpInvocationContext;

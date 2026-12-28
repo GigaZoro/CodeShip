@@ -12,6 +12,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { parseVmStat } from "./HostResources.ts";
 import {
   describeMemoryShortage,
+  isBelowMemoryHardFloor,
   MemoryAdmission,
   type MemorySample,
   MemorySample as MemorySampleSchema,
@@ -183,6 +184,49 @@ describe("describeMemoryShortage", () => {
         "memory pressure is warn",
       ],
     );
+  });
+
+  it("separates the ordinary reserve from the hard floor that blocks even repair work", () => {
+    const panic = memoryShortage(panicSample, defaultGuard)!;
+    const warn = memoryShortage({ ...normalDaySample, pressureLevel: "2" }, defaultGuard)!;
+    const critical = memoryShortage({ ...normalDaySample, pressureLevel: "4" }, defaultGuard)!;
+    const moderateCompressor = {
+      kind: "compressor" as const,
+      totalBytes: TOTAL_24_GIB,
+      compressorBytes: 10 * GIB,
+      compressorShareLimit: 0.35,
+      pressure: "normal" as const,
+    };
+    const atCompressorFloor = {
+      kind: "compressor" as const,
+      totalBytes: TOTAL_24_GIB,
+      compressorBytes: 12 * GIB,
+      compressorShareLimit: 0.35,
+      pressure: "normal" as const,
+    };
+    const pressureWarnOnly = memoryShortage(
+      { ...normalDaySample, vmStat: undefined, pressureLevel: "2" },
+      defaultGuard,
+    )!;
+    const pressureCriticalOnly = memoryShortage(
+      { ...normalDaySample, vmStat: undefined, pressureLevel: "4" },
+      defaultGuard,
+    )!;
+    const linuxBetween = memoryShortage(linuxSample(1024 * 1024), defaultGuard)!;
+    const linuxAtFloor = memoryShortage(linuxSample(512 * 1024), defaultGuard)!;
+    const linuxBelowFloor = memoryShortage(linuxSample(256 * 1024), defaultGuard)!;
+
+    assert.strictEqual(isBelowMemoryHardFloor(warn), false);
+    assert.strictEqual(isBelowMemoryHardFloor(moderateCompressor), false);
+    assert.strictEqual(isBelowMemoryHardFloor(pressureWarnOnly), false);
+    assert.strictEqual(isBelowMemoryHardFloor(linuxBetween), false);
+    assert.strictEqual(isBelowMemoryHardFloor(linuxAtFloor), false);
+
+    assert.strictEqual(isBelowMemoryHardFloor(panic), true);
+    assert.strictEqual(isBelowMemoryHardFloor(atCompressorFloor), true);
+    assert.strictEqual(isBelowMemoryHardFloor(critical), true);
+    assert.strictEqual(isBelowMemoryHardFloor(pressureCriticalOnly), true);
+    assert.strictEqual(isBelowMemoryHardFloor(linuxBelowFloor), true);
   });
 });
 

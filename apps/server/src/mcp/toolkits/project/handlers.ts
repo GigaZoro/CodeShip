@@ -1084,7 +1084,10 @@ const launchThread =
         );
       // Another machine's delegate_task child: judged by this machine's memory, which runs it.
       if (!replaying && delegatedFrom !== undefined)
-        yield* OrchestrationMcp.requireMemoryForDelegation(yield* MemoryAdmission.MemoryAdmission);
+        yield* OrchestrationMcp.requireMemoryForDelegation(
+          yield* MemoryAdmission.MemoryAdmission,
+          input.capExemption,
+        );
       const nonImplementationDelegatedRole =
         delegatedFrom !== undefined && isNonImplementationDelegatedRole(input.delegatedRole)
           ? delegatedRoleTag(input.delegatedRole)

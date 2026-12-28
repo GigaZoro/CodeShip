@@ -217,13 +217,15 @@ describe("planSharedScheduledTaskSync", () => {
       },
     },
     {
-      name: "a source with an active capExemption and routingConstraints preserves them in the shared copy",
+      name: "a source with an active capExemption, noModel, and routingConstraints preserves them in the shared copy",
       fields: {
         capExemption: "broken_main" as const,
+        noModel: true,
         routingConstraints: { minTier: "deep" as const, excludeVendorFamily: "anthropic" },
       },
       expected: {
         capExemption: "broken_main",
+        noModel: true,
         routingConstraints: { minTier: "deep", excludeVendorFamily: "anthropic" },
       },
     },
@@ -252,6 +254,7 @@ describe("planSharedScheduledTaskSync", () => {
         : {}),
       ...("maxLiveRuns" in (copy ?? {}) ? { maxLiveRuns: copy?.maxLiveRuns } : {}),
       ...("capExemption" in (copy ?? {}) ? { capExemption: copy?.capExemption } : {}),
+      ...("noModel" in (copy ?? {}) ? { noModel: copy?.noModel } : {}),
       ...("routingConstraints" in (copy ?? {})
         ? { routingConstraints: copy?.routingConstraints }
         : {}),

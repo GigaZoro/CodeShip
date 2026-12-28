@@ -116,6 +116,7 @@ function sharedCopyOf(task: ScheduledTask): ScheduledTaskSharedCopy | null {
     ...(task.maxLiveRuns === undefined ? {} : { maxLiveRuns: task.maxLiveRuns }),
     ...(task.intent === undefined ? {} : { intent: task.intent }),
     ...(task.capExemption === undefined ? {} : { capExemption: task.capExemption }),
+    ...(task.noModel === undefined ? {} : { noModel: task.noModel }),
     ...(task.routingConstraints === undefined
       ? {}
       : { routingConstraints: task.routingConstraints }),
@@ -175,7 +176,7 @@ export function planSharedScheduledTaskSync(
       winners.set(id, candidate);
     } else if (order === 0 && candidate.kind === "copy" && current.kind === "copy") {
       // Older relays can omit different fields of the same revision.
-      const { intent, fallbackModelSelections, capExemption } = candidate.copy;
+      const { intent, fallbackModelSelections, capExemption, noModel } = candidate.copy;
       winners.set(id, {
         kind: "copy",
         copy: {
@@ -184,6 +185,7 @@ export function planSharedScheduledTaskSync(
           ...(current.copy.fallbackModelSelections === undefined &&
             fallbackModelSelections !== undefined && { fallbackModelSelections }),
           ...(capExemption === "drain" && { capExemption }),
+          ...(current.copy.noModel !== true && noModel === true && { noModel }),
         },
       });
     }
@@ -216,6 +218,7 @@ export function planSharedScheduledTaskSync(
       let completesFallbacks = false;
       let completesIntent = false;
       let completesDrainExemption = false;
+      let completesNoModel = false;
       let input: ScheduledTaskApplySharedInput | null = null;
       if (winner.kind === "deletion") {
         if (behind) input = { type: "delete", deletion: winner.deletion };
@@ -244,10 +247,20 @@ export function planSharedScheduledTaskSync(
           local !== undefined &&
           local.capExemption !== "drain" &&
           exemption.capExemption === "drain";
+        completesNoModel =
+          !excluded &&
+          revisionOrder === 0 &&
+          local !== undefined &&
+          local.noModel !== true &&
+          winner.copy.noModel === true;
         if (
           excluded
             ? local !== undefined
-            : behind || completesFallbacks || completesIntent || completesDrainExemption
+            : behind ||
+              completesFallbacks ||
+              completesIntent ||
+              completesDrainExemption ||
+              completesNoModel
         ) {
           input = { type: "upsert", task: { ...copy, ...exemption } };
         }
@@ -258,7 +271,7 @@ export function planSharedScheduledTaskSync(
         subject: taskId,
         input,
         // A partial upsert may have already finished for this revision.
-        key: `${snapshot.environmentId}:${taskId}:${winnerRevision.at}:${winnerRevision.environmentId}${completesFallbacks ? ":fallbacks" : ""}${completesIntent ? ":intent" : ""}${completesDrainExemption ? ":drain" : ""}`,
+        key: `${snapshot.environmentId}:${taskId}:${winnerRevision.at}:${winnerRevision.environmentId}${completesFallbacks ? ":fallbacks" : ""}${completesIntent ? ":intent" : ""}${completesDrainExemption ? ":drain" : ""}${completesNoModel ? ":noModel" : ""}`,
       });
     }
   }

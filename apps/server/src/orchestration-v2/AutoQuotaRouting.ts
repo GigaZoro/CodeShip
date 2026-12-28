@@ -108,6 +108,7 @@ export interface QuotaDestinationRequest {
   readonly background?: boolean;
   readonly requiredOptions?: ModelSelection["options"];
   readonly routingConstraints?: AutoRoutingConstraints | undefined;
+  readonly allowUsageReserve?: boolean | undefined;
   readonly role?: DelegatedTaskRole;
   readonly runtimeMode?: RuntimeMode;
   readonly reviewOfInstanceId?: ServerProvider["instanceId"];

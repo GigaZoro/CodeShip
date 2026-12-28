@@ -1659,6 +1659,7 @@ export const OrchestratorMcpScheduleTaskInput = Schema.Struct({
   maxLiveRuns: Schema.optional(OrchestratorMcpMaxLiveRuns),
   intent: Schema.optional(ThreadIntent),
   capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
+  noModel: Schema.optional(Schema.Boolean),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)).annotate({
     description:
       "Auto routing constraints (`capabilityTier`, `minTier`, `excludeVendorFamily`) when running in Auto mode; ignored for explicit non-Auto model pins. Null clears; omit to keep.",
@@ -1763,6 +1764,7 @@ export const OrchestratorMcpScheduledTask = Schema.Struct({
   maxLiveRuns: Schema.optional(ScheduledTaskMaxLiveRuns),
   intent: Schema.optional(ThreadIntent),
   capExemption: Schema.optional(Schema.NullOr(ScheduledTaskCapExemption)),
+  noModel: Schema.optional(Schema.Boolean),
   routingConstraints: Schema.optional(Schema.NullOr(AutoRoutingConstraints)),
   liveRuns: Schema.optional(NonNegativeInt).annotate({
     description:
@@ -2015,6 +2017,7 @@ export const OrchestratorMcpUpdateScheduledTaskInput = Schema.Struct({
   freshSession: Schema.optional(Schema.Boolean),
   intent: OrchestratorMcpScheduleTaskInput.fields.intent,
   capExemption: OrchestratorMcpScheduleTaskInput.fields.capExemption,
+  noModel: OrchestratorMcpScheduleTaskInput.fields.noModel,
   routingConstraints: OrchestratorMcpScheduleTaskInput.fields.routingConstraints,
 });
 export type OrchestratorMcpUpdateScheduledTaskInput =
