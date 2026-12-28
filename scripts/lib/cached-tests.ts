@@ -30,35 +30,29 @@ export const machineBashTests = [
 ];
 
 // On macOS file tracking replaces Bash and resolves PATH before applying a child's
-// working directory. It also runs /bin/ls and other system tools as Vite+'s bundled
-// coreutils, which refuse BSD flags such as ls -O. These suites rely on native shells,
-// job control, exec lookup, or the BSD tools that check a released worktree's backup.
-export const darwinNativeProcessTests = [
+// working directory. These suites rely on native shells, job control or exec lookup.
+const darwinNativeProcessTests = [
   ...machineBashTests,
-  "apps/server/src/cli/thread.test.ts",
   "apps/server/src/cli/triage.test.ts",
   "apps/server/src/commandRunner/CommandRunner.test.ts",
-  "apps/server/src/git/GitManager.test.ts",
   "apps/server/src/orchestration-v2/Adapters/ClaudeAgentSdkQueryRunner.test.ts",
-  "apps/server/src/orchestration-v2/DelegatedCompletionDelivery.test.ts",
-  "apps/server/src/orchestration-v2/ProviderTurnStartService.test.ts",
   "apps/server/src/preview/PortScanner.test.ts",
   "apps/server/src/process/WorkerProcessSpawner.test.ts",
   "apps/server/src/server.test.ts",
-  "apps/server/src/storageCleanup.test.ts",
-  "apps/server/src/vcs/GitVcsDriverCore.worktrees.test.ts",
-  "apps/server/src/workspace/WorktreeOwnershipStore.test.ts",
-  "apps/server/src/workspace/worktreeRelease.test.ts",
-  "apps/server/src/ws.test.ts",
   "packages/provider-opencode/src/server/OpenCodeServerLedger.test.ts",
   "packages/shared/src/processGroup.test.ts",
 ];
+
+// On macOS Vite+'s tracker replaces /bin/ls with coreutils, which refuses the BSD
+// flags used to verify a released worktree's backup. A new caller needs native tools too.
+export const referencesWorktreeRelease = (text: string) =>
+  /\/(?:worktreeRelease|storageCleanup)\.ts["'`]/.test(text);
 
 // On Linux Vite+'s fspy file tracker intercepts execvp and stops with ENOENT on a missing
 // shebang interpreter instead of continuing PATH search.
 const linuxNativeProcessTests = ["packages/shared/src/processGroup.test.ts"];
 
-/** Host-specific tests kept out of Vite+'s file tracker on macOS or Linux. */
+/** Explicit host exceptions whose paths check:changed validates against the checkout. */
 export const hostUncachedTests: ReadonlyArray<string> = [
   ...new Set([...darwinNativeProcessTests, ...linuxNativeProcessTests]),
 ];
@@ -609,8 +603,17 @@ function resolveTestPackages(
   };
   const packages = new Map<string, Array<string>>();
   for (const file of sorted) {
+    const full = NodePath.join(root, file);
+    if (
+      platform === "darwin" &&
+      !uncachedFiles.has(file) &&
+      isFileAt(full) &&
+      referencesWorktreeRelease(NodeFS.readFileSync(full, "utf8"))
+    ) {
+      uncachedFiles.add(file);
+    }
     // A package without a test script runs its tests in the enclosing package's suite.
-    let directory = NodePath.dirname(NodePath.join(root, file));
+    let directory = NodePath.dirname(full);
     while (directory !== root && testScript(directory) === undefined) {
       const parent = NodePath.dirname(directory);
       if (parent === directory) {
