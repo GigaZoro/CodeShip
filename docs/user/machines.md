@@ -12,6 +12,8 @@ ordinary gets more:
 
 - A bar for CPU, memory, swap or disk use at 80% or higher: amber, and red from 90%.
 - A bar for a usage limit that is close to running out.
+- The database's size, its growth a day and the days left, while that growth could fill the disk
+  within a week ([what to do](./background-service.md#when-the-database-could-fill-the-disk)).
 - For a machine that is offline, when it was last seen and **Reconnect**, or **Switch on** if you
   switched it off. A switched-off machine does not count as needing attention.
 
@@ -42,7 +44,7 @@ minute load averages, memory, swap, free disk space and how long it has been up,
 
 **Machines & access** in the page header opens Settings > Machines & access, where you pair
 machines and manage who can connect, and that page links back to **Machines**. On mobile,
-**Machines** shows these readings for each machine, this one first.
+**Machines** shows these readings for each machine, this one first, and the same database warning.
 
 Values refresh every 5 seconds while the page or one of these lists is on screen, and machines are
 not asked otherwise.
