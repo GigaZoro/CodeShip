@@ -5627,7 +5627,7 @@ describe("OrchestratorMcpService provider resolution", () => {
           bsize: 1024 ** 3,
           bavail: 11,
           volumeId: "disk",
-          floorBytes: 10 * 1024 ** 3,
+          rollbackBytes: 10 * 1024 ** 3,
           reservationBytes: 1024 ** 3,
         })),
         Effect.provide(NodeServices.layer),

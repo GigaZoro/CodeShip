@@ -85,7 +85,11 @@ import { clearThreadPreviewState } from "../previewStateStore";
 import { useRightPanelStore } from "../rightPanelStore";
 import { useTerminalUiStateStore } from "../terminalUiStateStore";
 import { buildThreadRouteParams, resolveThreadRouteRef } from "../threadRoutes";
-import { formatWorktreePathForDisplay, getOrphanedWorktreePathForThread } from "../worktreeCleanup";
+import {
+  formatWorktreePathForDisplay,
+  getOrphanedWorktreePathForThread,
+  isManagedWorktreePathInConfig,
+} from "../worktreeCleanup";
 import { stackedThreadToast, toastManager } from "../components/ui/toast";
 import { useClientSettings } from "./useSettings";
 import * as ThreadUndo from "@t3tools/client-runtime/state/thread-undo";
@@ -727,7 +731,40 @@ export function useThreadActions() {
     const automaticWorktreeCleanup = environmentSettings
       ? resolveWorktreeCleanup(environmentSettings, thread.projectId).worktreeOnDelete
       : false;
-    if (canDeleteWorktree && localApi && !automaticWorktreeCleanup) {
+    const serverManagesWorktrees =
+      environmentConfig?.environment?.capabilities?.automaticWorktrees === true;
+    const isManagedWorktree =
+      serverManagesWorktrees &&
+      orphanedWorktreePath !== null &&
+      isManagedWorktreePathInConfig(orphanedWorktreePath, environmentConfig?.managedWorktreesRoots);
+    if (isManagedWorktree && localApi && !automaticWorktreeCleanup) {
+      const confirmationResult = await settlePromise(() =>
+        localApi.dialogs.confirm(
+          [
+            t("This thread is the only one linked to this worktree:"),
+            displayWorktreePath ?? orphanedWorktreePath,
+            "",
+            t(
+              "The worktree is kept because deleting worktrees with their threads is off in Settings.",
+            ),
+            t("Delete thread?"),
+          ].join("\n"),
+          { variant: "destructive" },
+        ),
+      );
+      if (confirmationResult._tag === "Failure") {
+        return confirmationResult;
+      }
+      if (!confirmationResult.value) {
+        return AsyncResult.success(undefined);
+      }
+    } else if (
+      canDeleteWorktree &&
+      localApi &&
+      !isManagedWorktree &&
+      // Such a server's own cleanup leaves this folder alone, so only this question can remove it.
+      (serverManagesWorktrees || !automaticWorktreeCleanup)
+    ) {
       const confirmationResult = await settlePromise(() =>
         localApi.dialogs.confirm(
           [

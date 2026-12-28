@@ -5,7 +5,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const {
   TURN_MAX_MS,
-  testing: { removeCheckout, withPrivateCheckout },
+  testing: { acquireCheckoutSlot, removeCheckout, runInCheckoutSlot, withPrivateCheckout },
 } = require("./landing-turn.cjs");
 const { checkoutFixture } = require("./landing-turn.repo.testkit.cjs");
 const { POSIX_ONLY } = require("./landing-turn.env.testkit.cjs");
@@ -75,6 +75,89 @@ for (const [replacement, put, options = {}] of [
     assert.equal(fs.readFileSync(path.join(target, "kept.txt"), "utf8"), "kept");
   });
 }
+
+for (const slot of ["private", "extra"]) {
+  for (const registered of [true, false]) {
+    test(`interrupted ${slot} cleanup keeps a replacement repository (registered: ${registered})`, async (t) => {
+      const { root, dir, git, first } = checkoutFixture();
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const target = path.join(root, `${slot}-${randomUUID()}`);
+      if (registered) {
+        git(dir, "worktree", "add", "-q", "--detach", target, first);
+        fs.rmSync(target, { recursive: true });
+      }
+      git(root, "init", "-q", target);
+      fs.writeFileSync(path.join(target, "kept.txt"), "kept");
+      await assert.rejects(
+        removeCheckout(dir, target, { allowIncompletePrivate: true }),
+        /not this clone's checkout/,
+      );
+      assert.equal(fs.readFileSync(path.join(target, "kept.txt"), "utf8"), "kept");
+      if (registered) assert.ok(git(dir, "worktree", "list").includes(path.basename(target)));
+    });
+  }
+}
+
+for (const protection of ["locked", "on a branch"]) {
+  const locked = protection === "locked";
+  const refusal = locked ? /locked offline/ : /registration changed/;
+  const protect = ({ git, dir }, target) => {
+    if (locked) git(dir, "worktree", "lock", "--reason", "offline", target);
+    else git(target, "checkout", "-qb", "mine");
+    fs.writeFileSync(path.join(target, "base.txt"), "kept");
+  };
+
+  for (const slot of ["extra", "private", "warm"]) {
+    test(`${slot} cleanup keeps a checkout that is ${protection}`, async (t) => {
+      const fixture = checkoutFixture();
+      const { root, dir, first, git } = fixture;
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const target = path.join(root, slot === "warm" ? "0" : `${slot}-${randomUUID()}`);
+      git(dir, "worktree", "add", "-q", "--detach", target, first);
+      protect(fixture, target);
+      const before = git(dir, "worktree", "list", "--porcelain");
+      await assert.rejects(removeCheckout(dir, target, { allowIncompletePrivate: true }), refusal);
+      assert.equal(fs.readFileSync(path.join(target, "base.txt"), "utf8"), "kept");
+      assert.equal(git(dir, "worktree", "list", "--porcelain"), before);
+    });
+  }
+
+  test(`reuse keeps a checkout that is ${protection} after slot acquisition`, async (t) => {
+    const fixture = checkoutFixture();
+    const { root, dir, git, first, second } = fixture;
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const slot = await acquireCheckoutSlot({ cwd: dir, warmLimit: 1 });
+    try {
+      git(dir, "worktree", "add", "-q", "--detach", slot.directory, first);
+      protect(fixture, slot.directory);
+      await assert.rejects(
+        runInCheckoutSlot(slot, second, () => assert.fail("ran a check in a protected checkout")),
+        refusal,
+      );
+      assert.equal(fs.readFileSync(path.join(slot.directory, "base.txt"), "utf8"), "kept");
+      assert.equal(git(slot.directory, "rev-parse", "HEAD"), first);
+    } finally {
+      slot.release();
+    }
+    const next = await acquireCheckoutSlot({ cwd: dir, role: "underTurn", warmLimit: 2 });
+    try {
+      assert.equal(next.index, 1);
+    } finally {
+      next.release();
+    }
+  });
+}
+
+test("warm cleanup keeps a pruned checkout from another clone with the same slot name", async (t) => {
+  const { root, dir, clone, git } = checkoutFixture();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const target = path.join(root, "0");
+  git(clone("other"), "worktree", "add", "-q", "--detach", target, "HEAD");
+  const admin = git(target, "rev-parse", "--absolute-git-dir");
+  fs.rmSync(admin, { recursive: true });
+  await assert.rejects(removeCheckout(dir, target), /not this clone's checkout/);
+  assert.equal(fs.readFileSync(path.join(target, "base.txt"), "utf8").trim(), "base");
+});
 
 test("checkout removal drops the registration of a checkout whose whole parent folder is gone", async (t) => {
   const { root, dir, git, first } = checkoutFixture();

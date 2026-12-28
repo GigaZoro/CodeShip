@@ -21,11 +21,15 @@ const maxProofBytes = 128 * 1024;
 // Bit positions are stored in the proof. Keep this order stable.
 const cacheNames = [".cache", ".vite", ".vite-temp", ".vitest-cache", ".astro"] as const;
 
+/** Whether build and test tools own this entry of an installed folder and can make it again. */
+export const isSetupCache = (name: string) => cacheNames.some((cache) => cache === name);
+
 type CacheSlots = Record<string, number>;
 interface TreeScan {
   modules: Record<string, string>;
   cacheSlots: CacheSlots;
   additions: string[];
+  portable?: { digest: string; uniqueBytes: number; peakBytes: number };
 }
 
 export const missingSetupPath = (error: unknown) => {
@@ -54,6 +58,7 @@ const scan = function (
   windows: boolean,
   legacyDevice: bigint | undefined,
   checkError: typeof import("./check-error.ts").checkError,
+  portable: "source" | "trial" | false,
 ): TreeScan {
   const rootDevice = fs.lstatSync(root, { bigint: true }).dev;
   const statEntry = (file: string) => {
@@ -167,6 +172,11 @@ const scan = function (
   };
 
   const results: TreeScan = { modules: {}, cacheSlots: {}, additions: [] };
+  const replay = portable ? crypto.createHash("sha256") : undefined;
+  const aliases = new Map<bigint, { first: string; remaining: bigint }>();
+  let uniqueBytes = 0;
+  let peakBytes = 0;
+  let reversible = true;
   for (const name of modules) {
     if (!validPath(name) || !/(^|\/)node_modules$/.test(name))
       throw checkError("Invalid setup output path");
@@ -225,6 +235,28 @@ const scan = function (
         throw checkError("Setup output root is not a directory");
       } else if (stat.isSymbolicLink()) {
         const target = fs.readlinkSync(file, { encoding: "buffer" });
+        if (portable) {
+          const value = target.toString("utf8");
+          const escapes = (candidate: string) => {
+            const relative = path.relative(root, candidate);
+            return (
+              relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)
+            );
+          };
+          if (
+            path.isAbsolute(value) ||
+            value.includes("\uFFFD") ||
+            escapes(path.resolve(path.dirname(file), value))
+          )
+            reversible = false;
+          else if (portable === "source") {
+            try {
+              if (escapes(fs.realpathSync.native(file))) reversible = false;
+            } catch {
+              reversible = false;
+            }
+          }
+        }
         if (windows && !stagingPath) {
           const relativeTarget = path.relative(root, fs.realpathSync.native(file));
           if (
@@ -256,12 +288,41 @@ const scan = function (
         else link = hashFile(file, stat);
       }
       tree.update(JSON.stringify([relative, stamp.join("/"), link]));
+      if (replay) {
+        const key = name + "/" + relative;
+        const alias = aliases.get(stat.ino);
+        if (stat.isFile() && stat.nlink > 1n) {
+          if (alias) alias.remaining--;
+          else aliases.set(stat.ino, { first: key, remaining: stat.nlink - 1n });
+        }
+        if (!alias && stat.isFile()) uniqueBytes += Number(stat.blocks * 512n);
+        peakBytes += 4096 + (stat.isFile() && !alias ? Number(stat.size) : 0);
+        if (
+          (stat.mode & 0o7000n) !== 0n ||
+          (stat.isSymbolicLink() && stat.nlink !== 1n) ||
+          // Nothing can be moved out of or deleted from such a folder.
+          (stat.isDirectory() && (stat.mode & 0o700n) !== 0o700n)
+        )
+          reversible = false;
+        replay.update(
+          JSON.stringify([
+            key,
+            Number(stat.mode),
+            Number(stat.uid),
+            Number(stat.gid),
+            alias?.first,
+            link,
+          ]),
+        );
+      }
       count++;
       if (count + pending.length > 2_000_000) throw checkError("Setup output exceeds entry limit");
     }
     results.modules[name] = tree.digest("hex");
     results.cacheSlots[name] = slots;
   }
+  if (replay && reversible && [...aliases.values()].every((alias) => alias.remaining === 0n))
+    results.portable = { digest: replay.digest("hex"), uniqueBytes, peakBytes };
   return results;
 };
 
@@ -272,6 +333,7 @@ const scanSetupTrees = (
   stagingPath?: string,
   cacheSlots?: CacheSlots | "seal",
   legacyDevice?: string,
+  portable: "source" | "trial" | false = false,
 ) =>
   new Promise<TreeScan>((resolve, reject) => {
     signal?.throwIfAborted();
@@ -280,7 +342,7 @@ const scanSetupTrees = (
       `
         const { parentPort, workerData } = require("node:worker_threads");
         const scan = (${scan.toString()});
-        parentPort.postMessage(scan(workerData.root, workerData.modules, require("node:fs"), require("node:path"), require("node:crypto"), workerData.stagingPath, workerData.cacheNames, workerData.cacheSlots, workerData.windows, workerData.legacyDevice, (${checkError.toString()})));
+        parentPort.postMessage(scan(workerData.root, workerData.modules, require("node:fs"), require("node:path"), require("node:crypto"), workerData.stagingPath, workerData.cacheNames, workerData.cacheSlots, workerData.windows, workerData.legacyDevice, (${checkError.toString()}), workerData.portable));
       `,
       {
         eval: true,
@@ -293,6 +355,7 @@ const scanSetupTrees = (
           cacheSlots,
           windows: windowsSetupHost,
           legacyDevice: legacyDevice === undefined ? undefined : BigInt(legacyDevice),
+          portable,
         },
       },
     );
@@ -369,6 +432,35 @@ export const sealSetupTrees = async (
   };
 };
 
+// An offline copy must reproduce the bytes, modes, link targets and hard link groups.
+// Only links entirely inside these roots can be reconstructed independently.
+export const inspectInstallCopy = async (
+  root: string,
+  proof: SetupProof,
+  signal: AbortSignal,
+  original: boolean | "detached",
+) => {
+  const names = Object.keys(proof.modules);
+  const current = await scanSetupTrees(
+    root,
+    names,
+    signal,
+    undefined,
+    "seal",
+    undefined,
+    original === true ? "source" : "trial",
+  );
+  if (!current.portable) return null;
+  if (
+    original &&
+    (!proof.posixMetadataV1 ||
+      !names.every((name) => current.modules[name] === proof.modules[name]) ||
+      (await inspectModuleMetadata(root, current.cacheSlots, signal)) !== proof.posixMetadataV1)
+  )
+    return null;
+  return current.portable;
+};
+
 export const setupEnvTarget = async (projectRoot: string, name: string) => {
   const source = NodePath.join(projectRoot, name);
   if (
@@ -389,7 +481,7 @@ export const setupLinkParent = async (cwd: string, name: string, rootDevice: big
   return (await NodeFSP.realpath(parent)) === parent;
 };
 
-interface SetupProof {
+export interface SetupProof {
   readonly root: string;
   readonly checkout: string;
   readonly head: string;
@@ -408,6 +500,54 @@ interface SetupProof {
 const stampPattern = /^(?:v2|\d+)\/[1-9]\d*(?:\/\d+){4}$/;
 const markerPattern = /^[a-f0-9-]{36}\n$/;
 const modulePathPattern = /^(?:[a-z0-9_-]+\/)*node_modules$/i;
+
+/** Whether `value` has the shape setup writes. It says nothing about the checkout it came from. */
+export const isSetupProof = (value: unknown): value is SetupProof => {
+  const proof = value as SetupProof | null | undefined;
+  return (
+    typeof proof?.root === "string" &&
+    typeof proof.checkout === "string" &&
+    stampPattern.test(proof.checkout) &&
+    typeof proof.head === "string" &&
+    /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(proof.head) &&
+    typeof proof.marker === "string" &&
+    markerPattern.test(proof.marker) &&
+    (proof.inPlace === undefined || proof.inPlace === true) &&
+    [proof.posixMetadataV1, proof.markerMetadataV1].every(
+      (digest) =>
+        digest === undefined || (typeof digest === "string" && digestPattern.test(digest)),
+    ) &&
+    !!proof.modules &&
+    typeof proof.modules === "object" &&
+    Object.hasOwn(proof.modules, "node_modules") &&
+    Object.entries(proof.modules).every(
+      ([name, digest]) =>
+        modulePathPattern.test(name) && typeof digest === "string" && digestPattern.test(digest),
+    ) &&
+    (proof.cacheSlots === undefined ||
+      (!!proof.cacheSlots &&
+        Object.keys(proof.cacheSlots).length === Object.keys(proof.modules).length &&
+        Object.keys(proof.modules).every((name) => {
+          const slots = proof.cacheSlots?.[name];
+          return (
+            typeof slots === "number" &&
+            Number.isInteger(slots) &&
+            slots >= 0 &&
+            slots < 1 << cacheNames.length
+          );
+        }))) &&
+    Array.isArray(proof.links) &&
+    proof.links.length <= setupEnvFiles.length &&
+    new Set(proof.links.map((link) => link?.name)).size === proof.links.length &&
+    proof.links.every(
+      (link) =>
+        typeof link?.stamp === "string" &&
+        stampPattern.test(link.stamp) &&
+        legacyProofDevice(link.stamp) === legacyProofDevice(proof.checkout) &&
+        setupEnvFiles.some((candidate) => candidate === link.name),
+    )
+  );
+};
 
 export const readSetupProof = async (admin: string, projectRoot: string, cwd: string) => {
   const file = NodePath.join(admin, setupProofName);
@@ -436,7 +576,7 @@ export const readSetupProof = async (admin: string, projectRoot: string, cwd: st
     file,
     NodeFS.constants.O_RDONLY | (NodeFS.constants.O_NOFOLLOW ?? 0),
   );
-  let proof: SetupProof;
+  let proof: unknown;
   try {
     const buffer = Buffer.alloc(Number(stat.size) + 1);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
@@ -450,60 +590,32 @@ export const readSetupProof = async (admin: string, projectRoot: string, cwd: st
     await handle.close();
   }
   if (
-    proof?.root !== projectRoot ||
-    typeof proof.checkout !== "string" ||
-    !stampPattern.test(proof.checkout) ||
-    !matchesFilesystemIdentity(setupFileStamp(checkout), proof.checkout) ||
-    typeof proof.head !== "string" ||
-    !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(proof.head) ||
-    typeof proof.marker !== "string" ||
-    !markerPattern.test(proof.marker) ||
-    (proof.inPlace !== undefined && proof.inPlace !== true) ||
-    ![proof.posixMetadataV1, proof.markerMetadataV1].every(
-      (value) => value === undefined || (typeof value === "string" && digestPattern.test(value)),
-    ) ||
-    !proof.modules ||
-    typeof proof.modules !== "object" ||
-    !Object.hasOwn(proof.modules, "node_modules") ||
-    !Object.entries(proof.modules).every(
-      ([name, value]) =>
-        modulePathPattern.test(name) && typeof value === "string" && digestPattern.test(value),
-    ) ||
-    (proof.cacheSlots !== undefined &&
-      (!proof.cacheSlots ||
-        Object.keys(proof.cacheSlots).length !== Object.keys(proof.modules).length ||
-        !Object.keys(proof.modules).every((name) => {
-          const slots = proof.cacheSlots?.[name];
-          return (
-            typeof slots === "number" &&
-            Number.isInteger(slots) &&
-            slots >= 0 &&
-            slots < 1 << cacheNames.length
-          );
-        }))) ||
-    !Array.isArray(proof.links) ||
-    proof.links.length > setupEnvFiles.length ||
-    new Set(proof.links.map((link) => link?.name)).size !== proof.links.length ||
-    !proof.links.every(
-      (link) =>
-        typeof link?.stamp === "string" &&
-        stampPattern.test(link.stamp) &&
-        legacyProofDevice(link.stamp) === legacyProofDevice(proof.checkout) &&
-        setupEnvFiles.some((candidate) => candidate === link.name),
-    )
+    !isSetupProof(proof) ||
+    proof.root !== projectRoot ||
+    !matchesFilesystemIdentity(setupFileStamp(checkout), proof.checkout)
   )
     throw checkError("Unrecognized setup proof");
   return proof;
 };
 
-export const writeSetupProof = async (admin: string, stagingFile: string, proof: SetupProof) => {
+const setupProofBody = (proof: SetupProof) => {
   const body = JSON.stringify(proof);
   if (Buffer.byteLength(body) > maxProofBytes) throw checkError("Setup proof exceeds size limit");
-  await NodeFSP.writeFile(stagingFile, body, { flag: "wx", mode: 0o600 });
+  return body;
+};
+
+export const writeSetupProof = async (admin: string, stagingFile: string, proof: SetupProof) => {
+  await NodeFSP.writeFile(stagingFile, setupProofBody(proof), { flag: "wx", mode: 0o600 });
   const destination = NodePath.join(admin, setupProofName);
   if (await NodeFSP.lstat(destination).catch(missingSetupPath))
     throw checkError("Setup proof already exists");
   await NodeFSP.rename(stagingFile, destination);
+};
+
+/** Safe to repeat after a crash at any point: `stagingFile` may be left over from the last attempt. */
+export const replaceSetupProof = async (admin: string, stagingFile: string, proof: SetupProof) => {
+  await NodeFSP.writeFile(stagingFile, setupProofBody(proof), { mode: 0o600, flush: true });
+  await NodeFSP.rename(stagingFile, NodePath.join(admin, setupProofName));
 };
 
 export const hasSetupOnlyStatus = (proof: SetupProof, status: string) => {
