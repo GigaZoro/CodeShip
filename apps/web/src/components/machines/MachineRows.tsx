@@ -5,6 +5,7 @@ import {
   machineAvailabilityLabel,
 } from "@t3tools/client-runtime/connection";
 import {
+  describeDatabaseWarning,
   describeFreeSpace,
   describeUsedSpace,
   machineExceptions,
@@ -25,6 +26,7 @@ import { useId, type ReactNode } from "react";
 import { useReconnectEnvironment } from "../../hooks/useReconnectEnvironment";
 import { useUsageLimitNow } from "../../hooks/useUsageNow";
 import { cn } from "../../lib/utils";
+import { databaseStatusesAtom } from "../../state/databaseStorage";
 import { environmentPresentations } from "../../state/presentation";
 import { usePairAgain, usePairingAgain } from "../../state/proofKeyRecovery";
 import { MachineBadge, MachineLastSeen } from "../MachineBadge";
@@ -105,9 +107,16 @@ function machineHealth(
   load: MachineLoad | undefined,
   exceptions: ReadonlyArray<MachineException>,
   nearLimit: TightestLimit,
+  databaseWarning: string | null,
 ): MachineHealth {
   if (!machine.enabled) return "off";
-  if (machine.disconnected || load?.failed || exceptions.length > 0 || nearLimit) {
+  if (
+    machine.disconnected ||
+    load?.failed ||
+    exceptions.length > 0 ||
+    nearLimit ||
+    databaseWarning !== null
+  ) {
     return "attention";
   }
   return load?.view ? "normal" : "checking";
@@ -186,6 +195,7 @@ function MachineRow(props: {
   readonly exceptions: ReadonlyArray<MachineException>;
   readonly nearLimit: TightestLimit;
   readonly nextResetAt: number | null;
+  readonly databaseWarning: string | null;
   /** Null while this client has no thread snapshot for the machine. */
   readonly counts: MachineThreadCounts | null;
   readonly onLeave: (() => void) | undefined;
@@ -242,6 +252,7 @@ function MachineRow(props: {
         {load?.failed ? (
           <WarningLine>{t("Couldn't read this machine's resources.")}</WarningLine>
         ) : null}
+        {props.databaseWarning === null ? null : <WarningLine>{props.databaseWarning}</WarningLine>}
         {resourceBars.length > 0 || nearLimit ? (
           <div className="grid grid-cols-[auto_minmax(2rem,1fr)_auto] items-center gap-x-2 gap-y-1">
             {view
@@ -289,6 +300,8 @@ export interface MachineRowData {
   readonly nextResetAt: number | null;
   /** The tightest window, only once it is near its limit. */
   readonly nearLimit: TightestLimit;
+  /** What to say while the machine's database could soon fill its disk. */
+  readonly databaseWarning: string | null;
   /** Null while this client has no thread snapshot for the machine. */
   readonly counts: MachineThreadCounts | null;
   readonly health: MachineHealth;
@@ -298,6 +311,7 @@ export interface MachineRowData {
 export function useMachineRowData(machines: readonly SidebarMachine[]): MachineRowData[] {
   const loads = useMachineLoads(machines);
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
+  const databases = useAtomValue(databaseStatusesAtom);
   const now = useUsageLimitNow(undefined, false);
   const threadCounts = useAtomValue(
     machineThreadCountsAtom(machines.map((machine) => machine.environmentId).join("\n")),
@@ -318,6 +332,9 @@ export function useMachineRowData(machines: readonly SidebarMachine[]): MachineR
         : null;
     const nearLimit =
       tightest && usageLimitTone(tightest.window.remainingPercent) ? tightest : null;
+    const database = databases.find((entry) => entry.environmentId === machine.environmentId);
+    const databaseWarning =
+      database && machine.availability === "live" ? describeDatabaseWarning(database.status) : null;
     return {
       machine,
       load,
@@ -325,8 +342,9 @@ export function useMachineRowData(machines: readonly SidebarMachine[]): MachineR
       tightest,
       nextResetAt: tightest?.window.resets.find((reset) => reset.at > now)?.at ?? null,
       nearLimit,
+      databaseWarning,
       counts: threadCounts.get(machine.environmentId) ?? null,
-      health: machineHealth(machine, load, exceptions, nearLimit),
+      health: machineHealth(machine, load, exceptions, nearLimit, databaseWarning),
     };
   });
 }

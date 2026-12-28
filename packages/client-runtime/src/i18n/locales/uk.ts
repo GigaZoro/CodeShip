@@ -1650,6 +1650,7 @@ const catalog: MessageCatalog = {
   "{host} connection failed unexpectedly.": "Підключення {host} несподівано завершилося помилкою.",
   "{host} could not establish a WebSocket connection.":
     "Хост {host} не зміг установити з’єднання WebSocket.",
+  "{host} could run out of disk space": "Може закінчитися місце на диску: {host}",
   "{host} did not answer in time": "{host} не відповів вчасно",
   "{host} did not answer on any saved route.":
     "{host} не відповів на жодному збереженому маршруті.",
@@ -6681,6 +6682,7 @@ const catalog: MessageCatalog = {
   Dark: "Темна",
   "dark mode": "темний режим",
   Database: "База даних",
+  "Database {size}": "База даних {size}",
   "Database on {environment}": "База даних на {environment}",
   "Database previews are limited to 100 tables.":
     "Попередній перегляд баз даних обмежено 100 таблицями.",
@@ -7283,6 +7285,13 @@ const catalog: MessageCatalog = {
   "Discussion reply": "Відповідь в обговоренні",
   disk: "диск",
   Disk: "Диск",
+  "Disk could be full in about {count} days": {
+    one: "Диск може заповнитися приблизно через {count} день",
+    few: "Диск може заповнитися приблизно через {count} дні",
+    many: "Диск може заповнитися приблизно через {count} днів",
+    other: "Диск може заповнитися приблизно через {count} дня",
+  },
+  "Disk could be full within a day": "Диск може заповнитися протягом доби",
   "Disk free": "Вільно на диску",
   Dismiss: "Закрити",
   "Dismiss ({shortcut})": "Закрити ({shortcut})",
@@ -12117,6 +12126,7 @@ const catalog: MessageCatalog = {
   "open source licenses": "ліцензії відкритого коду",
   "Open source licenses": "Ліцензії з відкритим кодом",
   "Open stashed prompts": "Відкрити відкладені запити",
+  "Open storage settings": "Відкрити налаштування сховища",
   "Open subagent": "Відкрити субагента",
   "Open subagent {label}": "Відкрити субагента {label}",
   "Open subagent thread": "Відкрити чат субагента",

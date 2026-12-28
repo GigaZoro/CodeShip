@@ -119,6 +119,25 @@ export function describeFreeSpace(meter: ResourceMeter): string {
   });
 }
 
+function describeDiskFullIn(daysLeft: number): string {
+  return daysLeft < 1
+    ? t("Disk could be full within a day")
+    : tn(
+        daysLeft,
+        "Disk could be full in about {count} day",
+        "Disk could be full in about {count} days",
+      );
+}
+
+/** The database's size, growth and days left while its growth could soon fill the disk. */
+export function describeDatabaseWarning(status: DatabaseStorageStatus): string | null {
+  if (status.growthWarning === undefined) return null;
+  return [
+    t("Database {size}", { size: formatBytes(status.databaseBytes) }),
+    ...describeDatabaseChange({ ...status, reclaimableBytes: 0, fragmentedBytes: 0 }),
+  ].join(" · ");
+}
+
 export function describeDatabaseChange(status: DatabaseStorageStatus): ReadonlyArray<string> {
   const growth = status.dailyGrowthBytes;
   const reclaimable = status.reclaimableBytes + status.fragmentedBytes;
@@ -130,6 +149,7 @@ export function describeDatabaseChange(status: DatabaseStorageStatus): ReadonlyA
         : growth < 0
           ? t("Shrinks {size} a day", { size: formatBytes(-growth) })
           : t("Size unchanged"),
+    status.growthWarning === undefined ? null : describeDiskFullIn(status.growthWarning.daysLeft),
     reclaimable > 0 ? t("{size} can be reclaimed", { size: formatBytes(reclaimable) }) : null,
   ].filter((detail) => detail !== null);
 }
