@@ -1003,6 +1003,45 @@ it.layer(layerTest)("Git worktree creation", (it) => {
       }),
   );
 
+  it.effect("reserves the expanded Git tree before creating a branch on a large volume", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeTmpDir();
+      const { initialBranch } = yield* initRepoWithCommit(cwd);
+      const root = yield* makeTmpDir("git-worktrees-");
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      let branched = false;
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (ChildProcess.isStandardCommand(command)) {
+          const args = command.args.map(String);
+          if (args.includes("ls-tree") && args.includes("--format=%(objectsize)"))
+            return Effect.succeed(makeSuccessfulHandle(String(60 * 1024 ** 3) + "\n"));
+          if (args[0] === "branch") branched = true;
+        }
+        return delegate.spawn(command);
+      });
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(WorkspaceStatFs, async () => ({
+          blocks: 100,
+          bsize: 1024 ** 3,
+          bavail: 55,
+          volumeId: "disk",
+        })),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provide(layerServerConfig),
+      );
+      const result = yield* driver
+        .createWorktree({
+          cwd,
+          path: NodePath.join(root, "large"),
+          refName: initialBranch,
+          newRefName: "oversize",
+        })
+        .pipe(Effect.flip);
+      assert.equal(result.reason, "disk_full");
+      assert.isFalse(branched);
+    }),
+  );
+
   it.effect.each(["repository", "worktree"] as const)(
     "refuses a low-space %s volume before git branch and worktree add",
     (volume) =>
