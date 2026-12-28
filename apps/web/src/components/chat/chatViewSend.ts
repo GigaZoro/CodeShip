@@ -120,12 +120,12 @@ export async function startFanoutThread(input: {
     const retainedThreadId = uncertainSubmissions.get(retryKey);
     const failureToastId = toastManager.add(
       stackedThreadToast({
+        id: `thread-not-started:${retainedThreadId ?? targetThreadId}`,
         type: "error",
         title: t("Could not start {model}", { model: input.model }),
         description: error instanceof Error ? error.message : t("Failed to send message."),
         ...(retainedThreadId
           ? {
-              id: `uncertain-start:${retainedThreadId}`,
               timeout: 0,
               data: {
                 secondaryActionProps: {

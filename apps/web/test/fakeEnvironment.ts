@@ -80,6 +80,7 @@ const descriptor = {
     sideChats: true,
     freshContext: true,
     vcsBranchStatus: true,
+    requiredWorktreeBootstrap: true,
     fileAttachments: { maxUploadBytes: 10_000_000 },
   },
 };

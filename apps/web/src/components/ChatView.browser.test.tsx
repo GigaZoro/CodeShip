@@ -8,6 +8,7 @@ import {
   EnvironmentId,
   IssueTrackerKind,
   ORCHESTRATION_V2_WS_METHODS,
+  ProviderInstanceId,
   ProviderSessionId,
   RunId,
   ThreadId,
@@ -32,7 +33,7 @@ import { AppRoot } from "~/AppRoot";
 // The route loads ChatView lazily, and its first transform (React Compiler over ~4k lines)
 // takes 6-11s; importing it here keeps that out of the test's timeout.
 import "~/components/ChatView";
-import { draftSendState } from "~/components/chat/chatViewSend";
+import { draftFanoutSelectionsAtom, draftSendState } from "~/components/chat/chatViewSend";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { selectThreadDiffPanelSelection, useDiffPanelStore } from "~/diffPanelStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
@@ -1092,6 +1093,80 @@ it("keeps the reason of every failed image-only message (AB#20442)", async () =>
   }
 
   await expect.element(notices.getByText(/First reason/)).toBeVisible();
+});
+
+it("keeps every failed background prompt restorable (AB#20442)", async () => {
+  using _environment = installFakeEnvironment([], {
+    vcsSnapshot: {
+      _tag: "snapshot",
+      local: {
+        isRepo: true,
+        hasPrimaryRemote: false,
+        isDefaultRef: true,
+        refName: "main",
+        hasWorkingTreeChanges: false,
+        workingTree: { files: [], insertions: 0, deletions: 0 },
+      },
+      remote: null,
+    },
+  });
+  __setClientSettingsForTests({
+    ...DEFAULT_CLIENT_SETTINGS,
+    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+  });
+  const drafts = ["first", "second"].map((name) => ({
+    draftId: DraftId.make(`draft-background-${name}`),
+    threadId: ThreadId.make(`thread-background-${name}`),
+    prompt: `The ${name} prompt`,
+  }));
+  for (const { draftId, threadId, prompt } of drafts) {
+    const store = useComposerDraftStore.getState();
+    // One logical project keeps one draft, so each draft gets its own.
+    store.setLogicalProjectDraftThreadId(
+      `background-${draftId}`,
+      scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID),
+      draftId,
+      { threadId, branch: "main" },
+    );
+    store.setPrompt(draftId, prompt);
+    appAtomRegistry.set(
+      draftFanoutSelectionsAtom(scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, threadId))),
+      [{ instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" }],
+    );
+  }
+  using _layout = answerRpc(WS_METHODS.workspaceLayoutCommands, () =>
+    Effect.succeed({ commands: [] }),
+  );
+  using launch = holdRpc(
+    ORCHESTRATION_V2_WS_METHODS.launchThread,
+    Effect.fail(new LaunchRefused()),
+  );
+  const router = getRouter(
+    createMemoryHistory({ initialEntries: [`/draft/${drafts[0]!.draftId}`] }),
+  );
+  await router.load();
+  await using _app = await render(<AppRoot router={router} />, { router: false });
+  const editor = page.getByTestId("composer-editor");
+  // A send needs the project, which arrives with the shell snapshot.
+  await expect.element(page.getByText("render", { exact: true }).first()).toBeVisible();
+
+  for (const [index, { draftId, prompt }] of drafts.entries()) {
+    await act(() => router.navigate({ to: "/draft/$draftId", params: { draftId } }));
+    await expect.element(editor).toHaveTextContent(prompt);
+    await userEvent.click(editor);
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(launch.calls).toHaveLength(index + 1));
+  }
+  await act(() => router.navigate({ to: "/settings/general" }));
+  await expect
+    .element(page.getByRole("heading", { name: "Time format", exact: true }))
+    .toBeVisible();
+  launch.release();
+
+  const restoreButtons = page
+    .getByRole("region", { name: "Notifications" })
+    .getByRole("button", { name: "Restore prompt" });
+  await vi.waitFor(() => expect(restoreButtons.elements()).toHaveLength(2));
 });
 
 it("does not restore a delivered message if the dispatch reply fails after the server echo", async () => {

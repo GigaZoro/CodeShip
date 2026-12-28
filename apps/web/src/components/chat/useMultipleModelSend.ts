@@ -268,6 +268,8 @@ export function useMultipleModelSend(input: MultipleModelSendInput) {
       } else if (clearedDraft) {
         const recoveryToastId = toastManager.add(
           stackedThreadToast({
+            // Same-titled notices merge, which would drop the only way back to an earlier prompt.
+            id: `background-prompt-not-sent:${routeThreadKey}:${createdAt}`,
             type: "error",
             title: t("A background prompt could not be sent"),
             description: t(

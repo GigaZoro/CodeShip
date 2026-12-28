@@ -38,7 +38,6 @@ export interface NoticeData {
   /** Identifies a thread notice for coalescing and logging without scoping toast visibility to that route. */
   noticeThreadKey?: string | null;
   expandableContent?: ReactNode;
-  secondaryActionProps?: ComponentPropsWithoutRef<"button">;
 }
 
 export type NoticeDelivery = "toast" | "activity-log";
@@ -60,8 +59,6 @@ export interface NoticeRecord {
   readonly description: ReactNode;
   readonly actionProps: ComponentPropsWithoutRef<"button"> | undefined;
   readonly expandableContent: ReactNode;
-  /** Stays open until the user acts on it, so its action may be the only way to what it is about. */
-  readonly awaitsAction: boolean;
   readonly firstAt: number;
   readonly lastAt: number;
   readonly count: number;
@@ -101,16 +98,7 @@ function threadKeyOf(data: NoticeData | undefined): string | null {
   return data?.threadId ?? data?.noticeThreadKey ?? null;
 }
 
-function awaitsActionOf(options: ManagerAddOptions): boolean {
-  return (
-    options.timeout === 0 &&
-    (options.actionProps !== undefined || options.data?.secondaryActionProps !== undefined)
-  );
-}
-
 function coalesceKeyOf(record: NoticeRecord): string | null {
-  // A repeat replaces the open toast's action, which would lose what this one still offers.
-  if (record.awaitsAction) return null;
   // Different messages from one emitter stay apart; only a string title can be compared.
   if (typeof record.title !== "string") return null;
   return JSON.stringify([
@@ -214,7 +202,6 @@ export function createNoticeLog(clock: NoticeClock = defaultClock): NoticeLog {
         description: options.description,
         actionProps: options.actionProps,
         expandableContent: options.data?.expandableContent,
-        awaitsAction: awaitsActionOf(options),
         firstAt: existing?.firstAt ?? at,
         lastAt: at,
         count: 1,

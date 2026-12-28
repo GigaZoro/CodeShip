@@ -13954,8 +13954,7 @@ const catalog: MessageCatalog = {
   Replace: "Замінити",
   "Replace API key": "Замінити ключ API",
   "Replace draft": "Замінити чернетку",
-  "Replace the copy {agent} has there with the version from {machine}?":
-    "Замінити тамтешню копію (агент: {agent}) версією з комп’ютера «{machine}»?",
+  "Replace it with this version?": "Замінити її цією версією?",
   "Replaces {name}": "Замінює {name}",
   "Replay a recorded turn": "Відтворити записаний хід",
   "Replay failed": "Не вдалося відтворити",
@@ -17721,6 +17720,7 @@ const catalog: MessageCatalog = {
   "The snapshot is not ready to copy.": "Знімок ще не готовий до копіювання.",
   "The snapshot is too large to copy.": "Знімок завеликий для копіювання.",
   "The source environment is not connected.": "Вихідне середовище не підключено.",
+  "the source machine": "комп’ютер-джерело",
   "The speech engine could not process the complete recording. No text was added. Retry dictation.":
     "Рушій мовлення не зміг обробити весь запис. Текст не додано. Повторіть диктування.",
   "The SSH environment did not issue a pairing credential.":

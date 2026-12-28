@@ -39,8 +39,6 @@ export function placeLinkedPrompt(
     return;
   }
   const id = toastManager.add({
-    // Questions do not name their chat, so only the newest link may have one open.
-    id: "linked-prompt",
     type: "info",
     title: t("Linked prompt ready"),
     description: t("This thread already has a draft. Replace it with the linked prompt?"),

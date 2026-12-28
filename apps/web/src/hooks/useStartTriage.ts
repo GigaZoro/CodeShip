@@ -50,7 +50,6 @@ export function useStartTriage() {
   const fail = (description: string) =>
     toastManager.add(
       stackedThreadToast({
-        id: "start-triage-failed",
         type: "error",
         title: t("Could not start triage"),
         description: t("{description} Run {command} in a terminal on that machine instead.", {
