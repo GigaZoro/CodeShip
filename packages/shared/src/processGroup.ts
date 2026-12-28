@@ -882,15 +882,19 @@ const spawnHeld = Effect.fnUntraced(function* (
  * `HoldThroughFifo`, where its FIFO can be made, past this process's end. A pipeline is not held,
  * nor the failing exit of a command left running, unreferenced, past them.
  */
-export const layerHeldProcessGroups = Layer.effect(
-  ChildProcessSpawner.ChildProcessSpawner,
-  Effect.gen(function* () {
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    if ((yield* HostProcess.Platform) === "win32") return spawner;
-    return ChildProcessSpawner.make((command) =>
-      command._tag === "StandardCommand" && command.options.detached !== false
-        ? spawnHeld(spawner, command)
-        : spawner.spawn(command),
-    );
-  }),
+export const layerHeldProcessGroups = Layer.fresh(
+  // Fresh: it wraps the spawner it is given, and the server's is not the command line's. Memoized,
+  // the server would get the command line's, around Node's own spawner.
+  Layer.effect(
+    ChildProcessSpawner.ChildProcessSpawner,
+    Effect.gen(function* () {
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      if ((yield* HostProcess.Platform) === "win32") return spawner;
+      return ChildProcessSpawner.make((command) =>
+        command._tag === "StandardCommand" && command.options.detached !== false
+          ? spawnHeld(spawner, command)
+          : spawner.spawn(command),
+      );
+    }),
+  ),
 );

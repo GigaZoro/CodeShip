@@ -46,7 +46,7 @@ import { failureReceiptsCommand, reportFailureCommand } from "./failures/cli.ts"
 import { triageCommand } from "./cli/triage.ts";
 import { connectCommand, statusCommand, upCommand } from "./cli/up.ts";
 
-const layerCliRuntime = Layer.mergeAll(
+export const layerCliRuntime = Layer.mergeAll(
   layerHeldProcessGroups.pipe(Layer.provideMerge(NodeServices.layer)),
   NodeCrypto.layer,
   NetService.layer,

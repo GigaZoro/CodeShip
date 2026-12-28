@@ -1,5 +1,6 @@
 // @effect-diagnostics nodeBuiltinImport:off -- compiles a test native host on Windows.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeEvents from "node:events";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -58,6 +59,43 @@ vi.mock("node:worker_threads", async (importOriginal) => {
 const layer = WorkerProcessSpawner.layer.pipe(Layer.provide(NodeServices.layer));
 const node = (script: string, options?: ChildProcess.CommandOptions) =>
   ChildProcess.make(process.execPath, ["-e", script], options);
+
+/** Leaves this process no file descriptor to open until the scope closes. */
+const withoutDescriptors = Effect.acquireRelease(
+  Effect.gen(function* () {
+    const limiter = NodeChildProcess.spawn(
+      "sh",
+      [
+        "-c",
+        `limit=$(prlimit --pid "$0" --nofile --output SOFT --noheadings --raw) &&
+        prlimit --pid "$0" --nofile=3: || exit
+        echo limited
+        read -r _
+        prlimit --pid "$0" --nofile="$limit:"`,
+        String(process.pid),
+      ],
+      { stdio: ["pipe", "pipe", "inherit"] },
+    );
+    const limited = Deferred.makeUnsafe<void>();
+    const exitCode = Deferred.makeUnsafe<number | null>();
+    limiter.once("exit", (code) => Deferred.doneUnsafe(exitCode, Exit.succeed(code)));
+    // Rejects when the shell cannot start, which then has no exit.
+    yield* Effect.promise(() => NodeEvents.EventEmitter.once(limiter, "spawn"));
+    limiter.stdout.once("data", () => Deferred.doneUnsafe(limited, Exit.void));
+    yield* Effect.raceFirst(
+      Deferred.await(limited),
+      Effect.flatMap(Deferred.await(exitCode), (code) =>
+        Effect.die(new Error(`The descriptor limit could not be set: exit code ${code}`)),
+      ),
+    );
+    return { stdin: limiter.stdin, exitCode: Deferred.await(exitCode) };
+  }),
+  ({ stdin, exitCode }) =>
+    Effect.gen(function* () {
+      stdin.end();
+      assert.strictEqual(yield* exitCode, 0, "the descriptor limit is restored");
+    }),
+);
 
 const quiet = { stdin: "ignore", stdout: "ignore", stderr: "ignore" } as const;
 
@@ -320,6 +358,25 @@ describe("WorkerProcessSpawner", () => {
       if (Option.isNone(error)) return;
       assert.equal(error.value.reason._tag, "NotFound");
     }).pipe(Effect.provide(layer)),
+  );
+
+  // Node then returns a child without pipes and says why only later.
+  it.live.runIf(isLinuxHost)("fails only the command that finds no descriptors left", () =>
+    Effect.gen(function* () {
+      const { spawn } = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const running = yield* spawn(node("process.stdin.pipe(process.stdout)"));
+
+      const error = yield* Effect.scoped(
+        Effect.andThen(withoutDescriptors, Effect.flip(spawn(node("")))),
+      );
+      yield* Stream.run(Stream.encodeText(Stream.make("still there")), running.stdin);
+
+      assert.include(error.message, "EMFILE");
+      assert.strictEqual(
+        yield* running.stdout.pipe(Stream.decodeText(), Stream.mkString),
+        "still there",
+      );
+    }).pipe(Effect.scoped, Effect.provide(layer)),
   );
 
   it.live("kills a child that was unreferenced and whose scope closed", () =>

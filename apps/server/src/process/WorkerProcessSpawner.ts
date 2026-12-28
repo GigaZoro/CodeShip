@@ -234,12 +234,19 @@ const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding
     if (/cmd(?:\\.exe)?$/i.test(target)) { targetArgs = ["/d", "/s", "/c", '"' + content + '"']; raw = true; }
     else targetArgs = ["-c", content];
   }
+  const spawnFailed = (error) =>
+    post({ type: "spawnFailed", id, error: describe(job ? hostSpawnError(job.host, error) : error) });
   try {
     child = job
       ? spawn(job.host, [raw ? "owned-raw" : "owned", job.name, String(ownershipFd), target, ...targetArgs], { ...options, shell: false, stdio: [...options.stdio, "pipe", "pipe"] })
       : spawn(command, args, options);
   } catch (error) {
-    post({ type: "spawnFailed", id, error: describe(job ? hostSpawnError(job.host, error) : error) });
+    spawnFailed(error);
+    return;
+  }
+  if (child.pid === undefined) {
+    // One that failed for want of descriptors has no stdio at all.
+    child.on("error", spawnFailed);
     return;
   }
   const holder = holderFd === undefined ? null : child.stdio[holderFd];
@@ -274,14 +281,8 @@ const start = ({ id, command, args, options, holderFd, outputs, inputs, encoding
     // Read only to learn of the holder's end.
     holder.on("end", lost).on("close", lost).on("error", lost).resume();
   }
-  child.on("error", (error) => {
-    // Later errors are failed kills, which signalGroup reports through child.kill's result.
-    if (entry.started) return;
-    entry.started = true;
-    children.delete(id);
-    leaveWhenDone();
-    post({ type: "spawnFailed", id, error: describe(job ? hostSpawnError(job.host, error) : error) });
-  });
+  // Its only errors are failed kills, which signalGroup reports through child.kill's result.
+  child.on("error", () => {});
   const started = () => {
     if (entry.started) return;
     entry.started = true;

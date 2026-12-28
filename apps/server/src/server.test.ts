@@ -1,3 +1,4 @@
+// @effect-diagnostics nodeBuiltinImport:off - A test watches the processes this thread starts through Node itself.
 import * as DatabaseMigrationProgress from "./persistence/DatabaseMigrationProgress.ts";
 import { assert, it } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -6,8 +7,12 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import { HttpServer, HttpServerError } from "effect/http";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -18,9 +23,12 @@ import {
 } from "@t3tools/shared/testing/freedProcessGroups";
 import { withoutWindowsTreeEnding } from "@t3tools/shared/windowsProcessTree";
 
+import { layerCliRuntime } from "./binCli.ts";
 import * as ServerConfig from "./config.ts";
 import * as MigrationProgress from "./persistence/MigrationProgress.ts";
+import * as ProviderProcesses from "./process/providerProcesses.ts";
 import { layerHttpServer, layerPlatformServices } from "./server.ts";
+import { layerLiftedProcessDeadlines } from "./testUtils/liftedProcessDeadlines.ts";
 
 // Holds a port on a second loopback address, which Linux routes to loopback like all of
 // 127.0.0.0/8, so a wildcard bind on that port fails with EADDRINUSE while 127.0.0.1 is free.
@@ -158,4 +166,84 @@ it.live.skipIf(
     assert.strictEqual(yield* spawner.exitCode(ChildProcess.make("sh", ["-c", "exit 3"])), 3);
     assert.deepStrictEqual(freed.signals(), []);
   }).pipe(Effect.provide(layerPlatformServices), Effect.scoped),
+);
+
+/** The command lines this thread itself starts; a worker thread has a ChildProcess of its own. */
+const watchOwnStarts = Effect.acquireRelease(
+  Effect.sync(() => {
+    const prototype = NodeChildProcess.ChildProcess.prototype as unknown as {
+      spawn: (options: { readonly args?: ReadonlyArray<string> }) => unknown;
+    };
+    const spawn = prototype.spawn;
+    const started: Array<string> = [];
+    prototype.spawn = function (options) {
+      started.push((options.args ?? []).join(" "));
+      return spawn.call(this, options);
+    };
+    return { started, restore: () => void (prototype.spawn = spawn) };
+  }),
+  ({ restore }) => Effect.sync(restore),
+);
+
+// macOS starts commands on the server's thread. The command line's own spawner is built first, and
+// Effect hands a layer built there to every layer inside it.
+it.live.skipIf(HostProcess.Platform.defaultValue() === "darwin")(
+  "a server run from the command line starts no command on its own thread",
+  () => {
+    const inServer = Effect.gen(function* () {
+      const { started } = yield* watchOwnStarts;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const command = ChildProcess.make(process.execPath, ["-e", "process.exit(3)", "off-thread"]);
+
+      assert.strictEqual(yield* spawner.exitCode(command), 3);
+      assert.deepStrictEqual(
+        started.filter((line) => line.includes("off-thread")),
+        [],
+      );
+    }).pipe(Effect.scoped, Effect.provide([layerPlatformServices, layerLiftedProcessDeadlines]));
+    return inServer.pipe(Effect.provide(layerCliRuntime));
+  },
+);
+
+it.live.runIf(HostProcess.Platform.defaultValue() === "linux")(
+  "the server registers an agent its launcher started, and not another process",
+  () => {
+    const inServer = Effect.gen(function* () {
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      const { register } = yield* ProviderProcesses.ProviderProcesses;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const records = () =>
+        NodeFS.readdirSync(`${stateDir}/provider-processes`).map((file) =>
+          NodeFS.readFileSync(`${stateDir}/provider-processes/${file}`, "utf8"),
+        );
+      // An agent, and a process the agent started itself.
+      const agent = yield* spawner.spawn(
+        ChildProcess.make("sh", ["-c", "sleep 1000 & echo $PPID $!; wait"]),
+      );
+      const [parent, grandchild] = (yield* agent.stdout.pipe(
+        Stream.decodeText(),
+        Stream.splitLines,
+        Stream.runHead,
+        Effect.map(Option.getOrThrow),
+      ))
+        .split(" ")
+        .map(Number);
+      assert.notStrictEqual(parent, process.pid);
+
+      const unregister = register!(agent.pid);
+      assert.include(records().join(), `"pid":${agent.pid}`);
+      unregister();
+      assert.notInclude(records().join(), `"pid":${agent.pid}`);
+      assert.throws(() => register!(grandchild!), "Cannot identify spawned provider");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ProviderProcesses.layer.pipe(
+          Layer.provideMerge(layerPlatformServices),
+          Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-registers-" })),
+        ),
+      ),
+    );
+    return inServer.pipe(Effect.provide(layerCliRuntime));
+  },
 );
