@@ -115,8 +115,9 @@ model.
   checks the approval, managed policy, and who asked at every run. Recording an approval is a
   client RPC only: `t3code/no-layout-command-approval-writes` keeps the write side out of every
   other module, MCP tools included. For an agent's own worktree request, a thread below Full access
-  gets neither these commands nor the project's setup script, approved or not. The asking thread's
-  modes are read when each is about to run, a thread recorded above the administrator's
+  gets neither these commands nor the project's setup script, approved or not, and the Git commands
+  of that request and of its status checks run with the repository's hooks off. The asking thread's
+  modes are read when each of them is about to run, a thread recorded above the administrator's
   `maxRuntimeMode` is not in Full access, and neither is an asking thread that can no longer be
   read. A command that waited for another one's turn is checked again, who asked, file and
   approval, before it starts; one refused then ran nothing, so the project's `remove` does not run

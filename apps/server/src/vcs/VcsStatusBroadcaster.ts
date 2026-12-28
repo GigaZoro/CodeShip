@@ -1031,16 +1031,25 @@ export const make = Effect.gen(function* () {
   });
 
   // A request made during a refresh needs a read that starts after it, so overlapping requests
-  // with the same hook policy share one follow-up while incompatible policies stay isolated.
+  // with the same hook policy share one follow-up while incompatible policies stay isolated. A
+  // caller whose policy can change shares only with itself: its answer is read as the work runs.
   // Keyed by raw cwd because auto-pull policy depends on it; missing means idle.
   type SharedRefresh = Deferred.Deferred<VcsRefreshStatusResult, GitManagerServiceError>;
   interface QueuedRefresh {
     readonly policyKey: string;
-    readonly policy: GitVcsDriver.RepositoryHooksPolicy;
+    readonly policy: GitVcsDriver.RepositoryHooksPolicy | GitVcsDriver.LiveRepositoryHooks;
     readonly deferred: SharedRefresh;
   }
-  const repositoryHooksPolicyKey = (policy: GitVcsDriver.RepositoryHooksPolicy): string =>
-    policy._tag === "approved-push" ? JSON.stringify([policy._tag, policy.digest]) : policy._tag;
+  const repositoryHooksPolicyKey = (policy: QueuedRefresh["policy"]): string => {
+    switch (policy._tag) {
+      case "approved-push":
+        return JSON.stringify([policy._tag, policy.digest]);
+      case "live":
+        return JSON.stringify([policy._tag, policy.requester]);
+      default:
+        return policy._tag;
+    }
+  };
   const queuedRefreshesRef = yield* Ref.make(new Map<string, ReadonlyArray<QueuedRefresh>>());
 
   const runQueuedRefreshes = Effect.fn("VcsStatusBroadcaster.runQueuedRefreshes")(function* (

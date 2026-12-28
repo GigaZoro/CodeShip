@@ -1027,7 +1027,7 @@ export const make = Effect.gen(function* () {
     cwd: string,
     branch: string,
   ) {
-    const policy = yield* GitVcsDriver.RepositoryHooks;
+    const policy = yield* GitVcsDriver.repositoryHooksNow;
     if (policy._tag !== "approved-push") return;
     const hooks = yield* gitCore.pushHooks(cwd).pipe(
       Effect.mapError(

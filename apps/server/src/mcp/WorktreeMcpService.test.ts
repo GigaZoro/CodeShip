@@ -188,7 +188,7 @@ const makeHarness = (options: HarnessOptions = {}) => {
       return Effect.succeed(makeProjection({ ...thread, archivedAt: "2026-01-02T00:00:00.000Z" }));
     }
     return id === threadId && thread !== null
-      ? Effect.succeed(makeProjection(thread))
+      ? Effect.sync(() => makeProjection(thread))
       : Effect.fail(new OrchestratorProjectionError({ threadId: id }));
   });
   // Binding the worktree detaches the calling run, so only the shell read before it names that run.
@@ -716,7 +716,7 @@ describe("t3_worktree_handoff", () => {
     }> = [];
     const recordPolicy = (op: string) =>
       Effect.gen(function* () {
-        const policy = yield* GitVcsDriver.RepositoryHooks;
+        const policy = yield* GitVcsDriver.repositoryHooksNow;
         observed.push({ op, policy });
       });
     return { observed, recordPolicy };
@@ -788,7 +788,7 @@ describe("t3_worktree_handoff", () => {
           vcsStatusBroadcaster: {
             refreshStatus: () =>
               Effect.gen(function* () {
-                const policy = yield* GitVcsDriver.RepositoryHooks;
+                const policy = yield* GitVcsDriver.repositoryHooksNow;
                 yield* Deferred.succeed(refreshed, policy);
                 return {} as never;
               }),
@@ -815,7 +815,7 @@ describe("t3_worktree_handoff", () => {
           vcsStatusBroadcaster: {
             refreshStatus: () =>
               Effect.gen(function* () {
-                const policy = yield* GitVcsDriver.RepositoryHooks;
+                const policy = yield* GitVcsDriver.repositoryHooksNow;
                 yield* Deferred.succeed(refreshed, policy);
                 return {} as never;
               }),
@@ -864,6 +864,60 @@ describe("t3_worktree_handoff", () => {
       });
     },
   );
+
+  it.effect("stops repository hooks once the thread leaves Full access while a step runs", () =>
+    Effect.gen(function* () {
+      const { observed, recordPolicy } = createHookPolicyRecorder();
+      const thread: { runtimeMode: "full-access" | "approval-required" } = {
+        runtimeMode: "full-access",
+      };
+      // A person changes the mode between two Git commands of the same step.
+      const acrossTheChange = (op: string) =>
+        Effect.gen(function* () {
+          thread.runtimeMode = "full-access";
+          yield* recordPolicy(`${op} before`);
+          thread.runtimeMode = "approval-required";
+          yield* recordPolicy(`${op} after`);
+        });
+      const refreshed = yield* Deferred.make<void>();
+      const harness = makeHarness({
+        thread,
+        taskFolders: {
+          plan: () =>
+            Effect.succeed({
+              projectIsRepository: false,
+            } as unknown as TaskFolders.TaskFolderPlan),
+          create: () =>
+            acrossTheChange("create").pipe(
+              Effect.as({
+                taskFolder: {
+                  root: "/task-folders/downgraded",
+                  projectPath: "/task-folders/downgraded/project",
+                },
+                branch: "feature/downgraded",
+                laidOutByProject: false,
+                repositoriesStartedFromOrigin: false,
+              } as never),
+            ),
+        },
+        vcsStatusBroadcaster: {
+          refreshStatus: () =>
+            acrossTheChange("refresh").pipe(
+              Effect.andThen(Deferred.succeed(refreshed, undefined)),
+              Effect.as({} as never),
+            ),
+        },
+      });
+      yield* runHandoff(harness, { branch: "feature/downgraded" });
+      yield* Deferred.await(refreshed);
+      expect(observed).toEqual([
+        { op: "create before", policy: { _tag: "all" } },
+        { op: "create after", policy: { _tag: "none" } },
+        { op: "refresh before", policy: { _tag: "all" } },
+        { op: "refresh after", policy: { _tag: "none" } },
+      ]);
+    }),
+  );
 });
 
 describe("t3_worktree_status", () => {
@@ -873,7 +927,7 @@ describe("t3_worktree_status", () => {
       const observed: Array<GitVcsDriver.RepositoryHooksPolicy> = [];
       const unmergedWork = () =>
         Effect.gen(function* () {
-          observed.push(yield* GitVcsDriver.RepositoryHooks);
+          observed.push(yield* GitVcsDriver.repositoryHooksNow);
           return { refName: "feature/existing", changedFileCount: 0, unmergedCommitCount: 1 };
         });
       const restricted = makeHarness({

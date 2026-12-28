@@ -2687,7 +2687,7 @@ describe("VcsStatusBroadcaster", () => {
         const finishFirst = yield* Deferred.make<void>();
         let gatedFirst = true;
         state.beforeRemoteStatus = Effect.gen(function* () {
-          observedPolicies.push(yield* GitVcsDriver.RepositoryHooks);
+          observedPolicies.push(yield* GitVcsDriver.repositoryHooksNow);
           if (gatedFirst) {
             gatedFirst = false;
             yield* Deferred.succeed(firstStarted, undefined);
@@ -2734,7 +2734,7 @@ describe("VcsStatusBroadcaster", () => {
         const finishSecond = yield* Deferred.make<void>();
         let gatedSecond = true;
         state.beforeRemoteStatus = Effect.gen(function* () {
-          observedPolicies.push(yield* GitVcsDriver.RepositoryHooks);
+          observedPolicies.push(yield* GitVcsDriver.repositoryHooksNow);
           if (gatedSecond) {
             gatedSecond = false;
             yield* Deferred.succeed(secondStarted, undefined);
@@ -2760,6 +2760,59 @@ describe("VcsStatusBroadcaster", () => {
         yield* Fiber.join(restrictedFirst);
         yield* Fiber.join(queuedUnrestricted);
 
+        assert.deepStrictEqual(observedPolicies, [{ _tag: "none" }, { _tag: "all" }]);
+      }).pipe(Effect.provide(layerTestFor(state)));
+    },
+  );
+
+  it.effect(
+    "reads a waiting caller's hook policy when its refresh starts, not when it asked",
+    () => {
+      const observedPolicies: Array<GitVcsDriver.RepositoryHooksPolicy> = [];
+      const state: Parameters<typeof layerTestFor>[0] = {
+        currentLocalStatus: baseLocalStatus,
+        currentRemoteStatus: baseRemoteStatus,
+        localStatusCalls: 0,
+        remoteStatusCalls: 0,
+        localInvalidationCalls: 0,
+        remoteInvalidationCalls: 0,
+      };
+      const access = new Map<string, GitVcsDriver.RepositoryHooksPolicy>([
+        ["lowered", { _tag: "all" }],
+        ["kept", { _tag: "all" }],
+      ]);
+
+      return Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const started = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<void>();
+        state.beforeRemoteStatus = Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Deferred.await(finish)),
+        );
+        const running = yield* broadcaster.refreshStatus("/repo").pipe(Effect.forkScoped);
+        yield* Deferred.await(started);
+
+        state.beforeRemoteStatus = Effect.gen(function* () {
+          observedPolicies.push(yield* GitVcsDriver.repositoryHooksNow);
+        });
+        const refreshAs = (requester: string) =>
+          broadcaster.refreshStatus("/repo").pipe(
+            Effect.provideService(GitVcsDriver.RepositoryHooks, {
+              _tag: "live",
+              requester,
+              now: Effect.sync(() => access.get(requester)!),
+            }),
+          );
+        const waiting = yield* Effect.all(
+          [refreshAs("lowered"), refreshAs("lowered"), refreshAs("kept")],
+          { concurrency: "unbounded" },
+        ).pipe(Effect.forkScoped({ startImmediately: true }));
+        access.set("lowered", { _tag: "none" });
+        yield* Deferred.succeed(finish, undefined);
+        yield* Fiber.join(running);
+        yield* Fiber.join(waiting);
+
+        // One follow-up for the caller that asked twice, one for the other.
         assert.deepStrictEqual(observedPolicies, [{ _tag: "none" }, { _tag: "all" }]);
       }).pipe(Effect.provide(layerTestFor(state)));
     },

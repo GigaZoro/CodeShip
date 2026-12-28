@@ -968,6 +968,65 @@ it.live("starts each repository from the base branch where it has one", () =>
   ),
 );
 
+it.live("runs no checkout hook for a caller who lost Full access while the base was fetched", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const web = yield* repository("shop/web");
+      yield* run(tmp, "clone", "-q", "--bare", web, "web-origin.git");
+      yield* run(web, "remote", "add", "origin", path.join(tmp, "web-origin.git"));
+      const hooks = path.join(tmp, "hooks");
+      const ran = path.join(tmp, "ran");
+      yield* fileSystem.makeDirectory(hooks);
+      // The fetch records `origin/main` through the first hook; the new worktree starts the second.
+      for (const hook of ["reference-transaction", "post-checkout"]) {
+        yield* fileSystem.writeFileString(
+          path.join(hooks, hook),
+          `#!/bin/sh\necho ${hook} >> '${ran}'\n`,
+          { mode: 0o755 },
+        );
+      }
+      yield* run(web, "config", "core.hooksPath", hooks);
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(web);
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      const plan = yield* taskFolders.plan({ projectId });
+      const createAs = (branch: string, loses: boolean) =>
+        taskFolders
+          .create({
+            plan: plan!,
+            branch,
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: true,
+            projectCommands: "permitted",
+          })
+          .pipe(
+            Effect.provideService(GitVcsDriver.RepositoryHooks, {
+              _tag: "live",
+              requester: branch,
+              now: fileSystem.exists(ran).pipe(
+                Effect.orDie,
+                Effect.map((fetched): GitVcsDriver.RepositoryHooksPolicy =>
+                  fetched && loses ? { _tag: "none" } : { _tag: "all" },
+                ),
+              ),
+            }),
+          );
+      const hooksRun = fileSystem
+        .readFileString(ran)
+        .pipe(Effect.map((names) => new Set(names.split("\n").filter(Boolean))));
+
+      const { taskFolder } = yield* createAs("lowered", true);
+      assert.isTrue(yield* fileSystem.exists(taskFolder.repositories[0]!.worktreePath));
+      assert.deepEqual([...(yield* hooksRun)], ["reference-transaction"]);
+
+      // A caller still in Full access gets both.
+      yield* createAs("kept", false);
+      assert.isTrue((yield* hooksRun).has("post-checkout"));
+    }),
+  ),
+);
+
 it.live("keeps reservations when a sibling forces a different temporary branch", () =>
   withState((state) =>
     Effect.gen(function* () {

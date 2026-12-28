@@ -167,15 +167,17 @@ const make = Effect.gen(function* () {
     );
 
   // The repository's hooks are its own code: below Full access, Git starts none of them.
+  // Asked again at each Git command, which can start long after the step it belongs to.
   const withRepositoryHooksForScope = (scope: McpThreadInvocationScope) =>
-    Effect.provideServiceEffect(
-      GitVcsDriver.RepositoryHooks,
-      projectCommandsForScope(scope).pipe(
+    Effect.provideService(GitVcsDriver.RepositoryHooks, {
+      _tag: "live",
+      requester: scope.thread.threadId,
+      now: projectCommandsForScope(scope).pipe(
         Effect.map((policy): GitVcsDriver.RepositoryHooksPolicy =>
           policy === "permitted" ? { _tag: "all" } : { _tag: "none" },
         ),
       ),
-    );
+    });
 
   const performHandoff = Effect.fn("WorktreeMcpService.performHandoff")(function* (
     scope: McpThreadInvocationScope,

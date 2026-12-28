@@ -442,8 +442,26 @@ export type RepositoryHooksPolicy =
   | { readonly _tag: "none" }
   | { readonly _tag: "approved-push"; readonly digest: string | null };
 
-export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy>("t3/vcs/RepositoryHooks", {
-  defaultValue: () => ({ _tag: "all" }),
+/**
+ * The policy of a caller whose answer can change while its work waits, such as a thread a person
+ * takes out of Full access: `now` is asked again as each Git command starts. Callers with the same
+ * `requester` may share queued work.
+ */
+export interface LiveRepositoryHooks {
+  readonly _tag: "live";
+  readonly requester: string;
+  readonly now: Effect.Effect<RepositoryHooksPolicy>;
+}
+
+export const RepositoryHooks = Context.Reference<RepositoryHooksPolicy | LiveRepositoryHooks>(
+  "t3/vcs/RepositoryHooks",
+  { defaultValue: () => ({ _tag: "all" }) },
+);
+
+/** The calling work's policy at this moment; an answer held across a wait can be out of date. */
+export const repositoryHooksNow: Effect.Effect<RepositoryHooksPolicy> = Effect.gen(function* () {
+  const policy = yield* RepositoryHooks;
+  return policy._tag === "live" ? yield* policy.now : policy;
 });
 
 /** Commands with a deadline up to this long share the driver's process lanes. */
