@@ -136,9 +136,9 @@ function readWorkingTree(cwd, objects) {
   }
 }
 
-// The push gate reads only the receipt's name; `tests`, the files the pass ran, is what an upstream sync's
-// `suites` need not run again.
-function recordPass(cwd, tree, base, tests) {
+// The push gate reads only the receipt's name; `run`, the test files the pass ran and the commit it ran them at, is
+// what an upstream sync's `suites` need not run again.
+function recordPass(cwd, tree, base, run) {
   if (!OBJECT_ID.test(tree) || !OBJECT_ID.test(base)) {
     throw new Error(`check-changed-receipt: not object ids: ${tree} ${base}`);
   }
@@ -152,19 +152,21 @@ function recordPass(cwd, tree, base, tests) {
   }
   // Written then renamed, so a reader never finds half of it. The temporary name names no tree.
   const temp = path.join(directory, `writing-${process.pid}-${tree}.${base}`);
-  fs.writeFileSync(temp, tests === undefined ? "" : JSON.stringify(tests));
+  fs.writeFileSync(temp, run === undefined ? "" : JSON.stringify(run));
   fs.renameSync(temp, path.join(directory, `${tree}.${base}`));
 }
 
-// The test files the recorded pass of `commit`'s tree against `base` ran, or undefined without a pass that
-// recorded them, as one by an older check:changed did not.
+// The test files the recorded pass of `commit` against `base` ran, or undefined without a pass that recorded them:
+// one by an older check:changed did not, and a pass of another commit with the same tree replaces this one's.
 function checkedTests(cwd, commit, base) {
   const tree = rerunAfterTimeout(() =>
     git(cwd, ["rev-parse", "--verify", "--end-of-options", `${commit}^{tree}`]),
   );
   const receipt = path.join(receiptDirectory(cwd), `${tree}.${base}`);
   const text = fs.existsSync(receipt) ? fs.readFileSync(receipt, "utf8") : "";
-  return text === "" ? undefined : JSON.parse(text);
+  if (text === "") return undefined;
+  const { commit: ranAt, ...tests } = JSON.parse(text);
+  return ranAt === commit ? tests : undefined;
 }
 
 // The commits each recorded pass of `tree` was compared against.

@@ -109,7 +109,8 @@ export async function discoverPackageConfiguredTests(
         const specs = await context.globTestSpecifications();
         const files = new Set<string>();
         for (const spec of specs) {
-          const rel = relativeTestPath(canonicalRoot, canonicalPath(spec.moduleId));
+          // As the runner reports it: a linked test file is one of its own, apart from the file it links to.
+          const rel = relativeTestPath(canonicalRoot, NodePath.resolve(spec.moduleId));
           if (!rel.startsWith("..") && !NodePath.isAbsolute(rel)) files.add(rel);
         }
         return [...files].toSorted();

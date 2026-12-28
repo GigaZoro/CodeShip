@@ -57,10 +57,18 @@ interface MergeAttempt {
   readonly merge?: string;
 }
 
-/** What a pass of step 7a covered. The pass's own receipt holds the test files it ran. */
+/** What a pass of step 7a covered. */
 interface CheckedCommit {
   readonly commit: string;
   readonly base: string;
+}
+
+/**
+ * With the test files the pass ran, absent when it recorded none. Kept here because every worktree shares the pass's
+ * receipt: a check of another commit with the same tree and base replaces it.
+ */
+interface CheckedPass extends CheckedCommit {
+  readonly tests?: CheckedTests | undefined;
 }
 
 export interface SuitePlan {
@@ -84,7 +92,7 @@ interface SyncState {
   readonly upstream: string;
   readonly attempts: ReadonlyArray<MergeAttempt>;
   /** Step 7a's last pass. `land` pushes that commit alone, and only while its base is still the run's. */
-  readonly checked?: CheckedCommit;
+  readonly checked?: CheckedPass;
   /** What the run's sync lease keeps other pushes to main off: absent without one, and once released. */
   readonly leased?: ReadonlyArray<string>;
   /** Conflicted files with more importers than SYNC_LEASE_IMPORTER_CAP, whose importers the lease leaves out. */
@@ -700,14 +708,11 @@ export function recordCheck(worktree: string, covers: CheckedCommit): void {
       { cause: error },
     );
   }
-  writeState(worktree, { ...readState(worktree), checked: covers });
+  const tests = checkedTests(worktree, covers.commit, covers.base);
+  writeState(worktree, { ...readState(worktree), checked: { ...covers, tests } });
 }
 
-function checkedCoverageInvalidReason(
-  state: SyncState,
-  commit: string,
-  tests: CheckedTests | undefined,
-): string | undefined {
+function checkedCoverageInvalidReason(state: SyncState, commit: string): string | undefined {
   if (state.checked === undefined) {
     return "No recorded step 7a check pass.";
   }
@@ -717,14 +722,14 @@ function checkedCoverageInvalidReason(
   if (state.checked.commit !== commit) {
     return `HEAD ${commit.slice(0, 12)} moved past recorded step 7a commit ${state.checked.commit.slice(0, 12)}.`;
   }
-  if (tests === undefined) {
-    return "The receipt of the recorded step 7a pass lists no test files.";
+  if (state.checked.tests === undefined) {
+    return "The recorded step 7a pass lists no test files.";
   }
   return undefined;
 }
 
 /**
- * Compares the test files in the receipt of step 7a's pass against each requested package's tracked
+ * Compares the test files of step 7a's recorded pass against each requested package's tracked
  * and configured test files. Skips packages covered in full at the same commit and base, separates
  * host-skipped and config-excluded files, and builds the `check:changed --suites` invocation for
  * any package with uncovered tests (or when the 7a record is missing or stale).
@@ -761,10 +766,7 @@ export async function planSuites(
   // and classify all coverage fields against this single final validated snapshot.
   const stateAfter = readState(worktree);
   const commitAfter = cleanHead(worktree);
-  const tests =
-    stateAfter.checked &&
-    checkedTests(worktree, stateAfter.checked.commit, stateAfter.checked.base);
-  let invalidReason = checkedCoverageInvalidReason(stateAfter, commitAfter, tests);
+  let invalidReason = checkedCoverageInvalidReason(stateAfter, commitAfter);
   if (
     invalidReason === undefined &&
     (commitAfter !== commitBefore || stateAfter.base !== stateBefore.base)
@@ -773,7 +775,7 @@ export async function planSuites(
   }
   const recordValid = invalidReason === undefined;
   const packages = classifyPackageSuiteCoverage(discovered, {
-    checkedTests: tests,
+    checkedTests: stateAfter.checked?.tests,
     recordValid,
   });
 

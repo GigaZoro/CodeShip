@@ -7,6 +7,7 @@ import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { list as listScenarios } from "e2e/runner";
 import { isLinuxHost } from "@t3tools/shared/testing/hostPlatform";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import machineConfig from "../../machine-config.json" with { type: "json" };
 
 import { recordPass, type CheckedTests } from "../../.github/scripts/check-changed-receipt.cjs";
@@ -186,7 +187,12 @@ function recordReceipt(
   covers: ReturnType<typeof checkCommand>["covers"],
   tests?: CheckedTests,
 ) {
-  recordPass(worktree, git(worktree, "rev-parse", `${covers.commit}^{tree}`), covers.base, tests);
+  recordPass(
+    worktree,
+    git(worktree, "rev-parse", `${covers.commit}^{tree}`),
+    covers.base,
+    tests && { commit: covers.commit, ...tests },
+  );
 }
 
 /** Step 7a passes for the checkout as it is. */
@@ -1593,6 +1599,51 @@ describe("upstream sync suites (AB#18874)", () => {
     ]);
   });
 
+  it("keeps step 7a's coverage when another commit with the same tree and base passes with other test files", async () => {
+    const repo = fixture({
+      seed: {
+        "apps/server/package.json": JSON.stringify({
+          name: "t3",
+          scripts: { test: "vp test run" },
+        }),
+        "apps/server/src/a.test.ts": "export {};\n",
+        "apps/server/src/b.test.ts": "export {};\n",
+      },
+    });
+    expect(begin(repo.sync, START).status).toBe("merged");
+    const [a, b] = ["apps/server/src/a.test.ts", "apps/server/src/b.test.ts"];
+    const { covers } = checkCommand(repo.sync, {});
+    // As another worktree's check of the same files leaves it, in the receipts all worktrees share.
+    const passElsewhere = (tests: CheckedTests) => {
+      const tree = git(repo.sync, "rev-parse", `${covers.commit}^{tree}`);
+      const twin = git(repo.sync, "commit-tree", tree, "-p", covers.commit, "-m", "same tree");
+      recordReceipt(repo.sync, { ...covers, commit: twin }, tests);
+    };
+    const uncovered = async () => {
+      const plan = await planSuites(
+        repo.sync,
+        ["apps/server"],
+        {},
+        { discoverConfiguredTests: () => [a, b] },
+      );
+      return { valid: plan.recordValid, uncovered: plan.packages[0]?.uncovered };
+    };
+
+    // Between the check's pass and the sync's record of it: the sync's own test files are unknown.
+    recordReceipt(repo.sync, covers, { passed: [a], skipped: [] });
+    passElsewhere({ passed: [a, b], skipped: [] });
+    recordCheck(repo.sync, covers);
+    expect(await uncovered()).toEqual({ valid: false, uncovered: [a, b] });
+
+    // After it, in both directions.
+    passCheck(repo.sync, { passed: [a], skipped: [] });
+    passElsewhere({ passed: [a, b], skipped: [] });
+    expect(await uncovered()).toEqual({ valid: true, uncovered: [b] });
+    passCheck(repo.sync, { passed: [a, b], skipped: [] });
+    passElsewhere({ passed: [], skipped: [] });
+    expect(await uncovered()).toEqual({ valid: true, uncovered: [] });
+  });
+
   it("skips spawning vp via the CLI when all requested packages are covered", () => {
     const repo = fixture({
       seed: {
@@ -1799,6 +1850,45 @@ describe("upstream sync suites (AB#18874)", () => {
       borrowedConfig.every((file) => file.startsWith("packages/source-control-tanstack-source/")),
     ).toBe(true);
   });
+
+  it.skipIf(!symlinksSupported)(
+    "leaves a linked test file uncovered when only the file it links to passed",
+    async () => {
+      const [target, link] = ["apps/pkg/src/target.test.ts", "apps/pkg/src/link.test.ts"];
+      const repo = fixture({
+        seed: {
+          "apps/pkg/package.json": JSON.stringify({
+            name: "@t3tools/pkg",
+            scripts: { test: "vp test run" },
+          }),
+          "apps/pkg/vite.config.ts":
+            'export default { test: { include: ["src/**/*.test.ts"] } };\n',
+          [target]: "export {};\n",
+        },
+      });
+      expect(begin(repo.sync, START).status).toBe("merged");
+      NodeFS.symlinkSync("target.test.ts", NodePath.join(repo.sync, link));
+      git(repo.sync, "-c", "core.symlinks=true", "add", link);
+      git(repo.sync, "commit", "-q", "-m", "link a test file");
+
+      passCheck(repo.sync, { passed: [target], skipped: [] });
+      expect((await planSuites(repo.sync, ["apps/pkg"], {})).packages).toEqual([
+        {
+          directory: "apps/pkg",
+          covered: false,
+          passedCount: 1,
+          skipped: [],
+          excluded: [],
+          uncovered: [link],
+        },
+      ]);
+
+      passCheck(repo.sync, { passed: [link, target], skipped: [] });
+      expect((await planSuites(repo.sync, ["apps/pkg"], {})).packages).toMatchObject([
+        { covered: true, passedCount: 2, uncovered: [] },
+      ]);
+    },
+  );
 
   it("rejects invalid package directories and unsupported test scripts", async () => {
     const repo = fixture({

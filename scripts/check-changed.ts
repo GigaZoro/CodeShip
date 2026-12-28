@@ -2777,14 +2777,17 @@ const checkChangedRun = Effect.fn("checkChanged.run")(function* (
     return false;
   });
   const recordCheckedPass = Effect.fnUntraced(function* (tests: CheckedTests) {
+    const [commit = "", headTree] = (yield* git(root, ["rev-parse", "HEAD", "HEAD^{tree}"]))
+      .toString()
+      .trim()
+      .split("\n");
     yield* Effect.try({
-      try: () => recordPass(root, tree, base, tests),
+      try: () => recordPass(root, tree, base, { commit, ...tests }),
       catch: (cause) =>
         `check:changed passed but cannot record it for the push gate: ${String(cause)}`,
     });
-    const head = (yield* git(root, ["rev-parse", "HEAD^{tree}"])).toString().trim();
     yield* Console.log(
-      head === tree
+      headTree === tree
         ? "  push gate: recorded this pass for HEAD"
         : "  push gate: recorded this pass for the working tree, not HEAD: commit every change as it is, untracked files included, or main refuses the push",
     );

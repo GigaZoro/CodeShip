@@ -275,7 +275,7 @@ test("a pass covers the push only when it compared against the commit main is at
     requirePass(work, head, main);
   }));
 
-test("a pass keeps the test files it ran for its own tree and base, the latest pass replacing them, beside the push gate's answer", () =>
+test("a pass keeps the test files it ran for its own commit and base, the latest pass replacing them, beside the push gate's answer", () =>
   withRoot((root) => {
     const { work, git, write, commit, base } = fixture(root);
     write("app.txt", "two\n");
@@ -285,13 +285,23 @@ test("a pass keeps the test files it ran for its own tree and base, the latest p
     const second = { passed: ["研究.test.ts"], skipped: [] };
 
     assert.equal(checkedTests(work, head, base), undefined);
-    recordPass(work, tree, base, first);
+    recordPass(work, tree, base, { commit: head, ...first });
     assert.deepEqual(checkedTests(work, head, base), first);
     assert.equal(checkedTests(work, head, head), undefined);
     assert.equal(checkedTests(work, base, base), undefined);
-    recordPass(work, tree, base, second);
+    recordPass(work, tree, base, { commit: head, ...second });
     assert.deepEqual(checkedTests(work, head, base), second);
     requirePass(work, head, base);
+    // Another commit with the same files: one push gate answer for both, and only its own test files.
+    git("-c", "core.hooksPath=", "commit", "-q", "--allow-empty", "-m", "same tree");
+    const twin = git("rev-parse", "HEAD");
+    assert.equal(git("rev-parse", "HEAD^{tree}"), tree);
+    assert.equal(checkedTests(work, twin, base), undefined);
+    recordPass(work, tree, base, { commit: twin, ...first });
+    assert.deepEqual(checkedTests(work, twin, base), first);
+    assert.equal(checkedTests(work, head, base), undefined);
+    requirePass(work, head, base);
+    requirePass(work, twin, base);
     // An older check:changed records its pass without them.
     recordPass(work, tree, base);
     assert.equal(checkedTests(work, head, base), undefined);

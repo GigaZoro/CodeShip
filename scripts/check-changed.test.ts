@@ -7838,7 +7838,13 @@ it("keeps in the pass receipt what became of each test file, whatever a test pri
       NodeFS.rmSync(file);
       return JSON.parse(text);
     });
-  const expected = [{ passed: ["fixture.test.ts"], skipped: ["host.test.ts"] }];
+  const expected = [
+    {
+      commit: project.git("rev-parse", "HEAD").toString().trim(),
+      passed: ["fixture.test.ts"],
+      skipped: ["host.test.ts"],
+    },
+  ];
 
   const first = project.run();
   expect(first.status, first.stdout + first.stderr).toBe(0);
